@@ -8,6 +8,7 @@ import {
   BotValidationError,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -16,6 +17,10 @@ import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -28,6 +33,7 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotService from "./BotService.ts";
@@ -103,67 +109,183 @@ const disabledBotPersistenceError = new BotHomeSnapshot.BotHomeInvalidPathError(
  * database stay opaque (`BotRuntimeError`); the domain errors keep the detail a client needs
  * to retry or fix the request.
  */
+const resourceIdOf = (record: Record<string, unknown>): string | undefined => {
+  for (const key of [
+    "resourceId",
+    "id",
+    "groupId",
+    "threadId",
+    "switchId",
+    "approvalId",
+    "dispatchId",
+    "handoffId",
+    "path",
+  ] as const) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+};
+
+const detailTextOf = (record: Record<string, unknown>): string => {
+  for (const key of ["detail", "reason", "message"] as const) {
+    const value = record[key];
+    if (typeof value === "string") return value.toLowerCase();
+  }
+  return "";
+};
+
+const botIdOf = (record: Record<string, unknown>): BotId | undefined =>
+  typeof record.botId === "string" ? BotId.make(record.botId) : undefined;
+
 export const toBotRpcError = (error: {
   readonly _tag: string;
   readonly message?: string;
 }): BotRpcError | BotRuntimeError => {
   const message = typeof error.message === "string" ? error.message : "Bot request failed.";
   const record = error as unknown as Record<string, unknown>;
-  const botId = typeof record.botId === "string" ? record.botId : undefined;
+  const botId = botIdOf(record);
+  const resourceId = resourceIdOf(record);
+  const detail = detailTextOf(record);
+  const expectedVersion =
+    typeof record.expectedVersion === "number"
+      ? record.expectedVersion
+      : typeof record.expectedEpoch === "number"
+        ? record.expectedEpoch
+        : typeof record.epoch === "number"
+          ? record.epoch
+          : undefined;
+  const actualVersion =
+    typeof record.currentVersion === "number"
+      ? record.currentVersion
+      : typeof record.actualVersion === "number"
+        ? record.actualVersion
+        : typeof record.activeEpoch === "number"
+          ? record.activeEpoch
+          : undefined;
   switch (error._tag) {
     case "BotNotFoundError":
+    case "BotHandoffNotFoundError":
       return new BotNotFoundError({
         message,
-        ...(botId === undefined ? {} : { botId: BotId.make(botId) }),
-        ...(typeof record.id === "string" ? { resourceId: record.id } : {}),
+        ...(botId === undefined ? {} : { botId }),
+        ...(resourceId === undefined ? {} : { resourceId }),
       });
     case "BotMemoryRevisionNotFoundError":
+    case "BotGroupNotFoundError":
+    case "BotGroupThreadNotFoundError":
+    case "BotCoordinatorNotFoundError":
+    case "BotSwitchNotFoundError":
+    case "BotApprovalNotFoundError":
+    case "BotDispatchNotFoundError":
       return new BotNotFoundError({
         message,
-        ...(botId === undefined ? {} : { botId: BotId.make(botId) }),
+        ...(botId === undefined ? {} : { botId }),
+        ...(resourceId === undefined ? {} : { resourceId }),
       });
     case "BotConflictError":
+    case "BotHandoffConflictError":
+    case "BotSwitchConflictError":
+    case "BotSwitchIllegalStateError":
+    case "BotApprovalConflictError":
+    case "BotDispatchConflictError":
+    case "BotInflightActionConflictError":
       return new BotConflictError({
         message,
-        ...(botId === undefined ? {} : { botId: BotId.make(botId) }),
+        ...(botId === undefined ? {} : { botId }),
         ...(typeof record.reason === "string" ? { code: record.reason } : {}),
       });
     case "BotIdempotencyConflictError":
+    case "BotHandoffIdempotencyConflictError":
       return new BotConflictError({ message, code: "client_request_id_reused" });
+    case "BotHandoffFlowError":
+      return new BotConflictError({
+        message,
+        code:
+          typeof record.stage === "string" ? `handoff_${record.stage}_failed` : "handoff_failed",
+      });
+    case "BotAutomationOwnershipError":
+    case "BotEpochStaleError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "stale_epoch",
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
+      });
+    case "BotGroupMemberLeftError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "member_left_group",
+      });
+    case "LocalConnectorHostError":
+      if (detail.includes("not found")) {
+        return new BotNotFoundError({
+          message,
+          ...(resourceId === undefined ? {} : { resourceId }),
+        });
+      }
+      if (detail.includes("conflict")) {
+        return new BotConflictError({ message, code: "connector_account_conflict" });
+      }
+      return new BotRuntimeError({ message });
     case "BotMemoryVersionConflictError":
     case "BotItemVersionConflictError":
       return new BotConflictError({
         message,
         code: "version_conflict",
-        ...(typeof record.expectedVersion === "number"
-          ? { expectedVersion: record.expectedVersion }
-          : {}),
-        ...(typeof record.currentVersion === "number"
-          ? { actualVersion: record.currentVersion }
-          : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
       });
     case "ThreadControlVersionConflictError":
       return new BotConflictError({
         message,
         code: "thread_control_version_conflict",
-        ...(typeof record.expectedVersion === "number"
-          ? { expectedVersion: record.expectedVersion }
-          : {}),
-        ...(typeof record.actualVersion === "number"
-          ? { actualVersion: record.actualVersion }
-          : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
       });
     case "ThreadControlInvalidTransitionError":
     case "ThreadControlDispatchRejectedError":
       return new BotConflictError({ message, code: "thread_control_state" });
     case "BotValidationError":
+    case "BotHandoffValidationError":
+    case "BotGroupInvalidInputError":
+    case "BotPreflightFailedError":
+    case "BotAutomationConnectorMissingError":
       return new BotValidationError({
         message,
-        ...(botId === undefined ? {} : { botId: BotId.make(botId) }),
-        ...(typeof record.field === "string" ? { field: record.field } : {}),
+        ...(botId === undefined ? {} : { botId }),
+        ...(typeof record.field === "string"
+          ? { field: record.field }
+          : error._tag === "BotAutomationConnectorMissingError"
+            ? { field: "connector" }
+            : error._tag === "BotPreflightFailedError"
+              ? { field: "preflight" }
+              : {}),
       });
     case "BotInvalidTimeZoneError":
       return new BotValidationError({ message, field: "timeZone" });
+    case "BotBackupError":
+    case "BotImportError":
+      if (
+        detail.includes("missing") ||
+        detail.includes("not found") ||
+        detail.includes("does not exist") ||
+        detail.includes("could not be read") ||
+        detail.includes("disappeared")
+      ) {
+        return new BotNotFoundError({
+          message,
+          ...(resourceId === undefined ? {} : { resourceId }),
+        });
+      }
+      return new BotValidationError({
+        message,
+        field: error._tag === "BotBackupError" ? "backup" : "import",
+      });
+    case "BotAutomationDispatchError":
+      return new BotRuntimeError({ message });
     default:
       return new BotRuntimeError({ message });
   }
@@ -405,6 +527,90 @@ const layerDisabledRuntime = (): Layer.Layer<
     Layer.provideMerge(BotPersistence.layerBotDatabaseDisabled),
   );
 };
+
+const passThroughThreadControlGuard: ThreadControlStore.ThreadControlGuardShape = {
+  gateSend: (_input, dispatch) => dispatch,
+  canStartQueuedRun: () => Effect.succeed(true),
+};
+
+/**
+ * The live guard reads the shared Bot store; the disabled runtime never touches a store,
+ * so ordinary T3 threads keep dispatching with no control lookup at all.
+ */
+export const layerThreadControlGuard: Layer.Layer<
+  ThreadControlStore.ThreadControlGuard,
+  never,
+  | BotPersistence.BotDatabase
+  | ThreadControlStore.ThreadControlStore
+  | ServerEnvironment.ServerEnvironment
+> = Layer.unwrap(
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    if (!database.enabled) {
+      return Layer.succeed(
+        ThreadControlStore.ThreadControlGuard,
+        ThreadControlStore.ThreadControlGuard.of(passThroughThreadControlGuard),
+      );
+    }
+    return Layer.effect(
+      ThreadControlStore.ThreadControlGuard,
+      Effect.gen(function* () {
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const environment = yield* ServerEnvironment.ServerEnvironment;
+        const environmentId = yield* environment.getEnvironmentId;
+        return yield* ThreadControlStore.makeThreadControlGuard({ store, environmentId });
+      }),
+    );
+  }),
+);
+
+const unavailableBotAutomationService = Layer.succeed(
+  BotAutomationService.BotAutomationService,
+  BotAutomationService.BotAutomationService.of(
+    unavailableServiceShape<Parameters<typeof BotAutomationService.BotAutomationService.of>[0]>(),
+  ),
+);
+
+const unavailableThreadObserverService = Layer.succeed(
+  ThreadObserverService.ThreadObserverService,
+  ThreadObserverService.ThreadObserverService.of(
+    unavailableServiceShape<Parameters<typeof ThreadObserverService.ThreadObserverService.of>[0]>(),
+  ),
+);
+
+const layerServerIntegrationsDisabled = Layer.merge(
+  unavailableBotAutomationService,
+  unavailableThreadObserverService,
+);
+
+/**
+ * Scheduler startup and thread observation share the bot runtime's single database.
+ * With bot persistence off (or a failed startup) the services fail on use without
+ * registering a scheduler source or opening any file, so bots never stop the server.
+ */
+export const layerServerIntegrations: Layer.Layer<
+  BotAutomationService.BotAutomationService | ThreadObserverService.ThreadObserverService,
+  never,
+  BotRuntimeServices | ThreadManagementService.ThreadManagementService | Scheduler.Scheduler
+> = Layer.unwrap(
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    if (!database.enabled) return layerServerIntegrationsDisabled;
+    return Layer.merge(BotAutomationService.layer, ThreadObserverService.layer).pipe(
+      Layer.tap((context) =>
+        Context.get(context, BotAutomationService.BotAutomationService).registerWithScheduler(),
+      ),
+      Layer.catchCause((cause) =>
+        Layer.effectDiscard(
+          Effect.logWarning(
+            "Bot server integrations are unavailable; bots are disabled for this server.",
+            { cause },
+          ),
+        ).pipe(Layer.provideMerge(layerServerIntegrationsDisabled)),
+      ),
+    );
+  }),
+);
 
 export const layerWithOptions = (
   options: BotRuntimeLayerOptions,

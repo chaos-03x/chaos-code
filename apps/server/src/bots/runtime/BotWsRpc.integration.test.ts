@@ -12,6 +12,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../config.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -24,6 +25,8 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
+import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotService from "./BotService.ts";
 
 const environmentId = EnvironmentId.make("environment:bots-ws-test");
@@ -380,7 +383,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 25);
+    assert.equal(tags.length, 51);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -456,4 +459,375 @@ it.effect("CHAOS_BOTS_DISABLED=1 creates no bot state directory when it does not
       assert.isFalse(yield* fs.exists(path.join(stateDir, "bots.sqlite")));
     }).pipe(Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const withAutomationRuntime = <A, E>(
+  use: (
+    stateDir: string,
+  ) => Effect.Effect<
+    A,
+    E,
+    | BotRuntimeLayer.BotRuntimeServices
+    | BotAutomationService.BotAutomationService
+    | FileSystem.FileSystem
+    | Path.Path
+  >,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-ws-rpc-auto-" });
+    const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+      Layer.orDie,
+    );
+    const layer = BotAutomationService.layer.pipe(
+      Layer.provideMerge(Scheduler.layer),
+      Layer.provideMerge(runtime),
+    );
+    return yield* use(stateDir).pipe(
+      Effect.provide(layer),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+it.effect("lists chats, item comments and active waits over the bot RPC views", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const repository = yield* BotRepository.BotRepository;
+      const { bot, homeChat } = yield* bots.createBotBlank({ name: "Lists Bot" });
+      const chats = yield* repository.listChats(bot.botId);
+      assert.isAtLeast(chats.length, 1);
+      decodeWire(WS_METHODS.botChatsList, { chats });
+
+      const item = yield* bots.createItem({
+        botId: bot.botId,
+        chatId: homeChat.chatId,
+        title: "List my comments",
+      });
+      yield* bots.addItemComment({
+        itemId: item.itemId,
+        authorKind: "bot",
+        body: "Waiting on review.",
+      });
+      const comments = yield* repository.listItemComments(item.itemId);
+      assert.equal(comments.length, 1);
+      decodeWire(WS_METHODS.botItemCommentsList, { comments });
+
+      yield* bots.upsertWait({
+        botId: bot.botId,
+        chatId: homeChat.chatId,
+        itemId: item.itemId,
+        kind: "decision",
+        reason: "Ship the release?",
+      });
+      const waits = yield* repository.listActiveWaits({
+        botId: bot.botId,
+        itemId: item.itemId,
+      });
+      assert.equal(waits.length, 1);
+      decodeWire(WS_METHODS.botWaitsList, { waits });
+    }),
+  ),
+);
+
+it.effect("hands off a thread, creates the goal item and lists the dispatched worker", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const handoff = yield* BotHandoffService.BotHandoffService;
+      const target = yield* bots.createBotBlank({ name: "Handoff Target" });
+      const result = yield* handoff.handOffThread({
+        sourceEnvironmentId: environmentId,
+        sourceThreadId: ThreadId.make("thread:handoff-ws-source"),
+        messagePosition: 2,
+        target: { kind: "existing", botId: target.bot.botId },
+        goal: "Finish the migration",
+        clientRequestId: "ws-handoff-1",
+        notifyBot: (notification) => Effect.succeed(`session:${notification.handoffId}`),
+      });
+      assert.isFalse(result.replayed);
+      decodeWire(WS_METHODS.botHandoffThread, result);
+      assert.notEqual(result.itemId, null);
+      const itemId = result.itemId;
+      if (itemId === null) throw new Error("expected handoff item");
+
+      const replay = yield* handoff.handOffThread({
+        sourceEnvironmentId: environmentId,
+        sourceThreadId: ThreadId.make("thread:handoff-ws-source"),
+        messagePosition: 2,
+        target: { kind: "existing", botId: target.bot.botId },
+        goal: "Finish the migration",
+        clientRequestId: "ws-handoff-1",
+        notifyBot: () => Effect.succeed("unused"),
+      });
+      assert.isTrue(replay.replayed);
+      assert.equal(replay.handoffId, result.handoffId);
+
+      const workerEnvironment = EnvironmentId.make("environment:worker");
+      yield* handoff.dispatchWorkerForItem({
+        botId: target.bot.botId,
+        itemId,
+        chatId: result.chatId,
+        workerEnvironmentId: workerEnvironment,
+        workerThreadId: ThreadId.make("thread:worker-1"),
+        commandId: "command:worker-1",
+        payload: { prompt: "Run the migration" },
+        botEpoch: target.bot.activeEpoch,
+        idempotencyKey: "worker-dispatch-1",
+      });
+      const workers = yield* handoff.listWorkers({ botId: target.bot.botId });
+      assert.equal(workers.length, 1);
+      assert.isTrue((workers[0]?.workerId.length ?? 0) > 0);
+      decodeWire(WS_METHODS.botWorkersList, { workers });
+    }),
+  ),
+);
+
+it.effect(
+  "upserts, lists, pauses, resumes and runs automations and rejects an invalid timezone",
+  () =>
+    withAutomationRuntime(() =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const automations = yield* BotAutomationService.BotAutomationService;
+        const { bot } = yield* bots.createBotBlank({ name: "Automation Bot" });
+
+        const saved = yield* automations.saveAutomation({
+          automationId: "auto-ws-1",
+          botId: bot.botId,
+          name: "Daily triage",
+          schedule: "FREQ=DAILY;BYHOUR=9",
+          timeZone: "America/New_York",
+          config: { prompt: "Triage new issues" },
+        });
+        assert.equal(saved.timeZone, "America/New_York");
+        decodeWire(WS_METHODS.botAutomationsUpsert, { automation: saved });
+
+        const listed = yield* repository.listAutomations(bot.botId);
+        assert.equal(listed.length, 1);
+        decodeWire(WS_METHODS.botAutomationsList, { automations: listed });
+
+        const paused = yield* automations.setAutomationEnabled("auto-ws-1", false);
+        assert.equal(paused.enabled, false);
+        assert.equal(paused.status, "paused");
+        decodeWire(WS_METHODS.botAutomationsPause, { automation: paused });
+
+        const resumed = yield* automations.setAutomationEnabled("auto-ws-1", true);
+        assert.equal(resumed.enabled, true);
+        assert.equal(resumed.status, "active");
+        decodeWire(WS_METHODS.botAutomationsResume, { automation: resumed });
+
+        const run = yield* automations.runNow("auto-ws-1");
+        assert.equal(run.automationId, "auto-ws-1");
+        decodeWire(WS_METHODS.botAutomationsRunNow, { run });
+
+        const invalid = yield* Effect.exit(
+          automations.saveAutomation({
+            botId: bot.botId,
+            name: "Bad zone",
+            timeZone: "Mars/Olympus",
+            config: { prompt: "Nope" },
+          }),
+        );
+        assert.isTrue(Exit.isFailure(invalid));
+        if (Exit.isFailure(invalid)) {
+          const error = Option.getOrUndefined(Cause.findErrorOption(invalid.cause));
+          assert.isDefined(error);
+          if (error !== undefined) {
+            const mapped = BotRuntimeLayer.toBotRpcError(error);
+            assert.equal(mapped._tag, "BotValidationError");
+            if (mapped._tag === "BotValidationError") {
+              assert.equal(mapped.field, "timeZone");
+            }
+          }
+        }
+      }),
+    ),
+);
+
+it.effect("connects, lists and disconnects connector accounts", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const connectors = yield* LocalConnectorHostService.LocalConnectorHostService;
+      const { bot } = yield* bots.createBotBlank({ name: "Connector Bot" });
+
+      const account = yield* connectors.connectAccount({
+        accountId: "connector-account-1",
+        botId: bot.botId,
+        platform: "telegram",
+        externalAccountId: "connector-account-1",
+        displayName: "Telegram Bot",
+        pairingCode: "pair-1",
+        allowedSenderIds: ["owner-1"],
+      });
+      assert.equal(account.accountId, "connector-account-1");
+      assert.equal(account.status, "paired");
+      decodeWire(WS_METHODS.botConnectorsConnect, { account });
+
+      const accounts = yield* connectors.listAccounts({ botId: bot.botId, platform: "telegram" });
+      assert.equal(accounts.length, 1);
+      decodeWire(WS_METHODS.botConnectorsList, { accounts });
+
+      const disconnected = yield* connectors.disconnectAccount("connector-account-1");
+      assert.equal(disconnected.status, "revoked");
+      decodeWire(WS_METHODS.botConnectorsDisconnect, { account: disconnected });
+    }),
+  ),
+);
+
+it.effect("creates a group, opens a thread, routes a message and stops the run", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const groups = yield* BotGroupService.BotGroupService;
+      const first = yield* bots.createBotBlank({ name: "First Group Bot" });
+      const second = yield* bots.createBotBlank({ name: "Second Group Bot" });
+
+      const group = yield* groups.createGroup({
+        name: "Release Room",
+        members: [{ botId: first.bot.botId }, { botId: second.bot.botId }],
+      });
+      decodeWire(WS_METHODS.botGroupsCreate, { group });
+
+      const listed = yield* groups.listGroups();
+      assert.equal(listed.length, 1);
+      decodeWire(WS_METHODS.botGroupsList, { groups: listed });
+
+      const thread = yield* groups.newThread({ groupId: group.id, title: "Ship it" });
+      decodeWire(WS_METHODS.botGroupsThreadNew, { thread });
+
+      const routed = yield* groups.sendMessage({
+        groupId: group.id,
+        threadId: thread.id,
+        senderKind: "user",
+        text: `@${first.bot.botId} please check the build`,
+        clientRequestId: "group-msg-1",
+      });
+      assert.equal(routed.replayed, false);
+      decodeWire(WS_METHODS.botGroupsMessageSend, routed);
+
+      const stopped = yield* groups.stopGroupRun(group.id, thread.id);
+      assert.equal(stopped.groupId, group.id);
+      decodeWire(WS_METHODS.botGroupsRunStop, stopped);
+    }),
+  ),
+);
+
+it.effect("reports coordinator status, runs preflight, initiates and commits a switch", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+      const { bot } = yield* bots.createBotBlank({ name: "Switch Bot" });
+      yield* coordinator.registerCoordinator(bot.botId, "machine-a", { initialEpoch: 1 });
+
+      const state = yield* coordinator.getCoordinatorState(bot.botId);
+      assert.isTrue(Option.isSome(state));
+      decodeWire(WS_METHODS.botSwitchStatus, Option.isSome(state) ? state.value : null);
+
+      const report = yield* coordinator.preflight(bot.botId, "environment:target", {
+        connected: true,
+        modelAvailable: true,
+        repoMapped: true,
+        requiredTools: [],
+        availableTools: [],
+        authValid: true,
+      });
+      assert.isTrue(report.ok);
+      decodeWire(WS_METHODS.botSwitchPreflight, report);
+
+      const initiated = yield* coordinator.initiateSwitch(bot.botId, "environment:target", {
+        switchId: "switch-1",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      assert.equal(initiated.status, "initiated");
+      decodeWire(WS_METHODS.botSwitchInitiate, initiated);
+
+      const committed = yield* coordinator.commitSwitch(
+        bot.botId,
+        "switch-1",
+        "environment:target",
+      );
+      assert.equal(committed.status, "committed");
+      assert.equal(committed.newEpoch, 2);
+      decodeWire(WS_METHODS.botSwitchCommit, committed);
+    }),
+  ),
+);
+
+it.effect("creates and verifies a backup and plans and applies a read-only import", () =>
+  withRuntime((stateDir) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const bots = yield* BotService.BotService;
+      const repository = yield* BotRepository.BotRepository;
+      const backup = yield* BotBackupService.BotBackupService;
+      const importer = yield* BotImportService.BotImportService;
+      const database = yield* BotDatabase.BotDatabase;
+      const { bot } = yield* bots.createBotBlank({ name: "Backup Bot" });
+      if (database.dbPath === null || database.stateDir === null) {
+        throw new Error("expected an enabled bot database");
+      }
+
+      const backupDir = path.join(stateDir, "backup-out");
+      const manifest = yield* backup.createBackup({
+        sourceDbPath: database.dbPath,
+        blobDir: path.join(database.stateDir, BotRuntimeLayer.BOT_HOME_BLOBS_DIRNAME),
+        backupDir,
+      });
+      decodeWire(WS_METHODS.botBackupCreate, manifest);
+      const verified = yield* backup.verifyBackup(backupDir);
+      assert.equal(verified.manifest.manifestDigest, manifest.manifestDigest);
+      decodeWire(WS_METHODS.botBackupVerify, verified);
+
+      const importDir = path.join(stateDir, "import-source");
+      yield* fs.makeDirectory(path.join(importDir, "skills", "release-check"), {
+        recursive: true,
+      });
+      yield* fs.writeFileString(path.join(importDir, "SOUL.md"), "# Imported Soul\n");
+      yield* fs.writeFileString(
+        path.join(importDir, "skills", "release-check", "SKILL.md"),
+        "# Release Check\n",
+      );
+      const plan = yield* importer.planImport(importDir);
+      assert.isAtLeast(plan.items.length, 2);
+      decodeWire(WS_METHODS.botImportPlan, plan);
+
+      const applied = yield* importer.applyImportPlan(plan, {
+        botId: bot.botId,
+        selectedIds: plan.items.map((item) => item.id),
+        botRepo: repository,
+      });
+      assert.isAtLeast(applied.applied.length, 2);
+      decodeWire(WS_METHODS.botImportApply, {
+        botId: applied.botId,
+        applied: applied.applied.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          status: item.status,
+          ...(item.targetPath === undefined ? {} : { targetPath: item.targetPath }),
+          ...(item.automationId === undefined ? {} : { automationId: item.automationId }),
+          ...(item.timeZone === undefined ? {} : { timeZone: item.timeZone }),
+        })),
+        skipped: applied.skipped.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          reason: item.reason,
+          ...(item.detail === undefined ? {} : { detail: item.detail }),
+        })),
+        warnings: [...applied.warnings],
+      });
+    }),
+  ),
 );

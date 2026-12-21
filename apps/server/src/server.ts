@@ -148,6 +148,7 @@ import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
@@ -649,6 +650,11 @@ const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
 );
 
+// Bots run on their own database, so the guard reads the environment id from the same
+// ServerEnvironment layer the rest of the server uses; BotRuntimeLayer serves the disabled
+// pass-through guard when persistence is off.
+const layerBotThreadControlGuard = BotRuntimeLayer.layerThreadControlGuard;
+
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
   layerRelayClient,
   CloudManagedEndpointRuntime.layer.pipe(
@@ -728,7 +734,19 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 const layerOrchestrationApplication = Layer.merge(
   CheckpointDiffQuery.layer,
   NativeChildWorkQuery.layer,
-).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
+).pipe(
+  Layer.provideMerge(layerCheckpointStore),
+  Layer.provideMerge(layerOrchestrationV2Runtime),
+  Layer.provideMerge(layerBotThreadControlGuard),
+);
+
+// Automations and observation need the orchestrated thread service and the shared
+// Scheduler, so they mount above the orchestration graph instead of inside BotRuntimeLayer.
+const layerBotServerIntegrations = BotRuntimeLayer.layerServerIntegrations.pipe(
+  Layer.provide(Scheduler.layer),
+  Layer.provideMerge(layerOrchestrationApplication),
+  Layer.provideMerge(BotRuntimeLayer.layer),
+);
 
 const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
@@ -874,7 +892,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ),
 ).pipe(
-  Layer.provideMerge(layerOrchestrationApplication),
+  Layer.provideMerge(layerBotServerIntegrations),
   // One hub, which the feeders above and the workflow store inside the runtime publish to.
   Layer.provideMerge(MilestoneHub.layer),
   Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
@@ -887,9 +905,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(SecretResolver.layer),
   // Above the settings it writes when a theme is applied. Bots keep their own database and
   // never fail startup; `CHAOS_BOTS_DISABLED=1` turns them off.
-  Layer.provideMerge(
-    Layer.mergeAll(EnvironmentTheme.layer, HomeWidgets.layer, BotRuntimeLayer.layer),
-  ),
+  Layer.provideMerge(Layer.mergeAll(EnvironmentTheme.layer, HomeWidgets.layer)),
   Layer.provideMerge(layerServerSettings),
   Layer.provideMerge(layerSourceControlProviderRegistry),
   Layer.provideMerge(layerGit),

@@ -52,6 +52,7 @@ import {
   AuthTerminalOperateScope,
   type BotRpcError,
   BotRuntimeError,
+  BotValidationError,
   BotWsRpcGroup,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
@@ -164,9 +165,17 @@ import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import * as BotAutomationService from "./bots/automations/BotAutomationService.ts";
+import * as BotBackupService from "./bots/backup/BotBackupService.ts";
+import * as BotImportService from "./bots/backup/BotImportService.ts";
+import * as LocalConnectorHostService from "./bots/connectors/LocalConnectorHostService.ts";
+import * as BotGroupService from "./bots/groups/BotGroupService.ts";
+import * as BotHandoffService from "./bots/handoff/BotHandoffService.ts";
+import * as BotPersistence from "./bots/persistence/BotDatabase.ts";
 import * as BotRepository from "./bots/store/BotRepository.ts";
 import * as BotService from "./bots/runtime/BotService.ts";
 import * as ThreadControlStore from "./bots/control/ThreadControlStore.ts";
+import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
@@ -1318,11 +1327,13 @@ type ExtractedWsRpcTag =
   | (typeof ORCHESTRATION_DISPATCH_WS_RPC_TAGS)[number]
   | (typeof VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS)[number]
   | (typeof TERMINAL_WS_RPC_TAGS)[number];
-type RemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }>;
+type AllRemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }>;
+type BotOnlyWsRpc = Extract<AllRemainingWsRpc, { readonly _tag: `bots.${string}` }>;
+type RemainingWsRpc = Exclude<AllRemainingWsRpc, BotOnlyWsRpc>;
 
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
 // the group, so its type cost grows with handlers × RPCs. Register remaining
-// handlers in two disjoint groups to stay below TypeScript's instantiation limit.
+// handlers in disjoint groups to stay below TypeScript's instantiation limit.
 const SPLIT_WS_RPC_PREFIXES = [
   "server",
   "pullRequests",
@@ -1335,13 +1346,15 @@ type SplitWsRpc = Extract<
   RemainingWsRpc,
   { readonly _tag: `${(typeof SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
 >;
+const isBotOnlyWsRpc = (rpc: ServerWsRpc): rpc is BotOnlyWsRpc => rpc._tag.startsWith("bots.");
 const isRemainingWsRpc = (rpc: ServerWsRpc): rpc is RemainingWsRpc =>
-  !EXTRACTED_WS_RPC_TAGS.has(rpc._tag);
+  !EXTRACTED_WS_RPC_TAGS.has(rpc._tag) && !isBotOnlyWsRpc(rpc);
 const isSplitWsRpc = (rpc: RemainingWsRpc): rpc is SplitWsRpc =>
   SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
 const isOtherWsRpc = (rpc: RemainingWsRpc): rpc is Exclude<RemainingWsRpc, SplitWsRpc> =>
   !isSplitWsRpc(rpc);
 const remainingWsRpcs = serverWsRpcs.filter(isRemainingWsRpc);
+const BotOnlyWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isBotOnlyWsRpc));
 const SplitWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isSplitWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isOtherWsRpc));
 const RemainingWsRpcGroup = RpcGroup.make(...remainingWsRpcs);
@@ -3403,6 +3416,14 @@ const layerWsRpc = (
         const botRepository = yield* BotRepository.BotRepository;
         const bots = yield* BotService.BotService;
         const threadControl = yield* ThreadControlStore.ThreadControlStore;
+        const botAutomation = yield* BotAutomationService.BotAutomationService;
+        const botBackup = yield* BotBackupService.BotBackupService;
+        const botImport = yield* BotImportService.BotImportService;
+        const botConnectors = yield* LocalConnectorHostService.LocalConnectorHostService;
+        const botGroups = yield* BotGroupService.BotGroupService;
+        const botHandoff = yield* BotHandoffService.BotHandoffService;
+        const botCoordinatorSwitch = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+        const botDatabase = yield* BotPersistence.BotDatabase;
         const workflows = yield* Workflows.Workflows;
         const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
         // The service's messages are built from its own attributes, so they are safe to send.
@@ -3652,6 +3673,553 @@ const layerWsRpc = (
           mutation: ProjectMutation,
         ) {
           return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        });
+
+        const botHandlers = BotOnlyWsRpcGroup.of({
+          [WS_METHODS.botList]: () =>
+            botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
+          [WS_METHODS.botGet]: (input) =>
+            botRead(
+              Effect.all([botRepository.getBot(input.botId), bots.openOrGetHomeChat(input.botId)]),
+            ).pipe(Effect.map(([bot, homeChat]) => ({ bot, homeChat }))),
+          [WS_METHODS.botCreate]: (input) =>
+            botWrite(
+              input.templateId === undefined
+                ? bots.createBotBlank({
+                    name: input.name ?? "New bot",
+                    ...(input.clientRequestId === undefined
+                      ? {}
+                      : { clientRequestId: input.clientRequestId }),
+                    ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                    ...(input.defaultMachine === undefined
+                      ? {}
+                      : { defaultMachine: input.defaultMachine }),
+                    ...(input.projectIds === undefined
+                      ? {}
+                      : {
+                          projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                        }),
+                  })
+                : bots.createBotFromTemplate({
+                    templateId: input.templateId,
+                    ...(input.name === undefined ? {} : { name: input.name }),
+                    ...(input.clientRequestId === undefined
+                      ? {}
+                      : { clientRequestId: input.clientRequestId }),
+                    ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                    ...(input.defaultMachine === undefined
+                      ? {}
+                      : { defaultMachine: input.defaultMachine }),
+                    ...(input.projectIds === undefined
+                      ? {}
+                      : {
+                          projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                        }),
+                  }),
+            ).pipe(
+              Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
+            ),
+          [WS_METHODS.botUpdate]: (input) =>
+            botWrite(
+              botRepository.updateBot({
+                botId: input.botId,
+                ...(input.name === undefined ? {} : { name: input.name }),
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                ...(input.defaultMachine === undefined
+                  ? {}
+                  : { defaultMachine: input.defaultMachine }),
+                ...(input.projectIds === undefined
+                  ? {}
+                  : {
+                      projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                    }),
+              }),
+            ).pipe(Effect.map((bot) => ({ bot }))),
+          [WS_METHODS.botDelete]: (input) =>
+            botWrite(botRepository.deleteBot(input.botId)).pipe(
+              Effect.map((deleted) => ({ botId: input.botId, deleted })),
+            ),
+          [WS_METHODS.botCopy]: (input) =>
+            botWrite(
+              bots.copyBot({
+                sourceBotId: input.sourceBotId,
+                name: input.name,
+                includeMemory: input.includeMemory,
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              }),
+            ).pipe(
+              Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
+            ),
+          [WS_METHODS.botTemplatesList]: () =>
+            botRead(bots.listTemplates()).pipe(
+              Effect.map((templates) => ({
+                templates: templates.map((template) => ({
+                  id: template.id,
+                  category: template.category,
+                  name: template.name,
+                  line: template.line,
+                  mascot: template.mascot,
+                  skills: [...template.skills],
+                  connectors: [...template.connectors],
+                  scheduleCount: template.schedules.length,
+                })),
+              })),
+            ),
+          [WS_METHODS.botHomeChatOpen]: (input) =>
+            botWrite(bots.openOrGetHomeChat(input.botId)).pipe(Effect.map((chat) => ({ chat }))),
+          [WS_METHODS.botHomeChatReset]: (input) =>
+            botWrite(
+              bots.resetHomeChat(
+                input.botId,
+                input.chatId === undefined ? {} : { chatId: input.chatId },
+              ),
+            ).pipe(
+              Effect.map(({ archivedChat, homeChat }) => ({
+                chat: homeChat,
+                archivedChatId: archivedChat === null ? null : archivedChat.chatId,
+              })),
+            ),
+          [WS_METHODS.botSideChatOpen]: (input) =>
+            botWrite(bots.openSideChat(input.botId, input.title)).pipe(
+              Effect.map((chat) => ({ chat })),
+            ),
+          [WS_METHODS.botSideChatClose]: (input) =>
+            botWrite(
+              bots.closeSideChat({
+                botId: input.botId,
+                chatId: input.chatId,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+              }),
+            ).pipe(
+              Effect.map(({ chat, handover }) => ({
+                chat,
+                handedOver: handover.ok && handover.handedOver,
+              })),
+            ),
+          [WS_METHODS.botHomeFileRead]: (input) =>
+            botRead(bots.readHomeFile(input.botId, input.path)),
+          [WS_METHODS.botHomeFileWrite]: (input) =>
+            botWrite(
+              bots.writeHomeFile({
+                botId: input.botId,
+                path: input.path,
+                content: input.content,
+                ...(input.baseVersion === undefined ? {} : { baseVersion: input.baseVersion }),
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              }),
+            ),
+          [WS_METHODS.botMemoryRevisionsList]: (input) =>
+            botRead(
+              bots.listMemoryRevisions(
+                input.botId,
+                input.path === undefined ? {} : { path: input.path },
+              ),
+            ).pipe(Effect.map((revisions) => ({ revisions }))),
+          [WS_METHODS.botMemoryRevisionUndo]: (input) =>
+            botWrite(
+              bots.undoMemoryRevision({
+                botId: input.botId,
+                revision: input.revision,
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              }),
+            ),
+          [WS_METHODS.botItemList]: (input) =>
+            botRead(
+              bots.listItems(
+                input.botId,
+                input.status === undefined ? {} : { status: input.status },
+              ),
+            ).pipe(Effect.map((items) => ({ items }))),
+          [WS_METHODS.botItemCreate]: (input) =>
+            botWrite(
+              bots.createItem({
+                botId: input.botId,
+                title: input.title,
+                ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+                ...(input.description === undefined ? {} : { description: input.description }),
+                ...(input.doneMeans === undefined ? {} : { doneMeans: input.doneMeans }),
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              }),
+            ).pipe(Effect.map((item) => ({ item }))),
+          [WS_METHODS.botItemUpdate]: (input) =>
+            botWrite(
+              bots.updateItem({
+                itemId: input.itemId,
+                ...(input.expectedVersion === undefined
+                  ? {}
+                  : { expectedVersion: input.expectedVersion }),
+                ...(input.title === undefined ? {} : { title: input.title }),
+                ...(input.description === undefined ? {} : { description: input.description }),
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.closeNote === undefined ? {} : { closeNote: input.closeNote }),
+              }),
+            ).pipe(Effect.map((item) => ({ item }))),
+          [WS_METHODS.botItemCommentAdd]: (input) =>
+            botWrite(
+              bots.addItemComment({
+                itemId: input.itemId,
+                authorKind: input.authorKind,
+                body: input.body,
+                ...(input.authorId === undefined ? {} : { authorId: input.authorId }),
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              }),
+            ).pipe(Effect.map((comment) => ({ comment }))),
+          [WS_METHODS.botWaitUpsert]: (input) =>
+            botWrite(
+              bots.upsertWait({
+                botId: input.botId,
+                reason: input.reason,
+                ...(input.waitId === undefined ? {} : { waitId: input.waitId }),
+                ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+                ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+                ...(input.kind === undefined ? {} : { kind: input.kind }),
+                ...(input.dueAt === undefined ? {} : { dueAt: input.dueAt }),
+              }),
+            ).pipe(Effect.map((wait) => ({ wait }))),
+          [WS_METHODS.botWaitResolve]: (input) =>
+            botWrite(
+              bots.resolveWait({
+                waitId: input.waitId,
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.resolution === undefined ? {} : { resolution: input.resolution }),
+              }),
+            ).pipe(Effect.map((wait) => ({ wait }))),
+          [WS_METHODS.botNowGet]: (input) =>
+            botRead(bots.getBotNow(input.botId)).pipe(
+              Effect.map((now) => ({
+                needsYou: now.needsYou,
+                working: now.working,
+                needs: now.needs.map((need) => ({
+                  kind: need.kind,
+                  key: need.key,
+                  title: "title" in need && need.title !== undefined ? need.title : null,
+                  chatId: "chatId" in need && need.chatId !== undefined ? need.chatId : null,
+                })),
+                passiveWaits: now.passiveWaits.map((wait) => ({
+                  key: wait.key,
+                  label: wait.label,
+                  chatId: wait.chatId ?? null,
+                })),
+              })),
+            ),
+          [WS_METHODS.botThreadControlGet]: (input) =>
+            botRead(threadControl.getState(input.environmentId, input.threadId)),
+          [WS_METHODS.botThreadControlTakeOver]: (input) =>
+            botWrite(threadControl.takeOverByUser(input.environmentId, input.threadId)),
+          [WS_METHODS.botThreadControlHandBack]: (input) =>
+            botWrite(
+              threadControl.handBackToBot(
+                input.environmentId,
+                input.threadId,
+                input.botId,
+                input.bindingId,
+                input.expectedVersion,
+              ),
+            ),
+          [WS_METHODS.botChatsList]: (input) =>
+            botRead(
+              botRepository.listChats(input.botId, {
+                ...(input.kind === undefined ? {} : { kind: input.kind }),
+                ...(input.status === undefined ? {} : { status: input.status }),
+              }),
+            ).pipe(Effect.map((chats) => ({ chats }))),
+          [WS_METHODS.botItemCommentsList]: (input) =>
+            botRead(botRepository.listItemComments(input.itemId)).pipe(
+              Effect.map((comments) => ({ comments })),
+            ),
+          [WS_METHODS.botWaitsList]: (input) =>
+            botRead(
+              botRepository.listActiveWaits({
+                ...(input.botId === undefined ? {} : { botId: input.botId }),
+                ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+              }),
+            ).pipe(
+              Effect.map((waits) => ({
+                waits:
+                  input.kind === undefined
+                    ? waits
+                    : waits.filter((wait) => wait.kind === input.kind),
+              })),
+            ),
+          [WS_METHODS.botWorkersList]: (input) =>
+            botRead(
+              botHandoff.listWorkers(input.botId === undefined ? {} : { botId: input.botId }),
+            ).pipe(
+              Effect.map((workers) => ({
+                workers: workers.filter((worker) => {
+                  if (
+                    input.targetEnvironmentId !== undefined &&
+                    worker.workerEnvironmentId !== input.targetEnvironmentId
+                  ) {
+                    return false;
+                  }
+                  if (input.status === undefined) return true;
+                  return (
+                    worker.control.state === input.status ||
+                    (input.status === "running" && worker.control.state === "bot_managed") ||
+                    (input.status === "waiting" && worker.control.state === "user_taken_over")
+                  );
+                }),
+              })),
+            ),
+          [WS_METHODS.botHandoffThread]: (input) =>
+            botWrite(
+              botHandoff.handOffThread({
+                sourceEnvironmentId: input.environmentId,
+                sourceThreadId: input.threadId,
+                messagePosition: 0,
+                target: { kind: "existing", botId: input.botId },
+                ...(input.goal === undefined ? {} : { goal: input.goal }),
+                clientRequestId: input.clientRequestId,
+                notifyBot: (notification) => Effect.succeed(`handoff:${notification.handoffId}`),
+              }),
+            ),
+          [WS_METHODS.botAutomationsList]: (input) =>
+            botRead(botRepository.listAutomations(input.botId)).pipe(
+              Effect.map((automations) => ({
+                automations:
+                  input.status === undefined
+                    ? automations
+                    : automations.filter((automation) => automation.status === input.status),
+              })),
+            ),
+          [WS_METHODS.botAutomationsUpsert]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const deliveryTarget = input.deliveryTarget?.trim();
+                const config: BotAutomationService.BotAutomationConfig = {
+                  prompt: input.prompt,
+                  ...(deliveryTarget === undefined || deliveryTarget.length === 0
+                    ? {}
+                    : deliveryTarget === "none"
+                      ? { resultsTo: "none" as const }
+                      : deliveryTarget === "home"
+                        ? { resultsTo: "chat" as const }
+                        : { resultsTo: "chat" as const, deliveryChatId: deliveryTarget }),
+                };
+                return yield* botAutomation.saveAutomation({
+                  botId: input.botId,
+                  ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
+                  name: input.title,
+                  schedule: input.schedule,
+                  timeZone: input.timeZone,
+                  ...(input.status === undefined ? {} : { status: input.status }),
+                  config,
+                });
+              }),
+            ).pipe(Effect.map((automation) => ({ automation }))),
+          [WS_METHODS.botAutomationsPause]: (input) =>
+            botWrite(botAutomation.setAutomationEnabled(input.automationId, false)).pipe(
+              Effect.map((automation) => ({ automation })),
+            ),
+          [WS_METHODS.botAutomationsResume]: (input) =>
+            botWrite(botAutomation.setAutomationEnabled(input.automationId, true)).pipe(
+              Effect.map((automation) => ({ automation })),
+            ),
+          [WS_METHODS.botAutomationsRunNow]: (input) =>
+            botWrite(botAutomation.runNow(input.automationId)).pipe(Effect.map((run) => ({ run }))),
+          [WS_METHODS.botConnectorsList]: (input) =>
+            botRead(
+              botConnectors.listAccounts({
+                ...(input.botId === undefined ? {} : { botId: input.botId }),
+                ...(input.platform === undefined ? {} : { platform: input.platform }),
+              }),
+            ).pipe(Effect.map((accounts) => ({ accounts }))),
+          [WS_METHODS.botConnectorsConnect]: (input) =>
+            botWrite(
+              botConnectors.connectAccount({
+                accountId: input.accountId,
+                botId: input.botId,
+                platform: input.platform,
+                externalAccountId: input.accountId,
+                ...(typeof input.displayName === "string"
+                  ? { displayName: input.displayName }
+                  : {}),
+                ...(input.pairingCode === undefined ? {} : { pairingCode: input.pairingCode }),
+                ...(input.allowedSenderIds === undefined
+                  ? {}
+                  : { allowedSenderIds: input.allowedSenderIds }),
+              }),
+            ).pipe(Effect.map((account) => ({ account }))),
+          [WS_METHODS.botConnectorsDisconnect]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const account = yield* botConnectors.getAccount(input.accountId);
+                if (account !== undefined && account.platform !== input.platform) {
+                  return yield* new BotValidationError({
+                    field: "platform",
+                    message: `Connector account ${input.accountId} is on ${account.platform}, not ${input.platform}.`,
+                  });
+                }
+                return yield* botConnectors.disconnectAccount(input.accountId);
+              }),
+            ).pipe(Effect.map((account) => ({ account }))),
+          [WS_METHODS.botGroupsList]: () =>
+            botRead(botGroups.listGroups()).pipe(Effect.map((groups) => ({ groups }))),
+          [WS_METHODS.botGroupsCreate]: (input) =>
+            botWrite(
+              botGroups.createGroup({
+                name: input.name,
+                members: input.memberBotIds.map((botId) => ({ botId })),
+              }),
+            ).pipe(Effect.map((group) => ({ group }))),
+          [WS_METHODS.botGroupsThreadNew]: (input) =>
+            botWrite(
+              botGroups.newThread({
+                groupId: input.groupId,
+                title: input.title ?? "New thread",
+              }),
+            ).pipe(Effect.map((thread) => ({ thread }))),
+          [WS_METHODS.botGroupsMessageSend]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const clientRequestId = yield* random.uuidV4().pipe(Effect.orDie);
+                return yield* botGroups.sendMessage({
+                  groupId: input.groupId,
+                  threadId: input.threadId,
+                  senderKind: input.senderKind,
+                  ...(input.senderKind === "bot" ? { senderBotId: input.senderId } : {}),
+                  text: input.text,
+                  clientRequestId,
+                });
+              }),
+            ),
+          [WS_METHODS.botGroupsRunStop]: (input) =>
+            botWrite(botGroups.stopGroupRun(input.groupId, input.threadId)),
+          [WS_METHODS.botSwitchStatus]: (input) =>
+            botRead(botCoordinatorSwitch.getCoordinatorState(input.botId)).pipe(
+              Effect.map((state) => (Option.isSome(state) ? state.value : null)),
+            ),
+          [WS_METHODS.botSwitchPreflight]: (input) =>
+            botRead(
+              botCoordinatorSwitch.preflight(input.botId, input.targetEnvironmentId, {
+                connected: true,
+                modelAvailable: true,
+                repoMapped: true,
+                requiredTools: [],
+                availableTools: [],
+                authValid: true,
+              }),
+            ),
+          [WS_METHODS.botSwitchInitiate]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const state = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
+                if (Option.isNone(state)) {
+                  return yield* new BotCoordinatorSwitch.BotCoordinatorNotFoundError({
+                    botId: input.botId,
+                  });
+                }
+                const switchId = yield* random.uuidV4().pipe(Effect.orDie);
+                return yield* botCoordinatorSwitch.initiateSwitch(
+                  input.botId,
+                  input.targetEnvironmentId,
+                  {
+                    switchId,
+                    expectedEpoch: state.value.activeEpoch,
+                    sourceOffline: false,
+                  },
+                );
+              }),
+            ),
+          [WS_METHODS.botSwitchCommit]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const existing = yield* botCoordinatorSwitch.getSwitch(input.switchId);
+                if (Option.isNone(existing)) {
+                  return yield* new BotCoordinatorSwitch.BotSwitchNotFoundError({
+                    switchId: input.switchId,
+                  });
+                }
+                return yield* botCoordinatorSwitch.commitSwitch(
+                  existing.value.botId,
+                  input.switchId,
+                  existing.value.toMachineId,
+                );
+              }),
+            ),
+          [WS_METHODS.botBackupCreate]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                if (
+                  !botDatabase.enabled ||
+                  botDatabase.stateDir === null ||
+                  botDatabase.dbPath === null
+                ) {
+                  return yield* new BotRuntimeError({
+                    message: "Bot persistence is disabled on this server.",
+                  });
+                }
+                return yield* botBackup.createBackup({
+                  sourceDbPath: botDatabase.dbPath,
+                  blobDir: `${botDatabase.stateDir}/${BotRuntimeLayer.BOT_HOME_BLOBS_DIRNAME}`,
+                  backupDir: input.outputDir,
+                });
+              }),
+            ),
+          [WS_METHODS.botBackupVerify]: (input) => botRead(botBackup.verifyBackup(input.backupDir)),
+          [WS_METHODS.botImportPlan]: (input) => botRead(botImport.planImport(input.sourceDir)),
+          [WS_METHODS.botImportApply]: (input) =>
+            botWrite(
+              Effect.gen(function* () {
+                const plan = yield* botImport.planImport(input.sourceDir);
+                const dryRun = input.dryRun === true;
+                const botId = input.botId ?? "";
+                if (botId.length === 0) {
+                  if (dryRun) {
+                    return {
+                      botId: "",
+                      applied: [],
+                      skipped: plan.items.map((item) => ({
+                        id: item.id,
+                        kind: item.kind,
+                        reason: "not_selected" as const,
+                      })),
+                      warnings: [...plan.warnings],
+                    };
+                  }
+                  return yield* new BotValidationError({
+                    field: "botId",
+                    message: "botId is required when applying an import.",
+                  });
+                }
+                const result = yield* botImport.applyImportPlan(plan, {
+                  botId,
+                  selectedIds: dryRun ? [] : plan.items.map((item) => item.id),
+                  botRepo: botRepository,
+                });
+                return {
+                  botId: result.botId,
+                  applied: result.applied.map((item) => ({
+                    id: item.id,
+                    kind: item.kind,
+                    status: item.status,
+                    ...(item.targetPath === undefined ? {} : { targetPath: item.targetPath }),
+                    ...(item.automationId === undefined ? {} : { automationId: item.automationId }),
+                    ...(item.timeZone === undefined ? {} : { timeZone: item.timeZone }),
+                  })),
+                  skipped: result.skipped.map((item) => ({
+                    id: item.id,
+                    kind: item.kind,
+                    reason: item.reason,
+                    ...(item.detail === undefined ? {} : { detail: item.detail }),
+                  })),
+                  warnings: [...result.warnings],
+                };
+              }),
+            ),
         });
 
         const handlers = RemainingWsRpcGroup.of({
@@ -4014,258 +4582,6 @@ const layerWsRpc = (
           [WS_METHODS.homeWidgetsDelete]: (input) =>
             Effect.annotateCurrentSpan({ "home_widget.id": input.id }).pipe(
               Effect.andThen(homeWidgets.delete(input.id)),
-            ),
-          [WS_METHODS.botList]: () =>
-            botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
-          [WS_METHODS.botGet]: (input) =>
-            botRead(
-              Effect.all([botRepository.getBot(input.botId), bots.openOrGetHomeChat(input.botId)]),
-            ).pipe(Effect.map(([bot, homeChat]) => ({ bot, homeChat }))),
-          [WS_METHODS.botCreate]: (input) =>
-            botWrite(
-              input.templateId === undefined
-                ? bots.createBotBlank({
-                    name: input.name ?? "New bot",
-                    ...(input.clientRequestId === undefined
-                      ? {}
-                      : { clientRequestId: input.clientRequestId }),
-                    ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                    ...(input.defaultMachine === undefined
-                      ? {}
-                      : { defaultMachine: input.defaultMachine }),
-                    ...(input.projectIds === undefined
-                      ? {}
-                      : {
-                          projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                        }),
-                  })
-                : bots.createBotFromTemplate({
-                    templateId: input.templateId,
-                    ...(input.name === undefined ? {} : { name: input.name }),
-                    ...(input.clientRequestId === undefined
-                      ? {}
-                      : { clientRequestId: input.clientRequestId }),
-                    ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                    ...(input.defaultMachine === undefined
-                      ? {}
-                      : { defaultMachine: input.defaultMachine }),
-                    ...(input.projectIds === undefined
-                      ? {}
-                      : {
-                          projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                        }),
-                  }),
-            ).pipe(
-              Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
-            ),
-          [WS_METHODS.botUpdate]: (input) =>
-            botWrite(
-              botRepository.updateBot({
-                botId: input.botId,
-                ...(input.name === undefined ? {} : { name: input.name }),
-                ...(input.status === undefined ? {} : { status: input.status }),
-                ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                ...(input.defaultMachine === undefined
-                  ? {}
-                  : { defaultMachine: input.defaultMachine }),
-                ...(input.projectIds === undefined
-                  ? {}
-                  : {
-                      projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                    }),
-              }),
-            ).pipe(Effect.map((bot) => ({ bot }))),
-          [WS_METHODS.botDelete]: (input) =>
-            botWrite(botRepository.deleteBot(input.botId)).pipe(
-              Effect.map((deleted) => ({ botId: input.botId, deleted })),
-            ),
-          [WS_METHODS.botCopy]: (input) =>
-            botWrite(
-              bots.copyBot({
-                sourceBotId: input.sourceBotId,
-                name: input.name,
-                includeMemory: input.includeMemory,
-                ...(input.clientRequestId === undefined
-                  ? {}
-                  : { clientRequestId: input.clientRequestId }),
-              }),
-            ).pipe(
-              Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
-            ),
-          [WS_METHODS.botTemplatesList]: () =>
-            botRead(bots.listTemplates()).pipe(
-              Effect.map((templates) => ({
-                templates: templates.map((template) => ({
-                  id: template.id,
-                  category: template.category,
-                  name: template.name,
-                  line: template.line,
-                  mascot: template.mascot,
-                  skills: [...template.skills],
-                  connectors: [...template.connectors],
-                  scheduleCount: template.schedules.length,
-                })),
-              })),
-            ),
-          [WS_METHODS.botHomeChatOpen]: (input) =>
-            botWrite(bots.openOrGetHomeChat(input.botId)).pipe(Effect.map((chat) => ({ chat }))),
-          [WS_METHODS.botHomeChatReset]: (input) =>
-            botWrite(
-              bots.resetHomeChat(
-                input.botId,
-                input.chatId === undefined ? {} : { chatId: input.chatId },
-              ),
-            ).pipe(
-              Effect.map(({ archivedChat, homeChat }) => ({
-                chat: homeChat,
-                archivedChatId: archivedChat === null ? null : archivedChat.chatId,
-              })),
-            ),
-          [WS_METHODS.botSideChatOpen]: (input) =>
-            botWrite(bots.openSideChat(input.botId, input.title)).pipe(
-              Effect.map((chat) => ({ chat })),
-            ),
-          [WS_METHODS.botSideChatClose]: (input) =>
-            botWrite(
-              bots.closeSideChat({
-                botId: input.botId,
-                chatId: input.chatId,
-                ...(input.reason === undefined ? {} : { reason: input.reason }),
-              }),
-            ).pipe(
-              Effect.map(({ chat, handover }) => ({
-                chat,
-                handedOver: handover.ok && handover.handedOver,
-              })),
-            ),
-          [WS_METHODS.botHomeFileRead]: (input) =>
-            botRead(bots.readHomeFile(input.botId, input.path)),
-          [WS_METHODS.botHomeFileWrite]: (input) =>
-            botWrite(
-              bots.writeHomeFile({
-                botId: input.botId,
-                path: input.path,
-                content: input.content,
-                ...(input.baseVersion === undefined ? {} : { baseVersion: input.baseVersion }),
-                ...(input.clientRequestId === undefined
-                  ? {}
-                  : { clientRequestId: input.clientRequestId }),
-              }),
-            ),
-          [WS_METHODS.botMemoryRevisionsList]: (input) =>
-            botRead(
-              bots.listMemoryRevisions(
-                input.botId,
-                input.path === undefined ? {} : { path: input.path },
-              ),
-            ).pipe(Effect.map((revisions) => ({ revisions }))),
-          [WS_METHODS.botMemoryRevisionUndo]: (input) =>
-            botWrite(
-              bots.undoMemoryRevision({
-                botId: input.botId,
-                revision: input.revision,
-                ...(input.clientRequestId === undefined
-                  ? {}
-                  : { clientRequestId: input.clientRequestId }),
-              }),
-            ),
-          [WS_METHODS.botItemList]: (input) =>
-            botRead(
-              bots.listItems(
-                input.botId,
-                input.status === undefined ? {} : { status: input.status },
-              ),
-            ).pipe(Effect.map((items) => ({ items }))),
-          [WS_METHODS.botItemCreate]: (input) =>
-            botWrite(
-              bots.createItem({
-                botId: input.botId,
-                title: input.title,
-                ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
-                ...(input.description === undefined ? {} : { description: input.description }),
-                ...(input.doneMeans === undefined ? {} : { doneMeans: input.doneMeans }),
-                ...(input.status === undefined ? {} : { status: input.status }),
-                ...(input.clientRequestId === undefined
-                  ? {}
-                  : { clientRequestId: input.clientRequestId }),
-              }),
-            ).pipe(Effect.map((item) => ({ item }))),
-          [WS_METHODS.botItemUpdate]: (input) =>
-            botWrite(
-              bots.updateItem({
-                itemId: input.itemId,
-                ...(input.expectedVersion === undefined
-                  ? {}
-                  : { expectedVersion: input.expectedVersion }),
-                ...(input.title === undefined ? {} : { title: input.title }),
-                ...(input.description === undefined ? {} : { description: input.description }),
-                ...(input.status === undefined ? {} : { status: input.status }),
-                ...(input.closeNote === undefined ? {} : { closeNote: input.closeNote }),
-              }),
-            ).pipe(Effect.map((item) => ({ item }))),
-          [WS_METHODS.botItemCommentAdd]: (input) =>
-            botWrite(
-              bots.addItemComment({
-                itemId: input.itemId,
-                authorKind: input.authorKind,
-                body: input.body,
-                ...(input.authorId === undefined ? {} : { authorId: input.authorId }),
-                ...(input.clientRequestId === undefined
-                  ? {}
-                  : { clientRequestId: input.clientRequestId }),
-              }),
-            ).pipe(Effect.map((comment) => ({ comment }))),
-          [WS_METHODS.botWaitUpsert]: (input) =>
-            botWrite(
-              bots.upsertWait({
-                botId: input.botId,
-                reason: input.reason,
-                ...(input.waitId === undefined ? {} : { waitId: input.waitId }),
-                ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
-                ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
-                ...(input.kind === undefined ? {} : { kind: input.kind }),
-                ...(input.dueAt === undefined ? {} : { dueAt: input.dueAt }),
-              }),
-            ).pipe(Effect.map((wait) => ({ wait }))),
-          [WS_METHODS.botWaitResolve]: (input) =>
-            botWrite(
-              bots.resolveWait({
-                waitId: input.waitId,
-                ...(input.status === undefined ? {} : { status: input.status }),
-                ...(input.resolution === undefined ? {} : { resolution: input.resolution }),
-              }),
-            ).pipe(Effect.map((wait) => ({ wait }))),
-          [WS_METHODS.botNowGet]: (input) =>
-            botRead(bots.getBotNow(input.botId)).pipe(
-              Effect.map((now) => ({
-                needsYou: now.needsYou,
-                working: now.working,
-                needs: now.needs.map((need) => ({
-                  kind: need.kind,
-                  key: need.key,
-                  title: "title" in need && need.title !== undefined ? need.title : null,
-                  chatId: "chatId" in need && need.chatId !== undefined ? need.chatId : null,
-                })),
-                passiveWaits: now.passiveWaits.map((wait) => ({
-                  key: wait.key,
-                  label: wait.label,
-                  chatId: wait.chatId ?? null,
-                })),
-              })),
-            ),
-          [WS_METHODS.botThreadControlGet]: (input) =>
-            botRead(threadControl.getState(input.environmentId, input.threadId)),
-          [WS_METHODS.botThreadControlTakeOver]: (input) =>
-            botWrite(threadControl.takeOverByUser(input.environmentId, input.threadId)),
-          [WS_METHODS.botThreadControlHandBack]: (input) =>
-            botWrite(
-              threadControl.handBackToBot(
-                input.environmentId,
-                input.threadId,
-                input.botId,
-                input.bindingId,
-                input.expectedVersion,
-              ),
             ),
           [WS_METHODS.scheduledTasksDelete]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
@@ -5323,8 +5639,11 @@ const layerWsRpc = (
         const otherHandlers: Pick<typeof handlers, Exclude<RemainingWsRpc, SplitWsRpc>["_tag"]> =
           handlers;
         return Context.merge(
-          yield* SplitWsRpcGroup.toHandlers(splitHandlers),
-          yield* OtherWsRpcGroup.toHandlers(otherHandlers),
+          yield* BotOnlyWsRpcGroup.toHandlers(botHandlers),
+          Context.merge(
+            yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+            yield* OtherWsRpcGroup.toHandlers(otherHandlers),
+          ),
         );
       }),
     ),

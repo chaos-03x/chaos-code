@@ -538,7 +538,14 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
-import { BotCreateInput, BotRpcError, BotUpdateInput } from "./bots.ts";
+import {
+  BotChatKind,
+  BotChatStatus,
+  BotConnectorPlatform,
+  BotCreateInput,
+  BotRpcError,
+  BotUpdateInput,
+} from "./bots.ts";
 import { BotId, BotMemoryPath } from "./botMcp.ts";
 
 export const WS_METHODS = {
@@ -748,6 +755,32 @@ export const WS_METHODS = {
   botThreadControlGet: "bots.threadControl.get",
   botThreadControlTakeOver: "bots.threadControl.takeOver",
   botThreadControlHandBack: "bots.threadControl.handBack",
+  botChatsList: "bots.chats.list",
+  botItemCommentsList: "bots.items.comments.list",
+  botWaitsList: "bots.waits.list",
+  botWorkersList: "bots.workers.list",
+  botHandoffThread: "bots.handoff.thread",
+  botAutomationsList: "bots.automations.list",
+  botAutomationsUpsert: "bots.automations.upsert",
+  botAutomationsPause: "bots.automations.pause",
+  botAutomationsResume: "bots.automations.resume",
+  botAutomationsRunNow: "bots.automations.runNow",
+  botConnectorsList: "bots.connectors.list",
+  botConnectorsConnect: "bots.connectors.connect",
+  botConnectorsDisconnect: "bots.connectors.disconnect",
+  botGroupsList: "bots.groups.list",
+  botGroupsCreate: "bots.groups.create",
+  botGroupsThreadNew: "bots.groups.thread.new",
+  botGroupsMessageSend: "bots.groups.message.send",
+  botGroupsRunStop: "bots.groups.run.stop",
+  botSwitchStatus: "bots.switch.status",
+  botSwitchPreflight: "bots.switch.preflight",
+  botSwitchInitiate: "bots.switch.initiate",
+  botSwitchCommit: "bots.switch.commit",
+  botBackupCreate: "bots.backup.create",
+  botBackupVerify: "bots.backup.verify",
+  botImportPlan: "bots.import.plan",
+  botImportApply: "bots.import.apply",
   scheduledTasksUpsert: "scheduledTasks.upsert",
   scheduledTasksSetEnabled: "scheduledTasks.setEnabled",
   scheduledTasksDelete: "scheduledTasks.delete",
@@ -3246,6 +3279,604 @@ const WsBotThreadControlHandBackRpc = Rpc.make(WS_METHODS.botThreadControlHandBa
   error: BotRpcFailure,
 });
 
+const BotWorkerView = Schema.Struct({
+  workerId: TrimmedNonEmptyString,
+  idempotencyKey: TrimmedNonEmptyString,
+  botId: BotId,
+  itemId: TrimmedNonEmptyString,
+  chatId: TrimmedNonEmptyString,
+  workerEnvironmentId: EnvironmentId,
+  workerThreadId: ThreadId,
+  commandId: TrimmedNonEmptyString,
+  commandType: TrimmedNonEmptyString,
+  bindingId: TrimmedNonEmptyString,
+  outboxActionId: TrimmedNonEmptyString,
+  botEpoch: NonNegativeInt,
+  controlVersion: NonNegativeInt,
+  payload: Schema.Unknown,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  control: BotThreadControlView,
+});
+
+const BotHandoffResultView = Schema.Struct({
+  handoffId: TrimmedNonEmptyString,
+  botId: BotId,
+  chatId: TrimmedNonEmptyString,
+  itemId: Schema.NullOr(TrimmedNonEmptyString),
+  bindingId: TrimmedNonEmptyString,
+  replayed: Schema.Boolean,
+});
+
+const BotAutomationStatusView = Schema.Literals(["active", "paused", "archived"]);
+
+const BotAutomationView = Schema.Struct({
+  automationId: TrimmedNonEmptyString,
+  botId: BotId,
+  chatId: Schema.NullOr(Schema.String),
+  kind: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  description: Schema.NullOr(Schema.String),
+  schedule: Schema.NullOr(Schema.String),
+  timeZone: TrimmedNonEmptyString,
+  enabled: Schema.Boolean,
+  status: BotAutomationStatusView,
+  eventSource: Schema.NullOr(Schema.String),
+  eventName: Schema.NullOr(Schema.String),
+  config: Schema.Record(Schema.String, Schema.Unknown),
+  nextRunAt: Schema.NullOr(IsoDateTime),
+  lastRunAt: Schema.NullOr(IsoDateTime),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+const BotAutomationRunStatusView = Schema.Literals([
+  "pending",
+  "dispatching",
+  "dispatched",
+  "completed",
+  "skipped_precheck",
+  "skipped_missed",
+  "skipped_unavailable",
+  "skipped_needs_interactive_auth",
+  "skipped_expired",
+  "skipped_closed",
+  "skipped_declined",
+  "skipped_duplicate",
+  "skipped_quota",
+  "skipped_sleep",
+  "coalesced",
+  "dispatch_failed",
+  "cancelled",
+  "frozen_unknown",
+]);
+
+const BotAutomationRunView = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  automationId: TrimmedNonEmptyString,
+  botId: BotId,
+  trigger: Schema.Literals(["scheduled", "manual", "event", "wait", "look-around", "tidy-up"]),
+  dedupeKey: Schema.String,
+  status: BotAutomationRunStatusView,
+  scheduledFor: Schema.NullOr(IsoDateTime),
+  executionChatId: Schema.NullOr(Schema.String),
+  deliveryChatId: Schema.NullOr(Schema.String),
+  targetDestination: Schema.NullOr(Schema.Literals(["chat", "home"])),
+  wakeBot: Schema.Boolean,
+  modelWoken: Schema.Boolean,
+  deliveryStatus: Schema.Literals(["not_applicable", "pending", "delivered", "noted", "failed"]),
+  itemId: Schema.NullOr(Schema.String),
+  context: Schema.Record(Schema.String, Schema.Unknown),
+  eventSource: Schema.NullOr(Schema.String),
+  eventId: Schema.NullOr(Schema.String),
+  prKey: Schema.NullOr(Schema.String),
+  headSha: Schema.NullOr(Schema.String),
+  eventKind: Schema.NullOr(Schema.String),
+  errorCode: Schema.NullOr(Schema.String),
+  errorMessage: Schema.NullOr(Schema.String),
+  resultNote: Schema.NullOr(Schema.String),
+  epoch: NonNegativeInt,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  startedAt: Schema.NullOr(IsoDateTime),
+  dispatchedAt: Schema.NullOr(IsoDateTime),
+  finishedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotConnectorAccountStatusView = Schema.Literals(["paired", "revoked", "error"]);
+
+const BotConnectorAccountView = Schema.Struct({
+  accountId: TrimmedNonEmptyString,
+  botId: BotId,
+  platform: BotConnectorPlatform,
+  externalAccountId: TrimmedNonEmptyString,
+  displayName: Schema.NullOr(Schema.String),
+  status: BotConnectorAccountStatusView,
+  config: Schema.Record(Schema.String, Schema.Unknown),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  revokedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotGroupReplyModeView = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("mentions") }),
+  Schema.Struct({ kind: Schema.Literal("all") }),
+  Schema.Struct({ kind: Schema.Literal("bot"), botId: TrimmedNonEmptyString }),
+]);
+
+const BotGroupView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  replyMode: BotGroupReplyModeView,
+  scope: Schema.Literal("group_room"),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+const BotGroupThreadView = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  id: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+const BotGroupMessageView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  groupId: TrimmedNonEmptyString,
+  threadId: Schema.NullOr(Schema.String),
+  sequence: NonNegativeInt,
+  senderKind: Schema.Literals(["user", "bot"]),
+  senderBotId: Schema.NullOr(Schema.String),
+  text: Schema.String,
+  scope: Schema.Literal("group_room"),
+  mentions: Schema.Array(Schema.String),
+  mentionedAll: Schema.Boolean,
+  targets: Schema.Array(Schema.String),
+  loopStopped: Schema.Boolean,
+  hopDepth: NonNegativeInt,
+  nextHopDepth: NonNegativeInt,
+  turnGeneration: NonNegativeInt,
+  clientRequestId: Schema.String,
+  createdAt: IsoDateTime,
+});
+
+const BotGroupRouteView = Schema.Struct({
+  message: BotGroupMessageView,
+  replayed: Schema.Boolean,
+  targets: Schema.Array(Schema.String),
+  hopDepth: NonNegativeInt,
+  nextHopDepth: NonNegativeInt,
+  loopStopped: Schema.Boolean,
+  turnGeneration: NonNegativeInt,
+});
+
+const BotGroupRunStopView = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  threadId: Schema.NullOr(Schema.String),
+  turnGeneration: NonNegativeInt,
+  cancelledTurns: NonNegativeInt,
+});
+
+const BotCoordinatorStateView = Schema.Struct({
+  botId: BotId,
+  activeMachineId: TrimmedNonEmptyString,
+  activeEpoch: PositiveInt,
+  status: Schema.Literals(["active", "paused_switching", "recovering"]),
+  pendingSwitchId: Schema.NullOr(Schema.String),
+  updatedAt: IsoDateTime,
+});
+
+const BotInflightActionView = Schema.Struct({
+  actionId: TrimmedNonEmptyString,
+  botId: BotId,
+  machineId: TrimmedNonEmptyString,
+  epoch: PositiveInt,
+  description: Schema.String,
+  outcome: Schema.String,
+  recordedAt: IsoDateTime,
+});
+
+const BotCoordinatorSwitchView = Schema.Struct({
+  switchId: TrimmedNonEmptyString,
+  botId: BotId,
+  fromMachineId: TrimmedNonEmptyString,
+  toMachineId: TrimmedNonEmptyString,
+  expectedEpoch: PositiveInt,
+  newEpoch: Schema.NullOr(PositiveInt),
+  sourceOffline: Schema.Boolean,
+  status: Schema.Literals(["initiated", "committed", "ready", "failed"]),
+  inFlightActions: Schema.Array(BotInflightActionView),
+  snapshotDigest: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+const BotPreflightReportView = Schema.Struct({
+  ok: Schema.Boolean,
+  botId: BotId,
+  targetMachineId: TrimmedNonEmptyString,
+  requiredTools: Schema.Array(Schema.String),
+  checkedAt: IsoDateTime,
+});
+
+const BotBackupManifestView = Schema.Struct({
+  format: Schema.Literal("t3-bot-backup"),
+  manifestVersion: NonNegativeInt,
+  createdAt: IsoDateTime,
+  db: Schema.Struct({
+    path: Schema.String,
+    sha256: TrimmedNonEmptyString,
+    bytes: NonNegativeInt,
+    schemaVersion: NonNegativeInt,
+  }),
+  blobs: Schema.Array(
+    Schema.Struct({
+      sha256: TrimmedNonEmptyString,
+      bytes: NonNegativeInt,
+    }),
+  ),
+  manifestDigest: TrimmedNonEmptyString,
+});
+
+const BotBackupVerificationView = Schema.Struct({
+  backupDir: Schema.String,
+  manifest: BotBackupManifestView,
+  dbPath: Schema.String,
+});
+
+const BotImportFileItemView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["soul", "memory", "memory_topic", "skill"]),
+  group: Schema.Literal("comes_over"),
+  sourcePath: Schema.String,
+  targetPath: Schema.String,
+  sha256: TrimmedNonEmptyString,
+  bytes: NonNegativeInt,
+  content: Schema.String,
+});
+
+const BotImportScheduleItemView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literal("schedule"),
+  group: Schema.Literal("comes_over"),
+  sourcePath: Schema.String,
+  name: TrimmedNonEmptyString,
+  description: Schema.NullOr(Schema.String),
+  schedule: Schema.String,
+  timeZone: Schema.String,
+  enabled: Schema.Literal(false),
+  sha256: TrimmedNonEmptyString,
+  bytes: NonNegativeInt,
+});
+
+const BotImportExcludedView = Schema.Struct({
+  path: Schema.String,
+  category: Schema.Literals(["chat_history", "model_config", "secret", "unsupported"]),
+  reason: Schema.String,
+});
+
+const BotImportPlanView = Schema.Struct({
+  sourceDir: Schema.String,
+  scannedAt: IsoDateTime,
+  items: Schema.Array(Schema.Union([BotImportFileItemView, BotImportScheduleItemView])),
+  excluded: Schema.Array(BotImportExcludedView),
+  warnings: Schema.Array(Schema.String),
+});
+
+const BotImportAppliedView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["soul", "memory", "memory_topic", "skill", "schedule"]),
+  status: Schema.Literals(["imported", "updated"]),
+  targetPath: Schema.optionalKey(Schema.String),
+  automationId: Schema.optionalKey(Schema.String),
+  timeZone: Schema.optionalKey(Schema.String),
+});
+
+const BotImportSkippedView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["soul", "memory", "memory_topic", "skill", "schedule"]),
+  reason: Schema.Literals([
+    "not_selected",
+    "already_imported",
+    "already_present",
+    "user_edited",
+    "invalid_schedule",
+  ]),
+  detail: Schema.optionalKey(Schema.String),
+});
+
+const BotImportApplyResultView = Schema.Struct({
+  botId: Schema.String,
+  applied: Schema.Array(BotImportAppliedView),
+  skipped: Schema.Array(BotImportSkippedView),
+  warnings: Schema.Array(Schema.String),
+});
+
+const BotChatsListInput = Schema.Struct({
+  botId: BotId,
+  kind: Schema.optionalKey(BotChatKind),
+  status: Schema.optionalKey(BotChatStatus),
+});
+
+const BotItemCommentsListInput = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+});
+
+const BotWaitsListInput = Schema.Struct({
+  botId: Schema.optionalKey(BotId),
+  itemId: Schema.optionalKey(TrimmedNonEmptyString),
+  kind: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotWorkersListInput = Schema.Struct({
+  botId: Schema.optionalKey(BotId),
+  status: Schema.optionalKey(TrimmedNonEmptyString),
+  targetEnvironmentId: Schema.optionalKey(EnvironmentId),
+});
+
+const BotHandoffThreadInput = Schema.Struct({
+  clientRequestId: TrimmedNonEmptyString,
+  botId: BotId,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  goal: Schema.optionalKey(Schema.String),
+  targetChatId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+});
+
+const BotAutomationsListInput = Schema.Struct({
+  botId: BotId,
+  status: Schema.optionalKey(BotAutomationStatusView),
+});
+
+const BotAutomationUpsertInput = Schema.Struct({
+  botId: BotId,
+  automationId: Schema.optionalKey(TrimmedNonEmptyString),
+  title: TrimmedNonEmptyString,
+  prompt: Schema.String,
+  schedule: Schema.String,
+  timeZone: TrimmedNonEmptyString,
+  deliveryTarget: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(BotAutomationStatusView),
+});
+
+const BotAutomationIdInput = Schema.Struct({
+  automationId: TrimmedNonEmptyString,
+});
+
+const BotConnectorsListInput = Schema.Struct({
+  botId: Schema.optionalKey(BotId),
+  platform: Schema.optionalKey(BotConnectorPlatform),
+});
+
+const BotConnectorsConnectInput = Schema.Struct({
+  botId: BotId,
+  platform: BotConnectorPlatform,
+  accountId: TrimmedNonEmptyString,
+  displayName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  pairingCode: Schema.optionalKey(Schema.String),
+  allowedSenderIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+});
+
+const BotConnectorsDisconnectInput = Schema.Struct({
+  platform: BotConnectorPlatform,
+  accountId: TrimmedNonEmptyString,
+});
+
+const BotGroupsCreateInput = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  memberBotIds: Schema.Array(TrimmedNonEmptyString),
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  maxBotHopDepth: Schema.optionalKey(NonNegativeInt),
+});
+
+const BotGroupsThreadNewInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  title: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotGroupsMessageSendInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  threadId: TrimmedNonEmptyString,
+  senderKind: Schema.Literals(["user", "bot"]),
+  senderId: TrimmedNonEmptyString,
+  text: Schema.String,
+});
+
+const BotGroupsRunStopInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  threadId: TrimmedNonEmptyString,
+});
+
+const BotSwitchPreflightInput = Schema.Struct({
+  botId: BotId,
+  targetEnvironmentId: EnvironmentId,
+});
+
+const BotSwitchInitiateInput = Schema.Struct({
+  botId: BotId,
+  targetEnvironmentId: EnvironmentId,
+  reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const BotSwitchCommitInput = Schema.Struct({
+  switchId: TrimmedNonEmptyString,
+});
+
+const BotBackupCreateInput = Schema.Struct({
+  outputDir: TrimmedNonEmptyString,
+});
+
+const BotBackupVerifyInput = Schema.Struct({
+  backupDir: TrimmedNonEmptyString,
+});
+
+const BotImportPlanInput = Schema.Struct({
+  sourceDir: TrimmedNonEmptyString,
+});
+
+const BotImportApplyInput = Schema.Struct({
+  sourceDir: TrimmedNonEmptyString,
+  botId: Schema.optionalKey(BotId),
+  dryRun: Schema.optionalKey(Schema.Boolean),
+});
+
+const WsBotChatsListRpc = Rpc.make(WS_METHODS.botChatsList, {
+  payload: BotChatsListInput,
+  success: Schema.Struct({ chats: Schema.Array(BotChatView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotItemCommentsListRpc = Rpc.make(WS_METHODS.botItemCommentsList, {
+  payload: BotItemCommentsListInput,
+  success: Schema.Struct({ comments: Schema.Array(BotItemCommentView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotWaitsListRpc = Rpc.make(WS_METHODS.botWaitsList, {
+  payload: BotWaitsListInput,
+  success: Schema.Struct({ waits: Schema.Array(BotWaitView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotWorkersListRpc = Rpc.make(WS_METHODS.botWorkersList, {
+  payload: BotWorkersListInput,
+  success: Schema.Struct({ workers: Schema.Array(BotWorkerView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotHandoffThreadRpc = Rpc.make(WS_METHODS.botHandoffThread, {
+  payload: BotHandoffThreadInput,
+  success: BotHandoffResultView,
+  error: BotRpcFailure,
+});
+
+const WsBotAutomationsListRpc = Rpc.make(WS_METHODS.botAutomationsList, {
+  payload: BotAutomationsListInput,
+  success: Schema.Struct({ automations: Schema.Array(BotAutomationView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotAutomationsUpsertRpc = Rpc.make(WS_METHODS.botAutomationsUpsert, {
+  payload: BotAutomationUpsertInput,
+  success: Schema.Struct({ automation: BotAutomationView }),
+  error: BotRpcFailure,
+});
+
+const WsBotAutomationsPauseRpc = Rpc.make(WS_METHODS.botAutomationsPause, {
+  payload: BotAutomationIdInput,
+  success: Schema.Struct({ automation: BotAutomationView }),
+  error: BotRpcFailure,
+});
+
+const WsBotAutomationsResumeRpc = Rpc.make(WS_METHODS.botAutomationsResume, {
+  payload: BotAutomationIdInput,
+  success: Schema.Struct({ automation: BotAutomationView }),
+  error: BotRpcFailure,
+});
+
+const WsBotAutomationsRunNowRpc = Rpc.make(WS_METHODS.botAutomationsRunNow, {
+  payload: BotAutomationIdInput,
+  success: Schema.Struct({ run: BotAutomationRunView }),
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsListRpc = Rpc.make(WS_METHODS.botConnectorsList, {
+  payload: BotConnectorsListInput,
+  success: Schema.Struct({ accounts: Schema.Array(BotConnectorAccountView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsConnectRpc = Rpc.make(WS_METHODS.botConnectorsConnect, {
+  payload: BotConnectorsConnectInput,
+  success: Schema.Struct({ account: BotConnectorAccountView }),
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsDisconnectRpc = Rpc.make(WS_METHODS.botConnectorsDisconnect, {
+  payload: BotConnectorsDisconnectInput,
+  success: Schema.Struct({ account: BotConnectorAccountView }),
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsListRpc = Rpc.make(WS_METHODS.botGroupsList, {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({ groups: Schema.Array(BotGroupView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsCreateRpc = Rpc.make(WS_METHODS.botGroupsCreate, {
+  payload: BotGroupsCreateInput,
+  success: Schema.Struct({ group: BotGroupView }),
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsThreadNewRpc = Rpc.make(WS_METHODS.botGroupsThreadNew, {
+  payload: BotGroupsThreadNewInput,
+  success: Schema.Struct({ thread: BotGroupThreadView }),
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsMessageSendRpc = Rpc.make(WS_METHODS.botGroupsMessageSend, {
+  payload: BotGroupsMessageSendInput,
+  success: BotGroupRouteView,
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsRunStopRpc = Rpc.make(WS_METHODS.botGroupsRunStop, {
+  payload: BotGroupsRunStopInput,
+  success: BotGroupRunStopView,
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchStatusRpc = Rpc.make(WS_METHODS.botSwitchStatus, {
+  payload: BotIdInput,
+  success: Schema.NullOr(BotCoordinatorStateView),
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchPreflightRpc = Rpc.make(WS_METHODS.botSwitchPreflight, {
+  payload: BotSwitchPreflightInput,
+  success: BotPreflightReportView,
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchInitiateRpc = Rpc.make(WS_METHODS.botSwitchInitiate, {
+  payload: BotSwitchInitiateInput,
+  success: BotCoordinatorSwitchView,
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchCommitRpc = Rpc.make(WS_METHODS.botSwitchCommit, {
+  payload: BotSwitchCommitInput,
+  success: BotCoordinatorSwitchView,
+  error: BotRpcFailure,
+});
+
+const WsBotBackupCreateRpc = Rpc.make(WS_METHODS.botBackupCreate, {
+  payload: BotBackupCreateInput,
+  success: BotBackupManifestView,
+  error: BotRpcFailure,
+});
+
+const WsBotBackupVerifyRpc = Rpc.make(WS_METHODS.botBackupVerify, {
+  payload: BotBackupVerifyInput,
+  success: BotBackupVerificationView,
+  error: BotRpcFailure,
+});
+
+const WsBotImportPlanRpc = Rpc.make(WS_METHODS.botImportPlan, {
+  payload: BotImportPlanInput,
+  success: BotImportPlanView,
+  error: BotRpcFailure,
+});
+
+const WsBotImportApplyRpc = Rpc.make(WS_METHODS.botImportApply, {
+  payload: BotImportApplyInput,
+  success: BotImportApplyResultView,
+  error: BotRpcFailure,
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -3277,6 +3908,32 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotThreadControlGetRpc,
   WsBotThreadControlTakeOverRpc,
   WsBotThreadControlHandBackRpc,
+  WsBotChatsListRpc,
+  WsBotItemCommentsListRpc,
+  WsBotWaitsListRpc,
+  WsBotWorkersListRpc,
+  WsBotHandoffThreadRpc,
+  WsBotAutomationsListRpc,
+  WsBotAutomationsUpsertRpc,
+  WsBotAutomationsPauseRpc,
+  WsBotAutomationsResumeRpc,
+  WsBotAutomationsRunNowRpc,
+  WsBotConnectorsListRpc,
+  WsBotConnectorsConnectRpc,
+  WsBotConnectorsDisconnectRpc,
+  WsBotGroupsListRpc,
+  WsBotGroupsCreateRpc,
+  WsBotGroupsThreadNewRpc,
+  WsBotGroupsMessageSendRpc,
+  WsBotGroupsRunStopRpc,
+  WsBotSwitchStatusRpc,
+  WsBotSwitchPreflightRpc,
+  WsBotSwitchInitiateRpc,
+  WsBotSwitchCommitRpc,
+  WsBotBackupCreateRpc,
+  WsBotBackupVerifyRpc,
+  WsBotImportPlanRpc,
+  WsBotImportApplyRpc,
 );
 
 export const WsRpcGroup = RpcGroup.make(

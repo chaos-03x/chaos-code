@@ -33,6 +33,32 @@ export const BOT_WS_METHODS = {
   threadControlGet: "bots.threadControl.get",
   threadControlTakeOver: "bots.threadControl.takeOver",
   threadControlHandBack: "bots.threadControl.handBack",
+  chatsList: "bots.chats.list",
+  itemCommentsList: "bots.items.comments.list",
+  waitsList: "bots.waits.list",
+  workersList: "bots.workers.list",
+  handoffThread: "bots.handoff.thread",
+  automationsList: "bots.automations.list",
+  automationsUpsert: "bots.automations.upsert",
+  automationsPause: "bots.automations.pause",
+  automationsResume: "bots.automations.resume",
+  automationsRunNow: "bots.automations.runNow",
+  connectorsList: "bots.connectors.list",
+  connectorsConnect: "bots.connectors.connect",
+  connectorsDisconnect: "bots.connectors.disconnect",
+  groupsList: "bots.groups.list",
+  groupsCreate: "bots.groups.create",
+  groupsThreadNew: "bots.groups.thread.new",
+  groupsMessageSend: "bots.groups.message.send",
+  groupsRunStop: "bots.groups.run.stop",
+  switchStatus: "bots.switch.status",
+  switchPreflight: "bots.switch.preflight",
+  switchInitiate: "bots.switch.initiate",
+  switchCommit: "bots.switch.commit",
+  backupCreate: "bots.backup.create",
+  backupVerify: "bots.backup.verify",
+  importPlan: "bots.import.plan",
+  importApply: "bots.import.apply",
 } as const;
 
 export type BotWsMethod = (typeof BOT_WS_METHODS)[keyof typeof BOT_WS_METHODS];
@@ -56,6 +82,21 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.waitResolve,
   BOT_WS_METHODS.threadControlTakeOver,
   BOT_WS_METHODS.threadControlHandBack,
+  BOT_WS_METHODS.handoffThread,
+  BOT_WS_METHODS.automationsUpsert,
+  BOT_WS_METHODS.automationsPause,
+  BOT_WS_METHODS.automationsResume,
+  BOT_WS_METHODS.automationsRunNow,
+  BOT_WS_METHODS.connectorsConnect,
+  BOT_WS_METHODS.connectorsDisconnect,
+  BOT_WS_METHODS.groupsCreate,
+  BOT_WS_METHODS.groupsThreadNew,
+  BOT_WS_METHODS.groupsMessageSend,
+  BOT_WS_METHODS.groupsRunStop,
+  BOT_WS_METHODS.switchInitiate,
+  BOT_WS_METHODS.switchCommit,
+  BOT_WS_METHODS.backupCreate,
+  BOT_WS_METHODS.importApply,
 ]);
 
 /**
@@ -76,6 +117,23 @@ export const botQueryKeys = {
   templates: () => [...botQueryKeys.all, "templates"] as const,
   threadControl: (environmentId: string, threadId: string) =>
     [...botQueryKeys.all, "threadControl", environmentId, threadId] as const,
+  chats: (botId: string) => [...botQueryKeys.all, "chats", botId] as const,
+  itemComments: (itemId: string) => [...botQueryKeys.all, "itemComments", itemId] as const,
+  waits: (botId?: string, itemId?: string, kind?: string) =>
+    [...botQueryKeys.all, "waits", botId ?? null, itemId ?? null, kind ?? null] as const,
+  workers: (botId?: string, status?: string, targetEnvironmentId?: string) =>
+    [
+      ...botQueryKeys.all,
+      "workers",
+      botId ?? null,
+      status ?? null,
+      targetEnvironmentId ?? null,
+    ] as const,
+  automations: (botId: string) => [...botQueryKeys.all, "automations", botId] as const,
+  connectors: (botId?: string, platform?: string) =>
+    [...botQueryKeys.all, "connectors", botId ?? null, platform ?? null] as const,
+  groups: () => [...botQueryKeys.all, "groups"] as const,
+  coordinatorSwitch: (botId: string) => [...botQueryKeys.all, "coordinatorSwitch", botId] as const,
 } as const;
 
 export type BotQueryKeys = typeof botQueryKeys;
