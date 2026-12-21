@@ -1,12 +1,12 @@
 import type { BotId, BotSummary, EnvironmentId } from "@t3tools/contracts";
 import { filterBotsByQuery } from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
-import { CircleAlertIcon, InboxIcon, MessagesSquareIcon, SearchIcon } from "lucide-react";
+import { InboxIcon, SearchIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn, randomUUID } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
+import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -61,7 +61,6 @@ export function HandToBotDialog({
   const [requestId, setRequestId] = useState(() => randomUUID());
   const [query, setQuery] = useState("");
   const [selectedBotId, setSelectedBotId] = useState<BotId | null>(null);
-  const [mode, setMode] = useState<"item" | "side_chat">("item");
   const [goal, setGoal] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -71,7 +70,6 @@ export function HandToBotDialog({
       setRequestId(randomUUID());
       setQuery("");
       setSelectedBotId(null);
-      setMode("item");
       setGoal("");
       setSubmitError(null);
     }
@@ -86,7 +84,8 @@ export function HandToBotDialog({
       ? gt`No active thread`
       : `${sourceThread.environmentId} / ${sourceThread.threadId}`;
   const busy = submitting;
-  const canSubmit = !busy && selectedBot !== null && environmentId !== null;
+  const canSubmit =
+    !busy && selectedBot !== null && environmentId !== null && sourceThread !== null;
   const machineItems = machines.map((machine) => ({
     value: machine.environmentId,
     label: machine.label,
@@ -99,7 +98,6 @@ export function HandToBotDialog({
     setSubmitError(null);
     const result = await onSubmit({
       botId: selectedBot.id,
-      mode,
       goal: goal.trim(),
       sourceThread,
       sourceThreadTitle,
@@ -134,8 +132,8 @@ export function HandToBotDialog({
             </DialogTitle>
             <DialogDescription>
               <T>
-                Ask a Bot to follow up on this thread. Choose whether the request becomes an inbox
-                item or opens a side chat.
+                Transfer this thread to a Bot with Thread Control handoff. Add a goal to create an
+                inbox item for the Bot to pick up.
               </T>
             </DialogDescription>
           </DialogHeader>
@@ -146,19 +144,15 @@ export function HandToBotDialog({
               </Alert>
             ) : null}
 
-            <Alert variant="warning" size="compact" data-testid="handoff-rpc-warning">
-              <CircleAlertIcon />
-              <AlertTitle>
-                <T>Thread control handoff is not connected yet</T>
-              </AlertTitle>
-              <AlertDescription>
+            <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
+              <InboxIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <span className="text-muted-foreground">
                 <T>
-                  The current WS RPCs can add a Bot item or open a side chat, but they do not expose
-                  the handoff that transfers Thread Control. This request records the source thread
-                  for follow-up without taking over the thread.
+                  Handoff transfers Thread Control to the Bot idempotently. Add a goal to create an
+                  inbox item.
                 </T>
-              </AlertDescription>
-            </Alert>
+              </span>
+            </div>
 
             <div className="flex flex-col gap-1 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
               <span className="font-medium text-foreground">{sourceLabel}</span>
@@ -266,65 +260,6 @@ export function HandToBotDialog({
                   })}
                 </div>
               )}
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>
-                <T>Delivery</T>
-              </Label>
-              <div
-                role="radiogroup"
-                aria-label={gt`Delivery mode`}
-                className="grid gap-2 sm:grid-cols-2"
-              >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === "item"}
-                  onClick={() => setMode("item")}
-                  className={cn(
-                    "flex min-w-0 items-start gap-2 rounded-lg border p-2.5 text-left transition-colors",
-                    mode === "item"
-                      ? "border-foreground/25 bg-foreground/[0.05]"
-                      : "border-border hover:bg-accent/40",
-                  )}
-                >
-                  <InboxIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-                  <span className="flex min-w-0 flex-col gap-0.5">
-                    <span className="text-sm font-medium">
-                      <T>Add to Bot inbox</T>
-                    </span>
-                    <span className="text-muted-foreground text-xs">
-                      <T>Idempotent item with the source thread reference.</T>
-                    </span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === "side_chat"}
-                  onClick={() => setMode("side_chat")}
-                  className={cn(
-                    "flex min-w-0 items-start gap-2 rounded-lg border p-2.5 text-left transition-colors",
-                    mode === "side_chat"
-                      ? "border-foreground/25 bg-foreground/[0.05]"
-                      : "border-border hover:bg-accent/40",
-                  )}
-                >
-                  <MessagesSquareIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-                  <span className="flex min-w-0 flex-col gap-0.5">
-                    <span className="text-sm font-medium">
-                      <T>Open a side chat</T>
-                    </span>
-                    <span className="text-muted-foreground text-xs">
-                      <T>
-                        Opens a separate Bot chat. The side-chat open RPC has no idempotency key
-                        yet, so a retry can create another chat.
-                      </T>
-                    </span>
-                  </span>
-                </button>
-              </div>
             </div>
 
             <div className="flex flex-col gap-1.5">

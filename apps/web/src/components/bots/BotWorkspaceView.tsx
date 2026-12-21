@@ -1,4 +1,10 @@
-import type { BotId, BotMemoryPath, BotSummary, EnvironmentId } from "@t3tools/contracts";
+import type {
+  BotConnectorPlatform,
+  BotId,
+  BotMemoryPath,
+  BotSummary,
+  EnvironmentId,
+} from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { T } from "gt-react";
 import {
@@ -17,8 +23,10 @@ import {
   PlugIcon,
   RefreshCwIcon,
   SendIcon,
+  ServerIcon,
   Trash2Icon,
   Undo2Icon,
+  UsersIcon,
   WorkflowIcon,
   XIcon,
 } from "lucide-react";
@@ -52,18 +60,23 @@ import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { BotAvatar } from "./BotTopBar";
 import {
+  type BotAutomationView,
   type BotChatView,
+  type BotConnectorAccountView,
+  type BotGroupView,
+  type BotMachineOption,
   type BotsControllerState,
   type BotItemView,
   botItemSummaryStatusToServer,
   createMemoryEditorState,
+  defaultAutomationTimeZone,
   makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
   useBotsController,
   useBotsStore,
 } from "./useBotsController";
 
-type WorkspaceTab = "home" | "items" | "memory" | "extended";
+type WorkspaceTab = "home" | "items" | "memory" | "extended" | "groups" | "machine";
 
 const TABS: ReadonlyArray<{
   readonly id: WorkspaceTab;
@@ -73,6 +86,8 @@ const TABS: ReadonlyArray<{
   { id: "items", icon: InboxIcon },
   { id: "memory", icon: BrainIcon },
   { id: "extended", icon: WorkflowIcon },
+  { id: "groups", icon: UsersIcon },
+  { id: "machine", icon: ServerIcon },
 ];
 
 function workspaceTabLabel(gt: ReturnType<typeof useGT>, tab: WorkspaceTab): string {
@@ -85,6 +100,10 @@ function workspaceTabLabel(gt: ReturnType<typeof useGT>, tab: WorkspaceTab): str
       return gt`Memory & SOUL`;
     case "extended":
       return gt`Automations & connectors`;
+    case "groups":
+      return gt`Groups`;
+    case "machine":
+      return gt`Machine & data`;
   }
 }
 
@@ -597,7 +616,7 @@ export function BotWorkspaceView() {
                       <h2 className="font-medium text-sm">{gt`Side chats`}</h2>
                     </div>
                     <span className="text-muted-foreground text-xs">
-                      {gt`${{ count: controller.sideChats.length }} in this session`}
+                      {gt`${{ count: controller.sideChats.length }} side chats`}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -628,7 +647,7 @@ export function BotWorkspaceView() {
                   </div>
                   {controller.sideChats.length === 0 ? (
                     <p className="text-muted-foreground text-xs">
-                      {gt`No side chats opened in this session. The current WS RPCs do not expose a cross-session side-chat list yet.`}
+                      {gt`No side chats for this Bot yet.`}
                     </p>
                   ) : (
                     <ul className="flex flex-col gap-1.5">
@@ -668,7 +687,7 @@ export function BotWorkspaceView() {
                     </ul>
                   )}
                   <p className="text-muted-foreground text-xs">
-                    {gt`Side chats opened here are tracked for this browser session. Closing one asks the server to hand over its report to the home chat.`}
+                    {gt`Side chats are persisted for this Bot. Closing one hands its report to the home chat.`}
                   </p>
                 </section>
               </div>
@@ -693,38 +712,8 @@ export function BotWorkspaceView() {
 
             {tab === "extended" ? (
               <div className="grid gap-4 md:grid-cols-2">
-                <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-                  <div className="flex items-center gap-2">
-                    <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
-                    <h2 className="font-medium text-sm">{gt`Automations`}</h2>
-                  </div>
-                  <div
-                    data-testid="bot-automations-unavailable"
-                    className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border px-4 py-8 text-center"
-                  >
-                    <ClockIcon aria-hidden className="size-5 text-muted-foreground/70" />
-                    <p className="font-medium text-sm">{gt`Not yet connected on WS RPC`}</p>
-                    <p className="max-w-sm text-muted-foreground text-xs">
-                      {gt`Scheduled runs, event triggers, enable/pause controls and run history will appear here once automation RPCs are wired. No mock schedules are shown.`}
-                    </p>
-                  </div>
-                </section>
-                <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-                  <div className="flex items-center gap-2">
-                    <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
-                    <h2 className="font-medium text-sm">{gt`Connectors`}</h2>
-                  </div>
-                  <div
-                    data-testid="bot-connectors-unavailable"
-                    className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border px-4 py-8 text-center"
-                  >
-                    <PlugIcon aria-hidden className="size-5 text-muted-foreground/70" />
-                    <p className="font-medium text-sm">{gt`Not yet connected on WS RPC`}</p>
-                    <p className="max-w-sm text-muted-foreground text-xs">
-                      {gt`Telegram, Lark and other connector sign-in status will appear here once connector RPCs are wired. No placeholder accounts are shown.`}
-                    </p>
-                  </div>
-                </section>
+                <AutomationsPanel controller={controller} botId={selectedBot.botId} />
+                <ConnectorsPanel controller={controller} botId={selectedBot.botId} />
                 <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4 md:col-span-2">
                   <h2 className="font-medium text-sm">{gt`Bot profile`}</h2>
                   <dl className="grid gap-2 text-xs sm:grid-cols-2">
@@ -747,6 +736,16 @@ export function BotWorkspaceView() {
                   </dl>
                 </section>
               </div>
+            ) : null}
+
+            {tab === "groups" ? <GroupsPanel controller={controller} /> : null}
+
+            {tab === "machine" ? (
+              <MachinePanel
+                controller={controller}
+                botId={selectedBot.botId}
+                machines={bots.machines}
+              />
             ) : null}
           </div>
         </ScrollArea>
@@ -1211,7 +1210,7 @@ export function ItemsPanel({
           </ul>
         )}
         <p className="text-muted-foreground text-2xs">
-          {gt`Comments show what was added in this session; the current WS RPCs expose comment add but not a comment list read.`}
+          {gt`Comments load from persisted item history.`}
         </p>
       </section>
 
@@ -1261,7 +1260,7 @@ export function ItemsPanel({
             </Badge>
           </div>
           <p className="text-muted-foreground text-xs">
-            {gt`Active and resolved waits touched in this session. The WS surface exposes waits.upsert and waits.resolve, but not a full wait history read.`}
+            {gt`Active waits load from persisted Bot waits.`}
           </p>
           <div className="flex flex-wrap items-end gap-2">
             <div className="flex min-w-40 flex-1 flex-col gap-1">
@@ -1309,7 +1308,7 @@ export function ItemsPanel({
             </Button>
           </div>
           {controller.waits.length === 0 ? (
-            <p className="text-muted-foreground text-sm">{gt`No waits recorded in this session.`}</p>
+            <p className="text-muted-foreground text-sm">{gt`No active waits for this Bot.`}</p>
           ) : (
             <ul className="flex flex-col gap-1.5">
               {controller.waits.map((wait) => (
@@ -1747,6 +1746,1293 @@ export function MemoryPanel({
           </AlertDescription>
         </Alert>
       ) : null}
+    </div>
+  );
+}
+
+function automationPromptText(automation: BotAutomationView): string {
+  const prompt = automation.config.prompt;
+  return typeof prompt === "string" ? prompt : "";
+}
+
+function automationDeliveryTarget(automation: BotAutomationView): string {
+  const resultsTo = automation.config.resultsTo;
+  if (resultsTo === "none") return "none";
+  const deliveryChatId = automation.config.deliveryChatId;
+  if (typeof deliveryChatId === "string" && deliveryChatId.length > 0) return deliveryChatId;
+  return resultsTo === "chat" ? "home" : "";
+}
+
+function automationStatusVariant(
+  status: BotAutomationView["status"],
+): "success" | "warning" | "secondary" {
+  if (status === "active") return "success";
+  if (status === "paused") return "warning";
+  return "secondary";
+}
+
+export function AutomationsPanel({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  const gt = useGT();
+  const [title, setTitle] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [schedule, setSchedule] = useState("");
+  const [timeZone, setTimeZone] = useState(defaultAutomationTimeZone);
+  const [deliveryTarget, setDeliveryTarget] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted automations from the environment RPC when the panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadAutomations(botId);
+  }, [botId]);
+
+  const perform = async (key: string, action: () => Promise<void>) => {
+    if (busy !== null) return;
+    setBusy(key);
+    setError(null);
+    try {
+      await action();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const resetForm = () => {
+    setEditingId(null);
+    setTitle("");
+    setPrompt("");
+    setSchedule("");
+    setTimeZone(defaultAutomationTimeZone());
+    setDeliveryTarget("");
+  };
+
+  const startEditing = (automation: BotAutomationView) => {
+    setEditingId(automation.automationId);
+    setTitle(automation.name);
+    setPrompt(automationPromptText(automation));
+    setSchedule(automation.schedule ?? "");
+    setTimeZone(automation.timeZone);
+    setDeliveryTarget(automationDeliveryTarget(automation));
+    setError(null);
+  };
+
+  const submit = () => {
+    const nextTitle = title.trim();
+    const nextPrompt = prompt.trim();
+    const nextSchedule = schedule.trim();
+    const nextTimeZone = timeZone.trim();
+    if (
+      nextTitle.length === 0 ||
+      nextPrompt.length === 0 ||
+      nextSchedule.length === 0 ||
+      nextTimeZone.length === 0
+    ) {
+      return;
+    }
+    void perform("upsert", async () => {
+      const result = await useBotsStore.getState().upsertAutomation(botId, {
+        ...(editingId === null ? {} : { automationId: editingId }),
+        title: nextTitle,
+        prompt: nextPrompt,
+        schedule: nextSchedule,
+        timeZone: nextTimeZone,
+        ...(deliveryTarget.length === 0 ? {} : { deliveryTarget }),
+      });
+      if (!result.ok) {
+        setError(result.error.message);
+        return;
+      }
+      resetForm();
+    });
+  };
+
+  const toggle = (automation: BotAutomationView) => {
+    void perform(`toggle:${automation.automationId}`, async () => {
+      const result = automation.enabled
+        ? await useBotsStore.getState().pauseAutomation(automation.automationId)
+        : await useBotsStore.getState().resumeAutomation(automation.automationId);
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const runNow = (automationId: string) => {
+    void perform(`run:${automationId}`, async () => {
+      const result = await useBotsStore.getState().runAutomationNow(automationId);
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const deliveryItems = [
+    { value: "", label: gt`Default chat` },
+    { value: "home", label: gt`Home chat` },
+    { value: "none", label: gt`No delivery` },
+  ];
+
+  return (
+    <section
+      data-testid="bot-automations-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Automations`}</h2>
+          <Badge size="sm" variant="secondary">
+            {controller.automations.length}
+          </Badge>
+        </div>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt`Refresh automations`}
+          disabled={busy !== null}
+          onClick={() => void useBotsStore.getState().loadAutomations(botId)}
+        >
+          <RefreshCwIcon />
+        </Button>
+      </div>
+
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {controller.automations.length === 0 ? (
+        <p className="text-muted-foreground text-sm">{gt`No automations yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {controller.automations.map((automation) => {
+            const lastRun =
+              controller.automationRuns.find(
+                (run) => run.automationId === automation.automationId,
+              ) ?? null;
+            const promptText = automationPromptText(automation);
+            return (
+              <li
+                key={automation.automationId}
+                data-testid={`bot-automation-${automation.automationId}`}
+                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
+              >
+                <div className="flex flex-wrap items-start gap-2">
+                  <span className="min-w-0 flex-1 truncate font-medium text-sm">
+                    {automation.name}
+                  </span>
+                  <Badge size="sm" variant={automationStatusVariant(automation.status)}>
+                    {automation.status}
+                  </Badge>
+                </div>
+                <span className="truncate text-2xs text-muted-foreground">
+                  {automation.schedule ?? gt`No schedule`} · {automation.timeZone}
+                </span>
+                {promptText.length > 0 ? (
+                  <p className="line-clamp-2 text-muted-foreground text-xs">{promptText}</p>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+                  <span>
+                    {automation.nextRunAt === null
+                      ? gt`No next run`
+                      : gt`Next: ${new Date(automation.nextRunAt).toLocaleString()}`}
+                  </span>
+                  {lastRun !== null ? (
+                    <Badge size="sm" variant="outline">
+                      {lastRun.status}
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onClick={() => toggle(automation)}
+                  >
+                    {automation.enabled ? <PauseIcon /> : <PlayIcon />}
+                    {automation.enabled ? gt`Pause` : gt`Resume`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onClick={() => runNow(automation.automationId)}
+                  >
+                    <PlayIcon />
+                    {gt`Run now`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="ghost-muted"
+                    disabled={busy !== null}
+                    onClick={() => startEditing(automation)}
+                  >
+                    {gt`Edit`}
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
+        <span className="font-medium text-xs">
+          {editingId === null ? gt`New automation` : gt`Edit automation`}
+        </span>
+        <Input
+          value={title}
+          disabled={busy !== null}
+          onChange={(event) => setTitle(event.currentTarget.value)}
+          placeholder={gt`Automation title`}
+          aria-label={gt`Automation title`}
+        />
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Input
+            value={schedule}
+            disabled={busy !== null}
+            onChange={(event) => setSchedule(event.currentTarget.value)}
+            placeholder={gt`Schedule (iCal RRULE)`}
+            aria-label={gt`Automation schedule`}
+          />
+          <Input
+            value={timeZone}
+            disabled={busy !== null}
+            onChange={(event) => setTimeZone(event.currentTarget.value)}
+            placeholder={gt`America/New_York`}
+            aria-label={gt`Automation time zone`}
+          />
+        </div>
+        <Select
+          items={deliveryItems}
+          value={deliveryTarget}
+          onValueChange={(value) => {
+            if (typeof value === "string") setDeliveryTarget(value);
+          }}
+        >
+          <SelectTrigger size="sm" aria-label={gt`Automation delivery`}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectPopup>
+            {deliveryItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+        <Textarea
+          rows={2}
+          value={prompt}
+          disabled={busy !== null}
+          onChange={(event) => setPrompt(event.currentTarget.value)}
+          placeholder={gt`Prompt for the Bot`}
+          aria-label={gt`Automation prompt`}
+        />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={
+              busy !== null ||
+              title.trim().length === 0 ||
+              prompt.trim().length === 0 ||
+              schedule.trim().length === 0 ||
+              timeZone.trim().length === 0
+            }
+            onClick={submit}
+          >
+            {busy === "upsert" ? <Spinner size="xs" /> : <WorkflowIcon />}
+            {editingId === null ? gt`Create automation` : gt`Update automation`}
+          </Button>
+          {editingId !== null ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy !== null}
+              onClick={resetForm}
+            >
+              {gt`Cancel`}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function connectorStatusVariant(
+  status: BotConnectorAccountView["status"],
+): "success" | "secondary" | "error" {
+  if (status === "paired") return "success";
+  if (status === "revoked") return "secondary";
+  return "error";
+}
+
+export function ConnectorsPanel({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  const gt = useGT();
+  const [platform, setPlatform] = useState<BotConnectorPlatform>("telegram");
+  const [accountId, setAccountId] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [pairingCode, setPairingCode] = useState("");
+  const [allowedSenderIds, setAllowedSenderIds] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted connector accounts from the environment RPC when the panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadConnectors(botId);
+  }, [botId]);
+
+  const connect = () => {
+    const nextAccountId = accountId.trim();
+    if (nextAccountId.length === 0 || busy !== null) return;
+    const senderIds = allowedSenderIds
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    setBusy("connect");
+    setError(null);
+    void useBotsStore
+      .getState()
+      .connectConnector(botId, {
+        platform,
+        accountId: nextAccountId,
+        ...(displayName.trim().length === 0 ? {} : { displayName: displayName.trim() }),
+        ...(pairingCode.trim().length === 0 ? {} : { pairingCode: pairingCode.trim() }),
+        ...(senderIds.length === 0 ? {} : { allowedSenderIds: senderIds }),
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setAccountId("");
+        setDisplayName("");
+        setPairingCode("");
+        setAllowedSenderIds("");
+      })
+      .finally(() => setBusy(null));
+  };
+
+  const disconnect = (account: BotConnectorAccountView) => {
+    if (busy !== null) return;
+    setBusy(`disconnect:${account.accountId}`);
+    setError(null);
+    void useBotsStore
+      .getState()
+      .disconnectConnector(account.platform, account.accountId)
+      .then((result) => {
+        if (!result.ok) setError(result.error.message);
+      })
+      .finally(() => setBusy(null));
+  };
+
+  const platformItems = [
+    { value: "telegram", label: gt`Telegram` },
+    { value: "lark", label: gt`Lark` },
+  ];
+
+  return (
+    <section
+      data-testid="bot-connectors-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Connectors`}</h2>
+          <Badge size="sm" variant="secondary">
+            {controller.connectors.length}
+          </Badge>
+        </div>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt`Refresh connectors`}
+          disabled={busy !== null}
+          onClick={() => void useBotsStore.getState().loadConnectors(botId)}
+        >
+          <RefreshCwIcon />
+        </Button>
+      </div>
+
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {controller.connectors.length === 0 ? (
+        <p className="text-muted-foreground text-sm">{gt`No connector accounts yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {controller.connectors.map((account) => (
+            <li
+              key={account.accountId}
+              data-testid={`bot-connector-${account.accountId}`}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+            >
+              <div className="min-w-0 flex-1">
+                <span className="block truncate font-medium">
+                  {account.displayName || account.externalAccountId}
+                </span>
+                <span className="block truncate text-muted-foreground">
+                  {account.platform} · {account.accountId}
+                </span>
+              </div>
+              <Badge size="sm" variant={connectorStatusVariant(account.status)}>
+                {account.status}
+              </Badge>
+              {account.status === "paired" ? (
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => disconnect(account)}
+                >
+                  {gt`Disconnect`}
+                </Button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
+        <span className="font-medium text-xs">{gt`Connect account`}</span>
+        <Select
+          items={platformItems}
+          value={platform}
+          onValueChange={(value) => {
+            if (value === "telegram" || value === "lark") setPlatform(value);
+          }}
+        >
+          <SelectTrigger size="sm" aria-label={gt`Connector platform`}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectPopup>
+            {platformItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+        <Input
+          value={accountId}
+          disabled={busy !== null}
+          onChange={(event) => setAccountId(event.currentTarget.value)}
+          placeholder={gt`Account ID`}
+          aria-label={gt`Connector account ID`}
+        />
+        <Input
+          value={displayName}
+          disabled={busy !== null}
+          onChange={(event) => setDisplayName(event.currentTarget.value)}
+          placeholder={gt`Display name (optional)`}
+          aria-label={gt`Connector display name`}
+        />
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Input
+            value={pairingCode}
+            disabled={busy !== null}
+            onChange={(event) => setPairingCode(event.currentTarget.value)}
+            placeholder={gt`Pairing code (optional)`}
+            aria-label={gt`Connector pairing code`}
+          />
+          <Input
+            value={allowedSenderIds}
+            disabled={busy !== null}
+            onChange={(event) => setAllowedSenderIds(event.currentTarget.value)}
+            placeholder={gt`Allowed sender IDs (comma separated)`}
+            aria-label={gt`Connector allowed sender IDs`}
+          />
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy !== null || accountId.trim().length === 0}
+          onClick={connect}
+        >
+          {busy === "connect" ? <Spinner size="xs" /> : <PlugIcon />}
+          {gt`Connect`}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+export function GroupsPanel({ controller }: { readonly controller: BotsControllerState }) {
+  const gt = useGT();
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [memberBotIds, setMemberBotIds] = useState<ReadonlyArray<string>>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [threadTitle, setThreadTitle] = useState("");
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [senderKind, setSenderKind] = useState<"user" | "bot">("user");
+  const [senderId, setSenderId] = useState("user");
+  const [messageText, setMessageText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted Bot groups from the environment RPC when the panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadGroups();
+  }, []);
+
+  const selectedGroup: BotGroupView | null =
+    selectedGroupId === null
+      ? null
+      : (controller.groups.find((group) => group.id === selectedGroupId) ?? null);
+  const groupThreads = controller.groupThreads.filter(
+    (thread) => thread.groupId === selectedGroupId,
+  );
+
+  const toggleMember = (botId: BotId) => {
+    setMemberBotIds((current) =>
+      current.includes(botId) ? current.filter((id) => id !== botId) : [...current, botId],
+    );
+  };
+
+  const createGroup = () => {
+    const nextName = name.trim();
+    if (nextName.length === 0 || memberBotIds.length === 0 || busy !== null) return;
+    setBusy("group");
+    setError(null);
+    void useBotsStore
+      .getState()
+      .createGroup({
+        name: nextName,
+        memberBotIds,
+        ...(description.trim().length === 0 ? {} : { description: description.trim() }),
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setName("");
+        setDescription("");
+        setMemberBotIds([]);
+        setSelectedGroupId(result.value.id);
+      })
+      .finally(() => setBusy(null));
+  };
+
+  const newThread = () => {
+    if (selectedGroup === null || busy !== null) return;
+    setBusy("thread");
+    setError(null);
+    void useBotsStore
+      .getState()
+      .createGroupThread({
+        groupId: selectedGroup.id,
+        ...(threadTitle.trim().length === 0 ? {} : { title: threadTitle.trim() }),
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setThreadTitle("");
+        setSelectedThreadId(result.value.id);
+      })
+      .finally(() => setBusy(null));
+  };
+
+  const sendMessage = () => {
+    if (selectedGroup === null || selectedThreadId === null || busy !== null) return;
+    const text = messageText.trim();
+    if (text.length === 0) return;
+    setBusy("message");
+    setError(null);
+    void useBotsStore
+      .getState()
+      .sendGroupMessage({
+        groupId: selectedGroup.id,
+        threadId: selectedThreadId,
+        senderKind,
+        senderId: senderId.trim() || "user",
+        text,
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setMessageText("");
+      })
+      .finally(() => setBusy(null));
+  };
+
+  const stopRun = () => {
+    if (selectedGroup === null || selectedThreadId === null || busy !== null) return;
+    setBusy("stop");
+    setError(null);
+    void useBotsStore
+      .getState()
+      .stopGroupRun({ groupId: selectedGroup.id, threadId: selectedThreadId })
+      .then((result) => {
+        if (!result.ok) setError(result.error.message);
+      })
+      .finally(() => setBusy(null));
+  };
+
+  return (
+    <section
+      data-testid="bot-groups-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <UsersIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Groups`}</h2>
+          <Badge size="sm" variant="secondary">
+            {controller.groups.length}
+          </Badge>
+        </div>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt`Refresh groups`}
+          disabled={busy !== null}
+          onClick={() => void useBotsStore.getState().loadGroups()}
+        >
+          <RefreshCwIcon />
+        </Button>
+      </div>
+
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
+        <span className="font-medium text-xs">{gt`New group`}</span>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Input
+            value={name}
+            disabled={busy !== null}
+            onChange={(event) => setName(event.currentTarget.value)}
+            placeholder={gt`Group name`}
+            aria-label={gt`Group name`}
+          />
+          <Input
+            value={description}
+            disabled={busy !== null}
+            onChange={(event) => setDescription(event.currentTarget.value)}
+            placeholder={gt`Description (optional)`}
+            aria-label={gt`Group description`}
+          />
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {controller.shell.bots.map((bot) => {
+            const selected = memberBotIds.includes(bot.id);
+            return (
+              <Button
+                key={bot.id}
+                type="button"
+                size="micro"
+                variant={selected ? "default" : "outline"}
+                disabled={busy !== null}
+                aria-pressed={selected}
+                onClick={() => toggleMember(bot.id)}
+              >
+                {bot.name}
+              </Button>
+            );
+          })}
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy !== null || name.trim().length === 0 || memberBotIds.length === 0}
+          onClick={createGroup}
+        >
+          {gt`Create group`}
+        </Button>
+      </div>
+
+      {controller.groups.length === 0 ? (
+        <p className="text-muted-foreground text-sm">{gt`No groups yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {controller.groups.map((group) => (
+            <li key={group.id}>
+              <button
+                type="button"
+                aria-pressed={selectedGroupId === group.id}
+                onClick={() => {
+                  setSelectedGroupId(group.id);
+                  setSelectedThreadId(null);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs",
+                  selectedGroupId === group.id
+                    ? "border-foreground/25 bg-foreground/[0.05]"
+                    : "border-border/80 hover:bg-accent/40",
+                )}
+              >
+                <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
+                <Badge size="sm" variant="outline">
+                  {group.replyMode.kind}
+                </Badge>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {selectedGroup !== null ? (
+        <div className="flex flex-col gap-3 rounded-lg border border-border/80 p-3">
+          <span className="font-medium text-sm">{selectedGroup.name}</span>
+          <div className="flex flex-wrap gap-2">
+            <Input
+              value={threadTitle}
+              disabled={busy !== null}
+              onChange={(event) => setThreadTitle(event.currentTarget.value)}
+              placeholder={gt`Thread title (optional)`}
+              aria-label={gt`Group thread title`}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy !== null}
+              onClick={newThread}
+            >
+              {gt`New thread`}
+            </Button>
+          </div>
+
+          {groupThreads.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {groupThreads.map((thread) => (
+                <Button
+                  key={thread.id}
+                  type="button"
+                  size="micro"
+                  variant={selectedThreadId === thread.id ? "default" : "outline"}
+                  onClick={() => setSelectedThreadId(thread.id)}
+                >
+                  {thread.title}
+                </Button>
+              ))}
+            </div>
+          ) : (
+            <p className="text-muted-foreground text-xs">{gt`No threads yet.`}</p>
+          )}
+
+          {selectedThreadId !== null ? (
+            <div className="flex flex-col gap-2">
+              <div className="grid gap-2 sm:grid-cols-2">
+                <Select
+                  items={[
+                    { value: "user", label: gt`User` },
+                    { value: "bot", label: gt`Bot` },
+                  ]}
+                  value={senderKind}
+                  onValueChange={(value) => {
+                    if (value === "user" || value === "bot") setSenderKind(value);
+                  }}
+                >
+                  <SelectTrigger size="sm" aria-label={gt`Group sender kind`}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="user">{gt`User`}</SelectItem>
+                    <SelectItem value="bot">{gt`Bot`}</SelectItem>
+                  </SelectPopup>
+                </Select>
+                <Input
+                  value={senderId}
+                  disabled={busy !== null}
+                  onChange={(event) => setSenderId(event.currentTarget.value)}
+                  placeholder={gt`Sender ID`}
+                  aria-label={gt`Group sender ID`}
+                />
+              </div>
+              <Textarea
+                rows={2}
+                value={messageText}
+                disabled={busy !== null}
+                onChange={(event) => setMessageText(event.currentTarget.value)}
+                placeholder={gt`Message text`}
+                aria-label={gt`Group message text`}
+              />
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy !== null || messageText.trim().length === 0}
+                  onClick={sendMessage}
+                >
+                  <SendIcon />
+                  {gt`Send message`}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={stopRun}
+                >
+                  {gt`Stop run`}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {controller.groupRoutes.slice(0, 6).map((route) => (
+            <p
+              key={route.message.id}
+              className="rounded-md border border-border/70 px-2 py-1.5 text-2xs"
+            >
+              <span className="font-medium">{route.message.senderKind}</span>: {route.message.text}
+            </p>
+          ))}
+
+          {controller.groupRunStop !== null &&
+          controller.groupRunStop.groupId === selectedGroup.id ? (
+            <p className="text-muted-foreground text-2xs">
+              {gt`Cancelled turns: ${{ count: controller.groupRunStop.cancelledTurns }}`}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function MachinePanel({
+  controller,
+  botId,
+  machines,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+}) {
+  const gt = useGT();
+  const [targetEnvironmentId, setTargetEnvironmentId] = useState(
+    machines.find((machine) => machine.environmentId !== controller.environmentId)?.environmentId ??
+      machines[0]?.environmentId ??
+      controller.environmentId ??
+      "",
+  );
+  const [reason, setReason] = useState("");
+  const [outputDir, setOutputDir] = useState("");
+  const [backupDir, setBackupDir] = useState("");
+  const [sourceDir, setSourceDir] = useState("");
+  const [importBotId, setImportBotId] = useState<BotId | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected Bot coordinator state from the environment RPC
+  useEffect(() => {
+    void useBotsStore.getState().loadSwitchStatus(botId);
+  }, [botId]);
+
+  const run = (key: string, action: () => Promise<void>) => {
+    if (busy !== null) return;
+    setBusy(key);
+    setError(null);
+    void action().finally(() => setBusy(null));
+  };
+
+  const preflight = () => {
+    if (targetEnvironmentId.length === 0) return;
+    run("preflight", async () => {
+      const result = await useBotsStore.getState().runSwitchPreflight({
+        botId,
+        targetEnvironmentId: targetEnvironmentId as EnvironmentId,
+      });
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const initiate = () => {
+    if (targetEnvironmentId.length === 0) return;
+    run("initiate", async () => {
+      const result = await useBotsStore.getState().initiateSwitch({
+        botId,
+        targetEnvironmentId: targetEnvironmentId as EnvironmentId,
+        ...(reason.trim().length === 0 ? {} : { reason: reason.trim() }),
+      });
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const commit = (switchId: string) => {
+    run("commit", async () => {
+      const result = await useBotsStore.getState().commitSwitch(switchId);
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const createBackup = () => {
+    if (outputDir.trim().length === 0) return;
+    run("backup", async () => {
+      const result = await useBotsStore.getState().createBackup(outputDir.trim());
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const verifyBackup = () => {
+    if (backupDir.trim().length === 0) return;
+    run("verify", async () => {
+      const result = await useBotsStore.getState().verifyBackup(backupDir.trim());
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const previewImport = () => {
+    if (sourceDir.trim().length === 0) return;
+    run("plan", async () => {
+      const result = await useBotsStore.getState().planImport(sourceDir.trim());
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const applyImport = () => {
+    const plan = controller.importPlan;
+    if (plan === null || busy !== null) return;
+    run("apply", async () => {
+      const result = await useBotsStore.getState().applyImport({
+        sourceDir: plan.sourceDir,
+        botId: importBotId ?? botId,
+        dryRun: false,
+      });
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const targetItems = machines.map((machine) => ({
+    value: machine.environmentId,
+    label: machine.label,
+  }));
+  const importBotItems = controller.shell.bots.map((bot) => ({
+    value: bot.id,
+    label: bot.name,
+  }));
+  const selectedImportBotId = importBotId ?? botId;
+
+  return (
+    <div className="flex flex-col gap-4" data-testid="bot-machine-panel">
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ServerIcon aria-hidden className="size-4 text-muted-foreground" />
+            <h2 className="font-medium text-sm">{gt`Machine switch`}</h2>
+          </div>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost-muted"
+            aria-label={gt`Refresh coordinator state`}
+            disabled={busy !== null}
+            onClick={() => void useBotsStore.getState().loadSwitchStatus(botId)}
+          >
+            <RefreshCwIcon />
+          </Button>
+        </div>
+
+        {controller.coordinatorState === null ? (
+          <p className="text-muted-foreground text-xs">
+            {gt`No coordinator registered for this Bot.`}
+          </p>
+        ) : (
+          <dl className="grid gap-1 text-xs sm:grid-cols-2">
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground">{gt`Active machine`}</dt>
+              <dd className="truncate font-mono">{controller.coordinatorState.activeMachineId}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground">{gt`Epoch`}</dt>
+              <dd className="tabular-nums">{controller.coordinatorState.activeEpoch}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground">{gt`Status`}</dt>
+              <dd>{controller.coordinatorState.status}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground">{gt`Pending switch`}</dt>
+              <dd className="truncate font-mono">
+                {controller.coordinatorState.pendingSwitchId ?? "-"}
+              </dd>
+            </div>
+          </dl>
+        )}
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          {machines.length > 0 ? (
+            <Select
+              items={targetItems}
+              value={targetEnvironmentId}
+              onValueChange={(value) => {
+                if (typeof value === "string") setTargetEnvironmentId(value);
+              }}
+            >
+              <SelectTrigger size="sm" aria-label={gt`Target machine`}>
+                <SelectValue placeholder={gt`Target machine`} />
+              </SelectTrigger>
+              <SelectPopup>
+                {targetItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          ) : (
+            <Input
+              value={targetEnvironmentId}
+              disabled={busy !== null}
+              onChange={(event) => setTargetEnvironmentId(event.currentTarget.value)}
+              placeholder={gt`Target environment ID`}
+              aria-label={gt`Target environment ID`}
+            />
+          )}
+          <Input
+            value={reason}
+            disabled={busy !== null}
+            onChange={(event) => setReason(event.currentTarget.value)}
+            placeholder={gt`Switch reason (optional)`}
+            aria-label={gt`Switch reason`}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy !== null || targetEnvironmentId.length === 0}
+            onClick={preflight}
+          >
+            {gt`Run preflight`}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy !== null || targetEnvironmentId.length === 0}
+            onClick={initiate}
+          >
+            {gt`Initiate switch`}
+          </Button>
+        </div>
+
+        {controller.switchPreflight !== null ? (
+          <p className="text-muted-foreground text-xs" data-testid="bot-switch-preflight">
+            {gt`Preflight ${{ status: controller.switchPreflight.ok ? "ok" : "failed" }} for ${{ target: controller.switchPreflight.targetMachineId }}`}
+          </p>
+        ) : null}
+
+        {controller.coordinatorSwitch !== null ? (
+          <div
+            className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+            data-testid="bot-switch-state"
+          >
+            <span className="font-medium">
+              {controller.coordinatorSwitch.status} · {controller.coordinatorSwitch.switchId}
+            </span>
+            <span className="truncate text-muted-foreground">
+              {controller.coordinatorSwitch.fromMachineId} -&gt;{" "}
+              {controller.coordinatorSwitch.toMachineId}
+            </span>
+            <span className="text-muted-foreground">
+              {gt`Epoch ${{ from: controller.coordinatorSwitch.expectedEpoch }} -> ${{ to: controller.coordinatorSwitch.newEpoch ?? "?" }} · ${{ count: controller.coordinatorSwitch.inFlightActions.length }} in-flight actions`}
+            </span>
+            {controller.coordinatorSwitch.status === "initiated" ? (
+              <div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => commit(controller.coordinatorSwitch!.switchId)}
+                >
+                  {gt`Commit switch`}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+
+      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex items-center gap-2">
+          <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Backup & verify`}</h2>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Input
+            value={outputDir}
+            disabled={busy !== null}
+            onChange={(event) => setOutputDir(event.currentTarget.value)}
+            placeholder={gt`Backup output directory`}
+            aria-label={gt`Backup output directory`}
+          />
+          <Input
+            value={backupDir}
+            disabled={busy !== null}
+            onChange={(event) => setBackupDir(event.currentTarget.value)}
+            placeholder={gt`Backup directory to verify`}
+            aria-label={gt`Backup directory to verify`}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy !== null || outputDir.trim().length === 0}
+            onClick={createBackup}
+          >
+            {busy === "backup" ? <Spinner size="xs" /> : null}
+            {gt`Create backup`}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy !== null || backupDir.trim().length === 0}
+            onClick={verifyBackup}
+          >
+            {busy === "verify" ? <Spinner size="xs" /> : null}
+            {gt`Verify backup`}
+          </Button>
+        </div>
+        {controller.backupManifest !== null ? (
+          <p
+            className="truncate font-mono text-2xs text-muted-foreground"
+            data-testid="bot-backup-manifest"
+          >
+            {controller.backupManifest.format} · {controller.backupManifest.manifestDigest} ·{" "}
+            {controller.backupManifest.db.bytes} bytes
+          </p>
+        ) : null}
+        {controller.backupVerification !== null ? (
+          <p
+            className="truncate font-mono text-2xs text-muted-foreground"
+            data-testid="bot-backup-verification"
+          >
+            {gt`Verified`}: {controller.backupVerification.dbPath}
+          </p>
+        ) : null}
+      </section>
+
+      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex items-center gap-2">
+          <InboxIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Read-only import`}</h2>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Input
+            value={sourceDir}
+            disabled={busy !== null}
+            onChange={(event) => setSourceDir(event.currentTarget.value)}
+            placeholder={gt`Import source directory`}
+            aria-label={gt`Import source directory`}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy !== null || sourceDir.trim().length === 0}
+            onClick={previewImport}
+          >
+            {busy === "plan" ? <Spinner size="xs" /> : null}
+            {gt`Preview import plan`}
+          </Button>
+        </div>
+        {controller.importPlan !== null ? (
+          <div className="flex flex-col gap-1 text-xs" data-testid="bot-import-plan">
+            <span className="font-medium">
+              {gt`${{ count: controller.importPlan.items.length }} items · ${{ excluded: controller.importPlan.excluded.length }} excluded`}
+            </span>
+            <span className="truncate font-mono text-2xs text-muted-foreground">
+              {controller.importPlan.sourceDir}
+            </span>
+            <ul className="flex flex-col gap-1">
+              {controller.importPlan.items.slice(0, 12).map((item) => (
+                <li key={item.id} className="truncate text-muted-foreground">
+                  {item.kind}: {item.sourcePath}
+                </li>
+              ))}
+            </ul>
+            {controller.importPlan.excluded.slice(0, 6).map((item) => (
+              <span key={item.path} className="truncate text-muted-foreground">
+                {gt`Excluded`}: {item.path} ({item.category})
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            items={importBotItems}
+            value={selectedImportBotId}
+            onValueChange={(value) => {
+              if (typeof value === "string") setImportBotId(value as BotId);
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={gt`Import target Bot`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {importBotItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          <Button
+            type="button"
+            size="sm"
+            disabled={
+              busy !== null ||
+              controller.importPlan === null ||
+              controller.importPlan.sourceDir !== sourceDir.trim()
+            }
+            onClick={applyImport}
+          >
+            {busy === "apply" ? <Spinner size="xs" /> : null}
+            {gt`Apply import`}
+          </Button>
+        </div>
+        {controller.importApplyResult !== null ? (
+          <p className="text-muted-foreground text-xs" data-testid="bot-import-applied">
+            {gt`Applied ${{ applied: controller.importApplyResult.applied.length }} · skipped ${{ skipped: controller.importApplyResult.skipped.length }}`}
+          </p>
+        ) : null}
+      </section>
     </div>
   );
 }

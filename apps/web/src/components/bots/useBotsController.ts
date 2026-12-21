@@ -12,6 +12,9 @@ import {
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import {
+  type BotChatKind,
+  type BotChatStatus,
+  type BotConnectorPlatform,
   type BotId,
   type BotMemoryPath,
   type BotNeedKind,
@@ -225,6 +228,78 @@ export interface BotFailureInfo {
   readonly actualVersion?: number;
 }
 
+type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.RpcClientError>;
+type BotRpcSuccess<M extends keyof BotWsRpcClient> = Effect.Success<ReturnType<BotWsRpcClient[M]>>;
+
+export type BotWorkerView = BotRpcSuccess<typeof BOT_WS_METHODS.workersList>["workers"][number];
+export type BotHandoffResultView = BotRpcSuccess<typeof BOT_WS_METHODS.handoffThread>;
+export type BotAutomationView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.automationsList
+>["automations"][number];
+export type BotAutomationRunView = BotRpcSuccess<typeof BOT_WS_METHODS.automationsRunNow>["run"];
+export type BotConnectorAccountView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.connectorsList
+>["accounts"][number];
+export type BotGroupView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsList>["groups"][number];
+export type BotGroupThreadView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadNew>["thread"];
+export type BotGroupRouteView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsMessageSend>;
+export type BotGroupRunStopView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsRunStop>;
+export type BotCoordinatorStateView = NonNullable<
+  BotRpcSuccess<typeof BOT_WS_METHODS.switchStatus>
+>;
+export type BotPreflightReportView = BotRpcSuccess<typeof BOT_WS_METHODS.switchPreflight>;
+export type BotCoordinatorSwitchView = BotRpcSuccess<typeof BOT_WS_METHODS.switchInitiate>;
+export type BotBackupManifestView = BotRpcSuccess<typeof BOT_WS_METHODS.backupCreate>;
+export type BotBackupVerificationView = BotRpcSuccess<typeof BOT_WS_METHODS.backupVerify>;
+export type BotImportPlanView = BotRpcSuccess<typeof BOT_WS_METHODS.importPlan>;
+export type BotImportApplyResultView = BotRpcSuccess<typeof BOT_WS_METHODS.importApply>;
+
+export type BotAutomationStatus = BotAutomationView["status"];
+
+export interface BotHandoffRpcInput {
+  readonly clientRequestId: string;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly goal?: string;
+  readonly targetChatId?: string | null;
+}
+
+export interface BotAutomationUpsertRpcInput {
+  readonly botId: BotId;
+  readonly automationId?: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly deliveryTarget?: string | null;
+  readonly status?: BotAutomationStatus;
+}
+
+export interface BotConnectorConnectRpcInput {
+  readonly botId: BotId;
+  readonly platform: BotConnectorPlatform;
+  readonly accountId: string;
+  readonly displayName?: string | null;
+  readonly pairingCode?: string;
+  readonly allowedSenderIds?: ReadonlyArray<string>;
+}
+
+export interface BotGroupsCreateRpcInput {
+  readonly name: string;
+  readonly memberBotIds: ReadonlyArray<string>;
+  readonly description?: string | null;
+  readonly maxBotHopDepth?: number;
+}
+
+export interface BotGroupsMessageSendRpcInput {
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly senderKind: "user" | "bot";
+  readonly senderId: string;
+  readonly text: string;
+}
+
 export type BotRpcResult<A> =
   | { readonly ok: true; readonly value: A }
   | { readonly ok: false; readonly error: BotFailureInfo };
@@ -368,9 +443,99 @@ export interface BotRpcInvoker {
     threadId: ThreadId,
     input: { readonly botId: string; readonly bindingId: string; readonly expectedVersion: number },
   ) => Promise<BotRpcResult<BotThreadControlView>>;
+  readonly chatsList: (input: {
+    readonly botId: BotId;
+    readonly kind?: BotChatKind;
+    readonly status?: BotChatStatus;
+  }) => Promise<BotRpcResult<{ readonly chats: ReadonlyArray<BotChatView> }>>;
+  readonly itemCommentsList: (
+    itemId: string,
+  ) => Promise<BotRpcResult<{ readonly comments: ReadonlyArray<BotCommentView> }>>;
+  readonly waitsList: (input?: {
+    readonly botId?: BotId;
+    readonly itemId?: string;
+    readonly kind?: string;
+  }) => Promise<BotRpcResult<{ readonly waits: ReadonlyArray<BotWaitView> }>>;
+  readonly workersList: (input?: {
+    readonly botId?: BotId;
+    readonly status?: string;
+    readonly targetEnvironmentId?: EnvironmentId;
+  }) => Promise<BotRpcResult<{ readonly workers: ReadonlyArray<BotWorkerView> }>>;
+  readonly handoffThread: (
+    input: BotHandoffRpcInput,
+  ) => Promise<BotRpcResult<BotHandoffResultView>>;
+  readonly automationsList: (input: {
+    readonly botId: BotId;
+    readonly status?: BotAutomationStatus;
+  }) => Promise<BotRpcResult<{ readonly automations: ReadonlyArray<BotAutomationView> }>>;
+  readonly automationsUpsert: (
+    input: BotAutomationUpsertRpcInput,
+  ) => Promise<BotRpcResult<{ readonly automation: BotAutomationView }>>;
+  readonly automationsPause: (
+    automationId: string,
+  ) => Promise<BotRpcResult<{ readonly automation: BotAutomationView }>>;
+  readonly automationsResume: (
+    automationId: string,
+  ) => Promise<BotRpcResult<{ readonly automation: BotAutomationView }>>;
+  readonly automationsRunNow: (
+    automationId: string,
+  ) => Promise<BotRpcResult<{ readonly run: BotAutomationRunView }>>;
+  readonly connectorsList: (input?: {
+    readonly botId?: BotId;
+    readonly platform?: BotConnectorPlatform;
+  }) => Promise<BotRpcResult<{ readonly accounts: ReadonlyArray<BotConnectorAccountView> }>>;
+  readonly connectorsConnect: (
+    input: BotConnectorConnectRpcInput,
+  ) => Promise<BotRpcResult<{ readonly account: BotConnectorAccountView }>>;
+  readonly connectorsDisconnect: (input: {
+    readonly platform: BotConnectorPlatform;
+    readonly accountId: string;
+  }) => Promise<BotRpcResult<{ readonly account: BotConnectorAccountView }>>;
+  readonly groupsList: () => Promise<
+    BotRpcResult<{ readonly groups: ReadonlyArray<BotGroupView> }>
+  >;
+  readonly groupsCreate: (
+    input: BotGroupsCreateRpcInput,
+  ) => Promise<BotRpcResult<{ readonly group: BotGroupView }>>;
+  readonly groupsThreadNew: (input: {
+    readonly groupId: string;
+    readonly title?: string;
+  }) => Promise<BotRpcResult<{ readonly thread: BotGroupThreadView }>>;
+  readonly groupsMessageSend: (
+    input: BotGroupsMessageSendRpcInput,
+  ) => Promise<BotRpcResult<BotGroupRouteView>>;
+  readonly groupsRunStop: (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }) => Promise<BotRpcResult<BotGroupRunStopView>>;
+  readonly switchStatus: (botId: BotId) => Promise<BotRpcResult<BotCoordinatorStateView | null>>;
+  readonly switchPreflight: (input: {
+    readonly botId: BotId;
+    readonly targetEnvironmentId: EnvironmentId;
+  }) => Promise<BotRpcResult<BotPreflightReportView>>;
+  readonly switchInitiate: (input: {
+    readonly botId: BotId;
+    readonly targetEnvironmentId: EnvironmentId;
+    readonly reason?: string | null;
+  }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly switchCommit: (input: {
+    readonly switchId: string;
+  }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly backupCreate: (input: {
+    readonly outputDir: string;
+  }) => Promise<BotRpcResult<BotBackupManifestView>>;
+  readonly backupVerify: (input: {
+    readonly backupDir: string;
+  }) => Promise<BotRpcResult<BotBackupVerificationView>>;
+  readonly importPlan: (input: {
+    readonly sourceDir: string;
+  }) => Promise<BotRpcResult<BotImportPlanView>>;
+  readonly importApply: (input: {
+    readonly sourceDir: string;
+    readonly botId?: BotId;
+    readonly dryRun?: boolean;
+  }) => Promise<BotRpcResult<BotImportApplyResultView>>;
 }
-
-type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.RpcClientError>;
 
 type AnyRecord = Readonly<Record<string, unknown>>;
 
@@ -609,17 +774,24 @@ export function botItemSummaryFromView(view: BotItemView): BotShellState["items"
   };
 }
 
+export interface BotThreadContext {
+  readonly title: string;
+  readonly runtime: { readonly status?: string | null } | null;
+  readonly updatedAt: string;
+  readonly settledOverride: "settled" | "active" | null;
+  readonly hasPendingApprovals: boolean;
+  readonly hasPendingUserInput: boolean;
+  readonly blockedOnThreadWait?: boolean;
+}
+
+export interface BotThreadScanThread extends BotThreadContext {
+  readonly environmentId: EnvironmentId;
+  readonly id: ThreadId;
+}
+
 export function threadControlToWorker(
   control: BotThreadControlView,
-  thread: {
-    readonly title: string;
-    readonly runtime: { readonly status?: string | null } | null;
-    readonly updatedAt: string;
-    readonly settledOverride: "settled" | "active" | null;
-    readonly hasPendingApprovals: boolean;
-    readonly hasPendingUserInput: boolean;
-    readonly blockedOnThreadWait?: boolean;
-  } | null,
+  thread: BotThreadContext | null,
 ): BotWorkerSummary | null {
   if (control.botId === null || control.state === "user_owned") return null;
   const runtimeStatus = thread?.runtime?.status ?? null;
@@ -653,6 +825,85 @@ export function threadControlToWorker(
   };
 }
 
+const workerThreadKey = (ref: { readonly environmentId: string; readonly threadId: string }) =>
+  `${ref.environmentId}:${ref.threadId}`;
+
+export function workerFromView(
+  view: BotWorkerView,
+  thread: BotThreadContext | null = null,
+): BotWorkerSummary {
+  const control: BotThreadControlView = {
+    environmentId: view.workerEnvironmentId,
+    threadId: view.workerThreadId,
+    state: view.control.state,
+    botId: view.control.botId ?? view.botId,
+    bindingId: view.control.bindingId ?? view.bindingId,
+    controlVersion: view.controlVersion,
+    updatedAt: view.control.updatedAt ?? view.updatedAt,
+  };
+  const title = thread?.title.trim();
+  const fromThread = threadControlToWorker(control, thread);
+  if (fromThread !== null) {
+    return {
+      ...fromThread,
+      botId: view.botId,
+      ...(title ? { title } : {}),
+    };
+  }
+  return {
+    botId: view.botId,
+    environmentId: view.workerEnvironmentId,
+    threadId: view.workerThreadId,
+    ...(title ? { title } : {}),
+    controlState: control.state,
+    controlVersion: control.controlVersion,
+    status: "running",
+    updatedAt: view.updatedAt,
+  };
+}
+
+export function mergeWorkersWithThreadScan(
+  workerViews: ReadonlyArray<BotWorkerView>,
+  scannedControls: ReadonlyArray<BotThreadControlView>,
+  scanThreads: ReadonlyArray<BotThreadScanThread>,
+): { readonly workers: BotWorkerSummary[]; readonly controls: BotThreadControlView[] } {
+  const threadByKey = new Map<string, BotThreadScanThread>(
+    scanThreads.map((thread) => [`${thread.environmentId}:${thread.id}`, thread] as const),
+  );
+  const controlsByKey = new Map<string, BotThreadControlView>();
+  const workersByKey = new Map<string, BotWorkerSummary>();
+  for (const view of workerViews) {
+    const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
+    const control: BotThreadControlView = {
+      environmentId: view.workerEnvironmentId,
+      threadId: view.workerThreadId,
+      state: view.control.state,
+      botId: view.control.botId ?? view.botId,
+      bindingId: view.control.bindingId ?? view.bindingId,
+      controlVersion: view.controlVersion,
+      updatedAt: view.control.updatedAt ?? view.updatedAt,
+    };
+    controlsByKey.set(key, control);
+    workersByKey.set(key, workerFromView({ ...view, control }, threadByKey.get(key) ?? null));
+  }
+  for (const control of scannedControls) {
+    const key = workerThreadKey(control);
+    if (!controlsByKey.has(key)) controlsByKey.set(key, control);
+    if (workersByKey.has(key)) continue;
+    const worker = threadControlToWorker(control, threadByKey.get(key) ?? null);
+    if (worker !== null) workersByKey.set(key, worker);
+  }
+  return { workers: [...workersByKey.values()], controls: [...controlsByKey.values()] };
+}
+
+export function defaultAutomationTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
 export interface BotsControllerState {
   readonly environmentId: EnvironmentId | null;
   readonly botRecords: ReadonlyArray<BotRecord>;
@@ -665,6 +916,20 @@ export interface BotsControllerState {
   readonly waits: ReadonlyArray<BotWaitView>;
   readonly comments: ReadonlyArray<BotCommentView>;
   readonly serverItemStatusById: Readonly<Record<string, BotItemView["status"]>>;
+  readonly automations: ReadonlyArray<BotAutomationView>;
+  readonly automationRuns: ReadonlyArray<BotAutomationRunView>;
+  readonly connectors: ReadonlyArray<BotConnectorAccountView>;
+  readonly groups: ReadonlyArray<BotGroupView>;
+  readonly groupThreads: ReadonlyArray<BotGroupThreadView>;
+  readonly groupRoutes: ReadonlyArray<BotGroupRouteView>;
+  readonly groupRunStop: BotGroupRunStopView | null;
+  readonly coordinatorState: BotCoordinatorStateView | null;
+  readonly switchPreflight: BotPreflightReportView | null;
+  readonly coordinatorSwitch: BotCoordinatorSwitchView | null;
+  readonly backupManifest: BotBackupManifestView | null;
+  readonly backupVerification: BotBackupVerificationView | null;
+  readonly importPlan: BotImportPlanView | null;
+  readonly importApplyResult: BotImportApplyResultView | null;
   readonly threadControls: ReadonlyArray<BotThreadControlView>;
   readonly globalNeedsYou: number;
   readonly status: BotRpcStatus;
@@ -697,6 +962,20 @@ export function createInitialBotsControllerState(): BotsControllerState {
     waits: [],
     comments: [],
     serverItemStatusById: {},
+    automations: [],
+    automationRuns: [],
+    connectors: [],
+    groups: [],
+    groupThreads: [],
+    groupRoutes: [],
+    groupRunStop: null,
+    coordinatorState: null,
+    switchPreflight: null,
+    coordinatorSwitch: null,
+    backupManifest: null,
+    backupVerification: null,
+    importPlan: null,
+    importApplyResult: null,
     threadControls: [],
     globalNeedsYou: 0,
     status: "idle",
@@ -748,7 +1027,21 @@ export type BotsControllerAction =
     }
   | { readonly type: "item-upserted"; readonly item: BotItemView }
   | { readonly type: "comment-added"; readonly comment: BotCommentView }
-  | { readonly type: "waits-loaded"; readonly waits: ReadonlyArray<BotWaitView> }
+  | {
+      readonly type: "waits-loaded";
+      readonly waits: ReadonlyArray<BotWaitView>;
+      readonly botId?: BotId;
+    }
+  | {
+      readonly type: "chats-loaded";
+      readonly botId: BotId;
+      readonly chats: ReadonlyArray<BotChatView>;
+    }
+  | {
+      readonly type: "comments-loaded";
+      readonly itemId: string;
+      readonly comments: ReadonlyArray<BotCommentView>;
+    }
   | { readonly type: "wait-upserted"; readonly wait: BotWaitView }
   | { readonly type: "needs-replaced"; readonly needs: ReadonlyArray<BotNeedSummary> }
   | { readonly type: "side-chat-upserted"; readonly chat: BotChatView }
@@ -762,6 +1055,7 @@ export type BotsControllerAction =
       readonly workers: ReadonlyArray<BotWorkerSummary>;
       readonly controls: ReadonlyArray<BotThreadControlView>;
       readonly scanKey: string;
+      readonly workerError?: string | null;
     }
   | {
       readonly type: "worker-scan-failed";
@@ -771,7 +1065,56 @@ export type BotsControllerAction =
   | {
       readonly type: "thread-control-updated";
       readonly control: BotThreadControlView;
-    };
+    }
+  | {
+      readonly type: "automations-loaded";
+      readonly botId: BotId;
+      readonly automations: ReadonlyArray<BotAutomationView>;
+    }
+  | {
+      readonly type: "automation-upserted";
+      readonly botId: BotId;
+      readonly automation: BotAutomationView;
+    }
+  | {
+      readonly type: "automation-run-recorded";
+      readonly botId: BotId;
+      readonly run: BotAutomationRunView;
+    }
+  | {
+      readonly type: "connectors-loaded";
+      readonly botId: BotId;
+      readonly accounts: ReadonlyArray<BotConnectorAccountView>;
+    }
+  | {
+      readonly type: "connector-upserted";
+      readonly botId: BotId;
+      readonly account: BotConnectorAccountView;
+    }
+  | { readonly type: "groups-loaded"; readonly groups: ReadonlyArray<BotGroupView> }
+  | { readonly type: "group-upserted"; readonly group: BotGroupView }
+  | { readonly type: "group-thread-upserted"; readonly thread: BotGroupThreadView }
+  | { readonly type: "group-route-recorded"; readonly route: BotGroupRouteView }
+  | { readonly type: "group-run-stop-recorded"; readonly stop: BotGroupRunStopView }
+  | {
+      readonly type: "coordinator-state-loaded";
+      readonly botId: BotId;
+      readonly state: BotCoordinatorStateView | null;
+    }
+  | {
+      readonly type: "switch-preflight-loaded";
+      readonly botId: BotId;
+      readonly report: BotPreflightReportView;
+    }
+  | {
+      readonly type: "switch-state-updated";
+      readonly botId: BotId;
+      readonly coordinatorSwitch: BotCoordinatorSwitchView;
+    }
+  | { readonly type: "backup-created"; readonly manifest: BotBackupManifestView }
+  | { readonly type: "backup-verified"; readonly verification: BotBackupVerificationView }
+  | { readonly type: "import-plan-loaded"; readonly plan: BotImportPlanView }
+  | { readonly type: "import-applied"; readonly result: BotImportApplyResultView };
 
 function recomputeGlobalNeeds(state: BotsControllerState, shell = state.shell): number {
   return computeGlobalNeedsYouBadge(shell.needs);
@@ -855,6 +1198,17 @@ export function reduceBotsControllerState(
               ? state.selectedBot
               : (action.botRecords.find((record) => record.botId === selectedBotId) ?? null),
         selectedHomeChat: selectedBotId === state.selectedBotId ? state.selectedHomeChat : null,
+        ...(selectedBotId === state.selectedBotId
+          ? {}
+          : {
+              automations: [],
+              automationRuns: [],
+              connectors: [],
+              coordinatorState: null,
+              switchPreflight: null,
+              coordinatorSwitch: null,
+              importApplyResult: null,
+            }),
         status: "ready",
         disabled: false,
         error: null,
@@ -907,6 +1261,16 @@ export function reduceBotsControllerState(
         selectedBot: action.bot,
         selectedHomeChat: action.homeChat,
         sideChats: [],
+        waits: [],
+        comments: [],
+        serverItemStatusById: {},
+        automations: [],
+        automationRuns: [],
+        connectors: [],
+        coordinatorState: null,
+        switchPreflight: null,
+        coordinatorSwitch: null,
+        importApplyResult: null,
         globalNeedsYou: recomputeGlobalNeeds(state, shell),
       };
     }
@@ -940,6 +1304,17 @@ export function reduceBotsControllerState(
         sideChats: selected ? [] : state.sideChats,
         waits: selected ? [] : state.waits,
         comments: selected ? [] : state.comments,
+        ...(selected
+          ? {
+              automations: [],
+              automationRuns: [],
+              connectors: [],
+              coordinatorState: null,
+              switchPreflight: null,
+              coordinatorSwitch: null,
+              importApplyResult: null,
+            }
+          : {}),
         threadControls: selected
           ? state.threadControls.filter((control) => control.botId !== action.botId)
           : state.threadControls,
@@ -957,10 +1332,17 @@ export function reduceBotsControllerState(
         selectedBotId: action.botId,
         selectedBot: bot,
         selectedHomeChat: null,
-        sideChats: action.botId === null ? [] : state.sideChats,
-        waits: action.botId === null ? [] : state.waits,
-        comments: action.botId === null ? [] : state.comments,
-        serverItemStatusById: action.botId === null ? {} : state.serverItemStatusById,
+        sideChats: [],
+        waits: [],
+        comments: [],
+        serverItemStatusById: {},
+        automations: [],
+        automationRuns: [],
+        connectors: [],
+        coordinatorState: null,
+        switchPreflight: null,
+        coordinatorSwitch: null,
+        importApplyResult: null,
         notice: null,
       };
     }
@@ -1003,13 +1385,34 @@ export function reduceBotsControllerState(
         ...state,
         comments: upsertByKey(state.comments, (comment) => comment.commentId, action.comment),
       };
+    case "comments-loaded":
+      return {
+        ...state,
+        comments: [
+          ...state.comments.filter((comment) => comment.itemId !== action.itemId),
+          ...action.comments,
+        ],
+      };
     case "waits-loaded":
+      if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
       return { ...state, waits: action.waits };
     case "wait-upserted":
       return {
         ...state,
         waits: upsertByKey(state.waits, (wait) => wait.waitId, action.wait),
       };
+    case "chats-loaded": {
+      if (state.selectedBotId !== action.botId) return state;
+      const homeChat =
+        action.chats.find((chat) => chat.kind === "home" && chat.status === "open") ??
+        action.chats.find((chat) => chat.kind === "home") ??
+        state.selectedHomeChat;
+      return {
+        ...state,
+        selectedHomeChat: homeChat,
+        sideChats: action.chats.filter((chat) => chat.kind === "side"),
+      };
+    }
     case "needs-replaced": {
       const shell = { ...state.shell, needs: [...action.needs] };
       const bots = shell.bots.map((bot) => {
@@ -1055,7 +1458,7 @@ export function reduceBotsControllerState(
         shell,
         threadControls: [...action.controls],
         workerScanning: false,
-        workerError: null,
+        workerError: action.workerError ?? null,
       };
     }
     case "worker-scan-failed":
@@ -1106,6 +1509,88 @@ export function reduceBotsControllerState(
         threadControls,
       };
     }
+    case "automations-loaded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, automations: [...action.automations] };
+    case "automation-upserted":
+      if (state.selectedBotId !== action.botId) return state;
+      return {
+        ...state,
+        automations: upsertByKey(
+          state.automations,
+          (automation) => automation.automationId,
+          action.automation,
+        ),
+      };
+    case "automation-run-recorded":
+      if (state.selectedBotId !== action.botId) return state;
+      return {
+        ...state,
+        automationRuns: [action.run, ...state.automationRuns].slice(0, 20),
+      };
+    case "connectors-loaded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, connectors: [...action.accounts] };
+    case "connector-upserted":
+      if (state.selectedBotId !== action.botId) return state;
+      return {
+        ...state,
+        connectors: upsertByKey(state.connectors, (account) => account.accountId, action.account),
+      };
+    case "groups-loaded":
+      return { ...state, groups: [...action.groups] };
+    case "group-upserted":
+      return {
+        ...state,
+        groups: upsertByKey(state.groups, (group) => group.id, action.group),
+      };
+    case "group-thread-upserted":
+      return {
+        ...state,
+        groupThreads: upsertByKey(state.groupThreads, (thread) => thread.id, action.thread),
+      };
+    case "group-route-recorded":
+      return {
+        ...state,
+        groupRoutes: [action.route, ...state.groupRoutes].slice(0, 20),
+      };
+    case "group-run-stop-recorded":
+      return { ...state, groupRunStop: action.stop };
+    case "coordinator-state-loaded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, coordinatorState: action.state };
+    case "switch-preflight-loaded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, switchPreflight: action.report };
+    case "switch-state-updated": {
+      if (state.selectedBotId !== action.botId) return state;
+      const coordinatorState =
+        action.coordinatorSwitch.status === "committed" &&
+        state.coordinatorState !== null &&
+        state.coordinatorState.botId === action.botId
+          ? {
+              ...state.coordinatorState,
+              activeMachineId: action.coordinatorSwitch.toMachineId,
+              activeEpoch: action.coordinatorSwitch.newEpoch ?? state.coordinatorState.activeEpoch,
+              status: "active" as const,
+              pendingSwitchId: null,
+              updatedAt: action.coordinatorSwitch.updatedAt,
+            }
+          : state.coordinatorState;
+      return { ...state, coordinatorState, coordinatorSwitch: action.coordinatorSwitch };
+    }
+    case "backup-created":
+      return {
+        ...state,
+        backupManifest: action.manifest,
+        backupVerification: null,
+      };
+    case "backup-verified":
+      return { ...state, backupVerification: action.verification };
+    case "import-plan-loaded":
+      return { ...state, importPlan: action.plan, importApplyResult: null };
+    case "import-applied":
+      return { ...state, importApplyResult: action.result };
   }
 }
 
@@ -1571,6 +2056,179 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           expectedVersion: input.expectedVersion,
         }),
       ),
+    chatsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.chatsList]({
+          botId: input.botId,
+          ...(input.kind === undefined ? {} : { kind: input.kind }),
+          ...(input.status === undefined ? {} : { status: input.status }),
+        }),
+      ),
+    itemCommentsList: (itemId) =>
+      wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.itemCommentsList]({ itemId })),
+    waitsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.waitsList]({
+          ...(input?.botId === undefined ? {} : { botId: input.botId }),
+          ...(input?.itemId === undefined ? {} : { itemId: input.itemId }),
+          ...(input?.kind === undefined ? {} : { kind: input.kind }),
+        }),
+      ),
+    workersList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.workersList]({
+          ...(input?.botId === undefined ? {} : { botId: input.botId }),
+          ...(input?.status === undefined ? {} : { status: input.status }),
+          ...(input?.targetEnvironmentId === undefined
+            ? {}
+            : { targetEnvironmentId: input.targetEnvironmentId }),
+        }),
+      ),
+    handoffThread: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.handoffThread]({
+          clientRequestId: input.clientRequestId,
+          botId: input.botId,
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+          ...(input.goal === undefined ? {} : { goal: input.goal }),
+          ...(input.targetChatId === undefined ? {} : { targetChatId: input.targetChatId }),
+        }),
+      ),
+    automationsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsList]({
+          botId: input.botId,
+          ...(input.status === undefined ? {} : { status: input.status }),
+        }),
+      ),
+    automationsUpsert: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsUpsert]({
+          botId: input.botId,
+          ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
+          title: input.title,
+          prompt: input.prompt,
+          schedule: input.schedule,
+          timeZone: input.timeZone,
+          ...(input.deliveryTarget === undefined ? {} : { deliveryTarget: input.deliveryTarget }),
+          ...(input.status === undefined ? {} : { status: input.status }),
+        }),
+      ),
+    automationsPause: (automationId) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsPause]({ automationId }),
+      ),
+    automationsResume: (automationId) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsResume]({ automationId }),
+      ),
+    automationsRunNow: (automationId) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsRunNow]({ automationId }),
+      ),
+    connectorsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsList]({
+          ...(input?.botId === undefined ? {} : { botId: input.botId }),
+          ...(input?.platform === undefined ? {} : { platform: input.platform }),
+        }),
+      ),
+    connectorsConnect: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsConnect]({
+          botId: input.botId,
+          platform: input.platform,
+          accountId: input.accountId,
+          ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+          ...(input.pairingCode === undefined ? {} : { pairingCode: input.pairingCode }),
+          ...(input.allowedSenderIds === undefined
+            ? {}
+            : { allowedSenderIds: [...input.allowedSenderIds] }),
+        }),
+      ),
+    connectorsDisconnect: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsDisconnect]({
+          platform: input.platform,
+          accountId: input.accountId,
+        }),
+      ),
+    groupsList: () => wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.groupsList]({})),
+    groupsCreate: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsCreate]({
+          name: input.name,
+          memberBotIds: [...input.memberBotIds],
+          ...(input.description === undefined ? {} : { description: input.description }),
+          ...(input.maxBotHopDepth === undefined ? {} : { maxBotHopDepth: input.maxBotHopDepth }),
+        }),
+      ),
+    groupsThreadNew: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsThreadNew]({
+          groupId: input.groupId,
+          ...(input.title === undefined ? {} : { title: input.title }),
+        }),
+      ),
+    groupsMessageSend: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMessageSend]({
+          groupId: input.groupId,
+          threadId: input.threadId,
+          senderKind: input.senderKind,
+          senderId: input.senderId,
+          text: input.text,
+        }),
+      ),
+    groupsRunStop: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsRunStop]({
+          groupId: input.groupId,
+          threadId: input.threadId,
+        }),
+      ),
+    switchStatus: (botId) =>
+      wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.switchStatus]({ botId })),
+    switchPreflight: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.switchPreflight]({
+          botId: input.botId,
+          targetEnvironmentId: input.targetEnvironmentId,
+        }),
+      ),
+    switchInitiate: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.switchInitiate]({
+          botId: input.botId,
+          targetEnvironmentId: input.targetEnvironmentId,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        }),
+      ),
+    switchCommit: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.switchCommit]({ switchId: input.switchId }),
+      ),
+    backupCreate: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.backupCreate]({ outputDir: input.outputDir }),
+      ),
+    backupVerify: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.backupVerify]({ backupDir: input.backupDir }),
+      ),
+    importPlan: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.importPlan]({ sourceDir: input.sourceDir }),
+      ),
+    importApply: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.importApply]({
+          sourceDir: input.sourceDir,
+          ...(input.botId === undefined ? {} : { botId: input.botId }),
+          ...(input.dryRun === undefined ? {} : { dryRun: input.dryRun }),
+        }),
+      ),
   };
 }
 
@@ -1609,11 +2267,11 @@ export interface BotCreateFormInput {
 
 export interface HandoffFormInput {
   readonly botId: BotId;
-  readonly mode: "item" | "side_chat";
   readonly goal: string;
   readonly sourceThread: ScopedThreadRef | null;
   readonly sourceThreadTitle: string | null;
   readonly clientRequestId: string;
+  readonly targetChatId?: string | null;
 }
 
 export interface BotsUiState {
@@ -1691,7 +2349,56 @@ export interface BotsStore {
     worker: BotWorkerSummary,
     control: BotThreadControlView,
   ) => Promise<void>;
-  readonly submitHandoff: (input: HandoffFormInput) => Promise<BotRpcResult<BotChatView | null>>;
+  readonly submitHandoff: (input: HandoffFormInput) => Promise<BotRpcResult<BotHandoffResultView>>;
+  readonly loadAutomations: (botId?: BotId) => Promise<void>;
+  readonly upsertAutomation: (
+    botId: BotId,
+    input: Omit<BotAutomationUpsertRpcInput, "botId">,
+  ) => Promise<BotRpcResult<BotAutomationView>>;
+  readonly pauseAutomation: (automationId: string) => Promise<BotRpcResult<BotAutomationView>>;
+  readonly resumeAutomation: (automationId: string) => Promise<BotRpcResult<BotAutomationView>>;
+  readonly runAutomationNow: (automationId: string) => Promise<BotRpcResult<BotAutomationRunView>>;
+  readonly loadConnectors: (botId?: BotId) => Promise<void>;
+  readonly connectConnector: (
+    botId: BotId,
+    input: Omit<BotConnectorConnectRpcInput, "botId">,
+  ) => Promise<BotRpcResult<BotConnectorAccountView>>;
+  readonly disconnectConnector: (
+    platform: BotConnectorPlatform,
+    accountId: string,
+  ) => Promise<BotRpcResult<BotConnectorAccountView>>;
+  readonly loadGroups: () => Promise<void>;
+  readonly createGroup: (input: BotGroupsCreateRpcInput) => Promise<BotRpcResult<BotGroupView>>;
+  readonly createGroupThread: (input: {
+    readonly groupId: string;
+    readonly title?: string;
+  }) => Promise<BotRpcResult<BotGroupThreadView>>;
+  readonly sendGroupMessage: (
+    input: BotGroupsMessageSendRpcInput,
+  ) => Promise<BotRpcResult<BotGroupRouteView>>;
+  readonly stopGroupRun: (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }) => Promise<BotRpcResult<BotGroupRunStopView>>;
+  readonly loadSwitchStatus: (botId?: BotId) => Promise<void>;
+  readonly runSwitchPreflight: (input: {
+    readonly botId: BotId;
+    readonly targetEnvironmentId: EnvironmentId;
+  }) => Promise<BotRpcResult<BotPreflightReportView>>;
+  readonly initiateSwitch: (input: {
+    readonly botId: BotId;
+    readonly targetEnvironmentId: EnvironmentId;
+    readonly reason?: string | null;
+  }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly commitSwitch: (switchId: string) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly createBackup: (outputDir: string) => Promise<BotRpcResult<BotBackupManifestView>>;
+  readonly verifyBackup: (backupDir: string) => Promise<BotRpcResult<BotBackupVerificationView>>;
+  readonly planImport: (sourceDir: string) => Promise<BotRpcResult<BotImportPlanView>>;
+  readonly applyImport: (input: {
+    readonly sourceDir: string;
+    readonly botId?: BotId;
+    readonly dryRun?: boolean;
+  }) => Promise<BotRpcResult<BotImportApplyResultView>>;
   readonly setView: (view: "projects" | "workers") => void;
   readonly setWorkerQuery: (query: string) => void;
   readonly openCreateDialog: () => void;
@@ -1707,7 +2414,21 @@ export function switchSidebarView<T extends BotsUiState>(state: T, view: BotsUiS
   return { ...state, view };
 }
 
-const defaultInvokerFor = (environmentId: EnvironmentId) => makeDefaultBotRpcInvoker(environmentId);
+let botRpcInvokerFactoryForTest: ((environmentId: EnvironmentId) => BotRpcInvoker) | null = null;
+
+export function setBotRpcInvokerFactoryForTest(
+  factory: ((environmentId: EnvironmentId) => BotRpcInvoker) | null,
+): void {
+  botRpcInvokerFactoryForTest = factory;
+}
+
+const defaultInvokerFor = (environmentId: EnvironmentId): BotRpcInvoker =>
+  botRpcInvokerFactoryForTest?.(environmentId) ?? makeDefaultBotRpcInvoker(environmentId);
+
+const noEnvironmentFailure = (): BotRpcResult<never> => ({
+  ok: false,
+  error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
+});
 
 const SET_ENVIRONMENT_ACTION = (environmentId: EnvironmentId | null): BotsControllerState =>
   reduceBotsControllerState(createInitialBotsControllerState(), {
@@ -1726,6 +2447,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         failure,
       }),
     }));
+  };
+
+  const reportActionFailure = (failure: BotFailureInfo): void => {
+    if (failure.kind === "disabled") markFailure(failure);
+    else set((state) => ({ controller: { ...state.controller, notice: failure.message } }));
   };
 
   const loadCurrent = async (): Promise<void> => {
@@ -1806,8 +2532,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       invoker.itemsList(botId),
     );
     if (!result.ok) {
-      if (result.error.kind === "disabled") markFailure(result.error);
-      else set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+      reportActionFailure(result.error);
       return;
     }
     set((state) => ({
@@ -1815,6 +2540,139 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         type: "items-loaded",
         botId,
         items: result.value.items,
+      }),
+    }));
+    await Promise.all(result.value.items.map((item) => loadCommentsForItem(item.itemId)));
+  };
+
+  const loadCommentsForItem = async (itemId: string): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.itemComments(itemId), () =>
+      defaultInvokerFor(environmentId).itemCommentsList(itemId),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "comments-loaded",
+        itemId,
+        comments: result.value.comments,
+      }),
+    }));
+  };
+
+  const loadChatsFor = async (botId: BotId): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.chats(botId), () =>
+      defaultInvokerFor(environmentId).chatsList({ botId }),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "chats-loaded",
+        botId,
+        chats: result.value.chats,
+      }),
+    }));
+  };
+
+  const loadWaitsFor = async (botId: BotId): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.waits(botId), () =>
+      defaultInvokerFor(environmentId).waitsList({ botId }),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "waits-loaded",
+        botId,
+        waits: result.value.waits,
+      }),
+    }));
+  };
+
+  const loadAutomationsFor = async (botId: BotId): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.automations(botId), () =>
+      defaultInvokerFor(environmentId).automationsList({ botId }),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "automations-loaded",
+        botId,
+        automations: result.value.automations,
+      }),
+    }));
+  };
+
+  const loadConnectorsFor = async (botId: BotId): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.connectors(botId), () =>
+      defaultInvokerFor(environmentId).connectorsList({ botId }),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "connectors-loaded",
+        botId,
+        accounts: result.value.accounts,
+      }),
+    }));
+  };
+
+  const loadGroupsData = async (): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.groups(), () =>
+      defaultInvokerFor(environmentId).groupsList(),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "groups-loaded",
+        groups: result.value.groups,
+      }),
+    }));
+  };
+
+  const loadSwitchStatusFor = async (botId: BotId): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const result = await dedupeRead(environmentId, botQueryKeys.coordinatorSwitch(botId), () =>
+      defaultInvokerFor(environmentId).switchStatus(botId),
+    );
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "coordinator-state-loaded",
+        botId,
+        state: result.value,
       }),
     }));
   };
@@ -1903,70 +2761,57 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const submitHandoffWithTransport = async (
     current: BotsStore,
     input: HandoffFormInput,
-  ): Promise<BotRpcResult<BotChatView | null>> => {
+  ): Promise<BotRpcResult<BotHandoffResultView>> => {
     const environmentId = current.controller.environmentId;
-    if (environmentId === null) {
+    if (environmentId === null) return noEnvironmentFailure();
+    const sourceThread = input.sourceThread;
+    if (sourceThread === null) {
       return {
         ok: false,
-        error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
+        error: {
+          kind: "validation",
+          message: mSource(msg("Select an active thread to hand off.")),
+        },
       };
     }
     const invoker = defaultInvokerFor(environmentId);
     const goal = input.goal.trim();
-    const sourceLabel = input.sourceThreadTitle?.trim() || "source thread";
-    const sourceRef = input.sourceThread;
-    const referenceLines =
-      sourceRef === null
-        ? []
-        : [
-            "",
-            `Source thread: ${input.sourceThreadTitle?.trim() || "Untitled"} (${sourceRef.environmentId} / ${sourceRef.threadId})`,
-            "Thread Control handoff is not connected over the current WS RPC surface; this request does not transfer ownership of the thread.",
-          ];
-    if (input.mode === "item") {
-      const title =
-        goal.length > 0
-          ? goal.length > 120
-            ? `${goal.slice(0, 117)}…`
-            : goal
-          : `Follow up: ${sourceLabel}`;
-      const description = [goal, ...referenceLines].join("\n").trim();
-      const result = await invoker.itemCreate(input.botId, {
-        title,
-        description: description.length > 0 ? description : null,
-        status: "planned",
-        clientRequestId: input.clientRequestId,
-      });
-      if (!result.ok) {
-        if (result.error.kind === "disabled") markFailure(result.error);
-        return result;
-      }
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "item-upserted",
-          item: result.value.item,
-        }),
-      }));
-      return { ok: true, value: null };
-    }
-    const title =
-      goal.length > 0
-        ? goal.length > 120
-          ? `${goal.slice(0, 117)}…`
-          : goal
-        : `Handoff: ${sourceLabel}`;
-    const result = await invoker.sideChatOpen(input.botId, title);
+    const targetChatId = input.targetChatId?.trim();
+    const result = await invoker.handoffThread({
+      clientRequestId: input.clientRequestId,
+      botId: input.botId,
+      environmentId: sourceThread.environmentId,
+      threadId: sourceThread.threadId,
+      ...(goal.length > 0 ? { goal } : {}),
+      ...(targetChatId === undefined || targetChatId.length === 0 ? {} : { targetChatId }),
+    });
     if (!result.ok) {
-      if (result.error.kind === "disabled") markFailure(result.error);
+      reportActionFailure(result.error);
       return result;
     }
+    const [controlResult] = await Promise.all([
+      invoker.threadControlGet(sourceThread.environmentId, sourceThread.threadId),
+      get().controller.selectedBotId === result.value.botId
+        ? loadItemsFor(result.value.botId).then(() => loadChatsFor(result.value.botId))
+        : Promise.resolve(),
+    ]);
+    if (controlResult.ok) {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "thread-control-updated",
+          control: controlResult.value,
+        }),
+      }));
+    }
     set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "side-chat-upserted",
-        chat: result.value.chat,
-      }),
+      controller: {
+        ...state.controller,
+        notice: result.value.replayed
+          ? mSource(msg`Handoff completed (idempotent replay).`)
+          : mSource(msg`Thread handed off to the Bot.`),
+      },
     }));
-    return { ok: true, value: result.value.chat };
+    return result;
   };
 
   const scanWorkersWithTransport = async (scanKey: string): Promise<void> => {
@@ -1981,6 +2826,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     }));
     const invoker = defaultInvokerFor(environmentId);
     const scanThreads = getWorkerScanThreads();
+    const directWorkersPromise = invoker.workersList({});
     const controls: BotThreadControlView[] = [];
     const failures: BotFailureInfo[] = [];
     for (let index = 0; index < scanThreads.length; index += 4) {
@@ -1997,6 +2843,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }
       if (failures.length > 0) break;
     }
+    const directWorkersResult = await directWorkersPromise;
+    if (!directWorkersResult.ok && directWorkersResult.error.kind === "disabled") {
+      failures.push(directWorkersResult.error);
+    }
+    const directWorkers = directWorkersResult.ok ? directWorkersResult.value.workers : [];
+    const workerError =
+      !directWorkersResult.ok && directWorkersResult.error.kind !== "disabled"
+        ? directWorkersResult.error.message
+        : null;
     set((state) => {
       if (state.controller.workerScanKey !== scanKey) return state;
       if (failures.length > 0) {
@@ -2008,20 +2863,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           }),
         };
       }
-      const workers = controls.flatMap((control) => {
-        const thread = scanThreads.find(
-          (candidate) =>
-            candidate.environmentId === control.environmentId && candidate.id === control.threadId,
-        );
-        const worker = threadControlToWorker(control, thread ?? null);
-        return worker === null ? [] : [worker];
-      });
+      const merged = mergeWorkersWithThreadScan(directWorkers, controls, scanThreads);
       return {
         controller: reduceBotsControllerState(state.controller, {
           type: "workers-loaded",
-          workers,
-          controls,
+          workers: merged.workers,
+          controls: merged.controls,
           scanKey,
+          ...(workerError === null ? {} : { workerError }),
         }),
       };
     });
@@ -2059,12 +2908,26 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       if (botId === null) return;
-      await Promise.all([loadBotDetail(botId), loadItemsFor(botId)]);
+      await Promise.all([
+        loadBotDetail(botId),
+        loadItemsFor(botId),
+        loadChatsFor(botId),
+        loadWaitsFor(botId),
+        loadAutomationsFor(botId),
+        loadConnectorsFor(botId),
+      ]);
     },
     refreshSelectedBot: async () => {
       const botId = get().controller.selectedBotId;
       if (botId === null) return;
-      await Promise.all([loadBotDetail(botId), loadItemsFor(botId)]);
+      await Promise.all([
+        loadBotDetail(botId),
+        loadItemsFor(botId),
+        loadChatsFor(botId),
+        loadWaitsFor(botId),
+        loadAutomationsFor(botId),
+        loadConnectorsFor(botId),
+      ]);
     },
     refreshItems: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
@@ -2155,6 +3018,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
+      await loadChatsFor(botId);
     },
     resetHomeChat: async (botId, chatId) => {
       const environmentId = get().controller.environmentId;
@@ -2170,6 +3034,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
+      await loadChatsFor(botId);
     },
     openSideChat: async (botId, title) => {
       const environmentId = get().controller.environmentId;
@@ -2185,6 +3050,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
+      await loadChatsFor(botId);
     },
     closeSideChat: async (botId, chatId) => {
       const environmentId = get().controller.environmentId;
@@ -2200,6 +3066,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
+      await loadChatsFor(botId);
     },
     createItem: async (botId, input) => {
       const environmentId = get().controller.environmentId;
@@ -2249,6 +3116,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           comment: result.value.comment,
         }),
       }));
+      await loadCommentsForItem(itemId);
     },
     upsertWait: async (botId, input) => {
       const environmentId = get().controller.environmentId;
@@ -2264,7 +3132,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           wait: result.value.wait,
         }),
       }));
-      await loadCurrent();
+      await loadWaitsFor(botId);
     },
     resolveWait: async (waitId, resolution, status = "resolved") => {
       const environmentId = get().controller.environmentId;
@@ -2283,7 +3151,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           wait: result.value.wait,
         }),
       }));
-      await loadCurrent();
+      await loadWaitsFor(result.value.wait.botId);
     },
     scanWorkers: async (scanKey) => scanWorkersWithTransport(scanKey),
     takeOverThread: async (worker) => {
@@ -2341,6 +3209,328 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
     },
     submitHandoff: async (input) => submitHandoffWithTransport(get(), input),
+    loadAutomations: async (botId) => {
+      const target = botId ?? get().controller.selectedBotId;
+      if (target !== null) await loadAutomationsFor(target);
+    },
+    upsertAutomation: async (botId, input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const payload: BotAutomationUpsertRpcInput = {
+        botId,
+        title: input.title,
+        prompt: input.prompt,
+        schedule: input.schedule,
+        timeZone: input.timeZone,
+        ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
+        ...(input.deliveryTarget === undefined ? {} : { deliveryTarget: input.deliveryTarget }),
+        ...(input.status === undefined ? {} : { status: input.status }),
+      };
+      const result = await defaultInvokerFor(environmentId).automationsUpsert(payload);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "automation-upserted",
+          botId,
+          automation: result.value.automation,
+        }),
+      }));
+      return { ok: true, value: result.value.automation } as const;
+    },
+    pauseAutomation: async (automationId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).automationsPause(automationId);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "automation-upserted",
+          botId: result.value.automation.botId,
+          automation: result.value.automation,
+        }),
+      }));
+      return { ok: true, value: result.value.automation } as const;
+    },
+    resumeAutomation: async (automationId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).automationsResume(automationId);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "automation-upserted",
+          botId: result.value.automation.botId,
+          automation: result.value.automation,
+        }),
+      }));
+      return { ok: true, value: result.value.automation } as const;
+    },
+    runAutomationNow: async (automationId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).automationsRunNow(automationId);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "automation-run-recorded",
+          botId: result.value.run.botId,
+          run: result.value.run,
+        }),
+      }));
+      return { ok: true, value: result.value.run } as const;
+    },
+    loadConnectors: async (botId) => {
+      const target = botId ?? get().controller.selectedBotId;
+      if (target !== null) await loadConnectorsFor(target);
+    },
+    connectConnector: async (botId, input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).connectorsConnect({
+        botId,
+        platform: input.platform,
+        accountId: input.accountId,
+        ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+        ...(input.pairingCode === undefined ? {} : { pairingCode: input.pairingCode }),
+        ...(input.allowedSenderIds === undefined
+          ? {}
+          : { allowedSenderIds: [...input.allowedSenderIds] }),
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "connector-upserted",
+          botId,
+          account: result.value.account,
+        }),
+      }));
+      return { ok: true, value: result.value.account } as const;
+    },
+    disconnectConnector: async (platform, accountId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).connectorsDisconnect({
+        platform,
+        accountId,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "connector-upserted",
+          botId: result.value.account.botId,
+          account: result.value.account,
+        }),
+      }));
+      return { ok: true, value: result.value.account } as const;
+    },
+    loadGroups: async () => {
+      await loadGroupsData();
+    },
+    createGroup: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).groupsCreate(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-upserted",
+          group: result.value.group,
+        }),
+      }));
+      return { ok: true, value: result.value.group } as const;
+    },
+    createGroupThread: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).groupsThreadNew(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-thread-upserted",
+          thread: result.value.thread,
+        }),
+      }));
+      return { ok: true, value: result.value.thread } as const;
+    },
+    sendGroupMessage: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).groupsMessageSend(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-route-recorded",
+          route: result.value,
+        }),
+      }));
+      return result;
+    },
+    stopGroupRun: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).groupsRunStop(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-run-stop-recorded",
+          stop: result.value,
+        }),
+      }));
+      return result;
+    },
+    loadSwitchStatus: async (botId) => {
+      const target = botId ?? get().controller.selectedBotId;
+      if (target !== null) await loadSwitchStatusFor(target);
+    },
+    runSwitchPreflight: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).switchPreflight(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "switch-preflight-loaded",
+          botId: input.botId,
+          report: result.value,
+        }),
+      }));
+      return result;
+    },
+    initiateSwitch: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).switchInitiate({
+        botId: input.botId,
+        targetEnvironmentId: input.targetEnvironmentId,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "switch-state-updated",
+          botId: input.botId,
+          coordinatorSwitch: result.value,
+        }),
+      }));
+      return result;
+    },
+    commitSwitch: async (switchId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).switchCommit({ switchId });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "switch-state-updated",
+          botId: result.value.botId,
+          coordinatorSwitch: result.value,
+        }),
+      }));
+      return result;
+    },
+    createBackup: async (outputDir) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).backupCreate({ outputDir });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "backup-created",
+          manifest: result.value,
+        }),
+      }));
+      return result;
+    },
+    verifyBackup: async (backupDir) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).backupVerify({ backupDir });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "backup-verified",
+          verification: result.value,
+        }),
+      }));
+      return result;
+    },
+    planImport: async (sourceDir) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).importPlan({ sourceDir });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "import-plan-loaded",
+          plan: result.value,
+        }),
+      }));
+      return result;
+    },
+    applyImport: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).importApply(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "import-applied",
+          result: result.value,
+        }),
+      }));
+      return result;
+    },
     setView: (view) => set((state) => ({ ui: switchSidebarView(state.ui, view) })),
     setWorkerQuery: (workerQuery) => set((state) => ({ ui: { ...state.ui, workerQuery } })),
     openCreateDialog: () => set((state) => ({ ui: { ...state.ui, createDialogOpen: true } })),
@@ -2368,36 +3558,31 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   };
 });
 
-let workerScanThreads: ReadonlyArray<{
-  readonly environmentId: EnvironmentId;
-  readonly id: ThreadId;
-  readonly title: string;
-  readonly runtime: { readonly status?: string | null } | null;
-  readonly updatedAt: string;
-  readonly settledOverride: "settled" | "active" | null;
-  readonly hasPendingApprovals: boolean;
-  readonly hasPendingUserInput: boolean;
-  readonly blockedOnThreadWait?: boolean;
-}> = [];
+let workerScanThreads: ReadonlyArray<BotThreadScanThread> = [];
 
-export function setWorkerScanThreadsForTest(
-  threads: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly id: ThreadId;
-    readonly title: string;
-    readonly runtime: { readonly status?: string | null } | null;
-    readonly updatedAt: string;
-    readonly settledOverride: "settled" | "active" | null;
-    readonly hasPendingApprovals: boolean;
-    readonly hasPendingUserInput: boolean;
-    readonly blockedOnThreadWait?: boolean;
-  }>,
-): void {
+export function setWorkerScanThreadsForTest(threads: ReadonlyArray<BotThreadScanThread>): void {
   workerScanThreads = threads;
 }
 
-function getWorkerScanThreads() {
+function getWorkerScanThreads(): ReadonlyArray<BotThreadScanThread> {
   return workerScanThreads;
+}
+
+export function resetBotsStoreForTest(): void {
+  readRequests.clear();
+  workerScanThreads = [];
+  useBotsStore.setState({
+    controller: createInitialBotsControllerState(),
+    ui: {
+      view: "projects",
+      workerQuery: "",
+      createDialogOpen: false,
+      handToBotOpen: false,
+      handToBotThread: null,
+      handToBotThreadTitle: null,
+    },
+    environmentId: null,
+  });
 }
 
 export function useBotsController() {

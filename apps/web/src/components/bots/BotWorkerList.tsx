@@ -221,7 +221,7 @@ export function BotWorkerList({
       {scanning && workers.length === 0 ? (
         <div className="flex items-center gap-2 px-1 py-2 text-sidebar-muted-foreground text-xs">
           <Spinner size="xs" tone="muted" />
-          {gt`Checking thread control…`}
+          {gt`Loading workers and thread control…`}
         </div>
       ) : null}
 
@@ -235,7 +235,7 @@ export function BotWorkerList({
           </span>
           {workers.length === 0 ? (
             <span className="text-2xs opacity-80">
-              {gt`Worker view checks the 24 most recently updated native threads with bots.threadControl.get.`}
+              {gt`Workers appear here after a Bot starts a thread or receives a handoff.`}
             </span>
           ) : null}
         </div>
@@ -350,7 +350,7 @@ export function BotWorkerList({
 
       {workers.length > 0 ? (
         <p className="px-1 text-3xs leading-4 text-sidebar-muted-foreground/70">
-          {gt`Source: native threads checked with bots.threadControl.get (no list-workers RPC yet).`}
+          {gt`Source: live worker list merged with thread control state.`}
         </p>
       ) : null}
     </div>
