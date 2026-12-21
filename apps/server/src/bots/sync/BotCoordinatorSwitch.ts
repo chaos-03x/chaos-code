@@ -1,0 +1,1428 @@
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+
+export const COORDINATOR_STATUSES = ["active", "paused_switching", "recovering"] as const;
+export type CoordinatorStatus = (typeof COORDINATOR_STATUSES)[number];
+
+export const SWITCH_LOG_STATUSES = ["initiated", "committed", "ready", "failed"] as const;
+export type SwitchLogStatus = (typeof SWITCH_LOG_STATUSES)[number];
+
+export const APPROVAL_STATUSES = ["pending", "approved", "rejected"] as const;
+export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+
+export const CoordinatorStatusSchema = Schema.Literals(COORDINATOR_STATUSES);
+export const SwitchLogStatusSchema = Schema.Literals(SWITCH_LOG_STATUSES);
+export const ApprovalStatusSchema = Schema.Literals(APPROVAL_STATUSES);
+
+export class BotEpochStaleError extends Schema.TaggedError<BotEpochStaleError>()(
+  "BotEpochStaleError",
+  {
+    botId: Schema.String,
+    machineId: Schema.String,
+    epoch: Schema.Int,
+    activeEpoch: Schema.Int,
+    activeMachineId: Schema.String,
+    status: Schema.String,
+    operation: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot ${this.botId} coordinator ${this.operation} rejected machine ${this.machineId} epoch ${this.epoch}: active machine is ${this.activeMachineId} epoch ${this.activeEpoch} status ${this.status}.`;
+  }
+}
+
+export class BotCoordinatorNotFoundError extends Schema.TaggedError<BotCoordinatorNotFoundError>()(
+  "BotCoordinatorNotFoundError",
+  {
+    botId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot coordinator state for ${this.botId} does not exist.`;
+  }
+}
+
+export class BotSwitchNotFoundError extends Schema.TaggedError<BotSwitchNotFoundError>()(
+  "BotSwitchNotFoundError",
+  {
+    switchId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot switch request ${this.switchId} does not exist.`;
+  }
+}
+
+export class BotSwitchConflictError extends Schema.TaggedError<BotSwitchConflictError>()(
+  "BotSwitchConflictError",
+  {
+    botId: Schema.String,
+    switchId: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot switch conflict for ${this.botId}/${this.switchId}: ${this.reason}`;
+  }
+}
+
+export class BotSwitchIllegalStateError extends Schema.TaggedError<BotSwitchIllegalStateError>()(
+  "BotSwitchIllegalStateError",
+  {
+    botId: Schema.String,
+    switchId: Schema.String,
+    status: Schema.String,
+    operation: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Cannot ${this.operation} bot switch ${this.switchId} for ${this.botId} while ${this.status}: ${this.reason}`;
+  }
+}
+
+export class BotPreflightFailedError extends Schema.TaggedError<BotPreflightFailedError>()(
+  "BotPreflightFailedError",
+  {
+    botId: Schema.String,
+    targetMachineId: Schema.String,
+    failures: Schema.Array(Schema.String),
+  },
+) {
+  override get message(): string {
+    return `Preflight failed for bot ${this.botId} on ${this.targetMachineId}: ${this.failures.join(", ")}`;
+  }
+}
+
+export class BotApprovalNotFoundError extends Schema.TaggedError<BotApprovalNotFoundError>()(
+  "BotApprovalNotFoundError",
+  {
+    approvalId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot approval ${this.approvalId} does not exist.`;
+  }
+}
+
+export class BotApprovalConflictError extends Schema.TaggedError<BotApprovalConflictError>()(
+  "BotApprovalConflictError",
+  {
+    approvalId: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot approval conflict for ${this.approvalId}: ${this.reason}`;
+  }
+}
+
+export class BotDispatchNotFoundError extends Schema.TaggedError<BotDispatchNotFoundError>()(
+  "BotDispatchNotFoundError",
+  {
+    dispatchId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot dispatch ${this.dispatchId} does not exist.`;
+  }
+}
+
+export class BotDispatchConflictError extends Schema.TaggedError<BotDispatchConflictError>()(
+  "BotDispatchConflictError",
+  {
+    dispatchId: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot dispatch conflict for ${this.dispatchId}: ${this.reason}`;
+  }
+}
+
+export class BotInflightActionConflictError extends Schema.TaggedError<BotInflightActionConflictError>()(
+  "BotInflightActionConflictError",
+  {
+    actionId: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot in-flight action conflict for ${this.actionId}: ${this.reason}`;
+  }
+}
+
+export interface CoordinatorState {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status: CoordinatorStatus;
+  readonly pendingSwitchId: string | null;
+  readonly updatedAt: string;
+}
+
+export interface InflightActionRecord {
+  readonly actionId: string;
+  readonly botId: string;
+  readonly machineId: string;
+  readonly epoch: number;
+  readonly description: string;
+  readonly outcome: string;
+  readonly recordedAt: string;
+}
+
+export interface SwitchRecord {
+  readonly switchId: string;
+  readonly botId: string;
+  readonly fromMachineId: string;
+  readonly toMachineId: string;
+  readonly expectedEpoch: number;
+  readonly newEpoch: number | null;
+  readonly sourceOffline: boolean;
+  readonly status: SwitchLogStatus;
+  readonly inFlightActions: ReadonlyArray<InflightActionRecord>;
+  readonly snapshotDigest: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ApprovalRecord {
+  readonly approvalId: string;
+  readonly botId: string;
+  readonly machineId: string;
+  readonly epoch: number;
+  readonly status: ApprovalStatus;
+  readonly payloadJson: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface DispatchRecord {
+  readonly dispatchId: string;
+  readonly botId: string;
+  readonly machineId: string;
+  readonly epoch: number;
+  readonly payloadJson: string;
+  readonly createdAt: string;
+}
+
+export interface PreflightProbe {
+  readonly connected: boolean;
+  readonly modelAvailable: boolean;
+  readonly repoMapped: boolean;
+  readonly requiredTools: ReadonlyArray<string>;
+  readonly availableTools: ReadonlyArray<string>;
+  readonly authValid: boolean;
+}
+
+export interface PreflightReport {
+  readonly ok: true;
+  readonly botId: string;
+  readonly targetMachineId: string;
+  readonly requiredTools: ReadonlyArray<string>;
+  readonly checkedAt: string;
+}
+
+export interface InitiateSwitchOptions {
+  readonly switchId: string;
+  readonly expectedEpoch: number;
+  readonly sourceOffline: boolean;
+}
+
+export interface RegisterCoordinatorOptions {
+  readonly initialEpoch?: number;
+}
+
+export type BotCoordinatorError =
+  | BotEpochStaleError
+  | BotCoordinatorNotFoundError
+  | BotSwitchNotFoundError
+  | BotSwitchConflictError
+  | BotSwitchIllegalStateError
+  | BotPreflightFailedError
+  | BotApprovalNotFoundError
+  | BotApprovalConflictError
+  | BotDispatchNotFoundError
+  | BotDispatchConflictError
+  | BotInflightActionConflictError;
+
+export const BOT_COORDINATOR_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS bot_coordinator_state (
+  bot_id TEXT PRIMARY KEY,
+  active_machine_id TEXT NOT NULL,
+  active_epoch INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'paused_switching', 'recovering')),
+  pending_switch_id TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_switch_log (
+  switch_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  from_machine_id TEXT NOT NULL,
+  to_machine_id TEXT NOT NULL,
+  expected_epoch INTEGER NOT NULL,
+  new_epoch INTEGER,
+  source_offline INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('initiated', 'committed', 'ready', 'failed')),
+  in_flight_json TEXT NOT NULL,
+  snapshot_digest TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_approvals (
+  approval_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  machine_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_inflight_actions (
+  action_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  machine_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  description TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_dispatches (
+  dispatch_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  machine_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)
+`.trim();
+
+export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> =
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_coordinator_state (
+      bot_id TEXT PRIMARY KEY,
+      active_machine_id TEXT NOT NULL,
+      active_epoch INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('active', 'paused_switching', 'recovering')),
+      pending_switch_id TEXT,
+      updated_at TEXT NOT NULL
+    )
+  `;
+    yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_switch_log (
+      switch_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      from_machine_id TEXT NOT NULL,
+      to_machine_id TEXT NOT NULL,
+      expected_epoch INTEGER NOT NULL,
+      new_epoch INTEGER,
+      source_offline INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('initiated', 'committed', 'ready', 'failed')),
+      in_flight_json TEXT NOT NULL,
+      snapshot_digest TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `;
+    yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_approvals (
+      approval_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      machine_id TEXT NOT NULL,
+      epoch INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `;
+    yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_inflight_actions (
+      action_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      machine_id TEXT NOT NULL,
+      epoch INTEGER NOT NULL,
+      description TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      recorded_at TEXT NOT NULL
+    )
+  `;
+    yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_dispatches (
+      dispatch_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      machine_id TEXT NOT NULL,
+      epoch INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `;
+  });
+
+interface CoordinatorStateRow {
+  readonly bot_id: string;
+  readonly active_machine_id: string;
+  readonly active_epoch: number;
+  readonly status: string;
+  readonly pending_switch_id: string | null;
+  readonly updated_at: string;
+}
+
+interface SwitchRow {
+  readonly switch_id: string;
+  readonly bot_id: string;
+  readonly from_machine_id: string;
+  readonly to_machine_id: string;
+  readonly expected_epoch: number;
+  readonly new_epoch: number | null;
+  readonly source_offline: number;
+  readonly status: string;
+  readonly in_flight_json: string;
+  readonly snapshot_digest: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface ApprovalRow {
+  readonly approval_id: string;
+  readonly bot_id: string;
+  readonly machine_id: string;
+  readonly epoch: number;
+  readonly status: string;
+  readonly payload_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface InflightActionRow {
+  readonly action_id: string;
+  readonly bot_id: string;
+  readonly machine_id: string;
+  readonly epoch: number;
+  readonly description: string;
+  readonly outcome: string;
+  readonly recorded_at: string;
+}
+
+interface DispatchRow {
+  readonly dispatch_id: string;
+  readonly bot_id: string;
+  readonly machine_id: string;
+  readonly epoch: number;
+  readonly payload_json: string;
+  readonly created_at: string;
+}
+
+const asCoordinatorStatus = (value: string): CoordinatorStatus => {
+  if ((COORDINATOR_STATUSES as ReadonlyArray<string>).includes(value)) {
+    return value as CoordinatorStatus;
+  }
+  throw new Error(`Unknown coordinator status: ${value}`);
+};
+
+const asSwitchLogStatus = (value: string): SwitchLogStatus => {
+  if ((SWITCH_LOG_STATUSES as ReadonlyArray<string>).includes(value)) {
+    return value as SwitchLogStatus;
+  }
+  throw new Error(`Unknown switch log status: ${value}`);
+};
+
+const asApprovalStatus = (value: string): ApprovalStatus => {
+  if ((APPROVAL_STATUSES as ReadonlyArray<string>).includes(value)) {
+    return value as ApprovalStatus;
+  }
+  throw new Error(`Unknown approval status: ${value}`);
+};
+
+const rowToCoordinatorState = (row: CoordinatorStateRow): CoordinatorState => ({
+  botId: row.bot_id,
+  activeMachineId: row.active_machine_id,
+  activeEpoch: Number(row.active_epoch),
+  status: asCoordinatorStatus(row.status),
+  pendingSwitchId: row.pending_switch_id,
+  updatedAt: row.updated_at,
+});
+
+const rowToInflightAction = (row: InflightActionRow): InflightActionRecord => ({
+  actionId: row.action_id,
+  botId: row.bot_id,
+  machineId: row.machine_id,
+  epoch: Number(row.epoch),
+  description: row.description,
+  outcome: row.outcome,
+  recordedAt: row.recorded_at,
+});
+
+const rowToSwitch = (row: SwitchRow): SwitchRecord => ({
+  switchId: row.switch_id,
+  botId: row.bot_id,
+  fromMachineId: row.from_machine_id,
+  toMachineId: row.to_machine_id,
+  expectedEpoch: Number(row.expected_epoch),
+  newEpoch: row.new_epoch === null ? null : Number(row.new_epoch),
+  sourceOffline: Number(row.source_offline) === 1,
+  status: asSwitchLogStatus(row.status),
+  inFlightActions: JSON.parse(row.in_flight_json) as ReadonlyArray<InflightActionRecord>,
+  snapshotDigest: row.snapshot_digest,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const rowToApproval = (row: ApprovalRow): ApprovalRecord => ({
+  approvalId: row.approval_id,
+  botId: row.bot_id,
+  machineId: row.machine_id,
+  epoch: Number(row.epoch),
+  status: asApprovalStatus(row.status),
+  payloadJson: row.payload_json,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const rowToDispatch = (row: DispatchRow): DispatchRecord => ({
+  dispatchId: row.dispatch_id,
+  botId: row.bot_id,
+  machineId: row.machine_id,
+  epoch: Number(row.epoch),
+  payloadJson: row.payload_json,
+  createdAt: row.created_at,
+});
+
+const canonicalJson = (value: unknown): string => JSON.stringify(value) ?? "null";
+
+const getStateRow = (sql: SqlClient.SqlClient, botId: string) =>
+  sql<CoordinatorStateRow>`
+    SELECT bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+    FROM bot_coordinator_state
+    WHERE bot_id = ${botId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const requireStateRow = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+): Effect.Effect<CoordinatorStateRow, BotCoordinatorNotFoundError | SqlError.SqlError> =>
+  getStateRow(sql, botId).pipe(
+    Effect.flatMap((row) =>
+      Effect.fromOption(
+        Option.fromUndefinedOr(row),
+        () => new BotCoordinatorNotFoundError({ botId }),
+      ),
+    ),
+  );
+
+const getSwitchRow = (sql: SqlClient.SqlClient, switchId: string) =>
+  sql<SwitchRow>`
+    SELECT switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+      source_offline, status, in_flight_json, snapshot_digest, created_at, updated_at
+    FROM bot_switch_log
+    WHERE switch_id = ${switchId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const requireSwitchRow = (
+  sql: SqlClient.SqlClient,
+  switchId: string,
+): Effect.Effect<SwitchRow, BotSwitchNotFoundError | SqlError.SqlError> =>
+  getSwitchRow(sql, switchId).pipe(
+    Effect.flatMap((row) =>
+      Effect.fromOption(
+        Option.fromUndefinedOr(row),
+        () => new BotSwitchNotFoundError({ switchId }),
+      ),
+    ),
+  );
+
+const assertAuthorizedWithSql = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  machineId: string,
+  epoch: number,
+  operation: string,
+): Effect.Effect<void, BotEpochStaleError | SqlError.SqlError> =>
+  getStateRow(sql, botId).pipe(
+    Effect.flatMap((row) => {
+      if (row === undefined) {
+        return Effect.fail(
+          new BotEpochStaleError({
+            botId,
+            machineId,
+            epoch,
+            activeEpoch: 0,
+            activeMachineId: "",
+            status: "uninitialized",
+            operation,
+          }),
+        );
+      }
+      if (
+        row.status !== "active" ||
+        row.active_machine_id !== machineId ||
+        Number(row.active_epoch) !== epoch
+      ) {
+        return Effect.fail(
+          new BotEpochStaleError({
+            botId,
+            machineId,
+            epoch,
+            activeEpoch: Number(row.active_epoch),
+            activeMachineId: row.active_machine_id,
+            status: row.status,
+            operation,
+          }),
+        );
+      }
+      return Effect.void;
+    }),
+  );
+
+const runRegisterCoordinator = Effect.fn("BotCoordinatorSwitch.runRegisterCoordinator")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  machineId: string,
+  initialEpoch: number,
+) {
+  if (!Number.isInteger(initialEpoch) || initialEpoch < 1) {
+    return yield* new BotSwitchConflictError({
+      botId,
+      switchId: "",
+      reason: `initial epoch must be a positive integer, got ${initialEpoch}`,
+    });
+  }
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const existing = yield* getStateRow(sql, botId);
+      if (existing !== undefined) {
+        const state = rowToCoordinatorState(existing);
+        if (
+          state.activeMachineId === machineId &&
+          state.activeEpoch === initialEpoch &&
+          state.status === "active"
+        ) {
+          return state;
+        }
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId: "",
+          reason: `coordinator already registered on ${state.activeMachineId} epoch ${state.activeEpoch} status ${state.status}`,
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+          )
+          VALUES (${botId}, ${machineId}, ${initialEpoch}, 'active', NULL, ${nowIso})
+        `;
+      return {
+        botId,
+        activeMachineId: machineId,
+        activeEpoch: initialEpoch,
+        status: "active",
+        pendingSwitchId: null,
+        updatedAt: nowIso,
+      } satisfies CoordinatorState;
+    }),
+  );
+});
+
+const runPreflight = Effect.fn("BotCoordinatorSwitch.runPreflight")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  targetMachineId: string,
+  probe: PreflightProbe,
+) {
+  yield* requireStateRow(sql, botId);
+  const failures: Array<string> = [];
+  if (!probe.connected) failures.push("connectivity");
+  if (!probe.modelAvailable) failures.push("model");
+  if (!probe.repoMapped) failures.push("repo_mapping");
+  for (const tool of probe.requiredTools) {
+    if (!probe.availableTools.includes(tool)) failures.push(`tool:${tool}`);
+  }
+  if (!probe.authValid) failures.push("auth");
+  if (failures.length > 0) {
+    return yield* new BotPreflightFailedError({ botId, targetMachineId, failures });
+  }
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  return {
+    ok: true,
+    botId,
+    targetMachineId,
+    requiredTools: [...probe.requiredTools],
+    checkedAt,
+  } satisfies PreflightReport;
+});
+
+const runInitiateSwitch = Effect.fn("BotCoordinatorSwitch.runInitiateSwitch")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  targetMachineId: string,
+  options: InitiateSwitchOptions,
+) {
+  if (options.switchId.trim().length === 0) {
+    return yield* new BotSwitchConflictError({
+      botId,
+      switchId: options.switchId,
+      reason: "switchId must not be empty",
+    });
+  }
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const existingRow = yield* getSwitchRow(sql, options.switchId);
+      if (existingRow !== undefined) {
+        const existing = rowToSwitch(existingRow);
+        if (
+          existing.botId === botId &&
+          existing.toMachineId === targetMachineId &&
+          existing.expectedEpoch === options.expectedEpoch &&
+          existing.sourceOffline === options.sourceOffline
+        ) {
+          return existing;
+        }
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId: options.switchId,
+          reason: "switchId already exists with a different request payload",
+        });
+      }
+      const stateRow = yield* requireStateRow(sql, botId);
+      const state = rowToCoordinatorState(stateRow);
+      if (state.activeEpoch !== options.expectedEpoch) {
+        return yield* new BotEpochStaleError({
+          botId,
+          machineId: targetMachineId,
+          epoch: options.expectedEpoch,
+          activeEpoch: state.activeEpoch,
+          activeMachineId: state.activeMachineId,
+          status: state.status,
+          operation: "initiateSwitch",
+        });
+      }
+      if (state.status !== "active") {
+        return yield* new BotSwitchIllegalStateError({
+          botId,
+          switchId: options.switchId,
+          status: state.status,
+          operation: "initiateSwitch",
+          reason: "a switch can only be initiated while the coordinator is active",
+        });
+      }
+      if (state.activeMachineId === targetMachineId) {
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId: options.switchId,
+          reason: `target machine ${targetMachineId} is already the active coordinator`,
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const inFlightRows = options.sourceOffline
+        ? yield* sql<InflightActionRow>`
+              SELECT action_id, bot_id, machine_id, epoch, description, outcome, recorded_at
+              FROM bot_inflight_actions
+              WHERE bot_id = ${botId}
+                AND machine_id = ${state.activeMachineId}
+                AND epoch = ${state.activeEpoch}
+              ORDER BY action_id
+            `
+        : [];
+      const inFlightActions = inFlightRows.map(rowToInflightAction);
+      const inFlightJson = canonicalJson(inFlightActions);
+      yield* sql`
+          INSERT INTO bot_switch_log (
+            switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+            source_offline, status, in_flight_json, snapshot_digest, created_at, updated_at
+          )
+          VALUES (
+            ${options.switchId}, ${botId}, ${state.activeMachineId}, ${targetMachineId},
+            ${options.expectedEpoch}, NULL, ${options.sourceOffline ? 1 : 0}, 'initiated',
+            ${inFlightJson}, NULL, ${nowIso}, ${nowIso}
+          )
+        `;
+      yield* sql`
+          UPDATE bot_coordinator_state
+          SET status = 'paused_switching',
+            pending_switch_id = ${options.switchId},
+            updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+        `;
+      return {
+        switchId: options.switchId,
+        botId,
+        fromMachineId: state.activeMachineId,
+        toMachineId: targetMachineId,
+        expectedEpoch: options.expectedEpoch,
+        newEpoch: null,
+        sourceOffline: options.sourceOffline,
+        status: "initiated",
+        inFlightActions,
+        snapshotDigest: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      } satisfies SwitchRecord;
+    }),
+  );
+});
+
+const runCommitSwitch = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  switchId: string,
+  targetMachineId: string,
+): Effect.Effect<
+  SwitchRecord,
+  | BotCoordinatorNotFoundError
+  | BotSwitchNotFoundError
+  | BotSwitchConflictError
+  | BotSwitchIllegalStateError
+  | BotEpochStaleError
+  | SqlError.SqlError
+> =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      const switchRow = yield* requireSwitchRow(sql, switchId);
+      if (switchRow.bot_id !== botId || switchRow.to_machine_id !== targetMachineId) {
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId,
+          reason: `switch belongs to bot ${switchRow.bot_id} target ${switchRow.to_machine_id}`,
+        });
+      }
+      if (switchRow.status === "committed" || switchRow.status === "ready") {
+        return rowToSwitch(switchRow);
+      }
+      if (switchRow.status !== "initiated") {
+        return yield* new BotSwitchIllegalStateError({
+          botId,
+          switchId,
+          status: switchRow.status,
+          operation: "commitSwitch",
+          reason: "switch is not awaiting commit",
+        });
+      }
+      const stateRow = yield* requireStateRow(sql, botId);
+      if (stateRow.status !== "paused_switching" || stateRow.pending_switch_id !== switchId) {
+        return yield* new BotSwitchIllegalStateError({
+          botId,
+          switchId,
+          status: stateRow.status,
+          operation: "commitSwitch",
+          reason: "coordinator is not paused for this switch",
+        });
+      }
+      if (Number(stateRow.active_epoch) !== Number(switchRow.expected_epoch)) {
+        return yield* new BotEpochStaleError({
+          botId,
+          machineId: targetMachineId,
+          epoch: Number(switchRow.expected_epoch),
+          activeEpoch: Number(stateRow.active_epoch),
+          activeMachineId: stateRow.active_machine_id,
+          status: stateRow.status,
+          operation: "commitSwitch",
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const newEpoch = Number(stateRow.active_epoch) + 1;
+      yield* sql`
+        UPDATE bot_coordinator_state
+        SET active_machine_id = ${targetMachineId},
+          active_epoch = ${newEpoch},
+          status = 'recovering',
+          pending_switch_id = ${switchId},
+          updated_at = ${nowIso}
+        WHERE bot_id = ${botId}
+      `;
+      const updatedRows = yield* sql<SwitchRow>`
+        UPDATE bot_switch_log
+        SET new_epoch = ${newEpoch},
+          status = 'committed',
+          updated_at = ${nowIso}
+        WHERE switch_id = ${switchId}
+        RETURNING switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+          source_offline, status, in_flight_json, snapshot_digest, created_at, updated_at
+      `;
+      const updated = updatedRows[0];
+      if (updated === undefined) {
+        return yield* new BotSwitchNotFoundError({ switchId });
+      }
+      return rowToSwitch(updated);
+    }),
+  );
+
+const runMarkTargetReady = Effect.fn("BotCoordinatorSwitch.runMarkTargetReady")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  switchId: string,
+  machineId: string,
+  epoch: number,
+  snapshotDigest: string,
+) {
+  if (!/^[0-9a-f]{64}$/.test(snapshotDigest)) {
+    return yield* new BotSwitchConflictError({
+      botId,
+      switchId,
+      reason: "snapshotDigest must be a lowercase SHA-256 hex digest",
+    });
+  }
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const stateRow = yield* requireStateRow(sql, botId);
+      if (stateRow.active_machine_id !== machineId || Number(stateRow.active_epoch) !== epoch) {
+        return yield* new BotEpochStaleError({
+          botId,
+          machineId,
+          epoch,
+          activeEpoch: Number(stateRow.active_epoch),
+          activeMachineId: stateRow.active_machine_id,
+          status: stateRow.status,
+          operation: "markTargetReady",
+        });
+      }
+      const switchRow = yield* requireSwitchRow(sql, switchId);
+      if (switchRow.bot_id !== botId || switchRow.to_machine_id !== machineId) {
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId,
+          reason: `switch target is ${switchRow.to_machine_id} for bot ${switchRow.bot_id}`,
+        });
+      }
+      const current = rowToSwitch(switchRow);
+      if (current.newEpoch !== null && current.newEpoch !== epoch) {
+        return yield* new BotEpochStaleError({
+          botId,
+          machineId,
+          epoch,
+          activeEpoch: Number(stateRow.active_epoch),
+          activeMachineId: stateRow.active_machine_id,
+          status: stateRow.status,
+          operation: "markTargetReady",
+        });
+      }
+      if (stateRow.status === "active") {
+        if (
+          stateRow.pending_switch_id === null &&
+          current.status === "ready" &&
+          current.snapshotDigest === snapshotDigest
+        ) {
+          return current;
+        }
+        return yield* new BotSwitchIllegalStateError({
+          botId,
+          switchId,
+          status: stateRow.status,
+          operation: "markTargetReady",
+          reason: "coordinator is already active without a matching ready switch",
+        });
+      }
+      if (
+        stateRow.status !== "recovering" ||
+        stateRow.pending_switch_id !== switchId ||
+        current.status !== "committed"
+      ) {
+        return yield* new BotSwitchIllegalStateError({
+          botId,
+          switchId,
+          status: stateRow.status,
+          operation: "markTargetReady",
+          reason: "coordinator is not recovering for this committed switch",
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+          UPDATE bot_coordinator_state
+          SET status = 'active',
+            pending_switch_id = NULL,
+            updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+        `;
+      const updatedRows = yield* sql<SwitchRow>`
+          UPDATE bot_switch_log
+          SET status = 'ready',
+            snapshot_digest = ${snapshotDigest},
+            updated_at = ${nowIso}
+          WHERE switch_id = ${switchId}
+          RETURNING switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+            source_offline, status, in_flight_json, snapshot_digest, created_at, updated_at
+        `;
+      const updated = updatedRows[0];
+      if (updated === undefined) {
+        return yield* new BotSwitchNotFoundError({ switchId });
+      }
+      return rowToSwitch(updated);
+    }),
+  );
+});
+
+const runRecordInflightAction = Effect.fn("BotCoordinatorSwitch.runRecordInflightAction")(
+  function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+    actionId: string,
+    machineId: string,
+    epoch: number,
+    description: string,
+  ) {
+    if (actionId.trim().length === 0) {
+      return yield* new BotInflightActionConflictError({
+        actionId,
+        reason: "actionId must not be empty",
+      });
+    }
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* assertAuthorizedWithSql(sql, botId, machineId, epoch, "recordInflightAction");
+        const existingRows = yield* sql<InflightActionRow>`
+          SELECT action_id, bot_id, machine_id, epoch, description, outcome, recorded_at
+          FROM bot_inflight_actions
+          WHERE action_id = ${actionId}
+          LIMIT 1
+        `;
+        const existing = existingRows[0];
+        if (existing !== undefined) {
+          if (
+            existing.bot_id === botId &&
+            existing.machine_id === machineId &&
+            Number(existing.epoch) === epoch &&
+            existing.description === description
+          ) {
+            return rowToInflightAction(existing);
+          }
+          return yield* new BotInflightActionConflictError({
+            actionId,
+            reason: "actionId already recorded with a different payload",
+          });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO bot_inflight_actions (
+            action_id, bot_id, machine_id, epoch, description, outcome, recorded_at
+          )
+          VALUES (${actionId}, ${botId}, ${machineId}, ${epoch}, ${description}, 'unknown', ${nowIso})
+        `;
+        return {
+          actionId,
+          botId,
+          machineId,
+          epoch,
+          description,
+          outcome: "unknown",
+          recordedAt: nowIso,
+        } satisfies InflightActionRecord;
+      }),
+    );
+  },
+);
+
+const runCreateApproval = Effect.fn("BotCoordinatorSwitch.runCreateApproval")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  approvalId: string,
+  machineId: string,
+  epoch: number,
+  payload: unknown,
+) {
+  if (approvalId.trim().length === 0) {
+    return yield* new BotApprovalConflictError({
+      approvalId,
+      reason: "approvalId must not be empty",
+    });
+  }
+  const payloadJson = canonicalJson(payload);
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* assertAuthorizedWithSql(sql, botId, machineId, epoch, "createApproval");
+      const existingRows = yield* sql<ApprovalRow>`
+          SELECT approval_id, bot_id, machine_id, epoch, status, payload_json, created_at, updated_at
+          FROM bot_approvals
+          WHERE approval_id = ${approvalId}
+          LIMIT 1
+        `;
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (
+          existing.bot_id === botId &&
+          existing.machine_id === machineId &&
+          Number(existing.epoch) === epoch &&
+          existing.payload_json === payloadJson &&
+          existing.status === "pending"
+        ) {
+          return rowToApproval(existing);
+        }
+        return yield* new BotApprovalConflictError({
+          approvalId,
+          reason: "approvalId already exists with a different request or non-pending status",
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+          INSERT INTO bot_approvals (
+            approval_id, bot_id, machine_id, epoch, status, payload_json, created_at, updated_at
+          )
+          VALUES (${approvalId}, ${botId}, ${machineId}, ${epoch}, 'pending', ${payloadJson}, ${nowIso}, ${nowIso})
+        `;
+      return {
+        approvalId,
+        botId,
+        machineId,
+        epoch,
+        status: "pending",
+        payloadJson,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      } satisfies ApprovalRecord;
+    }),
+  );
+});
+
+const runCommitApproval = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  approvalId: string,
+  machineId: string,
+  epoch: number,
+  decision: "approved" | "rejected",
+): Effect.Effect<
+  ApprovalRecord,
+  BotEpochStaleError | BotApprovalNotFoundError | BotApprovalConflictError | SqlError.SqlError
+> =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      yield* assertAuthorizedWithSql(sql, botId, machineId, epoch, "commitApproval");
+      const existingRows = yield* sql<ApprovalRow>`
+        SELECT approval_id, bot_id, machine_id, epoch, status, payload_json, created_at, updated_at
+        FROM bot_approvals
+        WHERE approval_id = ${approvalId}
+        LIMIT 1
+      `;
+      const existing = existingRows[0];
+      if (existing === undefined || existing.bot_id !== botId) {
+        return yield* new BotApprovalNotFoundError({ approvalId });
+      }
+      if (existing.status !== "pending") {
+        if (existing.status === decision) {
+          return rowToApproval(existing);
+        }
+        return yield* new BotApprovalConflictError({
+          approvalId,
+          reason: `approval is already ${existing.status}`,
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const updatedRows = yield* sql<ApprovalRow>`
+        UPDATE bot_approvals
+        SET status = ${decision}, updated_at = ${nowIso}
+        WHERE approval_id = ${approvalId}
+        RETURNING approval_id, bot_id, machine_id, epoch, status, payload_json, created_at, updated_at
+      `;
+      const updated = updatedRows[0];
+      if (updated === undefined) {
+        return yield* new BotApprovalNotFoundError({ approvalId });
+      }
+      return rowToApproval(updated);
+    }),
+  );
+
+const runDispatchAction = Effect.fn("BotCoordinatorSwitch.runDispatchAction")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  dispatchId: string,
+  machineId: string,
+  epoch: number,
+  payload: unknown,
+) {
+  if (dispatchId.trim().length === 0) {
+    return yield* new BotDispatchConflictError({
+      dispatchId,
+      reason: "dispatchId must not be empty",
+    });
+  }
+  const payloadJson = canonicalJson(payload);
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* assertAuthorizedWithSql(sql, botId, machineId, epoch, "dispatchAction");
+      const existingRows = yield* sql<DispatchRow>`
+          SELECT dispatch_id, bot_id, machine_id, epoch, payload_json, created_at
+          FROM bot_dispatches
+          WHERE dispatch_id = ${dispatchId}
+          LIMIT 1
+        `;
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (
+          existing.bot_id === botId &&
+          existing.machine_id === machineId &&
+          Number(existing.epoch) === epoch &&
+          existing.payload_json === payloadJson
+        ) {
+          return rowToDispatch(existing);
+        }
+        return yield* new BotDispatchConflictError({
+          dispatchId,
+          reason: "dispatchId already exists with a different payload",
+        });
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+          INSERT INTO bot_dispatches (dispatch_id, bot_id, machine_id, epoch, payload_json, created_at)
+          VALUES (${dispatchId}, ${botId}, ${machineId}, ${epoch}, ${payloadJson}, ${nowIso})
+        `;
+      return {
+        dispatchId,
+        botId,
+        machineId,
+        epoch,
+        payloadJson,
+        createdAt: nowIso,
+      } satisfies DispatchRecord;
+    }),
+  );
+});
+
+const getApprovalRow = (sql: SqlClient.SqlClient, approvalId: string) =>
+  sql<ApprovalRow>`
+    SELECT approval_id, bot_id, machine_id, epoch, status, payload_json, created_at, updated_at
+    FROM bot_approvals
+    WHERE approval_id = ${approvalId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const getDispatchRow = (sql: SqlClient.SqlClient, dispatchId: string) =>
+  sql<DispatchRow>`
+    SELECT dispatch_id, bot_id, machine_id, epoch, payload_json, created_at
+    FROM bot_dispatches
+    WHERE dispatch_id = ${dispatchId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+export interface BotCoordinatorSwitchShape {
+  readonly initSchema: Effect.Effect<void, SqlError.SqlError>;
+  readonly registerCoordinator: (
+    botId: string,
+    machineId: string,
+    options?: RegisterCoordinatorOptions,
+  ) => Effect.Effect<CoordinatorState, BotSwitchConflictError | SqlError.SqlError>;
+  readonly getCoordinatorState: (
+    botId: string,
+  ) => Effect.Effect<Option.Option<CoordinatorState>, SqlError.SqlError>;
+  readonly getSwitch: (
+    switchId: string,
+  ) => Effect.Effect<Option.Option<SwitchRecord>, SqlError.SqlError>;
+  readonly getApproval: (
+    approvalId: string,
+  ) => Effect.Effect<Option.Option<ApprovalRecord>, SqlError.SqlError>;
+  readonly getDispatch: (
+    dispatchId: string,
+  ) => Effect.Effect<Option.Option<DispatchRecord>, SqlError.SqlError>;
+  readonly preflight: (
+    botId: string,
+    targetMachineId: string,
+    probe: PreflightProbe,
+  ) => Effect.Effect<
+    PreflightReport,
+    BotCoordinatorNotFoundError | BotPreflightFailedError | SqlError.SqlError
+  >;
+  readonly initiateSwitch: (
+    botId: string,
+    targetMachineId: string,
+    options: InitiateSwitchOptions,
+  ) => Effect.Effect<
+    SwitchRecord,
+    | BotCoordinatorNotFoundError
+    | BotSwitchConflictError
+    | BotSwitchIllegalStateError
+    | BotEpochStaleError
+    | SqlError.SqlError
+  >;
+  readonly commitSwitch: (
+    botId: string,
+    switchId: string,
+    targetMachineId: string,
+  ) => Effect.Effect<
+    SwitchRecord,
+    | BotCoordinatorNotFoundError
+    | BotSwitchNotFoundError
+    | BotSwitchConflictError
+    | BotSwitchIllegalStateError
+    | BotEpochStaleError
+    | SqlError.SqlError
+  >;
+  readonly markTargetReady: (
+    botId: string,
+    switchId: string,
+    machineId: string,
+    epoch: number,
+    snapshotDigest: string,
+  ) => Effect.Effect<
+    SwitchRecord,
+    | BotCoordinatorNotFoundError
+    | BotSwitchNotFoundError
+    | BotSwitchConflictError
+    | BotSwitchIllegalStateError
+    | BotEpochStaleError
+    | SqlError.SqlError
+  >;
+  readonly assertCoordinatorAuthorized: (
+    botId: string,
+    machineId: string,
+    epoch: number,
+  ) => Effect.Effect<void, BotEpochStaleError | SqlError.SqlError>;
+  readonly recordInflightAction: (
+    botId: string,
+    actionId: string,
+    machineId: string,
+    epoch: number,
+    description: string,
+  ) => Effect.Effect<
+    InflightActionRecord,
+    BotEpochStaleError | BotInflightActionConflictError | SqlError.SqlError
+  >;
+  readonly createApproval: (
+    botId: string,
+    approvalId: string,
+    machineId: string,
+    epoch: number,
+    payload: unknown,
+  ) => Effect.Effect<
+    ApprovalRecord,
+    BotEpochStaleError | BotApprovalConflictError | SqlError.SqlError
+  >;
+  readonly commitApproval: (
+    botId: string,
+    approvalId: string,
+    machineId: string,
+    epoch: number,
+    decision: "approved" | "rejected",
+  ) => Effect.Effect<
+    ApprovalRecord,
+    BotEpochStaleError | BotApprovalNotFoundError | BotApprovalConflictError | SqlError.SqlError
+  >;
+  readonly dispatchAction: (
+    botId: string,
+    dispatchId: string,
+    machineId: string,
+    epoch: number,
+    payload: unknown,
+  ) => Effect.Effect<
+    DispatchRecord,
+    BotEpochStaleError | BotDispatchConflictError | SqlError.SqlError
+  >;
+}
+
+export class BotCoordinatorSwitch extends Context.Service<
+  BotCoordinatorSwitch,
+  BotCoordinatorSwitchShape
+>()("t3/bots/sync/BotCoordinatorSwitch") {}
+
+export const layer: Layer.Layer<BotCoordinatorSwitch, SqlError.SqlError, SqlClient.SqlClient> =
+  Layer.effect(
+    BotCoordinatorSwitch,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const initSchema = initBotCoordinatorSchema.pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+      yield* initSchema;
+      return BotCoordinatorSwitch.of({
+        initSchema,
+        registerCoordinator: Effect.fn("BotCoordinatorSwitch.registerCoordinator")(
+          (botId: string, machineId: string, options?: RegisterCoordinatorOptions) =>
+            runRegisterCoordinator(sql, botId, machineId, options?.initialEpoch ?? 1),
+        ),
+        getCoordinatorState: Effect.fn("BotCoordinatorSwitch.getCoordinatorState")(
+          (botId: string) =>
+            getStateRow(sql, botId).pipe(
+              Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToCoordinatorState)),
+            ),
+        ),
+        getSwitch: Effect.fn("BotCoordinatorSwitch.getSwitch")((switchId: string) =>
+          getSwitchRow(sql, switchId).pipe(
+            Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToSwitch)),
+          ),
+        ),
+        getApproval: Effect.fn("BotCoordinatorSwitch.getApproval")((approvalId: string) =>
+          getApprovalRow(sql, approvalId).pipe(
+            Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToApproval)),
+          ),
+        ),
+        getDispatch: Effect.fn("BotCoordinatorSwitch.getDispatch")((dispatchId: string) =>
+          getDispatchRow(sql, dispatchId).pipe(
+            Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToDispatch)),
+          ),
+        ),
+        preflight: Effect.fn("BotCoordinatorSwitch.preflight")(
+          (botId: string, targetMachineId: string, probe: PreflightProbe) =>
+            runPreflight(sql, botId, targetMachineId, probe),
+        ),
+        initiateSwitch: Effect.fn("BotCoordinatorSwitch.initiateSwitch")(
+          (botId: string, targetMachineId: string, options: InitiateSwitchOptions) =>
+            runInitiateSwitch(sql, botId, targetMachineId, options),
+        ),
+        commitSwitch: Effect.fn("BotCoordinatorSwitch.commitSwitch")(
+          (botId: string, switchId: string, targetMachineId: string) =>
+            runCommitSwitch(sql, botId, switchId, targetMachineId),
+        ),
+        markTargetReady: Effect.fn("BotCoordinatorSwitch.markTargetReady")(
+          (
+            botId: string,
+            switchId: string,
+            machineId: string,
+            epoch: number,
+            snapshotDigest: string,
+          ) => runMarkTargetReady(sql, botId, switchId, machineId, epoch, snapshotDigest),
+        ),
+        assertCoordinatorAuthorized: Effect.fn("BotCoordinatorSwitch.assertCoordinatorAuthorized")(
+          (botId: string, machineId: string, epoch: number) =>
+            assertAuthorizedWithSql(sql, botId, machineId, epoch, "authorize"),
+        ),
+        recordInflightAction: Effect.fn("BotCoordinatorSwitch.recordInflightAction")(
+          (
+            botId: string,
+            actionId: string,
+            machineId: string,
+            epoch: number,
+            description: string,
+          ) => runRecordInflightAction(sql, botId, actionId, machineId, epoch, description),
+        ),
+        createApproval: Effect.fn("BotCoordinatorSwitch.createApproval")(
+          (botId: string, approvalId: string, machineId: string, epoch: number, payload: unknown) =>
+            runCreateApproval(sql, botId, approvalId, machineId, epoch, payload),
+        ),
+        commitApproval: Effect.fn("BotCoordinatorSwitch.commitApproval")(
+          (
+            botId: string,
+            approvalId: string,
+            machineId: string,
+            epoch: number,
+            decision: "approved" | "rejected",
+          ) => runCommitApproval(sql, botId, approvalId, machineId, epoch, decision),
+        ),
+        dispatchAction: Effect.fn("BotCoordinatorSwitch.dispatchAction")(
+          (botId: string, dispatchId: string, machineId: string, epoch: number, payload: unknown) =>
+            runDispatchAction(sql, botId, dispatchId, machineId, epoch, payload),
+        ),
+      });
+    }),
+  );
+
+export const getCoordinatorState = (sql: SqlClient.SqlClient, botId: string) =>
+  getStateRow(sql, botId).pipe(
+    Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToCoordinatorState)),
+  );
+
+export const assertCoordinatorAuthorizedWithSql = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  machineId: string,
+  epoch: number,
+  operation = "authorize",
+): Effect.Effect<void, BotEpochStaleError | SqlError.SqlError> =>
+  assertAuthorizedWithSql(sql, botId, machineId, epoch, operation);
