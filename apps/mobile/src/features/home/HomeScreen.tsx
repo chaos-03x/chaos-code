@@ -138,6 +138,7 @@ import {
   useThreadListSelection,
   type BulkThreadListHandlers,
 } from "../threads/ThreadListSelectionBar";
+import { BotStrip } from "../bots/BotStrip";
 
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
@@ -959,6 +960,7 @@ export function HomeScreen(props: HomeScreenProps) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
+          <BotStrip environmentId={props.selectedEnvironmentId} />
           <View className="flex-1">
             <View
               className={cn(
@@ -1011,6 +1013,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
   const listHeader = (
     <>
+      <BotStrip environmentId={props.selectedEnvironmentId} />
       {topSpacer}
       {Platform.OS === "ios" && workspace ? (
         <ThreadListFilters
@@ -1085,6 +1088,7 @@ export function HomeScreen(props: HomeScreenProps) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface="screen">
+          <BotStrip environmentId={props.selectedEnvironmentId} />
           <View className="flex-1">
             <View
               className="flex-1 items-center justify-center px-4"

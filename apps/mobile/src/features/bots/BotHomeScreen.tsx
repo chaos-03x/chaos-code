@@ -1,0 +1,1073 @@
+import type { StaticScreenProps } from "@react-navigation/native";
+import { partitionWorkersByState } from "@t3tools/client-runtime/bots";
+import type { BotWorkerSummary, ThreadId } from "@t3tools/contracts";
+import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
+import { useGT } from "gt-react-native";
+import { useState, type ReactNode } from "react";
+import { ScrollView, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { Button } from "../../components/ui/Button";
+import { Chip } from "../../components/ui/Chip";
+import * as Dialog from "../../components/ui/Dialog";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { Notice } from "../../components/ui/Notice";
+import { SettingsScreen } from "../settings/components/SettingsScreen";
+import { useWorkspaceEnvironments } from "../../state/workspace";
+import {
+  BOT_MEMORY_FILES,
+  normalizeBotHomeRouteParams,
+  resolveBotEnvironmentId,
+  type BotMemoryFileName,
+} from "./botLogic";
+import {
+  useBotHome,
+  useBotMemory,
+  type BotChatView,
+  type BotCommentView,
+  type BotItemView,
+  type BotNowView,
+  type BotRecordView,
+  type BotThreadControlView,
+  type BotWaitView,
+  type MobileBotHomeReturn,
+  type MobileBotMemoryReturn,
+  type BotCallResult,
+} from "./useMobileBots";
+
+function BotCard(props: {
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
+      <View className="gap-0.5">
+        <Text className="text-base font-t3-bold text-foreground">{props.title}</Text>
+        {props.subtitle ? (
+          <Text className="text-xs text-foreground-muted">{props.subtitle}</Text>
+        ) : null}
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+function errorMessage(result: BotCallResult<unknown>): string {
+  if (result.ok) return "";
+  const conflict = result.error.conflict;
+  if (conflict !== null && conflict.expectedVersion !== null && conflict.actualVersion !== null) {
+    return `${result.error.message} (expected v${conflict.expectedVersion}, server v${conflict.actualVersion})`;
+  }
+  return result.error.message;
+}
+
+function BotSummaryCard(props: { readonly bot: BotRecordView }) {
+  const gt = useGT();
+  return (
+    <BotCard title={props.bot.name} subtitle={gt`Bot profile`}>
+      <View className="flex-row flex-wrap gap-2">
+        <Chip
+          size="small"
+          label={
+            props.bot.status === "active"
+              ? gt`Active`
+              : props.bot.status === "paused"
+                ? gt`Paused`
+                : gt`Archived`
+          }
+          selected={props.bot.status === "active"}
+        />
+        {props.bot.templateId !== null ? (
+          <Chip size="small" label={gt`Template: ${{ id: props.bot.templateId }}`} />
+        ) : (
+          <Chip size="small" label={gt`Blank bot`} />
+        )}
+        {props.bot.mascot !== null ? (
+          <Chip size="small" label={gt`Mascot: ${{ mascot: props.bot.mascot }}`} />
+        ) : null}
+      </View>
+    </BotCard>
+  );
+}
+
+function HomeChatCard(props: {
+  readonly chat: BotChatView | null;
+  readonly onOpen: MobileBotHomeReturn["openHomeChat"];
+  readonly onReset: MobileBotHomeReturn["resetHomeChat"];
+}) {
+  const gt = useGT();
+  const [busy, setBusy] = useState<"open" | "reset" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const open = async () => {
+    setBusy("open");
+    setError(null);
+    const result = await props.onOpen();
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  const reset = () => {
+    Dialog.confirm({
+      title: gt`Reset home chat?`,
+      message: gt`The current home chat is archived and a fresh home chat opens.`,
+      confirmText: gt`Reset`,
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setBusy("reset");
+          setError(null);
+          const result = await props.onReset();
+          if (result !== null && !result.ok) setError(errorMessage(result));
+          setBusy(null);
+        })();
+      },
+    });
+  };
+
+  return (
+    <BotCard title={gt`Home chat`} subtitle={gt`The bot's main coordination chat`}>
+      {props.chat === null ? (
+        <Text className="text-sm text-foreground-muted">{gt`No home chat loaded yet.`}</Text>
+      ) : (
+        <View className="gap-1 rounded-xl bg-subtle p-3">
+          <Text className="font-t3-medium text-foreground">
+            {props.chat.title ?? gt`Home chat`}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Chat ${{ id: props.chat.chatId }} · ${{ status: props.chat.status }}`}
+          </Text>
+        </View>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <View className="flex-row flex-wrap gap-2">
+        <Button
+          label={gt`Open home chat`}
+          icon="bubble.left"
+          size="compact"
+          loading={busy === "open"}
+          disabled={busy !== null}
+          onPress={() => void open()}
+        />
+        <Button
+          label={gt`Reset home chat`}
+          icon="arrow.clockwise"
+          size="compact"
+          tone="secondary"
+          loading={busy === "reset"}
+          disabled={busy !== null}
+          onPress={reset}
+        />
+      </View>
+    </BotCard>
+  );
+}
+
+function SideChatsCard(props: {
+  readonly chats: ReadonlyArray<BotChatView>;
+  readonly onOpen: MobileBotHomeReturn["openSideChat"];
+  readonly onClose: MobileBotHomeReturn["closeSideChat"];
+}) {
+  const gt = useGT();
+  const [title, setTitle] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const open = async () => {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) {
+      setError(gt`Enter a title for the side chat.`);
+      return;
+    }
+    setBusy("open");
+    setError(null);
+    const result = await props.onOpen(trimmed);
+    if (result !== null) {
+      if (result.ok) setTitle("");
+      else setError(errorMessage(result));
+    }
+    setBusy(null);
+  };
+
+  const close = async (chatId: string) => {
+    setBusy(chatId);
+    setError(null);
+    const result = await props.onClose(chatId);
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  return (
+    <BotCard title={gt`Side chats`} subtitle={gt`Focused conversations attached to this bot`}>
+      <View className="flex-row gap-2">
+        <AppTextInput
+          accessibilityLabel={gt`Side chat title`}
+          placeholder={gt`What should this side chat cover?`}
+          value={title}
+          onChangeText={setTitle}
+          className="min-h-11 flex-1 py-2"
+        />
+        <Button
+          label={gt`Open`}
+          size="compact"
+          loading={busy === "open"}
+          disabled={busy !== null}
+          onPress={() => void open()}
+        />
+      </View>
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {props.chats.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`No side chats opened on this device yet. Existing side chats are not listed by this server build.`}
+        </Text>
+      ) : (
+        <View className="gap-2">
+          {props.chats.map((chat) => (
+            <View
+              key={chat.chatId}
+              className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
+            >
+              <View className="min-w-0 flex-1">
+                <Text numberOfLines={1} className="font-t3-medium text-foreground">
+                  {chat.title ?? gt`Side chat`}
+                </Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`${{ id: chat.chatId }} · ${{ status: chat.status }}`}
+                </Text>
+              </View>
+              {chat.status === "open" ? (
+                <Button
+                  label={gt`Close`}
+                  size="compact"
+                  tone="secondary"
+                  loading={busy === chat.chatId}
+                  disabled={busy !== null}
+                  onPress={() => void close(chat.chatId)}
+                />
+              ) : null}
+            </View>
+          ))}
+        </View>
+      )}
+    </BotCard>
+  );
+}
+
+function NeedsNowCard(props: { readonly now: BotNowView | null; readonly needsYou: number }) {
+  const gt = useGT();
+  if (props.now === null) {
+    return (
+      <BotCard title={gt`Needs you`}>
+        <Text className="text-sm text-foreground-muted">{gt`Loading bot needs…`}</Text>
+      </BotCard>
+    );
+  }
+  return (
+    <BotCard
+      title={gt`Needs you`}
+      subtitle={gt`${{ needs: String(props.needsYou) }} needing you · ${{ working: String(props.now.working) }} working`}
+    >
+      {props.now.needs.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">{gt`Nothing needs you right now.`}</Text>
+      ) : (
+        <View className="gap-2">
+          {props.now.needs.map((need) => (
+            <View key={need.key} className="rounded-xl bg-subtle p-3">
+              <Text className="font-t3-medium text-foreground">{need.title ?? need.kind}</Text>
+              <Text selectable className="text-xs text-foreground-muted">
+                {need.kind}
+                {need.chatId === null ? "" : ` · ${need.chatId}`}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
+      {props.now.passiveWaits.length > 0 ? (
+        <View className="gap-1">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {gt`Waiting in background`}
+          </Text>
+          {props.now.passiveWaits.map((wait) => (
+            <Text key={wait.key} className="text-sm text-foreground-muted">
+              {wait.label}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+    </BotCard>
+  );
+}
+
+function statusLabel(status: BotItemView["status"], gt: ReturnType<typeof useGT>): string {
+  switch (status) {
+    case "planned":
+      return gt`Planned`;
+    case "working":
+      return gt`Working`;
+    case "waiting":
+      return gt`Waiting`;
+    case "needs_you":
+      return gt`Needs you`;
+    case "done":
+      return gt`Done`;
+    case "canceled":
+      return gt`Canceled`;
+  }
+}
+
+const ITEM_STATUS_OPTIONS: ReadonlyArray<BotItemView["status"]> = [
+  "planned",
+  "working",
+  "waiting",
+  "needs_you",
+  "done",
+  "canceled",
+];
+
+type BotItemUpdateStatus = BotItemView["status"];
+
+function ItemRow(props: {
+  readonly item: BotItemView;
+  readonly comments: ReadonlyArray<BotCommentView>;
+  readonly onUpdate: MobileBotHomeReturn["updateItem"];
+  readonly onComment: MobileBotHomeReturn["addItemComment"];
+}) {
+  const gt = useGT();
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const updateStatus = async (status: BotItemUpdateStatus) => {
+    if (status === props.item.status) return;
+    setBusy(status);
+    setError(null);
+    const result = await props.onUpdate({
+      itemId: props.item.itemId,
+      expectedVersion: props.item.version,
+      status,
+    });
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  const addComment = async () => {
+    const body = comment.trim();
+    if (body.length === 0) return;
+    setBusy("comment");
+    setError(null);
+    const result = await props.onComment({ itemId: props.item.itemId, body });
+    if (result !== null) {
+      if (result.ok) setComment("");
+      else setError(errorMessage(result));
+    }
+    setBusy(null);
+  };
+
+  return (
+    <View className="gap-2 rounded-2xl border border-border-subtle p-3">
+      <View className="flex-row items-start gap-2">
+        <Text className="text-xs font-t3-bold text-foreground-muted">#{props.item.number}</Text>
+        <View className="min-w-0 flex-1 gap-1">
+          <Text className="font-t3-medium text-foreground">{props.item.title}</Text>
+          {props.item.doneMeans ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt`Done means: ${{ doneMeans: props.item.doneMeans }}`}
+            </Text>
+          ) : null}
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`${{ status: statusLabel(props.item.status, gt) }} · v${{ version: String(props.item.version) }}`}
+          </Text>
+        </View>
+      </View>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ gap: 6 }}
+      >
+        {ITEM_STATUS_OPTIONS.map((status) => (
+          <Chip
+            key={status}
+            size="small"
+            label={statusLabel(status, gt)}
+            selected={props.item.status === status}
+            disabled={busy !== null}
+            onPress={() => void updateStatus(status)}
+          />
+        ))}
+      </ScrollView>
+      {props.comments.length > 0 ? (
+        <View className="gap-1 rounded-xl bg-subtle p-2">
+          {props.comments.map((comment) => (
+            <View key={comment.commentId} className="rounded-lg bg-subtle p-2">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                {comment.authorKind}
+              </Text>
+              <Text selectable className="text-sm text-foreground">
+                {comment.body}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <View className="flex-row gap-2">
+        <AppTextInput
+          accessibilityLabel={gt`Comment on ${{ title: props.item.title }}`}
+          placeholder={gt`Add a comment`}
+          value={comment}
+          onChangeText={setComment}
+          className="min-h-11 flex-1 py-2"
+        />
+        <Button
+          label={gt`Comment`}
+          size="compact"
+          loading={busy === "comment"}
+          disabled={busy !== null || comment.trim().length === 0}
+          onPress={() => void addComment()}
+        />
+      </View>
+    </View>
+  );
+}
+
+function ItemsCard(props: {
+  readonly items: ReadonlyArray<BotItemView>;
+  readonly comments: Readonly<Record<string, ReadonlyArray<BotCommentView>>>;
+  readonly onCreate: MobileBotHomeReturn["createItem"];
+  readonly onUpdate: MobileBotHomeReturn["updateItem"];
+  readonly onComment: MobileBotHomeReturn["addItemComment"];
+}) {
+  const gt = useGT();
+  const [title, setTitle] = useState("");
+  const [doneMeans, setDoneMeans] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const create = async () => {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) {
+      setError(gt`Enter an item title.`);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    const result = await props.onCreate({
+      title: trimmed,
+      ...(doneMeans.trim().length === 0 ? {} : { doneMeans: doneMeans.trim() }),
+    });
+    if (result !== null) {
+      if (result.ok) {
+        setTitle("");
+        setDoneMeans("");
+      } else {
+        setError(errorMessage(result));
+      }
+    }
+    setBusy(false);
+  };
+
+  return (
+    <BotCard title={gt`Items`} subtitle={gt`Tracked work, evidence and completion conditions`}>
+      {props.items.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`No items yet. Create one for work that should keep being tracked.`}
+        </Text>
+      ) : (
+        <View className="gap-3">
+          {props.items.map((item) => (
+            <ItemRow
+              key={item.itemId}
+              item={item}
+              comments={props.comments[item.itemId] ?? []}
+              onUpdate={props.onUpdate}
+              onComment={props.onComment}
+            />
+          ))}
+        </View>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">{gt`New item`}</Text>
+        <AppTextInput
+          accessibilityLabel={gt`Item title`}
+          placeholder={gt`Item title`}
+          value={title}
+          onChangeText={setTitle}
+        />
+        <AppTextInput
+          accessibilityLabel={gt`Done means`}
+          placeholder={gt`What counts as done? (optional)`}
+          value={doneMeans}
+          onChangeText={setDoneMeans}
+        />
+        <Button
+          label={gt`Create item`}
+          icon="plus"
+          size="compact"
+          loading={busy}
+          disabled={busy}
+          onPress={() => void create()}
+        />
+      </View>
+    </BotCard>
+  );
+}
+
+function WaitsCard(props: {
+  readonly waits: ReadonlyArray<BotWaitView>;
+  readonly onUpsert: MobileBotHomeReturn["upsertWait"];
+  readonly onResolve: MobileBotHomeReturn["resolveWait"];
+}) {
+  const gt = useGT();
+  const [reason, setReason] = useState("");
+  const [kind, setKind] = useState("event");
+  const [waitId, setWaitId] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const upsert = async () => {
+    const trimmed = reason.trim();
+    if (trimmed.length === 0) {
+      setError(gt`Enter why the bot is waiting.`);
+      return;
+    }
+    setBusy("upsert");
+    setError(null);
+    const result = await props.onUpsert({
+      reason: trimmed,
+      kind: kind.trim().length === 0 ? "event" : kind.trim(),
+    });
+    if (result !== null) {
+      if (result.ok) {
+        setReason("");
+        setWaitId(result.value.wait.waitId);
+      } else {
+        setError(errorMessage(result));
+      }
+    }
+    setBusy(null);
+  };
+
+  const resolve = async (targetWaitId: string) => {
+    setBusy(targetWaitId);
+    setError(null);
+    const result = await props.onResolve({ waitId: targetWaitId, status: "resolved" });
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  return (
+    <BotCard
+      title={gt`Waits`}
+      subtitle={gt`Upsert a wait for decisions or events, then resolve it`}
+    >
+      {props.waits.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`No waits recorded from this device yet.`}
+        </Text>
+      ) : (
+        <View className="gap-2">
+          {props.waits.map((wait) => (
+            <View
+              key={wait.waitId}
+              className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
+            >
+              <View className="min-w-0 flex-1">
+                <Text className="font-t3-medium text-foreground">{wait.reason}</Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`${{ id: wait.waitId }} · ${{ status: wait.status }} · ${{ kind: wait.kind }}`}
+                </Text>
+              </View>
+              {wait.status === "active" ? (
+                <Button
+                  label={gt`Resolve`}
+                  size="compact"
+                  loading={busy === wait.waitId}
+                  disabled={busy !== null}
+                  onPress={() => void resolve(wait.waitId)}
+                />
+              ) : null}
+            </View>
+          ))}
+        </View>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <AppTextInput
+          accessibilityLabel={gt`Wait reason`}
+          placeholder={gt`Why is the bot waiting?`}
+          value={reason}
+          onChangeText={setReason}
+        />
+        <AppTextInput
+          accessibilityLabel={gt`Wait kind`}
+          placeholder="event"
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={kind}
+          onChangeText={setKind}
+        />
+        <Button
+          label={gt`Upsert wait`}
+          size="compact"
+          loading={busy === "upsert"}
+          disabled={busy !== null}
+          onPress={() => void upsert()}
+        />
+        <View className="h-px bg-border-subtle" />
+        <View className="flex-row gap-2">
+          <AppTextInput
+            accessibilityLabel={gt`Wait ID to resolve`}
+            placeholder={gt`Wait ID`}
+            autoCapitalize="none"
+            autoCorrect={false}
+            value={waitId}
+            onChangeText={setWaitId}
+            className="min-h-11 flex-1 py-2"
+          />
+          <Button
+            label={gt`Resolve wait`}
+            size="compact"
+            tone="secondary"
+            loading={busy === waitId && waitId.length > 0}
+            disabled={busy !== null || waitId.trim().length === 0}
+            onPress={() => void resolve(waitId.trim())}
+          />
+        </View>
+      </View>
+    </BotCard>
+  );
+}
+
+function formatRevisionTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
+
+function MemoryCard(props: {
+  readonly path: BotMemoryFileName;
+  readonly onPathChange: (path: BotMemoryFileName) => void;
+  readonly memory: MobileBotMemoryReturn;
+}) {
+  const gt = useGT();
+  const { memory } = props;
+  const conflict = memory.conflict;
+  return (
+    <BotCard title={gt`Memory & SOUL`} subtitle={gt`Home files with revisioned writes and undo`}>
+      <View className="flex-row gap-2">
+        {BOT_MEMORY_FILES.map((file) => (
+          <Chip
+            key={file}
+            size="small"
+            label={file}
+            selected={props.path === file}
+            onPress={() => props.onPathChange(file)}
+          />
+        ))}
+      </View>
+      {memory.error !== null ? <Notice tone="danger" message={memory.error} /> : null}
+      {conflict !== null ? (
+        <View className="gap-2 rounded-xl border border-danger-border bg-danger p-3">
+          <Text className="text-sm font-t3-medium text-danger-foreground">
+            {gt`Version conflict`}
+          </Text>
+          <Text className="text-xs text-danger-foreground">
+            {conflict.expectedVersion !== null && conflict.actualVersion !== null
+              ? gt`Expected v${{ expected: String(conflict.expectedVersion) }} but the server has v${{ actual: String(conflict.actualVersion) }}. Your draft is kept; reload to see the latest file.`
+              : conflict.message}
+          </Text>
+          <Button
+            label={gt`Reload file`}
+            size="compact"
+            tone="secondary"
+            onPress={memory.refresh}
+          />
+        </View>
+      ) : null}
+      {memory.loading && memory.file === null ? (
+        <View className="items-center py-4">
+          <AppActivityIndicator colorClassName="accent-icon-muted" />
+        </View>
+      ) : (
+        <>
+          <AppTextInput
+            accessibilityLabel={gt`${{ path: props.path }} content`}
+            multiline
+            textAlignVertical="top"
+            value={memory.draft}
+            onChangeText={memory.setDraft}
+            className="min-h-40 font-mono text-sm"
+          />
+          <View className="flex-row flex-wrap items-center gap-2">
+            <Button
+              label={memory.saving ? gt`Saving…` : gt`Save ${{ path: props.path }}`}
+              tone="primary"
+              size="compact"
+              loading={memory.saving}
+              disabled={memory.saving || memory.loading}
+              onPress={() => void memory.save(memory.draft)}
+            />
+            <Button
+              label={gt`Reload`}
+              size="compact"
+              tone="secondary"
+              disabled={memory.saving}
+              onPress={memory.refresh}
+            />
+            <Text className="text-xs text-foreground-muted">
+              {memory.file === null || memory.file.revision === 0
+                ? gt`Not written yet`
+                : gt`Revision ${{ revision: String(memory.file.revision) }}`}
+            </Text>
+          </View>
+        </>
+      )}
+      <View className="gap-2">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {gt`Revision history`}
+        </Text>
+        {memory.revisions.length === 0 ? (
+          <Text className="text-sm text-foreground-muted">
+            {gt`No saved revisions for this file yet.`}
+          </Text>
+        ) : (
+          memory.revisions.map((revision) => (
+            <View
+              key={revision.revision}
+              className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
+            >
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text className="text-sm font-t3-medium text-foreground">
+                  {gt`v${{ revision: String(revision.revision) }} · ${{ kind: revision.kind }}`}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {formatRevisionTime(revision.createdAt)}
+                </Text>
+                {revision.revertedFromRevision !== null ? (
+                  <Text className="text-xs text-foreground-muted">
+                    {gt`Reverted v${{ revision: String(revision.revertedFromRevision) }}`}
+                  </Text>
+                ) : null}
+              </View>
+              <Button
+                label={gt`Undo`}
+                size="compact"
+                tone="secondary"
+                loading={memory.undoingRevision === revision.revision}
+                disabled={memory.undoingRevision !== null}
+                onPress={() => void memory.undo(revision.revision)}
+              />
+            </View>
+          ))
+        )}
+      </View>
+    </BotCard>
+  );
+}
+
+function workerBucketLabel(
+  bucket: "running" | "needsYou" | "takenOver" | "completed",
+  gt: ReturnType<typeof useGT>,
+): string {
+  switch (bucket) {
+    case "running":
+      return gt`Working`;
+    case "needsYou":
+      return gt`Needs you`;
+    case "takenOver":
+      return gt`Taken over`;
+    case "completed":
+      return gt`Completed`;
+  }
+}
+
+function WorkerRow(props: { readonly worker: BotWorkerSummary }) {
+  const gt = useGT();
+  return (
+    <View className="rounded-xl border border-border-subtle p-3">
+      <Text numberOfLines={1} className="font-t3-medium text-foreground">
+        {props.worker.title ?? gt`Thread ${{ id: String(props.worker.threadId) }}`}
+      </Text>
+      <Text selectable className="text-xs text-foreground-muted">
+        {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · ${{ status: props.worker.status }} · v${{ version: String(props.worker.controlVersion) }}`}
+      </Text>
+    </View>
+  );
+}
+
+function ThreadControlCard(props: {
+  readonly workers: ReadonlyArray<BotWorkerSummary>;
+  readonly control: BotThreadControlView | null;
+  readonly initialThreadId: ThreadId | null;
+  readonly onInspect: MobileBotHomeReturn["inspectThreadControl"];
+  readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
+  readonly onHandBack: MobileBotHomeReturn["handBackThread"];
+}) {
+  const gt = useGT();
+  const [threadIdInput, setThreadIdInput] = useState(() =>
+    props.initialThreadId === null ? "" : String(props.initialThreadId),
+  );
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const partition = partitionWorkersByState(props.workers);
+  const buckets = {
+    running: partition.running,
+    needsYou: partition.needsYou,
+    takenOver: partition.takenOver,
+    completed: partition.completed,
+  } as const;
+
+  const inspect = async () => {
+    const trimmed = threadIdInput.trim();
+    if (trimmed.length === 0) {
+      setError(gt`Enter a thread ID to inspect.`);
+      return;
+    }
+    setBusy("inspect");
+    setError(null);
+    const result = await props.onInspect(ThreadIdSchema.make(trimmed));
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  const takeOver = async () => {
+    if (props.control === null) return;
+    setBusy("takeover");
+    setError(null);
+    const result = await props.onTakeOver(props.control.threadId);
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  const handBack = async () => {
+    const control = props.control;
+    if (control === null || control.botId === null || control.bindingId === null) return;
+    setBusy("handback");
+    setError(null);
+    const result = await props.onHandBack({
+      threadId: control.threadId,
+      botId: control.botId,
+      bindingId: control.bindingId,
+      expectedVersion: control.controlVersion,
+    });
+    if (result !== null && !result.ok) setError(errorMessage(result));
+    setBusy(null);
+  };
+
+  return (
+    <BotCard
+      title={gt`Workers & thread control`}
+      subtitle={gt`Take over a bot-managed thread, then hand it back`}
+    >
+      {props.workers.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`No bot-managed workers in this snapshot yet.`}
+        </Text>
+      ) : (
+        <View className="gap-2">
+          {(Object.keys(buckets) as ReadonlyArray<keyof typeof buckets>).map((bucket) =>
+            buckets[bucket].length === 0 ? null : (
+              <View key={bucket} className="gap-1">
+                <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+                  {workerBucketLabel(bucket, gt)} · {buckets[bucket].length}
+                </Text>
+                {buckets[bucket].map((worker) => (
+                  <WorkerRow
+                    key={`${String(worker.botId)}:${String(worker.environmentId)}:${String(worker.threadId)}`}
+                    worker={worker}
+                  />
+                ))}
+              </View>
+            ),
+          )}
+        </View>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <View className="flex-row gap-2">
+        <AppTextInput
+          accessibilityLabel={gt`Thread ID to inspect`}
+          placeholder={gt`Thread ID`}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={threadIdInput}
+          onChangeText={setThreadIdInput}
+          className="min-h-11 flex-1 py-2"
+        />
+        <Button
+          label={gt`Inspect`}
+          size="compact"
+          loading={busy === "inspect"}
+          disabled={busy !== null}
+          onPress={() => void inspect()}
+        />
+      </View>
+      {props.control !== null ? (
+        <View className="gap-2 rounded-xl bg-subtle p-3">
+          <Text className="text-sm font-t3-medium text-foreground">
+            {gt`Thread ${{ id: String(props.control.threadId) }}`}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`${{ state: props.control.state }} · v${{ version: String(props.control.controlVersion) }} · bot ${{ botId: props.control.botId ?? "none" }}`}
+          </Text>
+          {props.control.state === "bot_managed" ? (
+            <Button
+              label={gt`Take over thread`}
+              tone="primary"
+              size="compact"
+              loading={busy === "takeover"}
+              disabled={busy !== null}
+              onPress={() => void takeOver()}
+            />
+          ) : props.control.state === "user_taken_over" ? (
+            <Button
+              label={gt`Hand back to bot`}
+              tone="primary"
+              size="compact"
+              loading={busy === "handback"}
+              disabled={
+                busy !== null || props.control.botId === null || props.control.bindingId === null
+              }
+              onPress={() => void handBack()}
+            />
+          ) : (
+            <Text className="text-xs text-foreground-muted">
+              {gt`This thread is user-owned and does not need a takeover.`}
+            </Text>
+          )}
+        </View>
+      ) : null}
+    </BotCard>
+  );
+}
+
+function PendingSectionCard(props: { readonly title: string; readonly message: string }) {
+  const gt = useGT();
+  return (
+    <BotCard title={props.title}>
+      <View className="flex-row items-start gap-2 rounded-xl bg-subtle p-3">
+        <SymbolView name="clock" size={14} tintColorClassName="accent-icon-muted" />
+        <Text className="min-w-0 flex-1 text-sm text-foreground-muted">{props.message}</Text>
+      </View>
+      <Text className="text-xs text-foreground-muted">{gt`No mock data is shown.`}</Text>
+    </BotCard>
+  );
+}
+
+export type BotHomeScreenParams = {
+  readonly botId: string;
+  readonly environmentId?: string;
+  readonly threadId?: string;
+};
+
+export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>) {
+  const gt = useGT();
+  const insets = useSafeAreaInsets();
+  const params = normalizeBotHomeRouteParams(route.params);
+  const environments = useWorkspaceEnvironments();
+  const environmentId = resolveBotEnvironmentId({
+    selectedEnvironmentId: params.environmentId,
+    environments,
+  });
+  const botId = params.botId;
+  const home = useBotHome(environmentId, botId);
+  const [memoryPath, setMemoryPath] = useState<BotMemoryFileName>("SOUL.md");
+  const memory = useBotMemory(environmentId, botId, memoryPath);
+
+  const refreshAll = () => {
+    home.refresh();
+    memory.refresh();
+  };
+
+  return (
+    <SettingsScreen
+      title={home.bot?.name ?? gt`Bot`}
+      refresh={{
+        accessibilityLabel: gt`Refresh bot`,
+        onPress: refreshAll,
+        disabled: home.loading,
+      }}
+    >
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        showsVerticalScrollIndicator={false}
+        className="flex-1"
+        keyboardShouldPersistTaps="handled"
+        contentContainerClassName="gap-5 px-5 pt-4"
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+      >
+        {botId === null ? (
+          <EmptyState
+            title={gt`Bot not found`}
+            detail={gt`This route is missing a bot ID. Open a bot from the bots strip on Home.`}
+          />
+        ) : home.disabled ? (
+          <Notice message={gt`Bots are disabled on this server.`} />
+        ) : (
+          <>
+            {home.error !== null ? <Notice tone="danger" message={home.error} /> : null}
+            {home.loading && home.bot === null ? (
+              <View className="items-center py-8">
+                <AppActivityIndicator colorClassName="accent-icon-muted" />
+              </View>
+            ) : home.bot === null ? (
+              <EmptyState
+                title={gt`Could not load this bot`}
+                detail={gt`Refresh to try again.`}
+                actionLabel={gt`Retry`}
+                onAction={home.refresh}
+              />
+            ) : (
+              <>
+                <BotSummaryCard bot={home.bot} />
+                <HomeChatCard
+                  chat={home.homeChat}
+                  onOpen={home.openHomeChat}
+                  onReset={home.resetHomeChat}
+                />
+                <SideChatsCard
+                  chats={home.sideChats}
+                  onOpen={home.openSideChat}
+                  onClose={home.closeSideChat}
+                />
+                <NeedsNowCard now={home.now} needsYou={home.needsYou} />
+                <ItemsCard
+                  items={home.items}
+                  comments={home.comments}
+                  onCreate={home.createItem}
+                  onUpdate={home.updateItem}
+                  onComment={home.addItemComment}
+                />
+                <WaitsCard
+                  waits={home.waits}
+                  onUpsert={home.upsertWait}
+                  onResolve={home.resolveWait}
+                />
+                <MemoryCard path={memoryPath} onPathChange={setMemoryPath} memory={memory} />
+                <ThreadControlCard
+                  workers={home.workers}
+                  control={home.threadControl}
+                  initialThreadId={params.threadId}
+                  onInspect={home.inspectThreadControl}
+                  onTakeOver={home.takeOverThread}
+                  onHandBack={home.handBackThread}
+                />
+                <PendingSectionCard
+                  title={gt`Automations`}
+                  message={gt`This server build exposes no bot automation list RPC yet. Scheduled tasks remain managed from the server's existing scheduler surface.`}
+                />
+                <PendingSectionCard
+                  title={gt`Connectors`}
+                  message={gt`This server build exposes no live bot connector status RPC yet. Connect Telegram or Lark from the server once that surface ships.`}
+                />
+              </>
+            )}
+          </>
+        )}
+      </ScrollView>
+    </SettingsScreen>
+  );
+}
