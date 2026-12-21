@@ -1,0 +1,611 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "../store/BotSchema.ts";
+import * as BotRepository from "../store/BotRepository.ts";
+import * as BotService from "./BotService.ts";
+import * as BotTurnContextService from "./BotTurnContextService.ts";
+
+const withTempDir = <A, E>(
+  use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-runtime-" });
+    return yield* use(stateDir).pipe(
+      Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
+    );
+  }).pipe(Effect.provide(NodeServices.layer));
+
+const botRepositoryLayer = (stateDir: string) =>
+  BotRepository.layer.pipe(
+    Layer.provideMerge(
+      BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  );
+
+const runtimeLayer = (stateDir: string) =>
+  Layer.mergeAll(BotTurnContextService.layer, BotService.layer).pipe(
+    Layer.provideMerge(botRepositoryLayer(stateDir)),
+  );
+
+const withBotRuntime = <A, E>(
+  stateDir: string,
+  use: Effect.Effect<
+    A,
+    E,
+    | BotService.BotService
+    | BotTurnContextService.BotTurnContextService
+    | BotRepository.BotRepository
+    | BotPersistence.BotDatabase
+  >,
+): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
+  use.pipe(Effect.provide(runtimeLayer(stateDir)));
+
+const countConnectorAccounts = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotPersistence.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM connector_accounts WHERE bot_id = ${botId}
+          `,
+      ),
+    );
+    return Number(rows[0]?.count ?? 0);
+  });
+
+it.effect(
+  "creates blank and template bots with materialized skills, paused schedules and home chat",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+
+          const blank = yield* bots.createBotBlank({ name: "Blank Bot" });
+          assert.equal(blank.bot.name, "Blank Bot");
+          assert.equal(blank.bot.templateId, null);
+          assert.equal(blank.homeChat.kind, "home");
+          assert.equal(blank.homeChat.status, "open");
+          assert.deepStrictEqual(blank.skills, []);
+          assert.deepStrictEqual(blank.automations, []);
+
+          const template = yield* bots.createBotFromTemplate({
+            templateId: "dependency-updates",
+            name: "Dependency Bot",
+            clientRequestId: "template-create-1",
+            timeZone: "America/New_York",
+          });
+          assert.equal(template.bot.templateId, "dependency-updates");
+          assert.equal(template.homeChat.kind, "home");
+          assert.equal(template.homeChat.status, "open");
+          assert.deepStrictEqual(template.skills, ["skills/dependency-upgrade/SKILL.md"]);
+
+          const skillFile = yield* repository.readHomeFile(
+            template.bot.botId,
+            "skills/dependency-upgrade/SKILL.md",
+          );
+          assert.equal(skillFile.content, BOT_TEMPLATE_SKILL_TEXT["dependency-upgrade"]);
+          const setupFile = yield* repository.readHomeFile(
+            template.bot.botId,
+            "template/setup.json",
+          );
+          assert.include(setupFile.content ?? "", "dependency-updates");
+
+          assert.equal(template.automations.length, 1);
+          const schedule = template.automations[0];
+          assert.equal(schedule?.enabled, false);
+          assert.equal(schedule?.status, "paused");
+          assert.equal(schedule?.timeZone, "America/New_York");
+          assert.equal(schedule?.schedule, "0 9 * * 1");
+          assert.equal(schedule?.chatId, template.homeChat.chatId);
+          const storedAutomations = yield* repository.listAutomations(template.bot.botId);
+          assert.equal(storedAutomations.length, 1);
+          assert.equal(storedAutomations[0]?.enabled, false);
+
+          const replay = yield* bots.createBotFromTemplate({
+            templateId: "dependency-updates",
+            name: "Dependency Bot",
+            clientRequestId: "template-create-1",
+            timeZone: "America/New_York",
+          });
+          assert.equal(replay.bot.botId, template.bot.botId);
+          assert.equal(replay.automations.length, 1);
+          assert.equal((yield* repository.listBots()).length, 2);
+
+          const settings = yield* bots.saveCustomTemplate({
+            name: "My template",
+            template: {
+              skills: ["status-brief", { name: "custom-local", content: "Do local work." }],
+              schedules: [
+                {
+                  id: "weekly",
+                  when: "Mondays",
+                  what: "Weekly brief",
+                  rrule: "0 9 * * 1",
+                  prompt: "Write a brief.",
+                  enabledByDefault: false,
+                },
+              ],
+              soul: "You write briefs.",
+              memory: "Owner likes short briefs.",
+            },
+          });
+          assert.equal((yield* bots.listCustomTemplates()).length, 1);
+          const custom = yield* bots.createBotFromCustomTemplate({
+            templateId: settings.templateId,
+            name: "Custom Bot",
+            timeZone: "Europe/Paris",
+          });
+          assert.deepStrictEqual(custom.skills, [
+            "skills/status-brief/SKILL.md",
+            "skills/custom-local/SKILL.md",
+          ]);
+          assert.equal(
+            (yield* repository.readHomeFile(custom.bot.botId, "SOUL.md")).content,
+            "You write briefs.",
+          );
+          assert.equal(
+            (yield* repository.readHomeFile(custom.bot.botId, "MEMORY.md")).content,
+            "Owner likes short briefs.",
+          );
+          assert.equal(custom.automations.length, 1);
+          assert.equal(custom.automations[0]?.enabled, false);
+          assert.equal(custom.automations[0]?.timeZone, "Europe/Paris");
+          assert.isTrue(yield* bots.deleteCustomTemplate(settings.templateId));
+          assert.equal((yield* bots.listCustomTemplates()).length, 0);
+          assert.isTrue((yield* bots.listTemplates()).length > 0);
+        }),
+      ),
+    ),
+);
+
+it.effect("deletes a half-created bot when schedule seeding fails", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const failed = yield* bots
+          .createBotFromTemplate({
+            templateId: "dependency-updates",
+            name: "Broken Bot",
+            clientRequestId: "broken-template-create",
+            onSeedSchedule: () =>
+              new BotRepository.BotValidationError({
+                field: "schedule",
+                reason: "injected seed failure",
+              }),
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(failed));
+        assert.equal((yield* repository.listBots()).length, 0);
+
+        const retried = yield* bots.createBotFromTemplate({
+          templateId: "dependency-updates",
+          name: "Broken Bot",
+          clientRequestId: "broken-template-create",
+        });
+        assert.equal(retried.automations.length, 1);
+        assert.equal((yield* repository.listBots()).length, 1);
+      }),
+    ),
+  ),
+);
+
+it.effect(
+  "copyBot excludes chat history and credentials and copies memory only when requested",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const db = yield* BotPersistence.BotDatabase;
+
+          const source = yield* bots.createBotFromTemplate({
+            templateId: "dependency-updates",
+            name: "Source",
+          });
+          const sourceId = source.bot.botId;
+          yield* bots.writeHomeFile({ botId: sourceId, path: "SOUL.md", content: "source soul" });
+          yield* bots.writeHomeFile({
+            botId: sourceId,
+            path: "MEMORY.md",
+            content: "source memory",
+          });
+          yield* bots.createItem({ botId: sourceId, title: "Source item" });
+          const sideChat = yield* bots.openSideChat(sourceId, "Source side chat");
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              INSERT INTO connector_accounts (
+                account_id, bot_id, platform, external_account_id, display_name,
+                status, config_json, created_at, updated_at
+              ) VALUES (
+                'acct-source', ${sourceId}, 'slack', 'U123', 'Source Slack',
+                'paired', '{"token":"secret"}', '2026-01-01T00:00:00.000Z',
+                '2026-01-01T00:00:00.000Z'
+              )
+            `,
+            ),
+          );
+
+          const withoutMemory = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "No Memory Copy",
+            includeMemory: false,
+            clientRequestId: "copy-no-memory",
+          });
+          assert.equal(withoutMemory.bot.name, "No Memory Copy");
+          assert.notEqual(withoutMemory.bot.botId, sourceId);
+          assert.equal(withoutMemory.bot.templateId, "dependency-updates");
+          assert.equal(withoutMemory.homeChat.chatId === sideChat.chatId, false);
+          assert.equal(
+            (yield* bots.readHomeFile(withoutMemory.bot.botId, "SOUL.md")).content,
+            null,
+          );
+          assert.equal(
+            (yield* bots.readHomeFile(withoutMemory.bot.botId, "MEMORY.md")).content,
+            null,
+          );
+          assert.equal((yield* bots.listItems(withoutMemory.bot.botId)).length, 0);
+          const copyChats = yield* repository.listChats(withoutMemory.bot.botId);
+          assert.equal(copyChats.length, 1);
+          assert.equal(copyChats[0]?.kind, "home");
+          assert.equal(yield* countConnectorAccounts(withoutMemory.bot.botId), 0);
+          assert.equal(yield* countConnectorAccounts(sourceId), 1);
+          assert.equal(withoutMemory.automations.length, 1);
+          assert.equal(withoutMemory.automations[0]?.enabled, false);
+
+          const withMemory = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "With Memory Copy",
+            includeMemory: true,
+            clientRequestId: "copy-with-memory",
+          });
+          assert.equal(
+            (yield* bots.readHomeFile(withMemory.bot.botId, "SOUL.md")).content,
+            "source soul",
+          );
+          assert.equal(
+            (yield* bots.readHomeFile(withMemory.bot.botId, "MEMORY.md")).content,
+            "source memory",
+          );
+          assert.equal(yield* countConnectorAccounts(withMemory.bot.botId), 0);
+          assert.equal((yield* repository.listChats(withMemory.bot.botId)).length, 1);
+          const revisions = yield* bots.listMemoryRevisions(withMemory.bot.botId, {
+            path: "MEMORY.md",
+          });
+          assert.equal(revisions.length, 1);
+
+          const replay = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "With Memory Copy",
+            includeMemory: true,
+            clientRequestId: "copy-with-memory",
+          });
+          assert.equal(replay.bot.botId, withMemory.bot.botId);
+          assert.equal((yield* repository.listBots()).length, 3);
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "turn context applies first-run rules, detects external memory changes and re-injects on compaction",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const context = yield* BotTurnContextService.BotTurnContextService;
+          const repository = yield* BotRepository.BotRepository;
+          const created = yield* bots.createBotBlank({ name: "Context Bot" });
+          const botId = created.bot.botId;
+
+          const first = yield* context.prepareTurnContext(botId, "session-1");
+          assert.isTrue(first.firstRunActive);
+          assert.include(first.preamble, "[Chaos Code: you are in your first run");
+          assert.equal(first.changeNote, null);
+          assert.equal(first.compactionGen, 0);
+
+          yield* context.markFirstRunCompleted("session-1");
+          const second = yield* context.prepareTurnContext(botId, "session-1");
+          assert.isFalse(second.firstRunActive);
+          assert.notInclude(second.preamble, "[Chaos Code: you are in your first run");
+          assert.equal(second.changeNote, null);
+          assert.equal(second.preamble.includes("## SOUL.md"), true);
+          assert.equal(second.preamble.includes("## MEMORY.md"), true);
+
+          const otherSession = yield* context.prepareTurnContext(botId, "session-2");
+          assert.equal(otherSession.firstRunActive, true);
+
+          yield* repository.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "Remember the launch date.",
+          });
+          const afterMemory = yield* context.prepareTurnContext(botId, "session-1");
+          assert.deepStrictEqual(afterMemory.changedPaths, ["MEMORY.md"]);
+          assert.include(afterMemory.changeNote ?? "", "MEMORY.md");
+          assert.include(afterMemory.preamble, "Remember the launch date.");
+          assert.equal(afterMemory.firstRunActive, false);
+
+          const settled = yield* context.prepareTurnContext(botId, "session-1");
+          assert.deepStrictEqual(settled.changedPaths, []);
+          assert.equal(settled.changeNote, null);
+
+          yield* repository.writeHomeFile({
+            botId,
+            path: "SOUL.md",
+            content: "I ship careful bots.",
+          });
+          const afterSoul = yield* context.prepareTurnContext(botId, "session-1");
+          assert.deepStrictEqual(afterSoul.changedPaths, ["SOUL.md"]);
+          assert.include(afterSoul.changeNote ?? "", "SOUL.md");
+
+          yield* context.markCompacted("session-1");
+          const compacted = yield* context.prepareTurnContext(botId, "session-1");
+          assert.equal(compacted.compactionGen, 1);
+          assert.include(compacted.changeNote ?? "", "compacted");
+          assert.include(compacted.preamble, "Remember the launch date.");
+          assert.include(compacted.preamble, "I ship careful bots.");
+
+          const baselineA = yield* context.prepareTurnContext(botId, "session-a", {
+            firstRun: false,
+          });
+          const baselineB = yield* context.prepareTurnContext(botId, "session-b", {
+            firstRun: false,
+          });
+          assert.equal(baselineA.preamble, baselineB.preamble);
+        }),
+      ),
+    ),
+);
+
+it.effect("resetHomeChat preserves bot identity, memory, open items, waits and automations", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const created = yield* bots.createBotFromTemplate({
+          templateId: "dependency-updates",
+          name: "Keep Me",
+        });
+        const botId = created.bot.botId;
+        const oldHome = created.homeChat;
+
+        yield* bots.writeHomeFile({ botId, path: "MEMORY.md", content: "v1 memory" });
+        yield* bots.writeHomeFile({ botId, path: "MEMORY.md", content: "v2 memory" });
+        const revisions = yield* bots.listMemoryRevisions(botId, { path: "MEMORY.md" });
+        assert.equal(revisions.length, 2);
+        const firstRevision = revisions[0];
+        assert.isDefined(firstRevision);
+        if (firstRevision === undefined) return;
+        const undone = yield* bots.undoMemoryRevision({ botId, revision: firstRevision.revision });
+        assert.equal(undone.content, "v1 memory");
+        assert.equal(undone.revertedFromRevision, firstRevision.revision);
+
+        const item = yield* bots.createItem({
+          botId,
+          title: "Open decision",
+          status: "needs_you",
+        });
+        const wait = yield* bots.upsertWait({
+          botId,
+          kind: "decision",
+          reason: "Pick one",
+        });
+
+        const reset = yield* bots.resetHomeChat(botId, { title: "Fresh Home" });
+        assert.equal(reset.archivedChat?.chatId, oldHome.chatId);
+        assert.equal(reset.homeChat.chatId === oldHome.chatId, false);
+        assert.equal(reset.homeChat.title, "Fresh Home");
+        assert.equal(reset.homeChat.status, "open");
+
+        const botAfter = yield* repository.getBot(botId);
+        assert.equal(botAfter.name, "Keep Me");
+        assert.equal(botAfter.templateId, "dependency-updates");
+        assert.equal((yield* bots.readHomeFile(botId, "MEMORY.md")).content, "v1 memory");
+        assert.equal((yield* repository.readHomeFile(botId, "SOUL.md")).content, null);
+        assert.equal((yield* bots.listItems(botId))[0]?.itemId, item.itemId);
+        const activeWaits = yield* repository.listActiveWaits({ botId });
+        assert.equal(activeWaits[0]?.waitId, wait.waitId);
+        const automations = yield* repository.listAutomations(botId);
+        assert.equal(automations.length, 1);
+        assert.equal(automations[0]?.enabled, false);
+        const chats = yield* repository.listChats(botId, { status: "open" });
+        assert.equal(chats.length, 1);
+        assert.equal(chats[0]?.chatId, reset.homeChat.chatId);
+      }),
+    ),
+  ),
+);
+
+it.effect("closeSideChat hands active runs, waits and system waits to Home Chat", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const created = yield* bots.createBotBlank({ name: "Side Chat Bot" });
+        const botId = created.bot.botId;
+        const side = yield* bots.openSideChat(botId, "Investigation");
+
+        const closed = yield* bots.closeSideChat({
+          botId,
+          chatId: side.chatId,
+          pendingRuns: ["run-1", "run-2", "run-1"],
+          pendingWaits: ["wait-1"],
+          pendingSystemWaits: ["sys-1"],
+        });
+        assert.equal(closed.chat.status, "closed");
+        assert.isTrue(closed.handover.ok);
+        if (!closed.handover.ok) return;
+        assert.equal(closed.handover.fromChatId, side.chatId);
+        assert.equal(closed.handover.toChatId, created.homeChat.chatId);
+        assert.equal(closed.handover.toSessionId, created.homeChat.chatId);
+        assert.equal(closed.handover.reason, "closed");
+        assert.deepStrictEqual(closed.handover.runs, ["run-1", "run-2"]);
+        assert.deepStrictEqual(closed.handover.waits, ["wait-1"]);
+        assert.deepStrictEqual(closed.handover.systemWaits, ["sys-1"]);
+        assert.isTrue(closed.handover.handedOver);
+
+        const secondSide = yield* bots.openSideChat(botId, "Quiet side chat");
+        const emptyClose = yield* bots.closeSideChat({ botId, chatId: secondSide.chatId });
+        assert.isTrue(emptyClose.handover.ok);
+        if (!emptyClose.handover.ok) return;
+        assert.isFalse(emptyClose.handover.handedOver);
+
+        const openChats = yield* repository.listChats(botId, { status: "open" });
+        assert.equal(openChats.length, 1);
+        assert.equal(openChats[0]?.kind, "home");
+      }),
+    ),
+  ),
+);
+
+it.effect("getBotNow excludes passive external waits from Needs-you count", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const created = yield* bots.createBotBlank({ name: "Now Bot" });
+        const botId = created.bot.botId;
+        const external = yield* bots.upsertWait({
+          botId,
+          kind: "external",
+          reason: "Waiting for CI",
+        });
+        yield* bots.upsertWait({ botId, kind: "external", reason: "Second passive wait" });
+
+        const onlyPassive = yield* bots.getBotNow(botId);
+        assert.equal(onlyPassive.needsYou, 0);
+        assert.equal(onlyPassive.passiveWaits.length, 2);
+        assert.isTrue(
+          onlyPassive.passiveWaits.some((wait) => wait.key === `wait:${external.waitId}`),
+        );
+
+        const item = yield* bots.createItem({
+          botId,
+          title: "Choose a release date",
+          status: "needs_you",
+        });
+        const withItem = yield* bots.getBotNow(botId);
+        assert.equal(withItem.needsYou, 1);
+        assert.equal(withItem.needs[0]?.kind, "decision");
+        assert.equal(withItem.needs[0]?.key, `item:${item.itemId}`);
+        assert.equal(withItem.passiveWaits.length, 2);
+
+        const decisionWait = yield* bots.upsertWait({
+          botId,
+          kind: "decision",
+          reason: "Pick an option",
+        });
+        const withDecision = yield* bots.getBotNow(botId);
+        assert.equal(withDecision.needsYou, 2);
+        assert.isTrue(
+          withDecision.needs.some((need) => need.key === `wait:${decisionWait.waitId}`),
+        );
+        assert.equal(
+          withDecision.passiveWaits.some((wait) => wait.key === `wait:${external.waitId}`),
+          true,
+        );
+
+        const waitingChat = yield* bots.getBotNow(botId, { chatState: "waiting" });
+        assert.equal(waitingChat.needsYou, 3);
+      }),
+    ),
+  ),
+);
+
+it.effect("handOffThreadToBot restores on notify failure unless the owner moved concurrently", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+
+        let owner = "owner-1";
+        let moved = false;
+        let restored = false;
+        const restoredOutcome = yield* bots.handOffThreadToBot({
+          move: async () => {
+            moved = true;
+          },
+          notify: async () => {
+            throw new Error("notify failed");
+          },
+          restore: async () => {
+            moved = false;
+            restored = true;
+          },
+          currentOwner: async () => owner,
+        });
+        assert.isFalse(restoredOutcome.ok);
+        if (restoredOutcome.ok) return;
+        assert.equal(restoredOutcome.stage, "notify");
+        if (restoredOutcome.stage === "notify") {
+          assert.equal(restoredOutcome.placement, "restored");
+        }
+        assert.isFalse(moved);
+        assert.isTrue(restored);
+
+        let movedSinceOwner = "owner-1";
+        let movedSinceRestored = false;
+        const movedOutcome = yield* bots.handOffThreadToBot({
+          move: async () => {
+            movedSinceOwner = "owner-2";
+          },
+          notify: async () => {
+            throw new Error("notify failed");
+          },
+          restore: async () => {
+            movedSinceRestored = true;
+          },
+          currentOwner: async () => movedSinceOwner,
+        });
+        assert.isFalse(movedOutcome.ok);
+        if (movedOutcome.ok) return;
+        assert.equal(movedOutcome.stage, "notify");
+        if (movedOutcome.stage === "notify") {
+          assert.equal(movedOutcome.placement, "moved-since");
+        }
+        assert.isFalse(movedSinceRestored);
+
+        const success = yield* bots.handOffThreadToBot({
+          move: async () => {},
+          notify: async () => "session-42",
+          restore: async () => {},
+          currentOwner: async () => "owner-1",
+        });
+        assert.deepStrictEqual(success, { ok: true, sessionId: "session-42" });
+      }),
+    ),
+  ),
+);
