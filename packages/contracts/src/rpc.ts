@@ -56,6 +56,7 @@ import {
   EnvironmentId,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -537,6 +538,8 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
+import { BotCreateInput, BotRpcError, BotUpdateInput } from "./bots.ts";
+import { BotId, BotMemoryPath } from "./botMcp.ts";
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -718,6 +721,33 @@ export const WS_METHODS = {
   homeWidgetsSubscribe: "homeWidgets.subscribe",
   homeWidgetsDelete: "homeWidgets.delete",
   homeWidgetsApplyEdits: "homeWidgets.applyEdits",
+
+  // Bots live in their own RPC group: the shared group is already near the instantiation limit.
+  botList: "bots.list",
+  botGet: "bots.get",
+  botCreate: "bots.create",
+  botUpdate: "bots.update",
+  botDelete: "bots.delete",
+  botCopy: "bots.copy",
+  botTemplatesList: "bots.templates.list",
+  botHomeChatOpen: "bots.homeChat.open",
+  botHomeChatReset: "bots.homeChat.reset",
+  botSideChatOpen: "bots.sideChat.open",
+  botSideChatClose: "bots.sideChat.close",
+  botHomeFileRead: "bots.homeFile.read",
+  botHomeFileWrite: "bots.homeFile.write",
+  botMemoryRevisionsList: "bots.memoryRevisions.list",
+  botMemoryRevisionUndo: "bots.memoryRevision.undo",
+  botItemList: "bots.items.list",
+  botItemCreate: "bots.items.create",
+  botItemUpdate: "bots.items.update",
+  botItemCommentAdd: "bots.items.comment.add",
+  botWaitUpsert: "bots.waits.upsert",
+  botWaitResolve: "bots.waits.resolve",
+  botNowGet: "bots.now.get",
+  botThreadControlGet: "bots.threadControl.get",
+  botThreadControlTakeOver: "bots.threadControl.takeOver",
+  botThreadControlHandBack: "bots.threadControl.handBack",
   scheduledTasksUpsert: "scheduledTasks.upsert",
   scheduledTasksSetEnabled: "scheduledTasks.setEnabled",
   scheduledTasksDelete: "scheduledTasks.delete",
@@ -2771,10 +2801,483 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
   stream: true,
 });
 
+/**
+ * Bot RPCs are their own group: building them inside `WsRpcGroup` pushes TypeScript past its
+ * instantiation limit, and every `WsRpcGroup` member must also appear in the exhaustive
+ * authorization-scope and telemetry maps. The server merges this group in and each handler
+ * checks its own scope, so a new bot method never has to touch those maps.
+ */
+export class BotRuntimeError extends Schema.TaggedError<BotRuntimeError>()("BotRuntimeError", {
+  message: Schema.String,
+}) {}
+
+const BotRpcFailure = Schema.Union([BotRpcError, BotRuntimeError, EnvironmentAuthorizationError]);
+
+const BotRecordView = Schema.Struct({
+  botId: BotId,
+  name: Schema.String,
+  templateId: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["active", "paused", "archived"]),
+  pausedAt: Schema.NullOr(IsoDateTime),
+  activeEpoch: PositiveInt,
+  defaultMachine: Schema.NullOr(Schema.String),
+  projectBindings: Schema.Array(
+    Schema.Struct({
+      projectId: Schema.String,
+      workspaceRoot: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      isPrimary: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  mascot: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+const BotChatView = Schema.Struct({
+  chatId: TrimmedNonEmptyString,
+  botId: BotId,
+  kind: Schema.Literals(["home", "side", "automation", "external", "group"]),
+  title: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["open", "archived", "closed"]),
+  parentChatId: Schema.NullOr(Schema.String),
+  createdEpoch: PositiveInt,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  archivedAt: Schema.NullOr(IsoDateTime),
+  closedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotHomeFileReadView = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: NonNegativeInt,
+  content: Schema.NullOr(Schema.String),
+  updatedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotHomeFileWriteView = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  content: Schema.String,
+  createdAt: IsoDateTime,
+  replayed: Schema.Boolean,
+});
+
+const BotMemoryRevisionView = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  kind: Schema.Literals(["write", "undo"]),
+  digest: TrimmedNonEmptyString,
+  revertedFromRevision: Schema.NullOr(PositiveInt),
+  createdAt: IsoDateTime,
+});
+
+const BotItemView = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  botId: BotId,
+  chatId: Schema.NullOr(Schema.String),
+  number: PositiveInt,
+  title: TrimmedNonEmptyString,
+  description: Schema.NullOr(Schema.String),
+  doneMeans: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["planned", "working", "waiting", "needs_you", "done", "canceled"]),
+  version: PositiveInt,
+  snoozedUntil: Schema.NullOr(IsoDateTime),
+  closeNote: Schema.NullOr(Schema.String),
+  lastActivityAt: IsoDateTime,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  closedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotItemCommentView = Schema.Struct({
+  commentId: TrimmedNonEmptyString,
+  itemId: TrimmedNonEmptyString,
+  authorKind: Schema.Literals(["owner", "bot", "worker", "system"]),
+  authorId: Schema.NullOr(Schema.String),
+  body: Schema.String,
+  createdAt: IsoDateTime,
+});
+
+const BotWaitView = Schema.Struct({
+  waitId: TrimmedNonEmptyString,
+  botId: BotId,
+  chatId: Schema.NullOr(Schema.String),
+  itemId: Schema.NullOr(Schema.String),
+  kind: TrimmedNonEmptyString,
+  reason: Schema.String,
+  status: Schema.Literals(["active", "resolved", "cancelled", "expired"]),
+  dueAt: Schema.NullOr(IsoDateTime),
+  resolution: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  resolvedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotNowView = Schema.Struct({
+  needsYou: NonNegativeInt,
+  working: NonNegativeInt,
+  needs: Schema.Array(
+    Schema.Struct({
+      kind: TrimmedNonEmptyString,
+      key: TrimmedNonEmptyString,
+      title: Schema.NullOr(Schema.String),
+      chatId: Schema.NullOr(Schema.String),
+    }),
+  ),
+  passiveWaits: Schema.Array(
+    Schema.Struct({
+      key: TrimmedNonEmptyString,
+      label: TrimmedNonEmptyString,
+      chatId: Schema.NullOr(Schema.String),
+    }),
+  ),
+});
+
+const BotThreadControlView = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  state: Schema.Literals(["user_owned", "bot_managed", "user_taken_over"]),
+  botId: Schema.NullOr(Schema.String),
+  bindingId: Schema.NullOr(Schema.String),
+  controlVersion: NonNegativeInt,
+  updatedAt: Schema.NullOr(IsoDateTime),
+});
+
+const BotTemplateView = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  category: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  line: Schema.String,
+  mascot: TrimmedNonEmptyString,
+  skills: Schema.Array(TrimmedNonEmptyString),
+  connectors: Schema.Array(TrimmedNonEmptyString),
+  scheduleCount: NonNegativeInt,
+});
+
+const BotIdInput = Schema.Struct({ botId: BotId });
+
+const BotGetResult = Schema.Struct({ bot: BotRecordView, homeChat: BotChatView });
+
+const BotCreateResult = Schema.Struct({
+  bot: BotRecordView,
+  homeChat: BotChatView,
+  skills: Schema.Array(Schema.String),
+});
+
+const BotCopyInput = Schema.Struct({
+  sourceBotId: BotId,
+  name: TrimmedNonEmptyString,
+  includeMemory: Schema.Boolean,
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotHomeChatResetInput = Schema.Struct({
+  botId: BotId,
+  chatId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotHomeChatResetResult = Schema.Struct({
+  chat: BotChatView,
+  archivedChatId: Schema.NullOr(TrimmedNonEmptyString),
+});
+
+const BotSideChatOpenInput = Schema.Struct({
+  botId: BotId,
+  title: TrimmedNonEmptyString,
+});
+
+const BotSideChatCloseInput = Schema.Struct({
+  botId: BotId,
+  chatId: TrimmedNonEmptyString,
+  reason: Schema.optionalKey(Schema.Literals(["closed", "deleted", "replaced"])),
+});
+
+const BotSideChatCloseResult = Schema.Struct({
+  chat: BotChatView,
+  handedOver: Schema.Boolean,
+});
+
+const BotHomeFileWriteInput = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  content: Schema.String,
+  baseVersion: Schema.optionalKey(NonNegativeInt),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotMemoryRevisionsListInput = Schema.Struct({
+  botId: BotId,
+  path: Schema.optionalKey(BotMemoryPath),
+});
+
+const BotMemoryRevisionUndoInput = Schema.Struct({
+  botId: BotId,
+  revision: PositiveInt,
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotMemoryRevisionUndoResult = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  content: Schema.String,
+  revertedFromRevision: PositiveInt,
+  createdAt: IsoDateTime,
+  replayed: Schema.Boolean,
+});
+
+const BotItemListInput = Schema.Struct({
+  botId: BotId,
+  status: Schema.optionalKey(
+    Schema.Literals(["planned", "working", "waiting", "needs_you", "done", "canceled"]),
+  ),
+});
+
+const BotItemCreateInput = Schema.Struct({
+  botId: BotId,
+  chatId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  title: TrimmedNonEmptyString,
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  doneMeans: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(
+    Schema.Literals(["planned", "working", "waiting", "needs_you", "done", "canceled"]),
+  ),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotItemUpdateInput = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  expectedVersion: Schema.optionalKey(PositiveInt),
+  title: Schema.optionalKey(TrimmedNonEmptyString),
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(
+    Schema.Literals(["planned", "working", "waiting", "needs_you", "done", "canceled"]),
+  ),
+  closeNote: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const BotItemCommentAddInput = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  authorKind: Schema.Literals(["owner", "bot", "worker", "system"]),
+  authorId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  body: Schema.String,
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+const BotWaitUpsertInput = Schema.Struct({
+  botId: BotId,
+  waitId: Schema.optionalKey(TrimmedNonEmptyString),
+  chatId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  itemId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  kind: Schema.optionalKey(TrimmedNonEmptyString),
+  reason: Schema.String,
+  dueAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+});
+
+const BotWaitResolveInput = Schema.Struct({
+  waitId: TrimmedNonEmptyString,
+  status: Schema.optionalKey(Schema.Literals(["resolved", "cancelled", "expired"])),
+  resolution: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const BotThreadControlInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+});
+
+const BotThreadControlHandBackInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  botId: TrimmedNonEmptyString,
+  bindingId: TrimmedNonEmptyString,
+  expectedVersion: NonNegativeInt,
+});
+
+const WsBotListRpc = Rpc.make(WS_METHODS.botList, {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({ bots: Schema.Array(BotRecordView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotGetRpc = Rpc.make(WS_METHODS.botGet, {
+  payload: BotIdInput,
+  success: BotGetResult,
+  error: BotRpcFailure,
+});
+
+const WsBotCreateRpc = Rpc.make(WS_METHODS.botCreate, {
+  payload: BotCreateInput,
+  success: BotCreateResult,
+  error: BotRpcFailure,
+});
+
+const WsBotUpdateRpc = Rpc.make(WS_METHODS.botUpdate, {
+  payload: BotUpdateInput,
+  success: Schema.Struct({ bot: BotRecordView }),
+  error: BotRpcFailure,
+});
+
+const WsBotDeleteRpc = Rpc.make(WS_METHODS.botDelete, {
+  payload: BotIdInput,
+  success: Schema.Struct({ botId: BotId, deleted: Schema.Boolean }),
+  error: BotRpcFailure,
+});
+
+const WsBotCopyRpc = Rpc.make(WS_METHODS.botCopy, {
+  payload: BotCopyInput,
+  success: BotCreateResult,
+  error: BotRpcFailure,
+});
+
+const WsBotTemplatesListRpc = Rpc.make(WS_METHODS.botTemplatesList, {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({ templates: Schema.Array(BotTemplateView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotHomeChatOpenRpc = Rpc.make(WS_METHODS.botHomeChatOpen, {
+  payload: BotIdInput,
+  success: Schema.Struct({ chat: BotChatView }),
+  error: BotRpcFailure,
+});
+
+const WsBotHomeChatResetRpc = Rpc.make(WS_METHODS.botHomeChatReset, {
+  payload: BotHomeChatResetInput,
+  success: BotHomeChatResetResult,
+  error: BotRpcFailure,
+});
+
+const WsBotSideChatOpenRpc = Rpc.make(WS_METHODS.botSideChatOpen, {
+  payload: BotSideChatOpenInput,
+  success: Schema.Struct({ chat: BotChatView }),
+  error: BotRpcFailure,
+});
+
+const WsBotSideChatCloseRpc = Rpc.make(WS_METHODS.botSideChatClose, {
+  payload: BotSideChatCloseInput,
+  success: BotSideChatCloseResult,
+  error: BotRpcFailure,
+});
+
+const WsBotHomeFileReadRpc = Rpc.make(WS_METHODS.botHomeFileRead, {
+  payload: Schema.Struct({ botId: BotId, path: BotMemoryPath }),
+  success: BotHomeFileReadView,
+  error: BotRpcFailure,
+});
+
+const WsBotHomeFileWriteRpc = Rpc.make(WS_METHODS.botHomeFileWrite, {
+  payload: BotHomeFileWriteInput,
+  success: BotHomeFileWriteView,
+  error: BotRpcFailure,
+});
+
+const WsBotMemoryRevisionsListRpc = Rpc.make(WS_METHODS.botMemoryRevisionsList, {
+  payload: BotMemoryRevisionsListInput,
+  success: Schema.Struct({ revisions: Schema.Array(BotMemoryRevisionView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotMemoryRevisionUndoRpc = Rpc.make(WS_METHODS.botMemoryRevisionUndo, {
+  payload: BotMemoryRevisionUndoInput,
+  success: BotMemoryRevisionUndoResult,
+  error: BotRpcFailure,
+});
+
+const WsBotItemListRpc = Rpc.make(WS_METHODS.botItemList, {
+  payload: BotItemListInput,
+  success: Schema.Struct({ items: Schema.Array(BotItemView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotItemCreateRpc = Rpc.make(WS_METHODS.botItemCreate, {
+  payload: BotItemCreateInput,
+  success: Schema.Struct({ item: BotItemView }),
+  error: BotRpcFailure,
+});
+
+const WsBotItemUpdateRpc = Rpc.make(WS_METHODS.botItemUpdate, {
+  payload: BotItemUpdateInput,
+  success: Schema.Struct({ item: BotItemView }),
+  error: BotRpcFailure,
+});
+
+const WsBotItemCommentAddRpc = Rpc.make(WS_METHODS.botItemCommentAdd, {
+  payload: BotItemCommentAddInput,
+  success: Schema.Struct({ comment: BotItemCommentView }),
+  error: BotRpcFailure,
+});
+
+const WsBotWaitUpsertRpc = Rpc.make(WS_METHODS.botWaitUpsert, {
+  payload: BotWaitUpsertInput,
+  success: Schema.Struct({ wait: BotWaitView }),
+  error: BotRpcFailure,
+});
+
+const WsBotWaitResolveRpc = Rpc.make(WS_METHODS.botWaitResolve, {
+  payload: BotWaitResolveInput,
+  success: Schema.Struct({ wait: BotWaitView }),
+  error: BotRpcFailure,
+});
+
+const WsBotNowGetRpc = Rpc.make(WS_METHODS.botNowGet, {
+  payload: BotIdInput,
+  success: BotNowView,
+  error: BotRpcFailure,
+});
+
+const WsBotThreadControlGetRpc = Rpc.make(WS_METHODS.botThreadControlGet, {
+  payload: BotThreadControlInput,
+  success: BotThreadControlView,
+  error: BotRpcFailure,
+});
+
+const WsBotThreadControlTakeOverRpc = Rpc.make(WS_METHODS.botThreadControlTakeOver, {
+  payload: BotThreadControlInput,
+  success: BotThreadControlView,
+  error: BotRpcFailure,
+});
+
+const WsBotThreadControlHandBackRpc = Rpc.make(WS_METHODS.botThreadControlHandBack, {
+  payload: BotThreadControlHandBackInput,
+  success: BotThreadControlView,
+  error: BotRpcFailure,
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
 ) {}
+
+export const BotWsRpcGroup = RpcGroup.make(
+  WsBotListRpc,
+  WsBotGetRpc,
+  WsBotCreateRpc,
+  WsBotUpdateRpc,
+  WsBotDeleteRpc,
+  WsBotCopyRpc,
+  WsBotTemplatesListRpc,
+  WsBotHomeChatOpenRpc,
+  WsBotHomeChatResetRpc,
+  WsBotSideChatOpenRpc,
+  WsBotSideChatCloseRpc,
+  WsBotHomeFileReadRpc,
+  WsBotHomeFileWriteRpc,
+  WsBotMemoryRevisionsListRpc,
+  WsBotMemoryRevisionUndoRpc,
+  WsBotItemListRpc,
+  WsBotItemCreateRpc,
+  WsBotItemUpdateRpc,
+  WsBotItemCommentAddRpc,
+  WsBotWaitUpsertRpc,
+  WsBotWaitResolveRpc,
+  WsBotNowGetRpc,
+  WsBotThreadControlGetRpc,
+  WsBotThreadControlTakeOverRpc,
+  WsBotThreadControlHandBackRpc,
+);
 
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
