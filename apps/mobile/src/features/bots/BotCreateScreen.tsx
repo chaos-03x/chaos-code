@@ -17,19 +17,12 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   BOT_TEMPLATE_CATEGORIES,
+  deviceTimeZone,
   normalizeBotCreateRouteParams,
   resolveBotEnvironmentId,
   type BotTemplateCategoryFilter,
 } from "./botLogic";
 import { useBotTemplates, useMobileBots } from "./useMobileBots";
-
-function deviceTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-}
 
 function categoryLabel(category: BotTemplateCategoryFilter, gt: ReturnType<typeof useGT>): string {
   switch (category) {

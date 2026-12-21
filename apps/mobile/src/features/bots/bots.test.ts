@@ -23,20 +23,39 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  botAutomationPromptFromView,
+  botAutomationSummaryFromView,
+  botConnectorAccountSummaryFromView,
   botCreateInputFromDraft,
   botErrorMessage,
+  botHomeChatFromViews,
   botItemSummaryFromView,
+  botSideChatsFromViews,
   botSoulSeed,
   botSummaryFromRecord,
   botVersionConflict,
+  botWorkerBindingId,
+  botWorkerBindingsFromViews,
+  botWorkerStatusFromControlState,
+  botWorkerSummaryFromView,
+  buildBotAutomationUpsertPayload,
+  buildBotConnectorConnectPayload,
+  buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotHandoffThreadPayload,
+  deviceTimeZone,
   isBotsDisabledError,
   isBotVersionConflict,
+  isValidIanaTimeZone,
   mobileBotQueryKeys,
   normalizeBotCreateRouteParams,
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
   toBotRpcFailure,
+  upsertBotAutomationSummary,
+  upsertBotAutomationView,
+  upsertBotConnectorAccount,
+  type BotConnectorAccountViewLike,
 } from "./botLogic";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
@@ -347,6 +366,262 @@ describe("bot create draft building", () => {
         timeZone: "Asia/Shanghai",
       }),
     ).toBe("# Soul\n\nBe kind.\n\n## Goal\nWatch releases\n\n## Time zone\nAsia/Shanghai");
+  });
+});
+
+describe("bot live list helpers", () => {
+  const chat = (overrides: Record<string, unknown> = {}) => ({
+    chatId: "chat-1",
+    botId: String(BOT_ID),
+    kind: "side",
+    title: "Side",
+    status: "open",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    ...overrides,
+  });
+
+  it("keeps only side chats, newest first, and picks the open home chat", () => {
+    const chats = [
+      chat({ chatId: "side-old", updatedAt: "2026-12-20T00:00:00.000Z" }),
+      chat({ chatId: "home-archived", kind: "home", status: "archived" }),
+      chat({ chatId: "side-new", updatedAt: "2026-12-21T00:00:00.000Z" }),
+      chat({ chatId: "automation", kind: "automation" }),
+      chat({ chatId: "home-open", kind: "home", updatedAt: "2026-12-19T00:00:00.000Z" }),
+    ];
+    expect(botSideChatsFromViews(chats).map((row) => row.chatId)).toEqual(["side-new", "side-old"]);
+    expect(botHomeChatFromViews(chats)?.chatId).toBe("home-open");
+    expect(botHomeChatFromViews([chat()])).toBeNull();
+  });
+
+  it("maps worker views onto shell summaries and keeps binding ids", () => {
+    const view = {
+      botId: String(BOT_ID),
+      workerEnvironmentId: String(ENVIRONMENT_ID),
+      workerThreadId: String(THREAD_ID),
+      bindingId: "binding-1",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      control: { state: "user_taken_over" as const, controlVersion: 4 },
+    };
+    expect(botWorkerSummaryFromView(view)).toEqual({
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      controlState: "user_taken_over",
+      controlVersion: 4,
+      status: "running",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    });
+    expect(botWorkerStatusFromControlState("bot_managed")).toBe("waiting");
+    expect(botWorkerStatusFromControlState("user_owned")).toBe("completed");
+
+    const bindings = botWorkerBindingsFromViews([view]);
+    expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), String(THREAD_ID))).toBe(
+      "binding-1",
+    );
+    expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), "missing")).toBeNull();
+  });
+
+  it("builds a deterministic handoff payload with trimmed optional fields", () => {
+    const payload = buildBotHandoffThreadPayload({
+      botId: String(BOT_ID),
+      environmentId: ` ${ENVIRONMENT_ID} `,
+      threadId: ` ${THREAD_ID} `,
+      goal: "  Watch releases ",
+      targetChatId: "  ",
+    });
+    expect(payload).toMatchObject({
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      goal: "Watch releases",
+    });
+    expect("targetChatId" in payload).toBe(false);
+    expect(payload.clientRequestId).toMatch(/^bot-handoff-/);
+    expect(
+      buildBotHandoffThreadPayload({
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        threadId: String(THREAD_ID),
+        goal: "Watch releases",
+      }).clientRequestId,
+    ).toBe(payload.clientRequestId);
+    expect(
+      buildBotHandoffThreadPayload({
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        threadId: String(THREAD_ID),
+        clientRequestId: "  explicit-id ",
+      }).clientRequestId,
+    ).toBe("explicit-id");
+  });
+});
+
+describe("bot automation helpers", () => {
+  const automation = {
+    automationId: "automation-1",
+    botId: String(BOT_ID),
+    chatId: null,
+    kind: "schedule",
+    name: "Morning digest",
+    description: null,
+    schedule: "0 9 * * *",
+    timeZone: "Asia/Shanghai",
+    enabled: true,
+    status: "active" as const,
+    eventSource: null,
+    eventName: null,
+    config: { prompt: "Summarize yesterday" },
+    nextRunAt: "2026-12-23T01:00:00.000Z",
+    lastRunAt: null,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+  };
+
+  it("validates IANA time zones and requires a title, prompt, and schedule", () => {
+    expect(isValidIanaTimeZone("Asia/Shanghai")).toBe(true);
+    expect(isValidIanaTimeZone("UTC")).toBe(true);
+    expect(isValidIanaTimeZone("Not/AZone")).toBe(false);
+    expect(isValidIanaTimeZone("  ")).toBe(false);
+    expect(deviceTimeZone().length).toBeGreaterThan(0);
+
+    const valid = {
+      botId: String(BOT_ID),
+      title: "Digest",
+      prompt: "Summarize",
+      schedule: "0 9 * * *",
+      timeZone: "Asia/Shanghai",
+    };
+    expect(buildBotAutomationUpsertPayload(valid)).toMatchObject({
+      ok: true,
+      value: { botId: BOT_ID, title: "Digest", timeZone: "Asia/Shanghai" },
+    });
+    expect(buildBotAutomationUpsertPayload({ ...valid, botId: " " })).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+    expect(buildBotAutomationUpsertPayload({ ...valid, title: "  " })).toMatchObject({ ok: false });
+    expect(buildBotAutomationUpsertPayload({ ...valid, prompt: "  " })).toMatchObject({
+      ok: false,
+    });
+    expect(buildBotAutomationUpsertPayload({ ...valid, schedule: " " })).toMatchObject({
+      ok: false,
+    });
+    expect(buildBotAutomationUpsertPayload({ ...valid, timeZone: "Mars/Base" })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("maps automation views to shell summaries and upserts by id", () => {
+    const summary = botAutomationSummaryFromView(automation);
+    expect(summary).toMatchObject({
+      id: "automation-1",
+      botId: BOT_ID,
+      name: "Morning digest",
+      schedule: "0 9 * * *",
+      enabled: true,
+      lastStatus: "scheduled",
+      nextRunAt: "2026-12-23T01:00:00.000Z",
+    });
+    expect(botAutomationSummaryFromView({ ...automation, enabled: false }).lastStatus).toBe(
+      "never",
+    );
+    expect(botAutomationSummaryFromView({ ...automation, nextRunAt: null }).lastStatus).toBe(
+      "never",
+    );
+    expect(botAutomationPromptFromView(automation)).toBe("Summarize yesterday");
+    expect(botAutomationPromptFromView({ ...automation, config: {} })).toBe("");
+
+    const rows = [automation];
+    expect(upsertBotAutomationView(rows, automation)).toHaveLength(1);
+    const renamed = { ...automation, name: "Evening digest" };
+    expect(upsertBotAutomationView(rows, renamed)[0]?.name).toBe("Evening digest");
+    expect(
+      upsertBotAutomationView(rows, { ...automation, automationId: "automation-2" }),
+    ).toHaveLength(2);
+
+    const summaries = [summary];
+    expect(upsertBotAutomationSummary(summaries, { ...summary, name: "Next" })[0]?.name).toBe(
+      "Next",
+    );
+    expect(upsertBotAutomationSummary(summaries, { ...summary, id: "automation-2" })).toHaveLength(
+      2,
+    );
+  });
+});
+
+describe("bot connector helpers", () => {
+  const account: BotConnectorAccountViewLike = {
+    accountId: "telegram-1",
+    botId: String(BOT_ID),
+    platform: "telegram",
+    externalAccountId: "tg-42",
+    displayName: null,
+    status: "paired",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+  };
+
+  it("validates platform and account id, and normalizes optional fields", () => {
+    expect(
+      buildBotConnectorConnectPayload({
+        botId: String(BOT_ID),
+        platform: " Telegram ",
+        accountId: " tg-42 ",
+        displayName: "  ",
+        allowedSenderIds: [" 42 ", "42", ""],
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        platform: "telegram",
+        accountId: "tg-42",
+        allowedSenderIds: ["42"],
+      },
+    });
+    expect(
+      buildBotConnectorConnectPayload({
+        botId: String(BOT_ID),
+        platform: "discord",
+        accountId: "x",
+      }),
+    ).toEqual({ ok: false, message: "Choose Telegram or Lark." });
+    expect(
+      buildBotConnectorConnectPayload({
+        botId: String(BOT_ID),
+        platform: "lark",
+        accountId: "  ",
+      }),
+    ).toEqual({ ok: false, message: "Enter a connector account ID." });
+    expect(buildBotConnectorDisconnectPayload({ platform: "lark", accountId: " lark-1 " })).toEqual(
+      { ok: true, value: { platform: "lark", accountId: "lark-1" } },
+    );
+    expect(buildBotConnectorDisconnectPayload({ platform: "x", accountId: "y" })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("maps connector views and upserts by platform and account", () => {
+    expect(botConnectorAccountSummaryFromView(account)).toMatchObject({
+      accountId: "telegram-1",
+      botId: BOT_ID,
+      platform: "telegram",
+      displayName: "tg-42",
+      status: "paired",
+    });
+    expect(
+      botConnectorAccountSummaryFromView({ ...account, displayName: " Release bot " }).displayName,
+    ).toBe("Release bot");
+
+    const rows = [account];
+    expect(
+      upsertBotConnectorAccount(rows, { ...account, status: "revoked" as const }),
+    ).toHaveLength(1);
+    expect(
+      upsertBotConnectorAccount(rows, { ...account, status: "revoked" as const })[0]?.status,
+    ).toBe("revoked");
+    expect(upsertBotConnectorAccount(rows, { ...account, platform: "lark" as const })).toHaveLength(
+      2,
+    );
   });
 });
 

@@ -2,9 +2,13 @@ import {
   BotId,
   EnvironmentId,
   ThreadId,
+  type BotAutomationRunStatus,
+  type BotAutomationSummary,
+  type BotConnectorPlatform,
   type BotCreateInput,
   type BotItemSummary,
   type BotSummary,
+  type BotWorkerSummary,
 } from "@t3tools/contracts";
 import {
   botQueryKeys,
@@ -15,6 +19,15 @@ import {
 import { msg, mSource } from "gt-react-native";
 
 const BOT_REQUEST_FAILED = msg("The bot request failed.");
+const BOT_AUTOMATION_TITLE_REQUIRED = msg("Enter an automation title.");
+const BOT_AUTOMATION_PROMPT_REQUIRED = msg("Enter an automation prompt.");
+const BOT_AUTOMATION_SCHEDULE_REQUIRED = msg("Enter an automation schedule.");
+const BOT_AUTOMATION_TIME_ZONE_INVALID = msg(
+  "Enter a valid IANA time zone, such as Asia/Shanghai.",
+);
+const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram or Lark.");
+const BOT_CONNECTOR_ACCOUNT_REQUIRED = msg("Enter a connector account ID.");
+const BOT_NOT_SELECTED = msg("No bot is selected.");
 
 export const BOT_MEMORY_FILES = ["MEMORY.md", "SOUL.md"] as const;
 export type BotMemoryFileName = (typeof BOT_MEMORY_FILES)[number];
@@ -104,6 +117,21 @@ function paramString(value: unknown): string | null {
   if (typeof candidate !== "string") return null;
   const trimmed = candidate.trim();
   return trimmed.length === 0 ? null : trimmed;
+}
+
+function trimmedOrNull(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+function fnv1a32(value: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
 }
 
 export function normalizeBotHomeRouteParams(params: unknown): BotHomeRouteParams {
@@ -271,6 +299,415 @@ export function botItemSummaryFromView(item: BotItemLike): BotItemSummary {
     ...(item.snoozedUntil == null ? {} : { snoozedUntil: item.snoozedUntil }),
     ...(item.closeNote == null ? {} : { closeNote: item.closeNote }),
   };
+}
+
+export interface BotFormResult<A> {
+  readonly ok: true;
+  readonly value: A;
+}
+
+export interface BotFormFailure {
+  readonly ok: false;
+  readonly message: string;
+}
+
+export type BotFormValidation<A> = BotFormResult<A> | BotFormFailure;
+
+export function botSideChatsFromViews<
+  T extends {
+    readonly kind: string;
+    readonly status: string;
+    readonly updatedAt: string;
+  },
+>(chats: ReadonlyArray<T>): T[] {
+  return chats
+    .map((chat, index) => ({ chat, index }))
+    .filter(({ chat }) => chat.kind === "side")
+    .sort(
+      (left, right) =>
+        right.chat.updatedAt.localeCompare(left.chat.updatedAt) || left.index - right.index,
+    )
+    .map(({ chat }) => chat);
+}
+
+export function botHomeChatFromViews<
+  T extends {
+    readonly kind: string;
+    readonly status: string;
+    readonly updatedAt: string;
+  },
+>(chats: ReadonlyArray<T>): T | null {
+  const sorted = chats
+    .map((chat, index) => ({ chat, index }))
+    .filter(({ chat }) => chat.kind === "home")
+    .sort(
+      (left, right) =>
+        Number(right.chat.status === "open") - Number(left.chat.status === "open") ||
+        right.chat.updatedAt.localeCompare(left.chat.updatedAt) ||
+        left.index - right.index,
+    );
+  return sorted[0]?.chat ?? null;
+}
+
+export interface BotWorkerControlLike {
+  readonly state: "user_owned" | "bot_managed" | "user_taken_over";
+  readonly controlVersion: number;
+}
+
+export interface BotWorkerViewLike {
+  readonly botId: string;
+  readonly workerEnvironmentId: string;
+  readonly workerThreadId: string;
+  readonly bindingId: string;
+  readonly updatedAt: string;
+  readonly control: BotWorkerControlLike;
+}
+
+export function botWorkerStatusFromControlState(
+  state: BotWorkerControlLike["state"],
+): BotWorkerSummary["status"] {
+  switch (state) {
+    case "user_taken_over":
+      return "running";
+    case "bot_managed":
+      return "waiting";
+    case "user_owned":
+      return "completed";
+  }
+}
+
+export function botWorkerSummaryFromView(view: BotWorkerViewLike): BotWorkerSummary {
+  return {
+    botId: BotId.make(view.botId),
+    environmentId: EnvironmentId.make(view.workerEnvironmentId),
+    threadId: ThreadId.make(view.workerThreadId),
+    controlState: view.control.state,
+    controlVersion: view.control.controlVersion,
+    status: botWorkerStatusFromControlState(view.control.state),
+    updatedAt: view.updatedAt,
+  };
+}
+
+export function botWorkerKey(environmentId: string, threadId: string): string {
+  return `${environmentId}:${threadId}`;
+}
+
+export function botWorkerBindingsFromViews(
+  views: ReadonlyArray<BotWorkerViewLike>,
+): Readonly<Record<string, string>> {
+  const bindings: Record<string, string> = {};
+  for (const view of views) {
+    bindings[botWorkerKey(view.workerEnvironmentId, view.workerThreadId)] = view.bindingId;
+  }
+  return bindings;
+}
+
+export function botWorkerBindingId(
+  bindings: Readonly<Record<string, string>>,
+  environmentId: string,
+  threadId: string,
+): string | null {
+  return bindings[botWorkerKey(environmentId, threadId)] ?? null;
+}
+
+export interface BotHandoffThreadDraftInput {
+  readonly botId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly goal?: string | null | undefined;
+  readonly targetChatId?: string | null | undefined;
+  readonly clientRequestId?: string | null | undefined;
+}
+
+export interface BotHandoffThreadPayload {
+  readonly clientRequestId: string;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly goal?: string | undefined;
+  readonly targetChatId?: string | undefined;
+}
+
+function botRequestId(prefix: string, parts: ReadonlyArray<string | null>): string {
+  const canonical = JSON.stringify(parts);
+  return `${prefix}-${fnv1a32(canonical, 0x811c9dc5)}${fnv1a32(canonical, 0x9e3779b9)}`;
+}
+
+export function buildBotHandoffThreadPayload(
+  input: BotHandoffThreadDraftInput,
+): BotHandoffThreadPayload {
+  const botIdInput = input.botId.trim();
+  const environmentIdInput = input.environmentId.trim();
+  const threadIdInput = input.threadId.trim();
+  const goal = trimmedOrNull(input.goal);
+  const targetChatId = trimmedOrNull(input.targetChatId);
+  const clientRequestId =
+    trimmedOrNull(input.clientRequestId) ??
+    botRequestId("bot-handoff", [
+      botIdInput,
+      environmentIdInput,
+      threadIdInput,
+      goal,
+      targetChatId,
+    ]);
+  return {
+    clientRequestId,
+    botId: BotId.make(botIdInput),
+    environmentId: EnvironmentId.make(environmentIdInput),
+    threadId: ThreadId.make(threadIdInput),
+    ...(goal === null ? {} : { goal }),
+    ...(targetChatId === null ? {} : { targetChatId }),
+  };
+}
+
+export type BotAutomationStatus = "active" | "paused" | "archived";
+
+export interface BotAutomationViewLike {
+  readonly automationId: string;
+  readonly botId: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly schedule: string | null;
+  readonly timeZone: string;
+  readonly enabled: boolean;
+  readonly status: BotAutomationStatus;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly nextRunAt: string | null;
+  readonly lastRunAt: string | null;
+}
+
+export interface BotAutomationDraftInput {
+  readonly botId: string;
+  readonly automationId?: string | null | undefined;
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly deliveryTarget?: string | null | undefined;
+  readonly status?: BotAutomationStatus | undefined;
+}
+
+export interface BotAutomationUpsertPayload {
+  readonly botId: BotId;
+  readonly automationId?: string | undefined;
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly deliveryTarget?: string | undefined;
+  readonly status?: BotAutomationStatus | undefined;
+}
+
+export function deviceTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+export function isValidIanaTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (trimmed.length === 0) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function botAutomationSummaryFromView(view: BotAutomationViewLike): BotAutomationSummary {
+  // The list view carries no run history, so only a scheduled next run is a fact.
+  const lastStatus: BotAutomationRunStatus =
+    view.enabled && view.nextRunAt !== null ? "scheduled" : "never";
+  return {
+    id: view.automationId,
+    botId: BotId.make(view.botId),
+    name: view.name,
+    schedule: trimmedOrNull(view.schedule),
+    timeZone: view.timeZone,
+    enabled: view.enabled,
+    lastStatus,
+    nextRunAt: view.nextRunAt,
+    lastRunAt: view.lastRunAt,
+  };
+}
+
+export function botAutomationPromptFromView(view: BotAutomationViewLike): string {
+  const prompt = view.config.prompt;
+  return typeof prompt === "string" ? prompt : "";
+}
+
+export function buildBotAutomationUpsertPayload(
+  input: BotAutomationDraftInput,
+): BotFormValidation<BotAutomationUpsertPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const title = input.title.trim();
+  if (title.length === 0) return { ok: false, message: mSource(BOT_AUTOMATION_TITLE_REQUIRED) };
+  const prompt = input.prompt.trim();
+  if (prompt.length === 0) return { ok: false, message: mSource(BOT_AUTOMATION_PROMPT_REQUIRED) };
+  const schedule = input.schedule.trim();
+  if (schedule.length === 0) {
+    return { ok: false, message: mSource(BOT_AUTOMATION_SCHEDULE_REQUIRED) };
+  }
+  const timeZone = input.timeZone.trim();
+  if (!isValidIanaTimeZone(timeZone)) {
+    return { ok: false, message: mSource(BOT_AUTOMATION_TIME_ZONE_INVALID) };
+  }
+  const automationId = trimmedOrNull(input.automationId);
+  const deliveryTarget = trimmedOrNull(input.deliveryTarget);
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      title,
+      prompt,
+      schedule,
+      timeZone,
+      ...(automationId === null ? {} : { automationId }),
+      ...(deliveryTarget === null ? {} : { deliveryTarget }),
+      ...(input.status === undefined ? {} : { status: input.status }),
+    },
+  };
+}
+
+export function upsertBotAutomationView<T extends { readonly automationId: string }>(
+  rows: ReadonlyArray<T>,
+  next: T,
+): T[] {
+  const index = rows.findIndex((row) => row.automationId === next.automationId);
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+/** Shell snapshots key automations by `id`, wire views by `automationId`. */
+export function upsertBotAutomationSummary(
+  rows: ReadonlyArray<BotAutomationSummary>,
+  next: BotAutomationSummary,
+): BotAutomationSummary[] {
+  const index = rows.findIndex((row) => row.id === next.id);
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+export interface BotConnectorAccountViewLike {
+  readonly accountId: string;
+  readonly botId: string;
+  readonly platform: BotConnectorPlatform;
+  readonly externalAccountId: string;
+  readonly displayName: string | null;
+  readonly status: "paired" | "revoked" | "error";
+  readonly updatedAt: string;
+}
+
+export interface BotConnectorAccountSummary {
+  readonly accountId: string;
+  readonly botId: BotId;
+  readonly platform: BotConnectorPlatform;
+  readonly displayName: string;
+  readonly externalAccountId: string;
+  readonly status: "paired" | "revoked" | "error";
+  readonly updatedAt: string;
+}
+
+export interface BotConnectorConnectDraftInput {
+  readonly botId: string;
+  readonly platform: string;
+  readonly accountId: string;
+  readonly displayName?: string | null | undefined;
+  readonly pairingCode?: string | null | undefined;
+  readonly allowedSenderIds?: ReadonlyArray<string> | undefined;
+}
+
+export interface BotConnectorConnectPayload {
+  readonly botId: BotId;
+  readonly platform: BotConnectorPlatform;
+  readonly accountId: string;
+  readonly displayName?: string | undefined;
+  readonly pairingCode?: string | undefined;
+  readonly allowedSenderIds?: string[] | undefined;
+}
+
+export interface BotConnectorDisconnectPayload {
+  readonly platform: BotConnectorPlatform;
+  readonly accountId: string;
+}
+
+export function botConnectorPlatformFromInput(value: string): BotConnectorPlatform | null {
+  const trimmed = value.trim().toLowerCase();
+  return trimmed === "telegram" || trimmed === "lark" ? trimmed : null;
+}
+
+export function botConnectorAccountSummaryFromView(
+  view: BotConnectorAccountViewLike,
+): BotConnectorAccountSummary {
+  return {
+    accountId: view.accountId,
+    botId: BotId.make(view.botId),
+    platform: view.platform,
+    displayName: trimmedOrNull(view.displayName) ?? view.externalAccountId,
+    externalAccountId: view.externalAccountId,
+    status: view.status,
+    updatedAt: view.updatedAt,
+  };
+}
+
+export function buildBotConnectorConnectPayload(
+  input: BotConnectorConnectDraftInput,
+): BotFormValidation<BotConnectorConnectPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const platform = botConnectorPlatformFromInput(input.platform);
+  if (platform === null) return { ok: false, message: mSource(BOT_CONNECTOR_PLATFORM_INVALID) };
+  const accountId = input.accountId.trim();
+  if (accountId.length === 0) {
+    return { ok: false, message: mSource(BOT_CONNECTOR_ACCOUNT_REQUIRED) };
+  }
+  const displayName = trimmedOrNull(input.displayName);
+  const pairingCode = trimmedOrNull(input.pairingCode);
+  const allowedSenderIds = Array.from(
+    new Set(
+      (input.allowedSenderIds ?? [])
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0),
+    ),
+  );
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      platform,
+      accountId,
+      ...(displayName === null ? {} : { displayName }),
+      ...(pairingCode === null ? {} : { pairingCode }),
+      ...(allowedSenderIds.length === 0 ? {} : { allowedSenderIds }),
+    },
+  };
+}
+
+export function buildBotConnectorDisconnectPayload(input: {
+  readonly platform: string;
+  readonly accountId: string;
+}): BotFormValidation<BotConnectorDisconnectPayload> {
+  const platform = botConnectorPlatformFromInput(input.platform);
+  if (platform === null) return { ok: false, message: mSource(BOT_CONNECTOR_PLATFORM_INVALID) };
+  const accountId = input.accountId.trim();
+  if (accountId.length === 0) {
+    return { ok: false, message: mSource(BOT_CONNECTOR_ACCOUNT_REQUIRED) };
+  }
+  return { ok: true, value: { platform, accountId } };
+}
+
+export function upsertBotConnectorAccount<
+  T extends { readonly platform: string; readonly accountId: string },
+>(rows: ReadonlyArray<T>, next: T): T[] {
+  const index = rows.findIndex(
+    (row) => row.platform === next.platform && row.accountId === next.accountId,
+  );
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
 }
 
 export function botSoulSeed(input: {
