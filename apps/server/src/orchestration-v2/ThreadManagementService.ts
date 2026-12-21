@@ -73,6 +73,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -187,6 +188,7 @@ export interface ThreadManagementSendInput {
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
+  readonly botControl?: ThreadControlStore.ThreadControlBotOrigin | undefined;
 }
 
 export interface ThreadManagementSendResult {
@@ -1072,7 +1074,10 @@ const make = Effect.gen(function* () {
         );
     }
 
-    const dispatched = yield* dispatch({
+    const controlGuard = Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
+    );
+    const rawDispatch = dispatch({
       type: "message.dispatch",
       commandId: input.commandId,
       threadId: input.threadId,
@@ -1091,6 +1096,32 @@ const make = Effect.gen(function* () {
       createdBy: input.createdBy,
       creationSource: input.creationSource,
     });
+    const dispatched = yield* controlGuard === undefined
+      ? rawDispatch
+      : controlGuard
+          .gateSend(
+            {
+              threadId: input.threadId,
+              commandId: input.commandId,
+              createdBy: input.createdBy,
+              messageId: input.messageId,
+              botControl: input.botControl,
+              queued: dispatchMode.type === "queue_after_active",
+            },
+            rawDispatch,
+            (effect) => threadDispatch.withLock(input.threadId, effect),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              ThreadControlStore.isThreadControlError(cause)
+                ? new Orchestrator.OrchestratorCommandRejectedError({
+                    commandId: input.commandId,
+                    commandType: "message.dispatch",
+                    cause: cause.message,
+                  })
+                : cause,
+            ),
+          );
     const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
       messageIds: [input.messageId],
       runForMessageId: input.messageId,

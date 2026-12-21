@@ -216,6 +216,7 @@ import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import {
   DispatchModeLimit,
   exceededDispatchModeLimit,
@@ -3141,6 +3142,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: "message.dispatch",
           cause: `Queued run ${queuedRun.id} is missing projection state.`,
         });
+      }
+      const controlGuard = Option.getOrUndefined(
+        yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
+      );
+      if (
+        controlGuard !== undefined &&
+        !(yield* controlGuard
+          .canStartQueuedRun({
+            threadId,
+            runId: queuedRun.id,
+            messageId: queuedRun.userMessageId,
+            createdBy: queuedMessage.createdBy,
+          })
+          .pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        yield* writeSystemEvents([
+          {
+            type: "run.updated",
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: { ...queuedRun, queueHeld: true },
+          },
+        ]);
+        return;
       }
       // A scheduled delivery starts on the thread's current pick, so /goal must suit that provider.
       yield* ensureGoalCommandSupported(
