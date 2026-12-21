@@ -1,0 +1,2749 @@
+// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local entity ids; ids are not replay seeds or credentials.
+import * as NodeCrypto from "node:crypto";
+
+import { canonicalJsonDigest } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import { isKnownTimeZone } from "../automations/scheduleParsing.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+
+export const BOT_STATUSES = ["active", "paused", "archived"] as const;
+export type BotStatus = (typeof BOT_STATUSES)[number];
+
+export const CHAT_KINDS = ["home", "side", "automation", "external", "group"] as const;
+export type ChatKind = (typeof CHAT_KINDS)[number];
+
+export const CHAT_STATUSES = ["open", "archived", "closed"] as const;
+export type ChatStatus = (typeof CHAT_STATUSES)[number];
+
+export const ITEM_STATUSES = [
+  "planned",
+  "working",
+  "waiting",
+  "needs_you",
+  "done",
+  "canceled",
+] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+
+export const ITEM_AUTHOR_KINDS = ["owner", "bot", "worker", "system"] as const;
+export type ItemAuthorKind = (typeof ITEM_AUTHOR_KINDS)[number];
+
+export const WAIT_STATUSES = ["active", "resolved", "cancelled", "expired"] as const;
+export type WaitStatus = (typeof WAIT_STATUSES)[number];
+
+export const AUTOMATION_STATUSES = ["active", "paused", "archived"] as const;
+export type AutomationStatus = (typeof AUTOMATION_STATUSES)[number];
+
+export type MemoryRevisionKind = "write" | "undo";
+
+export class BotRepositoryStorageError extends Schema.TaggedError<BotRepositoryStorageError>()(
+  "BotRepositoryStorageError",
+  {
+    operation: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `Bot repository storage operation ${this.operation} failed.`;
+  }
+}
+
+export class BotNotFoundError extends Schema.TaggedError<BotNotFoundError>()("BotNotFoundError", {
+  entity: Schema.Literals(["bot", "chat", "item", "wait", "revision", "template", "automation"]),
+  id: Schema.String,
+}) {
+  override get message(): string {
+    return `Bot repository ${this.entity} ${this.id} was not found.`;
+  }
+}
+
+export class BotConflictError extends Schema.TaggedError<BotConflictError>()("BotConflictError", {
+  entity: Schema.Literals(["bot", "chat", "item", "wait", "template", "automation"]),
+  id: Schema.String,
+  reason: Schema.String,
+}) {
+  override get message(): string {
+    return `Bot repository ${this.entity} ${this.id} conflicts: ${this.reason}.`;
+  }
+}
+
+export class BotIdempotencyConflictError extends Schema.TaggedError<BotIdempotencyConflictError>()(
+  "BotIdempotencyConflictError",
+  {
+    entity: Schema.Literals(["bot", "item", "memory", "comment"]),
+    clientRequestId: Schema.String,
+    existingId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `clientRequestId ${this.clientRequestId} was already used for a different ${this.entity} request (existing ${this.existingId}).`;
+  }
+}
+
+export class BotValidationError extends Schema.TaggedError<BotValidationError>()(
+  "BotValidationError",
+  {
+    field: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Invalid ${this.field}: ${this.reason}.`;
+  }
+}
+
+export class BotMemoryVersionConflictError extends Schema.TaggedError<BotMemoryVersionConflictError>()(
+  "BotMemoryVersionConflictError",
+  {
+    botId: Schema.String,
+    path: Schema.String,
+    expectedVersion: Schema.Int,
+    currentVersion: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Bot ${this.botId} file ${this.path} expected base version ${this.expectedVersion}, but is at version ${this.currentVersion}.`;
+  }
+}
+
+export class BotMemoryRevisionNotFoundError extends Schema.TaggedError<BotMemoryRevisionNotFoundError>()(
+  "BotMemoryRevisionNotFoundError",
+  {
+    botId: Schema.String,
+    revision: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Bot ${this.botId} memory revision ${this.revision} was not found.`;
+  }
+}
+
+export class BotItemVersionConflictError extends Schema.TaggedError<BotItemVersionConflictError>()(
+  "BotItemVersionConflictError",
+  {
+    itemId: Schema.String,
+    expectedVersion: Schema.Int,
+    currentVersion: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Item ${this.itemId} expected version ${this.expectedVersion}, but is at version ${this.currentVersion}.`;
+  }
+}
+
+export class BotInvalidTimeZoneError extends Schema.TaggedError<BotInvalidTimeZoneError>()(
+  "BotInvalidTimeZoneError",
+  {
+    timeZone: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Unknown time zone ${JSON.stringify(this.timeZone)}; use an IANA name like America/New_York.`;
+  }
+}
+
+export const BotRepositoryDomainError = Schema.Union([
+  BotNotFoundError,
+  BotConflictError,
+  BotIdempotencyConflictError,
+  BotValidationError,
+  BotMemoryVersionConflictError,
+  BotMemoryRevisionNotFoundError,
+  BotItemVersionConflictError,
+  BotInvalidTimeZoneError,
+]);
+export type BotRepositoryDomainError = typeof BotRepositoryDomainError.Type;
+
+export const isBotRepositoryDomainError = Schema.is(BotRepositoryDomainError);
+
+export type BotRepositoryError = BotRepositoryDomainError | BotRepositoryStorageError;
+
+export interface BotProjectBinding {
+  readonly projectId: string;
+  readonly workspaceRoot?: string | null;
+  readonly isPrimary?: boolean;
+}
+
+export interface BotRecord {
+  readonly botId: string;
+  readonly name: string;
+  readonly templateId: string | null;
+  readonly status: BotStatus;
+  readonly pausedAt: string | null;
+  readonly activeEpoch: number;
+  readonly defaultMachine: string | null;
+  readonly projectBindings: ReadonlyArray<BotProjectBinding>;
+  readonly mascot: string | null;
+  readonly clientRequestId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateBotInput {
+  readonly clientRequestId?: string | undefined;
+  readonly botId?: string | undefined;
+  readonly name: string;
+  readonly templateId?: string | null | undefined;
+  readonly projectBindings?: ReadonlyArray<BotProjectBinding> | undefined;
+  readonly defaultMachine?: string | null | undefined;
+  readonly activeEpoch?: number | undefined;
+  readonly mascot?: string | null | undefined;
+}
+
+export interface UpdateBotPatch {
+  readonly name?: string | undefined;
+  readonly templateId?: string | null | undefined;
+  readonly projectBindings?: ReadonlyArray<BotProjectBinding> | undefined;
+  readonly defaultMachine?: string | null | undefined;
+  readonly mascot?: string | null | undefined;
+  readonly activeEpoch?: number | undefined;
+  readonly status?: BotStatus | undefined;
+}
+
+export interface UpdateBotInput extends UpdateBotPatch {
+  readonly botId: string;
+}
+
+export interface ChatRecord {
+  readonly chatId: string;
+  readonly botId: string;
+  readonly kind: ChatKind;
+  readonly title: string | null;
+  readonly status: ChatStatus;
+  readonly parentChatId: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly createdEpoch: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archivedAt: string | null;
+  readonly closedAt: string | null;
+}
+
+export interface CreateChatInput {
+  readonly botId: string;
+  readonly kind: ChatKind;
+  readonly chatId?: string | undefined;
+  readonly title?: string | null | undefined;
+  readonly parentChatId?: string | null | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly createdEpoch?: number | undefined;
+}
+
+export interface ResetHomeChatInput {
+  readonly botId: string;
+  readonly chatId?: string | undefined;
+  readonly title?: string | null | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface ResetHomeChatResult {
+  readonly archivedChat: ChatRecord | null;
+  readonly homeChat: ChatRecord;
+}
+
+export interface ListChatsOptions {
+  readonly kind?: ChatKind | undefined;
+  readonly status?: ChatStatus | undefined;
+}
+
+export interface HomeFileReadResult {
+  readonly botId: string;
+  readonly path: string;
+  readonly revision: number;
+  readonly content: string | null;
+  readonly updatedAt: string | null;
+}
+
+export interface WriteHomeFileInput {
+  readonly botId: string;
+  readonly path: string;
+  readonly content: string;
+  readonly baseVersion?: number | undefined;
+  readonly clientRequestId?: string | undefined;
+}
+
+export interface WriteHomeFileResult {
+  readonly botId: string;
+  readonly path: string;
+  readonly revision: number;
+  readonly content: string;
+  readonly createdAt: string;
+  readonly replayed: boolean;
+}
+
+export interface MemoryRevisionRecord {
+  readonly botId: string;
+  readonly revision: number;
+  readonly path: string;
+  readonly content: string;
+  readonly digest: string;
+  readonly clientRequestId: string | null;
+  readonly kind: MemoryRevisionKind;
+  readonly revertedFromRevision: number | null;
+  readonly createdAt: string;
+}
+
+export interface ListMemoryRevisionsOptions {
+  readonly path?: string | undefined;
+}
+
+export interface UndoMemoryRevisionInput {
+  readonly botId: string;
+  readonly revision: number;
+  readonly clientRequestId?: string | undefined;
+}
+
+export interface UndoMemoryRevisionResult {
+  readonly botId: string;
+  readonly path: string;
+  readonly revision: number;
+  readonly content: string;
+  readonly revertedFromRevision: number;
+  readonly createdAt: string;
+  readonly replayed: boolean;
+}
+
+export interface ItemRecord {
+  readonly itemId: string;
+  readonly botId: string;
+  readonly chatId: string | null;
+  readonly number: number;
+  readonly clientRequestId: string | null;
+  readonly title: string;
+  readonly description: string | null;
+  readonly doneMeans: string | null;
+  readonly status: ItemStatus;
+  readonly version: number;
+  readonly snoozedUntil: string | null;
+  readonly closeNote: string | null;
+  readonly lastActivityAt: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly closedAt: string | null;
+}
+
+export interface CreateItemInput {
+  readonly botId: string;
+  readonly chatId?: string | null | undefined;
+  readonly itemId?: string | undefined;
+  readonly clientRequestId?: string | undefined;
+  readonly title: string;
+  readonly description?: string | null | undefined;
+  readonly doneMeans?: string | null | undefined;
+  readonly status?: ItemStatus | undefined;
+  readonly snoozedUntil?: string | null | undefined;
+}
+
+export interface ListItemsOptions {
+  readonly status?: ItemStatus | undefined;
+}
+
+export interface UpdateItemInput {
+  readonly itemId: string;
+  readonly expectedVersion?: number | undefined;
+  readonly title?: string | undefined;
+  readonly description?: string | null | undefined;
+  readonly doneMeans?: string | null | undefined;
+  readonly status?: ItemStatus | undefined;
+  readonly snoozedUntil?: string | null | undefined;
+  readonly closeNote?: string | null | undefined;
+}
+
+export interface ItemCommentRecord {
+  readonly commentId: string;
+  readonly itemId: string;
+  readonly clientRequestId: string | null;
+  readonly authorKind: ItemAuthorKind;
+  readonly authorId: string | null;
+  readonly body: string;
+  readonly createdAt: string;
+}
+
+export interface AddItemCommentInput {
+  readonly itemId: string;
+  readonly commentId?: string | undefined;
+  readonly clientRequestId?: string | undefined;
+  readonly authorKind: ItemAuthorKind;
+  readonly authorId?: string | null | undefined;
+  readonly body: string;
+}
+
+export interface ItemLinkRecord {
+  readonly itemId: string;
+  readonly kind: string;
+  readonly ref: string;
+  readonly label: string | null;
+  readonly createdAt: string;
+}
+
+export interface LinkItemResourceInput {
+  readonly itemId: string;
+  readonly kind: string;
+  readonly ref: string;
+  readonly label?: string | null | undefined;
+}
+
+export interface WaitRecord {
+  readonly waitId: string;
+  readonly botId: string;
+  readonly chatId: string | null;
+  readonly itemId: string | null;
+  readonly kind: string;
+  readonly reason: string;
+  readonly status: WaitStatus;
+  readonly dueAt: string | null;
+  readonly resolution: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly resolvedAt: string | null;
+}
+
+export interface UpsertWaitInput {
+  readonly waitId?: string | undefined;
+  readonly botId: string;
+  readonly chatId?: string | null | undefined;
+  readonly itemId?: string | null | undefined;
+  readonly kind?: string | undefined;
+  readonly reason: string;
+  readonly status?: WaitStatus | undefined;
+  readonly dueAt?: string | null | undefined;
+  readonly resolution?: string | null | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface ListActiveWaitsFilter {
+  readonly botId?: string | undefined;
+  readonly itemId?: string | undefined;
+  readonly chatId?: string | undefined;
+}
+
+export interface ResolveWaitInput {
+  readonly waitId: string;
+  readonly status?: Exclude<WaitStatus, "active"> | undefined;
+  readonly resolution?: string | null | undefined;
+}
+
+export interface AutomationRecord {
+  readonly automationId: string;
+  readonly botId: string;
+  readonly chatId: string | null;
+  readonly kind: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly schedule: string | null;
+  readonly timeZone: string;
+  readonly enabled: boolean;
+  readonly status: AutomationStatus;
+  readonly eventSource: string | null;
+  readonly eventName: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly nextRunAt: string | null;
+  readonly lastRunAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpsertAutomationInput {
+  readonly automationId?: string | undefined;
+  readonly botId: string;
+  readonly chatId?: string | null | undefined;
+  readonly kind?: string | undefined;
+  readonly name: string;
+  readonly description?: string | null | undefined;
+  readonly schedule?: string | null | undefined;
+  readonly timeZone: string;
+  readonly enabled?: boolean | undefined;
+  readonly status?: AutomationStatus | undefined;
+  readonly eventSource?: string | null | undefined;
+  readonly eventName?: string | null | undefined;
+  readonly config?: Readonly<Record<string, unknown>> | undefined;
+  readonly nextRunAt?: string | null | undefined;
+  readonly lastRunAt?: string | null | undefined;
+}
+
+export interface CustomTemplateRecord {
+  readonly templateId: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly category: string | null;
+  readonly mascot: string | null;
+  readonly template: unknown;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface SaveCustomTemplateInput {
+  readonly templateId?: string | undefined;
+  readonly name: string;
+  readonly description?: string | null | undefined;
+  readonly category?: string | null | undefined;
+  readonly mascot?: string | null | undefined;
+  readonly template: unknown;
+}
+
+export class BotRepository extends Context.Service<
+  BotRepository,
+  {
+    readonly createBot: (input: CreateBotInput) => Effect.Effect<BotRecord, BotRepositoryError>;
+    readonly getBot: (botId: string) => Effect.Effect<BotRecord, BotRepositoryError>;
+    readonly listBots: () => Effect.Effect<ReadonlyArray<BotRecord>, BotRepositoryError>;
+    readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotRecord, BotRepositoryError>;
+    readonly pauseBot: (botId: string) => Effect.Effect<BotRecord, BotRepositoryError>;
+    readonly deleteBot: (botId: string) => Effect.Effect<boolean, BotRepositoryError>;
+
+    readonly createChat: (input: CreateChatInput) => Effect.Effect<ChatRecord, BotRepositoryError>;
+    readonly getHomeChat: (botId: string) => Effect.Effect<ChatRecord, BotRepositoryError>;
+    readonly resetHomeChat: (
+      input: string | ResetHomeChatInput,
+    ) => Effect.Effect<ResetHomeChatResult, BotRepositoryError>;
+    readonly listChats: (
+      botId: string,
+      options?: ListChatsOptions,
+    ) => Effect.Effect<ReadonlyArray<ChatRecord>, BotRepositoryError>;
+    readonly closeChat: (chatId: string) => Effect.Effect<ChatRecord, BotRepositoryError>;
+
+    readonly writeHomeFile: (
+      input: WriteHomeFileInput,
+    ) => Effect.Effect<WriteHomeFileResult, BotRepositoryError>;
+    readonly readHomeFile: (
+      botId: string,
+      path: string,
+    ) => Effect.Effect<HomeFileReadResult, BotRepositoryError>;
+    readonly listMemoryRevisions: (
+      botId: string,
+      options?: ListMemoryRevisionsOptions,
+    ) => Effect.Effect<ReadonlyArray<MemoryRevisionRecord>, BotRepositoryError>;
+    readonly undoMemoryRevision: (
+      input: UndoMemoryRevisionInput,
+    ) => Effect.Effect<UndoMemoryRevisionResult, BotRepositoryError>;
+
+    readonly createItem: (input: CreateItemInput) => Effect.Effect<ItemRecord, BotRepositoryError>;
+    readonly getItem: (itemId: string) => Effect.Effect<ItemRecord, BotRepositoryError>;
+    readonly listItems: (
+      botId: string,
+      options?: ListItemsOptions,
+    ) => Effect.Effect<ReadonlyArray<ItemRecord>, BotRepositoryError>;
+    readonly updateItem: (input: UpdateItemInput) => Effect.Effect<ItemRecord, BotRepositoryError>;
+    readonly addItemComment: (
+      input: AddItemCommentInput,
+    ) => Effect.Effect<ItemCommentRecord, BotRepositoryError>;
+    readonly listItemComments: (
+      itemId: string,
+    ) => Effect.Effect<ReadonlyArray<ItemCommentRecord>, BotRepositoryError>;
+    readonly linkItemResource: (
+      input: LinkItemResourceInput,
+    ) => Effect.Effect<ItemLinkRecord, BotRepositoryError>;
+    readonly listItemLinks: (
+      itemId: string,
+    ) => Effect.Effect<ReadonlyArray<ItemLinkRecord>, BotRepositoryError>;
+
+    readonly upsertWait: (input: UpsertWaitInput) => Effect.Effect<WaitRecord, BotRepositoryError>;
+    readonly getWait: (waitId: string) => Effect.Effect<WaitRecord, BotRepositoryError>;
+    readonly listActiveWaits: (
+      filter?: ListActiveWaitsFilter,
+    ) => Effect.Effect<ReadonlyArray<WaitRecord>, BotRepositoryError>;
+    readonly resolveWait: (
+      input: string | ResolveWaitInput,
+    ) => Effect.Effect<WaitRecord, BotRepositoryError>;
+
+    readonly upsertAutomation: (
+      input: UpsertAutomationInput,
+    ) => Effect.Effect<AutomationRecord, BotRepositoryError>;
+    readonly listAutomations: (
+      botId: string,
+    ) => Effect.Effect<ReadonlyArray<AutomationRecord>, BotRepositoryError>;
+
+    readonly saveCustomTemplate: (
+      input: SaveCustomTemplateInput,
+    ) => Effect.Effect<CustomTemplateRecord, BotRepositoryError>;
+    readonly listCustomTemplates: () => Effect.Effect<
+      ReadonlyArray<CustomTemplateRecord>,
+      BotRepositoryError
+    >;
+    readonly deleteCustomTemplate: (
+      templateId: string,
+    ) => Effect.Effect<boolean, BotRepositoryError>;
+  }
+>()("t3/bots/store/BotRepository") {}
+
+const optionalTrimmed = (value: string | null | undefined): string | null => {
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+};
+
+const serializeJson = (value: unknown): string | null => {
+  try {
+    return JSON.stringify(value) ?? null;
+  } catch {
+    return null;
+  }
+};
+
+const parseJsonObject = (value: string): Readonly<Record<string, unknown>> => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+const parseTemplateJson = (value: string): unknown => {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+const parseProjectBindings = (value: string): ReadonlyArray<BotProjectBinding> => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? (parsed as ReadonlyArray<BotProjectBinding>) : [];
+  } catch {
+    return [];
+  }
+};
+
+const newId = (prefix: string): string => `${prefix}-${NodeCrypto.randomUUID()}`;
+
+const toBotStatus = (value: string): BotStatus =>
+  (BOT_STATUSES as ReadonlyArray<string>).includes(value) ? (value as BotStatus) : "active";
+const toChatKind = (value: string): ChatKind =>
+  (CHAT_KINDS as ReadonlyArray<string>).includes(value) ? (value as ChatKind) : "side";
+const toChatStatus = (value: string): ChatStatus =>
+  (CHAT_STATUSES as ReadonlyArray<string>).includes(value) ? (value as ChatStatus) : "open";
+const toItemStatus = (value: string): ItemStatus =>
+  (ITEM_STATUSES as ReadonlyArray<string>).includes(value) ? (value as ItemStatus) : "planned";
+const toAuthorKind = (value: string): ItemAuthorKind =>
+  (ITEM_AUTHOR_KINDS as ReadonlyArray<string>).includes(value)
+    ? (value as ItemAuthorKind)
+    : "system";
+const toWaitStatus = (value: string): WaitStatus =>
+  (WAIT_STATUSES as ReadonlyArray<string>).includes(value) ? (value as WaitStatus) : "active";
+const toRevisionKind = (value: string): MemoryRevisionKind => (value === "undo" ? "undo" : "write");
+const toAutomationStatus = (value: string): AutomationStatus =>
+  (AUTOMATION_STATUSES as ReadonlyArray<string>).includes(value)
+    ? (value as AutomationStatus)
+    : "active";
+
+const isItemTerminal = (status: ItemStatus): boolean => status === "done" || status === "canceled";
+const isWaitTerminal = (status: WaitStatus): boolean => status !== "active";
+
+interface BotRow {
+  readonly bot_id: string;
+  readonly name: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly active_epoch: number;
+  readonly client_request_id: string | null;
+  readonly create_request_json: string | null;
+  readonly template_id: string | null;
+  readonly status: string;
+  readonly paused_at: string | null;
+  readonly default_machine: string | null;
+  readonly project_bindings_json: string;
+  readonly mascot: string | null;
+}
+
+interface ChatRow {
+  readonly chat_id: string;
+  readonly bot_id: string;
+  readonly kind: string;
+  readonly title: string | null;
+  readonly status: string;
+  readonly parent_chat_id: string | null;
+  readonly metadata_json: string;
+  readonly created_epoch: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly archived_at: string | null;
+  readonly closed_at: string | null;
+}
+
+interface HomeFileRow {
+  readonly content: string;
+  readonly revision: number;
+  readonly updated_at: string;
+}
+
+interface MemoryRevisionRow {
+  readonly bot_id: string;
+  readonly revision: number;
+  readonly content: string;
+  readonly created_at: string;
+  readonly path: string;
+  readonly digest: string;
+  readonly client_request_id: string | null;
+  readonly kind: string;
+  readonly reverted_from_revision: number | null;
+}
+
+interface ItemRow {
+  readonly item_id: string;
+  readonly bot_id: string;
+  readonly chat_id: string | null;
+  readonly number: number;
+  readonly client_request_id: string | null;
+  readonly create_request_json: string | null;
+  readonly title: string;
+  readonly description: string | null;
+  readonly done_means: string | null;
+  readonly status: string;
+  readonly version: number;
+  readonly snoozed_until: string | null;
+  readonly close_note: string | null;
+  readonly last_activity_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly closed_at: string | null;
+}
+
+interface ItemCommentRow {
+  readonly comment_id: string;
+  readonly item_id: string;
+  readonly client_request_id: string | null;
+  readonly author_kind: string;
+  readonly author_id: string | null;
+  readonly body: string;
+  readonly created_at: string;
+}
+
+interface ItemLinkRow {
+  readonly item_id: string;
+  readonly kind: string;
+  readonly ref: string;
+  readonly label: string | null;
+  readonly created_at: string;
+}
+
+interface WaitRow {
+  readonly wait_id: string;
+  readonly bot_id: string;
+  readonly chat_id: string | null;
+  readonly item_id: string | null;
+  readonly kind: string;
+  readonly reason: string;
+  readonly status: string;
+  readonly due_at: string | null;
+  readonly resolution: string | null;
+  readonly metadata_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly resolved_at: string | null;
+}
+
+interface AutomationRow {
+  readonly automation_id: string;
+  readonly bot_id: string;
+  readonly chat_id: string | null;
+  readonly kind: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly schedule: string | null;
+  readonly time_zone: string;
+  readonly enabled: number;
+  readonly status: string;
+  readonly event_source: string | null;
+  readonly event_name: string | null;
+  readonly config_json: string;
+  readonly next_run_at: string | null;
+  readonly last_run_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CustomTemplateRow {
+  readonly template_id: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly category: string | null;
+  readonly mascot: string | null;
+  readonly template_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const toBotRecord = (row: BotRow): BotRecord => ({
+  botId: row.bot_id,
+  name: row.name,
+  templateId: row.template_id,
+  status: toBotStatus(row.status),
+  pausedAt: row.paused_at,
+  activeEpoch: Number(row.active_epoch),
+  defaultMachine: row.default_machine,
+  projectBindings: parseProjectBindings(row.project_bindings_json),
+  mascot: row.mascot,
+  clientRequestId: row.client_request_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toChatRecord = (row: ChatRow): ChatRecord => ({
+  chatId: row.chat_id,
+  botId: row.bot_id,
+  kind: toChatKind(row.kind),
+  title: row.title,
+  status: toChatStatus(row.status),
+  parentChatId: row.parent_chat_id,
+  metadata: parseJsonObject(row.metadata_json),
+  createdEpoch: Number(row.created_epoch),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  archivedAt: row.archived_at,
+  closedAt: row.closed_at,
+});
+
+const toMemoryRevisionRecord = (row: MemoryRevisionRow): MemoryRevisionRecord => ({
+  botId: row.bot_id,
+  revision: Number(row.revision),
+  path: row.path,
+  content: row.content,
+  digest: row.digest,
+  clientRequestId: row.client_request_id,
+  kind: toRevisionKind(row.kind),
+  revertedFromRevision:
+    row.reverted_from_revision === null ? null : Number(row.reverted_from_revision),
+  createdAt: row.created_at,
+});
+
+const toItemRecord = (row: ItemRow): ItemRecord => ({
+  itemId: row.item_id,
+  botId: row.bot_id,
+  chatId: row.chat_id,
+  number: Number(row.number),
+  clientRequestId: row.client_request_id,
+  title: row.title,
+  description: row.description,
+  doneMeans: row.done_means,
+  status: toItemStatus(row.status),
+  version: Number(row.version),
+  snoozedUntil: row.snoozed_until,
+  closeNote: row.close_note,
+  lastActivityAt: row.last_activity_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  closedAt: row.closed_at,
+});
+
+const toItemCommentRecord = (row: ItemCommentRow): ItemCommentRecord => ({
+  commentId: row.comment_id,
+  itemId: row.item_id,
+  clientRequestId: row.client_request_id,
+  authorKind: toAuthorKind(row.author_kind),
+  authorId: row.author_id,
+  body: row.body,
+  createdAt: row.created_at,
+});
+
+const toItemLinkRecord = (row: ItemLinkRow): ItemLinkRecord => ({
+  itemId: row.item_id,
+  kind: row.kind,
+  ref: row.ref,
+  label: row.label,
+  createdAt: row.created_at,
+});
+
+const toWaitRecord = (row: WaitRow): WaitRecord => ({
+  waitId: row.wait_id,
+  botId: row.bot_id,
+  chatId: row.chat_id,
+  itemId: row.item_id,
+  kind: row.kind,
+  reason: row.reason,
+  status: toWaitStatus(row.status),
+  dueAt: row.due_at,
+  resolution: row.resolution,
+  metadata: parseJsonObject(row.metadata_json),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  resolvedAt: row.resolved_at,
+});
+
+const toAutomationRecord = (row: AutomationRow): AutomationRecord => ({
+  automationId: row.automation_id,
+  botId: row.bot_id,
+  chatId: row.chat_id,
+  kind: row.kind,
+  name: row.name,
+  description: row.description,
+  schedule: row.schedule,
+  timeZone: row.time_zone,
+  enabled: Number(row.enabled) === 1,
+  status: toAutomationStatus(row.status),
+  eventSource: row.event_source,
+  eventName: row.event_name,
+  config: parseJsonObject(row.config_json),
+  nextRunAt: row.next_run_at,
+  lastRunAt: row.last_run_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toCustomTemplateRecord = (row: CustomTemplateRow): CustomTemplateRecord => ({
+  templateId: row.template_id,
+  name: row.name,
+  description: row.description,
+  category: row.category,
+  mascot: row.mascot,
+  template: parseTemplateJson(row.template_json),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+// Row loaders run inside the calling method's transaction span.
+const requireBotRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, botId: string) {
+  const rows = yield* sql<BotRow>`
+    SELECT *
+    FROM bots
+    WHERE bot_id = ${botId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (row === undefined) return yield* new BotNotFoundError({ entity: "bot", id: botId });
+  return row;
+});
+
+const requireChatRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, chatId: string) {
+  const rows = yield* sql<ChatRow>`
+    SELECT *
+    FROM chats
+    WHERE chat_id = ${chatId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (row === undefined) return yield* new BotNotFoundError({ entity: "chat", id: chatId });
+  return row;
+});
+
+const requireItemRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, itemId: string) {
+  const rows = yield* sql<ItemRow>`
+    SELECT *
+    FROM items
+    WHERE item_id = ${itemId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (row === undefined) return yield* new BotNotFoundError({ entity: "item", id: itemId });
+  return row;
+});
+
+const requireWaitRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, waitId: string) {
+  const rows = yield* sql<WaitRow>`
+    SELECT *
+    FROM waits
+    WHERE wait_id = ${waitId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (row === undefined) return yield* new BotNotFoundError({ entity: "wait", id: waitId });
+  return row;
+});
+
+const normalizeProjectBindings = Effect.fn("BotRepository.normalizeProjectBindings")(function* (
+  bindings: ReadonlyArray<BotProjectBinding> | undefined,
+) {
+  const normalized: Array<BotProjectBinding> = [];
+  for (const binding of bindings ?? []) {
+    const projectId = binding.projectId.trim();
+    if (projectId.length === 0) {
+      return yield* new BotValidationError({
+        field: "projectBindings",
+        reason: "projectId must not be empty",
+      });
+    }
+    normalized.push({
+      projectId,
+      workspaceRoot: optionalTrimmed(binding.workspaceRoot),
+      isPrimary: binding.isPrimary ?? false,
+    });
+  }
+  return normalized;
+});
+
+const runTransaction = Effect.fn("BotRepository.transaction")(function* <A, E>(
+  database: BotPersistence.BotDatabase["Service"],
+  operation: string,
+  effect: Effect.Effect<A, E, SqlClient.SqlClient>,
+): Effect.fn.Return<A, BotRepositoryError> {
+  return yield* database
+    .transaction(effect)
+    .pipe(
+      Effect.mapError((cause) =>
+        isBotRepositoryDomainError(cause)
+          ? cause
+          : new BotRepositoryStorageError({ operation, cause }),
+      ),
+    );
+});
+
+const make = Effect.gen(function* () {
+  const database = yield* BotPersistence.BotDatabase;
+
+  const createBot: BotRepository["Service"]["createBot"] = (input) =>
+    runTransaction(
+      database,
+      "createBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const name = input.name.trim();
+        if (name.length === 0) {
+          return yield* new BotValidationError({ field: "name", reason: "must not be empty" });
+        }
+        const explicitBotId = optionalTrimmed(input.botId);
+        if (input.botId !== undefined && explicitBotId === null) {
+          return yield* new BotValidationError({ field: "botId", reason: "must not be empty" });
+        }
+        const clientRequestId = optionalTrimmed(input.clientRequestId);
+        const templateId = optionalTrimmed(input.templateId);
+        const defaultMachine = optionalTrimmed(input.defaultMachine);
+        const mascot = optionalTrimmed(input.mascot);
+        const activeEpoch = input.activeEpoch ?? 1;
+        if (!Number.isInteger(activeEpoch) || activeEpoch < 1) {
+          return yield* new BotValidationError({
+            field: "activeEpoch",
+            reason: "must be a positive integer",
+          });
+        }
+        const projectBindings = yield* normalizeProjectBindings(input.projectBindings);
+        const requestJson = serializeJson({
+          botId: explicitBotId,
+          name,
+          templateId,
+          projectBindings,
+          defaultMachine,
+          activeEpoch,
+          mascot,
+        });
+        if (requestJson === null) {
+          return yield* new BotValidationError({
+            field: "createBot",
+            reason: "request must be JSON-serializable",
+          });
+        }
+
+        if (clientRequestId !== null) {
+          const existingRows = yield* sql<BotRow>`
+            SELECT *
+            FROM bots
+            WHERE client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (existing.create_request_json === requestJson) return toBotRecord(existing);
+            return yield* new BotIdempotencyConflictError({
+              entity: "bot",
+              clientRequestId,
+              existingId: existing.bot_id,
+            });
+          }
+        }
+
+        const botId = explicitBotId ?? newId("bot");
+        if (explicitBotId !== null) {
+          const duplicateRows = yield* sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM bots WHERE bot_id = ${botId} LIMIT 1
+          `;
+          if (duplicateRows[0] !== undefined) {
+            return yield* new BotConflictError({
+              entity: "bot",
+              id: botId,
+              reason: "bot already exists",
+            });
+          }
+        }
+
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const projectBindingsJson = serializeJson(projectBindings) ?? "[]";
+        yield* sql`
+          INSERT INTO bots (
+            bot_id,
+            name,
+            created_at,
+            updated_at,
+            active_epoch,
+            client_request_id,
+            create_request_json,
+            template_id,
+            status,
+            paused_at,
+            default_machine,
+            project_bindings_json,
+            mascot
+          ) VALUES (
+            ${botId},
+            ${name},
+            ${nowIso},
+            ${nowIso},
+            ${activeEpoch},
+            ${clientRequestId},
+            ${clientRequestId === null ? null : requestJson},
+            ${templateId},
+            'active',
+            NULL,
+            ${defaultMachine},
+            ${projectBindingsJson},
+            ${mascot}
+          )
+        `;
+        const row = yield* requireBotRow(sql, botId);
+
+        yield* sql`
+          INSERT INTO chats (
+            chat_id,
+            bot_id,
+            kind,
+            title,
+            status,
+            parent_chat_id,
+            metadata_json,
+            created_epoch,
+            created_at,
+            updated_at,
+            archived_at,
+            closed_at
+          ) VALUES (
+            ${newId("chat")},
+            ${botId},
+            'home',
+            'Home',
+            'open',
+            NULL,
+            '{}',
+            ${activeEpoch},
+            ${nowIso},
+            ${nowIso},
+            NULL,
+            NULL
+          )
+        `;
+        return toBotRecord(row);
+      }),
+    );
+
+  const getBot: BotRepository["Service"]["getBot"] = (botId) =>
+    runTransaction(
+      database,
+      "getBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return toBotRecord(yield* requireBotRow(sql, botId));
+      }),
+    );
+
+  const listBots: BotRepository["Service"]["listBots"] = () =>
+    runTransaction(
+      database,
+      "listBots",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotRow>`
+          SELECT * FROM bots ORDER BY created_at ASC, bot_id ASC
+        `;
+        return rows.map(toBotRecord);
+      }),
+    );
+
+  const updateBot: BotRepository["Service"]["updateBot"] = (input) =>
+    runTransaction(
+      database,
+      "updateBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* requireBotRow(sql, input.botId);
+        const name = input.name === undefined ? current.name : input.name.trim();
+        if (name.length === 0) {
+          return yield* new BotValidationError({ field: "name", reason: "must not be empty" });
+        }
+        const templateId =
+          input.templateId === undefined ? current.template_id : optionalTrimmed(input.templateId);
+        const defaultMachine =
+          input.defaultMachine === undefined
+            ? current.default_machine
+            : optionalTrimmed(input.defaultMachine);
+        const mascot = input.mascot === undefined ? current.mascot : optionalTrimmed(input.mascot);
+        const projectBindings =
+          input.projectBindings === undefined
+            ? parseProjectBindings(current.project_bindings_json)
+            : yield* normalizeProjectBindings(input.projectBindings);
+        const activeEpoch = input.activeEpoch ?? Number(current.active_epoch);
+        if (!Number.isInteger(activeEpoch) || activeEpoch < 1) {
+          return yield* new BotValidationError({
+            field: "activeEpoch",
+            reason: "must be a positive integer",
+          });
+        }
+        const status = input.status === undefined ? toBotStatus(current.status) : input.status;
+        if (!(BOT_STATUSES as ReadonlyArray<string>).includes(status)) {
+          return yield* new BotValidationError({ field: "status", reason: "is not a bot status" });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const pausedAt =
+          status === "paused"
+            ? toBotStatus(current.status) === "paused"
+              ? current.paused_at
+              : nowIso
+            : null;
+        const projectBindingsJson = serializeJson(projectBindings) ?? "[]";
+        const updated = yield* sql<BotRow>`
+          UPDATE bots
+          SET
+            name = ${name},
+            template_id = ${templateId},
+            default_machine = ${defaultMachine},
+            mascot = ${mascot},
+            project_bindings_json = ${projectBindingsJson},
+            active_epoch = ${activeEpoch},
+            status = ${status},
+            paused_at = ${pausedAt},
+            updated_at = ${nowIso}
+          WHERE bot_id = ${input.botId}
+          RETURNING *
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "bot", id: input.botId });
+        }
+        return toBotRecord(row);
+      }),
+    );
+
+  const pauseBot: BotRepository["Service"]["pauseBot"] = (botId) =>
+    runTransaction(
+      database,
+      "pauseBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* requireBotRow(sql, botId);
+        if (toBotStatus(current.status) === "paused") return toBotRecord(current);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const updated = yield* sql<BotRow>`
+          UPDATE bots
+          SET status = 'paused', paused_at = ${nowIso}, updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+          RETURNING *
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "bot", id: botId });
+        }
+        return toBotRecord(row);
+      }),
+    );
+
+  const deleteBot: BotRepository["Service"]["deleteBot"] = (botId) =>
+    runTransaction(
+      database,
+      "deleteBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const deleted = yield* sql<{ readonly bot_id: string }>`
+          DELETE FROM bots WHERE bot_id = ${botId} RETURNING bot_id
+        `;
+        return deleted.length > 0;
+      }),
+    );
+
+  const createChat: BotRepository["Service"]["createChat"] = (input) =>
+    runTransaction(
+      database,
+      "createChat",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (!(CHAT_KINDS as ReadonlyArray<string>).includes(input.kind)) {
+          return yield* new BotValidationError({
+            field: "kind",
+            reason: "must be a chat kind",
+          });
+        }
+        const bot = yield* requireBotRow(sql, input.botId);
+        const parentChatId = optionalTrimmed(input.parentChatId);
+        if (parentChatId !== null) {
+          const parent = yield* requireChatRow(sql, parentChatId);
+          if (parent.bot_id !== input.botId) {
+            return yield* new BotValidationError({
+              field: "parentChatId",
+              reason: "parent chat belongs to another bot",
+            });
+          }
+        }
+        if (input.kind === "home") {
+          const openHomeRows = yield* sql<ChatRow>`
+            SELECT *
+            FROM chats
+            WHERE bot_id = ${input.botId} AND kind = 'home' AND status = 'open'
+            LIMIT 1
+          `;
+          const openHome = openHomeRows[0];
+          if (openHome !== undefined) {
+            return yield* new BotConflictError({
+              entity: "chat",
+              id: openHome.chat_id,
+              reason: "bot already has an open home chat",
+            });
+          }
+        }
+        const explicitChatId = optionalTrimmed(input.chatId);
+        if (input.chatId !== undefined && explicitChatId === null) {
+          return yield* new BotValidationError({ field: "chatId", reason: "must not be empty" });
+        }
+        if (explicitChatId !== null) {
+          const duplicateRows = yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id FROM chats WHERE chat_id = ${explicitChatId} LIMIT 1
+          `;
+          if (duplicateRows[0] !== undefined) {
+            return yield* new BotConflictError({
+              entity: "chat",
+              id: explicitChatId,
+              reason: "chat already exists",
+            });
+          }
+        }
+        const createdEpoch = input.createdEpoch ?? Number(bot.active_epoch);
+        if (!Number.isInteger(createdEpoch) || createdEpoch < 1) {
+          return yield* new BotValidationError({
+            field: "createdEpoch",
+            reason: "must be a positive integer",
+          });
+        }
+        const metadataJson = serializeJson(input.metadata ?? {});
+        if (metadataJson === null) {
+          return yield* new BotValidationError({
+            field: "metadata",
+            reason: "must be JSON-serializable",
+          });
+        }
+        const chatId = explicitChatId ?? newId("chat");
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO chats (
+            chat_id,
+            bot_id,
+            kind,
+            title,
+            status,
+            parent_chat_id,
+            metadata_json,
+            created_epoch,
+            created_at,
+            updated_at,
+            archived_at,
+            closed_at
+          ) VALUES (
+            ${chatId},
+            ${input.botId},
+            ${input.kind},
+            ${optionalTrimmed(input.title)},
+            'open',
+            ${parentChatId},
+            ${metadataJson},
+            ${createdEpoch},
+            ${nowIso},
+            ${nowIso},
+            NULL,
+            NULL
+          )
+        `;
+        return toChatRecord(yield* requireChatRow(sql, chatId));
+      }),
+    );
+
+  const getHomeChat: BotRepository["Service"]["getHomeChat"] = (botId) =>
+    runTransaction(
+      database,
+      "getHomeChat",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, botId);
+        const rows = yield* sql<ChatRow>`
+          SELECT *
+          FROM chats
+          WHERE bot_id = ${botId} AND kind = 'home' AND status = 'open'
+          ORDER BY created_at DESC, chat_id DESC
+          LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "chat", id: `${botId}:home` });
+        }
+        return toChatRecord(row);
+      }),
+    );
+
+  const resetHomeChat: BotRepository["Service"]["resetHomeChat"] = (input) => {
+    const normalized: ResetHomeChatInput = typeof input === "string" ? { botId: input } : input;
+    return runTransaction(
+      database,
+      "resetHomeChat",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const bot = yield* requireBotRow(sql, normalized.botId);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const currentRows = yield* sql<ChatRow>`
+          SELECT *
+          FROM chats
+          WHERE bot_id = ${normalized.botId} AND kind = 'home' AND status = 'open'
+          ORDER BY created_at DESC, chat_id DESC
+          LIMIT 1
+        `;
+        let archivedChat: ChatRecord | null = null;
+        const current = currentRows[0];
+        if (current !== undefined) {
+          const archived = yield* sql<ChatRow>`
+            UPDATE chats
+            SET status = 'archived', archived_at = ${nowIso}, updated_at = ${nowIso}
+            WHERE chat_id = ${current.chat_id}
+            RETURNING *
+          `;
+          const archivedRow = archived[0];
+          archivedChat =
+            archivedRow === undefined
+              ? toChatRecord({
+                  ...current,
+                  status: "archived",
+                  archived_at: nowIso,
+                  updated_at: nowIso,
+                })
+              : toChatRecord(archivedRow);
+        }
+        const explicitChatId = optionalTrimmed(normalized.chatId);
+        if (normalized.chatId !== undefined && explicitChatId === null) {
+          return yield* new BotValidationError({ field: "chatId", reason: "must not be empty" });
+        }
+        if (explicitChatId !== null) {
+          const duplicateRows = yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id FROM chats WHERE chat_id = ${explicitChatId} LIMIT 1
+          `;
+          if (duplicateRows[0] !== undefined) {
+            return yield* new BotConflictError({
+              entity: "chat",
+              id: explicitChatId,
+              reason: "chat already exists",
+            });
+          }
+        }
+        const metadataJson = serializeJson(normalized.metadata ?? {});
+        if (metadataJson === null) {
+          return yield* new BotValidationError({
+            field: "metadata",
+            reason: "must be JSON-serializable",
+          });
+        }
+        const chatId = explicitChatId ?? newId("chat");
+        const title = normalized.title === undefined ? "Home" : optionalTrimmed(normalized.title);
+        yield* sql`
+          INSERT INTO chats (
+            chat_id,
+            bot_id,
+            kind,
+            title,
+            status,
+            parent_chat_id,
+            metadata_json,
+            created_epoch,
+            created_at,
+            updated_at,
+            archived_at,
+            closed_at
+          ) VALUES (
+            ${chatId},
+            ${normalized.botId},
+            'home',
+            ${title},
+            'open',
+            NULL,
+            ${metadataJson},
+            ${Number(bot.active_epoch)},
+            ${nowIso},
+            ${nowIso},
+            NULL,
+            NULL
+          )
+        `;
+        return { archivedChat, homeChat: toChatRecord(yield* requireChatRow(sql, chatId)) };
+      }),
+    );
+  };
+
+  const listChats: BotRepository["Service"]["listChats"] = (botId, options) =>
+    runTransaction(
+      database,
+      "listChats",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, botId);
+        const kind = options?.kind ?? null;
+        const status = options?.status ?? null;
+        const rows = yield* sql<ChatRow>`
+          SELECT *
+          FROM chats
+          WHERE bot_id = ${botId}
+            AND (${kind} IS NULL OR kind = ${kind})
+            AND (${status} IS NULL OR status = ${status})
+          ORDER BY created_at ASC, chat_id ASC
+        `;
+        return rows.map(toChatRecord);
+      }),
+    );
+
+  const closeChat: BotRepository["Service"]["closeChat"] = (chatId) =>
+    runTransaction(
+      database,
+      "closeChat",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* requireChatRow(sql, chatId);
+        if (toChatStatus(current.status) === "closed") return toChatRecord(current);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const updated = yield* sql<ChatRow>`
+          UPDATE chats
+          SET status = 'closed', closed_at = ${nowIso}, updated_at = ${nowIso}
+          WHERE chat_id = ${chatId}
+          RETURNING *
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "chat", id: chatId });
+        }
+        return toChatRecord(row);
+      }),
+    );
+
+  const readHomeFile: BotRepository["Service"]["readHomeFile"] = (botId, path) =>
+    runTransaction(
+      database,
+      "readHomeFile",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (path.trim().length === 0) {
+          return yield* new BotValidationError({ field: "path", reason: "must not be empty" });
+        }
+        yield* requireBotRow(sql, botId);
+        const rows = yield* sql<HomeFileRow>`
+          SELECT content, revision, updated_at
+          FROM bot_home_files
+          WHERE bot_id = ${botId} AND path = ${path}
+          LIMIT 1
+        `;
+        const file = rows[0];
+        return {
+          botId,
+          path,
+          revision: file === undefined ? 0 : Number(file.revision),
+          content: file?.content ?? null,
+          updatedAt: file?.updated_at ?? null,
+        } satisfies HomeFileReadResult;
+      }),
+    );
+
+  const writeHomeFile: BotRepository["Service"]["writeHomeFile"] = (input) =>
+    runTransaction(
+      database,
+      "writeHomeFile",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (input.path.trim().length === 0) {
+          return yield* new BotValidationError({ field: "path", reason: "must not be empty" });
+        }
+        if (
+          input.baseVersion !== undefined &&
+          (!Number.isInteger(input.baseVersion) || input.baseVersion < 0)
+        ) {
+          return yield* new BotValidationError({
+            field: "baseVersion",
+            reason: "must be a non-negative integer",
+          });
+        }
+        const clientRequestId = optionalTrimmed(input.clientRequestId);
+        if (input.clientRequestId !== undefined && clientRequestId === null) {
+          return yield* new BotValidationError({
+            field: "clientRequestId",
+            reason: "must not be empty",
+          });
+        }
+        yield* requireBotRow(sql, input.botId);
+        const digest = canonicalJsonDigest({ path: input.path, content: input.content });
+
+        if (clientRequestId !== null) {
+          const existingRows = yield* sql<MemoryRevisionRow>`
+            SELECT
+              bot_id,
+              revision,
+              content,
+              created_at,
+              path,
+              digest,
+              client_request_id,
+              kind,
+              reverted_from_revision
+            FROM bot_memory_revisions
+            WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (
+              existing.path === input.path &&
+              existing.content === input.content &&
+              existing.digest === digest
+            ) {
+              return {
+                botId: input.botId,
+                path: existing.path,
+                revision: Number(existing.revision),
+                content: existing.content,
+                createdAt: existing.created_at,
+                replayed: true,
+              } satisfies WriteHomeFileResult;
+            }
+            return yield* new BotIdempotencyConflictError({
+              entity: "memory",
+              clientRequestId,
+              existingId: `${input.botId}:${existing.revision}`,
+            });
+          }
+        }
+
+        const fileRows = yield* sql<{ readonly revision: number }>`
+          SELECT revision
+          FROM bot_home_files
+          WHERE bot_id = ${input.botId} AND path = ${input.path}
+          LIMIT 1
+        `;
+        const currentVersion = Number(fileRows[0]?.revision ?? 0);
+        if (input.baseVersion !== undefined && input.baseVersion !== currentVersion) {
+          return yield* new BotMemoryVersionConflictError({
+            botId: input.botId,
+            path: input.path,
+            expectedVersion: input.baseVersion,
+            currentVersion,
+          });
+        }
+        const nextRows = yield* sql<{ readonly revision: number }>`
+          SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+          FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId}
+        `;
+        const revision = Number(nextRows[0]?.revision ?? 1);
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO bot_memory_revisions (
+            bot_id,
+            revision,
+            content,
+            created_at,
+            path,
+            digest,
+            client_request_id,
+            kind,
+            reverted_from_revision
+          ) VALUES (
+            ${input.botId},
+            ${revision},
+            ${input.content},
+            ${createdAt},
+            ${input.path},
+            ${digest},
+            ${clientRequestId},
+            'write',
+            NULL
+          )
+        `;
+        yield* sql`
+          INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+          VALUES (${input.botId}, ${input.path}, ${input.content}, ${createdAt}, ${revision})
+          ON CONFLICT(bot_id, path) DO UPDATE SET
+            content = excluded.content,
+            updated_at = excluded.updated_at,
+            revision = excluded.revision
+        `;
+        return {
+          botId: input.botId,
+          path: input.path,
+          revision,
+          content: input.content,
+          createdAt,
+          replayed: false,
+        } satisfies WriteHomeFileResult;
+      }),
+    );
+
+  const listMemoryRevisions: BotRepository["Service"]["listMemoryRevisions"] = (botId, options) =>
+    runTransaction(
+      database,
+      "listMemoryRevisions",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, botId);
+        const pathFilter = options?.path ?? null;
+        if (options?.path !== undefined && pathFilter?.trim().length === 0) {
+          return yield* new BotValidationError({ field: "path", reason: "must not be empty" });
+        }
+        const rows = yield* sql<MemoryRevisionRow>`
+          SELECT
+            bot_id,
+            revision,
+            content,
+            created_at,
+            path,
+            digest,
+            client_request_id,
+            kind,
+            reverted_from_revision
+          FROM bot_memory_revisions
+          WHERE bot_id = ${botId}
+            AND (${pathFilter} IS NULL OR path = ${pathFilter})
+          ORDER BY revision ASC
+        `;
+        return rows.map(toMemoryRevisionRecord);
+      }),
+    );
+
+  const undoMemoryRevision: BotRepository["Service"]["undoMemoryRevision"] = (input) =>
+    runTransaction(
+      database,
+      "undoMemoryRevision",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (!Number.isInteger(input.revision) || input.revision < 1) {
+          return yield* new BotValidationError({
+            field: "revision",
+            reason: "must be a positive integer",
+          });
+        }
+        const clientRequestId = optionalTrimmed(input.clientRequestId);
+        if (input.clientRequestId !== undefined && clientRequestId === null) {
+          return yield* new BotValidationError({
+            field: "clientRequestId",
+            reason: "must not be empty",
+          });
+        }
+        yield* requireBotRow(sql, input.botId);
+        const targetRows = yield* sql<MemoryRevisionRow>`
+          SELECT
+            bot_id,
+            revision,
+            content,
+            created_at,
+            path,
+            digest,
+            client_request_id,
+            kind,
+            reverted_from_revision
+          FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId} AND revision = ${input.revision}
+          LIMIT 1
+        `;
+        const target = targetRows[0];
+        if (target === undefined) {
+          return yield* new BotMemoryRevisionNotFoundError({
+            botId: input.botId,
+            revision: input.revision,
+          });
+        }
+        if (target.path.trim().length === 0) {
+          return yield* new BotValidationError({
+            field: "revision",
+            reason: "target revision has no file path",
+          });
+        }
+
+        if (clientRequestId !== null) {
+          const existingRows = yield* sql<MemoryRevisionRow>`
+            SELECT
+              bot_id,
+              revision,
+              content,
+              created_at,
+              path,
+              digest,
+              client_request_id,
+              kind,
+              reverted_from_revision
+            FROM bot_memory_revisions
+            WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (
+              existing.kind === "undo" &&
+              Number(existing.reverted_from_revision) === Number(target.revision) &&
+              existing.path === target.path &&
+              existing.content === target.content
+            ) {
+              return {
+                botId: input.botId,
+                path: existing.path,
+                revision: Number(existing.revision),
+                content: existing.content,
+                revertedFromRevision: Number(existing.reverted_from_revision),
+                createdAt: existing.created_at,
+                replayed: true,
+              } satisfies UndoMemoryRevisionResult;
+            }
+            return yield* new BotIdempotencyConflictError({
+              entity: "memory",
+              clientRequestId,
+              existingId: `${input.botId}:${existing.revision}`,
+            });
+          }
+        }
+
+        const digest = canonicalJsonDigest({ path: target.path, content: target.content });
+        const nextRows = yield* sql<{ readonly revision: number }>`
+          SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+          FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId}
+        `;
+        const revision = Number(nextRows[0]?.revision ?? 1);
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO bot_memory_revisions (
+            bot_id,
+            revision,
+            content,
+            created_at,
+            path,
+            digest,
+            client_request_id,
+            kind,
+            reverted_from_revision
+          ) VALUES (
+            ${input.botId},
+            ${revision},
+            ${target.content},
+            ${createdAt},
+            ${target.path},
+            ${digest},
+            ${clientRequestId},
+            'undo',
+            ${Number(target.revision)}
+          )
+        `;
+        yield* sql`
+          INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+          VALUES (${input.botId}, ${target.path}, ${target.content}, ${createdAt}, ${revision})
+          ON CONFLICT(bot_id, path) DO UPDATE SET
+            content = excluded.content,
+            updated_at = excluded.updated_at,
+            revision = excluded.revision
+        `;
+        return {
+          botId: input.botId,
+          path: target.path,
+          revision,
+          content: target.content,
+          revertedFromRevision: Number(target.revision),
+          createdAt,
+          replayed: false,
+        } satisfies UndoMemoryRevisionResult;
+      }),
+    );
+
+  const createItem: BotRepository["Service"]["createItem"] = (input) =>
+    runTransaction(
+      database,
+      "createItem",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const title = input.title.trim();
+        if (title.length === 0) {
+          return yield* new BotValidationError({ field: "title", reason: "must not be empty" });
+        }
+        const status = input.status ?? "planned";
+        if (!(ITEM_STATUSES as ReadonlyArray<string>).includes(status)) {
+          return yield* new BotValidationError({
+            field: "status",
+            reason: "must be an item status",
+          });
+        }
+        const explicitItemId = optionalTrimmed(input.itemId);
+        if (input.itemId !== undefined && explicitItemId === null) {
+          return yield* new BotValidationError({ field: "itemId", reason: "must not be empty" });
+        }
+        const clientRequestId = optionalTrimmed(input.clientRequestId);
+        if (input.clientRequestId !== undefined && clientRequestId === null) {
+          return yield* new BotValidationError({
+            field: "clientRequestId",
+            reason: "must not be empty",
+          });
+        }
+        yield* requireBotRow(sql, input.botId);
+        const chatId = optionalTrimmed(input.chatId);
+        if (chatId !== null) {
+          const chat = yield* requireChatRow(sql, chatId);
+          if (chat.bot_id !== input.botId) {
+            return yield* new BotValidationError({
+              field: "chatId",
+              reason: "chat belongs to another bot",
+            });
+          }
+        }
+        const description = input.description ?? null;
+        const doneMeans = input.doneMeans ?? null;
+        const snoozedUntil = input.snoozedUntil ?? null;
+        const requestJson = serializeJson({
+          itemId: explicitItemId,
+          chatId,
+          title,
+          description,
+          doneMeans,
+          status,
+          snoozedUntil,
+        });
+        if (requestJson === null) {
+          return yield* new BotValidationError({
+            field: "createItem",
+            reason: "request must be JSON-serializable",
+          });
+        }
+        if (clientRequestId !== null) {
+          const existingRows = yield* sql<ItemRow>`
+            SELECT *
+            FROM items
+            WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (existing.create_request_json === requestJson) return toItemRecord(existing);
+            return yield* new BotIdempotencyConflictError({
+              entity: "item",
+              clientRequestId,
+              existingId: existing.item_id,
+            });
+          }
+        }
+        const itemId = explicitItemId ?? newId("item");
+        if (explicitItemId !== null) {
+          const duplicateRows = yield* sql<{ readonly item_id: string }>`
+            SELECT item_id FROM items WHERE item_id = ${itemId} LIMIT 1
+          `;
+          if (duplicateRows[0] !== undefined) {
+            return yield* new BotConflictError({
+              entity: "item",
+              id: itemId,
+              reason: "item already exists",
+            });
+          }
+        }
+        const numberRows = yield* sql<{ readonly number: number }>`
+          SELECT COALESCE(MAX(number), 0) + 1 AS number
+          FROM items
+          WHERE bot_id = ${input.botId}
+        `;
+        const number = Number(numberRows[0]?.number ?? 1);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const closedAt = isItemTerminal(status) ? nowIso : null;
+        yield* sql`
+          INSERT INTO items (
+            item_id,
+            bot_id,
+            chat_id,
+            number,
+            client_request_id,
+            create_request_json,
+            title,
+            description,
+            done_means,
+            status,
+            version,
+            snoozed_until,
+            close_note,
+            last_activity_at,
+            created_at,
+            updated_at,
+            closed_at
+          ) VALUES (
+            ${itemId},
+            ${input.botId},
+            ${chatId},
+            ${number},
+            ${clientRequestId},
+            ${clientRequestId === null ? null : requestJson},
+            ${title},
+            ${description},
+            ${doneMeans},
+            ${status},
+            1,
+            ${snoozedUntil},
+            NULL,
+            ${nowIso},
+            ${nowIso},
+            ${nowIso},
+            ${closedAt}
+          )
+        `;
+        return toItemRecord(yield* requireItemRow(sql, itemId));
+      }),
+    );
+
+  const getItem: BotRepository["Service"]["getItem"] = (itemId) =>
+    runTransaction(
+      database,
+      "getItem",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return toItemRecord(yield* requireItemRow(sql, itemId));
+      }),
+    );
+
+  const listItems: BotRepository["Service"]["listItems"] = (botId, options) =>
+    runTransaction(
+      database,
+      "listItems",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, botId);
+        const status = options?.status ?? null;
+        const rows = yield* sql<ItemRow>`
+          SELECT *
+          FROM items
+          WHERE bot_id = ${botId}
+            AND (${status} IS NULL OR status = ${status})
+          ORDER BY number ASC, item_id ASC
+        `;
+        return rows.map(toItemRecord);
+      }),
+    );
+
+  const updateItem: BotRepository["Service"]["updateItem"] = (input) =>
+    runTransaction(
+      database,
+      "updateItem",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* requireItemRow(sql, input.itemId);
+        const currentVersion = Number(current.version);
+        if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+          return yield* new BotItemVersionConflictError({
+            itemId: input.itemId,
+            expectedVersion: input.expectedVersion,
+            currentVersion,
+          });
+        }
+        const title = input.title === undefined ? current.title : input.title.trim();
+        if (title.length === 0) {
+          return yield* new BotValidationError({ field: "title", reason: "must not be empty" });
+        }
+        const status = input.status ?? toItemStatus(current.status);
+        if (!(ITEM_STATUSES as ReadonlyArray<string>).includes(status)) {
+          return yield* new BotValidationError({
+            field: "status",
+            reason: "must be an item status",
+          });
+        }
+        const description =
+          input.description === undefined ? current.description : input.description;
+        const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
+        const snoozedUntil =
+          input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
+        const wasTerminal = isItemTerminal(toItemStatus(current.status));
+        const nextTerminal = isItemTerminal(status);
+        let closeNote = input.closeNote === undefined ? current.close_note : input.closeNote;
+        if (wasTerminal && !nextTerminal) closeNote = null;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const closedAt = nextTerminal ? (current.closed_at ?? nowIso) : null;
+        const updated = yield* sql<ItemRow>`
+          UPDATE items
+          SET
+            title = ${title},
+            description = ${description},
+            done_means = ${doneMeans},
+            status = ${status},
+            version = ${currentVersion + 1},
+            snoozed_until = ${snoozedUntil},
+            close_note = ${closeNote},
+            last_activity_at = ${nowIso},
+            updated_at = ${nowIso},
+            closed_at = ${closedAt}
+          WHERE item_id = ${input.itemId}
+          RETURNING *
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "item", id: input.itemId });
+        }
+        return toItemRecord(row);
+      }),
+    );
+
+  const addItemComment: BotRepository["Service"]["addItemComment"] = (input) =>
+    runTransaction(
+      database,
+      "addItemComment",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (input.body.trim().length === 0) {
+          return yield* new BotValidationError({ field: "body", reason: "must not be empty" });
+        }
+        if (!(ITEM_AUTHOR_KINDS as ReadonlyArray<string>).includes(input.authorKind)) {
+          return yield* new BotValidationError({
+            field: "authorKind",
+            reason: "must be an item author kind",
+          });
+        }
+        const explicitCommentId = optionalTrimmed(input.commentId);
+        if (input.commentId !== undefined && explicitCommentId === null) {
+          return yield* new BotValidationError({
+            field: "commentId",
+            reason: "must not be empty",
+          });
+        }
+        const clientRequestId = optionalTrimmed(input.clientRequestId);
+        if (input.clientRequestId !== undefined && clientRequestId === null) {
+          return yield* new BotValidationError({
+            field: "clientRequestId",
+            reason: "must not be empty",
+          });
+        }
+        yield* requireItemRow(sql, input.itemId);
+        const authorId = optionalTrimmed(input.authorId);
+        if (clientRequestId !== null) {
+          const existingRows = yield* sql<ItemCommentRow>`
+            SELECT *
+            FROM item_comments
+            WHERE item_id = ${input.itemId} AND client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (
+              existing.author_kind === input.authorKind &&
+              existing.author_id === authorId &&
+              existing.body === input.body
+            ) {
+              return toItemCommentRecord(existing);
+            }
+            return yield* new BotIdempotencyConflictError({
+              entity: "comment",
+              clientRequestId,
+              existingId: existing.comment_id,
+            });
+          }
+        }
+        const commentId = explicitCommentId ?? newId("comment");
+        if (explicitCommentId !== null) {
+          const duplicateRows = yield* sql<{ readonly comment_id: string }>`
+            SELECT comment_id FROM item_comments WHERE comment_id = ${commentId} LIMIT 1
+          `;
+          if (duplicateRows[0] !== undefined) {
+            return yield* new BotConflictError({
+              entity: "item",
+              id: commentId,
+              reason: "comment already exists",
+            });
+          }
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO item_comments (
+            comment_id,
+            item_id,
+            client_request_id,
+            author_kind,
+            author_id,
+            body,
+            created_at
+          ) VALUES (
+            ${commentId},
+            ${input.itemId},
+            ${clientRequestId},
+            ${input.authorKind},
+            ${authorId},
+            ${input.body},
+            ${nowIso}
+          )
+        `;
+        yield* sql`
+          UPDATE items
+          SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
+          WHERE item_id = ${input.itemId}
+        `;
+        const rows = yield* sql<ItemCommentRow>`
+          SELECT * FROM item_comments WHERE comment_id = ${commentId} LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "item", id: input.itemId });
+        }
+        return toItemCommentRecord(row);
+      }),
+    );
+
+  const listItemComments: BotRepository["Service"]["listItemComments"] = (itemId) =>
+    runTransaction(
+      database,
+      "listItemComments",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireItemRow(sql, itemId);
+        const rows = yield* sql<ItemCommentRow>`
+          SELECT *
+          FROM item_comments
+          WHERE item_id = ${itemId}
+          ORDER BY created_at ASC, comment_id ASC
+        `;
+        return rows.map(toItemCommentRecord);
+      }),
+    );
+
+  const linkItemResource: BotRepository["Service"]["linkItemResource"] = (input) =>
+    runTransaction(
+      database,
+      "linkItemResource",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const kind = input.kind.trim();
+        if (kind.length === 0) {
+          return yield* new BotValidationError({ field: "kind", reason: "must not be empty" });
+        }
+        const ref = input.ref.trim();
+        if (ref.length === 0) {
+          return yield* new BotValidationError({ field: "ref", reason: "must not be empty" });
+        }
+        const label = optionalTrimmed(input.label);
+        yield* requireItemRow(sql, input.itemId);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          INSERT INTO item_links (item_id, kind, ref, label, created_at)
+          VALUES (${input.itemId}, ${kind}, ${ref}, ${label}, ${nowIso})
+          ON CONFLICT(item_id, kind, ref) DO UPDATE SET
+            label = excluded.label
+        `;
+        yield* sql`
+          UPDATE items
+          SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
+          WHERE item_id = ${input.itemId}
+        `;
+        const rows = yield* sql<ItemLinkRow>`
+          SELECT item_id, kind, ref, label, created_at
+          FROM item_links
+          WHERE item_id = ${input.itemId} AND kind = ${kind} AND ref = ${ref}
+          LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "item", id: input.itemId });
+        }
+        return toItemLinkRecord(row);
+      }),
+    );
+
+  const listItemLinks: BotRepository["Service"]["listItemLinks"] = (itemId) =>
+    runTransaction(
+      database,
+      "listItemLinks",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireItemRow(sql, itemId);
+        const rows = yield* sql<ItemLinkRow>`
+          SELECT item_id, kind, ref, label, created_at
+          FROM item_links
+          WHERE item_id = ${itemId}
+          ORDER BY kind ASC, ref ASC
+        `;
+        return rows.map(toItemLinkRecord);
+      }),
+    );
+
+  const upsertWait: BotRepository["Service"]["upsertWait"] = (input) =>
+    runTransaction(
+      database,
+      "upsertWait",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const reason = input.reason.trim();
+        if (reason.length === 0) {
+          return yield* new BotValidationError({ field: "reason", reason: "must not be empty" });
+        }
+        const status = input.status ?? "active";
+        if (!(WAIT_STATUSES as ReadonlyArray<string>).includes(status)) {
+          return yield* new BotValidationError({
+            field: "status",
+            reason: "must be a wait status",
+          });
+        }
+        const explicitWaitId = optionalTrimmed(input.waitId);
+        if (input.waitId !== undefined && explicitWaitId === null) {
+          return yield* new BotValidationError({ field: "waitId", reason: "must not be empty" });
+        }
+        yield* requireBotRow(sql, input.botId);
+        const chatId = optionalTrimmed(input.chatId);
+        if (chatId !== null) {
+          const chat = yield* requireChatRow(sql, chatId);
+          if (chat.bot_id !== input.botId) {
+            return yield* new BotValidationError({
+              field: "chatId",
+              reason: "chat belongs to another bot",
+            });
+          }
+        }
+        const itemId = optionalTrimmed(input.itemId);
+        if (itemId !== null) {
+          const item = yield* requireItemRow(sql, itemId);
+          if (item.bot_id !== input.botId) {
+            return yield* new BotValidationError({
+              field: "itemId",
+              reason: "item belongs to another bot",
+            });
+          }
+        }
+        const kind = optionalTrimmed(input.kind) ?? "event";
+        const metadataJson = serializeJson(input.metadata ?? {});
+        if (metadataJson === null) {
+          return yield* new BotValidationError({
+            field: "metadata",
+            reason: "must be JSON-serializable",
+          });
+        }
+        const waitId = explicitWaitId ?? newId("wait");
+        const existingRows = yield* sql<WaitRow>`
+          SELECT * FROM waits WHERE wait_id = ${waitId} LIMIT 1
+        `;
+        const existing = existingRows[0];
+        if (existing !== undefined && existing.bot_id !== input.botId) {
+          return yield* new BotConflictError({
+            entity: "wait",
+            id: waitId,
+            reason: "wait belongs to another bot",
+          });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const resolvedAt = isWaitTerminal(status) ? (existing?.resolved_at ?? nowIso) : null;
+        if (existing === undefined) {
+          yield* sql`
+            INSERT INTO waits (
+              wait_id,
+              bot_id,
+              chat_id,
+              item_id,
+              kind,
+              reason,
+              status,
+              due_at,
+              resolution,
+              metadata_json,
+              created_at,
+              updated_at,
+              resolved_at
+            ) VALUES (
+              ${waitId},
+              ${input.botId},
+              ${chatId},
+              ${itemId},
+              ${kind},
+              ${reason},
+              ${status},
+              ${input.dueAt ?? null},
+              ${input.resolution ?? null},
+              ${metadataJson},
+              ${nowIso},
+              ${nowIso},
+              ${resolvedAt}
+            )
+          `;
+        } else {
+          yield* sql`
+            UPDATE waits
+            SET
+              chat_id = ${chatId},
+              item_id = ${itemId},
+              kind = ${kind},
+              reason = ${reason},
+              status = ${status},
+              due_at = ${input.dueAt ?? null},
+              resolution = ${input.resolution ?? null},
+              metadata_json = ${metadataJson},
+              updated_at = ${nowIso},
+              resolved_at = ${resolvedAt}
+            WHERE wait_id = ${waitId}
+          `;
+        }
+        if (itemId !== null) {
+          yield* sql`
+            UPDATE items
+            SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
+            WHERE item_id = ${itemId}
+          `;
+        }
+        return toWaitRecord(yield* requireWaitRow(sql, waitId));
+      }),
+    );
+
+  const getWait: BotRepository["Service"]["getWait"] = (waitId) =>
+    runTransaction(
+      database,
+      "getWait",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return toWaitRecord(yield* requireWaitRow(sql, waitId));
+      }),
+    );
+
+  const listActiveWaits: BotRepository["Service"]["listActiveWaits"] = (filter) =>
+    runTransaction(
+      database,
+      "listActiveWaits",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const botId = filter?.botId ?? null;
+        const itemId = filter?.itemId ?? null;
+        const chatId = filter?.chatId ?? null;
+        const rows = yield* sql<WaitRow>`
+          SELECT *
+          FROM waits
+          WHERE status = 'active'
+            AND (${botId} IS NULL OR bot_id = ${botId})
+            AND (${itemId} IS NULL OR item_id = ${itemId})
+            AND (${chatId} IS NULL OR chat_id = ${chatId})
+          ORDER BY created_at ASC, wait_id ASC
+        `;
+        return rows.map(toWaitRecord);
+      }),
+    );
+
+  const resolveWait: BotRepository["Service"]["resolveWait"] = (input) => {
+    const normalized: ResolveWaitInput = typeof input === "string" ? { waitId: input } : input;
+    return runTransaction(
+      database,
+      "resolveWait",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const status = normalized.status ?? "resolved";
+        if (status !== "resolved" && status !== "cancelled" && status !== "expired") {
+          return yield* new BotValidationError({
+            field: "status",
+            reason: "must be a terminal wait status",
+          });
+        }
+        const current = yield* requireWaitRow(sql, normalized.waitId);
+        if (toWaitStatus(current.status) !== "active") return toWaitRecord(current);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const resolution =
+          normalized.resolution === undefined ? current.resolution : normalized.resolution;
+        const updated = yield* sql<WaitRow>`
+          UPDATE waits
+          SET
+            status = ${status},
+            resolution = ${resolution},
+            resolved_at = ${nowIso},
+            updated_at = ${nowIso}
+          WHERE wait_id = ${normalized.waitId}
+          RETURNING *
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "wait", id: normalized.waitId });
+        }
+        return toWaitRecord(row);
+      }),
+    );
+  };
+
+  const upsertAutomation: BotRepository["Service"]["upsertAutomation"] = (input) =>
+    runTransaction(
+      database,
+      "upsertAutomation",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const timeZone = input.timeZone.trim();
+        if (timeZone.length === 0 || !isKnownTimeZone(timeZone)) {
+          return yield* new BotInvalidTimeZoneError({ timeZone: input.timeZone });
+        }
+        const name = input.name.trim();
+        if (name.length === 0) {
+          return yield* new BotValidationError({ field: "name", reason: "must not be empty" });
+        }
+        const explicitAutomationId = optionalTrimmed(input.automationId);
+        if (input.automationId !== undefined && explicitAutomationId === null) {
+          return yield* new BotValidationError({
+            field: "automationId",
+            reason: "must not be empty",
+          });
+        }
+        yield* requireBotRow(sql, input.botId);
+        const chatId = optionalTrimmed(input.chatId);
+        if (chatId !== null) {
+          const chat = yield* requireChatRow(sql, chatId);
+          if (chat.bot_id !== input.botId) {
+            return yield* new BotValidationError({
+              field: "chatId",
+              reason: "chat belongs to another bot",
+            });
+          }
+        }
+        const status = input.status ?? "active";
+        if (!(AUTOMATION_STATUSES as ReadonlyArray<string>).includes(status)) {
+          return yield* new BotValidationError({
+            field: "status",
+            reason: "must be an automation status",
+          });
+        }
+        const enabled = input.enabled ?? status === "active";
+        const kind = optionalTrimmed(input.kind) ?? "schedule";
+        const configJson = serializeJson(input.config ?? {});
+        if (configJson === null) {
+          return yield* new BotValidationError({
+            field: "config",
+            reason: "must be JSON-serializable",
+          });
+        }
+        const automationId = explicitAutomationId ?? newId("automation");
+        const existingRows = yield* sql<AutomationRow>`
+          SELECT * FROM automations WHERE automation_id = ${automationId} LIMIT 1
+        `;
+        const existing = existingRows[0];
+        if (existing !== undefined && existing.bot_id !== input.botId) {
+          return yield* new BotConflictError({
+            entity: "automation",
+            id: automationId,
+            reason: "automation belongs to another bot",
+          });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        if (existing === undefined) {
+          yield* sql`
+            INSERT INTO automations (
+              automation_id,
+              bot_id,
+              chat_id,
+              kind,
+              name,
+              description,
+              schedule,
+              time_zone,
+              enabled,
+              status,
+              event_source,
+              event_name,
+              config_json,
+              next_run_at,
+              last_run_at,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${automationId},
+              ${input.botId},
+              ${chatId},
+              ${kind},
+              ${name},
+              ${optionalTrimmed(input.description)},
+              ${optionalTrimmed(input.schedule)},
+              ${timeZone},
+              ${enabled ? 1 : 0},
+              ${status},
+              ${optionalTrimmed(input.eventSource)},
+              ${optionalTrimmed(input.eventName)},
+              ${configJson},
+              ${optionalTrimmed(input.nextRunAt)},
+              ${optionalTrimmed(input.lastRunAt)},
+              ${nowIso},
+              ${nowIso}
+            )
+          `;
+        } else {
+          yield* sql`
+            UPDATE automations
+            SET
+              chat_id = ${chatId},
+              kind = ${kind},
+              name = ${name},
+              description = ${optionalTrimmed(input.description)},
+              schedule = ${optionalTrimmed(input.schedule)},
+              time_zone = ${timeZone},
+              enabled = ${enabled ? 1 : 0},
+              status = ${status},
+              event_source = ${optionalTrimmed(input.eventSource)},
+              event_name = ${optionalTrimmed(input.eventName)},
+              config_json = ${configJson},
+              next_run_at = ${optionalTrimmed(input.nextRunAt)},
+              last_run_at = ${optionalTrimmed(input.lastRunAt)},
+              updated_at = ${nowIso}
+            WHERE automation_id = ${automationId}
+          `;
+        }
+        const rows = yield* sql<AutomationRow>`
+          SELECT * FROM automations WHERE automation_id = ${automationId} LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "automation", id: automationId });
+        }
+        return toAutomationRecord(row);
+      }),
+    );
+
+  const listAutomations: BotRepository["Service"]["listAutomations"] = (botId) =>
+    runTransaction(
+      database,
+      "listAutomations",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, botId);
+        const rows = yield* sql<AutomationRow>`
+          SELECT *
+          FROM automations
+          WHERE bot_id = ${botId}
+          ORDER BY created_at ASC, automation_id ASC
+        `;
+        return rows.map(toAutomationRecord);
+      }),
+    );
+
+  const saveCustomTemplate: BotRepository["Service"]["saveCustomTemplate"] = (input) =>
+    runTransaction(
+      database,
+      "saveCustomTemplate",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const name = input.name.trim();
+        if (name.length === 0) {
+          return yield* new BotValidationError({ field: "name", reason: "must not be empty" });
+        }
+        const explicitTemplateId = optionalTrimmed(input.templateId);
+        if (input.templateId !== undefined && explicitTemplateId === null) {
+          return yield* new BotValidationError({
+            field: "templateId",
+            reason: "must not be empty",
+          });
+        }
+        const templateJson = serializeJson(input.template);
+        if (templateJson === null) {
+          return yield* new BotValidationError({
+            field: "template",
+            reason: "must be JSON-serializable",
+          });
+        }
+        const templateId = explicitTemplateId ?? newId("template");
+        const existingRows = yield* sql<CustomTemplateRow>`
+          SELECT * FROM custom_templates WHERE template_id = ${templateId} LIMIT 1
+        `;
+        const existing = existingRows[0];
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        if (existing === undefined) {
+          yield* sql`
+            INSERT INTO custom_templates (
+              template_id,
+              name,
+              description,
+              category,
+              mascot,
+              template_json,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${templateId},
+              ${name},
+              ${optionalTrimmed(input.description)},
+              ${optionalTrimmed(input.category)},
+              ${optionalTrimmed(input.mascot)},
+              ${templateJson},
+              ${nowIso},
+              ${nowIso}
+            )
+          `;
+        } else {
+          yield* sql`
+            UPDATE custom_templates
+            SET
+              name = ${name},
+              description = ${optionalTrimmed(input.description)},
+              category = ${optionalTrimmed(input.category)},
+              mascot = ${optionalTrimmed(input.mascot)},
+              template_json = ${templateJson},
+              updated_at = ${nowIso}
+            WHERE template_id = ${templateId}
+          `;
+        }
+        const rows = yield* sql<CustomTemplateRow>`
+          SELECT * FROM custom_templates WHERE template_id = ${templateId} LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotNotFoundError({ entity: "template", id: templateId });
+        }
+        return toCustomTemplateRecord(row);
+      }),
+    );
+
+  const listCustomTemplates: BotRepository["Service"]["listCustomTemplates"] = () =>
+    runTransaction(
+      database,
+      "listCustomTemplates",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<CustomTemplateRow>`
+          SELECT *
+          FROM custom_templates
+          ORDER BY created_at ASC, template_id ASC
+        `;
+        return rows.map(toCustomTemplateRecord);
+      }),
+    );
+
+  const deleteCustomTemplate: BotRepository["Service"]["deleteCustomTemplate"] = (templateId) =>
+    runTransaction(
+      database,
+      "deleteCustomTemplate",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const deleted = yield* sql<{ readonly template_id: string }>`
+          DELETE FROM custom_templates WHERE template_id = ${templateId} RETURNING template_id
+        `;
+        return deleted.length > 0;
+      }),
+    );
+
+  return BotRepository.of({
+    createBot,
+    getBot,
+    listBots,
+    updateBot,
+    pauseBot,
+    deleteBot,
+    createChat,
+    getHomeChat,
+    resetHomeChat,
+    listChats,
+    closeChat,
+    writeHomeFile,
+    readHomeFile,
+    listMemoryRevisions,
+    undoMemoryRevision,
+    createItem,
+    getItem,
+    listItems,
+    updateItem,
+    addItemComment,
+    listItemComments,
+    linkItemResource,
+    listItemLinks,
+    upsertWait,
+    getWait,
+    listActiveWaits,
+    resolveWait,
+    upsertAutomation,
+    listAutomations,
+    saveCustomTemplate,
+    listCustomTemplates,
+    deleteCustomTemplate,
+  });
+});
+
+export const layer: Layer.Layer<BotRepository, never, BotPersistence.BotDatabase> = Layer.effect(
+  BotRepository,
+  make,
+);
