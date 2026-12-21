@@ -90,6 +90,10 @@ import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
 import { HomeWidgetToolkit } from "./toolkits/homeWidgets/tools.ts";
 import * as HomeWidgetHandlers from "./toolkits/homeWidgets/handlers.ts";
+import { BotToolkit } from "./toolkits/bots/tools.ts";
+import * as BotHandlers from "./toolkits/bots/handlers.ts";
+import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
+import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -1662,6 +1666,18 @@ const layerHomeWidgetToolkit = Layer.unwrap(
   ),
 );
 
+// Registered only when a live bot database is provided; without one the toolkit is empty,
+// so the agent context budget for ordinary T3 installs is unchanged.
+export const layerBotToolkit = Layer.unwrap(
+  Effect.map(Effect.serviceOption(BotDatabase.BotDatabase), (database) =>
+    Option.isSome(database) && database.value.enabled
+      ? servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
+          Layer.provide(BotMcpService.layerFromDatabase(database.value)),
+        )
+      : Layer.empty,
+  ),
+);
+
 export const layerProjectRegistration = servedToolkitRegistration(
   ProjectToolkit,
   ProjectHandlers.layer,
@@ -1749,6 +1765,7 @@ export const layerTools = Layer.mergeAll(
   layerEnvironmentToolkit,
   layerThemeToolkit,
   layerHomeWidgetToolkit,
+  layerBotToolkit,
   layerPreviewControlsRegistration,
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,

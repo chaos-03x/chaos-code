@@ -458,6 +458,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Delete", "Deleting", "Deleted", "a Home Screen widget"],
     "widget-delete",
   ),
+  // Bot memory summaries reuse the environment read/update actions until client-runtime adds
+  // dedicated bot-memory summary cases.
+  bot_memory_read: tool(["Read", "Reading", "Read", "bot memory"], "environment-read"),
+  bot_memory_write: tool(["Write", "Writing", "Wrote", "bot memory"], "environment-update"),
   t3_mcp_servers_read: tool(["List", "Listing", "Listed", "MCP servers"], "mcp-server-list"),
   t3_mcp_server_update: tool(
     ["Set up", "Setting up", "Set up", "an MCP server"],
