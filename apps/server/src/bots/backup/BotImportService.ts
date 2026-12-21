@@ -1,0 +1,670 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Read-only external Bot folder scanning needs directory entries and direct file hashing.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+import { isKnownTimeZone, isValidAutomationSchedule } from "../automations/scheduleParsing.ts";
+import type * as BotRepositoryStore from "../store/BotRepository.ts";
+
+export const BOT_IMPORT_REQUEST_PREFIX = "bot-import:";
+export const BOT_IMPORT_SCHEDULES_FILE = "schedules.json";
+export const BOT_IMPORT_DEFAULT_TIME_ZONE = "UTC";
+
+const CHAT_HISTORY_DIRECTORIES = new Set(["chats", "history"]);
+const IGNORED_DIRECTORIES = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  "node_modules",
+  "dist",
+  "build",
+  ".cache",
+  ".vscode",
+  ".idea",
+]);
+const MODEL_CONFIG_FILES = new Set(["models.json", "settings.json"]);
+const SECRET_NAME_PATTERN = /(?:token|secret|credential|auth)/i;
+const MAX_SCAN_DEPTH = 12;
+const MAX_SCAN_ENTRIES = 10_000;
+
+export class BotImportError extends Schema.TaggedError<BotImportError>()("BotImportError", {
+  operation: Schema.String,
+  detail: Schema.String,
+  path: Schema.optional(Schema.String),
+}) {
+  override get message(): string {
+    return `Bot import ${this.operation} failed${this.path === undefined ? "" : ` for ${this.path}`}: ${this.detail}`;
+  }
+}
+
+const isBotImportError = Schema.is(BotImportError);
+const quoteText = (value: string): string => JSON.stringify(value);
+
+export type BotImportFileKind = "soul" | "memory" | "memory_topic" | "skill";
+export type BotImportItemKind = BotImportFileKind | "schedule";
+export type BotImportExcludedCategory = "chat_history" | "model_config" | "secret" | "unsupported";
+
+export interface BotImportFileItem {
+  readonly id: string;
+  readonly kind: BotImportFileKind;
+  readonly group: "comes_over";
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly content: string;
+}
+
+export interface BotImportScheduleItem {
+  readonly id: string;
+  readonly kind: "schedule";
+  readonly group: "comes_over";
+  readonly sourcePath: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly enabled: false;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export type BotImportItem = BotImportFileItem | BotImportScheduleItem;
+
+export interface BotImportExcluded {
+  readonly path: string;
+  readonly category: BotImportExcludedCategory;
+  readonly reason: string;
+}
+
+export interface BotImportPlan {
+  readonly sourceDir: string;
+  readonly scannedAt: string;
+  readonly items: ReadonlyArray<BotImportItem>;
+  readonly excluded: ReadonlyArray<BotImportExcluded>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export type BotImportSkippedReason =
+  | "not_selected"
+  | "already_imported"
+  | "already_present"
+  | "user_edited"
+  | "invalid_schedule";
+
+export interface BotImportAppliedItem {
+  readonly id: string;
+  readonly kind: BotImportItemKind;
+  readonly status: "imported" | "updated";
+  readonly targetPath?: string | undefined;
+  readonly automationId?: string | undefined;
+  readonly timeZone?: string | undefined;
+}
+
+export interface BotImportSkippedItem {
+  readonly id: string;
+  readonly kind: BotImportItemKind;
+  readonly reason: BotImportSkippedReason;
+  readonly detail?: string | undefined;
+}
+
+export interface ApplyBotImportOptions {
+  readonly botId: string;
+  readonly selectedIds: ReadonlyArray<string> | ReadonlySet<string>;
+  readonly botRepo: BotRepositoryStore.BotRepository["Service"];
+  readonly timeZone?: string | undefined;
+}
+
+export interface ApplyBotImportResult {
+  readonly botId: string;
+  readonly applied: ReadonlyArray<BotImportAppliedItem>;
+  readonly skipped: ReadonlyArray<BotImportSkippedItem>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+const sha256Bytes = (bytes: Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+const errorMessage = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
+
+const isNotFoundError = (cause: unknown): boolean => {
+  if (typeof cause !== "object" || cause === null || !("code" in cause)) return false;
+  const code = (cause as { readonly code?: unknown }).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const stringField = (
+  record: Record<string, unknown>,
+  names: ReadonlyArray<string>,
+): string | null => {
+  for (const name of names) {
+    const value = record[name];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return null;
+};
+
+const isSecretName = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  if (lower === ".env" || lower.startsWith(".env.")) return true;
+  return SECRET_NAME_PATTERN.test(lower);
+};
+
+const classifyFileKind = (relativePath: string): BotImportFileKind | null => {
+  if (relativePath === "SOUL.md") return "soul";
+  if (relativePath === "MEMORY.md") return "memory";
+  if (/^memory\/[^/]+\.md$/.test(relativePath)) return "memory_topic";
+  if (/^skills\/[^/]+\/SKILL\.md$/.test(relativePath)) return "skill";
+  return null;
+};
+
+interface ScheduleParseResult {
+  readonly items: ReadonlyArray<BotImportScheduleItem>;
+  readonly excluded: ReadonlyArray<BotImportExcluded>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+const parseSchedules = (raw: string): ScheduleParseResult => {
+  const items: Array<BotImportScheduleItem> = [];
+  const excluded: Array<BotImportExcluded> = [];
+  const warnings: Array<string> = [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    return {
+      items,
+      excluded: [
+        {
+          path: BOT_IMPORT_SCHEDULES_FILE,
+          category: "unsupported",
+          reason: `schedules.json is not valid JSON: ${errorMessage(cause)}`,
+        },
+      ],
+      warnings: [`schedules.json could not be parsed: ${errorMessage(cause)}`],
+    };
+  }
+  let rawEntries: ReadonlyArray<unknown>;
+  if (Array.isArray(parsed)) {
+    rawEntries = parsed;
+  } else if (isRecord(parsed) && Array.isArray(parsed.schedules)) {
+    rawEntries = parsed.schedules;
+  } else if (isRecord(parsed) && Array.isArray(parsed.automations)) {
+    rawEntries = parsed.automations;
+  } else if (isRecord(parsed)) {
+    rawEntries = [parsed];
+  } else {
+    rawEntries = [];
+  }
+  const seenIds = new Set<string>();
+  for (const [index, entry] of rawEntries.entries()) {
+    const entryPath = `${BOT_IMPORT_SCHEDULES_FILE}#${index}`;
+    if (!isRecord(entry)) {
+      excluded.push({
+        path: entryPath,
+        category: "unsupported",
+        reason: "Schedule entry is not an object.",
+      });
+      warnings.push(`${entryPath}: schedule entry is not an object and was skipped.`);
+      continue;
+    }
+    const name = stringField(entry, ["name", "title", "id"]) ?? `Schedule ${index + 1}`;
+    const schedule = stringField(entry, ["schedule", "cron", "rrule", "trigger"]);
+    if (schedule === null) {
+      excluded.push({
+        path: entryPath,
+        category: "unsupported",
+        reason: "Schedule entry is missing a schedule expression.",
+      });
+      warnings.push(
+        `${entryPath}: schedule entry is missing a schedule expression and was skipped.`,
+      );
+      continue;
+    }
+    const description = stringField(entry, ["description", "prompt", "instructions"]);
+    const rawTimeZone = stringField(entry, ["timeZone", "timezone", "tz"]);
+    const timeZone =
+      rawTimeZone !== null && isKnownTimeZone(rawTimeZone)
+        ? rawTimeZone
+        : BOT_IMPORT_DEFAULT_TIME_ZONE;
+    if (rawTimeZone !== null && rawTimeZone !== timeZone) {
+      warnings.push(
+        `${entryPath}: unknown time zone ${JSON.stringify(rawTimeZone)}; using ${timeZone}.`,
+      );
+    }
+    if (!isValidAutomationSchedule(schedule, timeZone)) {
+      warnings.push(
+        `${entryPath}: schedule ${JSON.stringify(schedule)} is not a supported schedule expression.`,
+      );
+    }
+    const record = { name, schedule, description, timeZone };
+    const encoded = JSON.stringify(record);
+    const bytes = new TextEncoder().encode(encoded);
+    const sha256 = sha256Bytes(bytes);
+    const id = `schedule:${sha256}`;
+    if (seenIds.has(id)) {
+      warnings.push(`${entryPath}: duplicate schedule entry was skipped.`);
+      continue;
+    }
+    seenIds.add(id);
+    items.push({
+      id,
+      kind: "schedule",
+      group: "comes_over",
+      sourcePath: BOT_IMPORT_SCHEDULES_FILE,
+      name,
+      description,
+      schedule,
+      timeZone,
+      enabled: false,
+      sha256,
+      bytes: bytes.byteLength,
+    });
+  }
+  return { items, excluded, warnings };
+};
+
+interface ScanState {
+  readonly items: Array<BotImportItem>;
+  readonly excluded: Array<BotImportExcluded>;
+  readonly warnings: Array<string>;
+  scannedEntries: number;
+}
+
+const scanDirectory = async (
+  state: ScanState,
+  absoluteDir: string,
+  relativeParts: ReadonlyArray<string>,
+  depth: number,
+): Promise<void> => {
+  if (depth > MAX_SCAN_DEPTH) {
+    state.excluded.push({
+      path: `${relativeParts.join("/")}/`,
+      category: "unsupported",
+      reason: "Folder is nested too deeply to scan safely.",
+    });
+    state.warnings.push(
+      `${relativeParts.join("/")}/: folder is nested too deeply and was skipped.`,
+    );
+    return;
+  }
+  let entries: ReadonlyArray<import("node:fs").Dirent>;
+  try {
+    entries = await NodeFSP.readdir(absoluteDir, { withFileTypes: true });
+  } catch (cause) {
+    throw new BotImportError({
+      operation: "planImport",
+      detail: `Could not read directory: ${errorMessage(cause)}`,
+      path: absoluteDir,
+    });
+  }
+  const sorted = [...entries].toSorted((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+  for (const entry of sorted) {
+    if (state.scannedEntries >= MAX_SCAN_ENTRIES) {
+      state.warnings.push("Import scan reached its entry limit; remaining files were skipped.");
+      return;
+    }
+    state.scannedEntries += 1;
+    const relativePath = [...relativeParts, entry.name].join("/");
+    const absolutePath = NodePath.join(absoluteDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      state.excluded.push({
+        path: relativePath,
+        category: "unsupported",
+        reason: "Symbolic links are not followed during import.",
+      });
+      continue;
+    }
+    if (entry.isDirectory()) {
+      const lowerName = entry.name.toLowerCase();
+      if (CHAT_HISTORY_DIRECTORIES.has(lowerName)) {
+        state.excluded.push({
+          path: `${relativePath}/`,
+          category: "chat_history",
+          reason: "Chat history stays behind.",
+        });
+        continue;
+      }
+      if (isSecretName(entry.name)) {
+        state.excluded.push({
+          path: `${relativePath}/`,
+          category: "secret",
+          reason: "Secret and login folders stay behind.",
+        });
+        continue;
+      }
+      if (IGNORED_DIRECTORIES.has(lowerName)) {
+        state.excluded.push({
+          path: `${relativePath}/`,
+          category: "unsupported",
+          reason: "Dependency or VCS folders are not part of a bot export.",
+        });
+        continue;
+      }
+      await scanDirectory(state, absolutePath, [...relativeParts, entry.name], depth + 1);
+      continue;
+    }
+    if (!entry.isFile()) {
+      state.excluded.push({
+        path: relativePath,
+        category: "unsupported",
+        reason: "Special files are not part of a bot export.",
+      });
+      continue;
+    }
+    if (isSecretName(entry.name)) {
+      state.excluded.push({
+        path: relativePath,
+        category: "secret",
+        reason: "Secret and login files stay behind.",
+      });
+      continue;
+    }
+    if (MODEL_CONFIG_FILES.has(entry.name.toLowerCase())) {
+      state.excluded.push({
+        path: relativePath,
+        category: "model_config",
+        reason: "Model settings stay behind.",
+      });
+      continue;
+    }
+    if (relativePath === BOT_IMPORT_SCHEDULES_FILE) {
+      let raw: string;
+      try {
+        raw = await NodeFSP.readFile(absolutePath, "utf8");
+      } catch (cause) {
+        throw new BotImportError({
+          operation: "planImport",
+          detail: `Could not read schedules.json: ${errorMessage(cause)}`,
+          path: absolutePath,
+        });
+      }
+      const parsed = parseSchedules(raw);
+      state.items.push(...parsed.items);
+      state.excluded.push(...parsed.excluded);
+      state.warnings.push(...parsed.warnings);
+      continue;
+    }
+    const kind = classifyFileKind(relativePath);
+    if (kind === null) {
+      state.excluded.push({
+        path: relativePath,
+        category: "unsupported",
+        reason: "Not part of a bot's portability set.",
+      });
+      continue;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = await NodeFSP.readFile(absolutePath);
+    } catch (cause) {
+      throw new BotImportError({
+        operation: "planImport",
+        detail: `Could not read file: ${errorMessage(cause)}`,
+        path: absolutePath,
+      });
+    }
+    const content = Buffer.from(bytes).toString("utf8");
+    state.items.push({
+      id: `file:${relativePath}`,
+      kind,
+      group: "comes_over",
+      sourcePath: relativePath,
+      targetPath: relativePath,
+      sha256: sha256Bytes(bytes),
+      bytes: bytes.byteLength,
+      content,
+    });
+  }
+};
+
+const planImportImpl = async (
+  sourceDirInput: string,
+  scannedAt: string,
+): Promise<BotImportPlan> => {
+  const sourceDir = NodePath.resolve(sourceDirInput);
+  let stat: import("node:fs").Stats;
+  try {
+    stat = await NodeFSP.stat(sourceDir);
+  } catch (cause) {
+    throw new BotImportError({
+      operation: "planImport",
+      detail: `Source folder could not be read: ${errorMessage(cause)}`,
+      path: sourceDir,
+    });
+  }
+  if (!stat.isDirectory()) {
+    throw new BotImportError({
+      operation: "planImport",
+      detail: "Source path is not a folder.",
+      path: sourceDir,
+    });
+  }
+  const state: ScanState = {
+    items: [],
+    excluded: [],
+    warnings: [],
+    scannedEntries: 0,
+  };
+  try {
+    await scanDirectory(state, sourceDir, [], 0);
+  } catch (cause) {
+    if (isBotImportError(cause)) throw cause;
+    if (isNotFoundError(cause)) {
+      throw new BotImportError({
+        operation: "planImport",
+        detail: `Source folder disappeared during scan: ${errorMessage(cause)}`,
+        path: sourceDir,
+      });
+    }
+    throw new BotImportError({
+      operation: "planImport",
+      detail: errorMessage(cause),
+      path: sourceDir,
+    });
+  }
+  return {
+    sourceDir,
+    scannedAt,
+    items: state.items,
+    excluded: state.excluded,
+    warnings: state.warnings,
+  };
+};
+
+const effectiveScheduleTimeZone = (
+  itemTimeZone: string,
+  fallbackTimeZone: string | undefined,
+): string => {
+  const itemZone = itemTimeZone.trim();
+  if (itemZone.length > 0 && isKnownTimeZone(itemZone)) return itemZone;
+  const fallbackZone = fallbackTimeZone?.trim() ?? "";
+  if (fallbackZone.length > 0 && isKnownTimeZone(fallbackZone)) return fallbackZone;
+  return BOT_IMPORT_DEFAULT_TIME_ZONE;
+};
+
+const mapImportError =
+  (operation: string) =>
+  (cause: unknown): BotImportError =>
+    isBotImportError(cause)
+      ? cause
+      : new BotImportError({ operation, detail: errorMessage(cause) });
+
+export const planImport = Effect.fn("BotImportService.planImport")(function* (sourceDir: string) {
+  const scannedAt = DateTime.formatIso(yield* DateTime.now);
+  return yield* Effect.tryPromise({
+    try: () => planImportImpl(sourceDir, scannedAt),
+    catch: mapImportError("planImport"),
+  });
+});
+
+export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(function* (
+  plan: BotImportPlan,
+  options: ApplyBotImportOptions,
+) {
+  const botId = options.botId.trim();
+  if (botId.length === 0) {
+    return yield* new BotImportError({
+      operation: "applyImportPlan",
+      detail: "botId must not be empty.",
+    });
+  }
+  const selectedIds = new Set(options.selectedIds);
+  const applied: Array<BotImportAppliedItem> = [];
+  const skipped: Array<BotImportSkippedItem> = [];
+  const warnings: Array<string> = [];
+  const existingAutomations = yield* options.botRepo.listAutomations(botId);
+  const existingAutomationIds = new Set(
+    existingAutomations.map((automation) => automation.automationId),
+  );
+
+  for (const item of plan.items) {
+    if (!selectedIds.has(item.id)) {
+      skipped.push({ id: item.id, kind: item.kind, reason: "not_selected" });
+      continue;
+    }
+    if (item.kind === "schedule") {
+      const timeZone = effectiveScheduleTimeZone(item.timeZone, options.timeZone);
+      if (timeZone !== item.timeZone.trim()) {
+        warnings.push(
+          `Schedule ${quoteText(item.name)} had unknown time zone ${quoteText(item.timeZone)}; using ${timeZone}.`,
+        );
+      }
+      if (!isValidAutomationSchedule(item.schedule, timeZone)) {
+        const detail = `Schedule expression ${quoteText(item.schedule)} is not supported.`;
+        skipped.push({ id: item.id, kind: item.kind, reason: "invalid_schedule", detail });
+        warnings.push(`${item.name}: ${detail}`);
+        continue;
+      }
+      const automationId = `bot-import-${item.id.replaceAll(/[^A-Za-z0-9_-]/g, "-")}`;
+      if (existingAutomationIds.has(automationId)) {
+        skipped.push({
+          id: item.id,
+          kind: item.kind,
+          reason: "already_imported",
+          detail: "Automation already exists.",
+        });
+        continue;
+      }
+      yield* options.botRepo.upsertAutomation({
+        automationId,
+        botId,
+        kind: "schedule",
+        name: item.name,
+        description: item.description,
+        schedule: item.schedule,
+        timeZone,
+        enabled: false,
+        status: "paused",
+        nextRunAt: null,
+        lastRunAt: null,
+        config: { importedFrom: BOT_IMPORT_SCHEDULES_FILE, sourceItemId: item.id },
+      });
+      existingAutomationIds.add(automationId);
+      applied.push({
+        id: item.id,
+        kind: item.kind,
+        status: "imported",
+        automationId,
+        timeZone,
+      });
+      continue;
+    }
+
+    const current = yield* options.botRepo.readHomeFile(botId, item.targetPath);
+    if (current.content === null) {
+      yield* options.botRepo.writeHomeFile({
+        botId,
+        path: item.targetPath,
+        content: item.content,
+        clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}`,
+      });
+      applied.push({
+        id: item.id,
+        kind: item.kind,
+        status: "imported",
+        targetPath: item.targetPath,
+      });
+      continue;
+    }
+    if (current.content === item.content) {
+      skipped.push({
+        id: item.id,
+        kind: item.kind,
+        reason: "already_imported",
+        detail: "File content already matches the imported source.",
+      });
+      continue;
+    }
+    const revisions = yield* options.botRepo.listMemoryRevisions(botId, { path: item.targetPath });
+    let latestImport: (typeof revisions)[number] | undefined;
+    for (let index = revisions.length - 1; index >= 0; index -= 1) {
+      const revision = revisions[index];
+      if (revision?.clientRequestId?.startsWith(BOT_IMPORT_REQUEST_PREFIX)) {
+        latestImport = revision;
+        break;
+      }
+    }
+    if (latestImport === undefined) {
+      skipped.push({
+        id: item.id,
+        kind: item.kind,
+        reason: "already_present",
+        detail: "A file already exists at this path and was not created by import.",
+      });
+      continue;
+    }
+    if (latestImport.content !== current.content) {
+      skipped.push({
+        id: item.id,
+        kind: item.kind,
+        reason: "user_edited",
+        detail: "The imported file was edited after import and will not be overwritten.",
+      });
+      continue;
+    }
+    yield* options.botRepo.writeHomeFile({
+      botId,
+      path: item.targetPath,
+      content: item.content,
+      baseVersion: current.revision,
+      clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}:${current.revision + 1}`,
+    });
+    applied.push({
+      id: item.id,
+      kind: item.kind,
+      status: "updated",
+      targetPath: item.targetPath,
+    });
+  }
+  return { botId, applied, skipped, warnings } satisfies ApplyBotImportResult;
+});
+
+export interface BotImportServiceShape {
+  readonly planImport: typeof planImport;
+  readonly applyImportPlan: typeof applyImportPlan;
+}
+
+export class BotImportService extends Context.Service<BotImportService, BotImportServiceShape>()(
+  "t3/bots/backup/BotImportService",
+) {}
+
+export const layer: Layer.Layer<BotImportService> = Layer.succeed(
+  BotImportService,
+  BotImportService.of({ planImport, applyImportPlan }),
+);

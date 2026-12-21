@@ -1,0 +1,880 @@
+// oxlint-disable effecttsgo/node-builtin-import -- SQLite snapshots, fsync-backed atomic writes and content-addressed blob copies need Node's fs/sqlite APIs.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+export const BOT_BACKUP_FORMAT = "t3-bot-backup" as const;
+export const BOT_BACKUP_MANIFEST_VERSION = 1;
+export const BOT_BACKUP_DB_FILENAME = "bots.sqlite";
+
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+
+export class BotBackupError extends Schema.TaggedError<BotBackupError>()("BotBackupError", {
+  operation: Schema.String,
+  detail: Schema.String,
+  path: Schema.optional(Schema.String),
+}) {
+  override get message(): string {
+    return `Bot backup ${this.operation} failed${this.path === undefined ? "" : ` for ${this.path}`}: ${this.detail}`;
+  }
+}
+
+const isBotBackupError = Schema.is(BotBackupError);
+
+export interface BotBackupDbEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly schemaVersion: number;
+}
+
+export interface BotBackupBlobEntry {
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export interface BotBackupManifest {
+  readonly format: typeof BOT_BACKUP_FORMAT;
+  readonly manifestVersion: number;
+  readonly createdAt: string;
+  readonly db: BotBackupDbEntry;
+  readonly blobs: ReadonlyArray<BotBackupBlobEntry>;
+  readonly manifestDigest: string;
+}
+
+export interface CreateBotBackupOptions {
+  readonly sourceDbPath: string;
+  readonly blobDir: string;
+  readonly backupDir: string;
+}
+
+export interface BotBackupVerification {
+  readonly backupDir: string;
+  readonly manifest: BotBackupManifest;
+  readonly dbPath: string;
+}
+
+export interface RestoreBotBackupOptions {
+  readonly backupDir: string;
+  readonly targetDbPath: string;
+  readonly targetBlobDir: string;
+  /** Test seam invoked after files are swapped and before the post-swap integrity check. */
+  readonly afterSwap?: (targets: {
+    readonly targetDbPath: string;
+    readonly targetBlobDir: string;
+  }) => void | Promise<void>;
+}
+
+export interface BotBackupRestoreResult {
+  readonly backupDir: string;
+  readonly targetDbPath: string;
+  readonly targetBlobDir: string;
+  readonly manifest: BotBackupManifest;
+  readonly prevDbPath: string | null;
+  readonly prevBlobDir: string | null;
+  readonly restoredBlobs: number;
+}
+
+const sha256Bytes = (bytes: Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+const errorMessage = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
+
+const isNotFoundError = (cause: unknown): boolean => {
+  if (typeof cause !== "object" || cause === null || !("code" in cause)) return false;
+  const code = (cause as { readonly code?: unknown }).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+const pathExists = async (target: string): Promise<boolean> => {
+  try {
+    await NodeFSP.stat(target);
+    return true;
+  } catch (cause) {
+    if (isNotFoundError(cause)) return false;
+    throw cause;
+  }
+};
+
+const removePath = async (target: string): Promise<void> => {
+  await NodeFSP.rm(target, { recursive: true, force: true });
+};
+
+const fsyncFile = async (target: string): Promise<void> => {
+  const handle = await NodeFSP.open(target, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+};
+
+const fsyncDirectory = async (directory: string): Promise<void> => {
+  try {
+    const handle = await NodeFSP.open(directory, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Directory fsync is unavailable on some platforms; the file itself was already synced.
+  }
+};
+
+const writeFileAtomic = async (target: string, data: string | Uint8Array, mode: number) => {
+  const tmpPath = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+  try {
+    await NodeFSP.writeFile(tmpPath, data, { mode });
+    await NodeFSP.chmod(tmpPath, mode);
+    await fsyncFile(tmpPath);
+    await NodeFSP.rename(tmpPath, target);
+    await fsyncDirectory(NodePath.dirname(target));
+  } catch (cause) {
+    await removePath(tmpPath).catch(() => undefined);
+    throw cause;
+  }
+};
+
+const sqliteStringLiteral = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+
+const readSchemaVersion = (db: NodeSqlite.DatabaseSync, operation: string): number => {
+  const migrationTable = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_schema_migrations'",
+    )
+    .get();
+  if (migrationTable === undefined) {
+    throw new BotBackupError({
+      operation,
+      detail: "Database is missing the bot_schema_migrations table.",
+    });
+  }
+  const row = db.prepare("SELECT MAX(version) AS version FROM bot_schema_migrations").get();
+  const version = Number(row?.version);
+  if (!Number.isInteger(version) || version < 1) {
+    throw new BotBackupError({
+      operation,
+      detail: "Database has no applied bot schema migrations.",
+    });
+  }
+  return version;
+};
+
+const verifySqliteSnapshot = (
+  dbPath: string,
+  expectedSchemaVersion: number,
+  operation: string,
+): void => {
+  let db: NodeSqlite.DatabaseSync;
+  try {
+    db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+  } catch (cause) {
+    throw new BotBackupError({
+      operation,
+      detail: `SQLite database could not be opened: ${errorMessage(cause)}`,
+      path: dbPath,
+    });
+  }
+  try {
+    const integrityRows = db.prepare("PRAGMA integrity_check").all();
+    const integrity = integrityRows[0]?.integrity_check;
+    if (integrity !== "ok") {
+      throw new BotBackupError({
+        operation,
+        detail: `SQLite integrity check failed: ${String(integrity)}`,
+        path: dbPath,
+      });
+    }
+    const actualSchemaVersion = readSchemaVersion(db, operation);
+    if (actualSchemaVersion !== expectedSchemaVersion) {
+      throw new BotBackupError({
+        operation,
+        detail: `Database schema version ${actualSchemaVersion} does not match expected ${expectedSchemaVersion}.`,
+        path: dbPath,
+      });
+    }
+  } finally {
+    db.close();
+  }
+};
+
+const manifestDigestPayload = (manifest: Omit<BotBackupManifest, "manifestDigest">) =>
+  JSON.stringify({
+    format: manifest.format,
+    manifestVersion: manifest.manifestVersion,
+    createdAt: manifest.createdAt,
+    db: {
+      path: manifest.db.path,
+      sha256: manifest.db.sha256,
+      bytes: manifest.db.bytes,
+      schemaVersion: manifest.db.schemaVersion,
+    },
+    blobs: [...manifest.blobs]
+      .toSorted((left, right) =>
+        left.sha256 < right.sha256 ? -1 : left.sha256 > right.sha256 ? 1 : 0,
+      )
+      .map((blob) => ({ sha256: blob.sha256, bytes: blob.bytes })),
+  });
+
+export const computeBackupManifestDigest = (
+  manifest: Omit<BotBackupManifest, "manifestDigest">,
+): string => sha256Bytes(new TextEncoder().encode(manifestDigestPayload(manifest)));
+
+const parseBackupManifest = (raw: string, manifestPath: string): BotBackupManifest => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `manifest.json is not valid JSON: ${errorMessage(cause)}`,
+      path: manifestPath,
+    });
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json must be a JSON object.",
+      path: manifestPath,
+    });
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.format !== BOT_BACKUP_FORMAT) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `Unsupported backup format ${JSON.stringify(record.format)}.`,
+      path: manifestPath,
+    });
+  }
+  if (record.manifestVersion !== BOT_BACKUP_MANIFEST_VERSION) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `Unsupported manifest version ${JSON.stringify(record.manifestVersion)}; expected ${BOT_BACKUP_MANIFEST_VERSION}.`,
+      path: manifestPath,
+    });
+  }
+  if (typeof record.createdAt !== "string" || record.createdAt.length === 0) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json is missing createdAt.",
+      path: manifestPath,
+    });
+  }
+  const db = record.db;
+  if (typeof db !== "object" || db === null || Array.isArray(db)) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json is missing db metadata.",
+      path: manifestPath,
+    });
+  }
+  const dbRecord = db as Record<string, unknown>;
+  if (dbRecord.path !== BOT_BACKUP_DB_FILENAME) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `Unsupported database path ${JSON.stringify(dbRecord.path)}.`,
+      path: manifestPath,
+    });
+  }
+  if (typeof dbRecord.sha256 !== "string" || !SHA256_PATTERN.test(dbRecord.sha256)) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json has an invalid database digest.",
+      path: manifestPath,
+    });
+  }
+  if (
+    typeof dbRecord.bytes !== "number" ||
+    !Number.isInteger(dbRecord.bytes) ||
+    dbRecord.bytes < 0
+  ) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json has an invalid database size.",
+      path: manifestPath,
+    });
+  }
+  if (
+    typeof dbRecord.schemaVersion !== "number" ||
+    !Number.isInteger(dbRecord.schemaVersion) ||
+    dbRecord.schemaVersion < 1
+  ) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json has an invalid database schema version.",
+      path: manifestPath,
+    });
+  }
+  if (!Array.isArray(record.blobs)) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json is missing the blobs list.",
+      path: manifestPath,
+    });
+  }
+  const seenBlobs = new Set<string>();
+  const blobs: Array<BotBackupBlobEntry> = [];
+  for (const blob of record.blobs) {
+    if (typeof blob !== "object" || blob === null || Array.isArray(blob)) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: "manifest.json has a malformed blob entry.",
+        path: manifestPath,
+      });
+    }
+    const blobRecord = blob as Record<string, unknown>;
+    if (typeof blobRecord.sha256 !== "string" || !SHA256_PATTERN.test(blobRecord.sha256)) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: "manifest.json has an invalid blob digest.",
+        path: manifestPath,
+      });
+    }
+    if (
+      typeof blobRecord.bytes !== "number" ||
+      !Number.isInteger(blobRecord.bytes) ||
+      blobRecord.bytes < 0
+    ) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: "manifest.json has an invalid blob size.",
+        path: manifestPath,
+      });
+    }
+    if (seenBlobs.has(blobRecord.sha256)) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: `manifest.json lists blob ${blobRecord.sha256} more than once.`,
+        path: manifestPath,
+      });
+    }
+    seenBlobs.add(blobRecord.sha256);
+    blobs.push({ sha256: blobRecord.sha256, bytes: blobRecord.bytes });
+  }
+  if (typeof record.manifestDigest !== "string" || !SHA256_PATTERN.test(record.manifestDigest)) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json is missing a valid manifestDigest.",
+      path: manifestPath,
+    });
+  }
+  const payload: Omit<BotBackupManifest, "manifestDigest"> = {
+    format: BOT_BACKUP_FORMAT,
+    manifestVersion: BOT_BACKUP_MANIFEST_VERSION,
+    createdAt: record.createdAt,
+    db: {
+      path: BOT_BACKUP_DB_FILENAME,
+      sha256: dbRecord.sha256,
+      bytes: dbRecord.bytes,
+      schemaVersion: dbRecord.schemaVersion,
+    },
+    blobs,
+  };
+  const expectedDigest = computeBackupManifestDigest(payload);
+  if (record.manifestDigest !== expectedDigest) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "manifest.json digest does not match its contents.",
+      path: manifestPath,
+    });
+  }
+  return { ...payload, manifestDigest: record.manifestDigest };
+};
+
+const verifyBackupInternal = async (backupDirInput: string): Promise<BotBackupVerification> => {
+  const backupDir = NodePath.resolve(backupDirInput);
+  const manifestPath = NodePath.join(backupDir, "manifest.json");
+  let rawManifest: string;
+  try {
+    rawManifest = await NodeFSP.readFile(manifestPath, "utf8");
+  } catch (cause) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `manifest.json could not be read: ${errorMessage(cause)}`,
+      path: manifestPath,
+    });
+  }
+  const manifest = parseBackupManifest(rawManifest, manifestPath);
+  const dbPath = NodePath.join(backupDir, manifest.db.path);
+  let dbBytes: Uint8Array;
+  try {
+    dbBytes = await NodeFSP.readFile(dbPath);
+  } catch (cause) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `Backup database is missing or unreadable: ${errorMessage(cause)}`,
+      path: dbPath,
+    });
+  }
+  if (dbBytes.byteLength !== manifest.db.bytes) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: `Backup database size ${dbBytes.byteLength} does not match manifest ${manifest.db.bytes}.`,
+      path: dbPath,
+    });
+  }
+  const actualDbDigest = sha256Bytes(dbBytes);
+  if (actualDbDigest !== manifest.db.sha256) {
+    throw new BotBackupError({
+      operation: "verifyBackup",
+      detail: "Backup database digest does not match manifest.",
+      path: dbPath,
+    });
+  }
+  verifySqliteSnapshot(dbPath, manifest.db.schemaVersion, "verifyBackup");
+  for (const blob of manifest.blobs) {
+    const blobPath = NodePath.join(backupDir, "blobs", blob.sha256);
+    let bytes: Uint8Array;
+    try {
+      bytes = await NodeFSP.readFile(blobPath);
+    } catch (cause) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: `Backup blob ${blob.sha256} is missing or unreadable: ${errorMessage(cause)}`,
+        path: blobPath,
+      });
+    }
+    if (bytes.byteLength !== blob.bytes) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: `Backup blob ${blob.sha256} size ${bytes.byteLength} does not match manifest ${blob.bytes}.`,
+        path: blobPath,
+      });
+    }
+    const actualDigest = sha256Bytes(bytes);
+    if (actualDigest !== blob.sha256) {
+      throw new BotBackupError({
+        operation: "verifyBackup",
+        detail: `Backup blob ${blob.sha256} digest does not match its content.`,
+        path: blobPath,
+      });
+    }
+  }
+  return { backupDir, manifest, dbPath };
+};
+
+const createBackupImpl = async (
+  options: CreateBotBackupOptions,
+  createdAt: string,
+): Promise<BotBackupManifest> => {
+  const sourceDbPath = NodePath.resolve(options.sourceDbPath);
+  const blobDir = NodePath.resolve(options.blobDir);
+  const backupDir = NodePath.resolve(options.backupDir);
+  if (!(await pathExists(sourceDbPath))) {
+    throw new BotBackupError({
+      operation: "createBackup",
+      detail: "Source bot database does not exist.",
+      path: sourceDbPath,
+    });
+  }
+  await NodeFSP.mkdir(NodePath.join(backupDir, "blobs"), { recursive: true });
+  const stagingDb = NodePath.join(
+    backupDir,
+    `.${BOT_BACKUP_DB_FILENAME}.${NodeCrypto.randomUUID()}.tmp`,
+  );
+  await removePath(stagingDb);
+  try {
+    const source = new NodeSqlite.DatabaseSync(sourceDbPath);
+    try {
+      source.exec("PRAGMA busy_timeout = 5000;");
+      source.exec(`VACUUM INTO ${sqliteStringLiteral(stagingDb)}`);
+    } finally {
+      source.close();
+    }
+    await fsyncFile(stagingDb);
+    const snapshot = new NodeSqlite.DatabaseSync(stagingDb, { readOnly: true });
+    let schemaVersion = 0;
+    let referencedBlobs: ReadonlyArray<string>;
+    try {
+      schemaVersion = readSchemaVersion(snapshot, "createBackup");
+      const integrity = snapshot.prepare("PRAGMA integrity_check").get()?.integrity_check;
+      if (integrity !== "ok") {
+        throw new BotBackupError({
+          operation: "createBackup",
+          detail: `Snapshot integrity check failed: ${String(integrity)}`,
+          path: stagingDb,
+        });
+      }
+      referencedBlobs = collectSnapshotBlobRefs(snapshot, blobDir);
+    } finally {
+      snapshot.close();
+    }
+    const dbBytes = await NodeFSP.readFile(stagingDb);
+    const dbDigest = sha256Bytes(dbBytes);
+    const finalDbPath = NodePath.join(backupDir, BOT_BACKUP_DB_FILENAME);
+    await NodeFSP.rename(stagingDb, finalDbPath);
+    await fsyncDirectory(backupDir);
+
+    const blobs: Array<BotBackupBlobEntry> = [];
+    for (const sha256 of referencedBlobs) {
+      const sourceBlob = NodePath.join(blobDir, "blobs", sha256);
+      let bytes: Uint8Array;
+      try {
+        bytes = await NodeFSP.readFile(sourceBlob);
+      } catch (cause) {
+        throw new BotBackupError({
+          operation: "createBackup",
+          detail: `Referenced blob ${sha256} is missing or unreadable: ${errorMessage(cause)}`,
+          path: sourceBlob,
+        });
+      }
+      const actualDigest = sha256Bytes(bytes);
+      if (actualDigest !== sha256) {
+        throw new BotBackupError({
+          operation: "createBackup",
+          detail: `Referenced blob ${sha256} failed digest verification.`,
+          path: sourceBlob,
+        });
+      }
+      const targetBlob = NodePath.join(backupDir, "blobs", sha256);
+      await writeFileAtomic(targetBlob, bytes, 0o444);
+      blobs.push({ sha256, bytes: bytes.byteLength });
+    }
+
+    const payload: Omit<BotBackupManifest, "manifestDigest"> = {
+      format: BOT_BACKUP_FORMAT,
+      manifestVersion: BOT_BACKUP_MANIFEST_VERSION,
+      createdAt,
+      db: {
+        path: BOT_BACKUP_DB_FILENAME,
+        sha256: dbDigest,
+        bytes: dbBytes.byteLength,
+        schemaVersion,
+      },
+      blobs,
+    };
+    const manifest: BotBackupManifest = {
+      ...payload,
+      manifestDigest: computeBackupManifestDigest(payload),
+    };
+    await writeFileAtomic(
+      NodePath.join(backupDir, "manifest.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      0o600,
+    );
+    return manifest;
+  } catch (cause) {
+    await removePath(stagingDb).catch(() => undefined);
+    throw cause;
+  }
+};
+
+const collectSnapshotBlobRefs = (
+  snapshot: NodeSqlite.DatabaseSync,
+  blobDir: string,
+): ReadonlyArray<string> => {
+  const refs = new Set<string>();
+  const snapshotTable = snapshot
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_home_snapshot_files'",
+    )
+    .get();
+  if (snapshotTable !== undefined) {
+    const rows = snapshot.prepare("SELECT DISTINCT sha256 FROM bot_home_snapshot_files").all();
+    for (const row of rows) {
+      if (row.sha256 === null || row.sha256 === undefined) continue;
+      if (typeof row.sha256 !== "string" || !SHA256_PATTERN.test(row.sha256)) {
+        throw new BotBackupError({
+          operation: "createBackup",
+          detail: `Snapshot references an invalid blob digest ${String(row.sha256)}.`,
+        });
+      }
+      refs.add(row.sha256);
+    }
+  }
+  try {
+    for (const entry of NodeFS.readdirSync(NodePath.join(blobDir, "blobs"), {
+      withFileTypes: true,
+    })) {
+      if (entry.isFile() && SHA256_PATTERN.test(entry.name)) refs.add(entry.name);
+    }
+  } catch (cause) {
+    if (!isNotFoundError(cause)) throw cause;
+  }
+  return [...refs].toSorted();
+};
+
+const verifyRestoredTarget = async (
+  targetDbPath: string,
+  targetBlobDir: string,
+  manifest: BotBackupManifest,
+): Promise<void> => {
+  const dbBytes = await NodeFSP.readFile(targetDbPath);
+  if (dbBytes.byteLength !== manifest.db.bytes || sha256Bytes(dbBytes) !== manifest.db.sha256) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: "Post-swap database digest check failed.",
+      path: targetDbPath,
+    });
+  }
+  verifySqliteSnapshot(targetDbPath, manifest.db.schemaVersion, "restoreBackup");
+  for (const blob of manifest.blobs) {
+    const blobPath = NodePath.join(targetBlobDir, "blobs", blob.sha256);
+    let bytes: Uint8Array;
+    try {
+      bytes = await NodeFSP.readFile(blobPath);
+    } catch (cause) {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Post-swap blob ${blob.sha256} is missing: ${errorMessage(cause)}`,
+        path: blobPath,
+      });
+    }
+    if (bytes.byteLength !== blob.bytes || sha256Bytes(bytes) !== blob.sha256) {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Post-swap blob ${blob.sha256} digest check failed.`,
+        path: blobPath,
+      });
+    }
+  }
+};
+
+const restoreBackupImpl = async (
+  options: RestoreBotBackupOptions,
+): Promise<BotBackupRestoreResult> => {
+  const verification = await verifyBackupInternal(options.backupDir);
+  const backupDir = verification.backupDir;
+  const manifest = verification.manifest;
+  const targetDbPath = NodePath.resolve(options.targetDbPath);
+  const targetBlobDir = NodePath.resolve(options.targetBlobDir);
+  const prevDbPath = `${targetDbPath}.prev`;
+  const prevBlobDir = `${targetBlobDir}.prev`;
+  const runToken = NodeCrypto.randomUUID();
+  const stagingDb = `${targetDbPath}.restore-${runToken}.tmp`;
+  const stagingBlobDir = `${targetBlobDir}.restore-${runToken}.tmp`;
+  const sidecarSuffixes = ["-wal", "-shm"] as const;
+
+  await NodeFSP.mkdir(NodePath.dirname(targetDbPath), { recursive: true });
+  await NodeFSP.mkdir(NodePath.dirname(targetBlobDir), { recursive: true });
+
+  let hadDb = false;
+  let hadBlob = false;
+  let dbMovedToPrev = false;
+  let blobMovedToPrev = false;
+  let swappedDb = false;
+  let swappedBlob = false;
+  const movedSidecars = new Set<string>();
+
+  try {
+    const dbBytes = await NodeFSP.readFile(verification.dbPath);
+    if (dbBytes.byteLength !== manifest.db.bytes || sha256Bytes(dbBytes) !== manifest.db.sha256) {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: "Backup database changed during restore staging.",
+        path: verification.dbPath,
+      });
+    }
+    await NodeFSP.writeFile(stagingDb, dbBytes, { mode: 0o600 });
+    await NodeFSP.chmod(stagingDb, 0o600);
+    await fsyncFile(stagingDb);
+    verifySqliteSnapshot(stagingDb, manifest.db.schemaVersion, "restoreBackup");
+
+    await NodeFSP.mkdir(NodePath.join(stagingBlobDir, "blobs"), { recursive: true, mode: 0o755 });
+    await NodeFSP.mkdir(NodePath.join(stagingBlobDir, "tmp"), { recursive: true, mode: 0o755 });
+    for (const blob of manifest.blobs) {
+      const sourceBlob = NodePath.join(backupDir, "blobs", blob.sha256);
+      const bytes = await NodeFSP.readFile(sourceBlob);
+      if (bytes.byteLength !== blob.bytes || sha256Bytes(bytes) !== blob.sha256) {
+        throw new BotBackupError({
+          operation: "restoreBackup",
+          detail: `Backup blob ${blob.sha256} changed during restore staging.`,
+          path: sourceBlob,
+        });
+      }
+      await NodeFSP.writeFile(NodePath.join(stagingBlobDir, "blobs", blob.sha256), bytes, {
+        mode: 0o444,
+      });
+      await NodeFSP.chmod(NodePath.join(stagingBlobDir, "blobs", blob.sha256), 0o444);
+    }
+    await fsyncDirectory(NodePath.join(stagingBlobDir, "blobs"));
+    await fsyncDirectory(stagingBlobDir);
+
+    hadDb = await pathExists(targetDbPath);
+    hadBlob = await pathExists(targetBlobDir);
+
+    if (hadDb) {
+      await removePath(prevDbPath);
+      for (const suffix of sidecarSuffixes) await removePath(`${prevDbPath}${suffix}`);
+      await NodeFSP.rename(targetDbPath, prevDbPath);
+      dbMovedToPrev = true;
+      for (const suffix of sidecarSuffixes) {
+        const sourceSidecar = `${targetDbPath}${suffix}`;
+        if (await pathExists(sourceSidecar)) {
+          await NodeFSP.rename(sourceSidecar, `${prevDbPath}${suffix}`);
+          movedSidecars.add(suffix);
+        }
+      }
+    }
+    for (const suffix of sidecarSuffixes) await removePath(`${targetDbPath}${suffix}`);
+    await NodeFSP.rename(stagingDb, targetDbPath);
+    swappedDb = true;
+
+    if (hadBlob) {
+      await removePath(prevBlobDir);
+      await NodeFSP.rename(targetBlobDir, prevBlobDir);
+      blobMovedToPrev = true;
+    }
+    await NodeFSP.rename(stagingBlobDir, targetBlobDir);
+    swappedBlob = true;
+
+    await fsyncDirectory(NodePath.dirname(targetDbPath));
+    await fsyncDirectory(NodePath.dirname(targetBlobDir));
+
+    const rollback = async (): Promise<Array<string>> => {
+      const rollbackErrors: Array<string> = [];
+      if (swappedBlob) {
+        try {
+          await removePath(targetBlobDir);
+          swappedBlob = false;
+        } catch (cause) {
+          rollbackErrors.push(`remove restored blob dir: ${errorMessage(cause)}`);
+        }
+      }
+      if (blobMovedToPrev && (await pathExists(prevBlobDir))) {
+        try {
+          await removePath(targetBlobDir);
+          await NodeFSP.rename(prevBlobDir, targetBlobDir);
+          blobMovedToPrev = false;
+        } catch (cause) {
+          rollbackErrors.push(`restore previous blob dir: ${errorMessage(cause)}`);
+        }
+      }
+      if (swappedDb) {
+        try {
+          await removePath(targetDbPath);
+          for (const suffix of sidecarSuffixes) await removePath(`${targetDbPath}${suffix}`);
+          swappedDb = false;
+        } catch (cause) {
+          rollbackErrors.push(`remove restored database: ${errorMessage(cause)}`);
+        }
+      }
+      if (dbMovedToPrev && (await pathExists(prevDbPath))) {
+        try {
+          await NodeFSP.rename(prevDbPath, targetDbPath);
+          for (const suffix of movedSidecars) {
+            if (await pathExists(`${prevDbPath}${suffix}`)) {
+              await NodeFSP.rename(`${prevDbPath}${suffix}`, `${targetDbPath}${suffix}`);
+            }
+          }
+          dbMovedToPrev = false;
+        } catch (cause) {
+          rollbackErrors.push(`restore previous database: ${errorMessage(cause)}`);
+        }
+      }
+      await fsyncDirectory(NodePath.dirname(targetDbPath)).catch(() => undefined);
+      await fsyncDirectory(NodePath.dirname(targetBlobDir)).catch(() => undefined);
+      return rollbackErrors;
+    };
+
+    try {
+      await options.afterSwap?.({ targetDbPath, targetBlobDir });
+      await verifyRestoredTarget(targetDbPath, targetBlobDir, manifest);
+    } catch (postSwapError) {
+      const rollbackErrors = await rollback();
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail:
+          rollbackErrors.length === 0
+            ? `Post-swap integrity check failed; rolled back to previous target. Cause: ${errorMessage(postSwapError)}`
+            : `Post-swap integrity check failed and rollback was incomplete (${rollbackErrors.join("; ")}). Cause: ${errorMessage(postSwapError)}`,
+        path: targetDbPath,
+      });
+    }
+
+    return {
+      backupDir,
+      targetDbPath,
+      targetBlobDir,
+      manifest,
+      prevDbPath: hadDb ? prevDbPath : null,
+      prevBlobDir: hadBlob ? prevBlobDir : null,
+      restoredBlobs: manifest.blobs.length,
+    };
+  } catch (cause) {
+    if (swappedDb || swappedBlob || dbMovedToPrev || blobMovedToPrev) {
+      try {
+        if (swappedBlob) await removePath(targetBlobDir);
+        if (blobMovedToPrev && (await pathExists(prevBlobDir))) {
+          await removePath(targetBlobDir);
+          await NodeFSP.rename(prevBlobDir, targetBlobDir);
+        }
+        if (swappedDb) await removePath(targetDbPath);
+        if (dbMovedToPrev && (await pathExists(prevDbPath))) {
+          await NodeFSP.rename(prevDbPath, targetDbPath);
+          for (const suffix of movedSidecars) {
+            if (await pathExists(`${prevDbPath}${suffix}`)) {
+              await NodeFSP.rename(`${prevDbPath}${suffix}`, `${targetDbPath}${suffix}`);
+            }
+          }
+        }
+      } catch {
+        // Report the original failure; the rollback error is not more actionable here.
+      }
+    }
+    throw cause;
+  } finally {
+    await removePath(stagingDb).catch(() => undefined);
+    await removePath(stagingBlobDir).catch(() => undefined);
+  }
+};
+
+const mapBackupError =
+  (operation: string) =>
+  (cause: unknown): BotBackupError =>
+    isBotBackupError(cause)
+      ? cause
+      : new BotBackupError({ operation, detail: errorMessage(cause) });
+
+export const createBackup = Effect.fn("BotBackupService.createBackup")(function* (
+  options: CreateBotBackupOptions,
+) {
+  const createdAt = DateTime.formatIso(yield* DateTime.now);
+  return yield* Effect.tryPromise({
+    try: () => createBackupImpl(options, createdAt),
+    catch: mapBackupError("createBackup"),
+  });
+});
+
+export const verifyBackup = Effect.fn("BotBackupService.verifyBackup")(function* (
+  backupDir: string,
+) {
+  return yield* Effect.tryPromise({
+    try: () => verifyBackupInternal(backupDir),
+    catch: mapBackupError("verifyBackup"),
+  });
+});
+
+export const restoreBackup = Effect.fn("BotBackupService.restoreBackup")(function* (
+  options: RestoreBotBackupOptions,
+) {
+  return yield* Effect.tryPromise({
+    try: () => restoreBackupImpl(options),
+    catch: mapBackupError("restoreBackup"),
+  });
+});
+
+export interface BotBackupServiceShape {
+  readonly createBackup: typeof createBackup;
+  readonly verifyBackup: typeof verifyBackup;
+  readonly restoreBackup: typeof restoreBackup;
+}
+
+export class BotBackupService extends Context.Service<BotBackupService, BotBackupServiceShape>()(
+  "t3/bots/backup/BotBackupService",
+) {}
+
+export const layer: Layer.Layer<BotBackupService> = Layer.succeed(
+  BotBackupService,
+  BotBackupService.of({ createBackup, verifyBackup, restoreBackup }),
+);
