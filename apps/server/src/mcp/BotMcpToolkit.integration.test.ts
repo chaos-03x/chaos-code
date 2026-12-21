@@ -5,11 +5,16 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
+import * as BotSchema from "../bots/store/BotSchema.ts";
+import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
+import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -53,15 +58,32 @@ const threadScope = (
 
 const boundScope = threadScope(boundThreadId, boundProviderSessionId);
 
-const layerHarness = (stateDir: string) =>
+const layerHarness = (
+  stateDir: string,
+  migrations: ReadonlyArray<BotDatabase.BotMigration> = BotSchema.BOT_FULL_MIGRATIONS,
+) =>
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(
-      BotDatabase.layerBotDatabase(stateDir).pipe(Layer.provide(NodeServices.layer)),
+      BotDatabase.layerBotDatabase(stateDir, migrations).pipe(Layer.provide(NodeServices.layer)),
     ),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(NodeCrypto.layer),
+  );
+
+/**
+ * The production wiring: the bot toolkit sits on the bot runtime, so MCP memory writes and the
+ * snapshot store that remote hosts receive share one database.
+ */
+const layerRuntimeHarness = (stateDir: string) =>
+  McpHttpServer.layerBotToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
+    Layer.orDie,
   );
 
 const callTool = (
@@ -96,6 +118,32 @@ const withTempDir = <A, E>(
       Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
   }).pipe(Effect.provide(NodeServices.layer));
+
+/** Same, but on the real bot runtime layer; read-only snapshot trees need a writable chmod first. */
+const withRuntimeDir = <A, E>(
+  use: (
+    stateDir: string,
+  ) => Effect.Effect<
+    A,
+    E,
+    BotRuntimeLayer.BotRuntimeServices | McpServer.McpServer | FileSystem.FileSystem | Path.Path
+  >,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-mcp-runtime-" });
+    return yield* use(stateDir).pipe(
+      Effect.provide(layerRuntimeHarness(stateDir)),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
 
 const seededAt = "2026-01-01T00:00:00.000Z";
 
@@ -178,6 +226,51 @@ const countRevisions = (botId: string) =>
       ),
     );
     return rows[0]?.count ?? 0;
+  });
+
+const countItemComments = (itemId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM item_comments WHERE item_id = ${itemId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
+const countItems = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM items WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
+const activeEpoch = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly active_epoch: number }>`
+          SELECT active_epoch FROM bots WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return Number(rows[0]?.active_epoch ?? 0);
   });
 
 it.effect("a bound session writes and reads bot memory with baseVersion checks", () =>
@@ -265,6 +358,8 @@ it.effect("a bound session writes and reads bot memory with baseVersion checks",
 it.effect("replays the same clientRequestId after reopen without a duplicate revision", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
+      let persistedItemId = "";
+      let persistedCommentId = "";
       yield* Effect.gen(function* () {
         yield* seedBot("bot-1");
         yield* bindSession({
@@ -284,6 +379,27 @@ it.effect("replays the same clientRequestId after reopen without a duplicate rev
           content: "durable",
           replayed: false,
         });
+        const item = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "persist-item", title: "Durable item" },
+          boundScope,
+        );
+        expect(item.isError).toBe(false);
+        expect(item.structuredContent).toMatchObject({ replayed: false });
+        persistedItemId = (item.structuredContent as { item: { itemId: string } }).item.itemId;
+        const comment = yield* callTool(
+          "bot_item_comment",
+          {
+            clientRequestId: "persist-comment",
+            itemId: persistedItemId,
+            body: "Durable comment",
+          },
+          boundScope,
+        );
+        expect(comment.isError).toBe(false);
+        expect(comment.structuredContent).toMatchObject({ replayed: false });
+        persistedCommentId = (comment.structuredContent as { comment: { commentId: string } })
+          .comment.commentId;
         const db = yield* BotDatabase.BotDatabase;
         yield* db.close;
       }).pipe(Effect.provide(layerHarness(stateDir)));
@@ -312,6 +428,33 @@ it.effect("replays the same clientRequestId after reopen without a duplicate rev
           content: "durable",
         });
         expect(yield* countRevisions("bot-1")).toBe(1);
+
+        const itemReplay = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "persist-item", title: "Durable item" },
+          boundScope,
+        );
+        expect(itemReplay.isError).toBe(false);
+        expect(itemReplay.structuredContent).toMatchObject({
+          replayed: true,
+          item: { itemId: persistedItemId, title: "Durable item" },
+        });
+        const commentReplay = yield* callTool(
+          "bot_item_comment",
+          {
+            clientRequestId: "persist-comment",
+            itemId: persistedItemId,
+            body: "Durable comment",
+          },
+          boundScope,
+        );
+        expect(commentReplay.isError).toBe(false);
+        expect(commentReplay.structuredContent).toMatchObject({
+          replayed: true,
+          comment: { commentId: persistedCommentId, body: "Durable comment" },
+        });
+        expect(yield* countItems("bot-1")).toBe(1);
+        expect(yield* countItemComments(persistedItemId)).toBe(1);
       }).pipe(Effect.provide(layerHarness(stateDir)));
     }),
   ),
@@ -560,5 +703,903 @@ it.effect("rejects a mismatched botId claim and keeps each bot's memory isolated
       });
       expect(yield* countRevisions("bot-2")).toBe(1);
     }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("undoes bot memory revisions idempotently with clientRequestId", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const first = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "m-1", path: memoryPath, content: "# v1" },
+        boundScope,
+      );
+      expect(first.isError).toBe(false);
+      const second = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "m-2", path: memoryPath, content: "# v2", baseVersion: 1 },
+        boundScope,
+      );
+      expect(second.isError).toBe(false);
+
+      const undo = yield* callTool(
+        "bot_memory_undo",
+        { clientRequestId: "undo-1", revision: 1 },
+        boundScope,
+      );
+      expect(undo.isError).toBe(false);
+      expect(undo.structuredContent).toMatchObject({
+        botId: "bot-1",
+        path: memoryPath,
+        revision: 3,
+        content: "# v1",
+        revertedFromRevision: 1,
+        epoch: 1,
+        replayed: false,
+      });
+
+      const replay = yield* callTool(
+        "bot_memory_undo",
+        { clientRequestId: "undo-1", revision: 1 },
+        boundScope,
+      );
+      expect(replay.isError).toBe(false);
+      expect(replay.structuredContent).toMatchObject({
+        revision: 3,
+        content: "# v1",
+        revertedFromRevision: 1,
+        replayed: true,
+      });
+      expect(yield* countRevisions("bot-1")).toBe(3);
+
+      const conflict = yield* callTool(
+        "bot_memory_undo",
+        { clientRequestId: "undo-1", revision: 2 },
+        boundScope,
+      );
+      expect(conflict.isError).toBe(true);
+      expect(declaredFailure(conflict)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const missing = yield* callTool("bot_memory_undo", { revision: 99 }, boundScope);
+      expect(missing.isError).toBe(true);
+      expect(declaredFailure(missing)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const read = yield* callTool("bot_memory_read", { path: memoryPath }, boundScope);
+      expect(read.structuredContent).toMatchObject({ revision: 3, content: "# v1" });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("opens, lists and resets chats on the bound bot", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+
+      const empty = yield* callTool("bot_chat_list", {}, boundScope);
+      expect(empty.isError).toBe(false);
+      expect(empty.structuredContent).toMatchObject({ botId: "bot-1", chats: [] });
+
+      const openedHome = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+      expect(openedHome.isError).toBe(false);
+      expect(openedHome.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        created: true,
+        chat: { kind: "home", status: "open", title: "Home" },
+      });
+      const homeChatId = (openedHome.structuredContent as { chat: { chatId: string } }).chat.chatId;
+
+      const homeAgain = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+      expect(homeAgain.isError).toBe(false);
+      expect(homeAgain.structuredContent).toMatchObject({
+        created: false,
+        chat: { chatId: homeChatId },
+      });
+
+      const side = yield* callTool(
+        "bot_chat_open",
+        { kind: "side", title: "Side investigation", chatId: "chat-side-1" },
+        boundScope,
+      );
+      expect(side.isError).toBe(false);
+      expect(side.structuredContent).toMatchObject({
+        created: true,
+        chat: {
+          chatId: "chat-side-1",
+          kind: "side",
+          title: "Side investigation",
+          parentChatId: homeChatId,
+          metadata: { parentChatId: homeChatId },
+        },
+      });
+
+      const sideAgain = yield* callTool(
+        "bot_chat_open",
+        { kind: "side", title: "Side investigation", chatId: "chat-side-1" },
+        boundScope,
+      );
+      expect(sideAgain.isError).toBe(false);
+      expect(sideAgain.structuredContent).toMatchObject({
+        created: false,
+        chat: { chatId: "chat-side-1" },
+      });
+
+      const listed = yield* callTool("bot_chat_list", {}, boundScope);
+      expect(listed.isError).toBe(false);
+      expect((listed.structuredContent as { chats: ReadonlyArray<unknown> }).chats).toHaveLength(2);
+      const sideOnly = yield* callTool("bot_chat_list", { kind: "side" }, boundScope);
+      expect(sideOnly.structuredContent).toMatchObject({
+        chats: [{ chatId: "chat-side-1" }],
+      });
+
+      const reset = yield* callTool(
+        "bot_chat_reset",
+        { chatId: "chat-home-2", title: "Fresh home" },
+        boundScope,
+      );
+      expect(reset.isError).toBe(false);
+      expect(reset.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        archivedChat: { chatId: homeChatId, status: "archived" },
+        homeChat: { chatId: "chat-home-2", kind: "home", status: "open", title: "Fresh home" },
+      });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("creates, lists, updates and comments on bot items with conflict checks", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-1", title: "Fix login" },
+        boundScope,
+      );
+      expect(created.isError).toBe(false);
+      expect(created.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        replayed: false,
+        item: { botId: "bot-1", number: 1, title: "Fix login", status: "planned", version: 1 },
+      });
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const replay = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-1", title: "Fix login" },
+        boundScope,
+      );
+      expect(replay.isError).toBe(false);
+      expect(replay.structuredContent).toMatchObject({
+        replayed: true,
+        item: { itemId, number: 1 },
+      });
+      expect(yield* countItems("bot-1")).toBe(1);
+
+      const conflict = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-1", title: "Different work" },
+        boundScope,
+      );
+      expect(conflict.isError).toBe(true);
+      expect(declaredFailure(conflict)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const second = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-2", title: "Needs input", status: "needs_you" },
+        boundScope,
+      );
+      expect(second.isError).toBe(false);
+      expect(second.structuredContent).toMatchObject({
+        item: { number: 2, status: "needs_you" },
+      });
+
+      const listed = yield* callTool("bot_item_list", {}, boundScope);
+      expect(listed.isError).toBe(false);
+      expect((listed.structuredContent as { items: ReadonlyArray<unknown> }).items).toHaveLength(2);
+      const filtered = yield* callTool("bot_item_list", { status: "needs_you" }, boundScope);
+      expect(filtered.structuredContent).toMatchObject({
+        items: [{ title: "Needs input", status: "needs_you" }],
+      });
+
+      const updated = yield* callTool(
+        "bot_item_update",
+        {
+          itemId,
+          expectedVersion: 1,
+          title: "Fix login flow",
+          status: "needs_you",
+        },
+        boundScope,
+      );
+      expect(updated.isError).toBe(false);
+      expect(updated.structuredContent).toMatchObject({
+        item: { itemId, title: "Fix login flow", status: "needs_you", version: 2 },
+      });
+
+      const stale = yield* callTool(
+        "bot_item_update",
+        { itemId, expectedVersion: 1, title: "Hijacked" },
+        boundScope,
+      );
+      expect(stale.isError).toBe(true);
+      expect(declaredFailure(stale)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+      const unchanged = yield* callTool("bot_item_list", {}, boundScope);
+      expect(unchanged.structuredContent).toMatchObject({
+        items: [{ itemId, title: "Fix login flow", version: 2 }, { title: "Needs input" }],
+      });
+
+      const comment = yield* callTool(
+        "bot_item_comment",
+        { clientRequestId: "comment-1", itemId, body: "Root cause found" },
+        boundScope,
+      );
+      expect(comment.isError).toBe(false);
+      expect(comment.structuredContent).toMatchObject({
+        replayed: false,
+        comment: { itemId, authorKind: "bot", body: "Root cause found" },
+      });
+      const commentId = (comment.structuredContent as { comment: { commentId: string } }).comment
+        .commentId;
+
+      const commentReplay = yield* callTool(
+        "bot_item_comment",
+        { clientRequestId: "comment-1", itemId, body: "Root cause found" },
+        boundScope,
+      );
+      expect(commentReplay.isError).toBe(false);
+      expect(commentReplay.structuredContent).toMatchObject({
+        replayed: true,
+        comment: { commentId, body: "Root cause found" },
+      });
+
+      const commentConflict = yield* callTool(
+        "bot_item_comment",
+        { clientRequestId: "comment-1", itemId, body: "Different comment" },
+        boundScope,
+      );
+      expect(commentConflict.isError).toBe(true);
+      expect(declaredFailure(commentConflict)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+      expect(yield* countItemComments(itemId)).toBe(1);
+
+      const done = yield* callTool(
+        "bot_item_update",
+        { itemId, expectedVersion: 2, status: "done", closeNote: "Shipped" },
+        boundScope,
+      );
+      expect(done.isError).toBe(false);
+      expect(done.structuredContent).toMatchObject({
+        item: { status: "done", version: 3, closeNote: "Shipped" },
+      });
+      const doneItem = done.structuredContent as { item: { closedAt: string | null } };
+      expect(doneItem.item.closedAt).not.toBeNull();
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("upserts and resolves waits, and lists and upserts automations", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-1", title: "Ship release" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const wait = yield* callTool(
+        "bot_wait_upsert",
+        {
+          waitId: "wait-1",
+          itemId,
+          kind: "decision",
+          reason: "Ship the release?",
+          metadata: { ask: "decision" },
+        },
+        boundScope,
+      );
+      expect(wait.isError).toBe(false);
+      expect(wait.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        wait: {
+          waitId: "wait-1",
+          botId: "bot-1",
+          itemId,
+          kind: "decision",
+          reason: "Ship the release?",
+          status: "active",
+          metadata: { ask: "decision" },
+        },
+      });
+
+      const upserted = yield* callTool(
+        "bot_wait_upsert",
+        { waitId: "wait-1", itemId, kind: "decision", reason: "Ship v2?" },
+        boundScope,
+      );
+      expect(upserted.isError).toBe(false);
+      expect(upserted.structuredContent).toMatchObject({
+        wait: { waitId: "wait-1", reason: "Ship v2?", status: "active" },
+      });
+
+      const resolved = yield* callTool(
+        "bot_wait_resolve",
+        { waitId: "wait-1", resolution: "Yes" },
+        boundScope,
+      );
+      expect(resolved.isError).toBe(false);
+      expect(resolved.structuredContent).toMatchObject({
+        wait: { waitId: "wait-1", status: "resolved", resolution: "Yes" },
+      });
+      const resolvedWait = resolved.structuredContent as {
+        wait: { resolvedAt: string | null };
+      };
+      expect(resolvedWait.wait.resolvedAt).not.toBeNull();
+
+      const resolveAgain = yield* callTool(
+        "bot_wait_resolve",
+        { waitId: "wait-1", status: "cancelled", resolution: "Ignored" },
+        boundScope,
+      );
+      expect(resolveAgain.isError).toBe(false);
+      expect(resolveAgain.structuredContent).toMatchObject({
+        wait: { waitId: "wait-1", status: "resolved", resolution: "Yes" },
+      });
+
+      const before = yield* callTool("bot_automation_list", {}, boundScope);
+      expect(before.isError).toBe(false);
+      expect(before.structuredContent).toMatchObject({ automations: [] });
+
+      const saved = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "auto-1",
+          name: "Daily triage",
+          schedule: "FREQ=DAILY;BYHOUR=9",
+          timeZone: "America/New_York",
+          enabled: true,
+          config: { prompt: "Triage issues" },
+        },
+        boundScope,
+      );
+      expect(saved.isError).toBe(false);
+      expect(saved.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        automation: {
+          automationId: "auto-1",
+          botId: "bot-1",
+          name: "Daily triage",
+          timeZone: "America/New_York",
+          enabled: true,
+          status: "active",
+          config: { prompt: "Triage issues" },
+        },
+      });
+
+      const updated = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "auto-1",
+          name: "Updated triage",
+          timeZone: "America/New_York",
+          enabled: false,
+          status: "paused",
+        },
+        boundScope,
+      );
+      expect(updated.isError).toBe(false);
+      expect(updated.structuredContent).toMatchObject({
+        automation: {
+          automationId: "auto-1",
+          name: "Updated triage",
+          enabled: false,
+          status: "paused",
+        },
+      });
+
+      const invalidZone = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "auto-bad", name: "Bad zone", timeZone: "Mars/Olympus" },
+        boundScope,
+      );
+      expect(invalidZone.isError).toBe(true);
+      expect(declaredFailure(invalidZone)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const listed = yield* callTool("bot_automation_list", {}, boundScope);
+      expect(listed.isError).toBe(false);
+      expect(listed.structuredContent).toMatchObject({
+        automations: [{ automationId: "auto-1", name: "Updated triage" }],
+      });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("asks the owner by creating a needs_you item and wait atomically", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+
+      const asked = yield* callTool(
+        "bot_ask_owner",
+        {
+          clientRequestId: "ask-1",
+          title: "Approve prod deploy",
+          question: "Deploy now?",
+          ask: "approval",
+          metadata: { env: "prod" },
+        },
+        boundScope,
+      );
+      expect(asked.isError).toBe(false);
+      expect(asked.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        replayed: false,
+        item: {
+          botId: "bot-1",
+          number: 1,
+          title: "Approve prod deploy",
+          status: "needs_you",
+          version: 1,
+        },
+        wait: {
+          botId: "bot-1",
+          kind: "approval",
+          reason: "Deploy now?",
+          status: "active",
+          metadata: { ask: "approval", env: "prod" },
+        },
+      });
+      const askedItem = (
+        asked.structuredContent as {
+          item: { itemId: string };
+          wait: { waitId: string; itemId: string };
+        }
+      ).item;
+      const askedWaitId = (asked.structuredContent as { wait: { waitId: string } }).wait.waitId;
+      const askedWait = (asked.structuredContent as { wait: { itemId: string } }).wait;
+      expect(askedWait.itemId).toBe(askedItem.itemId);
+
+      const replay = yield* callTool(
+        "bot_ask_owner",
+        {
+          clientRequestId: "ask-1",
+          title: "Approve prod deploy",
+          question: "Deploy now?",
+          ask: "approval",
+          metadata: { env: "prod" },
+        },
+        boundScope,
+      );
+      expect(replay.isError).toBe(false);
+      expect(replay.structuredContent).toMatchObject({
+        replayed: true,
+        item: { itemId: askedItem.itemId },
+        wait: { waitId: askedWaitId },
+      });
+      expect(yield* countItems("bot-1")).toBe(1);
+
+      const conflict = yield* callTool(
+        "bot_ask_owner",
+        { clientRequestId: "ask-1", title: "Something else" },
+        boundScope,
+      );
+      expect(conflict.isError).toBe(true);
+      expect(declaredFailure(conflict)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const withoutWait = yield* callTool(
+        "bot_ask_owner",
+        {
+          itemId: askedItem.itemId,
+          expectedVersion: 1,
+          title: "Approve prod deploy (updated)",
+          ask: null,
+        },
+        boundScope,
+      );
+      expect(withoutWait.isError).toBe(false);
+      expect(withoutWait.structuredContent).toMatchObject({
+        item: {
+          itemId: askedItem.itemId,
+          title: "Approve prod deploy (updated)",
+          status: "needs_you",
+          version: 2,
+        },
+        wait: null,
+      });
+
+      const staleUpdate = yield* callTool(
+        "bot_ask_owner",
+        { itemId: askedItem.itemId, expectedVersion: 1, title: "Stale" },
+        boundScope,
+      );
+      expect(staleUpdate.isError).toBe(true);
+      expect(declaredFailure(staleUpdate)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const defaultAsk = yield* callTool(
+        "bot_ask_owner",
+        { title: "Pick a database", ask: "decision" },
+        boundScope,
+      );
+      expect(defaultAsk.isError).toBe(false);
+      expect(defaultAsk.structuredContent).toMatchObject({
+        item: { title: "Pick a database", status: "needs_you", number: 2 },
+        wait: { kind: "decision", reason: "Pick a database", status: "active" },
+      });
+
+      const omittedAsk = yield* callTool(
+        "bot_ask_owner",
+        { title: "Choose a release date", question: null },
+        boundScope,
+      );
+      expect(omittedAsk.isError).toBe(false);
+      expect(omittedAsk.structuredContent).toMatchObject({
+        item: { title: "Choose a release date", status: "needs_you", number: 3 },
+        wait: { kind: "decision", reason: "Choose a release date", status: "active" },
+      });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("rejects spoofed botId claims, cross-bot resources and stale epochs", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      const secondThreadId = ThreadId.make("thread-bot-two");
+      const secondSessionId = "session-bot-two";
+      const secondScope = threadScope(secondThreadId, secondSessionId);
+
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      yield* seedBot("bot-2");
+      yield* bindSession({
+        botId: "bot-2",
+        threadId: secondThreadId,
+        providerSessionId: secondSessionId,
+      });
+
+      const secondItem = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "bot2-item", title: "Bot 2 item" },
+        secondScope,
+      );
+      expect(secondItem.isError).toBe(false);
+      const secondItemId = (secondItem.structuredContent as { item: { itemId: string } }).item
+        .itemId;
+      const secondWait = yield* callTool(
+        "bot_wait_upsert",
+        { waitId: "wait-bot2", itemId: secondItemId, kind: "decision", reason: "Bot 2 wait" },
+        secondScope,
+      );
+      expect(secondWait.isError).toBe(false);
+      const secondAutomation = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "auto-bot2", name: "Bot 2 auto", timeZone: "UTC" },
+        secondScope,
+      );
+      expect(secondAutomation.isError).toBe(false);
+
+      const spoofedList = yield* callTool("bot_item_list", { botId: "bot-2" }, boundScope);
+      expect(spoofedList.isError).toBe(true);
+      expect(declaredFailure(spoofedList)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const spoofedEpoch = yield* callTool("bot_item_list", { expectedEpoch: 2 }, boundScope);
+      expect(spoofedEpoch.isError).toBe(true);
+      expect(declaredFailure(spoofedEpoch)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const spoofedCreate = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "spoof", title: "Spoofed", botId: "bot-2" },
+        boundScope,
+      );
+      expect(spoofedCreate.isError).toBe(true);
+      expect(declaredFailure(spoofedCreate)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const crossUpdate = yield* callTool(
+        "bot_item_update",
+        { itemId: secondItemId, expectedVersion: 1, title: "Hijacked" },
+        boundScope,
+      );
+      expect(crossUpdate.isError).toBe(true);
+      expect(declaredFailure(crossUpdate)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const crossComment = yield* callTool(
+        "bot_item_comment",
+        { clientRequestId: "spoof-comment", itemId: secondItemId, body: "Hijacked" },
+        boundScope,
+      );
+      expect(crossComment.isError).toBe(true);
+      expect(declaredFailure(crossComment)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const crossResolve = yield* callTool(
+        "bot_wait_resolve",
+        { waitId: "wait-bot2", resolution: "Hijacked" },
+        boundScope,
+      );
+      expect(crossResolve.isError).toBe(true);
+      expect(declaredFailure(crossResolve)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const crossAutomation = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "auto-bot2", name: "Hijacked", timeZone: "UTC" },
+        boundScope,
+      );
+      expect(crossAutomation.isError).toBe(true);
+      expect(declaredFailure(crossAutomation)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const isolatedItems = yield* callTool("bot_item_list", {}, boundScope);
+      expect(isolatedItems.structuredContent).toMatchObject({ items: [] });
+      const secondItems = yield* callTool("bot_item_list", {}, secondScope);
+      expect(secondItems.structuredContent).toMatchObject({
+        botId: "bot-2",
+        items: [{ itemId: secondItemId, title: "Bot 2 item", status: "planned" }],
+      });
+      const secondAutomations = yield* callTool("bot_automation_list", {}, secondScope);
+      expect(secondAutomations.structuredContent).toMatchObject({
+        automations: [{ automationId: "auto-bot2", name: "Bot 2 auto" }],
+      });
+
+      yield* setActiveEpoch("bot-1", 2);
+      const staleRead = yield* callTool("bot_item_list", {}, boundScope);
+      expect(staleRead.isError).toBe(true);
+      expect(declaredFailure(staleRead)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
+      const staleWrite = yield* callTool(
+        "bot_ask_owner",
+        { title: "Should be refused" },
+        boundScope,
+      );
+      expect(staleWrite.isError).toBe(true);
+      expect(declaredFailure(staleWrite)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
+      expect(yield* countItems("bot-1")).toBe(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("rejects traversal and absolute Bot Home paths on read and write", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+
+      for (const path of [
+        "../secret.md",
+        "/etc/passwd",
+        "skills/../../escape.md",
+        "memory\\..\\escape.md",
+        "./memory/notes.md",
+        ".env",
+      ]) {
+        const read = yield* callTool("bot_memory_read", { path }, boundScope);
+        expect(read.isError).toBe(true);
+        expect(declaredFailure(read)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+
+        const write = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: `bad-${path}`, path, content: "nope" },
+          boundScope,
+        );
+        expect(write.isError).toBe(true);
+        expect(declaredFailure(write)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+      }
+
+      expect(yield* countRevisions("bot-1")).toBe(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("keeps MCP memory in the read-only snapshot across an A to B coordinator switch", () =>
+  withRuntimeDir((stateDir) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+      const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+
+      const botId = "bot-switch";
+      const homePath = "memory.md";
+      yield* seedBot(botId, 1);
+      yield* bindSession({
+        botId,
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+        epoch: 1,
+      });
+      yield* coordinator.registerCoordinator(botId, "machine-A");
+      expect(yield* activeEpoch(botId)).toBe(1);
+
+      const first = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "switch-write-1", path: homePath, content: "# Committed on A\n" },
+        boundScope,
+      );
+      expect(first.isError).toBe(false);
+      expect(first.structuredContent).toMatchObject({ revision: 1, epoch: 1 });
+
+      const second = yield* callTool(
+        "bot_memory_write",
+        {
+          clientRequestId: "switch-write-2",
+          path: homePath,
+          content: "# Superseded on A\n",
+          baseVersion: 1,
+        },
+        boundScope,
+      );
+      expect(second.isError).toBe(false);
+      expect(second.structuredContent).toMatchObject({ revision: 2, epoch: 1 });
+
+      const undo = yield* callTool(
+        "bot_memory_undo",
+        { clientRequestId: "switch-undo-1", revision: 1 },
+        boundScope,
+      );
+      expect(undo.isError).toBe(false);
+      expect(undo.structuredContent).toMatchObject({
+        revision: 3,
+        content: "# Committed on A\n",
+        replayed: false,
+      });
+
+      const manifestBeforeSwitch = yield* snapshot.exportSnapshotManifest(botId);
+      expect(manifestBeforeSwitch.files.map((file) => file.path)).toEqual([homePath]);
+      expect(manifestBeforeSwitch.version).toBe(3);
+
+      yield* coordinator.initiateSwitch(botId, "machine-B", {
+        switchId: "switch-mcp-1",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      const committed = yield* coordinator.commitSwitch(botId, "switch-mcp-1", "machine-B");
+      expect(committed.newEpoch).toBe(2);
+      expect(yield* activeEpoch(botId)).toBe(2);
+
+      const staleWrite = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "switch-write-late", path: homePath, content: "# Late from A\n" },
+        boundScope,
+      );
+      expect(staleWrite.isError).toBe(true);
+      expect(declaredFailure(staleWrite)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
+
+      const manifest = yield* snapshot.exportSnapshotManifest(botId);
+      expect(manifest).toEqual(manifestBeforeSwitch);
+
+      const materialized = yield* BotHomeSnapshot.materializeReadOnlySnapshot(
+        path.join(stateDir, "snapshot-for-b"),
+        manifest,
+        snapshot.fetchBlob,
+      );
+      expect(materialized.version).toBe(3);
+      const onDisk = yield* fs.readFile(path.join(materialized.currentPath, homePath));
+      expect(new TextDecoder().decode(onDisk)).toBe("# Committed on A\n");
+      const stat = yield* fs.stat(path.join(materialized.currentPath, homePath));
+      expect(stat.mode & 0o777).toBe(0o444);
+    }),
+  ),
+);
+
+it.effect("initializes memory tools on the V1 BotDatabase scaffold", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const written = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "v1-write", path: memoryPath, content: "v1 scaffold" },
+        boundScope,
+      );
+      expect(written.isError).toBe(false);
+      expect(written.structuredContent).toMatchObject({
+        revision: 1,
+        content: "v1 scaffold",
+        replayed: false,
+      });
+      const read = yield* callTool("bot_memory_read", { path: memoryPath }, boundScope);
+      expect(read.isError).toBe(false);
+      expect(read.structuredContent).toMatchObject({ revision: 1, content: "v1 scaffold" });
+    }).pipe(Effect.provide(layerHarness(stateDir, BotDatabase.CORE_BOT_MIGRATIONS))),
   ),
 );

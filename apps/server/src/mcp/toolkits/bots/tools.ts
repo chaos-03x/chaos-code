@@ -1,8 +1,34 @@
 import {
+  BotAskOwnerInput,
+  BotAskOwnerResult,
+  BotAutomationListInput,
+  BotAutomationListResult,
+  BotAutomationUpsertInput,
+  BotAutomationUpsertResult,
+  BotChatListInput,
+  BotChatListResult,
+  BotChatOpenInput,
+  BotChatOpenResult,
+  BotChatResetInput,
+  BotChatResetResult,
+  BotItemCommentInput,
+  BotItemCommentResult,
+  BotItemCreateInput,
+  BotItemCreateResult,
+  BotItemListInput,
+  BotItemListResult,
+  BotItemUpdateInput,
+  BotItemUpdateResult,
   BotMemoryReadInput,
   BotMemoryReadResult,
+  BotMemoryUndoInput,
+  BotMemoryUndoResult,
   BotMemoryWriteInput,
   BotMemoryWriteResult,
+  BotWaitResolveInput,
+  BotWaitResolveResult,
+  BotWaitUpsertInput,
+  BotWaitUpsertResult,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import { Tool, Toolkit } from "effect/ai";
@@ -44,4 +70,175 @@ const BotMemoryWriteTool = Tool.make("bot_memory_write", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
-export const BotToolkit = Toolkit.make(BotMemoryReadTool, BotMemoryWriteTool);
+const BotMemoryUndoTool = Tool.make("bot_memory_undo", {
+  ...shared,
+  description:
+    "Restore a home memory file of the bot bound to this thread session to one of its earlier revisions. Retry with the same `clientRequestId` and revision to replay the undo.",
+  parameters: BotMemoryUndoInput,
+  success: BotMemoryUndoResult,
+})
+  .annotate(Tool.Title, "Undo bot memory revision")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotChatListTool = Tool.make("bot_chat_list", {
+  ...shared,
+  description:
+    "List chats of the bot bound to this thread session, optionally filtered by kind and status.",
+  parameters: BotChatListInput,
+  success: BotChatListResult,
+})
+  .annotate(Tool.Title, "List bot chats")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotChatOpenTool = Tool.make("bot_chat_open", {
+  ...shared,
+  description:
+    "Open a side chat (default) or the home chat of the bot bound to this thread session. Pass a stable `chatId` so a retried open returns the same chat.",
+  parameters: BotChatOpenInput,
+  success: BotChatOpenResult,
+})
+  .annotate(Tool.Title, "Open bot chat")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const BotChatResetTool = Tool.make("bot_chat_reset", {
+  ...shared,
+  description:
+    "Archive the open home chat of the bot bound to this thread session and start a fresh home chat.",
+  parameters: BotChatResetInput,
+  success: BotChatResetResult,
+})
+  .annotate(Tool.Title, "Reset bot home chat")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const BotItemCreateTool = Tool.make("bot_item_create", {
+  ...shared,
+  description:
+    "Create a work item for the bot bound to this thread session. Retry with the same `clientRequestId` and identical fields to replay the same item.",
+  parameters: BotItemCreateInput,
+  success: BotItemCreateResult,
+})
+  .annotate(Tool.Title, "Create bot item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotItemListTool = Tool.make("bot_item_list", {
+  ...shared,
+  description:
+    "List work items of the bot bound to this thread session, optionally filtered by status.",
+  parameters: BotItemListInput,
+  success: BotItemListResult,
+})
+  .annotate(Tool.Title, "List bot items")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotItemUpdateTool = Tool.make("bot_item_update", {
+  ...shared,
+  description:
+    "Update a work item of the bot bound to this thread session. `expectedVersion` rejects stale writes with a version conflict.",
+  parameters: BotItemUpdateInput,
+  success: BotItemUpdateResult,
+})
+  .annotate(Tool.Title, "Update bot item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const BotItemCommentTool = Tool.make("bot_item_comment", {
+  ...shared,
+  description:
+    "Add a comment to a work item of the bot bound to this thread session. Retry with the same `clientRequestId` and identical comment to replay it.",
+  parameters: BotItemCommentInput,
+  success: BotItemCommentResult,
+})
+  .annotate(Tool.Title, "Comment on bot item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotWaitUpsertTool = Tool.make("bot_wait_upsert", {
+  ...shared,
+  description:
+    "Create or update a wait of the bot bound to this thread session, optionally tied to a chat and item.",
+  parameters: BotWaitUpsertInput,
+  success: BotWaitUpsertResult,
+})
+  .annotate(Tool.Title, "Upsert bot wait")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const BotWaitResolveTool = Tool.make("bot_wait_resolve", {
+  ...shared,
+  description:
+    "Resolve, cancel, or expire a wait of the bot bound to this thread session. Resolving an already terminal wait returns it unchanged.",
+  parameters: BotWaitResolveInput,
+  success: BotWaitResolveResult,
+})
+  .annotate(Tool.Title, "Resolve bot wait")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotAutomationListTool = Tool.make("bot_automation_list", {
+  ...shared,
+  description: "List automations of the bot bound to this thread session.",
+  parameters: BotAutomationListInput,
+  success: BotAutomationListResult,
+})
+  .annotate(Tool.Title, "List bot automations")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotAutomationUpsertTool = Tool.make("bot_automation_upsert", {
+  ...shared,
+  description:
+    "Create or update an automation of the bot bound to this thread session. `timeZone` must be an explicit IANA zone name.",
+  parameters: BotAutomationUpsertInput,
+  success: BotAutomationUpsertResult,
+})
+  .annotate(Tool.Title, "Upsert bot automation")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const BotAskOwnerTool = Tool.make("bot_ask_owner", {
+  ...shared,
+  description:
+    "Ask the bot owner for a decision, approval, or action by creating or updating a `needs_you` item and, unless `ask` is null, its wait atomically so it appears in the Needs-you inbox.",
+  parameters: BotAskOwnerInput,
+  success: BotAskOwnerResult,
+})
+  .annotate(Tool.Title, "Ask bot owner")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+export const BotToolkit = Toolkit.make(
+  BotMemoryReadTool,
+  BotMemoryWriteTool,
+  BotMemoryUndoTool,
+  BotChatListTool,
+  BotChatOpenTool,
+  BotChatResetTool,
+  BotItemCreateTool,
+  BotItemListTool,
+  BotItemUpdateTool,
+  BotItemCommentTool,
+  BotWaitUpsertTool,
+  BotWaitResolveTool,
+  BotAutomationListTool,
+  BotAutomationUpsertTool,
+  BotAskOwnerTool,
+);

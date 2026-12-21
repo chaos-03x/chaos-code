@@ -458,10 +458,29 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Delete", "Deleting", "Deleted", "a Home Screen widget"],
     "widget-delete",
   ),
-  // Bot memory summaries reuse the environment read/update actions until client-runtime adds
-  // dedicated bot-memory summary cases.
+  // Bot summaries reuse the environment read/update actions until client-runtime adds
+  // dedicated bot summary cases.
   bot_memory_read: tool(["Read", "Reading", "Read", "bot memory"], "environment-read"),
   bot_memory_write: tool(["Write", "Writing", "Wrote", "bot memory"], "environment-update"),
+  bot_memory_undo: tool(["Undo", "Undoing", "Undid", "a bot memory change"], "environment-update"),
+  bot_chat_list: tool(["List", "Listing", "Listed", "bot chats"], "environment-read"),
+  bot_chat_open: tool(["Open", "Opening", "Opened", "a bot chat"], "environment-update"),
+  bot_chat_reset: tool(["Reset", "Resetting", "Reset", "a bot home chat"], "environment-update"),
+  bot_item_create: tool(["Create", "Creating", "Created", "a bot item"], "environment-update"),
+  bot_item_list: tool(["List", "Listing", "Listed", "bot items"], "environment-read"),
+  bot_item_update: tool(["Update", "Updating", "Updated", "a bot item"], "environment-update"),
+  bot_item_comment: tool(
+    ["Comment on", "Commenting on", "Commented on", "a bot item"],
+    "environment-update",
+  ),
+  bot_wait_upsert: tool(["Record", "Recording", "Recorded", "a bot wait"], "environment-update"),
+  bot_wait_resolve: tool(["Resolve", "Resolving", "Resolved", "a bot wait"], "environment-update"),
+  bot_automation_list: tool(["List", "Listing", "Listed", "bot automations"], "environment-read"),
+  bot_automation_upsert: tool(
+    ["Save", "Saving", "Saved", "a bot automation"],
+    "environment-update",
+  ),
+  bot_ask_owner: tool(["Ask", "Asking", "Asked", "the bot owner"], "environment-update"),
   t3_mcp_servers_read: tool(["List", "Listing", "Listed", "MCP servers"], "mcp-server-list"),
   t3_mcp_server_update: tool(
     ["Set up", "Setting up", "Set up", "an MCP server"],

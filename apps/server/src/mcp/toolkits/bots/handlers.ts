@@ -4,7 +4,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { BotToolkit } from "./tools.ts";
 
-const linkedCallers = { refused: "change this environment's bots' memory" } as const;
+const linkedCallers = { refused: "change this environment's bots" } as const;
 
 export const layer = McpToolAccess.toLayer(BotToolkit, {
   bot_memory_read: McpToolAccess.reads((input) =>
@@ -20,6 +20,117 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* BotMcpService.BotMcpService;
         return yield* service.writeMemory(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_memory_undo: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.undoMemory(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_chat_list: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.listChats(scope, input);
+    }),
+  ),
+  bot_chat_open: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.openChat(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_chat_reset: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.resetChat(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_item_create: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.createItem(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_item_list: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.listItems(scope, input);
+    }),
+  ),
+  bot_item_update: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.updateItem(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_item_comment: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.addItemComment(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_wait_upsert: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.upsertWait(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_wait_resolve: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.resolveWait(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_automation_list: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.listAutomations(scope, input);
+    }),
+  ),
+  bot_automation_upsert: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.upsertAutomation(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_ask_owner: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.askOwner(scope, input);
       }),
     { linkedCallers },
   ),

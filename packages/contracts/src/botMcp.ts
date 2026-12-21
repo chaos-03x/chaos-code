@@ -88,3 +88,454 @@ export const BotMemoryWriteResult = Schema.Struct({
   replayed: Schema.Boolean,
 });
 export type BotMemoryWriteResult = typeof BotMemoryWriteResult.Type;
+
+const botClaimFields = {
+  botId: Schema.optionalKey(
+    BotId.annotate({
+      description:
+        "Optional assertion only. The server resolves the bot from this session's binding and rejects a mismatch.",
+    }),
+  ),
+  expectedEpoch: Schema.optionalKey(
+    PositiveInt.annotate({
+      description: "Optional assertion for the bound bot's current active epoch.",
+    }),
+  ),
+} as const;
+
+const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
+
+export const BotChatId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotChatId = typeof BotChatId.Type;
+
+export const BotItemId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotItemId = typeof BotItemId.Type;
+
+export const BotWaitId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotWaitId = typeof BotWaitId.Type;
+
+export const BotAutomationId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotAutomationId = typeof BotAutomationId.Type;
+
+export const BotMcpChatKind = Schema.Literals(["home", "side", "automation", "external", "group"]);
+export type BotMcpChatKind = typeof BotMcpChatKind.Type;
+
+export const BotMcpChatStatus = Schema.Literals(["open", "archived", "closed"]);
+export type BotMcpChatStatus = typeof BotMcpChatStatus.Type;
+
+export const BotMcpItemStatus = Schema.Literals([
+  "planned",
+  "working",
+  "waiting",
+  "needs_you",
+  "done",
+  "canceled",
+]);
+export type BotMcpItemStatus = typeof BotMcpItemStatus.Type;
+
+export const BotMcpItemAuthorKind = Schema.Literals(["owner", "bot", "worker", "system"]);
+export type BotMcpItemAuthorKind = typeof BotMcpItemAuthorKind.Type;
+
+export const BotMcpWaitStatus = Schema.Literals(["active", "resolved", "cancelled", "expired"]);
+export type BotMcpWaitStatus = typeof BotMcpWaitStatus.Type;
+
+export const BotMcpAutomationStatus = Schema.Literals(["active", "paused", "archived"]);
+export type BotMcpAutomationStatus = typeof BotMcpAutomationStatus.Type;
+
+export const BotMcpAskKind = Schema.Literals(["decision", "approval", "owner-action"]);
+export type BotMcpAskKind = typeof BotMcpAskKind.Type;
+
+export const BotMcpChatView = Schema.Struct({
+  chatId: BotChatId,
+  botId: BotId,
+  kind: BotMcpChatKind,
+  title: Schema.NullOr(Schema.String),
+  status: BotMcpChatStatus,
+  parentChatId: Schema.NullOr(BotChatId),
+  metadata: JsonObject,
+  createdEpoch: PositiveInt,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  archivedAt: Schema.NullOr(IsoDateTime),
+  closedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotMcpChatView = typeof BotMcpChatView.Type;
+
+export const BotMcpItemView = Schema.Struct({
+  itemId: BotItemId,
+  botId: BotId,
+  chatId: Schema.NullOr(BotChatId),
+  number: PositiveInt,
+  title: TrimmedNonEmptyString,
+  description: Schema.NullOr(Schema.String),
+  doneMeans: Schema.NullOr(Schema.String),
+  status: BotMcpItemStatus,
+  version: PositiveInt,
+  snoozedUntil: Schema.NullOr(IsoDateTime),
+  closeNote: Schema.NullOr(Schema.String),
+  lastActivityAt: IsoDateTime,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  closedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotMcpItemView = typeof BotMcpItemView.Type;
+
+export const BotMcpItemCommentView = Schema.Struct({
+  commentId: TrimmedNonEmptyString,
+  itemId: BotItemId,
+  authorKind: BotMcpItemAuthorKind,
+  authorId: Schema.NullOr(Schema.String),
+  body: Schema.String,
+  createdAt: IsoDateTime,
+});
+export type BotMcpItemCommentView = typeof BotMcpItemCommentView.Type;
+
+export const BotMcpWaitView = Schema.Struct({
+  waitId: BotWaitId,
+  botId: BotId,
+  chatId: Schema.NullOr(BotChatId),
+  itemId: Schema.NullOr(BotItemId),
+  kind: TrimmedNonEmptyString,
+  reason: Schema.String,
+  status: BotMcpWaitStatus,
+  dueAt: Schema.NullOr(IsoDateTime),
+  resolution: Schema.NullOr(Schema.String),
+  metadata: JsonObject,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  resolvedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotMcpWaitView = typeof BotMcpWaitView.Type;
+
+export const BotMcpAutomationView = Schema.Struct({
+  automationId: BotAutomationId,
+  botId: BotId,
+  chatId: Schema.NullOr(BotChatId),
+  kind: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  description: Schema.NullOr(Schema.String),
+  schedule: Schema.NullOr(Schema.String),
+  timeZone: TrimmedNonEmptyString,
+  enabled: Schema.Boolean,
+  status: BotMcpAutomationStatus,
+  eventSource: Schema.NullOr(Schema.String),
+  eventName: Schema.NullOr(Schema.String),
+  config: JsonObject,
+  nextRunAt: Schema.NullOr(IsoDateTime),
+  lastRunAt: Schema.NullOr(IsoDateTime),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotMcpAutomationView = typeof BotMcpAutomationView.Type;
+
+export const BotMemoryUndoInput = Schema.Struct({
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({
+      description:
+        "Optional idempotency key; retry with the same key and revision to replay the undo.",
+    }),
+  ),
+  revision: PositiveInt.annotate({
+    description:
+      "Memory revision number to restore for its file, as returned by bot_memory_read or bot_memory_write.",
+  }),
+  ...botClaimFields,
+});
+export type BotMemoryUndoInput = typeof BotMemoryUndoInput.Type;
+
+export const BotMemoryUndoResult = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  content: Schema.String,
+  revertedFromRevision: PositiveInt,
+  createdAt: IsoDateTime,
+  epoch: PositiveInt,
+  replayed: Schema.Boolean,
+});
+export type BotMemoryUndoResult = typeof BotMemoryUndoResult.Type;
+
+export const BotChatListInput = Schema.Struct({
+  kind: Schema.optionalKey(
+    BotMcpChatKind.annotate({ description: "Only list chats of this kind." }),
+  ),
+  status: Schema.optionalKey(
+    BotMcpChatStatus.annotate({ description: "Only list chats with this status." }),
+  ),
+  ...botClaimFields,
+});
+export type BotChatListInput = typeof BotChatListInput.Type;
+
+export const BotChatListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  chats: Schema.Array(BotMcpChatView),
+});
+export type BotChatListResult = typeof BotChatListResult.Type;
+
+export const BotChatOpenInput = Schema.Struct({
+  kind: Schema.optionalKey(
+    Schema.Literals(["home", "side"]).annotate({
+      description:
+        "Chat to open: `home` reuses or creates the home chat; `side` (default) opens a side chat.",
+    }),
+  ),
+  title: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({ description: "Title for an opened chat." }),
+  ),
+  chatId: Schema.optionalKey(
+    BotChatId.annotate({ description: "Optional explicit chat id so a retried open is stable." }),
+  ),
+  metadata: Schema.optionalKey(
+    JsonObject.annotate({ description: "Optional chat metadata object." }),
+  ),
+  ...botClaimFields,
+});
+export type BotChatOpenInput = typeof BotChatOpenInput.Type;
+
+export const BotChatOpenResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  chat: BotMcpChatView,
+  created: Schema.Boolean,
+});
+export type BotChatOpenResult = typeof BotChatOpenResult.Type;
+
+export const BotChatResetInput = Schema.Struct({
+  chatId: Schema.optionalKey(
+    BotChatId.annotate({ description: "Optional id for the new home chat." }),
+  ),
+  title: Schema.optionalKey(
+    Schema.NullOr(TrimmedNonEmptyString).annotate({ description: "Title for the new home chat." }),
+  ),
+  metadata: Schema.optionalKey(
+    JsonObject.annotate({ description: "Metadata for the new home chat." }),
+  ),
+  ...botClaimFields,
+});
+export type BotChatResetInput = typeof BotChatResetInput.Type;
+
+export const BotChatResetResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  archivedChat: Schema.NullOr(BotMcpChatView),
+  homeChat: BotMcpChatView,
+});
+export type BotChatResetResult = typeof BotChatResetResult.Type;
+
+export const BotItemCreateInput = Schema.Struct({
+  clientRequestId: OrchestratorMcpClientRequestId.annotate({
+    description:
+      "Idempotency key; retry with the same key and identical fields to replay the same item.",
+  }),
+  itemId: Schema.optionalKey(BotItemId.annotate({ description: "Optional explicit item id." })),
+  title: TrimmedNonEmptyString.annotate({ description: "Item title shown in the owner's inbox." }),
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  doneMeans: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(BotMcpItemStatus),
+  chatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  snoozedUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  ...botClaimFields,
+});
+export type BotItemCreateInput = typeof BotItemCreateInput.Type;
+
+export const BotItemCreateResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  item: BotMcpItemView,
+  replayed: Schema.Boolean,
+});
+export type BotItemCreateResult = typeof BotItemCreateResult.Type;
+
+export const BotItemListInput = Schema.Struct({
+  status: Schema.optionalKey(
+    BotMcpItemStatus.annotate({ description: "Only list items with this status." }),
+  ),
+  ...botClaimFields,
+});
+export type BotItemListInput = typeof BotItemListInput.Type;
+
+export const BotItemListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  items: Schema.Array(BotMcpItemView),
+});
+export type BotItemListResult = typeof BotItemListResult.Type;
+
+export const BotItemUpdateInput = Schema.Struct({
+  itemId: BotItemId,
+  expectedVersion: Schema.optionalKey(
+    PositiveInt.annotate({
+      description:
+        "Latest version the caller has seen; stale values are rejected with a version conflict.",
+    }),
+  ),
+  title: Schema.optionalKey(TrimmedNonEmptyString),
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  doneMeans: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(BotMcpItemStatus),
+  snoozedUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  closeNote: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  ...botClaimFields,
+});
+export type BotItemUpdateInput = typeof BotItemUpdateInput.Type;
+
+export const BotItemUpdateResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  item: BotMcpItemView,
+});
+export type BotItemUpdateResult = typeof BotItemUpdateResult.Type;
+
+export const BotItemCommentInput = Schema.Struct({
+  itemId: BotItemId,
+  clientRequestId: OrchestratorMcpClientRequestId.annotate({
+    description: "Idempotency key; retry with the same key and identical comment to replay it.",
+  }),
+  body: Schema.String.annotate({ description: "Comment text." }),
+  authorKind: Schema.optionalKey(
+    Schema.Literals(["bot", "worker", "system"]).annotate({
+      description:
+        "Comment author kind; defaults to `bot`. Owner comments are never forged by a bot tool.",
+    }),
+  ),
+  authorId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  ...botClaimFields,
+});
+export type BotItemCommentInput = typeof BotItemCommentInput.Type;
+
+export const BotItemCommentResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  comment: BotMcpItemCommentView,
+  replayed: Schema.Boolean,
+});
+export type BotItemCommentResult = typeof BotItemCommentResult.Type;
+
+export const BotWaitUpsertInput = Schema.Struct({
+  waitId: Schema.optionalKey(
+    BotWaitId.annotate({ description: "Optional explicit wait id to update." }),
+  ),
+  chatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  itemId: Schema.optionalKey(Schema.NullOr(BotItemId)),
+  kind: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({ description: "Wait kind, such as `decision`." }),
+  ),
+  reason: Schema.String.annotate({ description: "What is being waited on." }),
+  status: Schema.optionalKey(BotMcpWaitStatus),
+  dueAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  resolution: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  metadata: Schema.optionalKey(JsonObject),
+  ...botClaimFields,
+});
+export type BotWaitUpsertInput = typeof BotWaitUpsertInput.Type;
+
+export const BotWaitUpsertResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  wait: BotMcpWaitView,
+});
+export type BotWaitUpsertResult = typeof BotWaitUpsertResult.Type;
+
+export const BotWaitResolveInput = Schema.Struct({
+  waitId: BotWaitId,
+  status: Schema.optionalKey(Schema.Literals(["resolved", "cancelled", "expired"])),
+  resolution: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  ...botClaimFields,
+});
+export type BotWaitResolveInput = typeof BotWaitResolveInput.Type;
+
+export const BotWaitResolveResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  wait: BotMcpWaitView,
+});
+export type BotWaitResolveResult = typeof BotWaitResolveResult.Type;
+
+export const BotAutomationListInput = Schema.Struct({
+  ...botClaimFields,
+});
+export type BotAutomationListInput = typeof BotAutomationListInput.Type;
+
+export const BotAutomationListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  automations: Schema.Array(BotMcpAutomationView),
+});
+export type BotAutomationListResult = typeof BotAutomationListResult.Type;
+
+export const BotAutomationUpsertInput = Schema.Struct({
+  automationId: Schema.optionalKey(
+    BotAutomationId.annotate({ description: "Optional explicit automation id to update." }),
+  ),
+  chatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  kind: Schema.optionalKey(TrimmedNonEmptyString),
+  name: TrimmedNonEmptyString,
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  schedule: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  timeZone: TrimmedNonEmptyString.annotate({
+    description: "Explicit IANA time zone, such as `America/New_York`; unknown zones are rejected.",
+  }),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  status: Schema.optionalKey(BotMcpAutomationStatus),
+  eventSource: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  eventName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  config: Schema.optionalKey(JsonObject),
+  nextRunAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  lastRunAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  ...botClaimFields,
+});
+export type BotAutomationUpsertInput = typeof BotAutomationUpsertInput.Type;
+
+export const BotAutomationUpsertResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  automation: BotMcpAutomationView,
+});
+export type BotAutomationUpsertResult = typeof BotAutomationUpsertResult.Type;
+
+export const BotAskOwnerInput = Schema.Struct({
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({
+      description: "Optional idempotency key when creating a new needs-you ask.",
+    }),
+  ),
+  title: TrimmedNonEmptyString.annotate({
+    description: "Item title shown in the Needs-you inbox.",
+  }),
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  doneMeans: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  question: Schema.optionalKey(
+    Schema.NullOr(Schema.String).annotate({
+      description: "Question the owner answers; defaults to the item title.",
+    }),
+  ),
+  ask: Schema.optionalKey(
+    Schema.NullOr(BotMcpAskKind).annotate({
+      description:
+        "How the owner answers: `decision` (default), `approval`, or `owner-action`. Pass null to mark the item needs_you without a wait.",
+    }),
+  ),
+  chatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  itemId: Schema.optionalKey(
+    BotItemId.annotate({
+      description: "Update this existing item to needs_you instead of creating one.",
+    }),
+  ),
+  expectedVersion: Schema.optionalKey(
+    PositiveInt.annotate({ description: "Latest item version seen when updating `itemId`." }),
+  ),
+  snoozedUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  metadata: Schema.optionalKey(JsonObject),
+  ...botClaimFields,
+});
+export type BotAskOwnerInput = typeof BotAskOwnerInput.Type;
+
+export const BotAskOwnerResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  item: BotMcpItemView,
+  wait: Schema.NullOr(BotMcpWaitView),
+  replayed: Schema.Boolean,
+});
+export type BotAskOwnerResult = typeof BotAskOwnerResult.Type;

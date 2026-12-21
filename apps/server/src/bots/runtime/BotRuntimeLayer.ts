@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   BotConflictError,
   BotId,
@@ -15,7 +16,14 @@ import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
+import * as BotImportService from "../backup/BotImportService.ts";
+import * as BotBackupService from "../backup/BotBackupService.ts";
+import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
+import * as BotGroupService from "../groups/BotGroupService.ts";
+import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -38,7 +46,14 @@ export type BotRuntimeServices =
   | BotService.BotService
   | BotCoordinatorSwitch.BotCoordinatorSwitch
   | BotActionOutbox.BotActionOutbox
-  | BotHomeSnapshot.BotHomeSnapshot;
+  | BotHomeSnapshot.BotHomeSnapshot
+  | BotMcpService.BotMcpService
+  | BotHandoffService.BotHandoffService
+  | LocalConnectorHostService.LocalConnectorHostService
+  | BotGroupService.BotGroupService
+  | BotPrWatchBridge.BotPrWatchBridge
+  | BotBackupService.BotBackupService
+  | BotImportService.BotImportService;
 
 export type BotRuntimeStartupError =
   | BotPersistence.BotDatabaseError
@@ -72,29 +87,6 @@ export const resolveBotsStateDir = (config: {
     .replace(/[/\\]+$/, "");
   return `${config.baseDir}/bots/${relative === "" ? "userdata" : relative}`;
 };
-
-/**
- * The outbox, home snapshot and coordinator services take a `SqlClient` instead of
- * `BotDatabase`, so they open their own connection to the same `bots.sqlite`. Stage 1 has no
- * caller for them yet; sharing the database's connection is the follow-up when dispatch lands.
- * With bots disabled they run on an in-memory database, so no file is opened at all.
- */
-const layerBotSqlClient = (options: BotRuntimeLayerOptions) =>
-  NodeSqliteClient.layer({
-    filename: options.disabled ? ":memory:" : BotPersistence.resolveBotsDbPath(options.stateDir),
-    ...(options.disabled
-      ? {}
-      : {
-          readerWorker: true,
-          writerWorker: true,
-          spanAttributes: { "db.name": BotPersistence.DEFAULT_BOTS_DB_FILENAME },
-        }),
-  });
-
-const layerDatabase = (options: BotRuntimeLayerOptions) =>
-  options.disabled
-    ? BotPersistence.layerBotDatabaseDisabled
-    : BotPersistence.layerBotDatabase(options.stateDir, BotSchema.BOT_FULL_MIGRATIONS);
 
 const disabledThreadControlError = new ThreadControlStore.ThreadControlStorageError({
   operation: "disabled",
@@ -191,6 +183,9 @@ const layerBotHomeSnapshotDisabled = Layer.succeed(
     commitFile: Effect.fn("BotRuntimeLayer.disabledCommitFile")(() =>
       Effect.fail(disabledBotPersistenceError),
     ),
+    syncFile: Effect.fn("BotRuntimeLayer.disabledSyncFile")(() =>
+      Effect.fail(disabledBotPersistenceError),
+    ),
     readFile: Effect.fn("BotRuntimeLayer.disabledReadFile")(() =>
       Effect.fail(disabledBotPersistenceError),
     ),
@@ -240,42 +235,181 @@ const disabledThreadControlStore = (() => {
   return Layer.succeed(ThreadControlStore.ThreadControlStore, store);
 })();
 
+const disabledBotRuntimeFailure = new BotRuntimeError({
+  message: "Bot persistence is disabled on this server.",
+});
+
+const unavailableServiceShape = <Shape extends object>(): Shape =>
+  new Proxy({} as Shape, {
+    get: (_target, property) =>
+      typeof property === "string"
+        ? (..._args: ReadonlyArray<unknown>) => Effect.fail(disabledBotRuntimeFailure)
+        : undefined,
+  });
+
+const disabledBotMcpService = Layer.succeed(
+  BotMcpService.BotMcpService,
+  BotMcpService.BotMcpService.of(
+    unavailableServiceShape<Parameters<typeof BotMcpService.BotMcpService.of>[0]>(),
+  ),
+);
+
+const disabledBotHandoffService = Layer.succeed(
+  BotHandoffService.BotHandoffService,
+  BotHandoffService.BotHandoffService.of(
+    unavailableServiceShape<Parameters<typeof BotHandoffService.BotHandoffService.of>[0]>(),
+  ),
+);
+
+const disabledLocalConnectorHostService = Layer.succeed(
+  LocalConnectorHostService.LocalConnectorHostService,
+  LocalConnectorHostService.LocalConnectorHostService.of(
+    unavailableServiceShape<
+      Parameters<typeof LocalConnectorHostService.LocalConnectorHostService.of>[0]
+    >(),
+  ),
+);
+
+const disabledBotGroupService = Layer.succeed(
+  BotGroupService.BotGroupService,
+  BotGroupService.BotGroupService.of(
+    unavailableServiceShape<Parameters<typeof BotGroupService.BotGroupService.of>[0]>(),
+  ),
+);
+
+const disabledBotPrWatchBridge = Layer.succeed(
+  BotPrWatchBridge.BotPrWatchBridge,
+  BotPrWatchBridge.BotPrWatchBridge.of(
+    unavailableServiceShape<Parameters<typeof BotPrWatchBridge.BotPrWatchBridge.of>[0]>(),
+  ),
+);
+
 /**
  * Blobs are written read-only, so a temp tree must be made writable before removal.
  * Exported for tests that clean up after a runtime.
  */
 export const makeBotStateDirWritable = BotHomeSnapshot.makeSnapshotTreeWritable;
 
-export const layerWithOptions = (
+const layerBotSqlClient = (filename: string, spanAttributes?: Record<string, unknown>) =>
+  NodeSqliteClient.layer({
+    filename,
+    ...(spanAttributes === undefined
+      ? {}
+      : { readerWorker: true, writerWorker: true, spanAttributes }),
+  });
+
+const layerOutboxSchema = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const outbox = yield* BotActionOutbox.BotActionOutbox;
+    yield* outbox.initSchema();
+  }),
+);
+
+const layerEnabledRuntime = (
   options: BotRuntimeLayerOptions,
-): Layer.Layer<BotRuntimeServices, BotRuntimeStartupError, FileSystem.FileSystem | Path.Path> => {
+): Layer.Layer<BotRuntimeServices, BotRuntimeStartupError, FileSystem.FileSystem | Path.Path> =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homeDir = yield* HostProcess.HomeDirectory;
+      const { stateDir, dbPath } = yield* BotPersistence.validateBotStateDir(
+        options.stateDir,
+        homeDir,
+      );
+      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BotPersistence.BotDatabaseError({
+              operation: "open",
+              dbPath,
+              detail: "Failed to create the bot state directory.",
+              cause,
+            }),
+        ),
+      );
+
+      // One connection serves the database, repository, storage ledgers and every bot service.
+      const layerSqlClient = layerBotSqlClient(dbPath, {
+        "db.name": path.basename(dbPath),
+        "service.name": "t3code-bots",
+      });
+      const layerDatabase = BotPersistence.layerBotDatabaseFromSqlClient({
+        stateDir,
+        dbPath,
+        migrations: BotSchema.BOT_FULL_MIGRATIONS,
+      });
+      // Storage schemas run after the shared database has migrated its tables.
+      const layerStorage = Layer.mergeAll(
+        BotCoordinatorSwitch.layer,
+        BotActionOutbox.layer,
+        BotHomeSnapshot.layer(`${stateDir}/${BOT_HOME_BLOBS_DIRNAME}`),
+      ).pipe(Layer.provide(layerDatabase));
+
+      // Bot MCP memory writes mirror into the snapshot store, so the snapshot service must be
+      // in context when the MCP service is built.
+      const layerMcpService = BotMcpService.layer.pipe(Layer.provide(layerStorage));
+
+      const layerServices = Layer.mergeAll(
+        BotTurnContextService.layer,
+        BotService.layer,
+        ThreadControlStore.layer,
+        layerOutboxSchema,
+        layerMcpService,
+        LocalConnectorHostService.layer,
+        BotGroupService.layer,
+        BotPrWatchBridge.layer,
+        BotBackupService.layer,
+        BotImportService.layer,
+      );
+
+      // Handoff orchestrates threads, workers and chat handovers, so it reads the bot
+      // services, control store and repository on the same shared connection.
+      return BotHandoffService.layer.pipe(
+        Layer.provideMerge(layerServices),
+        Layer.provideMerge(layerStorage),
+        Layer.provideMerge(BotRepository.layer),
+        Layer.provideMerge(layerDatabase),
+        Layer.provide(layerSqlClient),
+      );
+    }),
+  );
+
+const layerDisabledRuntime = (): Layer.Layer<
+  BotRuntimeServices,
+  BotRuntimeStartupError,
+  FileSystem.FileSystem | Path.Path
+> => {
+  const layerSqlClient = layerBotSqlClient(":memory:");
   const layerStorage = Layer.mergeAll(
     BotCoordinatorSwitch.layer,
     BotActionOutbox.layer,
-    options.disabled
-      ? layerBotHomeSnapshotDisabled
-      : BotHomeSnapshot.layer(`${options.stateDir}/${BOT_HOME_BLOBS_DIRNAME}`),
-  ).pipe(Layer.provide(layerBotSqlClient(options)));
-
-  // The outbox table is normally created by its first caller; create it with the rest at startup.
-  const layerOutboxSchema = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const outbox = yield* BotActionOutbox.BotActionOutbox;
-      yield* outbox.initSchema();
-    }),
-  );
+    layerBotHomeSnapshotDisabled,
+  ).pipe(Layer.provide(layerSqlClient));
 
   return Layer.mergeAll(
     BotTurnContextService.layer,
     BotService.layer,
-    options.disabled ? disabledThreadControlStore : ThreadControlStore.layer,
+    disabledThreadControlStore,
     layerOutboxSchema,
+    disabledBotMcpService,
+    disabledBotHandoffService,
+    disabledLocalConnectorHostService,
+    disabledBotGroupService,
+    disabledBotPrWatchBridge,
+    BotBackupService.layer,
+    BotImportService.layer,
   ).pipe(
     Layer.provideMerge(layerStorage),
     Layer.provideMerge(BotRepository.layer),
-    Layer.provideMerge(layerDatabase(options)),
+    Layer.provideMerge(BotPersistence.layerBotDatabaseDisabled),
   );
 };
+
+export const layerWithOptions = (
+  options: BotRuntimeLayerOptions,
+): Layer.Layer<BotRuntimeServices, BotRuntimeStartupError, FileSystem.FileSystem | Path.Path> =>
+  options.disabled ? layerDisabledRuntime() : layerEnabledRuntime(options);
 
 /**
  * Builds the bot runtime from the server's data directory. A database that cannot be opened

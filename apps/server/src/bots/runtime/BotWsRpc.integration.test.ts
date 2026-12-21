@@ -1,16 +1,27 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { BotWsRpcGroup, EnvironmentId, ThreadId, WS_METHODS } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../config.ts";
+import * as BotImportService from "../backup/BotImportService.ts";
+import * as BotBackupService from "../backup/BotBackupService.ts";
+import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
+import * as BotGroupService from "../groups/BotGroupService.ts";
+import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotMcpService from "../mcp/BotMcpService.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotService from "./BotService.ts";
@@ -276,6 +287,69 @@ it.effect("binds, takes over and hands a thread back to the bot", () =>
   ),
 );
 
+it.effect(
+  "shares one bot database connection across services so transactions roll back atomically",
+  () =>
+    withRuntime(() =>
+      Effect.gen(function* () {
+        const database = yield* BotDatabase.BotDatabase;
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const bots = yield* BotService.BotService;
+        const { bot } = yield* bots.createBotBlank({ name: "Atomic Bot" });
+
+        // Every wired service is available from the runtime layer.
+        assert.isDefined(yield* BotMcpService.BotMcpService);
+        assert.isDefined(yield* BotHandoffService.BotHandoffService);
+        assert.isDefined(yield* LocalConnectorHostService.LocalConnectorHostService);
+        assert.isDefined(yield* BotGroupService.BotGroupService);
+        assert.isDefined(yield* BotPrWatchBridge.BotPrWatchBridge);
+        assert.isDefined(yield* BotBackupService.BotBackupService);
+        assert.isDefined(yield* BotImportService.BotImportService);
+
+        const baseAction = {
+          idempotencyKey: "idem-rollback",
+          targetEnvironmentId: environmentId,
+          commandType: "thread.send",
+          payload: { message: "rolled back" },
+          botId: bot.botId,
+          botEpoch: bot.activeEpoch,
+        } as const;
+        const rolledBack = yield* Effect.exit(
+          database.transaction(
+            Effect.gen(function* () {
+              yield* outbox.enqueueWithBusinessEffect(
+                { ...baseAction, actionId: "action-rollback" },
+                Effect.void,
+              );
+              return yield* Effect.fail("rollback" as const);
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(rolledBack));
+        if (Exit.isFailure(rolledBack)) {
+          // A separate connection would fail with SQLITE_BUSY instead of reaching the rollback.
+          const failure = Cause.findErrorOption(rolledBack.cause);
+          assert.isTrue(Option.isSome(failure));
+          assert.equal(Option.getOrUndefined(failure), "rollback");
+        }
+        assert.isTrue(Option.isNone(yield* outbox.get("action-rollback")));
+
+        yield* database.transaction(
+          outbox.enqueueWithBusinessEffect(
+            {
+              ...baseAction,
+              idempotencyKey: "idem-commit",
+              actionId: "action-commit",
+            },
+            Effect.void,
+          ),
+        );
+        const committed = yield* outbox.get("action-commit");
+        assert.isTrue(Option.isSome(committed));
+      }),
+    ),
+);
+
 it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata directory", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -354,4 +428,32 @@ it.effect("CHAOS_BOTS_DISABLED=1 opens no bot database and fails cleanly", () =>
       }),
     { disabled: true },
   ),
+);
+
+it.effect("CHAOS_BOTS_DISABLED=1 creates no bot state directory when it does not exist", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectory({ prefix: "t3-bots-disabled-" });
+    const stateDir = path.join(root, "bots", "userdata");
+    return yield* Effect.gen(function* () {
+      assert.isFalse(yield* fs.exists(stateDir));
+      yield* Effect.gen(function* () {
+        const database = yield* BotDatabase.BotDatabase;
+        assert.isFalse(database.enabled);
+        const mcp = yield* BotMcpService.BotMcpService;
+        assert.isDefined(mcp);
+        const bots = yield* BotService.BotService;
+        const created = yield* Effect.exit(bots.createBotBlank({ name: "Nope" }));
+        assert.isTrue(Exit.isFailure(created));
+      }).pipe(
+        Effect.provide(
+          BotRuntimeLayer.layerWithOptions({ stateDir, disabled: true }).pipe(Layer.orDie),
+        ),
+      );
+      assert.isFalse(yield* fs.exists(path.join(root, "bots")));
+      assert.isFalse(yield* fs.exists(stateDir));
+      assert.isFalse(yield* fs.exists(path.join(stateDir, "bots.sqlite")));
+    }).pipe(Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

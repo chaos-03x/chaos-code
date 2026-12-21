@@ -205,18 +205,14 @@ const validateMigrations = Effect.fn("BotDatabase.validateMigrations")(function*
   }
 });
 
-const makeBotDatabase = Effect.fn("BotDatabase.make")(function* (
+export const validateBotStateDir = Effect.fn("BotDatabase.validateStateDir")(function* (
   botStateDir: string,
-  migrations: ReadonlyArray<BotMigration>,
+  homeDir: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const homeDir = yield* HostProcess.HomeDirectory;
-
   if (botStateDir.trim().length === 0) {
     return yield* databaseError("open", "", "Bot state directory must not be empty.");
   }
-
   const stateDir = path.resolve(botStateDir);
   const dbPath = path.join(stateDir, DEFAULT_BOTS_DB_FILENAME);
   const userDataDir = path.resolve(homeDir, ".t3", "userdata");
@@ -233,33 +229,19 @@ const makeBotDatabase = Effect.fn("BotDatabase.make")(function* (
       "Refusing to open the bot database inside the T3 userdata directory.",
     );
   }
+  return { stateDir, dbPath };
+});
 
-  yield* fs
-    .makeDirectory(path.dirname(dbPath), { recursive: true })
-    .pipe(
-      Effect.mapError((cause) =>
-        databaseError("open", dbPath, "Failed to create the bot state directory.", cause),
-      ),
-    );
-
-  const dbScope = yield* Scope.make("sequential");
-  yield* Effect.addFinalizer(() => Scope.close(dbScope, Exit.void));
-
-  const sqliteLayer = NodeSqliteClient.layer({
-    filename: dbPath,
-    readerWorker: true,
-    writerWorker: true,
-    spanAttributes: {
-      "db.name": path.basename(dbPath),
-      "service.name": "t3code-bots",
-    },
-  });
-  const context = yield* Layer.buildWithScope(sqliteLayer, dbScope).pipe(
-    Effect.mapError((cause) =>
-      databaseError("open", dbPath, "Failed to open the bot database.", cause),
-    ),
-  );
-  const sql = Context.get(context, SqlClient.SqlClient);
+const makeBotDatabaseService = Effect.fn("BotDatabase.makeService")(function* (
+  sql: SqlClient.SqlClient,
+  options: {
+    readonly stateDir: string;
+    readonly dbPath: string;
+    readonly migrations: ReadonlyArray<BotMigration>;
+    readonly closeConnection: Effect.Effect<void>;
+  },
+) {
+  const { stateDir, dbPath, migrations, closeConnection } = options;
 
   yield* Effect.gen(function* () {
     yield* sql`PRAGMA busy_timeout = 5000;`;
@@ -411,7 +393,7 @@ const makeBotDatabase = Effect.fn("BotDatabase.make")(function* (
   const close = Effect.fn("BotDatabase.close")(function* () {
     if (closed) return;
     closed = true;
-    yield* Scope.close(dbScope, Exit.void);
+    yield* closeConnection;
   });
 
   const database = BotDatabase.of({
@@ -426,6 +408,50 @@ const makeBotDatabase = Effect.fn("BotDatabase.make")(function* (
 
   yield* migrate();
   return database;
+});
+
+const makeBotDatabase = Effect.fn("BotDatabase.make")(function* (
+  botStateDir: string,
+  migrations: ReadonlyArray<BotMigration>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const homeDir = yield* HostProcess.HomeDirectory;
+  const { stateDir, dbPath } = yield* validateBotStateDir(botStateDir, homeDir);
+
+  yield* fs
+    .makeDirectory(path.dirname(dbPath), { recursive: true })
+    .pipe(
+      Effect.mapError((cause) =>
+        databaseError("open", dbPath, "Failed to create the bot state directory.", cause),
+      ),
+    );
+
+  const dbScope = yield* Scope.make("sequential");
+  yield* Effect.addFinalizer(() => Scope.close(dbScope, Exit.void));
+
+  const sqliteLayer = NodeSqliteClient.layer({
+    filename: dbPath,
+    readerWorker: true,
+    writerWorker: true,
+    spanAttributes: {
+      "db.name": path.basename(dbPath),
+      "service.name": "t3code-bots",
+    },
+  });
+  const context = yield* Layer.buildWithScope(sqliteLayer, dbScope).pipe(
+    Effect.mapError((cause) =>
+      databaseError("open", dbPath, "Failed to open the bot database.", cause),
+    ),
+  );
+  const sql = Context.get(context, SqlClient.SqlClient);
+
+  return yield* makeBotDatabaseService(sql, {
+    stateDir,
+    dbPath,
+    migrations,
+    closeConnection: Scope.close(dbScope, Exit.void),
+  });
 });
 
 const disabledDatabase = BotDatabase.of({
@@ -461,6 +487,31 @@ export const layerBotDatabase = (
   BotDatabaseError | BotMigrationError,
   FileSystem.FileSystem | Path.Path
 > => Layer.effect(BotDatabase, makeBotDatabase(botStateDir, migrations));
+
+export interface BotDatabaseFromSqlClientOptions {
+  readonly stateDir: string;
+  readonly dbPath: string;
+  readonly migrations?: ReadonlyArray<BotMigration> | undefined;
+}
+
+/**
+ * Builds the `BotDatabase` service on an existing shared `SqlClient` instead of opening its
+ * own connection. The shared client's owner closes it; `BotDatabase.close` is a no-op there.
+ */
+export const layerBotDatabaseFromSqlClient = (
+  options: BotDatabaseFromSqlClientOptions,
+): Layer.Layer<BotDatabase, BotDatabaseError | BotMigrationError, SqlClient.SqlClient> =>
+  Layer.effect(
+    BotDatabase,
+    Effect.flatMap(SqlClient.SqlClient, (sql) =>
+      makeBotDatabaseService(sql, {
+        stateDir: options.stateDir,
+        dbPath: options.dbPath,
+        migrations: options.migrations ?? CORE_BOT_MIGRATIONS,
+        closeConnection: Effect.void,
+      }),
+    ),
+  );
 
 export const runBotTransaction = Effect.fn("BotDatabase.runTransaction")(function* <A, E, R>(
   effect: Effect.Effect<A, E, R>,
