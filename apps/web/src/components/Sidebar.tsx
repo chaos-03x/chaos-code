@@ -271,6 +271,11 @@ import {
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
+import { BotCreateDialog, type BotCreateSubmitInput } from "./bots/BotCreateDialog";
+import { BotTopBar } from "./bots/BotTopBar";
+import { BotWorkerList } from "./bots/BotWorkerList";
+import { HandToBotDialog } from "./bots/HandToBotDialog";
+import { useBotsController, useBotsStore } from "./bots/useBotsController";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
@@ -1117,6 +1122,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const bots = useBotsController();
+  const [botCreateSubmitting, setBotCreateSubmitting] = useState(false);
+  const [botCreateError, setBotCreateError] = useState<string | null>(null);
+  const [handoffSubmitting, setHandoffSubmitting] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
@@ -1400,6 +1410,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
+    void bots.clearSelectedBot();
     const [entry] = buildSidebarProjectPickerEntries({
       groups: [group],
       preferredProjectRef: resolveThreadActionProjectRef({
@@ -1667,6 +1678,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   })();
 
   const navigateToThread = (threadRef: ScopedThreadRef, state?: HistoryState) => {
+    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
     if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
       clearSelection();
     }
@@ -1681,6 +1693,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
 
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
+    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
     clearSelection();
     if (isMobile) {
       setOpenMobile(false);
@@ -3702,6 +3715,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectGroups.length,
   );
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
+    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
     const scopedProjectRef = resolveScopedNewThreadProjectRef({
       shiftKey: event?.shiftKey ?? false,
       scopedProjectGroups:
@@ -3738,9 +3752,42 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     shortcutLabelForCommand(keybindings, "chat.new") ??
     (canReuseCurrentProject ? shortcutLabelForCommand(keybindings, "chat.newLocal") : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
+  const activeBotThreadTitle =
+    routeThreadRef === null
+      ? null
+      : readThreadShell(routeThreadRef)?.title.trim() || gt`Active thread`;
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
+      <BotTopBar
+        bots={bots.controller.shell.bots}
+        activeBotId={bots.selectedBotId}
+        globalNeedsYou={bots.controller.globalNeedsYou}
+        machines={bots.machines}
+        environmentId={bots.environmentId}
+        status={bots.controller.status}
+        disabled={bots.controller.disabled}
+        error={bots.controller.error}
+        busy={bots.controller.busy}
+        activeThreadLabel={activeBotThreadTitle}
+        onSelectEnvironment={bots.setEnvironment}
+        onSelectBot={(botId) => {
+          void bots.selectBot(bots.selectedBotId === botId ? null : botId);
+        }}
+        onCreateBot={bots.openCreateDialog}
+        onHandToBot={
+          routeThreadRef === null
+            ? undefined
+            : () => {
+                setHandoffError(null);
+                bots.openHandToBot(
+                  routeThreadRef,
+                  readThreadShell(routeThreadRef)?.title.trim() || null,
+                );
+              }
+        }
+        onRetry={() => void bots.reload()}
+      />
       <SidebarContent
         ref={sidebarContentRef}
         className={cn(
@@ -3768,45 +3815,121 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               if (showRecentSearches) setSearchHighlightKey(null);
             }}
           >
-            <SidebarThreadHeader
-              hasProjects={projects.length > 0 || excludedIds.length > 0}
-              projectScope={
-                <SidebarProjectScopeMenu
-                  environments={environments}
-                  excludedEnvironmentIds={excludedEnvironmentIds}
-                  onChangeEnvironmentFilter={changeEnvironmentFilter}
-                  scopeGroups={scopeGroups}
-                  scopedProjectGroups={scopedProjectGroups}
-                  projectScopeKeys={projectScopeKeys}
-                  showProjectEnvironments={showProjectEnvironments}
-                  primaryEnvironmentId={primaryEnvironmentId}
-                  environmentMachineById={environmentMachineById}
-                  keybindings={keybindings}
-                  onSetProjectScopeKeys={setProjectScopeKeys}
-                  onToggleProjectScopeKey={toggleProjectScopeKey}
-                  onOpenProjectSettings={openProjectSettings}
-                  onOpenAddProject={openAddProjectCommandPalette}
-                />
-              }
-              onNewThread={handleNewThreadClick}
-              newThreadDisabled={projects.length === 0}
-              newThreadShortcutLabel={newThreadShortcutLabel}
-              newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
-              showNewThreadInProjectHint={!canReuseCurrentProject}
-              searchInputRef={threadSearchInputRef}
-              searchQuery={threadSearchQuery}
-              onSearchQueryChange={changeThreadSearch}
-              onSearchFocus={() => setSearchFocused(true)}
-              onSearchKeyDown={handleThreadSearchKeyDown}
-              isSearching={isSearchingThreads}
-              searchResultCount={searchResultKeys.length}
-              activeSearchResultIndex={activeSearchResultIndex}
-              onClearSearch={clearThreadSearch}
-            />
+            <div
+              role="tablist"
+              aria-label={gt`Sidebar view`}
+              className="mb-1.5 flex w-fit rounded-lg bg-input/40 p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bots.view === "projects"}
+                onClick={() => bots.setView("projects")}
+                className={cn(
+                  "h-6 rounded-md px-2.5 text-xs transition-colors",
+                  bots.view === "projects"
+                    ? "bg-background font-medium text-foreground shadow-xs/10"
+                    : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
+                )}
+              >
+                <T>Projects</T>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bots.view === "workers"}
+                onClick={() => bots.setView("workers")}
+                className={cn(
+                  "h-6 rounded-md px-2.5 text-xs transition-colors",
+                  bots.view === "workers"
+                    ? "bg-background font-medium text-foreground shadow-xs/10"
+                    : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
+                )}
+              >
+                <T>Workers</T>
+              </button>
+            </div>
+            {bots.view === "projects" ? (
+              <SidebarThreadHeader
+                hasProjects={projects.length > 0 || excludedIds.length > 0}
+                projectScope={
+                  <SidebarProjectScopeMenu
+                    environments={environments}
+                    excludedEnvironmentIds={excludedEnvironmentIds}
+                    onChangeEnvironmentFilter={changeEnvironmentFilter}
+                    scopeGroups={scopeGroups}
+                    scopedProjectGroups={scopedProjectGroups}
+                    projectScopeKeys={projectScopeKeys}
+                    showProjectEnvironments={showProjectEnvironments}
+                    primaryEnvironmentId={primaryEnvironmentId}
+                    environmentMachineById={environmentMachineById}
+                    keybindings={keybindings}
+                    onSetProjectScopeKeys={setProjectScopeKeys}
+                    onToggleProjectScopeKey={toggleProjectScopeKey}
+                    onOpenProjectSettings={openProjectSettings}
+                    onOpenAddProject={openAddProjectCommandPalette}
+                  />
+                }
+                onNewThread={handleNewThreadClick}
+                newThreadDisabled={projects.length === 0}
+                newThreadShortcutLabel={newThreadShortcutLabel}
+                newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
+                showNewThreadInProjectHint={!canReuseCurrentProject}
+                searchInputRef={threadSearchInputRef}
+                searchQuery={threadSearchQuery}
+                onSearchQueryChange={changeThreadSearch}
+                onSearchFocus={() => setSearchFocused(true)}
+                onSearchKeyDown={handleThreadSearchKeyDown}
+                isSearching={isSearchingThreads}
+                searchResultCount={searchResultKeys.length}
+                activeSearchResultIndex={activeSearchResultIndex}
+                onClearSearch={clearThreadSearch}
+              />
+            ) : (
+              <div className="flex h-8 items-center px-2 text-sidebar-muted-foreground text-xs">
+                <T>Bot-managed worker threads</T>
+              </div>
+            )}
           </SidebarGroup>
         }
       >
-        <SidebarGroup className="flex-1" role="presentation">
+        {bots.view === "workers" ? (
+          <SidebarGroup className="flex-1" role="presentation">
+            <BotWorkerList
+              workers={bots.controller.shell.workers}
+              controls={bots.controller.threadControls}
+              bots={bots.controller.shell.bots}
+              query={bots.ui.workerQuery}
+              status={bots.controller.status}
+              disabled={bots.controller.disabled}
+              error={bots.controller.error}
+              scanning={bots.controller.workerScanning}
+              workerError={bots.controller.workerError}
+              busy={bots.controller.busy}
+              environmentLabels={
+                new Map(
+                  bots.machines.map((machine) => [machine.environmentId, machine.label] as const),
+                )
+              }
+              onQueryChange={bots.setWorkerQuery}
+              onRetry={() => void bots.reload()}
+              onScan={bots.rescanWorkers}
+              onTakeOver={(worker) => {
+                void useBotsStore.getState().takeOverThread(worker);
+              }}
+              onHandBack={(worker, control) => {
+                void useBotsStore.getState().handBackThread(worker, control);
+              }}
+              onOpenThread={(worker) => {
+                navigateToThread(scopeThreadRef(worker.environmentId, worker.threadId));
+              }}
+            />
+          </SidebarGroup>
+        ) : null}
+        <SidebarGroup
+          className={cn("flex-1", bots.view === "workers" && "hidden")}
+          role="presentation"
+        >
           {showRecentSearches ? (
             <>
               <ul
@@ -4284,6 +4407,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }
                             onNewThread={(projectRef) => {
                               if (isMobile) setOpenMobile(false);
+                              if (bots.selectedBotId !== null) void bots.clearSelectedBot();
                               void handleNewThread(projectRef, { group: outline.group });
                             }}
                             onEdit={(kind) => {
@@ -4519,6 +4643,75 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         </SidebarGroup>
       </SidebarContent>
       <SidebarChromeFooter isElectron={isElectron} />
+      <BotCreateDialog
+        open={bots.ui.createDialogOpen}
+        templates={bots.controller.templates}
+        machines={bots.machines}
+        submitting={botCreateSubmitting}
+        disabled={
+          bots.environmentId === null ||
+          bots.controller.disabled ||
+          bots.controller.status === "unavailable"
+        }
+        error={botCreateError}
+        onOpenChange={(open) => {
+          if (open) {
+            setBotCreateError(null);
+          } else {
+            bots.closeCreateDialog();
+          }
+        }}
+        onSubmit={async (input: BotCreateSubmitInput) => {
+          setBotCreateSubmitting(true);
+          setBotCreateError(null);
+          try {
+            const result = await useBotsStore.getState().createBot(input);
+            if (!result.ok) {
+              setBotCreateError(result.error.message);
+              return { ok: false, error: result.error.message };
+            }
+            return { ok: true };
+          } finally {
+            setBotCreateSubmitting(false);
+          }
+        }}
+      />
+      <HandToBotDialog
+        open={bots.ui.handToBotOpen}
+        bots={bots.controller.shell.bots}
+        machines={bots.machines}
+        environmentId={bots.environmentId}
+        sourceThread={bots.ui.handToBotThread}
+        sourceThreadTitle={bots.ui.handToBotThreadTitle}
+        submitting={handoffSubmitting}
+        error={handoffError}
+        onOpenChange={(open) => {
+          if (open) {
+            setHandoffError(null);
+          } else {
+            bots.closeHandToBot();
+          }
+        }}
+        onSelectEnvironment={bots.setEnvironment}
+        onCreateBot={() => {
+          bots.closeHandToBot();
+          bots.openCreateDialog();
+        }}
+        onSubmit={async (input) => {
+          setHandoffSubmitting(true);
+          setHandoffError(null);
+          try {
+            const result = await useBotsStore.getState().submitHandoff(input);
+            if (!result.ok) {
+              setHandoffError(result.error.message);
+              return { ok: false, error: result.error.message };
+            }
+            return { ok: true };
+          } finally {
+            setHandoffSubmitting(false);
+          }
+        }}
+      />
     </SidebarFolderDrop>
   );
 }

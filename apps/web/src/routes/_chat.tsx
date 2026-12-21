@@ -1,5 +1,7 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { useEffect, useRef } from "react";
 
+import { BotWorkspaceView } from "../components/bots/BotWorkspaceView";
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
@@ -8,23 +10,44 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+import { useBotsStore } from "../components/bots/useBotsController";
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
+  const selectedBotId = useBotsStore((state) => state.controller.selectedBotId);
+  const showBotWorkspace = selectedBotId !== null && !modalOpen;
+  const routeKey =
+    shownTarget === null
+      ? "none"
+      : shownTarget.kind === "server"
+        ? `${shownTarget.threadRef.environmentId}:${shownTarget.threadRef.threadId}`
+        : `draft:${shownTarget.draftId}`;
+  const previousRouteKeyRef = useRef(routeKey);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- leaving the shown thread route clears the Bot overlay in the shared UI store
+  useEffect(() => {
+    if (previousRouteKeyRef.current === routeKey) return;
+    previousRouteKeyRef.current = routeKey;
+    if (useBotsStore.getState().controller.selectedBotId !== null) {
+      void useBotsStore.getState().selectBot(null);
+    }
+  }, [routeKey]);
   return (
     <>
-      {shownTarget?.kind === "server" && !modalOpen ? (
-        <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
-      ) : null}
-      {shownTarget ? (
-        <ThreadRouteView target={shownTarget} background={modalOpen} />
-      ) : modalOpen ? (
-        <SidebarInset className="h-dvh" />
-      ) : (
-        <Outlet />
-      )}
-      {modalOpen ? <Outlet /> : null}
+      <div className={showBotWorkspace ? "hidden" : "contents"} inert={showBotWorkspace}>
+        {shownTarget?.kind === "server" && !modalOpen ? (
+          <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
+        ) : null}
+        {shownTarget ? (
+          <ThreadRouteView target={shownTarget} background={modalOpen} />
+        ) : modalOpen ? (
+          <SidebarInset className="h-dvh" />
+        ) : (
+          <Outlet />
+        )}
+        {modalOpen ? <Outlet /> : null}
+      </div>
+      {showBotWorkspace ? <BotWorkspaceView /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
     </>
   );
