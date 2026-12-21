@@ -6,6 +6,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -103,6 +104,7 @@ export interface ThreadControlStateRecord {
 }
 
 export interface QueuedCommandGuard {
+  readonly environmentId: EnvironmentId;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly botId: string;
@@ -137,7 +139,6 @@ export interface ThreadControlSendGateInput {
   readonly createdBy: OrchestrationV2Actor;
   readonly messageId: MessageId;
   readonly botControl?: ThreadControlBotOrigin | undefined;
-  readonly queued: boolean;
 }
 
 export interface ThreadControlStoreShape {
@@ -176,6 +177,7 @@ export interface ThreadControlStoreShape {
     expectedVersion: number,
   ) => Effect.Effect<ThreadControlStateRecord, ThreadControlError>;
   readonly registerBotQueuedCommand: (
+    environmentId: EnvironmentId,
     commandId: CommandId,
     threadId: ThreadId,
     botId: string,
@@ -192,8 +194,12 @@ export interface ThreadControlStoreShape {
     commandId: CommandId,
   ) => Effect.Effect<Option.Option<QueuedCommandGuard>, ThreadControlError>;
   readonly listQueuedCommandGuards: (
+    environmentId: EnvironmentId,
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<QueuedCommandGuard>, ThreadControlError>;
+  readonly cancelQueuedCommandGuard?: (
+    commandId: CommandId,
+  ) => Effect.Effect<void, ThreadControlError>;
   readonly markQueuedCommandDispatched: (
     commandId: CommandId,
   ) => Effect.Effect<Option.Option<QueuedCommandGuard>, ThreadControlError>;
@@ -217,6 +223,7 @@ interface ThreadControlRow {
 }
 
 interface QueuedCommandGuardRow {
+  readonly environment_id: string;
   readonly command_id: string;
   readonly thread_id: string;
   readonly bot_id: string;
@@ -239,6 +246,7 @@ const THREAD_CONTROL_SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS bot_queued_command_guards (
     command_id TEXT PRIMARY KEY,
+    environment_id TEXT NOT NULL DEFAULT '',
     thread_id TEXT NOT NULL,
     bot_id TEXT NOT NULL,
     binding_id TEXT NOT NULL,
@@ -246,16 +254,45 @@ const THREAD_CONTROL_SCHEMA = [
     status TEXT NOT NULL CHECK (status IN ('active', 'quarantined', 'dispatched')),
     message_id TEXT
   )`,
-  `CREATE INDEX IF NOT EXISTS bot_queued_command_guards_thread_status
-    ON bot_queued_command_guards (thread_id, status)`,
-  `CREATE INDEX IF NOT EXISTS bot_queued_command_guards_message
-    ON bot_queued_command_guards (thread_id, message_id)`,
+] as const;
+
+const THREAD_CONTROL_INDEXES = [
+  `DROP INDEX IF EXISTS bot_queued_command_guards_thread_status`,
+  `DROP INDEX IF EXISTS bot_queued_command_guards_message`,
+  `CREATE INDEX IF NOT EXISTS bot_queued_command_guards_env_thread_status
+    ON bot_queued_command_guards (environment_id, thread_id, status)`,
+  `CREATE INDEX IF NOT EXISTS bot_queued_command_guards_env_thread_message
+    ON bot_queued_command_guards (environment_id, thread_id, message_id)`,
 ] as const;
 
 export const initThreadControlSchema: Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> =
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     for (const statement of THREAD_CONTROL_SCHEMA) {
+      yield* sql.unsafe(statement);
+    }
+    const columns = yield* sql<{ readonly name: string }>`
+      PRAGMA table_info(bot_queued_command_guards)
+    `;
+    if (!columns.some((column) => column.name === "environment_id")) {
+      yield* sql.unsafe(
+        `ALTER TABLE bot_queued_command_guards ADD COLUMN environment_id TEXT NOT NULL DEFAULT ''`,
+      );
+      // A guard written before the column existed belongs to the only control row for its thread.
+      yield* sql.unsafe(`
+        UPDATE bot_queued_command_guards
+        SET environment_id = (
+          SELECT control.environment_id FROM bot_thread_control AS control
+          WHERE control.thread_id = bot_queued_command_guards.thread_id
+        )
+        WHERE environment_id = ''
+          AND 1 = (
+            SELECT COUNT(*) FROM bot_thread_control AS control
+            WHERE control.thread_id = bot_queued_command_guards.thread_id
+          )
+      `);
+    }
+    for (const statement of THREAD_CONTROL_INDEXES) {
       yield* sql.unsafe(statement);
     }
   });
@@ -298,6 +335,7 @@ const rowToControl = (row: ThreadControlRow): ThreadControlStateRecord => ({
 });
 
 const rowToGuard = (row: QueuedCommandGuardRow): QueuedCommandGuard => ({
+  environmentId: row.environment_id as EnvironmentId,
   commandId: row.command_id as CommandId,
   threadId: row.thread_id as ThreadId,
   botId: row.bot_id,
@@ -441,7 +479,9 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         yield* sql`
           UPDATE bot_queued_command_guards
           SET status = 'quarantined'
-          WHERE thread_id = ${threadId} AND status = 'active'
+          WHERE environment_id = ${environmentId}
+            AND thread_id = ${threadId}
+            AND status = 'active'
         `;
         return rowToControl(row);
       }),
@@ -567,7 +607,8 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
             yield* sql`
               UPDATE bot_queued_command_guards
               SET status = 'quarantined'
-              WHERE thread_id = ${threadId}
+              WHERE environment_id = ${environmentId}
+                AND thread_id = ${threadId}
                 AND bot_id = ${current.botId}
                 AND binding_id = ${current.bindingId}
                 AND status = 'active'
@@ -635,7 +676,8 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
           yield* sql`
             UPDATE bot_queued_command_guards
             SET status = 'quarantined'
-            WHERE thread_id = ${threadId}
+            WHERE environment_id = ${environmentId}
+              AND thread_id = ${threadId}
               AND bot_id = ${current.botId}
               AND binding_id = ${current.bindingId}
               AND status = 'active'
@@ -646,6 +688,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
   const registerBotQueuedCommand: ThreadControlStoreShape["registerBotQueuedCommand"] = (
+    environmentId,
     commandId,
     threadId,
     botId,
@@ -660,7 +703,8 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         const controlRows = yield* sql<ThreadControlRow>`
           SELECT environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
           FROM bot_thread_control
-          WHERE thread_id = ${threadId}
+          WHERE environment_id = ${environmentId}
+            AND thread_id = ${threadId}
             AND state = 'bot_managed'
             AND bot_id = ${botId}
             AND binding_id = ${bindingId}
@@ -675,7 +719,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
           });
         }
         const existingRows = yield* sql<QueuedCommandGuardRow>`
-          SELECT command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+          SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
           FROM bot_queued_command_guards
           WHERE command_id = ${commandId}
           LIMIT 1
@@ -683,6 +727,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         const existing = existingRows[0];
         if (existing !== undefined) {
           if (
+            existing.environment_id !== environmentId ||
             existing.thread_id !== threadId ||
             existing.bot_id !== botId ||
             existing.binding_id !== bindingId ||
@@ -698,11 +743,11 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         }
         const inserted = yield* sql<QueuedCommandGuardRow>`
           INSERT INTO bot_queued_command_guards (
-            command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+            command_id, environment_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
           ) VALUES (
-            ${commandId}, ${threadId}, ${botId}, ${bindingId}, ${expectedVersion}, 'active', ${messageId ?? null}
+            ${commandId}, ${environmentId}, ${threadId}, ${botId}, ${bindingId}, ${expectedVersion}, 'active', ${messageId ?? null}
           )
-          RETURNING command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+          RETURNING environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
         `;
         return rowToGuard(inserted[0]!);
       }),
@@ -721,14 +766,14 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         let guard: QueuedCommandGuardRow | undefined;
         if (actor.commandId !== undefined) {
           const guardRows = yield* sql<QueuedCommandGuardRow>`
-            SELECT command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+            SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
             FROM bot_queued_command_guards
             WHERE command_id = ${actor.commandId}
             LIMIT 1
           `;
           guard = guardRows[0];
           if (guard !== undefined) {
-            if (guard.thread_id !== threadId) {
+            if (guard.environment_id !== environmentId || guard.thread_id !== threadId) {
               return yield* new ThreadControlDispatchRejectedError({
                 threadId,
                 commandId: actor.commandId,
@@ -785,6 +830,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         }
         if (guard !== undefined) {
           if (
+            guard.environment_id !== environmentId ||
             guard.bot_id !== actor.botId ||
             guard.binding_id !== actor.bindingId ||
             guard.expected_control_version !== control.controlVersion
@@ -807,7 +853,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const rows = yield* sql<QueuedCommandGuardRow>`
-          SELECT command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+          SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
           FROM bot_queued_command_guards
           WHERE command_id = ${commandId}
           LIMIT 1
@@ -816,18 +862,37 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
-  const listQueuedCommandGuards: ThreadControlStoreShape["listQueuedCommandGuards"] = (threadId) =>
+  const listQueuedCommandGuards: ThreadControlStoreShape["listQueuedCommandGuards"] = (
+    environmentId,
+    threadId,
+  ) =>
     runTransaction(
       "listQueuedCommandGuards",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const rows = yield* sql<QueuedCommandGuardRow>`
-          SELECT command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+          SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
           FROM bot_queued_command_guards
-          WHERE thread_id = ${threadId}
+          WHERE environment_id = ${environmentId}
+            AND thread_id = ${threadId}
           ORDER BY command_id
         `;
         return rows.map(rowToGuard);
+      }),
+    ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
+
+  const cancelQueuedCommandGuard: NonNullable<
+    ThreadControlStoreShape["cancelQueuedCommandGuard"]
+  > = (commandId) =>
+    runTransaction(
+      "cancelQueuedCommandGuard",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          DELETE FROM bot_queued_command_guards
+          WHERE command_id = ${commandId}
+            AND status = 'active'
+        `;
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
@@ -842,27 +907,29 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
           UPDATE bot_queued_command_guards
           SET status = CASE WHEN status = 'active' THEN 'dispatched' ELSE status END
           WHERE command_id = ${commandId}
-          RETURNING command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+          RETURNING environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
         `;
         return Option.fromUndefinedOr(rows[0] === undefined ? undefined : rowToGuard(rows[0]));
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
   const canStartQueuedRun: ThreadControlStoreShape["canStartQueuedRun"] = (input) =>
-    runTransaction(
-      "canStartQueuedRun",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const control = yield* loadControl(sql, input.environmentId, input.threadId);
-        const guardRows = yield* sql<QueuedCommandGuardRow>`
-          SELECT command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
-          FROM bot_queued_command_guards
-          WHERE thread_id = ${input.threadId}
-            AND (message_id = ${input.messageId} OR command_id = ${input.messageId})
-          LIMIT 1
-        `;
-        const guard = guardRows[0];
-        if (guard !== undefined) {
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const control = yield* loadControl(sql, input.environmentId, input.threadId);
+          const guardRows = yield* sql<QueuedCommandGuardRow>`
+            SELECT environment_id, command_id, thread_id, bot_id, binding_id,
+              expected_control_version, status, message_id
+            FROM bot_queued_command_guards
+            WHERE environment_id = ${input.environmentId}
+              AND thread_id = ${input.threadId}
+              AND (message_id = ${input.messageId} OR command_id = ${input.messageId})
+            LIMIT 1
+          `;
+          const guard = guardRows[0];
+          if (guard === undefined) return true;
           return (
             guard.status === "active" &&
             control.state === "bot_managed" &&
@@ -870,12 +937,16 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
             guard.binding_id === control.bindingId &&
             guard.expected_control_version === control.controlVersion
           );
-        }
-        if (control.state === "user_owned") return true;
-        if (input.createdBy === "user") return true;
-        return input.createdBy === "system";
-      }),
-    ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
+        }),
+      )
+      .pipe(
+        Effect.catchTags({ BotDatabaseDisabledError: () => Effect.succeed(true) }),
+        Effect.mapError((cause) =>
+          isThreadControlDomainError(cause)
+            ? cause
+            : new ThreadControlStorageError({ operation: "canStartQueuedRun", cause }),
+        ),
+      );
 
   return ThreadControlStore.of({
     getState,
@@ -888,6 +959,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
     verifyDispatchAllowed,
     getQueuedCommandGuard,
     listQueuedCommandGuards,
+    cancelQueuedCommandGuard,
     markQueuedCommandDispatched,
     canStartQueuedRun,
   });
@@ -912,7 +984,6 @@ export interface ThreadControlGuardShape {
   readonly gateSend: <A, E, R>(
     input: ThreadControlSendGateInput,
     dispatch: Effect.Effect<A, E, R>,
-    withLock: <X, EX, RX>(effect: Effect.Effect<X, EX, RX>) => Effect.Effect<X, EX, RX>,
   ) => Effect.Effect<A, E | ThreadControlError, R>;
   readonly canStartQueuedRun: (input: {
     readonly threadId: ThreadId;
@@ -927,35 +998,36 @@ export class ThreadControlGuard extends Context.Service<
   ThreadControlGuardShape
 >()("t3/bots/control/ThreadControlStore/ThreadControlGuard") {}
 
-export const makeThreadControlGuard = (options: {
+export const makeThreadControlGuard = Effect.fn("ThreadControlGuard.make")(function* (options: {
   readonly store: ThreadControlStoreShape;
   readonly environmentId: EnvironmentId;
-}): ThreadControlGuardShape => {
+}) {
+  // Control checks serialize on their own keyed lock: a send's dispatch must never run inside it,
+  // because the Orchestrator takes the thread's own non-reentrant lock for that same dispatch.
+  const controlLock = yield* KeyedLock.make<string>();
+  const lockKey = (threadId: ThreadId) => `${options.environmentId}:${threadId}`;
+
   const gateSend: ThreadControlGuardShape["gateSend"] = Effect.fn("ThreadControlGuard.gateSend")(
     function* <A, E, R>(
       input: ThreadControlSendGateInput,
       dispatch: Effect.Effect<A, E, R>,
-      withLock: <X, EX, RX>(effect: Effect.Effect<X, EX, RX>) => Effect.Effect<X, EX, RX>,
     ): Effect.fn.Return<A, E | ThreadControlError, R> {
-      const current = yield* options.store.getState(options.environmentId, input.threadId);
-      if (input.botControl === undefined && current.state === "user_owned") {
-        return yield* dispatch;
-      }
-      const gated = Effect.gen(function* () {
-        if (input.botControl === undefined) {
-          if (input.createdBy === "user") {
-            yield* options.store.takeOverByUser(options.environmentId, input.threadId);
-          } else {
-            const latest = yield* options.store.getState(options.environmentId, input.threadId);
-            if (latest.state !== "user_owned") {
-              return yield* new ThreadControlDispatchRejectedError({
-                threadId: input.threadId,
-                commandId: input.commandId,
-                reason: `The thread is ${latest.state} and the send carries no bot control origin.`,
-              });
+      const botGuardRegistered = yield* controlLock.withLock(
+        lockKey(input.threadId),
+        Effect.gen(function* () {
+          const current = yield* options.store.getState(options.environmentId, input.threadId);
+          if (input.botControl === undefined) {
+            if (current.state === "user_owned") return false;
+            if (input.createdBy === "user") {
+              yield* options.store.takeOverByUser(options.environmentId, input.threadId);
+              return false;
             }
+            return yield* new ThreadControlDispatchRejectedError({
+              threadId: input.threadId,
+              commandId: input.commandId,
+              reason: `The thread is ${current.state} and the send carries no bot control origin.`,
+            });
           }
-        } else {
           yield* options.store.verifyDispatchAllowed(
             {
               kind: "bot",
@@ -967,20 +1039,26 @@ export const makeThreadControlGuard = (options: {
             options.environmentId,
             input.threadId,
           );
-          if (input.queued) {
-            yield* options.store.registerBotQueuedCommand(
-              input.commandId,
-              input.threadId,
-              input.botControl.botId,
-              input.botControl.bindingId,
-              input.botControl.expectedControlVersion,
-              input.messageId,
-            );
-          }
-        }
-        return yield* dispatch;
-      });
-      return yield* withLock(gated);
+          // A bot send can queue in the Orchestrator even when it asks to start now (mode "auto", or
+          // a race with a starting run), so every bot send registers its guard. A dispatch that
+          // fails drops it again, and a takeover quarantines it before that can happen.
+          yield* options.store.registerBotQueuedCommand(
+            options.environmentId,
+            input.commandId,
+            input.threadId,
+            input.botControl.botId,
+            input.botControl.bindingId,
+            input.botControl.expectedControlVersion,
+            input.messageId,
+          );
+          return true;
+        }),
+      );
+      const cancelGuard = options.store.cancelQueuedCommandGuard;
+      if (!botGuardRegistered || cancelGuard === undefined) return yield* dispatch;
+      return yield* dispatch.pipe(
+        Effect.onError(() => cancelGuard(input.commandId).pipe(Effect.ignore)),
+      );
     },
   );
   return {
@@ -993,13 +1071,13 @@ export const makeThreadControlGuard = (options: {
         messageId: input.messageId,
         createdBy: input.createdBy,
       }),
-  };
-};
+  } satisfies ThreadControlGuardShape;
+});
 
 export const layerThreadControlGuard = (
   environmentId: EnvironmentId,
 ): Layer.Layer<ThreadControlGuard, never, ThreadControlStore> =>
   Layer.effect(
     ThreadControlGuard,
-    Effect.map(ThreadControlStore, (store) => makeThreadControlGuard({ store, environmentId })),
+    Effect.flatMap(ThreadControlStore, (store) => makeThreadControlGuard({ store, environmentId })),
   );

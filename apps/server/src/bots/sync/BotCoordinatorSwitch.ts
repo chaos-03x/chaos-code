@@ -585,6 +585,26 @@ const assertAuthorizedWithSql = (
     }),
   );
 
+const syncBotActiveEpoch = (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  activeEpoch: number,
+  nowIso: string,
+): Effect.Effect<void, SqlError.SqlError> =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bots"})
+  `.pipe(
+    Effect.flatMap((columns) => {
+      if (!columns.some((column) => column.name === "active_epoch")) return Effect.void;
+      return sql`
+        UPDATE bots
+        SET active_epoch = ${activeEpoch},
+          updated_at = ${nowIso}
+        WHERE bot_id = ${botId}
+      `.pipe(Effect.asVoid);
+    }),
+  );
+
 const runRegisterCoordinator = Effect.fn("BotCoordinatorSwitch.runRegisterCoordinator")(function* (
   sql: SqlClient.SqlClient,
   botId: string,
@@ -608,6 +628,8 @@ const runRegisterCoordinator = Effect.fn("BotCoordinatorSwitch.runRegisterCoordi
           state.activeEpoch === initialEpoch &&
           state.status === "active"
         ) {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* syncBotActiveEpoch(sql, botId, initialEpoch, nowIso);
           return state;
         }
         return yield* new BotSwitchConflictError({
@@ -623,6 +645,7 @@ const runRegisterCoordinator = Effect.fn("BotCoordinatorSwitch.runRegisterCoordi
           )
           VALUES (${botId}, ${machineId}, ${initialEpoch}, 'active', NULL, ${nowIso})
         `;
+      yield* syncBotActiveEpoch(sql, botId, initialEpoch, nowIso);
       return {
         botId,
         activeMachineId: machineId,
@@ -841,6 +864,7 @@ const runCommitSwitch = (
           updated_at = ${nowIso}
         WHERE bot_id = ${botId}
       `;
+      yield* syncBotActiveEpoch(sql, botId, newEpoch, nowIso);
       const updatedRows = yield* sql<SwitchRow>`
         UPDATE bot_switch_log
         SET new_epoch = ${newEpoch},

@@ -1106,10 +1106,8 @@ const make = Effect.gen(function* () {
               createdBy: input.createdBy,
               messageId: input.messageId,
               botControl: input.botControl,
-              queued: dispatchMode.type === "queue_after_active",
             },
             rawDispatch,
-            (effect) => threadDispatch.withLock(input.threadId, effect),
           )
           .pipe(
             Effect.mapError((cause) =>

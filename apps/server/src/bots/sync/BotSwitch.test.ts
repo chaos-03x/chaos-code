@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as Coordinator from "./BotCoordinatorSwitch.ts";
@@ -100,6 +101,12 @@ const withFreshHome = <A, E>(
     const home = yield* Home.BotHomeSnapshot;
     return yield* use(home);
   }).pipe(Effect.provide(freshHomeLayer(env)));
+
+const runSql = <A, E>(
+  filename: string,
+  use: Effect.Effect<A, E, SqlClient.SqlClient>,
+): Effect.Effect<A, E | SqlError.SqlError> =>
+  use.pipe(Effect.provide(Layer.fresh(NodeSqliteClient.layer({ filename }))));
 
 const serverDir = NodePath.resolve(NodePath.dirname(new URL(import.meta.url).pathname), "../../..");
 
@@ -662,6 +669,114 @@ it.effect("baseVersion precondition prevents silent overwrite on H", () =>
         freshHome.readFile("bot-1", "MEMORY.md"),
       );
       assert.equal(Option.getOrThrow(fresh).content, "remember v2\n");
+    }),
+  ),
+);
+
+it.effect("syncFile stores committed memory in the snapshot without a baseVersion", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* Home.BotHomeSnapshot;
+
+      // No coordinator state exists for this bot: sync follows `bot_home_files`, not an epoch.
+      const first = yield* home.syncFile("bot-1", "memory.md", "# Committed elsewhere\n");
+      assert.equal(first.version, 1);
+      assert.equal(
+        first.sha256,
+        Home.sha256Hex(new TextEncoder().encode("# Committed elsewhere\n")),
+      );
+
+      const repeat = yield* home.syncFile("bot-1", "memory.md", "# Committed elsewhere\n");
+      assert.equal(repeat.version, 1);
+
+      const updated = yield* home.syncFile("bot-1", "memory.md", "# Updated elsewhere\n");
+      assert.equal(updated.version, 2);
+
+      const invalidPath = tagged(
+        yield* home.syncFile("bot-1", "../escape.md", "nope").pipe(Effect.flip),
+        "BotHomeInvalidPathError",
+      );
+      assert.equal(invalidPath._tag, "BotHomeInvalidPathError");
+
+      const manifest = yield* home.exportSnapshotManifest("bot-1");
+      assert.equal(manifest.version, 2);
+      assert.deepStrictEqual(
+        manifest.files.map((file) => file.path),
+        ["memory.md"],
+      );
+
+      const materialized = yield* Home.materializeReadOnlySnapshot(
+        path.join(env.root, "snapshot-synced"),
+        manifest,
+        home.fetchBlob,
+      );
+      assert.equal(
+        new TextDecoder().decode(
+          yield* fs.readFile(path.join(materialized.currentPath, "memory.md")),
+        ),
+        "# Updated elsewhere\n",
+      );
+    }),
+  ),
+);
+
+it.effect("commitSwitch atomically bumps bots.active_epoch to the new coordinator epoch", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TABLE bots (
+              bot_id TEXT PRIMARY KEY,
+              active_epoch INTEGER NOT NULL DEFAULT 1,
+              updated_at TEXT NOT NULL
+            )
+          `;
+          yield* sql`
+            INSERT INTO bots (bot_id, active_epoch, updated_at)
+            VALUES ('bot-1', 0, '1999-01-01T00:00:00.000Z')
+          `;
+        }),
+      );
+
+      const registered = yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      assert.equal(registered.activeEpoch, 1);
+      const registeredRows = yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ readonly active_epoch: number }>`
+            SELECT active_epoch FROM bots WHERE bot_id = 'bot-1'
+          `;
+        }),
+      );
+      assert.equal(Number(registeredRows[0]?.active_epoch), 1);
+
+      const initiated = yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+        switchId: "switch-epoch-sync",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      assert.equal(initiated.status, "initiated");
+      const committed = yield* coordinator.commitSwitch("bot-1", "switch-epoch-sync", "machine-B");
+      assert.equal(committed.newEpoch, 2);
+      const committedRows = yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ readonly active_epoch: number; readonly updated_at: string }>`
+            SELECT active_epoch, updated_at FROM bots WHERE bot_id = 'bot-1'
+          `;
+        }),
+      );
+      assert.equal(Number(committedRows[0]?.active_epoch), 2);
+      assert.notEqual(committedRows[0]?.updated_at, "1999-01-01T00:00:00.000Z");
     }),
   ),
 );

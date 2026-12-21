@@ -629,18 +629,32 @@ it.effect(
     ),
 );
 
-it.effect("rejects stale bot epochs on single and batch claims", () =>
+it.effect("freezes stale-epoch rows in batch claims while claiming current-epoch actions", () =>
   runTest((filename) =>
     Effect.gen(function* () {
       yield* initDb(filename);
-      const first = makeAction({ actionId: "action-epoch-1", idempotencyKey: "key-epoch-1" });
-      const second = makeAction({ actionId: "action-epoch-2", idempotencyKey: "key-epoch-2" });
+      const stale = makeAction({
+        actionId: "action-epoch-stale",
+        idempotencyKey: "key-epoch-stale",
+        botEpoch: 1,
+      });
+      const currentOne = makeAction({
+        actionId: "action-epoch-current-1",
+        idempotencyKey: "key-epoch-current-1",
+        botEpoch: 2,
+      });
+      const currentTwo = makeAction({
+        actionId: "action-epoch-current-2",
+        idempotencyKey: "key-epoch-current-2",
+        botEpoch: 2,
+      });
       yield* withOutbox(
         filename,
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
-          yield* outbox.enqueueWithBusinessEffect(first, insertBusiness("item-1"));
-          yield* outbox.enqueueWithBusinessEffect(second, insertBusiness("item-2"));
+          yield* outbox.enqueueWithBusinessEffect(stale, insertBusiness("item-1"));
+          yield* outbox.enqueueWithBusinessEffect(currentOne, insertBusiness("item-2"));
+          yield* outbox.enqueueWithBusinessEffect(currentTwo, insertBusiness("item-3"));
         }),
       );
 
@@ -648,34 +662,197 @@ it.effect("rejects stale bot epochs on single and batch claims", () =>
         filename,
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
-          return yield* Effect.flip(outbox.claimPending(first.actionId, 2));
+          return yield* Effect.flip(outbox.claimPending(stale.actionId, 2));
         }),
       );
       assert.equal(staleSingle._tag, "BotOutboxEpochRejectedError");
-
-      const staleBatch = yield* withOutbox(
-        filename,
-        Effect.gen(function* () {
-          const outbox = yield* Outbox.BotActionOutbox;
-          return yield* Effect.flip(outbox.claimPending({ botId: "bot-1" }, 2));
-        }),
-      );
-      assert.equal(staleBatch._tag, "BotOutboxEpochRejectedError");
-      assert.equal((yield* getAction(filename, first.actionId)).status, "pending");
-      assert.equal((yield* getAction(filename, second.actionId)).status, "pending");
+      assert.equal((yield* getAction(filename, stale.actionId)).status, "pending");
 
       const claimed = yield* withOutbox(
         filename,
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
-          return yield* outbox.claimPending({ botId: "bot-1" }, 1);
+          return yield* outbox.claimPending({ botId: "bot-1", limit: 2 }, 2);
         }),
       );
-      assert.lengthOf(claimed, 2);
       assert.deepEqual(
-        claimed.map((item) => item.status),
-        ["claimed", "claimed"],
+        claimed.map((item) => [item.actionId, item.status]),
+        [
+          [currentOne.actionId, "claimed"],
+          [currentTwo.actionId, "claimed"],
+        ],
       );
+      const staleRow = yield* getAction(filename, stale.actionId);
+      assert.equal(staleRow.status, "frozen_unknown");
+      assert.match(staleRow.lastError ?? "", /Stale coordinator epoch 1 < active epoch 2/);
+      assert.equal((yield* getAction(filename, currentOne.actionId)).status, "claimed");
+      assert.equal((yield* getAction(filename, currentTwo.actionId)).status, "claimed");
+    }),
+  ),
+);
+
+it.effect("filters batch claims by targetEnvironmentId", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const envA = makeAction({
+        actionId: "action-env-a",
+        idempotencyKey: "key-env-a",
+        targetEnvironmentId: "env-A",
+      });
+      const envB = makeAction({
+        actionId: "action-env-b",
+        idempotencyKey: "key-env-b",
+        targetEnvironmentId: "env-B",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(envA, insertBusiness("item-a"));
+          yield* outbox.enqueueWithBusinessEffect(envB, insertBusiness("item-b"));
+        }),
+      );
+
+      const mismatch = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* Effect.flip(
+            outbox.claimPending({ actionId: envA.actionId, targetEnvironmentId: "env-B" }, 1),
+          );
+        }),
+      );
+      assert.equal(mismatch._tag, "BotOutboxEnvironmentMismatchError");
+      assert.equal((yield* getAction(filename, envA.actionId)).status, "pending");
+
+      const claimedB = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* outbox.claimPending({ botId: "bot-1", targetEnvironmentId: "env-B" }, 1);
+        }),
+      );
+      assert.deepEqual(
+        claimedB.map((item) => [item.actionId, item.targetEnvironmentId, item.status]),
+        [[envB.actionId, "env-B", "claimed"]],
+      );
+      assert.equal((yield* getAction(filename, envA.actionId)).status, "pending");
+
+      const claimedA = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* outbox.claimPending({ botId: "bot-1", targetEnvironmentId: "env-A" }, 1);
+        }),
+      );
+      assert.deepEqual(
+        claimedA.map((item) => [item.actionId, item.targetEnvironmentId, item.status]),
+        [[envA.actionId, "env-A", "claimed"]],
+      );
+    }),
+  ),
+);
+
+it.effect("refuses to clobber a concurrent claim during receipt reconciliation", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const action = makeAction({
+        actionId: "action-reconcile-race",
+        idempotencyKey: "key-reconcile-race",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
+        }),
+      );
+
+      const concurrent = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* Effect.flip(
+            outbox.reconcileWithTargetReceipt(action.actionId, "env-A", (current) =>
+              Effect.gen(function* () {
+                const claimed = yield* outbox.claimPending(current.actionId, 1);
+                assert.equal(claimed[0]?.status, "claimed");
+                return { state: "absent_confirmed" as const, replaySafe: true };
+              }),
+            ),
+          );
+        }),
+      );
+      assert.equal(concurrent._tag, "BotOutboxConflictError");
+      if (concurrent._tag === "BotOutboxConflictError") {
+        assert.match(concurrent.reason, /status changed concurrently from pending to claimed/);
+      }
+      assert.equal((yield* getAction(filename, action.actionId)).status, "claimed");
+    }),
+  ),
+);
+
+it.effect("cancel refuses accepted and dispatched_unknown actions without mutating them", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const acceptedAction = makeAction({
+        actionId: "action-cancel-accepted",
+        idempotencyKey: "key-cancel-accepted",
+      });
+      const unknownAction = makeAction({
+        actionId: "action-cancel-unknown",
+        idempotencyKey: "key-cancel-unknown",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          for (const action of [acceptedAction, unknownAction]) {
+            yield* outbox.enqueueWithBusinessEffect(action, insertBusiness(action.actionId));
+            yield* outbox.claimPending(action.actionId, 1);
+            yield* outbox.markDispatchedUnknown(action.actionId);
+          }
+          yield* outbox.reconcileWithTargetReceipt(acceptedAction.actionId, "env-A", () =>
+            Effect.succeed({
+              state: "found" as const,
+              receipt: {
+                commandId: acceptedAction.actionId,
+                commandType: acceptedAction.commandType,
+                targetThreadId: acceptedAction.targetThreadId ?? "",
+                receiptSequence: 21,
+              },
+            }),
+          );
+        }),
+      );
+
+      const acceptedCancel = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* Effect.flip(outbox.cancel(acceptedAction.actionId, "late cancel"));
+        }),
+      );
+      assert.equal(acceptedCancel._tag, "BotOutboxIllegalTransitionError");
+      const unknownCancel = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* Effect.flip(outbox.cancel(unknownAction.actionId, "late cancel"));
+        }),
+      );
+      assert.equal(unknownCancel._tag, "BotOutboxIllegalTransitionError");
+
+      const acceptedRow = yield* getAction(filename, acceptedAction.actionId);
+      assert.equal(acceptedRow.status, "accepted");
+      assert.equal(acceptedRow.receiptSequence, 21);
+      assert.equal(acceptedRow.lastError, null);
+      const unknownRow = yield* getAction(filename, unknownAction.actionId);
+      assert.equal(unknownRow.status, "dispatched_unknown");
+      assert.equal(unknownRow.lastError, null);
     }),
   ),
 );

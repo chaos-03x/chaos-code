@@ -127,32 +127,29 @@ export const computeManifestDigest = (
   manifest: Omit<BotHomeSnapshotManifest, "manifestDigest">,
 ): string => sha256Hex(new TextEncoder().encode(canonicalManifestPayload(manifest)));
 
+/**
+ * Bot Home paths come from models and owners, so every write and every manifest entry is
+ * checked here: a normalized relative path whose segments are ordinary file names. Traversal,
+ * absolute paths, backslashes, NUL bytes and dotfiles (`.env`, `.ssh`) are refused, so a
+ * snapshot can never place a file outside the directory it materializes into.
+ */
 export const validateBotHomePath = (
   filePath: string,
 ): Effect.Effect<void, BotHomeInvalidPathError> => {
-  if (
-    filePath.length === 0 ||
-    filePath.startsWith("/") ||
-    filePath.includes("\\") ||
-    filePath.includes("\0") ||
-    filePath.split("/").some((part) => part === "" || part === "." || part === "..")
-  ) {
-    return Effect.fail(
-      new BotHomeInvalidPathError({ path: filePath, reason: "must be a normalized relative path" }),
-    );
+  const reject = (reason: string) =>
+    Effect.fail(new BotHomeInvalidPathError({ path: filePath, reason }));
+  if (filePath.length === 0 || filePath.length > 1024) {
+    return reject("must be a non-empty relative path under 1024 characters");
   }
-  const allowed =
-    filePath === "SOUL.md" ||
-    filePath === "MEMORY.md" ||
-    /^memory\/[^/]+\.md$/.test(filePath) ||
-    /^skills\/.+$/.test(filePath);
-  if (!allowed) {
-    return Effect.fail(
-      new BotHomeInvalidPathError({
-        path: filePath,
-        reason: "only SOUL.md, MEMORY.md, memory/*.md and skills/* are writable",
-      }),
-    );
+  if (filePath.startsWith("/") || filePath.includes("\\") || filePath.includes("\0")) {
+    return reject("must be a normalized relative path");
+  }
+  const segments = filePath.split("/");
+  if (segments.some((part) => part === "" || part === "." || part === "..")) {
+    return reject("must be a normalized relative path");
+  }
+  if (segments.some((part) => part.startsWith("."))) {
+    return reject("must not contain hidden files or directories");
   }
   return Effect.void;
 };
@@ -195,6 +192,22 @@ export interface BotHomeSnapshotShape {
     | BotHomeDigestMismatchError
     | BotHomeInvalidPathError
     | BotEpochStaleError
+    | SqlError.SqlError
+    | PlatformError.PlatformError
+  >;
+  /**
+   * Stores content that was already committed to the authoritative `bot_home_files` table,
+   * without a baseVersion or coordinator epoch precondition, so snapshot exports include it.
+   * Re-syncing identical content is a no-op.
+   */
+  readonly syncFile: (
+    botId: string,
+    path: string,
+    content: string | Uint8Array,
+  ) => Effect.Effect<
+    CommitBotHomeFileResult,
+    | BotHomeDigestMismatchError
+    | BotHomeInvalidPathError
     | SqlError.SqlError
     | PlatformError.PlatformError
   >;
@@ -354,6 +367,82 @@ const runCommitFile = Effect.fn("BotHomeSnapshot.runCommitFile")(function* (
             bytes = excluded.bytes,
             updated_at = excluded.updated_at
         `;
+      return {
+        botId,
+        path: filePath,
+        sha256,
+        bytes: bytes.byteLength,
+        revision,
+        version: revision,
+      } satisfies CommitBotHomeFileResult;
+    }),
+  );
+});
+
+const runSyncFile = Effect.fn("BotHomeSnapshot.runSyncFile")(function* (
+  sql: SqlClient.SqlClient,
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  blobDir: string,
+  botId: string,
+  filePath: string,
+  content: string | Uint8Array,
+) {
+  yield* validateBotHomePath(filePath);
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  const sha256 = sha256Hex(bytes);
+  yield* writeBlobAtomic(fs, path, blobDir, botId, sha256, bytes);
+
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const existingRows = yield* sql<SnapshotFileRow>`
+        SELECT bot_id, path, revision, sha256, bytes, updated_at
+        FROM bot_home_snapshot_files
+        WHERE bot_id = ${botId} AND path = ${filePath}
+        LIMIT 1
+      `;
+      const existing = existingRows[0];
+      const stateRows = yield* sql<SnapshotStateRow>`
+        SELECT bot_id, version, updated_at
+        FROM bot_home_snapshot_state
+        WHERE bot_id = ${botId}
+        LIMIT 1
+      `;
+      const currentVersion = Number(stateRows[0]?.version ?? 0);
+      if (
+        existing !== undefined &&
+        existing.sha256 === sha256 &&
+        Number(existing.bytes) === bytes.byteLength
+      ) {
+        return {
+          botId,
+          path: filePath,
+          sha256,
+          bytes: bytes.byteLength,
+          revision: Number(existing.revision),
+          version: currentVersion,
+        } satisfies CommitBotHomeFileResult;
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const revision = currentVersion + 1;
+      yield* sql`
+        INSERT INTO bot_home_snapshot_state (bot_id, version, updated_at)
+        VALUES (${botId}, ${revision}, ${nowIso})
+        ON CONFLICT(bot_id) DO UPDATE SET
+          version = excluded.version,
+          updated_at = excluded.updated_at
+      `;
+      yield* sql`
+        INSERT INTO bot_home_snapshot_files (
+          bot_id, path, revision, sha256, bytes, updated_at
+        )
+        VALUES (${botId}, ${filePath}, ${revision}, ${sha256}, ${bytes.byteLength}, ${nowIso})
+        ON CONFLICT(bot_id, path) DO UPDATE SET
+          revision = excluded.revision,
+          sha256 = excluded.sha256,
+          bytes = excluded.bytes,
+          updated_at = excluded.updated_at
+      `;
       return {
         botId,
         path: filePath,
@@ -659,6 +748,10 @@ export const layer = (
             content: string | Uint8Array,
             options: CommitBotHomeFileOptions,
           ) => runCommitFile(sql, fs, path, root, botId, filePath, content, options),
+        ),
+        syncFile: Effect.fn("BotHomeSnapshot.syncFile")(
+          (botId: string, filePath: string, content: string | Uint8Array) =>
+            runSyncFile(sql, fs, path, root, botId, filePath, content),
         ),
         readFile: Effect.fn("BotHomeSnapshot.readFile")((botId: string, filePath: string) =>
           runReadFile(sql, fs, path, root, botId, filePath),

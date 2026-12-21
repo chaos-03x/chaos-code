@@ -424,6 +424,15 @@ export class OrchestratorSteerBlockedByQuestionError extends Schema.TaggedError<
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
+/** The thread-control failure under a dispatch error, when a queued start could not read control. */
+function threadControlStorageCause(
+  error: unknown,
+): ThreadControlStore.ThreadControlError | undefined {
+  if (ThreadControlStore.isThreadControlError(error)) return error;
+  if (!isOrchestratorDispatchError(error)) return undefined;
+  return ThreadControlStore.isThreadControlError(error.cause) ? error.cause : undefined;
+}
+
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
 function runtimePolicyCeilingCause(error: unknown) {
   let current = error;
@@ -3155,7 +3164,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             messageId: queuedRun.userMessageId,
             createdBy: queuedMessage.createdBy,
           })
-          .pipe(Effect.orElseSucceed(() => false)))
+          .pipe(
+            // A control read that fails must fail the start pass, never hold every thread's queue.
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId,
+                  commandType: "message.dispatch",
+                  cause,
+                }),
+            ),
+          ))
       ) {
         yield* writeSystemEvents([
           {
@@ -3953,7 +3972,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, threadId, options?) =>
       effect.pipe(
-        Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
+        // A control read that failed says nothing about the run: keep it queued and unheld, and let
+        // the caller retry, instead of failing the user's message on a busy bots.sqlite.
+        Effect.catchIf(
+          (cause) => threadControlStorageCause(cause) === undefined,
+          (cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId),
+        ),
       ),
   );
 

@@ -482,6 +482,7 @@ describe("BotHandoffService", () => {
             });
             const commandId = CommandId.make("command-bot-queued");
             const guard = yield* control.registerBotQueuedCommand(
+              workerEnvironment,
               commandId,
               workerThread,
               bot.botId,

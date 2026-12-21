@@ -30,6 +30,8 @@ const TERMINAL_STATUSES: ReadonlySet<BotOutboxActionStatus> = new Set([
   "rejected",
 ]);
 
+const CANCELLABLE_STATUSES: ReadonlySet<BotOutboxActionStatus> = new Set(["pending", "claimed"]);
+
 export const OUTBOX_MIGRATION_SQL = `
 CREATE TABLE IF NOT EXISTS bot_outbox_actions (
   action_id TEXT PRIMARY KEY,
@@ -199,11 +201,13 @@ export type ClaimPendingSelector =
   | {
       readonly actionId: string;
       readonly botId?: undefined;
+      readonly targetEnvironmentId?: string | undefined;
       readonly limit?: number | undefined;
     }
   | {
       readonly botId: string;
       readonly actionId?: undefined;
+      readonly targetEnvironmentId?: string | undefined;
       readonly limit?: number | undefined;
     };
 
@@ -334,7 +338,8 @@ const writeTransition = (
   receiptSequence: number | null,
   lastError: string | null,
   nowIso: string,
-): Effect.Effect<BotOutboxAction, BotOutboxNotFoundError | SqlError> =>
+  expectedStatus?: BotOutboxActionStatus,
+): Effect.Effect<BotOutboxAction, BotOutboxNotFoundError | BotOutboxConflictError | SqlError> =>
   sql<OutboxRow>`
     UPDATE bot_outbox_actions
     SET
@@ -343,13 +348,26 @@ const writeTransition = (
       last_error = ${lastError},
       updated_at = ${nowIso}
     WHERE action_id = ${actionId}
+      ${expectedStatus === undefined ? sql`` : sql`AND status = ${expectedStatus}`}
     RETURNING *
   `.pipe(
     Effect.flatMap((rows) => {
       const row = rows[0];
-      return row === undefined
-        ? Effect.fail(new BotOutboxNotFoundError({ actionId }))
-        : Effect.succeed(rowToAction(row));
+      if (row !== undefined) return Effect.succeed(rowToAction(row));
+      if (expectedStatus === undefined) {
+        return Effect.fail(new BotOutboxNotFoundError({ actionId }));
+      }
+      return Effect.gen(function* () {
+        const currentRow = yield* getRow(sql, actionId);
+        if (Option.isNone(currentRow)) {
+          return yield* new BotOutboxNotFoundError({ actionId });
+        }
+        return yield* new BotOutboxConflictError({
+          actionId,
+          idempotencyKey: currentRow.value.idempotency_key ?? "",
+          reason: `status changed concurrently from ${expectedStatus} to ${currentRow.value.status}`,
+        });
+      });
     }),
   );
 
@@ -529,6 +547,8 @@ export const claimPending = (
       const sql = yield* SqlClient.SqlClient;
       const actionId = typeof selector === "string" ? selector : selector.actionId;
       const botId = typeof selector === "string" ? undefined : selector.botId;
+      const targetEnvironmentId =
+        typeof selector === "string" ? undefined : selector.targetEnvironmentId;
       const limit = typeof selector === "string" ? undefined : selector.limit;
       const nowIso = DateTime.formatIso(yield* DateTime.now);
 
@@ -536,6 +556,16 @@ export const claimPending = (
         Effect.gen(function* () {
           if (actionId !== undefined) {
             const row = yield* requireRow(sql, actionId);
+            if (
+              targetEnvironmentId !== undefined &&
+              row.target_environment_id !== targetEnvironmentId
+            ) {
+              return yield* new BotOutboxEnvironmentMismatchError({
+                actionId: row.action_id,
+                expectedEnvironmentId: row.target_environment_id,
+                actualEnvironmentId: targetEnvironmentId,
+              });
+            }
             if (row.status !== "pending") {
               return yield* illegalTransition(row.action_id, asStatus(row.status), "claimPending");
             }
@@ -569,24 +599,31 @@ export const claimPending = (
             FROM bot_outbox_actions
             WHERE bot_id = ${botId}
               AND status = 'pending'
+              ${targetEnvironmentId === undefined ? sql`` : sql`AND target_environment_id = ${targetEnvironmentId}`}
             ORDER BY created_at ASC, action_id ASC
           `;
           if (candidates.length === 0) return [];
-          const stale = candidates.find((row) => row.bot_epoch !== activeEpochForBot);
-          if (stale !== undefined) {
-            return yield* epochRejected(
-              stale.action_id,
-              stale.bot_id,
-              activeEpochForBot,
-              stale.bot_epoch,
-            );
-          }
           const count =
-            limit === undefined
-              ? candidates.length
-              : Math.max(0, Math.min(candidates.length, Math.trunc(limit)));
+            limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.trunc(limit));
           const claimed: BotOutboxAction[] = [];
-          for (const candidate of candidates.slice(0, count)) {
+          for (const candidate of candidates) {
+            if (candidate.bot_epoch !== activeEpochForBot) {
+              const staleReason =
+                candidate.bot_epoch < activeEpochForBot
+                  ? `Stale coordinator epoch ${candidate.bot_epoch} < active epoch ${activeEpochForBot}`
+                  : `Bot epoch ${candidate.bot_epoch} does not match active epoch ${activeEpochForBot}`;
+              yield* writeTransition(
+                sql,
+                candidate.action_id,
+                "frozen_unknown",
+                candidate.receipt_sequence,
+                staleReason,
+                nowIso,
+                "pending",
+              );
+              continue;
+            }
+            if (claimed.length >= count) continue;
             const updatedRows = yield* sql<OutboxRow>`
               UPDATE bot_outbox_actions
               SET status = 'claimed', updated_at = ${nowIso}
@@ -633,6 +670,7 @@ export const markDispatchedUnknown = (
             row.receipt_sequence,
             null,
             nowIso,
+            "claimed",
           );
         }),
       );
@@ -682,6 +720,13 @@ export const reconcileWithTargetReceipt = <E, R>(
           if (TERMINAL_STATUSES.has(current.status)) {
             return yield* illegalTransition(actionId, current.status, "reconcileWithTargetReceipt");
           }
+          if (current.status !== initial.status) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: current.idempotencyKey,
+              reason: `status changed concurrently from ${initial.status} to ${current.status} during receipt reconciliation`,
+            });
+          }
 
           const nowIso = DateTime.formatIso(yield* DateTime.now);
 
@@ -709,6 +754,7 @@ export const reconcileWithTargetReceipt = <E, R>(
                 current.receiptSequence,
                 diagnostic,
                 nowIso,
+                initial.status,
               );
             }
             const receiptStatus = receipt.status ?? "accepted";
@@ -720,6 +766,7 @@ export const reconcileWithTargetReceipt = <E, R>(
                 receipt.receiptSequence,
                 receipt.error ?? "Target rejected the command",
                 nowIso,
+                initial.status,
               );
             }
             if (
@@ -735,13 +782,22 @@ export const reconcileWithTargetReceipt = <E, R>(
               receipt.receiptSequence,
               null,
               nowIso,
+              initial.status,
             );
           }
 
           if (lookup.state === "absent_confirmed") {
             if (current.status === "accepted") return current;
             if (lookup.replaySafe) {
-              return yield* writeTransition(sql, actionId, "pending", null, null, nowIso);
+              return yield* writeTransition(
+                sql,
+                actionId,
+                "pending",
+                null,
+                null,
+                nowIso,
+                initial.status,
+              );
             }
             return yield* writeTransition(
               sql,
@@ -750,6 +806,7 @@ export const reconcileWithTargetReceipt = <E, R>(
               current.receiptSequence,
               "Target confirmed the action absent, but the action is not replay-safe",
               nowIso,
+              initial.status,
             );
           }
 
@@ -765,6 +822,7 @@ export const reconcileWithTargetReceipt = <E, R>(
             current.receiptSequence,
             reason,
             nowIso,
+            initial.status,
           );
         }),
       );
@@ -793,6 +851,7 @@ export const complete = (
             options?.receiptSequence ?? row.receipt_sequence,
             null,
             nowIso,
+            "accepted",
           );
         }),
       );
@@ -812,7 +871,7 @@ export const cancel = (
         Effect.gen(function* () {
           const row = yield* requireRow(sql, actionId);
           const status = asStatus(row.status);
-          if (TERMINAL_STATUSES.has(status)) {
+          if (!CANCELLABLE_STATUSES.has(status)) {
             return yield* illegalTransition(row.action_id, status, "cancel");
           }
           return yield* writeTransition(
@@ -822,6 +881,7 @@ export const cancel = (
             row.receipt_sequence,
             reason ?? null,
             nowIso,
+            status,
           );
         }),
       );
@@ -851,6 +911,7 @@ export const reject = (
             row.receipt_sequence,
             reason ?? null,
             nowIso,
+            status,
           );
         }),
       );
