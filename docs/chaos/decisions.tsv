@@ -1,0 +1,3 @@
+ts	phase	decision	why	evidence	result
+2026-12-21T20:07:17Z	frame	locked scope: client-runtime + desktop (apps/web, apps/desktop) + apps/mobile; excluded apps/mobile-nitro; tightened V4 remote Bot Home to read-only snapshot	Mac Pro is x86_64 with CommandLineTools only so mobile-nitro arm64 Hermes cannot compile; MCP-only writes avoid bidirectional merge conflicts	docs/chaos/architecture.md, docs/chaos/execution.md, docs/chaos/brief.md, docs/chaos/verification.md	docs archived
+2026-12-21T20:07:40Z	setup	created private GitHub repo chaos-03x/chaos-code as origin while keeping upstream no_push	isolate fork pushes from pingdotgg/t3code	git@github.com:chaos-03x/chaos-code.git	repo created
