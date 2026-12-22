@@ -7,6 +7,7 @@ import {
   type BotSummary,
   type BotTemplateSummary,
   type BotWorkerSummary,
+  type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
 import {
   buildBotCreateDraft,
@@ -28,8 +29,8 @@ import { HandToBotDialog } from "./HandToBotDialog";
 import {
   type BotAutomationRunView,
   type BotAutomationView,
-  type BotChatView,
   type BotCommentView,
+  type BotItemView,
   type BotBackupManifestView,
   type BotBackupVerificationView,
   type BotConnectorAccountView,
@@ -63,8 +64,10 @@ import {
   switchSidebarView,
   threadControlToWorker,
   type BotRecord,
+  type BotRpcResult,
   type BotsUiState,
   type BotThreadControlView,
+  botChatThreadRef,
 } from "./useBotsController";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
@@ -166,7 +169,10 @@ function threadFixture(
   };
 }
 
-function chatFixture(overrides: Partial<BotChatView> = {}): BotChatView {
+/** The contract view, so a fixture can stand in for a real `bots.workspace.get` answer. */
+function chatFixture(
+  overrides: Partial<BotWorkspaceSnapshotView["homeChat"]> = {},
+): BotWorkspaceSnapshotView["homeChat"] {
   return {
     chatId: "chat-home",
     botId: BOT_ID,
@@ -409,6 +415,65 @@ function workerViewFixture(overrides: Partial<BotWorkerView> = {}): BotWorkerVie
     ...overrides,
   };
 }
+
+function itemFixture(overrides: Partial<BotItemView> = {}): BotItemView {
+  return {
+    itemId: "item-1",
+    botId: BOT_ID,
+    chatId: "chat-home",
+    number: 1,
+    title: "Ship fix",
+    description: null,
+    doneMeans: null,
+    status: "planned",
+    version: 1,
+    snoozedUntil: null,
+    closeNote: null,
+    lastActivityAt: T1,
+    createdAt: T0,
+    updatedAt: T0,
+    closedAt: null,
+    ...overrides,
+  };
+}
+
+function workspaceSnapshotFixture(
+  overrides: Partial<BotWorkspaceSnapshotView> = {},
+): BotWorkspaceSnapshotView {
+  return {
+    bot: botRecord(),
+    homeChat: chatFixture({
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      generation: 1,
+      locationState: "ready",
+    }),
+    chats: [
+      chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+    ],
+    items: [],
+    itemCommentsByItemId: {},
+    waits: [],
+    workers: [],
+    now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+    automations: [],
+    connectors: [],
+    groups: [],
+    switchStatus: null,
+    changeSeq: 0,
+    ...overrides,
+  };
+}
+
+/** Lets pending promise continuations run without timers. */
+const drain = async (): Promise<void> => {
+  for (let hop = 0; hop < 20; hop += 1) await Promise.resolve();
+};
 
 const SOURCE_ENVIRONMENT_ID = EnvironmentId.make("environment:source");
 const SOURCE_THREAD_ID = ThreadId.make("thread-source");
@@ -982,79 +1047,78 @@ describe("desktop Bot UI render invariants", () => {
 });
 
 describe("bots live Stage 2-5 controller actions", () => {
-  it("loads persisted chats, item comments, active waits, automations and connectors", async () => {
-    let chatsInput: unknown;
-    let commentsItemId: string | null = null;
-    let waitsInput: unknown;
-    const item = {
-      itemId: "item-1",
-      botId: BOT_ID,
-      chatId: "chat-home",
-      number: 1,
-      title: "Ship fix",
-      description: null,
-      doneMeans: null,
-      status: "planned" as const,
-      version: 1,
-      snoozedUntil: null,
-      closeNote: null,
-      lastActivityAt: T1,
-      createdAt: T0,
-      updatedAt: T0,
-      closedAt: null,
-    };
+  it("loads a Bot workspace with one bots.workspace.get and no per-resource fan-out", async () => {
+    const workspaceInputs: unknown[] = [];
+    const fanOut: string[] = [];
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        get: async () => ({ ok: true, value: { bot: botRecord(), homeChat: chatFixture() } }),
-        itemsList: async () => ({ ok: true, value: { items: [item] } }),
-        itemCommentsList: async (itemId) => {
-          commentsItemId = itemId;
-          return { ok: true, value: { comments: [commentFixture()] } };
-        },
-        chatsList: async (input) => {
-          chatsInput = input;
+        workspaceGet: async (input) => {
+          workspaceInputs.push(input);
           return {
             ok: true,
-            value: {
+            value: workspaceSnapshotFixture({
               chats: [
                 chatFixture(),
                 chatFixture({ chatId: "chat-side", kind: "side", title: "Side chat" }),
               ],
-            },
+              items: [itemFixture()],
+              itemCommentsByItemId: { "item-1": [commentFixture()] },
+              waits: [waitFixture()],
+              automations: [automationFixture()],
+              connectors: [connectorFixture()],
+            }),
           };
         },
-        waitsList: async (input) => {
-          waitsInput = input;
-          return { ok: true, value: { waits: [waitFixture()] } };
+        get: async () => {
+          fanOut.push("bots.get");
+          return { ok: true, value: { bot: botRecord(), homeChat: chatFixture() } };
         },
-        automationsList: async () => ({
-          ok: true,
-          value: { automations: [automationFixture()] },
-        }),
-        connectorsList: async () => ({
-          ok: true,
-          value: { accounts: [connectorFixture()] },
-        }),
+        itemsList: async () => {
+          fanOut.push("bots.items.list");
+          return { ok: true, value: { items: [] } };
+        },
+        chatsList: async () => {
+          fanOut.push("bots.chats.list");
+          return { ok: true, value: { chats: [] } };
+        },
+        itemCommentsList: async () => {
+          fanOut.push("bots.items.comments.list");
+          return { ok: true, value: { comments: [] } };
+        },
+        waitsList: async () => {
+          fanOut.push("bots.waits.list");
+          return { ok: true, value: { waits: [] } };
+        },
+        automationsList: async () => {
+          fanOut.push("bots.automations.list");
+          return { ok: true, value: { automations: [] } };
+        },
+        connectorsList: async () => {
+          fanOut.push("bots.connectors.list");
+          return { ok: true, value: { accounts: [] } };
+        },
       }),
     );
     seedBotsTestEnvironment();
     await useBotsStore.getState().selectBot(BOT_ID);
+
+    // One batched read replaced the whole fan-out, comments included.
+    expect(workspaceInputs).toEqual([{ botId: BOT_ID }]);
+    expect(fanOut).toEqual([]);
     const controller = useBotsStore.getState().controller;
-    expect(chatsInput).toEqual({ botId: BOT_ID });
-    expect(commentsItemId).toBe("item-1");
-    expect(waitsInput).toEqual({ botId: BOT_ID });
     expect(controller.selectedHomeChat?.chatId).toBe("chat-home");
     expect(controller.sideChats.map((chat) => chat.chatId)).toEqual(["chat-side"]);
     expect(controller.comments.map((comment) => comment.commentId)).toEqual(["comment-1"]);
     expect(controller.waits.map((wait) => wait.waitId)).toEqual(["wait-1"]);
     expect(controller.automations.map((automation) => automation.automationId)).toEqual(["auto-1"]);
     expect(controller.connectors.map((account) => account.accountId)).toEqual(["acct-1"]);
+    expect(controller.shell.items.map((item) => item.id)).toEqual(["item-1"]);
   });
 
   it("hands off threads through bots.handoff.thread and refreshes control, items and chats", async () => {
     let handoffInput: unknown;
     let controlArgs: unknown;
-    let chatsInput: unknown;
+    let workspaceInput: unknown;
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
         handoffThread: async (input) => {
@@ -1082,17 +1146,13 @@ describe("bots live Stage 2-5 controller actions", () => {
             }),
           };
         },
-        itemsList: async () => ({
-          ok: true,
-          value: { items: [] },
-        }),
-        chatsList: async (input) => {
-          chatsInput = input;
+        workspaceGet: async (input) => {
+          workspaceInput = input;
           return {
             ok: true,
-            value: {
+            value: workspaceSnapshotFixture({
               chats: [chatFixture({ chatId: "chat-handoff", kind: "side", title: "Handoff" })],
-            },
+            }),
           };
         },
       }),
@@ -1117,9 +1177,10 @@ describe("bots live Stage 2-5 controller actions", () => {
       environmentId: SOURCE_ENVIRONMENT_ID,
       threadId: SOURCE_THREAD_ID,
     });
-    expect(chatsInput).toEqual({ botId: BOT_ID });
+    expect(workspaceInput).toEqual({ botId: BOT_ID });
     const controller = useBotsStore.getState().controller;
     expect(controller.threadControls[0]?.bindingId).toBe("binding-9");
+    expect(controller.sideChats.map((chat) => chat.chatId)).toEqual(["chat-handoff"]);
     expect(controller.notice).toContain("handed off");
   });
 
@@ -1129,9 +1190,9 @@ describe("bots live Stage 2-5 controller actions", () => {
     const resumed = automationFixture({ enabled: true, status: "active" });
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        automationsList: async () => ({
+        workspaceGet: async () => ({
           ok: true,
-          value: { automations: [automationFixture()] },
+          value: workspaceSnapshotFixture({ automations: [automationFixture()] }),
         }),
         automationsUpsert: async (input) => {
           upsertInput = input;
@@ -1179,9 +1240,9 @@ describe("bots live Stage 2-5 controller actions", () => {
     let disconnectInput: unknown;
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        connectorsList: async () => ({
+        workspaceGet: async () => ({
           ok: true,
-          value: { accounts: [connectorFixture()] },
+          value: workspaceSnapshotFixture({ connectors: [connectorFixture()] }),
         }),
         connectorsConnect: async (input) => {
           connectInput = input;
@@ -1265,15 +1326,11 @@ describe("bots live Stage 2-5 controller actions", () => {
     await useBotsStore.getState().sendGroupMessage({
       groupId: "group-1",
       threadId: "group-thread-1",
-      senderKind: "user",
-      senderId: "user",
       text: "Check the build",
     });
     expect(messageInput).toEqual({
       groupId: "group-1",
       threadId: "group-thread-1",
-      senderKind: "user",
-      senderId: "user",
       text: "Check the build",
     });
     await useBotsStore.getState().stopGroupRun({ groupId: "group-1", threadId: "group-thread-1" });
@@ -1296,7 +1353,10 @@ describe("bots live Stage 2-5 controller actions", () => {
     });
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        switchStatus: async () => ({ ok: true, value: coordinatorStateFixture() }),
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ switchStatus: coordinatorStateFixture() }),
+        }),
         switchPreflight: async (input) => {
           preflightInput = input;
           return {
@@ -1491,6 +1551,232 @@ describe("bots live Stage 2-5 controller actions", () => {
         expect(source).not.toContain(phrase);
       }
     }
+  });
+});
+
+describe("bots Stage 1 Wave 1-B shared client runtime", () => {
+  const readBotSource = (file: string): string =>
+    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+
+  it("never offers a send-as-Bot control in the Groups panel", () => {
+    const view = readBotSource("BotWorkspaceView.tsx");
+    expect(view).not.toContain('senderKind: "bot"');
+    expect(view).not.toContain("As bot");
+    expect(view).not.toContain("Group sender kind");
+    expect(view).not.toContain('<SelectItem value="bot">');
+
+    const controller = readBotSource("useBotsController.ts");
+    expect(controller).not.toContain("senderKind: input.senderKind");
+    expect(controller).toContain('senderKind: "user"');
+  });
+
+  it("reads a selected Bot in exactly one bots.workspace.get, comments included", async () => {
+    const calls: string[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => {
+          calls.push("bots.workspace.get");
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              items: [itemFixture(), itemFixture({ itemId: "item-2", number: 2, title: "Second" })],
+              itemCommentsByItemId: {
+                "item-1": [commentFixture()],
+                "item-2": [commentFixture({ commentId: "comment-2", itemId: "item-2" })],
+              },
+            }),
+          };
+        },
+        itemCommentsList: async () => {
+          calls.push("bots.items.comments.list");
+          return { ok: true, value: { comments: [] } };
+        },
+        itemsList: async () => {
+          calls.push("bots.items.list");
+          return { ok: true, value: { items: [] } };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    await useBotsStore.getState().selectBot(BOT_ID);
+
+    expect(calls).toEqual(["bots.workspace.get"]);
+    expect(useBotsStore.getState().controller.comments.map((row) => row.commentId)).toEqual([
+      "comment-1",
+      "comment-2",
+    ]);
+  });
+
+  it("creates a Bot with the device zone and SOUL content in one request and reuses the key on retry", async () => {
+    const createInputs: Array<Parameters<BotRpcInvoker["create"]>[0]> = [];
+    const memoryCalls: string[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        create: async (input) => {
+          createInputs.push(input);
+          if (createInputs.length === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return {
+            ok: true,
+            value: {
+              bot: botRecord(),
+              homeChat: chatFixture({
+                environmentId: ENVIRONMENT_ID,
+                threadId: THREAD_ID,
+                generation: 1,
+                locationState: "ready",
+              }),
+              skills: [],
+            },
+          };
+        },
+        homeFileRead: async () => {
+          memoryCalls.push("bots.homeFile.read");
+          return { ok: false, error: { kind: "unknown", message: "no SOUL.md" } };
+        },
+        homeFileWrite: async () => {
+          memoryCalls.push("bots.homeFile.write");
+          return {
+            ok: true,
+            value: {
+              botId: BOT_ID,
+              path: "SOUL.md",
+              revision: 1,
+              content: "",
+              createdAt: T0,
+              replayed: false,
+            },
+          };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    const form = {
+      name: "Alpha",
+      templateId: null,
+      goal: "Watch releases",
+      timeZone: "Asia/Shanghai",
+      clientRequestId: "create-1",
+    };
+
+    expect((await useBotsStore.getState().createBot(form)).ok).toBe(false);
+    expect((await useBotsStore.getState().createBot(form)).ok).toBe(true);
+
+    // The goal and zone ride inside bots.create; no follow-up memory round trip.
+    expect(memoryCalls).toEqual([]);
+    expect(createInputs).toHaveLength(2);
+    expect(createInputs[0]?.timeZone).toBe("Asia/Shanghai");
+    expect(createInputs[0]?.goal).toBe("Watch releases");
+    expect(createInputs[0]?.soulContent).toContain("## Goal\nWatch releases");
+    expect(createInputs[1]?.soulContent).toContain("## Time zone\nAsia/Shanghai");
+    expect(createInputs[1]?.clientRequestId).toBe(createInputs[0]?.clientRequestId);
+
+    await useBotsStore.getState().createBot({ name: "Beta", clientRequestId: "create-2" });
+    expect(createInputs[2]?.timeZone).toBe(defaultAutomationTimeZone());
+  });
+
+  it("ignores a delayed A -> B -> A answer and a stale failure", async () => {
+    const otherEnvironmentId = EnvironmentId.make("environment:other");
+    const listCalls: Array<{
+      readonly environmentId: string;
+      readonly resolve: (value: BotRpcResult<{ bots: ReadonlyArray<BotRecord> }>) => void;
+    }> = [];
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        list: () =>
+          new Promise((resolve) => {
+            listCalls.push({ environmentId, resolve });
+          }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        nowGet: async () => ({
+          ok: true,
+          value: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    const store = useBotsStore.getState();
+    store.setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    store.setEnvironment(otherEnvironmentId);
+    await drain();
+    store.setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    expect(listCalls.map((call) => call.environmentId)).toEqual([
+      ENVIRONMENT_ID,
+      otherEnvironmentId,
+      ENVIRONMENT_ID,
+    ]);
+
+    listCalls[2]!.resolve({ ok: true, value: { bots: [botRecord({ name: "Fresh A" })] } });
+    await drain();
+    expect(useBotsStore.getState().controller.botRecords.map((bot) => bot.name)).toEqual([
+      "Fresh A",
+    ]);
+
+    // The first A answer and B's failure both arrive late; neither may touch the current A.
+    listCalls[0]!.resolve({ ok: true, value: { bots: [botRecord({ name: "Stale A" })] } });
+    await drain();
+    expect(useBotsStore.getState().controller.botRecords.map((bot) => bot.name)).toEqual([
+      "Fresh A",
+    ]);
+
+    listCalls[1]!.resolve({
+      ok: false,
+      error: { kind: "unavailable", message: "socket closed" },
+    });
+    await drain();
+    const controller = useBotsStore.getState().controller;
+    expect(controller.status).toBe("ready");
+    expect(controller.error).toBeNull();
+  });
+
+  it("opens a chat's native thread only when the server bound one, and retries otherwise", async () => {
+    const ready = chatFixture({
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      generation: 1,
+      locationState: "ready",
+    });
+    expect(botChatThreadRef(ready)).toEqual({
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    expect(botChatThreadRef(chatFixture({ locationState: "preparing" }))).toBeNull();
+    expect(botChatThreadRef(chatFixture({ locationState: "failed" }))).toBeNull();
+    // A thread id from a closed binding is history, not something to open.
+    expect(
+      botChatThreadRef(
+        chatFixture({
+          locationState: "closed",
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+        }),
+      ),
+    ).toBeNull();
+    expect(botChatThreadRef(null)).toBeNull();
+
+    const view = readBotSource("BotWorkspaceView.tsx");
+    expect(view).toContain('data-testid="bot-chat-open-thread"');
+    expect(view).toContain('data-testid="bot-chat-thread-retry"');
+    expect(view).toContain('to: "/$environmentId/$threadId"');
+    expect(view).toContain("openHomeChat");
+
+    // Retrying goes through bots.homeChat.open and reports whatever binding it produced.
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeChatOpen: async () => ({
+          ok: true,
+          value: { chat: chatFixture({ locationState: "preparing" }) },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    const chat = await useBotsStore.getState().openHomeChat(BOT_ID);
+    expect(chat?.locationState).toBe("preparing");
+    expect(botChatThreadRef(chat)).toBeNull();
+    expect(useBotsStore.getState().controller.selectedHomeChat?.chatId).toBe("chat-home");
   });
 });
 

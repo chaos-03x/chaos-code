@@ -413,8 +413,8 @@ export function BotCreateDialog({
                   <ClockIcon aria-hidden className="mt-0.5 size-3.5 shrink-0" />
                   <span>
                     <T>
-                      Time zone is written with the goal to SOUL.md after creation and is used for
-                      scheduled automations.
+                      Sent with the goal as this Bot's first SOUL.md content, in the same request
+                      that creates it. Automations schedule in this zone.
                     </T>
                   </span>
                 </p>

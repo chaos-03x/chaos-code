@@ -4,7 +4,22 @@
  * Bot RPCs are not part of `WsRpcGroup` (see `BotWsRpcGroup` in `@t3tools/contracts`), so this
  * module lists their method names and keeps the state helpers React-free.
  */
+import { WS_METHODS } from "@t3tools/contracts";
+
 export * from "./botState.ts";
+export * from "./botRpcPool.ts";
+export * from "./botEnvironmentGuard.ts";
+export * from "./botWorkspaceLoader.ts";
+
+/**
+ * Batched bot reads, re-exported under their contract names. `bots.workspace.get` replaces the
+ * per-resource fan-out (including one comments read per item) and `bots.changes.list` carries
+ * the incremental `bot_changes` cursor.
+ */
+export const BOT_WORKSPACE_WS_METHODS = {
+  workspaceGet: WS_METHODS.botWorkspaceGet,
+  changesList: WS_METHODS.botChangesList,
+} as const;
 
 /** Wire method names of `BotWsRpcGroup`, in the same `domain.action` shape as `WS_METHODS`. */
 export const BOT_WS_METHODS = {
@@ -30,6 +45,8 @@ export const BOT_WS_METHODS = {
   waitUpsert: "bots.waits.upsert",
   waitResolve: "bots.waits.resolve",
   nowGet: "bots.now.get",
+  workspaceGet: "bots.workspace.get",
+  changesList: "bots.changes.list",
   threadControlGet: "bots.threadControl.get",
   threadControlTakeOver: "bots.threadControl.takeOver",
   threadControlHandBack: "bots.threadControl.handBack",

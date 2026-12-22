@@ -31,11 +31,13 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useReducer, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { isElectron } from "~/env";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { cn, randomUUID } from "~/lib/utils";
+import { buildThreadRouteParams } from "~/threadRoutes";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
@@ -67,6 +69,7 @@ import {
   type BotMachineOption,
   type BotsControllerState,
   type BotItemView,
+  botChatThreadRef,
   botItemSummaryStatusToServer,
   createMemoryEditorState,
   defaultAutomationTimeZone,
@@ -147,6 +150,73 @@ function chatStatusLabel(gt: ReturnType<typeof useGT>, status: BotChatView["stat
   }
 }
 
+/**
+ * The chat's native T3 thread, or the honest state of a thread that does not exist yet. The
+ * Bot UI never renders its own composer: a chat is read in the thread the server bound to it.
+ */
+function NativeChatThread({
+  chat,
+  disabled,
+  onOpen,
+  onRetry,
+}: {
+  readonly chat: BotChatView;
+  readonly disabled: boolean;
+  readonly onOpen: () => void;
+  readonly onRetry: () => void;
+}) {
+  const gt = useGT();
+  const ref = botChatThreadRef(chat);
+  if (ref !== null) {
+    return (
+      <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+        <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate font-mono text-2xs">{ref.threadId}</span>
+        <Button
+          type="button"
+          size="micro"
+          variant="outline"
+          disabled={disabled}
+          data-testid="bot-chat-open-thread"
+          onClick={onOpen}
+        >
+          {gt`Open thread`}
+        </Button>
+      </div>
+    );
+  }
+  const state = chat.locationState ?? null;
+  if (state === "closed") {
+    return (
+      <p className="rounded-lg border border-border/70 px-3 py-2 text-muted-foreground text-xs">
+        {gt`This chat's native thread is closed.`}
+      </p>
+    );
+  }
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
+      <span className="text-muted-foreground" data-testid="bot-chat-thread-state">
+        {state === "preparing"
+          ? gt`Preparing the native thread…`
+          : state === "failed"
+            ? gt`The native thread could not start.`
+            : gt`No native thread yet.`}
+      </span>
+      <Button
+        type="button"
+        size="micro"
+        variant="outline"
+        disabled={disabled}
+        data-testid="bot-chat-thread-retry"
+        onClick={onRetry}
+      >
+        <RefreshCwIcon />
+        {gt`Retry`}
+      </Button>
+    </div>
+  );
+}
+
 function UnavailableState({
   message,
   onRetry,
@@ -183,6 +253,7 @@ function UnavailableState({
 
 export function BotWorkspaceView() {
   const gt = useGT();
+  const navigate = useNavigate();
   const controller = useBotsStore((state) => state.controller);
   const bots = useBotsController();
   const [tab, setTab] = useState<WorkspaceTab>("home");
@@ -320,16 +391,36 @@ export function BotWorkspaceView() {
     );
     if (!confirmed) return;
     await runAction("reset-chat", async () => {
-      await useBotsStore.getState().resetHomeChat(selectedBot.botId, homeChat.chatId);
+      const chat = await useBotsStore.getState().resetHomeChat(selectedBot.botId, homeChat.chatId);
+      if (chat !== null) openNativeThread(chat);
     });
   };
+
+  /**
+   * Chats live in native T3 threads, so opening one is a route change into the real composer
+   * instead of a second chat surface here. The Bot overlay closes with it.
+   */
+  const openNativeThread = (chat: BotChatView | null): boolean => {
+    const ref = botChatThreadRef(chat);
+    if (ref === null) return false;
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+    void useBotsStore.getState().selectBot(null);
+    return true;
+  };
+
+  const openHomeChatThread = () =>
+    runAction("open-home-chat", async () => {
+      const chat = await useBotsStore.getState().openHomeChat(selectedBot.botId);
+      openNativeThread(chat);
+    });
 
   const openSideChat = async () => {
     const title = sideChatTitle.trim();
     if (title.length === 0 || pendingAction !== null) return;
     await runAction("open-side-chat", async () => {
-      await useBotsStore.getState().openSideChat(selectedBot.botId, title);
+      const chat = await useBotsStore.getState().openSideChat(selectedBot.botId, title);
       setSideChatTitle("");
+      openNativeThread(chat);
     });
   };
 
@@ -514,21 +605,26 @@ export function BotWorkspaceView() {
                         : gt`No home chat loaded.`}
                     </p>
                   )}
-                  <div className="flex flex-wrap gap-2">
+                  {homeChat ? (
+                    <NativeChatThread
+                      chat={homeChat}
+                      disabled={pendingAction !== null}
+                      onOpen={() => openNativeThread(homeChat)}
+                      onRetry={() => void openHomeChatThread()}
+                    />
+                  ) : (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
                       disabled={pendingAction !== null}
-                      onClick={() =>
-                        void runAction("open-home-chat", async () => {
-                          await useBotsStore.getState().openHomeChat(selectedBot.botId);
-                        })
-                      }
+                      onClick={() => void openHomeChatThread()}
                     >
                       <MessagesSquareIcon />
                       {gt`Open home chat`}
                     </Button>
+                  )}
+                  <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"
                       size="sm"
@@ -541,7 +637,7 @@ export function BotWorkspaceView() {
                     </Button>
                   </div>
                   <p className="text-muted-foreground text-xs">
-                    {gt`Resetting archives the current home chat and starts a new one; items and memory stay intact.`}
+                    {gt`The home chat lives in a native T3 thread. Resetting archives it and starts a new one; items and memory stay intact.`}
                   </p>
                 </section>
 
@@ -654,34 +750,46 @@ export function BotWorkspaceView() {
                       {controller.sideChats.map((chat) => (
                         <li
                           key={chat.chatId}
-                          className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                          className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/70 px-3 py-2 text-xs"
                         >
-                          <span className="min-w-0 flex-1 truncate font-medium">
-                            {chat.title?.trim() || gt`Side chat`}
-                          </span>
-                          <Badge
-                            size="sm"
-                            variant={chat.status === "open" ? "secondary" : "outline"}
-                          >
-                            {chatStatusLabel(gt, chat.status)}
-                          </Badge>
-                          {chat.status === "open" ? (
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="ghost-muted"
-                              disabled={pendingAction !== null}
-                              onClick={() =>
-                                void runAction(`close-side-chat:${chat.chatId}`, async () => {
-                                  await useBotsStore
-                                    .getState()
-                                    .closeSideChat(selectedBot.botId, chat.chatId);
-                                })
-                              }
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="min-w-0 flex-1 truncate font-medium">
+                              {chat.title?.trim() || gt`Side chat`}
+                            </span>
+                            <Badge
+                              size="sm"
+                              variant={chat.status === "open" ? "secondary" : "outline"}
                             >
-                              {gt`Close`}
-                            </Button>
-                          ) : null}
+                              {chatStatusLabel(gt, chat.status)}
+                            </Badge>
+                            {chat.status === "open" ? (
+                              <Button
+                                type="button"
+                                size="micro"
+                                variant="ghost-muted"
+                                disabled={pendingAction !== null}
+                                onClick={() =>
+                                  void runAction(`close-side-chat:${chat.chatId}`, async () => {
+                                    await useBotsStore
+                                      .getState()
+                                      .closeSideChat(selectedBot.botId, chat.chatId);
+                                  })
+                                }
+                              >
+                                {gt`Close`}
+                              </Button>
+                            ) : null}
+                          </div>
+                          <NativeChatThread
+                            chat={chat}
+                            disabled={pendingAction !== null}
+                            onOpen={() => openNativeThread(chat)}
+                            onRetry={() =>
+                              void runAction(`retry-side-chat:${chat.chatId}`, async () => {
+                                await useBotsStore.getState().refreshSelectedBot();
+                              })
+                            }
+                          />
                         </li>
                       ))}
                     </ul>
@@ -2296,8 +2404,6 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [threadTitle, setThreadTitle] = useState("");
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [senderKind, setSenderKind] = useState<"user" | "bot">("user");
-  const [senderId, setSenderId] = useState("user");
   const [messageText, setMessageText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2378,8 +2484,6 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
       .sendGroupMessage({
         groupId: selectedGroup.id,
         threadId: selectedThreadId,
-        senderKind,
-        senderId: senderId.trim() || "user",
         text,
       })
       .then((result) => {
@@ -2554,33 +2658,6 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
 
           {selectedThreadId !== null ? (
             <div className="flex flex-col gap-2">
-              <div className="grid gap-2 sm:grid-cols-2">
-                <Select
-                  items={[
-                    { value: "user", label: gt`User` },
-                    { value: "bot", label: gt`Bot` },
-                  ]}
-                  value={senderKind}
-                  onValueChange={(value) => {
-                    if (value === "user" || value === "bot") setSenderKind(value);
-                  }}
-                >
-                  <SelectTrigger size="sm" aria-label={gt`Group sender kind`}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectPopup>
-                    <SelectItem value="user">{gt`User`}</SelectItem>
-                    <SelectItem value="bot">{gt`Bot`}</SelectItem>
-                  </SelectPopup>
-                </Select>
-                <Input
-                  value={senderId}
-                  disabled={busy !== null}
-                  onChange={(event) => setSenderId(event.currentTarget.value)}
-                  placeholder={gt`Sender ID`}
-                  aria-label={gt`Group sender ID`}
-                />
-              </div>
               <Textarea
                 rows={2}
                 value={messageText}

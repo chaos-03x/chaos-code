@@ -275,7 +275,7 @@ import { BotCreateDialog, type BotCreateSubmitInput } from "./bots/BotCreateDial
 import { BotTopBar } from "./bots/BotTopBar";
 import { BotWorkerList } from "./bots/BotWorkerList";
 import { HandToBotDialog } from "./bots/HandToBotDialog";
-import { useBotsController, useBotsStore } from "./bots/useBotsController";
+import { botChatThreadRef, useBotsController, useBotsStore } from "./bots/useBotsController";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
@@ -4670,6 +4670,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               setBotCreateError(result.error.message);
               return { ok: false, error: result.error.message };
             }
+            // A created Bot's home chat is already bound to a native thread; land in it directly.
+            const homeThread = botChatThreadRef(
+              useBotsStore.getState().controller.selectedHomeChat,
+            );
+            if (homeThread !== null) navigateToThread(homeThread);
             return { ok: true };
           } finally {
             setBotCreateSubmitting(false);

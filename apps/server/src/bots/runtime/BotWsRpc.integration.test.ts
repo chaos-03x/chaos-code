@@ -417,7 +417,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 51);
+    assert.equal(tags.length, 53);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -566,6 +566,194 @@ it.effect("lists chats, item comments and active waits over the bot RPC views", 
       });
       assert.equal(waits.length, 1);
       decodeWire(WS_METHODS.botWaitsList, { waits });
+    }),
+  ),
+);
+
+it.effect("reads a whole bot workspace with per-item comments and the change watermark", () =>
+  withBotWsClient(
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Workspace Bot",
+          clientRequestId: "workspace-create",
+        });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Fix the login regression",
+        });
+        const itemId = item.item.itemId;
+        yield* client[WS_METHODS.botItemCommentAdd]({
+          itemId,
+          authorKind: "owner",
+          body: "Start with the API.",
+        });
+        yield* client[WS_METHODS.botItemCommentAdd]({
+          itemId,
+          authorKind: "owner",
+          body: "Then the UI.",
+        });
+        const wait = yield* client[WS_METHODS.botWaitUpsert]({
+          botId,
+          chatId,
+          reason: "Ship the fix?",
+        });
+        const side = yield* client[WS_METHODS.botSideChatOpen]({
+          botId,
+          title: "Rollout plan",
+        });
+        yield* client[WS_METHODS.botSideChatClose]({
+          botId,
+          chatId: side.chat.chatId,
+          reason: "closed",
+        });
+
+        const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+        assert.equal(snapshot.bot.botId, botId);
+        assert.equal(snapshot.homeChat.chatId, chatId);
+        assert.equal(String(snapshot.homeChat.threadId), "thread:bot-ws-native");
+        assert.equal(String(snapshot.homeChat.environmentId), String(environmentId));
+        assert.deepEqual(
+          snapshot.chats.map((chat) => chat.chatId),
+          [chatId],
+        );
+        assert.deepEqual(
+          snapshot.items.map((entry) => entry.itemId),
+          [itemId],
+        );
+        assert.deepEqual(
+          snapshot.itemCommentsByItemId[itemId]?.map((comment) => comment.body),
+          ["Start with the API.", "Then the UI."],
+        );
+        assert.deepEqual(
+          snapshot.waits.map((entry) => entry.waitId),
+          [wait.wait.waitId],
+        );
+        assert.deepEqual(snapshot.groups, []);
+        assert.deepEqual(snapshot.workers, []);
+        assert.isAtLeast(snapshot.changeSeq, 1);
+
+        // The snapshot is read-only: a second read appends no change rows and opens no chat.
+        const snapshotAgain = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        assert.equal(snapshotAgain.changeSeq, snapshot.changeSeq);
+        assert.equal(snapshotAgain.homeChat.chatId, snapshot.homeChat.chatId);
+
+        const withClosed = yield* client[WS_METHODS.botWorkspaceGet]({
+          botId,
+          includeClosedChats: true,
+        });
+        assert.deepEqual(
+          withClosed.chats.map((chat) => chat.chatId).toSorted(),
+          [chatId, side.chat.chatId].toSorted(),
+        );
+
+        const limited = yield* client[WS_METHODS.botWorkspaceGet]({ botId, itemCommentLimit: 1 });
+        assert.deepEqual(
+          limited.itemCommentsByItemId[itemId]?.map((comment) => comment.body),
+          ["Then the UI."],
+        );
+        const withoutComments = yield* client[WS_METHODS.botWorkspaceGet]({
+          botId,
+          itemCommentLimit: 0,
+        });
+        assert.deepEqual(withoutComments.itemCommentsByItemId[itemId], []);
+
+        yield* client[WS_METHODS.botItemUpdate]({ itemId, status: "done" });
+        const openOnly = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        assert.deepEqual(openOnly.items, []);
+        const allItems = yield* client[WS_METHODS.botWorkspaceGet]({
+          botId,
+          includeAllItems: true,
+        });
+        assert.deepEqual(
+          allItems.items.map((entry) => entry.itemId),
+          [itemId],
+        );
+
+        const missing = yield* Effect.exit(
+          client[WS_METHODS.botWorkspaceGet]({ botId: "bot-workspace-missing" }),
+        );
+        expectFailureTag(missing, "BotNotFoundError");
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect("streams bot_changes from a cursor after create, home writes and delete", () =>
+  withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+    Effect.gen(function* () {
+      const empty = yield* client[WS_METHODS.botChangesList]({ sinceSeq: 0 });
+      decodeWire(WS_METHODS.botChangesList, empty);
+      assert.equal(empty.latestSeq, 0);
+      assert.deepEqual(empty.changes, []);
+      assert.isFalse(empty.resetRequired);
+
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Change Bot",
+        clientRequestId: "change-create",
+      });
+      const botId = created.bot.botId;
+      const afterCreate = yield* client[WS_METHODS.botChangesList]({ sinceSeq: 0 });
+      const createdChange = afterCreate.changes.find(
+        (change) => change.resourceKind === "bot" && change.resourceId === botId,
+      );
+      assert.isDefined(createdChange);
+      assert.isFalse(createdChange?.deleted);
+      assert.equal(createdChange?.botId, botId);
+      assert.isAtLeast(afterCreate.latestSeq, createdChange?.seq ?? 0);
+      const cursor = afterCreate.latestSeq;
+
+      yield* client[WS_METHODS.botHomeFileWrite]({
+        botId,
+        path: "MEMORY.md",
+        content: "Remember the login regression.\n",
+        clientRequestId: "change-home-1",
+      });
+      const afterWrite = yield* client[WS_METHODS.botChangesList]({ sinceSeq: cursor });
+      const homeChange = afterWrite.changes.find((change) => change.resourceKind === "home_file");
+      assert.equal(homeChange?.resourceId, `${botId}:MEMORY.md`);
+      assert.equal(homeChange?.version, 1);
+      assert.isFalse(homeChange?.deleted);
+      assert.isTrue((homeChange?.seq ?? 0) > cursor);
+
+      const other = yield* client[WS_METHODS.botCreate]({
+        name: "Other Change Bot",
+        clientRequestId: "change-create-2",
+      });
+      const scoped = yield* client[WS_METHODS.botChangesList]({ sinceSeq: cursor, botId });
+      assert.isAbove(scoped.changes.length, 0);
+      assert.isTrue(scoped.changes.every((change) => change.botId === botId));
+      assert.isTrue(scoped.changes.some((change) => change.resourceId === `${botId}:MEMORY.md`));
+      assert.isFalse(scoped.changes.some((change) => change.botId === other.bot.botId));
+
+      const firstPage = yield* client[WS_METHODS.botChangesList]({ sinceSeq: 0, limit: 1 });
+      assert.lengthOf(firstPage.changes, 1);
+      assert.equal(firstPage.changes[0]?.seq, 1);
+      assert.isAtLeast(firstPage.latestSeq, 1);
+
+      const beforeDelete = (yield* client[WS_METHODS.botChangesList]({ sinceSeq: 0 })).latestSeq;
+      const deleted = yield* client[WS_METHODS.botDelete]({ botId });
+      assert.isTrue(deleted.deleted);
+      const afterDelete = yield* client[WS_METHODS.botChangesList]({
+        sinceSeq: beforeDelete,
+      });
+      const deletedChange = afterDelete.changes.find(
+        (change) => change.resourceKind === "bot" && change.resourceId === botId,
+      );
+      assert.isTrue(deletedChange?.deleted);
+      assert.equal(deletedChange?.botId, botId);
+
+      const ahead = yield* client[WS_METHODS.botChangesList]({
+        sinceSeq: afterDelete.latestSeq + 5,
+      });
+      assert.isTrue(ahead.resetRequired);
+      assert.deepEqual(ahead.changes, []);
+      assert.equal(ahead.latestSeq, afterDelete.latestSeq);
     }),
   ),
 );

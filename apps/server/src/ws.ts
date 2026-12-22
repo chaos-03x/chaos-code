@@ -52,10 +52,12 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
+  BotId,
   type BotRpcError,
   BotNotFoundError,
   BotRuntimeError,
   BotValidationError,
+  type BotWorkspaceGetInput,
   BotWsRpcGroup,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
@@ -171,6 +173,12 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as BotConversationService from "./bots/runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import {
+  botNow,
+  type BotExternalWait,
+  type BotItemNeedInput,
+  type BotNeed,
+} from "./bots/domain/botNow.ts";
 import * as BotAutomationService from "./bots/automations/BotAutomationService.ts";
 import * as BotBackupService from "./bots/backup/BotBackupService.ts";
 import * as BotImportService from "./bots/backup/BotImportService.ts";
@@ -3388,6 +3396,122 @@ const botErrorMessage = (cause: unknown): string => {
   return String(cause);
 };
 
+/** Comments per item kept in a workspace snapshot; enough for the first screen of every item. */
+const BOT_WORKSPACE_ITEM_COMMENT_LIMIT = 20;
+/** `bot_changes` reads stay bounded; a client keeps paging with the seq it last saw. */
+const BOT_CHANGES_DEFAULT_LIMIT = 200;
+const BOT_CHANGES_MAX_LIMIT = 500;
+
+interface BotChangeRow {
+  readonly seq: number;
+  readonly resource_kind: string;
+  readonly resource_id: string;
+  readonly bot_id: string | null;
+  readonly version: number;
+  readonly deleted: number;
+  readonly created_at: string;
+}
+
+interface BotNowLike {
+  readonly needsYou: number;
+  readonly working: number;
+  readonly needs: ReadonlyArray<{
+    readonly kind: string;
+    readonly key: string;
+    readonly title?: string | undefined;
+    readonly chatId?: string | undefined;
+  }>;
+  readonly passiveWaits: ReadonlyArray<{
+    readonly key: string;
+    readonly label: string;
+    readonly chatId?: string | undefined;
+  }>;
+}
+
+const toBotNowView = (now: BotNowLike) => ({
+  needsYou: now.needsYou,
+  working: now.working,
+  needs: now.needs.map((need) => ({
+    kind: need.kind,
+    key: need.key,
+    title: need.title ?? null,
+    chatId: need.chatId ?? null,
+  })),
+  passiveWaits: now.passiveWaits.map((wait) => ({
+    key: wait.key,
+    label: wait.label,
+    chatId: wait.chatId ?? null,
+  })),
+});
+
+/**
+ * The `getBotNow` aggregation over rows a caller already read. `BotService.getBotNow` opens a
+ * Home chat when none exists, so a read-only snapshot cannot call it.
+ */
+const buildReadOnlyBotNow = (
+  items: ReadonlyArray<BotRepository.ItemRecord>,
+  waits: ReadonlyArray<BotRepository.WaitRecord>,
+  homeChatId: string,
+) => {
+  const itemNeeds: BotItemNeedInput[] = [];
+  for (const item of items) {
+    if (item.status !== "needs_you" && item.status !== "waiting") continue;
+    itemNeeds.push({
+      key: item.itemId,
+      status: item.status,
+      title: item.title,
+      ...(item.chatId === null ? {} : { chatId: item.chatId }),
+    });
+  }
+  const externalWaits: BotExternalWait[] = [];
+  const waitAsks: BotNeed[] = [];
+  for (const wait of waits) {
+    const ask = typeof wait.metadata.ask === "string" ? wait.metadata.ask : wait.kind;
+    const chatId = wait.chatId ?? undefined;
+    if (ask === "approval") {
+      const tool = typeof wait.metadata.tool === "string" ? wait.metadata.tool : undefined;
+      waitAsks.push({
+        kind: "approval",
+        key: `wait:${wait.waitId}`,
+        title: wait.reason,
+        ...(chatId === undefined ? {} : { chatId }),
+        ...(tool === undefined ? {} : { tool }),
+      });
+      continue;
+    }
+    if (ask === "decision") {
+      waitAsks.push({
+        kind: "decision",
+        key: `wait:${wait.waitId}`,
+        title: wait.reason,
+        ...(chatId === undefined ? {} : { chatId }),
+      });
+      continue;
+    }
+    if (ask === "owner-action") {
+      waitAsks.push({
+        kind: "owner-action",
+        key: `wait:${wait.waitId}`,
+        title: wait.reason,
+        ...(chatId === undefined ? {} : { chatId }),
+      });
+      continue;
+    }
+    externalWaits.push({
+      key: `wait:${wait.waitId}`,
+      label: wait.reason,
+      reason: wait.reason,
+      ...(chatId === undefined ? {} : { chatId }),
+    });
+  }
+  return botNow({
+    items: itemNeeds,
+    asks: waitAsks,
+    externalWaits,
+    homeChatId,
+  });
+};
+
 export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedSession) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -3480,6 +3604,117 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         ...(view.generation === null ? {} : { generation: view.generation }),
         ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
       });
+
+      /** Change-index watermark of the ambient read view. */
+      const readBotChangeSeq = (sql: SqlClient.SqlClient) =>
+        Effect.map(
+          sql<{ readonly seq: number | null }>`
+            SELECT COALESCE(MAX(seq), 0) AS seq FROM bot_changes
+          `,
+          (rows) => Number(rows[0]?.seq ?? 0),
+        );
+
+      const readBotChanges = (input: {
+        readonly sinceSeq: number;
+        readonly botId?: string | undefined;
+        readonly limit?: number | undefined;
+      }) => {
+        const limit = Math.min(
+          Math.max(input.limit ?? BOT_CHANGES_DEFAULT_LIMIT, 1),
+          BOT_CHANGES_MAX_LIMIT,
+        );
+        return botDatabase.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const latestSeq = yield* readBotChangeSeq(sql);
+            const rows =
+              input.botId === undefined
+                ? yield* sql<BotChangeRow>`
+                    SELECT seq, resource_kind, resource_id, bot_id, version, deleted, created_at
+                    FROM bot_changes
+                    WHERE seq > ${input.sinceSeq}
+                    ORDER BY seq ASC
+                    LIMIT ${limit}
+                  `
+                : yield* sql<BotChangeRow>`
+                    SELECT seq, resource_kind, resource_id, bot_id, version, deleted, created_at
+                    FROM bot_changes
+                    WHERE seq > ${input.sinceSeq} AND bot_id = ${input.botId}
+                    ORDER BY seq ASC
+                    LIMIT ${limit}
+                  `;
+            return {
+              latestSeq,
+              changes: rows.map((row) => ({
+                seq: Number(row.seq),
+                resourceKind: row.resource_kind,
+                resourceId: row.resource_id,
+                botId: row.bot_id === null ? null : BotId.make(row.bot_id),
+                version: Number(row.version),
+                deleted: Number(row.deleted) === 1,
+                createdAt: row.created_at,
+              })),
+              resetRequired: input.sinceSeq > latestSeq,
+            };
+          }),
+        );
+      };
+
+      /**
+       * One read view: the watermark first, then every row the snapshot carries, in one
+       * transaction. Pure — no chat is opened or created, unlike `bots.get` and `bots.now.get`.
+       */
+      const readBotWorkspace = (input: BotWorkspaceGetInput) =>
+        botDatabase.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const changeSeq = yield* readBotChangeSeq(sql);
+            const bot = yield* botRepository.getBot(input.botId);
+            const homeChatRecord = yield* botRepository.getHomeChat(input.botId);
+            const homeChat = yield* botConversation.getChatView(homeChatRecord.chatId);
+            const chatViews = yield* botConversation.listChatsWithLocations(input.botId, {});
+            const allItems = yield* botRepository.listItems(input.botId);
+            const items =
+              input.includeAllItems === true
+                ? allItems
+                : allItems.filter((item) => item.status !== "done" && item.status !== "canceled");
+            const commentLimit = input.itemCommentLimit ?? BOT_WORKSPACE_ITEM_COMMENT_LIMIT;
+            const itemCommentsByItemId: Record<
+              string,
+              ReadonlyArray<BotRepository.ItemCommentRecord>
+            > = {};
+            for (const item of items) {
+              const comments = yield* botRepository.listItemComments(item.itemId);
+              itemCommentsByItemId[item.itemId] =
+                commentLimit === 0 ? [] : comments.slice(-commentLimit);
+            }
+            const waits = yield* botRepository.listActiveWaits({ botId: input.botId });
+            const workers = yield* botHandoff.listWorkers({ botId: input.botId });
+            const automations = yield* botRepository.listAutomations(input.botId);
+            const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
+            const groups = yield* botGroups.listGroups();
+            const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
+            return {
+              bot,
+              homeChat: toBotChatView(homeChat),
+              chats: chatViews
+                .filter(
+                  (view) => input.includeClosedChats === true || view.chat.status !== "closed",
+                )
+                .map(toBotChatView),
+              items,
+              itemCommentsByItemId,
+              waits,
+              workers,
+              now: toBotNowView(buildReadOnlyBotNow(allItems, waits, homeChatRecord.chatId)),
+              automations,
+              connectors,
+              groups,
+              switchStatus: Option.isSome(coordinator) ? coordinator.value : null,
+              changeSeq,
+            };
+          }),
+        );
 
       const registerLocalCoordinator = Effect.fn("ws.registerLocalCoordinator")(function* (
         botId: string,
@@ -3732,23 +3967,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             }),
           ).pipe(Effect.map((wait) => ({ wait }))),
         [WS_METHODS.botNowGet]: (input) =>
-          botRead(bots.getBotNow(input.botId)).pipe(
-            Effect.map((now) => ({
-              needsYou: now.needsYou,
-              working: now.working,
-              needs: now.needs.map((need) => ({
-                kind: need.kind,
-                key: need.key,
-                title: "title" in need && need.title !== undefined ? need.title : null,
-                chatId: "chatId" in need && need.chatId !== undefined ? need.chatId : null,
-              })),
-              passiveWaits: now.passiveWaits.map((wait) => ({
-                key: wait.key,
-                label: wait.label,
-                chatId: wait.chatId ?? null,
-              })),
-            })),
-          ),
+          botRead(bots.getBotNow(input.botId)).pipe(Effect.map(toBotNowView)),
+        [WS_METHODS.botWorkspaceGet]: (input) => botRead(readBotWorkspace(input)),
+        [WS_METHODS.botChangesList]: (input) => botRead(readBotChanges(input)),
         [WS_METHODS.botThreadControlGet]: (input) =>
           botRead(threadControl.getState(input.environmentId, input.threadId)),
         [WS_METHODS.botThreadControlTakeOver]: (input) =>

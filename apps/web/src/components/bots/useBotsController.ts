@@ -4,8 +4,18 @@ import {
   botQueryKeys,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
+  createBotEnvironmentController,
+  createBotIdempotencyRegistry,
+  createBotRpcClientPool,
+  isBotRpcTransportFailure,
+  loadBotWorkspaceSnapshot,
+  type BotRequestToken,
+  type BotRpcConnectionResolution,
+  type BotRpcPooledClient,
   type BotShellState,
+  type BotWorkspaceRpcInvoke,
 } from "@t3tools/client-runtime/bots";
+
 import {
   EnvironmentRegistry,
   EnvironmentSupervisor,
@@ -26,6 +36,8 @@ import {
   type BotWorkerControlState,
   type BotWorkerStatus,
   type BotWorkerSummary,
+  type BotWorkspaceSnapshotView,
+  type BotWorkspaceGetInput,
   type EnvironmentId,
   type EnvironmentMachineKind,
   type ProjectId,
@@ -60,6 +72,13 @@ import {
 } from "../../state/environments";
 import { useVisibleThreadShells } from "../../state/entities";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+
+/** The pooled client helpers moved to the shared runtime; re-exported for existing importers. */
+export {
+  createBotRpcClientPool,
+  isBotRpcTransportFailure,
+  normalizeBotRpcSocketUrl,
+} from "@t3tools/client-runtime/bots";
 
 export type BotTemplatePath = Extract<BotMemoryPath, string>;
 export type BotRpcStatus = "idle" | "loading" | "ready" | "unavailable" | "error";
@@ -96,11 +115,28 @@ export interface BotChatView {
   readonly title: string | null;
   readonly status: "open" | "archived" | "closed";
   readonly parentChatId: string | null;
+  /** The native T3 thread this chat is bound to, once one exists. */
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly threadId?: ThreadId | null | undefined;
+  readonly generation?: number | null | undefined;
+  readonly locationState?: "preparing" | "ready" | "failed" | "closed" | undefined;
   readonly createdEpoch: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archivedAt: string | null;
   readonly closedAt: string | null;
+}
+
+/**
+ * The native thread a chat renders in, or `null` while the server is still preparing it.
+ * A `preparing`/`failed` chat has no thread of its own, so the UI must not fake one.
+ */
+export function botChatThreadRef(chat: BotChatView | null): ScopedThreadRef | null {
+  if (chat === null || chat.locationState !== "ready") return null;
+  const environmentId = chat.environmentId ?? null;
+  const threadId = chat.threadId ?? null;
+  if (environmentId === null || threadId === null) return null;
+  return { environmentId, threadId };
 }
 
 export interface BotMemoryFileView {
@@ -296,8 +332,6 @@ export interface BotGroupsCreateRpcInput {
 export interface BotGroupsMessageSendRpcInput {
   readonly groupId: string;
   readonly threadId: string;
-  readonly senderKind: "user" | "bot";
-  readonly senderId: string;
   readonly text: string;
 }
 
@@ -316,6 +350,10 @@ export interface BotRpcInvoker {
     readonly projectIds?: ReadonlyArray<ProjectId>;
     readonly defaultMachine?: string | null;
     readonly mascot?: string;
+    /** Device IANA zone; the server stores it once with the Bot instead of a follow-up write. */
+    readonly timeZone?: string;
+    readonly goal?: string;
+    readonly soulContent?: string;
     readonly clientRequestId?: string;
   }) => Promise<BotRpcResult<BotCreateResultView>>;
   readonly update: (input: {
@@ -431,6 +469,10 @@ export interface BotRpcInvoker {
     },
   ) => Promise<BotRpcResult<{ readonly wait: BotWaitView }>>;
   readonly nowGet: (botId: BotId) => Promise<BotRpcResult<BotNowView>>;
+  /** One batched read of a Bot's chats, items, per-item comments, waits and settings. */
+  readonly workspaceGet: (input: {
+    readonly botId: BotId;
+  }) => Promise<BotRpcResult<BotWorkspaceSnapshotView>>;
   readonly threadControlGet: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -1039,6 +1081,11 @@ export type BotsControllerAction =
       readonly chats: ReadonlyArray<BotChatView>;
     }
   | {
+      /** One `bots.workspace.get` answer: chats, items, comments, waits and settings together. */
+      readonly type: "workspace-loaded";
+      readonly snapshot: BotWorkspaceSnapshotView;
+    }
+  | {
       readonly type: "comments-loaded";
       readonly itemId: string;
       readonly comments: ReadonlyArray<BotCommentView>;
@@ -1412,6 +1459,47 @@ export function reduceBotsControllerState(
         ...state,
         selectedHomeChat: homeChat,
         sideChats: action.chats.filter((chat) => chat.kind === "side"),
+      };
+    }
+    case "workspace-loaded": {
+      const { snapshot } = action;
+      const botId = snapshot.bot.botId;
+      if (state.selectedBotId !== botId) return state;
+      const serverItemStatusById = Object.fromEntries(
+        snapshot.items.map((item) => [item.itemId, item.status] as const),
+      );
+      const needs = [
+        ...state.shell.needs.filter((need) => need.botId !== botId),
+        ...needsFromBotNow(botId, snapshot.now),
+      ];
+      const shell = applyBotSnapshotUpdate(
+        { ...state.shell, items: snapshot.items.map(botItemSummaryFromView), needs },
+        {
+          type: "bot.upsert",
+          bot: botSummaryFromRecord(snapshot.bot, {
+            needsYou: computeGlobalNeedsYouBadge(needs.filter((need) => need.botId === botId)),
+            working: snapshot.now.working,
+          }),
+        },
+      );
+      const homeChat =
+        snapshot.chats.find((chat) => chat.chatId === snapshot.homeChat.chatId) ??
+        snapshot.homeChat;
+      return {
+        ...state,
+        botRecords: upsertRecord(state.botRecords, snapshot.bot),
+        selectedBot: snapshot.bot,
+        selectedHomeChat: homeChat,
+        sideChats: snapshot.chats.filter((chat) => chat.kind === "side"),
+        comments: Object.values(snapshot.itemCommentsByItemId).flat(),
+        serverItemStatusById,
+        waits: [...snapshot.waits],
+        automations: [...snapshot.automations],
+        connectors: [...snapshot.connectors],
+        coordinatorState: snapshot.switchStatus,
+        groups: [...snapshot.groups],
+        shell,
+        globalNeedsYou: computeGlobalNeedsYouBadge(shell.needs),
       };
     }
     case "needs-replaced": {
@@ -1800,235 +1888,12 @@ const botProtocolLayer = (prepared: PreparedConnection) =>
     ),
   );
 
-const BOT_RPC_TRANSPORT_FAILURE_TAGS = new Set([
-  "RpcClientError",
-  "SocketError",
-  "SocketReadError",
-  "SocketWriteError",
-  "SocketOpenError",
-  "SocketUpgradeError",
-  "SocketCloseError",
-  "HttpClientError",
-]);
-
-export function isBotRpcTransportFailure(error: unknown): boolean {
-  const visit = (value: unknown, depth: number): boolean => {
-    if (depth > 4) return false;
-    const record = asRecord(value);
-    if (record === null) return false;
-    const tag = stringField(record, "_tag");
-    if (tag !== undefined && BOT_RPC_TRANSPORT_FAILURE_TAGS.has(tag)) return true;
-    return visit(record.reason, depth + 1) || visit(record.cause, depth + 1);
-  };
-  return visit(error, 0);
-}
-
 function socketHeadersKey(headers: Readonly<Record<string, string>> | undefined): string {
   if (headers === undefined) return "";
   return Object.keys(headers)
     .sort()
     .map((key) => `${key}:${headers[key] ?? ""}`)
     .join("\n");
-}
-
-export type BotRpcClientPoolResult<A, TFailure> =
-  | { readonly ok: true; readonly value: A }
-  | { readonly ok: false; readonly error: TFailure };
-
-export interface BotRpcPooledClient<TClient, TScope = unknown> {
-  readonly rpcClient: TClient;
-  readonly scope?: TScope;
-  readonly close: () => Promise<void>;
-}
-
-export interface BotRpcResolvedConnection<TConnection> {
-  readonly connection: TConnection;
-  readonly wsUrl: string;
-  readonly authKey?: string;
-}
-
-export type BotRpcConnectionResolution<TConnection, TFailure> =
-  | ({ readonly ok: true } & BotRpcResolvedConnection<TConnection>)
-  | { readonly ok: false; readonly error: TFailure };
-
-export interface BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope = unknown> {
-  readonly resolveConnection: (
-    environmentId: EnvironmentId,
-  ) => Promise<BotRpcConnectionResolution<TConnection, TFailure>>;
-  readonly openClient: (
-    environmentId: EnvironmentId,
-    connection: TConnection,
-  ) => Promise<BotRpcPooledClient<TClient, TScope>>;
-  readonly classifyFailure: (error: unknown) => TFailure;
-  readonly isTransportFailure: (error: unknown) => boolean;
-}
-
-export interface BotRpcClientPool<TClient, TFailure> {
-  readonly run: <A>(
-    environmentId: EnvironmentId,
-    use: (client: TClient) => Promise<A>,
-  ) => Promise<BotRpcClientPoolResult<A, TFailure>>;
-  readonly dispose: () => Promise<void>;
-}
-
-interface PooledBotRpcEntry<TClient, TScope> {
-  readonly environmentId: EnvironmentId;
-  readonly wsUrl: string;
-  readonly authKey: string | undefined;
-  readonly scope: TScope | undefined;
-  readonly rpcClient: TClient;
-  readonly close: () => Promise<void>;
-  lastUsedAt: number;
-  refCount: number;
-  evicted: boolean;
-  closed: boolean;
-}
-
-interface PendingBotRpcEntry<TClient, TScope> {
-  readonly authKey: string | undefined;
-  readonly promise: Promise<PooledBotRpcEntry<TClient, TScope>>;
-}
-
-export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = unknown>(
-  options: BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope>,
-): BotRpcClientPool<TClient, TFailure> {
-  const entries = new Map<EnvironmentId, Map<string, PendingBotRpcEntry<TClient, TScope>>>();
-
-  const removeEntry = (
-    environmentId: EnvironmentId,
-    wsUrl: string,
-    expected: PendingBotRpcEntry<TClient, TScope>,
-  ): void => {
-    const environmentEntries = entries.get(environmentId);
-    if (environmentEntries?.get(wsUrl) !== expected) return;
-    environmentEntries.delete(wsUrl);
-    if (environmentEntries.size === 0) entries.delete(environmentId);
-  };
-
-  const closeEntry = async (entry: PooledBotRpcEntry<TClient, TScope>): Promise<void> => {
-    if (entry.closed) return;
-    entry.closed = true;
-    await entry.close();
-  };
-
-  const evict = async (
-    environmentId: EnvironmentId,
-    wsUrl: string,
-    expected: PendingBotRpcEntry<TClient, TScope>,
-  ): Promise<void> => {
-    removeEntry(environmentId, wsUrl, expected);
-    try {
-      const entry = await expected.promise;
-      entry.evicted = true;
-      if (entry.refCount === 0) {
-        await closeEntry(entry);
-      }
-    } catch {
-      // A failed open has no live scope to close.
-    }
-  };
-
-  const run: BotRpcClientPool<TClient, TFailure>["run"] = async (environmentId, use) => {
-    let resolved: BotRpcConnectionResolution<TConnection, TFailure>;
-    try {
-      resolved = await options.resolveConnection(environmentId);
-    } catch (error) {
-      return { ok: false, error: options.classifyFailure(error) };
-    }
-    if (!resolved.ok) return { ok: false, error: resolved.error };
-    const { connection, wsUrl, authKey } = resolved;
-
-    let environmentEntries = entries.get(environmentId);
-    if (environmentEntries === undefined) {
-      environmentEntries = new Map();
-      entries.set(environmentId, environmentEntries);
-    }
-    for (const [existingUrl, existingPending] of Array.from(environmentEntries)) {
-      if (existingUrl !== wsUrl) {
-        void evict(environmentId, existingUrl, existingPending);
-      }
-    }
-    let pending = environmentEntries.get(wsUrl);
-    if (pending !== undefined && pending.authKey !== authKey) {
-      void evict(environmentId, wsUrl, pending);
-      pending = undefined;
-    }
-    if (pending === undefined) {
-      let created!: PendingBotRpcEntry<TClient, TScope>;
-      const promise = (async () => {
-        const opened = await options.openClient(environmentId, connection);
-        let closePromise: Promise<void> | null = null;
-        const entry: PooledBotRpcEntry<TClient, TScope> = {
-          environmentId,
-          wsUrl,
-          authKey,
-          scope: opened.scope,
-          rpcClient: opened.rpcClient,
-          lastUsedAt: Date.now(),
-          refCount: 0,
-          evicted: false,
-          closed: false,
-          close: () => {
-            closePromise ??= Promise.resolve().then(() => opened.close());
-            return closePromise;
-          },
-        };
-        if (entries.get(environmentId)?.get(wsUrl) !== created) {
-          entry.evicted = true;
-          await closeEntry(entry).catch(() => {});
-        }
-        return entry;
-      })();
-      created = { authKey, promise };
-      environmentEntries.set(wsUrl, created);
-      pending = created;
-    }
-
-    let entry: PooledBotRpcEntry<TClient, TScope>;
-    try {
-      entry = await pending.promise;
-    } catch (error) {
-      removeEntry(environmentId, wsUrl, pending);
-      return { ok: false, error: options.classifyFailure(error) };
-    }
-
-    entry.refCount += 1;
-    try {
-      const value = await use(entry.rpcClient);
-      return { ok: true, value };
-    } catch (error) {
-      if (options.isTransportFailure(error)) {
-        await evict(environmentId, wsUrl, pending);
-      }
-      return { ok: false, error: options.classifyFailure(error) };
-    } finally {
-      entry.refCount -= 1;
-      entry.lastUsedAt = Date.now();
-      if (entry.evicted && entry.refCount === 0) {
-        await closeEntry(entry).catch(() => {});
-      }
-    }
-  };
-
-  const dispose: BotRpcClientPool<TClient, TFailure>["dispose"] = async () => {
-    const pendingEntries = Array.from(entries.values()).flatMap((environmentEntries) =>
-      Array.from(environmentEntries.values()),
-    );
-    entries.clear();
-    const settled = await Promise.allSettled(pendingEntries.map((pending) => pending.promise));
-    const closes: Array<Promise<void>> = [];
-    for (const result of settled) {
-      if (result.status !== "fulfilled") continue;
-      const entry = result.value;
-      entry.evicted = true;
-      if (entry.refCount === 0 && !entry.closed) {
-        closes.push(closeEntry(entry));
-      }
-    }
-    await Promise.allSettled(closes);
-  };
-
-  return { run, dispose };
 }
 
 /** Resolves the prepared connection for a pooled bot RPC session. */
@@ -2135,6 +2000,35 @@ function wrapBotRpc<A, E>(
   return runBotRpc(environmentId, use);
 }
 
+/**
+ * Runs the shared `bots.workspace.get` loader over this environment's pooled client, keeping the
+ * classified failure so a disabled runtime still reads as `disabled`, not as an unknown error.
+ */
+async function loadBotWorkspace(
+  environmentId: EnvironmentId,
+  botId: BotId,
+): Promise<BotRpcResult<BotWorkspaceSnapshotView>> {
+  let failure: BotFailureInfo | null = null;
+  const invoke: BotWorkspaceRpcInvoke = async (method, payload) => {
+    if (method !== BOT_WS_METHODS.workspaceGet) {
+      throw new Error(`Unsupported bot workspace method: ${method}`);
+    }
+    const result = await wrapBotRpc(environmentId, (client) =>
+      client[BOT_WS_METHODS.workspaceGet](payload as BotWorkspaceGetInput),
+    );
+    if (!result.ok) {
+      failure = result.error;
+      throw new Error(result.error.message);
+    }
+    return result.value;
+  };
+  try {
+    return { ok: true, value: await loadBotWorkspaceSnapshot(invoke, { botId }) };
+  } catch (error) {
+    return { ok: false, error: failure ?? classifyBotRpcFailure(error) };
+  }
+}
+
 export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcInvoker {
   return {
     list: () => wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.list]({})),
@@ -2147,6 +2041,9 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.projectIds === undefined ? {} : { projectIds: [...input.projectIds] }),
           ...(input.defaultMachine === undefined ? {} : { defaultMachine: input.defaultMachine }),
           ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+          ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
+          ...(input.goal === undefined ? {} : { goal: input.goal }),
+          ...(input.soulContent === undefined ? {} : { soulContent: input.soulContent }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -2314,6 +2211,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
       ),
     nowGet: (botId) =>
       wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.nowGet]({ botId })),
+    workspaceGet: (input) => loadBotWorkspace(environmentId, input.botId),
     threadControlGet: (environmentIdValue, threadId) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.threadControlGet]({
@@ -2458,8 +2356,9 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.groupsMessageSend]({
           groupId: input.groupId,
           threadId: input.threadId,
-          senderKind: input.senderKind,
-          senderId: input.senderId,
+          // The server accepts owner messages only and resolves the owner from the session.
+          senderKind: "user",
+          senderId: "user",
           text: input.text,
         }),
       ),
@@ -2587,9 +2486,10 @@ export interface BotsStore {
     readonly includeMemory: boolean;
   }) => Promise<BotRpcResult<BotCreateResultView>>;
   readonly deleteBot: (botId: BotId) => Promise<BotRpcResult<boolean>>;
-  readonly openHomeChat: (botId: BotId) => Promise<void>;
-  readonly resetHomeChat: (botId: BotId, chatId?: string) => Promise<void>;
-  readonly openSideChat: (botId: BotId, title: string) => Promise<void>;
+  /** Ensures the home chat's native thread; resolves with the chat so the caller can open it. */
+  readonly openHomeChat: (botId: BotId) => Promise<BotChatView | null>;
+  readonly resetHomeChat: (botId: BotId, chatId?: string) => Promise<BotChatView | null>;
+  readonly openSideChat: (botId: BotId, title: string) => Promise<BotChatView | null>;
   readonly closeSideChat: (botId: BotId, chatId: string) => Promise<void>;
   readonly createItem: (
     botId: BotId,
@@ -2719,13 +2619,53 @@ const SET_ENVIRONMENT_ACTION = (environmentId: EnvironmentId | null): BotsContro
   });
 
 export const useBotsStore = create<BotsStore>()((set, get) => {
-  const markFailure = (failure: BotFailureInfo): void => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+  const environmentGuard = createBotEnvironmentController();
+  const idempotency = createBotIdempotencyRegistry();
+  /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
+  const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
+  /**
+   * The newest begun request per resource, so an answer that a newer request already superseded
+   * cannot land: `canApplyResult` alone lets the oldest of two in-flight reads win.
+   */
+  const latestRequestByKey = new Map<string, BotRequestToken>();
+
+  const beginRequest = (
+    environmentId: EnvironmentId,
+    resourceKey: string,
+    botId?: BotId,
+  ): BotRequestToken => {
+    // The guard follows whatever environment and Bot the view is on, however they were chosen;
+    // each entry bumps the epoch so a token minted before a switch can never land afterwards.
+    if (environmentGuard.state().environmentId !== environmentId) {
+      environmentGuard.selectEnvironment(environmentId);
+    }
+    if (botId !== undefined && environmentGuard.state().selectedBotId !== botId) {
+      environmentGuard.selectBot(botId);
+    }
+    const token = environmentGuard.beginRequest({
+      environmentId,
+      resourceKey,
+      ...(botId === undefined ? {} : { botId }),
+    });
+    latestRequestByKey.set(resourceKey, token);
+    return token;
+  };
+
+  /** Whether this answer still describes what the user is looking at. */
+  const canApply = (token: BotRequestToken): boolean => {
+    if (!environmentGuard.canApplyResult(token)) return false;
+    if (token.resourceKey === undefined) return true;
+    return latestRequestByKey.get(token.resourceKey) === token;
+  };
+
+  const markFailure = (failure: BotFailureInfo, environmentId?: EnvironmentId): void => {
+    const target = environmentId ?? get().controller.environmentId;
+    if (target === null) return;
+    if (get().controller.environmentId !== target) return;
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "load-failed",
-        environmentId,
+        environmentId: target,
         failure,
       }),
     }));
@@ -2740,6 +2680,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null) return;
     const invoker = defaultInvokerFor(environmentId);
+    const token = beginRequest(environmentId, "bots.list");
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "load-started",
@@ -2748,9 +2689,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     }));
     const listResult = await dedupeRead(environmentId, botQueryKeys.list(), () => invoker.list());
     if (!listResult.ok) {
-      markFailure(listResult.error);
+      if (canApply(token)) markFailure(listResult.error, environmentId);
       return;
     }
+    if (!canApply(token)) return;
     const [templatesResult, nowResults] = await Promise.all([
       dedupeRead(environmentId, botQueryKeys.templates(), () => invoker.templatesList()),
       Promise.all(
@@ -2762,14 +2704,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       ),
     ]);
+    if (!canApply(token)) return;
     if (!templatesResult.ok) {
-      markFailure(templatesResult.error);
+      markFailure(templatesResult.error, environmentId);
       return;
     }
     const nowByBotId: Record<string, BotNowView> = {};
     for (const entry of nowResults) {
       if (!entry.result.ok) {
-        markFailure(entry.result.error);
+        markFailure(entry.result.error, environmentId);
         return;
       }
       nowByBotId[entry.botId] = entry.result.value;
@@ -2785,139 +2728,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     }));
   };
 
-  const loadBotDetail = async (botId: BotId): Promise<void> => {
+  /**
+   * One `bots.workspace.get` per selection: the Bot, its home and side chats, items with their
+   * comments, waits, automations, connectors and switch state arrive in a single round trip.
+   */
+  const loadWorkspaceFor = async (botId: BotId): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null) return;
     const invoker = defaultInvokerFor(environmentId);
+    const token = beginRequest(environmentId, `bots.workspace:${botId}`, botId);
     const result = await dedupeRead(environmentId, botQueryKeys.detail(botId), () =>
-      invoker.get(botId),
+      invoker.workspaceGet({ botId }),
     );
-    if (!result.ok) {
-      if (result.error.kind === "disabled") markFailure(result.error);
-      else set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "bot-detail-loaded",
-        bot: result.value.bot,
-        homeChat: result.value.homeChat,
-      }),
-    }));
-  };
-
-  const loadItemsFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const invoker = defaultInvokerFor(environmentId);
-    const result = await dedupeRead(environmentId, botQueryKeys.items(botId), () =>
-      invoker.itemsList(botId),
-    );
+    if (!canApply(token)) return;
     if (!result.ok) {
       reportActionFailure(result.error);
       return;
     }
+    environmentGuard.markApplied(token);
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
-        type: "items-loaded",
-        botId,
-        items: result.value.items,
-      }),
-    }));
-    await Promise.all(result.value.items.map((item) => loadCommentsForItem(item.itemId)));
-  };
-
-  const loadCommentsForItem = async (itemId: string): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.itemComments(itemId), () =>
-      defaultInvokerFor(environmentId).itemCommentsList(itemId),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "comments-loaded",
-        itemId,
-        comments: result.value.comments,
-      }),
-    }));
-  };
-
-  const loadChatsFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.chats(botId), () =>
-      defaultInvokerFor(environmentId).chatsList({ botId }),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "chats-loaded",
-        botId,
-        chats: result.value.chats,
-      }),
-    }));
-  };
-
-  const loadWaitsFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.waits(botId), () =>
-      defaultInvokerFor(environmentId).waitsList({ botId }),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "waits-loaded",
-        botId,
-        waits: result.value.waits,
-      }),
-    }));
-  };
-
-  const loadAutomationsFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.automations(botId), () =>
-      defaultInvokerFor(environmentId).automationsList({ botId }),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "automations-loaded",
-        botId,
-        automations: result.value.automations,
-      }),
-    }));
-  };
-
-  const loadConnectorsFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.connectors(botId), () =>
-      defaultInvokerFor(environmentId).connectorsList({ botId }),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "connectors-loaded",
-        botId,
-        accounts: result.value.accounts,
+        type: "workspace-loaded",
+        snapshot: result.value,
       }),
     }));
   };
@@ -2925,9 +2757,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const loadGroupsData = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null) return;
+    const token = beginRequest(environmentId, "bots.groups");
     const result = await dedupeRead(environmentId, botQueryKeys.groups(), () =>
       defaultInvokerFor(environmentId).groupsList(),
     );
+    if (!canApply(token)) return;
     if (!result.ok) {
       reportActionFailure(result.error);
       return;
@@ -2936,25 +2770,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       controller: reduceBotsControllerState(state.controller, {
         type: "groups-loaded",
         groups: result.value.groups,
-      }),
-    }));
-  };
-
-  const loadSwitchStatusFor = async (botId: BotId): Promise<void> => {
-    const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
-    const result = await dedupeRead(environmentId, botQueryKeys.coordinatorSwitch(botId), () =>
-      defaultInvokerFor(environmentId).switchStatus(botId),
-    );
-    if (!result.ok) {
-      reportActionFailure(result.error);
-      return;
-    }
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "coordinator-state-loaded",
-        botId,
-        state: result.value,
       }),
     }));
   };
@@ -2971,17 +2786,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       };
     }
     const invoker = defaultInvokerFor(environmentId);
+    const timeZone = input.timeZone?.trim() || defaultAutomationTimeZone();
+    const goal = input.goal?.trim() ?? "";
+    // One key per create intent: a retried submit replays the same Bot instead of minting a second.
+    const intentKey =
+      input.clientRequestId?.trim() || `${input.name ?? ""}|${input.templateId ?? ""}`;
+    const clientRequestId = idempotency.clientRequestIdFor("bots.create", intentKey);
     const draft = buildBotCreateDraft({
       name: input.name,
       templateId: input.templateId,
       defaultMachine: input.defaultMachine,
-      clientRequestId: input.clientRequestId,
+      clientRequestId,
     });
+    // The goal and device time zone travel inside `bots.create`; no follow-up SOUL.md write.
+    const soulContent = botSoulSeed({ existing: null, goal, timeZone });
     const result = await invoker.create({
       ...(draft.name === null ? {} : { name: draft.name }),
       ...(draft.templateId === null ? {} : { templateId: draft.templateId }),
       ...(draft.defaultMachine === null ? {} : { defaultMachine: draft.defaultMachine }),
       ...(draft.mascot === null ? {} : { mascot: draft.mascot }),
+      timeZone,
+      ...(goal.length === 0 ? {} : { goal }),
+      ...(soulContent === null ? {} : { soulContent }),
       clientRequestId: draft.clientRequestId,
       ...(draft.projectIds.length === 0 ? {} : { projectIds: draft.projectIds }),
     });
@@ -2989,6 +2815,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (result.error.kind === "disabled") markFailure(result.error);
       return result;
     }
+    idempotency.acknowledge("bots.create", intentKey);
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "bot-created",
@@ -2996,47 +2823,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         homeChat: result.value.homeChat,
       }),
     }));
-    const goal = input.goal?.trim() ?? "";
-    const timeZone = input.timeZone?.trim() ?? "";
-    if (goal.length > 0 || timeZone.length > 0) {
-      const fileResult = await invoker.homeFileRead(result.value.bot.botId, "SOUL.md");
-      if (!fileResult.ok) {
-        set((state) => ({
-          controller: {
-            ...state.controller,
-            notice: mSource(
-              msg`Bot created, but its SOUL.md could not be read for the initial goal: ${{
-                message: fileResult.error.message,
-              }}`,
-            ),
-          },
-        }));
-      } else {
-        const content = botSoulSeed({
-          existing: fileResult.value.content,
-          goal,
-          timeZone,
-        });
-        if (content !== null && content !== (fileResult.value.content ?? "")) {
-          const writeResult = await invoker.homeFileWrite(result.value.bot.botId, {
-            path: "SOUL.md",
-            content,
-            baseVersion: fileResult.value.revision,
-            clientRequestId: `${draft.clientRequestId}:soul`,
-          });
-          if (!writeResult.ok) {
-            set((state) => ({
-              controller: {
-                ...state.controller,
-                notice: mSource(
-                  msg`Bot created, but its SOUL.md could not be saved: ${{ message: writeResult.error.message }}`,
-                ),
-              },
-            }));
-          }
-        }
-      }
-    }
     return result;
   };
 
@@ -3074,7 +2860,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     const [controlResult] = await Promise.all([
       invoker.threadControlGet(sourceThread.environmentId, sourceThread.threadId),
       get().controller.selectedBotId === result.value.botId
-        ? loadItemsFor(result.value.botId).then(() => loadChatsFor(result.value.botId))
+        ? loadWorkspaceFor(result.value.botId)
         : Promise.resolve(),
     ]);
     if (controlResult.ok) {
@@ -3100,6 +2886,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     const current = get();
     const environmentId = current.controller.environmentId;
     if (environmentId === null) return;
+    const token = beginRequest(environmentId, "bots.workers");
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "worker-scan-started",
@@ -3134,6 +2921,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       !directWorkersResult.ok && directWorkersResult.error.kind !== "disabled"
         ? directWorkersResult.error.message
         : null;
+    if (!canApply(token)) return;
     set((state) => {
       if (state.controller.workerScanKey !== scanKey) return state;
       if (failures.length > 0) {
@@ -3171,6 +2959,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     environmentId: null,
     setEnvironment: (environmentId) => {
       readRequests.clear();
+      latestRequestByKey.clear();
+      // A new epoch even when the id repeats, so an answer for A->B->A cannot land on the new A.
+      environmentGuard.selectEnvironment(environmentId);
       const current = get();
       if (current.controller.environmentId === environmentId) {
         void loadCurrent();
@@ -3183,6 +2974,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       await loadCurrent();
     },
     selectBot: async (botId) => {
+      environmentGuard.selectBot(botId);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "select-bot",
@@ -3190,30 +2982,16 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       if (botId === null) return;
-      await Promise.all([
-        loadBotDetail(botId),
-        loadItemsFor(botId),
-        loadChatsFor(botId),
-        loadWaitsFor(botId),
-        loadAutomationsFor(botId),
-        loadConnectorsFor(botId),
-      ]);
+      await loadWorkspaceFor(botId);
     },
     refreshSelectedBot: async () => {
       const botId = get().controller.selectedBotId;
       if (botId === null) return;
-      await Promise.all([
-        loadBotDetail(botId),
-        loadItemsFor(botId),
-        loadChatsFor(botId),
-        loadWaitsFor(botId),
-        loadAutomationsFor(botId),
-        loadConnectorsFor(botId),
-      ]);
+      await loadWorkspaceFor(botId);
     },
     refreshItems: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
-      if (target !== null) await loadItemsFor(target);
+      if (target !== null) await loadWorkspaceFor(target);
     },
     createBot: async (input) => createBotWithTransport(get(), input),
     updateBot: async (input) => {
@@ -3224,13 +3002,16 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const result = await defaultInvokerFor(environmentId).update(input);
+      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.defaultMachine ?? ""}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
+      const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
       if (!result.ok) {
         if (result.error.kind === "disabled") markFailure(result.error);
         else
           set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return result;
       }
+      idempotency.acknowledge("bots.update", intentKey);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "bot-updated",
@@ -3247,13 +3028,16 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const result = await defaultInvokerFor(environmentId).copy(input);
+      const intentKey = `${input.sourceBotId}|${input.name}|${input.includeMemory}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.copy", intentKey);
+      const result = await defaultInvokerFor(environmentId).copy({ ...input, clientRequestId });
       if (!result.ok) {
         if (result.error.kind === "disabled") markFailure(result.error);
         else
           set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return result;
       }
+      idempotency.acknowledge("bots.copy", intentKey);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "bot-created",
@@ -3288,27 +3072,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
     openHomeChat: async (botId) => {
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) return;
+      if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).homeChatOpen(botId);
       if (!result.ok) {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-        return;
+        return null;
       }
+      // The answer carries the freshly prepared native binding, so no second chat read is needed.
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "home-chat-updated",
           chat: result.value.chat,
         }),
       }));
-      await loadChatsFor(botId);
+      return result.value.chat;
     },
     resetHomeChat: async (botId, chatId) => {
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) return;
+      if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).homeChatReset(botId, chatId);
       if (!result.ok) {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-        return;
+        return null;
       }
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
@@ -3316,15 +3101,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
-      await loadChatsFor(botId);
+      return result.value.chat;
     },
     openSideChat: async (botId, title) => {
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) return;
+      if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).sideChatOpen(botId, title);
       if (!result.ok) {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-        return;
+        return null;
       }
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
@@ -3332,7 +3117,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
-      await loadChatsFor(botId);
+      return result.value.chat;
     },
     closeSideChat: async (botId, chatId) => {
       const environmentId = get().controller.environmentId;
@@ -3348,16 +3133,21 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           chat: result.value.chat,
         }),
       }));
-      await loadChatsFor(botId);
     },
     createItem: async (botId, input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return;
-      const result = await defaultInvokerFor(environmentId).itemCreate(botId, input);
+      const intentKey = `${botId}|${input.title}|${input.description ?? ""}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.items.create", intentKey);
+      const result = await defaultInvokerFor(environmentId).itemCreate(botId, {
+        ...input,
+        clientRequestId,
+      });
       if (!result.ok) {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return;
       }
+      idempotency.acknowledge("bots.items.create", intentKey);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "item-upserted",
@@ -3384,21 +3174,24 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     addComment: async (itemId, body) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return;
+      const intentKey = `${itemId}|${body}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.items.comment.add", intentKey);
       const result = await defaultInvokerFor(environmentId).itemCommentAdd(itemId, {
         authorKind: "owner",
         body,
+        clientRequestId,
       });
       if (!result.ok) {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return;
       }
+      idempotency.acknowledge("bots.items.comment.add", intentKey);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "comment-added",
           comment: result.value.comment,
         }),
       }));
-      await loadCommentsForItem(itemId);
     },
     upsertWait: async (botId, input) => {
       const environmentId = get().controller.environmentId;
@@ -3414,7 +3207,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           wait: result.value.wait,
         }),
       }));
-      await loadWaitsFor(botId);
     },
     resolveWait: async (waitId, resolution, status = "resolved") => {
       const environmentId = get().controller.environmentId;
@@ -3433,7 +3225,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           wait: result.value.wait,
         }),
       }));
-      await loadWaitsFor(result.value.wait.botId);
     },
     scanWorkers: async (scanKey) => scanWorkersWithTransport(scanKey),
     takeOverThread: async (worker) => {
@@ -3493,7 +3284,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     submitHandoff: async (input) => submitHandoffWithTransport(get(), input),
     loadAutomations: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
-      if (target !== null) await loadAutomationsFor(target);
+      if (target !== null) await loadWorkspaceFor(target);
     },
     upsertAutomation: async (botId, input) => {
       const environmentId = get().controller.environmentId;
@@ -3575,7 +3366,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
     loadConnectors: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
-      if (target !== null) await loadConnectorsFor(target);
+      if (target !== null) await loadWorkspaceFor(target);
     },
     connectConnector: async (botId, input) => {
       const environmentId = get().controller.environmentId;
@@ -3661,18 +3452,38 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     sendGroupMessage: async (input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
-      const result = await defaultInvokerFor(environmentId).groupsMessageSend(input);
-      if (!result.ok) {
-        reportActionFailure(result.error);
+      // Group messages are always sent as the owner; the server resolves who the owner is.
+      const intentKey = `${input.groupId}|${input.threadId}|${input.text}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.groups.message.send", intentKey);
+      const inFlight = groupSends.get(clientRequestId);
+      if (inFlight !== undefined) return inFlight;
+      const send = (async (): Promise<BotRpcResult<BotGroupRouteView>> => {
+        // `bots.groups.message.send` mints its own replay key server-side; this one collapses
+        // duplicate client retries of one message so a double click never queues two sends.
+        const result = await defaultInvokerFor(environmentId).groupsMessageSend({
+          groupId: input.groupId,
+          threadId: input.threadId,
+          text: input.text,
+        });
+        if (!result.ok) {
+          reportActionFailure(result.error);
+          return result;
+        }
+        idempotency.acknowledge("bots.groups.message.send", intentKey);
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-route-recorded",
+            route: result.value,
+          }),
+        }));
         return result;
+      })();
+      groupSends.set(clientRequestId, send);
+      try {
+        return await send;
+      } finally {
+        groupSends.delete(clientRequestId);
       }
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "group-route-recorded",
-          route: result.value,
-        }),
-      }));
-      return result;
     },
     stopGroupRun: async (input) => {
       const environmentId = get().controller.environmentId;
@@ -3692,7 +3503,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
     loadSwitchStatus: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
-      if (target !== null) await loadSwitchStatusFor(target);
+      if (target !== null) await loadWorkspaceFor(target);
     },
     runSwitchPreflight: async (input) => {
       const environmentId = get().controller.environmentId;

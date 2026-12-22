@@ -17,6 +17,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   BOT_TEMPLATE_CATEGORIES,
+  botChatThreadState,
   deviceTimeZone,
   normalizeBotCreateRouteParams,
   resolveBotEnvironmentId,
@@ -126,7 +127,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     selectedEnvironmentId: params.environmentId,
     environments,
   });
-  const { createBot, seedBotHome } = useMobileBots(environmentId);
+  const { createBot } = useMobileBots(environmentId);
   const {
     templates,
     loading: templatesLoading,
@@ -156,6 +157,8 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     const result = await createBot({
       name: name.trim().length === 0 ? null : name,
       templateId,
+      goal,
+      timeZone,
     });
     if (!result.ok) {
       setCreating(false);
@@ -163,15 +166,19 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       return;
     }
     const created = result.value.bot;
-    if (goal.trim().length > 0 || timeZone.trim().length > 0) {
-      await seedBotHome({ botId: created.botId, goal, timeZone });
-    }
+    const target = botChatThreadState(result.value.homeChat).target;
     setCreating(false);
+    // The bot's native thread is already bound, so the user lands in T3's own chat screen.
     navigation.dispatch(
-      StackActions.replace("BotHome", {
-        botId: String(created.botId),
-        ...(environmentId === null ? {} : { environmentId: String(environmentId) }),
-      }),
+      target === null
+        ? StackActions.replace("BotHome", {
+            botId: String(created.botId),
+            environmentId: String(environmentId),
+          })
+        : StackActions.replace("Thread", {
+            environmentId: String(target.environmentId),
+            threadId: String(target.threadId),
+          }),
     );
   };
 
@@ -245,7 +252,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             onChangeText={setTimeZone}
           />
           <Text className="text-xs text-foreground-muted">
-            {gt`Goal and time zone are saved to the bot's SOUL.md after creation.`}
+            {gt`Goal and time zone are saved when the bot is created.`}
           </Text>
         </View>
 

@@ -226,8 +226,23 @@ export function buildBotCreateRequest(input: BotCreateDraftInput): BotCreateDraf
   return buildBotCreateDraft(input);
 }
 
+export interface BotCreateConversationInput {
+  readonly goal?: string | null | undefined;
+  readonly timeZone?: string | null | undefined;
+}
+
 /** `buildBotCreateDraft` normalizes omitted fields to null; the wire input omits them. */
-export function botCreateInputFromDraft(draft: BotCreateDraft): BotCreateInput {
+export function botCreateInputFromDraft(
+  draft: BotCreateDraft,
+  conversation: BotCreateConversationInput = {},
+): BotCreateInput {
+  const goal = trimmedOrNull(conversation.goal);
+  const timeZone = trimmedOrNull(conversation.timeZone);
+  // A template ships its own SOUL.md, so only a blank bot seeds one at creation.
+  const soulContent =
+    draft.templateId === null
+      ? botSoulSeed({ existing: null, goal: goal ?? "", timeZone: timeZone ?? "" })
+      : null;
   return {
     clientRequestId: draft.clientRequestId,
     projectIds: draft.projectIds,
@@ -235,6 +250,9 @@ export function botCreateInputFromDraft(draft: BotCreateDraft): BotCreateInput {
     ...(draft.templateId === null ? {} : { templateId: draft.templateId }),
     ...(draft.mascot === null ? {} : { mascot: draft.mascot }),
     ...(draft.defaultMachine === null ? {} : { defaultMachine: draft.defaultMachine }),
+    ...(goal === null ? {} : { goal }),
+    ...(timeZone === null ? {} : { timeZone }),
+    ...(soulContent === null ? {} : { soulContent }),
   };
 }
 
@@ -349,6 +367,37 @@ export function botHomeChatFromViews<
   return sorted[0]?.chat ?? null;
 }
 
+export interface BotChatThreadTarget {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}
+
+export type BotChatLocationState = "preparing" | "ready" | "failed" | "closed" | "unbound";
+
+export interface BotChatThreadState {
+  /** The native thread to open, once the server has bound one. */
+  readonly target: BotChatThreadTarget | null;
+  readonly locationState: BotChatLocationState;
+}
+
+/** A chat's real binding: the native thread to open, or the state it is stuck in. */
+export function botChatThreadState(
+  chat: {
+    readonly environmentId?: EnvironmentId | null | undefined;
+    readonly threadId?: ThreadId | null | undefined;
+    readonly locationState?: BotChatLocationState | undefined;
+  } | null,
+): BotChatThreadState {
+  const environmentId = chat?.environmentId ?? null;
+  const threadId = chat?.threadId ?? null;
+  const target = environmentId === null || threadId === null ? null : { environmentId, threadId };
+  return {
+    target,
+    locationState:
+      target === null ? (chat?.locationState ?? "unbound") : (chat?.locationState ?? "ready"),
+  };
+}
+
 export interface BotWorkerControlLike {
   readonly state: "user_owned" | "bot_managed" | "user_taken_over";
   readonly controlVersion: number;
@@ -361,29 +410,41 @@ export interface BotWorkerViewLike {
   readonly bindingId: string;
   readonly updatedAt: string;
   readonly control: BotWorkerControlLike;
+  /** A native run status, when the worker record reports one. */
+  readonly status?: string | null | undefined;
 }
 
-export function botWorkerStatusFromControlState(
-  state: BotWorkerControlLike["state"],
-): BotWorkerSummary["status"] {
-  switch (state) {
-    case "user_taken_over":
-      return "running";
-    case "bot_managed":
-      return "waiting";
-    case "user_owned":
-      return "completed";
-  }
+/** Control state says who drives a thread; it never says whether a run is happening. */
+export type BotWorkerRunStatus = BotWorkerSummary["status"] | "unknown";
+
+const BOT_WORKER_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "waiting",
+  "needs_you",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+export interface MobileBotWorkerSummary extends Omit<BotWorkerSummary, "status"> {
+  readonly status: BotWorkerRunStatus;
 }
 
-export function botWorkerSummaryFromView(view: BotWorkerViewLike): BotWorkerSummary {
+export function botWorkerRunStatusFromView(view: BotWorkerViewLike): BotWorkerRunStatus {
+  const status = typeof view.status === "string" ? view.status : null;
+  return status !== null && BOT_WORKER_RUN_STATUSES.has(status)
+    ? (status as BotWorkerSummary["status"])
+    : "unknown";
+}
+
+export function botWorkerSummaryFromView(view: BotWorkerViewLike): MobileBotWorkerSummary {
   return {
     botId: BotId.make(view.botId),
     environmentId: EnvironmentId.make(view.workerEnvironmentId),
     threadId: ThreadId.make(view.workerThreadId),
     controlState: view.control.state,
     controlVersion: view.control.controlVersion,
-    status: botWorkerStatusFromControlState(view.control.state),
+    status: botWorkerRunStatusFromView(view),
     updatedAt: view.updatedAt,
   };
 }

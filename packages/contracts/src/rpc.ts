@@ -752,6 +752,8 @@ export const WS_METHODS = {
   botWaitUpsert: "bots.waits.upsert",
   botWaitResolve: "bots.waits.resolve",
   botNowGet: "bots.now.get",
+  botWorkspaceGet: "bots.workspace.get",
+  botChangesList: "bots.changes.list",
   botThreadControlGet: "bots.threadControl.get",
   botThreadControlTakeOver: "bots.threadControl.takeOver",
   botThreadControlHandBack: "bots.threadControl.handBack",
@@ -3478,6 +3480,69 @@ const BotCoordinatorStateView = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 
+/**
+ * One consistent read of everything a client needs to render a bot, plus the `bot_changes`
+ * watermark read in the same database view. Read-only: unlike `bots.now.get` it never opens
+ * or creates a chat.
+ */
+export const BotWorkspaceGetInput = Schema.Struct({
+  botId: BotId,
+  /** Closed chats stay out of the default payload; open and archived ones stay in. */
+  includeClosedChats: Schema.optionalKey(Schema.Boolean),
+  /** Done and canceled items stay out of the default payload. */
+  includeAllItems: Schema.optionalKey(Schema.Boolean),
+  /** Most recent comments kept per item; `0` keeps none. Defaults to 20. */
+  itemCommentLimit: Schema.optionalKey(NonNegativeInt),
+});
+export type BotWorkspaceGetInput = typeof BotWorkspaceGetInput.Type;
+
+export const BotWorkspaceSnapshotView = Schema.Struct({
+  bot: BotRecordView,
+  homeChat: BotChatView,
+  chats: Schema.Array(BotChatView),
+  items: Schema.Array(BotItemView),
+  /** Comments per item, replacing one `bots.items.comments.list` round trip per item. */
+  itemCommentsByItemId: Schema.Record(Schema.String, Schema.Array(BotItemCommentView)),
+  waits: Schema.Array(BotWaitView),
+  workers: Schema.Array(BotWorkerView),
+  now: BotNowView,
+  automations: Schema.Array(BotAutomationView),
+  connectors: Schema.Array(BotConnectorAccountView),
+  groups: Schema.Array(BotGroupView),
+  switchStatus: Schema.NullOr(BotCoordinatorStateView),
+  /** `bot_changes` watermark of this view; poll `bots.changes.list` after it. */
+  changeSeq: NonNegativeInt,
+});
+export type BotWorkspaceSnapshotView = typeof BotWorkspaceSnapshotView.Type;
+
+export const BotChangesListInput = Schema.Struct({
+  sinceSeq: NonNegativeInt,
+  botId: Schema.optionalKey(BotId),
+  /** Bounded read; the server defaults to 200 and caps at 500. */
+  limit: Schema.optionalKey(PositiveInt),
+});
+export type BotChangesListInput = typeof BotChangesListInput.Type;
+
+export const BotResourceChangeView = Schema.Struct({
+  seq: NonNegativeInt,
+  resourceKind: TrimmedNonEmptyString,
+  resourceId: TrimmedNonEmptyString,
+  botId: Schema.NullOr(BotId),
+  version: NonNegativeInt,
+  deleted: Schema.Boolean,
+  createdAt: IsoDateTime,
+});
+export type BotResourceChangeView = typeof BotResourceChangeView.Type;
+
+export const BotChangesListView = Schema.Struct({
+  /** Current `bot_changes` high-water mark, even when `changes` is empty or truncated. */
+  latestSeq: NonNegativeInt,
+  changes: Schema.Array(BotResourceChangeView),
+  /** The caller's cursor is ahead of this database (a restore or a replaced database). */
+  resetRequired: Schema.Boolean,
+});
+export type BotChangesListView = typeof BotChangesListView.Type;
+
 const BotInflightActionView = Schema.Struct({
   actionId: TrimmedNonEmptyString,
   botId: BotId,
@@ -3756,6 +3821,18 @@ const WsBotWorkersListRpc = Rpc.make(WS_METHODS.botWorkersList, {
   error: BotRpcFailure,
 });
 
+const WsBotWorkspaceGetRpc = Rpc.make(WS_METHODS.botWorkspaceGet, {
+  payload: BotWorkspaceGetInput,
+  success: BotWorkspaceSnapshotView,
+  error: BotRpcFailure,
+});
+
+const WsBotChangesListRpc = Rpc.make(WS_METHODS.botChangesList, {
+  payload: BotChangesListInput,
+  success: BotChangesListView,
+  error: BotRpcFailure,
+});
+
 const WsBotHandoffThreadRpc = Rpc.make(WS_METHODS.botHandoffThread, {
   payload: BotHandoffThreadInput,
   success: BotHandoffResultView,
@@ -3923,6 +4000,8 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotItemCommentsListRpc,
   WsBotWaitsListRpc,
   WsBotWorkersListRpc,
+  WsBotWorkspaceGetRpc,
+  WsBotChangesListRpc,
   WsBotHandoffThreadRpc,
   WsBotAutomationsListRpc,
   WsBotAutomationsUpsertRpc,

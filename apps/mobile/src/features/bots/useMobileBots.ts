@@ -6,11 +6,13 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
+  type BotCreateInput,
   type BotId,
   type BotNeedSummary,
   type BotSummary,
   type BotTemplateCategory,
   type BotTemplateSummary,
+  type BotWorkspaceSnapshotView,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -27,14 +29,23 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
-  applyBotSnapshotUpdate,
   BOT_WS_METHODS,
+  BOT_WORKSPACE_WS_METHODS,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
+  createBotEnvironmentController,
+  createBotIdempotencyRegistry,
+  createBotRpcClientPool,
   filterTemplatesByCategoryAndQuery,
+  isBotRpcTransportFailure,
+  loadBotWorkspaceSnapshot,
+  normalizeBotRpcSocketUrl,
   sortBotsForHeader,
   type BotCreateDraftInput,
-  type BotShellState,
+  type BotRequestToken,
+  type BotRpcConnectionResolution,
+  type BotRpcPooledClient,
+  type BotWorkspaceRpcInvoke,
 } from "@t3tools/client-runtime/bots";
 import { msg, mSource } from "gt-react-native";
 import { provideAtomRuntime } from "@t3tools/client-runtime/state/runtime";
@@ -53,17 +64,12 @@ import { useEffect, useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
-  botAutomationSummaryFromView,
   botConnectorAccountSummaryFromView,
-  botHomeChatFromViews,
-  botItemSummaryFromView,
   botSideChatsFromViews,
   botSummaryFromRecord,
-  botSoulSeed,
   botWorkerBindingsFromViews,
   botWorkerBindingId,
   botWorkerKey,
-  botWorkerStatusFromControlState,
   botWorkerSummaryFromView,
   botCreateInputFromDraft,
   buildBotAutomationUpsertPayload,
@@ -71,17 +77,17 @@ import {
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
   buildBotHandoffThreadPayload,
+  deviceTimeZone,
   isBotsDisabledError,
   toBotRpcFailure,
-  upsertBotAutomationSummary,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
   type BotAutomationDraftInput,
   type BotConnectorAccountSummary,
   type BotConnectorConnectDraftInput,
-  type BotItemLike,
   type BotRpcFailure,
   type BotVersionConflict,
+  type MobileBotWorkerSummary,
 } from "./botLogic";
 
 type ConnectionRuntimeModule = typeof import("../../connection/runtime");
@@ -190,9 +196,6 @@ type BotMemoryUndoResult = Effect.Success<
 type BotThreadControlResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.threadControlGet]>
 >;
-type BotWorkersListResult = Effect.Success<
-  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.workersList]>
->;
 type BotHandoffThreadResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.handoffThread]>
 >;
@@ -236,7 +239,6 @@ export type BotCommentView = BotItemCommentResult["comment"];
 export type BotHomeFileView = BotHomeFileReadResult;
 export type BotMemoryRevisionView = BotMemoryRevisionsResult["revisions"][number];
 export type BotThreadControlView = BotThreadControlResult;
-export type BotWorkerView = BotWorkersListResult["workers"][number];
 export type BotHandoffResultView = BotHandoffThreadResult;
 export type BotAutomationView = BotAutomationsListResult["automations"][number];
 export type BotConnectorAccountView = BotConnectorsListResult["accounts"][number];
@@ -246,15 +248,6 @@ export type BotCoordinatorStateView = NonNullable<BotSwitchStatusResult>;
 export type BotCallResult<A> =
   | { readonly ok: true; readonly value: A }
   | { readonly ok: false; readonly error: BotRpcFailure };
-
-const EMPTY_BOT_SHELL: BotShellState = {
-  bots: [],
-  chats: [],
-  items: [],
-  workers: [],
-  needs: [],
-  automations: [],
-};
 
 function withBotProtocolParams(socketUrl: string): string {
   const url = new URL(socketUrl);
@@ -376,35 +369,7 @@ const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(fun
   }
 });
 
-const BOT_RPC_TRANSPORT_FAILURE_TAGS = new Set([
-  "RpcClientError",
-  "SocketError",
-  "SocketReadError",
-  "SocketWriteError",
-  "SocketOpenError",
-  "SocketUpgradeError",
-  "SocketCloseError",
-  "HttpClientError",
-]);
-
-export function isBotRpcTransportFailure(error: unknown): boolean {
-  const visit = (value: unknown, depth: number): boolean => {
-    if (depth > 4 || typeof value !== "object" || value === null) return false;
-    const record = value as Readonly<Record<string, unknown>>;
-    const tag = typeof record._tag === "string" ? record._tag : undefined;
-    if (tag !== undefined && BOT_RPC_TRANSPORT_FAILURE_TAGS.has(tag)) return true;
-    return visit(record.reason, depth + 1) || visit(record.cause, depth + 1);
-  };
-  return visit(error, 0);
-}
-
-export function normalizeBotRpcSocketUrl(socketUrl: string): string {
-  const url = new URL(socketUrl);
-  url.searchParams.delete("wsTicket");
-  url.searchParams.delete("dpop");
-  url.searchParams.sort();
-  return url.toString();
-}
+export { createBotRpcClientPool, isBotRpcTransportFailure, normalizeBotRpcSocketUrl };
 
 function socketHeadersKey(headers: Readonly<Record<string, string>> | undefined): string {
   if (headers === undefined) return "";
@@ -412,206 +377,6 @@ function socketHeadersKey(headers: Readonly<Record<string, string>> | undefined)
     .sort()
     .map((key) => `${key}:${headers[key] ?? ""}`)
     .join("\n");
-}
-
-export type BotRpcClientPoolResult<A, TFailure> =
-  | { readonly ok: true; readonly value: A }
-  | { readonly ok: false; readonly error: TFailure };
-
-export interface BotRpcPooledClient<TClient, TScope = unknown> {
-  readonly rpcClient: TClient;
-  readonly scope?: TScope;
-  readonly close: () => Promise<void>;
-}
-
-export interface BotRpcResolvedConnection<TConnection> {
-  readonly connection: TConnection;
-  readonly wsUrl: string;
-  readonly authKey?: string;
-}
-
-export type BotRpcConnectionResolution<TConnection, TFailure> =
-  | ({ readonly ok: true } & BotRpcResolvedConnection<TConnection>)
-  | { readonly ok: false; readonly error: TFailure };
-
-export interface BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope = unknown> {
-  readonly resolveConnection: (
-    environmentId: EnvironmentId,
-  ) => Promise<BotRpcConnectionResolution<TConnection, TFailure>>;
-  readonly openClient: (
-    environmentId: EnvironmentId,
-    connection: TConnection,
-  ) => Promise<BotRpcPooledClient<TClient, TScope>>;
-  readonly classifyFailure: (error: unknown) => TFailure;
-  readonly isTransportFailure: (error: unknown) => boolean;
-}
-
-export interface BotRpcClientPool<TClient, TFailure> {
-  readonly run: <A>(
-    environmentId: EnvironmentId,
-    use: (client: TClient) => Promise<A>,
-  ) => Promise<BotRpcClientPoolResult<A, TFailure>>;
-  readonly dispose: () => Promise<void>;
-}
-
-interface PooledBotRpcEntry<TClient, TScope> {
-  readonly environmentId: EnvironmentId;
-  readonly wsUrl: string;
-  readonly authKey: string | undefined;
-  readonly scope: TScope | undefined;
-  readonly rpcClient: TClient;
-  readonly close: () => Promise<void>;
-  lastUsedAt: number;
-  refCount: number;
-  evicted: boolean;
-  closed: boolean;
-}
-
-interface PendingBotRpcEntry<TClient, TScope> {
-  readonly authKey: string | undefined;
-  readonly promise: Promise<PooledBotRpcEntry<TClient, TScope>>;
-}
-
-export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = unknown>(
-  options: BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope>,
-): BotRpcClientPool<TClient, TFailure> {
-  const entries = new Map<EnvironmentId, Map<string, PendingBotRpcEntry<TClient, TScope>>>();
-
-  const removeEntry = (
-    environmentId: EnvironmentId,
-    wsUrl: string,
-    expected: PendingBotRpcEntry<TClient, TScope>,
-  ): void => {
-    const environmentEntries = entries.get(environmentId);
-    if (environmentEntries?.get(wsUrl) !== expected) return;
-    environmentEntries.delete(wsUrl);
-    if (environmentEntries.size === 0) entries.delete(environmentId);
-  };
-
-  const closeEntry = async (entry: PooledBotRpcEntry<TClient, TScope>): Promise<void> => {
-    if (entry.closed) return;
-    entry.closed = true;
-    await entry.close();
-  };
-
-  const evict = async (
-    environmentId: EnvironmentId,
-    wsUrl: string,
-    expected: PendingBotRpcEntry<TClient, TScope>,
-  ): Promise<void> => {
-    removeEntry(environmentId, wsUrl, expected);
-    try {
-      const entry = await expected.promise;
-      entry.evicted = true;
-      if (entry.refCount === 0) {
-        await closeEntry(entry);
-      }
-    } catch {
-      // A failed open has no live scope to close.
-    }
-  };
-
-  const run: BotRpcClientPool<TClient, TFailure>["run"] = async (environmentId, use) => {
-    let resolved: BotRpcConnectionResolution<TConnection, TFailure>;
-    try {
-      resolved = await options.resolveConnection(environmentId);
-    } catch (error) {
-      return { ok: false, error: options.classifyFailure(error) };
-    }
-    if (!resolved.ok) return { ok: false, error: resolved.error };
-    const { connection, wsUrl, authKey } = resolved;
-
-    let environmentEntries = entries.get(environmentId);
-    if (environmentEntries === undefined) {
-      environmentEntries = new Map();
-      entries.set(environmentId, environmentEntries);
-    }
-    for (const [existingUrl, existingPending] of Array.from(environmentEntries)) {
-      if (existingUrl !== wsUrl) {
-        void evict(environmentId, existingUrl, existingPending);
-      }
-    }
-    let pending = environmentEntries.get(wsUrl);
-    if (pending !== undefined && pending.authKey !== authKey) {
-      void evict(environmentId, wsUrl, pending);
-      pending = undefined;
-    }
-    if (pending === undefined) {
-      let created!: PendingBotRpcEntry<TClient, TScope>;
-      const promise = (async () => {
-        const opened = await options.openClient(environmentId, connection);
-        let closePromise: Promise<void> | null = null;
-        const entry: PooledBotRpcEntry<TClient, TScope> = {
-          environmentId,
-          wsUrl,
-          authKey,
-          scope: opened.scope,
-          rpcClient: opened.rpcClient,
-          lastUsedAt: Date.now(),
-          refCount: 0,
-          evicted: false,
-          closed: false,
-          close: () => {
-            closePromise ??= Promise.resolve().then(() => opened.close());
-            return closePromise;
-          },
-        };
-        if (entries.get(environmentId)?.get(wsUrl) !== created) {
-          entry.evicted = true;
-          await closeEntry(entry).catch(() => {});
-        }
-        return entry;
-      })();
-      created = { authKey, promise };
-      environmentEntries.set(wsUrl, created);
-      pending = created;
-    }
-
-    let entry: PooledBotRpcEntry<TClient, TScope>;
-    try {
-      entry = await pending.promise;
-    } catch (error) {
-      removeEntry(environmentId, wsUrl, pending);
-      return { ok: false, error: options.classifyFailure(error) };
-    }
-
-    entry.refCount += 1;
-    try {
-      const value = await use(entry.rpcClient);
-      return { ok: true, value };
-    } catch (error) {
-      if (options.isTransportFailure(error)) {
-        await evict(environmentId, wsUrl, pending);
-      }
-      return { ok: false, error: options.classifyFailure(error) };
-    } finally {
-      entry.refCount -= 1;
-      entry.lastUsedAt = Date.now();
-      if (entry.evicted && entry.refCount === 0) {
-        await closeEntry(entry).catch(() => {});
-      }
-    }
-  };
-
-  const dispose: BotRpcClientPool<TClient, TFailure>["dispose"] = async () => {
-    const pendingEntries = Array.from(entries.values()).flatMap((environmentEntries) =>
-      Array.from(environmentEntries.values()),
-    );
-    entries.clear();
-    const settled = await Promise.allSettled(pendingEntries.map((pending) => pending.promise));
-    const closes: Array<Promise<void>> = [];
-    for (const result of settled) {
-      if (result.status !== "fulfilled") continue;
-      const entry = result.value;
-      entry.evicted = true;
-      if (entry.refCount === 0 && !entry.closed) {
-        closes.push(closeEntry(entry));
-      }
-    }
-    await Promise.allSettled(closes);
-  };
-
-  return { run, dispose };
 }
 
 async function resolveMobileBotRpcConnection(
@@ -672,54 +437,150 @@ const mobileBotRpcPool = createBotRpcClientPool<
   isTransportFailure: isBotRpcTransportFailure,
 });
 
+// The guards and the create registry live at module scope so hooks stay compiler-friendly: a
+// delayed answer from another environment or bot can never overwrite the one now selected.
+const botListGuard = createBotEnvironmentController();
+const botHomeGuard = createBotEnvironmentController();
+const botCreateRequests = createBotIdempotencyRegistry();
+
+/** Starts a bot-list read and returns the token its result must present before applying. */
+export function beginBotListRequest(environmentId: EnvironmentId): BotRequestToken {
+  if (botListGuard.state().environmentId !== environmentId) {
+    botListGuard.selectEnvironment(environmentId);
+  }
+  return botListGuard.beginRequest({ environmentId, resourceKey: "bots.list" });
+}
+
+export function acceptBotListResult(token: BotRequestToken): boolean {
+  return botListGuard.markApplied(token);
+}
+
+/** Starts a bot-home read, dropping answers for a bot or environment that is no longer selected. */
+export function beginBotHomeRequest(environmentId: EnvironmentId, botId: BotId): BotRequestToken {
+  if (botHomeGuard.state().environmentId !== environmentId) {
+    botHomeGuard.selectEnvironment(environmentId);
+  }
+  botHomeGuard.selectBot(botId);
+  return botHomeGuard.beginRequest({
+    environmentId,
+    botId,
+    resourceKey: `bot-home:${botId}`,
+  });
+}
+
+export function acceptBotHomeResult(token: BotRequestToken): boolean {
+  return botHomeGuard.markApplied(token);
+}
+
+function noEnvironmentFailure(): BotRpcFailure {
+  return { message: mSource(msg("No environment is connected.")), disabled: false, conflict: null };
+}
+
+async function runBotEffect<A, E>(
+  client: BotRpcClient,
+  use: (client: BotRpcClient) => Effect.Effect<A, E, never>,
+): Promise<A> {
+  const { connectionAtomRuntime } = await loadConnectionRuntime();
+  const exit = await Effect.runPromiseExit(
+    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(use(client)),
+  );
+  if (Exit.isSuccess(exit)) return exit.value;
+  throw Cause.squash(exit.cause);
+}
+
+function withBotClient<A>(
+  environmentId: EnvironmentId | null,
+  use: (client: BotRpcClient) => Promise<A>,
+): Promise<BotCallResult<A>> {
+  if (environmentId === null) {
+    return Promise.resolve({ ok: false, error: noEnvironmentFailure() });
+  }
+  return mobileBotRpcPool.run(environmentId, use);
+}
+
 function runBotAction<A, E>(
   environmentId: EnvironmentId | null,
   use: (client: BotRpcClient) => Effect.Effect<A, E, never>,
 ): Promise<BotCallResult<A>> {
-  if (environmentId === null) {
-    return Promise.resolve({
-      ok: false,
-      error: {
-        message: mSource(msg("No environment is connected.")),
-        disabled: false,
-        conflict: null,
-      },
-    });
-  }
-  return mobileBotRpcPool.run(environmentId, async (client) => {
-    const { connectionAtomRuntime } = await loadConnectionRuntime();
-    const exit = await Effect.runPromiseExit(
-      provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(use(client)),
-    );
-    if (Exit.isSuccess(exit)) return exit.value;
-    throw Cause.squash(exit.cause);
-  });
+  return withBotClient(environmentId, (client) => runBotEffect(client, use));
 }
 
-function seedBotSoul(
-  environmentId: EnvironmentId | null,
-  input: { readonly botId: BotId; readonly goal: string; readonly timeZone: string },
-): Promise<BotCallResult<BotHomeFileWriteResult | null>> {
-  return runBotAction(environmentId, (client) =>
-    Effect.gen(function* () {
-      const file = yield* client[BOT_WS_METHODS.homeFileRead]({
-        botId: input.botId,
-        path: "SOUL.md",
-      });
-      const content = botSoulSeed({
-        existing: file.content,
-        goal: input.goal,
-        timeZone: input.timeZone,
-      });
-      if (content === null || content === (file.content ?? "")) return null;
-      return yield* client[BOT_WS_METHODS.homeFileWrite]({
-        botId: input.botId,
-        path: "SOUL.md",
-        content,
-        baseVersion: file.revision,
-      });
-    }),
+type BotRpcMethodCall = (
+  input: unknown,
+) => Effect.Effect<unknown, { readonly message: string }, never>;
+
+/** `bots.workspace.get` through the shared loader, on the pooled client's own runtime. */
+function botWorkspaceInvoke(client: BotRpcClient): BotWorkspaceRpcInvoke {
+  const call = client[BOT_WORKSPACE_WS_METHODS.workspaceGet] as unknown as BotRpcMethodCall;
+  return async (method, payload) => {
+    if (method !== BOT_WORKSPACE_WS_METHODS.workspaceGet) {
+      throw new BotRuntimeError({ message: `Unsupported bot read: ${method}` });
+    }
+    return runBotEffect(client, () => call(payload));
+  };
+}
+
+export interface BotHomeSnapshotState {
+  readonly bot: BotRecordView;
+  readonly homeChat: BotChatView;
+  readonly sideChats: ReadonlyArray<BotChatView>;
+  readonly items: ReadonlyArray<BotItemView>;
+  readonly comments: Readonly<Record<string, ReadonlyArray<BotCommentView>>>;
+  readonly waits: ReadonlyArray<BotWaitView>;
+  readonly now: BotNowView;
+  readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
+  readonly workerBindings: Readonly<Record<string, string>>;
+  readonly automations: ReadonlyArray<BotAutomationView>;
+  readonly connectorAccounts: ReadonlyArray<BotConnectorAccountSummary>;
+  readonly groups: ReadonlyArray<BotGroupView>;
+  readonly coordinator: BotCoordinatorStateView | null;
+}
+
+export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHomeSnapshotState {
+  return {
+    bot: view.bot,
+    homeChat: view.homeChat,
+    sideChats: botSideChatsFromViews(view.chats),
+    items: view.items,
+    comments: view.itemCommentsByItemId,
+    waits: view.waits,
+    now: view.now,
+    workers: view.workers.map(botWorkerSummaryFromView),
+    workerBindings: botWorkerBindingsFromViews(view.workers),
+    automations: view.automations,
+    connectorAccounts: view.connectors.map(botConnectorAccountSummaryFromView),
+    groups: view.groups,
+    coordinator: view.switchStatus,
+  };
+}
+
+/** One `bots.workspace.get` round trip for the whole bot view: no per-resource fan-out. */
+export async function loadBotHomeSnapshot(
+  invoke: BotWorkspaceRpcInvoke,
+  botId: BotId,
+): Promise<BotHomeSnapshotState> {
+  return botHomeSnapshotFromView(
+    await loadBotWorkspaceSnapshot(invoke, { botId, includeAllItems: true }),
   );
+}
+
+/** The single `bots.create` payload: goal, device time zone and SOUL seed ride along. */
+export interface MobileBotCreateInput extends BotCreateDraftInput {
+  readonly goal?: string | null | undefined;
+  readonly timeZone?: string | null | undefined;
+}
+
+export function botCreateWireInput(input: MobileBotCreateInput): BotCreateInput {
+  const draft = buildBotCreateDraft(input);
+  const wire = botCreateInputFromDraft(draft, {
+    goal: input.goal,
+    timeZone: input.timeZone ?? deviceTimeZone(),
+  });
+  // One request id per intent, reused by a retried create instead of minting a second bot.
+  return {
+    ...wire,
+    clientRequestId: botCreateRequests.clientRequestIdFor("bots.create", draft.clientRequestId),
+  };
 }
 
 export function useMobileBots(environmentId: EnvironmentId | null) {
@@ -733,11 +594,13 @@ export function useMobileBots(environmentId: EnvironmentId | null) {
   useEffect(() => {
     if (environmentId === null) return;
     let cancelled = false;
+    const token = beginBotListRequest(environmentId);
     // oxlint-disable-next-line react/set-state-in-effect -- a new environment starts its bot query immediately
     setLoading(true);
     void runBotAction(environmentId, (client) => client[BOT_WS_METHODS.list]({})).then((result) => {
       if (cancelled) return;
       setLoading(false);
+      if (!acceptBotListResult(token)) return;
       if (!result.ok) {
         setDisabled(result.error.disabled);
         setError(result.error.message);
@@ -756,25 +619,18 @@ export function useMobileBots(environmentId: EnvironmentId | null) {
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
-  const createBot = async (input: BotCreateDraftInput): Promise<BotCallResult<BotCreateResult>> => {
+  const createBot = async (
+    input: MobileBotCreateInput,
+  ): Promise<BotCallResult<BotCreateResult>> => {
     const draft = buildBotCreateDraft(input);
     const result = await runBotAction(environmentId, (client) =>
-      client[BOT_WS_METHODS.create](botCreateInputFromDraft(draft)),
+      client[BOT_WS_METHODS.create](botCreateWireInput(input)),
     );
-    if (result.ok) refresh();
+    if (result.ok) {
+      botCreateRequests.acknowledge("bots.create", draft.clientRequestId);
+      refresh();
+    }
     return result;
-  };
-
-  const seedBotHome = async (input: {
-    readonly botId: BotId;
-    readonly goal: string;
-    readonly timeZone: string;
-  }): Promise<BotCallResult<BotHomeFileWriteResult> | null> => {
-    if (input.goal.trim().length === 0 && input.timeZone.trim().length === 0) return null;
-    const result = await seedBotSoul(environmentId, input);
-    if (!result.ok) return { ok: false, error: result.error };
-    if (result.value === null) return null;
-    return { ok: true, value: result.value };
   };
 
   return {
@@ -784,7 +640,6 @@ export function useMobileBots(environmentId: EnvironmentId | null) {
     disabled: environmentId === null ? false : disabled,
     refresh,
     createBot,
-    seedBotHome,
   };
 }
 
@@ -835,58 +690,16 @@ export function useBotTemplates(environmentId: EnvironmentId | null) {
   };
 }
 
-const loadBotHomeState = (
+function loadBotHomeWorkspace(
   environmentId: EnvironmentId,
   botId: BotId,
-): Promise<
-  BotCallResult<{
-    readonly detail: BotGetResult;
-    readonly items: BotItemsResult;
-    readonly now: BotNowResult;
-    readonly chats: { readonly chats: ReadonlyArray<BotChatView> };
-    readonly waits: { readonly waits: ReadonlyArray<BotWaitView> };
-    readonly workers: { readonly workers: ReadonlyArray<BotWorkerView> };
-    readonly automations: { readonly automations: ReadonlyArray<BotAutomationView> };
-    readonly connectors: { readonly accounts: ReadonlyArray<BotConnectorAccountView> };
-    readonly groups: { readonly groups: ReadonlyArray<BotGroupView> };
-    readonly coordinator: BotCoordinatorStateView | null;
-    readonly comments: ReadonlyArray<{
-      readonly itemId: string;
-      readonly comments: ReadonlyArray<BotCommentView>;
-    }>;
-  }>
-> =>
-  runBotAction(environmentId, (client) =>
-    Effect.all(
-      {
-        detail: client[BOT_WS_METHODS.get]({ botId }),
-        items: client[BOT_WS_METHODS.itemList]({ botId }),
-        now: client[BOT_WS_METHODS.nowGet]({ botId }),
-        chats: client[BOT_WS_METHODS.chatsList]({ botId }),
-        waits: client[BOT_WS_METHODS.waitsList]({ botId }),
-        workers: client[BOT_WS_METHODS.workersList]({ botId }),
-        automations: client[BOT_WS_METHODS.automationsList]({ botId }),
-        connectors: client[BOT_WS_METHODS.connectorsList]({ botId }),
-        groups: client[BOT_WS_METHODS.groupsList]({}),
-        coordinator: client[BOT_WS_METHODS.switchStatus]({ botId }),
-      },
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.flatMap((bundled) =>
-        Effect.forEach(
-          bundled.items.items,
-          (item) =>
-            client[BOT_WS_METHODS.itemCommentsList]({ itemId: item.itemId }).pipe(
-              Effect.map((result) => ({ itemId: item.itemId, comments: result.comments })),
-            ),
-          { concurrency: 4 },
-        ).pipe(Effect.map((comments) => ({ ...bundled, comments }))),
-      ),
-    ),
+): Promise<BotCallResult<BotHomeSnapshotState>> {
+  return withBotClient(environmentId, (client) =>
+    loadBotHomeSnapshot(botWorkspaceInvoke(client), botId),
   );
+}
 
 export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | null) {
-  const [shell, setShell] = useState<BotShellState>(EMPTY_BOT_SHELL);
   const [bot, setBot] = useState<BotRecordView | null>(null);
   const [homeChat, setHomeChat] = useState<BotChatView | null>(null);
   const [items, setItems] = useState<ReadonlyArray<BotItemView>>([]);
@@ -897,6 +710,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   );
   const [waits, setWaits] = useState<ReadonlyArray<BotWaitView>>([]);
   const [threadControl, setThreadControl] = useState<BotThreadControlView | null>(null);
+  const [workers, setWorkers] = useState<ReadonlyArray<MobileBotWorkerSummary>>([]);
   const [workerBindings, setWorkerBindings] = useState<Readonly<Record<string, string>>>({});
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
@@ -909,53 +723,38 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   const [disabled, setDisabled] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bot's live lists from its bot RPCs
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bot's workspace snapshot from its bot RPC
   useEffect(() => {
     if (environmentId === null || botId === null) return;
     let cancelled = false;
-    // oxlint-disable-next-line react/set-state-in-effect -- a new bot starts its detail query immediately
+    const token = beginBotHomeRequest(environmentId, botId);
+    // oxlint-disable-next-line react/set-state-in-effect -- a new bot starts its workspace read immediately
     setLoading(true);
-    void loadBotHomeState(environmentId, botId).then((result) => {
+    void loadBotHomeWorkspace(environmentId, botId).then((result) => {
       if (cancelled) return;
       setLoading(false);
+      if (!acceptBotHomeResult(token)) return;
       if (!result.ok) {
         setDisabled(result.error.disabled);
         setError(result.error.message);
         return;
       }
+      const snapshot = result.value;
       setDisabled(false);
       setError(null);
-      setBot(result.value.detail.bot);
-      setHomeChat(botHomeChatFromViews(result.value.chats.chats) ?? result.value.detail.homeChat);
-      setItems(result.value.items.items);
-      setNow(result.value.now);
-      setSideChats(botSideChatsFromViews(result.value.chats.chats));
-      setWaits(result.value.waits.waits);
-      const nextComments: Record<string, ReadonlyArray<BotCommentView>> = {};
-      for (const entry of result.value.comments) nextComments[entry.itemId] = entry.comments;
-      setComments(nextComments);
-      setWorkerBindings(botWorkerBindingsFromViews(result.value.workers.workers));
-      setAutomations(result.value.automations.automations);
-      setConnectorAccounts(
-        result.value.connectors.accounts.map(botConnectorAccountSummaryFromView),
-      );
-      setGroups(result.value.groups.groups);
-      setCoordinatorStatus(result.value.coordinator);
-      const summary = botSummaryFromRecord(result.value.detail.bot);
-      setShell((current) => {
-        let next = applyBotSnapshotUpdate(current, { type: "bot.upsert", bot: summary });
-        for (const item of result.value.items.items) {
-          next = applyBotSnapshotUpdate(next, {
-            type: "item.update",
-            item: botItemSummaryFromView(item as BotItemLike),
-          });
-        }
-        return {
-          ...next,
-          workers: result.value.workers.workers.map(botWorkerSummaryFromView),
-          automations: result.value.automations.automations.map(botAutomationSummaryFromView),
-        };
-      });
+      setBot(snapshot.bot);
+      setHomeChat(snapshot.homeChat);
+      setItems(snapshot.items);
+      setNow(snapshot.now);
+      setSideChats(snapshot.sideChats);
+      setWaits(snapshot.waits);
+      setComments(snapshot.comments);
+      setWorkers(snapshot.workers);
+      setWorkerBindings(snapshot.workerBindings);
+      setAutomations(snapshot.automations);
+      setConnectorAccounts(snapshot.connectorAccounts);
+      setGroups(snapshot.groups);
+      setCoordinatorStatus(snapshot.coordinator);
     });
     return () => {
       cancelled = true;
@@ -1053,12 +852,6 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
           candidateIndex === index ? item : candidate,
         );
       });
-      setShell((current) =>
-        applyBotSnapshotUpdate(current, {
-          type: "item.update",
-          item: botItemSummaryFromView(item as BotItemLike),
-        }),
-      );
       void refreshNow();
     }
     return result;
@@ -1087,12 +880,6 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       const item = result.value.item;
       setItems((current) =>
         current.map((candidate) => (candidate.itemId === item.itemId ? item : candidate)),
-      );
-      setShell((current) =>
-        applyBotSnapshotUpdate(current, {
-          type: "item.update",
-          item: botItemSummaryFromView(item as BotItemLike),
-        }),
       );
       void refreshNow();
     }
@@ -1197,30 +984,44 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       setWorkerBindings((current) => ({ ...current, [key]: bindingId }));
     }
     if (control.botId === null) return;
-    const worker = {
-      botId: control.botId as BotId,
-      environmentId: control.environmentId,
-      threadId: control.threadId,
-      controlState: control.state,
-      controlVersion: control.controlVersion,
-      status: botWorkerStatusFromControlState(control.state),
-    };
-    setShell((current) => {
-      const exists = current.workers.some(
+    const botIdForControl = control.botId as BotId;
+    // Control state is all this call knows; a run status it does not report stays unknown.
+    setWorkers((current) => {
+      const index = current.findIndex(
         (candidate) =>
-          candidate.botId === worker.botId &&
-          candidate.environmentId === worker.environmentId &&
-          candidate.threadId === worker.threadId,
+          candidate.environmentId === control.environmentId &&
+          candidate.threadId === control.threadId,
       );
-      const seeded = exists ? current : { ...current, workers: [...current.workers, worker] };
-      return applyBotSnapshotUpdate(seeded, {
-        type: "worker.control",
-        botId: worker.botId,
-        environmentId: worker.environmentId,
-        threadId: worker.threadId,
-        controlState: control.state,
-        controlVersion: control.controlVersion,
-      });
+      if (index === -1) {
+        return [
+          ...current,
+          {
+            botId: botIdForControl,
+            environmentId: control.environmentId,
+            threadId: control.threadId,
+            controlState: control.state,
+            controlVersion: control.controlVersion,
+            status: "unknown",
+          },
+        ];
+      }
+      const existing = current[index]!;
+      if (control.controlVersion < existing.controlVersion) return current;
+      if (
+        existing.controlState === control.state &&
+        existing.controlVersion === control.controlVersion
+      ) {
+        return current;
+      }
+      return current.map((candidate, candidateIndex) =>
+        candidateIndex === index
+          ? {
+              ...existing,
+              controlState: control.state,
+              controlVersion: control.controlVersion,
+            }
+          : candidate,
+      );
     });
   };
 
@@ -1316,13 +1117,6 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     );
     if (result.ok) {
       setAutomations((current) => upsertBotAutomationView(current, result.value.automation));
-      setShell((current) => ({
-        ...current,
-        automations: upsertBotAutomationSummary(
-          current.automations,
-          botAutomationSummaryFromView(result.value.automation),
-        ),
-      }));
     }
     return result;
   };
@@ -1339,13 +1133,6 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     );
     if (result.ok) {
       setAutomations((current) => upsertBotAutomationView(current, result.value.automation));
-      setShell((current) => ({
-        ...current,
-        automations: upsertBotAutomationSummary(
-          current.automations,
-          botAutomationSummaryFromView(result.value.automation),
-        ),
-      }));
     }
     return result;
   };
@@ -1420,7 +1207,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     comments,
     waits,
     threadControl,
-    workers: shell.workers,
+    workers,
     automations,
     connectorAccounts,
     groups,

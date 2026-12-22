@@ -10,6 +10,7 @@ import {
   type BotSummary,
   type BotTemplateSummary,
   type BotWorkerSummary,
+  type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
 import {
   applyBotSnapshotUpdate,
@@ -25,6 +26,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   botAutomationPromptFromView,
   botAutomationSummaryFromView,
+  botChatThreadState,
   botConnectorAccountSummaryFromView,
   botCreateInputFromDraft,
   botErrorMessage,
@@ -36,7 +38,7 @@ import {
   botVersionConflict,
   botWorkerBindingId,
   botWorkerBindingsFromViews,
-  botWorkerStatusFromControlState,
+  botWorkerRunStatusFromView,
   botWorkerSummaryFromView,
   buildBotAutomationUpsertPayload,
   buildBotConnectorConnectPayload,
@@ -56,8 +58,19 @@ import {
   upsertBotAutomationView,
   upsertBotConnectorAccount,
   type BotConnectorAccountViewLike,
+  type BotWorkerViewLike,
 } from "./botLogic";
-import { createBotRpcClientPool, normalizeBotRpcSocketUrl } from "./useMobileBots";
+import {
+  acceptBotHomeResult,
+  acceptBotListResult,
+  beginBotHomeRequest,
+  beginBotListRequest,
+  botCreateWireInput,
+  botHomeSnapshotFromView,
+  createBotRpcClientPool,
+  loadBotHomeSnapshot,
+  normalizeBotRpcSocketUrl,
+} from "./useMobileBots";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
@@ -395,7 +408,7 @@ describe("bot live list helpers", () => {
   });
 
   it("maps worker views onto shell summaries and keeps binding ids", () => {
-    const view = {
+    const view: BotWorkerViewLike = {
       botId: String(BOT_ID),
       workerEnvironmentId: String(ENVIRONMENT_ID),
       workerThreadId: String(THREAD_ID),
@@ -409,17 +422,39 @@ describe("bot live list helpers", () => {
       threadId: THREAD_ID,
       controlState: "user_taken_over",
       controlVersion: 4,
-      status: "running",
+      status: "unknown",
       updatedAt: "2026-12-22T00:00:00.000Z",
     });
-    expect(botWorkerStatusFromControlState("bot_managed")).toBe("waiting");
-    expect(botWorkerStatusFromControlState("user_owned")).toBe("completed");
+    expect(botWorkerRunStatusFromView(view)).toBe("unknown");
+    expect(botWorkerRunStatusFromView({ ...view, status: "needs_you" })).toBe("needs_you");
+    expect(botWorkerRunStatusFromView({ ...view, status: "not_a_status" })).toBe("unknown");
 
     const bindings = botWorkerBindingsFromViews([view]);
     expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), String(THREAD_ID))).toBe(
       "binding-1",
     );
     expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), "missing")).toBeNull();
+  });
+
+  it("never derives a run status from control state", async () => {
+    const botLogic: Record<string, unknown> = await import("./botLogic");
+    expect("botWorkerStatusFromControlState" in botLogic).toBe(false);
+
+    const controlStates = ["user_taken_over", "bot_managed", "user_owned"] as const;
+    for (const state of controlStates) {
+      const summary = botWorkerSummaryFromView({
+        botId: String(BOT_ID),
+        workerEnvironmentId: String(ENVIRONMENT_ID),
+        workerThreadId: String(THREAD_ID),
+        bindingId: "binding-1",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+        control: { state, controlVersion: 2 },
+      });
+      expect(summary.controlState).toBe(state);
+      expect(summary.status).toBe("unknown");
+      expect(summary.status).not.toBe("running");
+      expect(summary.status).not.toBe("completed");
+    }
   });
 
   it("builds a deterministic handoff payload with trimmed optional fields", () => {
@@ -675,6 +710,230 @@ describe("bot navigation param normalization", () => {
         environments: [environments[2]!],
       }),
     ).toBeNull();
+  });
+});
+
+describe("bot native chat thread binding", () => {
+  it("reads the real thread binding, or the state it is stuck in", () => {
+    expect(
+      botChatThreadState({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        locationState: "ready",
+      }),
+    ).toEqual({
+      target: { environmentId: ENVIRONMENT_ID, threadId: THREAD_ID },
+      locationState: "ready",
+    });
+    expect(botChatThreadState({ locationState: "preparing" })).toEqual({
+      target: null,
+      locationState: "preparing",
+    });
+    expect(botChatThreadState({ locationState: "failed" })).toEqual({
+      target: null,
+      locationState: "failed",
+    });
+    expect(botChatThreadState(null)).toEqual({ target: null, locationState: "unbound" });
+    expect(
+      botChatThreadState({ environmentId: ENVIRONMENT_ID, threadId: THREAD_ID }).locationState,
+    ).toBe("ready");
+  });
+});
+
+const SNAPSHOT_TIMESTAMP = "2026-12-22T00:00:00.000Z";
+
+type SnapshotChat = BotWorkspaceSnapshotView["chats"][number];
+
+function snapshotChat(overrides: Partial<SnapshotChat> = {}): SnapshotChat {
+  return {
+    chatId: "chat-home",
+    botId: BOT_ID,
+    kind: "home",
+    title: "Home",
+    status: "open",
+    parentChatId: null,
+    createdEpoch: 1,
+    environmentId: ENVIRONMENT_ID,
+    threadId: THREAD_ID,
+    locationState: "ready",
+    createdAt: SNAPSHOT_TIMESTAMP,
+    updatedAt: SNAPSHOT_TIMESTAMP,
+    archivedAt: null,
+    closedAt: null,
+    ...overrides,
+  };
+}
+
+function workspaceSnapshot(
+  overrides: Partial<BotWorkspaceSnapshotView> = {},
+): BotWorkspaceSnapshotView {
+  const homeChat = snapshotChat();
+  return {
+    bot: {
+      botId: BOT_ID,
+      name: "Alpha",
+      templateId: null,
+      status: "active",
+      pausedAt: null,
+      activeEpoch: 1,
+      defaultMachine: null,
+      projectBindings: [],
+      mascot: null,
+      createdAt: SNAPSHOT_TIMESTAMP,
+      updatedAt: SNAPSHOT_TIMESTAMP,
+    },
+    homeChat,
+    chats: [homeChat],
+    items: [],
+    itemCommentsByItemId: {},
+    waits: [],
+    workers: [],
+    now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+    automations: [],
+    connectors: [],
+    groups: [],
+    switchStatus: null,
+    changeSeq: 12,
+    ...overrides,
+  };
+}
+
+function snapshotItem(itemId: string) {
+  return {
+    itemId,
+    botId: BOT_ID,
+    chatId: "chat-home",
+    number: 1,
+    title: `Item ${itemId}`,
+    description: null,
+    doneMeans: null,
+    status: "working" as const,
+    version: 1,
+    snoozedUntil: null,
+    closeNote: null,
+    lastActivityAt: SNAPSHOT_TIMESTAMP,
+    createdAt: SNAPSHOT_TIMESTAMP,
+    updatedAt: SNAPSHOT_TIMESTAMP,
+    closedAt: null,
+  };
+}
+
+describe("bot workspace loading", () => {
+  it("loads the whole bot view with one bots.workspace.get call", async () => {
+    const calls: Array<{ readonly method: string; readonly payload: unknown }> = [];
+    const items = [snapshotItem("item-1"), snapshotItem("item-2")];
+    const snapshot = await loadBotHomeSnapshot(async (method, payload) => {
+      calls.push({ method, payload });
+      return workspaceSnapshot({
+        items,
+        itemCommentsByItemId: {
+          "item-1": [
+            {
+              commentId: "comment-1",
+              itemId: "item-1",
+              authorKind: "owner",
+              authorId: null,
+              body: "Looks right",
+              createdAt: SNAPSHOT_TIMESTAMP,
+            },
+          ],
+          "item-2": [],
+        },
+      });
+    }, BOT_ID);
+
+    expect(calls).toEqual([
+      { method: "bots.workspace.get", payload: { botId: BOT_ID, includeAllItems: true } },
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(snapshot.items).toHaveLength(2);
+    expect(snapshot.comments["item-1"]).toHaveLength(1);
+    expect(snapshot.homeChat.threadId).toBe(THREAD_ID);
+    expect(snapshot.homeChat.environmentId).toBe(ENVIRONMENT_ID);
+    expect(snapshot.homeChat.locationState).toBe("ready");
+    expect(snapshot.coordinator).toBeNull();
+  });
+
+  it("maps the snapshot onto the state the bot home renders", () => {
+    const sideChat = snapshotChat({ chatId: "chat-side", kind: "side", title: "Side" });
+    const mapped = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        chats: [snapshotChat(), sideChat],
+        switchStatus: {
+          botId: String(BOT_ID),
+          activeMachineId: "machine-1",
+          activeEpoch: 2,
+          status: "active",
+          pendingSwitchId: null,
+          updatedAt: SNAPSHOT_TIMESTAMP,
+        },
+      }),
+    );
+    expect(mapped.sideChats.map((chat) => chat.chatId)).toEqual(["chat-side"]);
+    expect(mapped.coordinator?.activeEpoch).toBe(2);
+    expect(mapped.workers).toEqual([]);
+    expect(mapped.workerBindings).toEqual({});
+  });
+});
+
+describe("bot request guards", () => {
+  it("drops a bot-home answer from an environment reached again as A -> B -> A", () => {
+    const stale = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    beginBotHomeRequest(OTHER_ENVIRONMENT_ID, BOT_ID);
+    const current = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+
+    expect(acceptBotHomeResult(stale)).toBe(false);
+    expect(acceptBotHomeResult(current)).toBe(true);
+    expect(acceptBotHomeResult(current)).toBe(true);
+  });
+
+  it("drops a bot-list answer from a previous environment and a previous bot", () => {
+    const staleList = beginBotListRequest(ENVIRONMENT_ID);
+    beginBotListRequest(OTHER_ENVIRONMENT_ID);
+    expect(acceptBotListResult(staleList)).toBe(false);
+
+    beginBotListRequest(ENVIRONMENT_ID);
+    const currentList = beginBotListRequest(ENVIRONMENT_ID);
+    expect(acceptBotListResult(currentList)).toBe(true);
+
+    const current = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    beginBotHomeRequest(ENVIRONMENT_ID, BotId.make("bot-2"));
+    expect(acceptBotHomeResult(current)).toBe(false);
+  });
+});
+
+describe("single-request bot creation", () => {
+  it("sends the device time zone and the SOUL seed inside one bots.create payload", () => {
+    const wire = botCreateWireInput({
+      name: "Ops",
+      templateId: null,
+      goal: "Watch releases",
+      timeZone: "Asia/Shanghai",
+    });
+    expect(wire.name).toBe("Ops");
+    expect(wire.timeZone).toBe("Asia/Shanghai");
+    expect(wire.goal).toBe("Watch releases");
+    expect(wire.soulContent).toBe("## Goal\nWatch releases\n\n## Time zone\nAsia/Shanghai");
+
+    const retry = botCreateWireInput({
+      name: "Ops",
+      templateId: null,
+      goal: "Watch releases",
+      timeZone: "Asia/Shanghai",
+    });
+    expect(retry.clientRequestId).toBe(wire.clientRequestId);
+
+    const zoneOnly = botCreateWireInput({ name: "Ops" });
+    expect(zoneOnly.timeZone).toBe(deviceTimeZone());
+    expect(zoneOnly.soulContent).toBe(`## Time zone\n${deviceTimeZone()}`);
+    expect(
+      "soulContent" in botCreateWireInput({ name: "Ops", templateId: "dependency-updates" }),
+    ).toBe(false);
+  });
+
+  it("has no post-create SOUL write workaround left", async () => {
+    const hookModule: Record<string, unknown> = await import("./useMobileBots");
+    expect("seedBotHome" in hookModule).toBe(false);
   });
 });
 

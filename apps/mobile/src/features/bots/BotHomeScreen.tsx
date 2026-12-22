@@ -1,6 +1,5 @@
 import type { StaticScreenProps } from "@react-navigation/native";
-import { partitionWorkersByState } from "@t3tools/client-runtime/bots";
-import type { BotConnectorPlatform, BotWorkerSummary, ThreadId } from "@t3tools/contracts";
+import type { BotConnectorPlatform, ThreadId } from "@t3tools/contracts";
 import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState, type ReactNode } from "react";
@@ -15,15 +14,18 @@ import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Notice } from "../../components/ui/Notice";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
+import { useOpenThread } from "../threads/thread-inspector-navigation";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   BOT_MEMORY_FILES,
   botAutomationPromptFromView,
+  botChatThreadState,
   deviceTimeZone,
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
   type BotConnectorAccountSummary,
   type BotMemoryFileName,
+  type MobileBotWorkerSummary,
 } from "./botLogic";
 import {
   useBotHome,
@@ -105,8 +107,12 @@ function HomeChatCard(props: {
   readonly onReset: MobileBotHomeReturn["resetHomeChat"];
 }) {
   const gt = useGT();
+  const openThread = useOpenThread();
   const [busy, setBusy] = useState<"open" | "reset" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const thread = botChatThreadState(props.chat);
+  const target = thread.target;
+  const stuck = thread.locationState === "preparing" || thread.locationState === "failed";
 
   const open = async () => {
     setBusy("open");
@@ -146,18 +152,57 @@ function HomeChatCard(props: {
           <Text selectable className="text-xs text-foreground-muted">
             {gt`Chat ${{ id: props.chat.chatId }} · ${{ status: props.chat.status }}`}
           </Text>
+          {thread.locationState === "preparing" ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt`Preparing the bot's native thread…`}
+            </Text>
+          ) : thread.locationState === "failed" ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt`The bot's native thread failed to prepare.`}
+            </Text>
+          ) : thread.target === null ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt`No native thread is bound to this chat yet.`}
+            </Text>
+          ) : null}
         </View>
       )}
       {error !== null ? <Notice tone="danger" message={error} /> : null}
       <View className="flex-row flex-wrap gap-2">
-        <Button
-          label={gt`Open home chat`}
-          icon="bubble.left"
-          size="compact"
-          loading={busy === "open"}
-          disabled={busy !== null}
-          onPress={() => void open()}
-        />
+        {target === null ? (
+          <Button
+            label={gt`Open home chat`}
+            icon="bubble.left"
+            size="compact"
+            loading={busy === "open"}
+            disabled={busy !== null}
+            onPress={() => void open()}
+          />
+        ) : (
+          <Button
+            label={gt`Open thread`}
+            icon="bubble.left"
+            size="compact"
+            disabled={busy !== null}
+            onPress={() =>
+              openThread({
+                environmentId: String(target.environmentId),
+                threadId: String(target.threadId),
+              })
+            }
+          />
+        )}
+        {stuck ? (
+          <Button
+            label={gt`Retry`}
+            icon="arrow.clockwise"
+            size="compact"
+            tone="secondary"
+            loading={busy === "open"}
+            disabled={busy !== null}
+            onPress={() => void open()}
+          />
+        ) : null}
         <Button
           label={gt`Reset home chat`}
           icon="arrow.clockwise"
@@ -169,6 +214,61 @@ function HomeChatCard(props: {
         />
       </View>
     </BotCard>
+  );
+}
+
+function SideChatRow(props: {
+  readonly chat: BotChatView;
+  readonly busy: string | null;
+  readonly onClose: (chatId: string) => void;
+}) {
+  const gt = useGT();
+  const openThread = useOpenThread();
+  const thread = botChatThreadState(props.chat);
+  const target = thread.target;
+  return (
+    <View className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3">
+      <View className="min-w-0 flex-1">
+        <Text numberOfLines={1} className="font-t3-medium text-foreground">
+          {props.chat.title ?? gt`Side chat`}
+        </Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`${{ id: props.chat.chatId }} · ${{ status: props.chat.status }}`}
+        </Text>
+        {thread.locationState === "preparing" ? (
+          <Text className="text-xs text-foreground-muted">{gt`Preparing the native thread…`}</Text>
+        ) : thread.locationState === "failed" ? (
+          <Text className="text-xs text-foreground-muted">
+            {gt`The native thread failed to prepare.`}
+          </Text>
+        ) : null}
+      </View>
+      <View className="flex-row gap-2">
+        {target === null ? null : (
+          <Button
+            label={gt`Open thread`}
+            size="compact"
+            disabled={props.busy !== null}
+            onPress={() =>
+              openThread({
+                environmentId: String(target.environmentId),
+                threadId: String(target.threadId),
+              })
+            }
+          />
+        )}
+        {props.chat.status === "open" ? (
+          <Button
+            label={gt`Close`}
+            size="compact"
+            tone="secondary"
+            loading={props.busy === props.chat.chatId}
+            disabled={props.busy !== null}
+            onPress={() => props.onClose(props.chat.chatId)}
+          />
+        ) : null}
+      </View>
+    </View>
   );
 }
 
@@ -232,29 +332,12 @@ function SideChatsCard(props: {
       ) : (
         <View className="gap-2">
           {props.chats.map((chat) => (
-            <View
+            <SideChatRow
               key={chat.chatId}
-              className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
-            >
-              <View className="min-w-0 flex-1">
-                <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                  {chat.title ?? gt`Side chat`}
-                </Text>
-                <Text selectable className="text-xs text-foreground-muted">
-                  {gt`${{ id: chat.chatId }} · ${{ status: chat.status }}`}
-                </Text>
-              </View>
-              {chat.status === "open" ? (
-                <Button
-                  label={gt`Close`}
-                  size="compact"
-                  tone="secondary"
-                  loading={busy === chat.chatId}
-                  disabled={busy !== null}
-                  onPress={() => void close(chat.chatId)}
-                />
-              ) : null}
-            </View>
+              chat={chat}
+              busy={busy}
+              onClose={(chatId) => void close(chatId)}
+            />
           ))}
         </View>
       )}
@@ -772,24 +855,27 @@ function MemoryCard(props: {
   );
 }
 
-function workerBucketLabel(
-  bucket: "running" | "needsYou" | "takenOver" | "completed",
-  gt: ReturnType<typeof useGT>,
-): string {
+function workerBucketLabel(bucket: BotWorkerControlBucket, gt: ReturnType<typeof useGT>): string {
   switch (bucket) {
-    case "running":
-      return gt`Working`;
-    case "needsYou":
-      return gt`Needs you`;
-    case "takenOver":
+    case "bot_managed":
+      return gt`Bot-managed`;
+    case "user_taken_over":
       return gt`Taken over`;
-    case "completed":
-      return gt`Completed`;
+    case "user_owned":
+      return gt`User-owned`;
   }
 }
 
+type BotWorkerControlBucket = MobileBotWorkerSummary["controlState"];
+
+const BOT_WORKER_CONTROL_BUCKETS: ReadonlyArray<BotWorkerControlBucket> = [
+  "bot_managed",
+  "user_taken_over",
+  "user_owned",
+];
+
 function WorkerRow(props: {
-  readonly worker: BotWorkerSummary;
+  readonly worker: MobileBotWorkerSummary;
   readonly bindingId: string | null;
   readonly busy: boolean;
   readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
@@ -826,10 +912,15 @@ function WorkerRow(props: {
     <View className="gap-2 rounded-xl border border-border-subtle p-3">
       <View className="min-w-0">
         <Text numberOfLines={1} className="font-t3-medium text-foreground">
-          {props.worker.title ?? gt`Thread ${{ id: String(props.worker.threadId) }}`}
+          {gt`Thread ${{ id: String(props.worker.threadId) }}`}
         </Text>
         <Text selectable className="text-xs text-foreground-muted">
-          {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · ${{ status: props.worker.status }} · v${{ version: String(props.worker.controlVersion) }}`}
+          {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · v${{ version: String(props.worker.controlVersion) }}`}
+        </Text>
+        <Text className="text-xs text-foreground-muted">
+          {props.worker.status === "unknown"
+            ? gt`Run status unknown`
+            : gt`Run status: ${{ status: props.worker.status }}`}
         </Text>
       </View>
       <View className="flex-row flex-wrap gap-2">
@@ -860,7 +951,7 @@ function WorkerRow(props: {
 }
 
 function ThreadControlCard(props: {
-  readonly workers: ReadonlyArray<BotWorkerSummary>;
+  readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly control: BotThreadControlView | null;
   readonly initialThreadId: ThreadId | null;
   readonly botId: string | null;
@@ -876,12 +967,11 @@ function ThreadControlCard(props: {
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const partition = partitionWorkersByState(props.workers);
+  // Who drives a thread is the only thing a worker record knows; grouping never implies a run.
   const buckets = {
-    running: partition.running,
-    needsYou: partition.needsYou,
-    takenOver: partition.takenOver,
-    completed: partition.completed,
+    bot_managed: props.workers.filter((worker) => worker.controlState === "bot_managed"),
+    user_taken_over: props.workers.filter((worker) => worker.controlState === "user_taken_over"),
+    user_owned: props.workers.filter((worker) => worker.controlState === "user_owned"),
   } as const;
 
   const inspect = async () => {
@@ -928,7 +1018,7 @@ function ThreadControlCard(props: {
         </Text>
       ) : (
         <View className="gap-2">
-          {(Object.keys(buckets) as ReadonlyArray<keyof typeof buckets>).map((bucket) =>
+          {BOT_WORKER_CONTROL_BUCKETS.map((bucket) =>
             buckets[bucket].length === 0 ? null : (
               <View key={bucket} className="gap-1">
                 <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
