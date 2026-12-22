@@ -29,6 +29,12 @@ import {
   BotWaitResolveResult,
   BotWaitUpsertInput,
   BotWaitUpsertResult,
+  BotWorkerDispatchInput,
+  BotWorkerDispatchResult,
+  BotWorkerListInput,
+  BotWorkerListResult,
+  BotWorkerReportInput,
+  BotWorkerReportResult,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import { Tool, Toolkit } from "effect/ai";
@@ -225,6 +231,42 @@ const BotAskOwnerTool = Tool.make("bot_ask_owner", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotWorkerDispatchTool = Tool.make("bot_worker_dispatch", {
+  ...shared,
+  description:
+    "Dispatch a worker for a bot item on the bound bot: persists the item, dispatch id, target environment, project mapping and stable command id before launching. Retry with the same `clientRequestId` and identical fields to replay the same dispatch without creating a second worker thread. Attachments are refused honestly when a linked environment cannot forward them.",
+  parameters: BotWorkerDispatchInput,
+  success: BotWorkerDispatchResult,
+})
+  .annotate(Tool.Title, "Dispatch bot worker")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotWorkerListTool = Tool.make("bot_worker_list", {
+  ...shared,
+  description:
+    "List the workers dispatched for the bot bound to this thread session, with their dispatch ids, stable command ids, accepted remote keys and control state.",
+  parameters: BotWorkerListInput,
+  success: BotWorkerListResult,
+})
+  .annotate(Tool.Title, "List bot workers")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotWorkerReportTool = Tool.make("bot_worker_report", {
+  ...shared,
+  description:
+    "Route a worker report through the bot bound to this thread session. Reports land on the worker's current delivery chat (the open Home chat after its side chat closed); an explicit `deliveryChatId` that is closed or missing fails instead of being rerouted.",
+  parameters: BotWorkerReportInput,
+  success: BotWorkerReportResult,
+})
+  .annotate(Tool.Title, "Report bot worker result")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 export const BotToolkit = Toolkit.make(
   BotMemoryReadTool,
   BotMemoryWriteTool,
@@ -241,4 +283,7 @@ export const BotToolkit = Toolkit.make(
   BotAutomationListTool,
   BotAutomationUpsertTool,
   BotAskOwnerTool,
+  BotWorkerDispatchTool,
+  BotWorkerListTool,
+  BotWorkerReportTool,
 );

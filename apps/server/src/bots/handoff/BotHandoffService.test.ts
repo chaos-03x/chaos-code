@@ -67,6 +67,9 @@ interface OutboxCheckRow {
   readonly target_environment_id: string;
   readonly target_thread_id: string | null;
   readonly command_type: string;
+  readonly operation_id: string | null;
+  readonly step_key: string | null;
+  readonly command_id: string | null;
   readonly item_id: string | null;
   readonly bot_id: string;
   readonly bot_epoch: number;
@@ -89,6 +92,9 @@ const outboxRowsForKey = (idempotencyKey: string) =>
             target_environment_id,
             target_thread_id,
             command_type,
+            operation_id,
+            step_key,
+            command_id,
             item_id,
             bot_id,
             bot_epoch,
@@ -107,6 +113,52 @@ const flowError = (error: BotHandoffService.BotHandoffServiceError) => {
   if (error._tag !== "BotHandoffFlowError") throw new Error("expected BotHandoffFlowError");
   return error;
 };
+
+const handoffRow = (handoffId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly status: string;
+            readonly delivery_status: string;
+            readonly delivery_binding_version: number | null;
+            readonly delivered_at: string | null;
+            readonly observed_existing_run: number;
+            readonly session_id: string | null;
+          }>`
+            SELECT
+              status,
+              delivery_status,
+              delivery_binding_version,
+              delivered_at,
+              observed_existing_run,
+              session_id
+            FROM bot_handoffs
+            WHERE handoff_id = ${handoffId}
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0];
+  });
+
+const botKickoffSource = (botId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly kickoff_source: string | null }>`
+            SELECT kickoff_source FROM bots WHERE bot_id = ${botId} LIMIT 1
+          `,
+      ),
+    );
+    return rows[0]?.kickoff_source ?? null;
+  });
 
 describe("BotHandoffService", () => {
   it.effect(
@@ -396,6 +448,10 @@ describe("BotHandoffService", () => {
             assert.equal(outboxRows[0]?.target_environment_id, workerEnvironment);
             assert.equal(outboxRows[0]?.target_thread_id, workerThread);
             assert.equal(outboxRows[0]?.command_type, "bot.worker.dispatch");
+            assert.equal(outboxRows[0]?.operation_id, "dispatch-remote-1");
+            assert.equal(outboxRows[0]?.step_key, "dispatch");
+            assert.equal(outboxRows[0]?.command_id, "command-remote-1");
+            assert.equal(dispatched.dispatchId, "dispatch-remote-1");
             assert.equal(outboxRows[0]?.item_id, item.itemId);
             assert.equal(outboxRows[0]?.bot_id, bot.botId);
             assert.equal(outboxRows[0]?.bot_epoch, bot.activeEpoch);
@@ -603,6 +659,11 @@ describe("BotHandoffService", () => {
             });
             assert.equal(closed.chat.status, "closed");
 
+            const migratedWorkers = yield* handoff.listWorkers({ botId: bot.botId });
+            assert.equal(migratedWorkers.length, 1);
+            assert.equal(migratedWorkers[0]?.chatId, home.chatId);
+            assert.equal(migratedWorkers[0]?.originChatId, side.chatId);
+
             const fallbackReport = yield* handoff.routeWorkerReport({
               botId: bot.botId,
               workerId: dispatched.workerId,
@@ -615,11 +676,463 @@ describe("BotHandoffService", () => {
             assert.equal(fallbackReport.chatId, home.chatId);
             assert.equal(fallbackReport.sessionId, home.chatId);
             assert.equal(fallbackReport.handedOver, true);
+
+            // A late report without an origin chat still follows the migrated delivery chat.
+            const migratedReport = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              body: "Late evidence via the migrated route",
+            });
+            assert.equal(migratedReport.ok, true);
+            if (!migratedReport.ok) throw new Error("expected a migrated home route");
+            assert.equal(migratedReport.chatId, home.chatId);
+            assert.equal(migratedReport.destination, "home");
+            assert.equal(migratedReport.handedOver, true);
+
+            // An explicit closed target fails honestly instead of being silently rerouted.
+            const explicitClosed = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              explicitDeliveryChatId: side.chatId,
+              body: "Must not be rerouted silently",
+            });
+            assert.equal(explicitClosed.ok, false);
+            if (explicitClosed.ok) throw new Error("expected an explicit closed target failure");
+            assert.equal(explicitClosed.error, "target_chat_missing");
+
+            const explicitMissing = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              explicitDeliveryChatId: "chat-does-not-exist",
+              body: "Must not be rerouted silently",
+            });
+            assert.equal(explicitMissing.ok, false);
+            if (explicitMissing.ok) throw new Error("expected an explicit missing target failure");
+            assert.equal(explicitMissing.error, "target_chat_missing");
+
+            const otherBot = yield* bots.createBotBlank({ name: "Other Bot" });
+            const explicitWrongBot = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              explicitDeliveryChatId: otherBot.homeChat.chatId,
+              body: "Wrong bot target",
+            });
+            assert.equal(explicitWrongBot.ok, false);
+            if (explicitWrongBot.ok) throw new Error("expected a wrong-bot target failure");
+            assert.equal(explicitWrongBot.error, "target_chat_missing");
+
+            const explicitOpen = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              explicitDeliveryChatId: home.chatId,
+              body: "Explicit open Home target",
+            });
+            assert.equal(explicitOpen.ok, true);
+            if (!explicitOpen.ok) throw new Error("expected an explicit open target");
+            assert.equal(explicitOpen.chatId, home.chatId);
+            assert.equal(explicitOpen.destination, "home");
+
             const secondComments = yield* repository.listItemComments(item.itemId);
-            assert.equal(secondComments.length, 2);
+            assert.equal(secondComments.length, 4);
             const bodies = secondComments.map((comment) => comment.body);
             assert.include(bodies, "Found the failing test");
             assert.include(bodies, "Evidence after the side chat closed");
+            assert.include(bodies, "Late evidence via the migrated route");
+            assert.notInclude(bodies, "Must not be rerouted silently");
+            assert.notInclude(bodies, "Wrong bot target");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps a queued handoff pending_delivery until delivery evidence confirms it and guards the binding version",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const bots = yield* BotService.BotService;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+            const existing = yield* bots.createBotBlank({ name: "Queued Bot" });
+
+            let notifyCalls = 0;
+            const queuedThread = ThreadId.make("thread-queued-handoff");
+            const queued = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: queuedThread,
+              messagePosition: 4,
+              target: { kind: "existing", botId: existing.bot.botId },
+              goal: "Wait for delivery",
+              clientRequestId: "handoff-queued-1",
+              notifyBot: async () => {
+                notifyCalls += 1;
+                return { delivered: false, queued: true, actionId: "handoff-action-1" };
+              },
+            });
+            assert.equal(queued.replayed, false);
+            assert.equal(queued.deliveryStatus, "pending_delivery");
+            assert.equal(queued.sessionId, "handoff-action-1");
+            assert.equal(notifyCalls, 1);
+            const pendingRow = yield* handoffRow(queued.handoffId);
+            assert.equal(pendingRow?.status, "pending_delivery");
+            assert.equal(pendingRow?.delivery_status, "pending_delivery");
+            assert.equal(pendingRow?.delivered_at, null);
+            assert.equal(pendingRow?.delivery_binding_version, 1);
+            assert.equal(pendingRow?.session_id, "handoff-action-1");
+            assert.equal(
+              (yield* control.getState(sourceEnvironment, queuedThread)).controlVersion,
+              1,
+            );
+
+            const replay = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: queuedThread,
+              messagePosition: 4,
+              target: { kind: "existing", botId: existing.bot.botId },
+              goal: "Wait for delivery",
+              clientRequestId: "handoff-queued-1",
+              notifyBot: async () => {
+                notifyCalls += 1;
+                return "should-not-be-called";
+              },
+            });
+            assert.equal(replay.replayed, true);
+            assert.equal(replay.deliveryStatus, "pending_delivery");
+            assert.equal(notifyCalls, 1);
+
+            const delivered = yield* handoff.markHandoffDelivered(queued.handoffId, {
+              sessionId: "session-confirmed-1",
+            });
+            assert.equal(delivered.delivered, true);
+            assert.equal(delivered.status, "completed");
+            assert.equal(delivered.sessionId, "session-confirmed-1");
+            assert.equal(delivered.reason, null);
+            const completedRow = yield* handoffRow(queued.handoffId);
+            assert.equal(completedRow?.status, "completed");
+            assert.equal(completedRow?.delivery_status, "delivered");
+            assert.isNotNull(completedRow?.delivered_at);
+            assert.equal(completedRow?.session_id, "session-confirmed-1");
+
+            // A later user takeover between enqueue and the late retry must never be rolled back.
+            const supersededThread = ThreadId.make("thread-queued-superseded");
+            const superseded = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: supersededThread,
+              messagePosition: 1,
+              target: { kind: "existing", botId: existing.bot.botId },
+              clientRequestId: "handoff-queued-2",
+              notifyBot: () => ({
+                status: "pending_delivery",
+                actionId: "handoff-action-2",
+              }),
+            });
+            assert.equal(superseded.deliveryStatus, "pending_delivery");
+            yield* control.takeOverByUser(sourceEnvironment, supersededThread);
+            const late = yield* handoff.markHandoffDelivered(superseded.handoffId);
+            assert.equal(late.delivered, false);
+            assert.equal(late.status, "pending_delivery");
+            assert.equal(late.reason, "binding_version_mismatch");
+            assert.equal((yield* handoffRow(superseded.handoffId))?.status, "pending_delivery");
+            assert.equal(
+              (yield* control.getState(sourceEnvironment, supersededThread)).state,
+              "user_taken_over",
+            );
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "rejects the source work thread as the receiving chat and observes a busy source without starting a duplicate turn",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const bots = yield* BotService.BotService;
+            const repository = yield* BotRepository.BotRepository;
+            const existing = yield* bots.createBotBlank({ name: "Target Bot" });
+            const sourceThread = ThreadId.make("thread-source-busy");
+
+            const rejected = yield* Effect.flip(
+              handoff.handOffThread({
+                sourceEnvironmentId: sourceEnvironment,
+                sourceThreadId: sourceThread,
+                messagePosition: 1,
+                target: { kind: "existing", botId: existing.bot.botId },
+                targetChatId: String(sourceThread),
+                clientRequestId: "handoff-self-chat",
+                notifyBot: async () => "never",
+              }),
+            );
+            assert.equal(rejected._tag, "BotHandoffValidationError");
+            if (rejected._tag === "BotHandoffValidationError") {
+              assert.equal(rejected.field, "targetChatId");
+            }
+
+            const closedSide = yield* bots.openSideChat(existing.bot.botId, "Closed target");
+            yield* bots.closeSideChat({ botId: existing.bot.botId, chatId: closedSide.chatId });
+            const closedTarget = yield* Effect.flip(
+              handoff.handOffThread({
+                sourceEnvironmentId: sourceEnvironment,
+                sourceThreadId: sourceThread,
+                messagePosition: 1,
+                target: { kind: "existing", botId: existing.bot.botId },
+                targetChatId: closedSide.chatId,
+                clientRequestId: "handoff-closed-chat",
+                notifyBot: async () => "never",
+              }),
+            );
+            assert.equal(closedTarget._tag, "BotHandoffValidationError");
+
+            const notifications: Array<BotHandoffService.HandoffNotification> = [];
+            const chatsBefore = (yield* repository.listChats(existing.bot.botId)).length;
+            const busy = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: sourceThread,
+              messagePosition: 7,
+              target: { kind: "existing", botId: existing.bot.botId },
+              targetChatId: existing.homeChat.chatId,
+              sourceThreadBusy: true,
+              goal: "Observe the in-flight run",
+              clientRequestId: "handoff-busy-1",
+              notifyBot: async (notification) => {
+                notifications.push(notification);
+                return "session-busy";
+              },
+            });
+            assert.equal(busy.replayed, false);
+            assert.equal(busy.observedExistingRun, true);
+            assert.equal(busy.kickoff, "observed_existing_run");
+            assert.equal(busy.chatId, existing.homeChat.chatId);
+            assert.equal(busy.deliveryStatus, "delivered");
+            assert.equal(notifications.length, 1);
+            assert.equal(notifications[0]?.observedExistingRun, true);
+            assert.equal(notifications[0]?.chatId, existing.homeChat.chatId);
+            // No side chat was opened for the explicit target chat.
+            assert.equal((yield* repository.listChats(existing.bot.botId)).length, chatsBefore);
+            assert.equal((yield* handoffRow(busy.handoffId))?.observed_existing_run, 1);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "an empty goal creates no premature item and enters the handoff_no_goal ask-first flow",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const notifications: Array<BotHandoffService.HandoffNotification> = [];
+            const blank = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: ThreadId.make("thread-new-blank"),
+              messagePosition: 2,
+              target: { kind: "new_blank", name: "Ask First Bot" },
+              goal: "   ",
+              clientRequestId: "handoff-new-blank",
+              notifyBot: async (notification) => {
+                notifications.push(notification);
+                return "session-ask-first";
+              },
+            });
+            assert.equal(blank.itemId, null);
+            assert.equal(blank.kickoff, "handoff_no_goal");
+            assert.equal(notifications[0]?.goal, null);
+            assert.equal(notifications[0]?.itemId, null);
+            assert.equal(notifications[0]?.observedExistingRun, false);
+            assert.equal((yield* repository.listItems(blank.botId)).length, 0);
+            assert.equal(yield* botKickoffSource(blank.botId), "handoff_no_goal");
+
+            const withGoal = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: ThreadId.make("thread-new-goal"),
+              messagePosition: 2,
+              target: { kind: "new_blank", name: "Goal Bot" },
+              goal: "Ship the fix",
+              clientRequestId: "handoff-new-goal",
+              notifyBot: async () => "session-goal",
+            });
+            assert.equal(withGoal.kickoff, "handoff_goal");
+            assert.isNotNull(withGoal.itemId);
+            assert.equal((yield* repository.listItems(withGoal.botId)).length, 1);
+            assert.equal(yield* botKickoffSource(withGoal.botId), "handoff_goal");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "a cross-machine dispatch persists the stable command id and accepted remote keys, never launches twice, and reports the attachment forwarding limit honestly",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Remote Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Remote worker task",
+            });
+            const acceptedThread = ThreadId.make("thread-remote-accepted");
+            const adapterCalls: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const dispatchInput: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-remote-adapter-1",
+              projectId: "project-remote",
+              workspaceRoot: "/workspace/remote",
+              payload: { prompt: "Run the remote task" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-remote-adapter-key-1",
+              remoteDispatchAdapter: async (target) => {
+                adapterCalls.push(target);
+                return {
+                  ok: true,
+                  threadId: acceptedThread,
+                  acceptedCommandKey: "fwd:accepted-command-1",
+                  runId: "run-remote-1",
+                };
+              },
+            };
+            const dispatched = yield* handoff.dispatchWorkerForItem(dispatchInput);
+            assert.equal(dispatched.replayed, false);
+            assert.equal(dispatched.dispatchId, "dispatch-remote-adapter-1");
+            assert.equal(
+              dispatched.commandId,
+              "command:bot:worker-dispatch:dispatch-remote-adapter-1",
+            );
+            assert.equal(dispatched.workerThreadId, acceptedThread);
+            assert.equal(dispatched.targetEnvironmentId, workerEnvironment);
+            assert.equal(dispatched.dispatchStatus, "launched");
+            assert.equal(dispatched.remoteThreadKey, String(acceptedThread));
+            assert.equal(dispatched.remoteCommandKey, "fwd:accepted-command-1");
+            assert.equal(dispatched.controlVersion, 1);
+            assert.equal(adapterCalls.length, 1);
+            assert.equal(
+              adapterCalls[0]?.commandId,
+              "command:bot:worker-dispatch:dispatch-remote-adapter-1",
+            );
+            assert.equal(adapterCalls[0]?.projectId, "project-remote");
+            assert.equal(adapterCalls[0]?.workspaceRoot, "/workspace/remote");
+            assert.equal(adapterCalls[0]?.workerThreadId, null);
+
+            const workerState = yield* control.getState(workerEnvironment, acceptedThread);
+            assert.equal(workerState.state, "bot_managed");
+            assert.equal(workerState.botId, bot.botId);
+            assert.equal(workerState.bindingId, dispatched.bindingId);
+            assert.equal(workerState.controlVersion, 1);
+
+            const outboxRows = yield* outboxRowsForKey("dispatch-remote-adapter-key-1");
+            assert.equal(outboxRows.length, 1);
+            assert.equal(outboxRows[0]?.operation_id, "dispatch-remote-adapter-1");
+            assert.equal(outboxRows[0]?.step_key, "dispatch");
+            assert.equal(outboxRows[0]?.command_id, "fwd:accepted-command-1");
+            assert.equal(outboxRows[0]?.target_environment_id, workerEnvironment);
+            assert.equal(outboxRows[0]?.target_thread_id, acceptedThread);
+            assert.equal(outboxRows[0]?.binding_id, dispatched.bindingId);
+            assert.equal(outboxRows[0]?.control_version, 1);
+            assert.equal(outboxRows[0]?.status, "pending");
+
+            const links = yield* repository.listItemLinks(item.itemId);
+            assert.equal(links.length, 1);
+            assert.equal(links[0]?.ref, `${workerEnvironment}:${acceptedThread}`);
+
+            const replay = yield* handoff.dispatchWorkerForItem(dispatchInput);
+            assert.equal(replay.replayed, true);
+            assert.equal(replay.workerId, dispatched.workerId);
+            assert.equal(replay.outboxActionId, dispatched.outboxActionId);
+            assert.equal(replay.workerThreadId, acceptedThread);
+            assert.equal(replay.remoteThreadKey, String(acceptedThread));
+            assert.equal(replay.remoteCommandKey, "fwd:accepted-command-1");
+            assert.equal(adapterCalls.length, 1);
+            assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
+            assert.equal((yield* outboxRowsForKey("dispatch-remote-adapter-key-1")).length, 1);
+            assert.equal(
+              (yield* control.getState(workerEnvironment, acceptedThread)).controlVersion,
+              1,
+            );
+
+            const attachmentItem = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Remote worker with attachments",
+            });
+            const attachments = [
+              { path: "/tmp/spec.pdf", name: "spec.pdf", mediaType: "application/pdf" },
+            ];
+            let blockedAdapterCalls = 0;
+            const blocked = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: attachmentItem.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                targetEnvironmentId: workerEnvironment,
+                dispatchId: "dispatch-remote-attachments",
+                payload: { prompt: "Read the attached spec", attachments },
+                attachments,
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-remote-attachments-key",
+                remoteDispatchAdapter: async () => {
+                  blockedAdapterCalls += 1;
+                  return {
+                    ok: true,
+                    threadId: ThreadId.make("should-not-launch"),
+                    acceptedCommandKey: "should-not-launch",
+                  };
+                },
+              }),
+            );
+            assert.equal(blocked._tag, "BotHandoffCapabilityError");
+            if (blocked._tag !== "BotHandoffCapabilityError") {
+              throw new Error("expected BotHandoffCapabilityError");
+            }
+            assert.equal(blocked.code, "attachments_unsupported");
+            assert.equal(blocked.preservedFiles.length, 1);
+            assert.deepStrictEqual(blocked.preservedFiles[0], attachments[0]);
+            assert.equal(blockedAdapterCalls, 0);
+            assert.equal((yield* handoff.listWorkers({ itemId: attachmentItem.itemId })).length, 0);
+
+            const supported = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: attachmentItem.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-remote-attachments-ok",
+              payload: { prompt: "Read the attached spec", attachments },
+              attachments,
+              remoteSupportsAttachments: true,
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-remote-attachments-ok-key",
+              remoteDispatchAdapter: async () => ({
+                ok: true,
+                threadId: ThreadId.make("thread-remote-with-attachments"),
+                acceptedCommandKey: "fwd:accepted-attachments",
+              }),
+            });
+            assert.equal(supported.dispatchStatus, "launched");
+            const stored = yield* handoff.listWorkers({ itemId: attachmentItem.itemId });
+            assert.equal(stored.length, 1);
+            assert.deepStrictEqual(stored[0]?.attachments, attachments);
           }),
         ),
       ),

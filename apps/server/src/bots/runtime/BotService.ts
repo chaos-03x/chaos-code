@@ -35,9 +35,25 @@ import {
   type ClosedSideChatReason,
 } from "../domain/mailRouting.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+
+export const BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE = "chat.close.summary";
+
+export interface ClosedSideChatMigrationSummary {
+  readonly fromChatId: string;
+  readonly toChatId: string;
+  readonly reason: ClosedSideChatReason;
+  /** Workers whose active report route moved to the Home chat (origin_chat_id keeps provenance). */
+  readonly migratedWorkerIds: ReadonlyArray<string>;
+  readonly migratedItemIds: ReadonlyArray<string>;
+  readonly migratedWaitIds: ReadonlyArray<string>;
+  readonly pendingOutboxActionIds: ReadonlyArray<string>;
+  readonly summaryActionId: string;
+  readonly clean: boolean;
+}
 
 export type BotKickoffSource = "template" | "handoff_goal" | "handoff_no_goal" | "blank";
 
@@ -161,6 +177,7 @@ export interface CloseSideChatInput {
 export interface CloseSideChatResult {
   readonly chat: BotRepository.ChatRecord;
   readonly handover: ClosedSideChatHandoverResult;
+  readonly migration: ClosedSideChatMigrationSummary;
 }
 
 interface ResolvedSkill {
@@ -1114,16 +1131,189 @@ const make = Effect.gen(function* () {
       sessionId: home.status === "open" ? home.chatId : null,
       title: home.title,
     };
+    const reason = input.reason ?? "closed";
     const handover = handOverClosedSideChat({
       sideChatId: input.chatId,
-      reason: input.reason ?? "closed",
+      reason,
       home: homeTarget,
       pendingRuns: input.pendingRuns,
       pendingWaits: input.pendingWaits,
       systemWaits: input.pendingSystemWaits,
     });
-    const chat = yield* repository.closeChat(input.chatId);
-    return { chat, handover } satisfies CloseSideChatResult;
+    // One transaction migrates every active worker, item, wait and outbox route to Home, closes
+    // the side chat and its bindings, and records a summary action addressed to Home.
+    const closed = yield* runInBotDatabase(
+      "closeSideChat",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* BotActionOutbox.initOutboxSchema;
+          const workerRows = yield* sql<{
+            readonly worker_id: string;
+            readonly item_id: string;
+          }>`
+            SELECT worker_id, item_id
+            FROM bot_workers
+            WHERE bot_id = ${input.botId}
+              AND (
+                chat_id = ${input.chatId}
+                OR item_id IN (
+                  SELECT item_id FROM items
+                  WHERE bot_id = ${input.botId} AND chat_id = ${input.chatId}
+                )
+              )
+            ORDER BY created_at ASC, worker_id ASC
+          `;
+          const migratedWorkerIds = workerRows.map((row) => row.worker_id);
+          yield* sql`
+            UPDATE bot_workers
+            SET chat_id = ${home.chatId}, updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId} AND chat_id = ${input.chatId}
+          `;
+
+          const itemRows = yield* sql<{ readonly item_id: string }>`
+            SELECT item_id
+            FROM items
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status NOT IN ('done', 'canceled')
+            ORDER BY created_at ASC, item_id ASC
+          `;
+          const migratedItemIds = itemRows.map((row) => row.item_id);
+          for (const itemId of migratedItemIds) {
+            // Origin provenance lives in an item link: items keep one active chat_id.
+            yield* sql`
+              INSERT OR IGNORE INTO item_links (item_id, kind, ref, label, created_at)
+              VALUES (${itemId}, 'chat-origin', ${input.chatId}, ${`Original chat ${input.chatId}`}, ${nowIso})
+            `;
+          }
+          yield* sql`
+            UPDATE items
+            SET chat_id = ${home.chatId}, updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status NOT IN ('done', 'canceled')
+          `;
+
+          const waitRows = yield* sql<{ readonly wait_id: string }>`
+            SELECT wait_id
+            FROM waits
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status = 'active'
+            ORDER BY created_at ASC, wait_id ASC
+          `;
+          const migratedWaitIds = waitRows.map((row) => row.wait_id);
+          yield* sql`
+            UPDATE waits
+            SET chat_id = ${home.chatId}, updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status = 'active'
+          `;
+
+          const pendingOutboxActionIds: Array<string> = [];
+          for (const itemId of migratedItemIds) {
+            const outboxRows = yield* sql<{ readonly action_id: string }>`
+              SELECT action_id
+              FROM bot_outbox_actions
+              WHERE bot_id = ${input.botId}
+                AND item_id = ${itemId}
+                AND status = 'pending'
+              ORDER BY created_at ASC, action_id ASC
+            `;
+            for (const row of outboxRows) {
+              if (!pendingOutboxActionIds.includes(row.action_id)) {
+                pendingOutboxActionIds.push(row.action_id);
+              }
+            }
+          }
+
+          const closedChat = yield* repository.closeChat(input.chatId);
+          yield* sql`
+            UPDATE chat_bindings
+            SET status = 'closed', is_current = 0, updated_at = ${nowIso}
+            WHERE chat_id = ${input.chatId}
+          `;
+
+          const bot = yield* repository.getBot(input.botId);
+          const homeBindingRows = yield* sql<{
+            readonly environment_id: string;
+            readonly thread_id: string;
+          }>`
+            SELECT environment_id, thread_id
+            FROM chat_bindings
+            WHERE chat_id = ${home.chatId}
+              AND is_current = 1
+              AND status = 'ready'
+            LIMIT 1
+          `;
+          const homeBinding = homeBindingRows[0];
+          const sideEnvironmentId =
+            typeof side.metadata["environmentId"] === "string"
+              ? side.metadata["environmentId"]
+              : null;
+          const targetEnvironmentId = homeBinding?.environment_id ?? sideEnvironmentId ?? "local";
+          const targetThreadId =
+            homeBinding !== undefined && homeBinding.thread_id.length > 0
+              ? homeBinding.thread_id
+              : null;
+          const clean =
+            migratedWorkerIds.length === 0 &&
+            migratedItemIds.length === 0 &&
+            migratedWaitIds.length === 0 &&
+            pendingOutboxActionIds.length === 0;
+          const summaryActionId = `chat-close-summary:${input.chatId}`;
+          const summaryPayload = {
+            kind: "side_chat_closed",
+            fromChatId: input.chatId,
+            toChatId: home.chatId,
+            reason,
+            migratedWorkerIds,
+            migratedItemIds,
+            migratedWaitIds,
+            pendingOutboxActionIds,
+            clean,
+            handedOver: handover.ok ? handover.handedOver : false,
+          };
+          const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
+            {
+              actionId: summaryActionId,
+              idempotencyKey: summaryActionId,
+              targetEnvironmentId,
+              targetThreadId,
+              commandType: BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE,
+              payload: summaryPayload,
+              itemId: null,
+              botId: input.botId,
+              botEpoch: bot.activeEpoch,
+              controlVersion: null,
+              bindingId: null,
+            },
+            Effect.void,
+          );
+          return {
+            chat: closedChat,
+            migration: {
+              fromChatId: input.chatId,
+              toChatId: home.chatId,
+              reason,
+              migratedWorkerIds,
+              migratedItemIds,
+              migratedWaitIds,
+              pendingOutboxActionIds,
+              summaryActionId: enqueued.actionId,
+              clean,
+            } satisfies ClosedSideChatMigrationSummary,
+          };
+        }),
+      ),
+    );
+    return {
+      chat: closed.chat,
+      handover,
+      migration: closed.migration,
+    } satisfies CloseSideChatResult;
   });
 
   const readHomeFile: BotService["Service"]["readHomeFile"] = (botId, path) =>

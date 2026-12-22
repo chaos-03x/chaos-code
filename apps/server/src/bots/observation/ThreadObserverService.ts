@@ -12,6 +12,13 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import type { OrchestratorProjectionError } from "../../orchestration-v2/Orchestrator.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 
+/**
+ * Read-only observation of a native thread: this service reads timeline pages and advances only
+ * its own `bot_thread_observer_cursor`. It never dispatches, marks a thread visited, delivers a
+ * steer, or acknowledges a parent's child completion, so observing a finished worker twice can
+ * never consume the acknowledgement the parent thread still owes.
+ */
+
 export class ThreadObserverStorageError extends Schema.TaggedError<ThreadObserverStorageError>()(
   "ThreadObserverStorageError",
   {
@@ -161,8 +168,12 @@ const makeObserver = (
             ${input.observerBotId}, ${input.environmentId}, ${input.threadId}, ${input.lastPosition}, ${input.updatedAt}
           )
           ON CONFLICT(observer_bot_id, environment_id, thread_id) DO UPDATE SET
-            last_position = excluded.last_position,
-            updated_at = excluded.updated_at
+            last_position = max(bot_thread_observer_cursor.last_position, excluded.last_position),
+            updated_at = CASE
+              WHEN excluded.last_position > bot_thread_observer_cursor.last_position
+              THEN excluded.updated_at
+              ELSE bot_thread_observer_cursor.updated_at
+            END
         `;
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));

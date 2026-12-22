@@ -539,3 +539,155 @@ export const BotAskOwnerResult = Schema.Struct({
   replayed: Schema.Boolean,
 });
 export type BotAskOwnerResult = typeof BotAskOwnerResult.Type;
+
+export const BotWorkerAttachment = Schema.Struct({
+  path: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)).annotate({
+    description: "Original attachment path; preserved verbatim when a target cannot carry it.",
+  }),
+  name: Schema.optionalKey(TrimmedNonEmptyString),
+  mediaType: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type BotWorkerAttachment = typeof BotWorkerAttachment.Type;
+
+export const BotWorkerDispatchStatus = Schema.Literals([
+  "planned",
+  "launched",
+  "blocked",
+  "failed",
+  "unknown_outcome",
+]);
+export type BotWorkerDispatchStatus = typeof BotWorkerDispatchStatus.Type;
+
+export const BotWorkerDispatchInput = Schema.Struct({
+  clientRequestId: OrchestratorMcpClientRequestId.annotate({
+    description:
+      "Idempotency key; retry with the same key and identical fields to replay the same worker dispatch without launching a second worker thread.",
+  }),
+  dispatchId: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description: "Stable dispatch id; defaults to clientRequestId.",
+    }),
+  ),
+  itemId: BotItemId.annotate({ description: "Work item the worker is dispatched for." }),
+  chatId: BotChatId.annotate({
+    description: "Business chat that receives the worker's reports.",
+  }),
+  targetEnvironmentId: Schema.optionalKey(
+    EnvironmentId.annotate({
+      description: "Environment where the worker runs; defaults to the calling environment.",
+    }),
+  ),
+  workerThreadId: Schema.optionalKey(
+    ThreadId.annotate({
+      description:
+        "Existing or reserved worker thread id; omit when the target environment creates the worker thread.",
+    }),
+  ),
+  commandId: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Stable native command id; defaults to command:bot:worker-dispatch:<dispatchId>.",
+    }),
+  ),
+  projectId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  workspaceRoot: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  payload: JsonObject.annotate({ description: "Dispatch payload recorded with the worker." }),
+  attachments: Schema.optionalKey(Schema.Array(BotWorkerAttachment)),
+  ...botClaimFields,
+});
+export type BotWorkerDispatchInput = typeof BotWorkerDispatchInput.Type;
+
+export const BotWorkerDispatchResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  workerId: TrimmedNonEmptyString,
+  itemId: BotItemId,
+  chatId: BotChatId,
+  dispatchId: TrimmedNonEmptyString,
+  commandId: TrimmedNonEmptyString,
+  targetEnvironmentId: EnvironmentId,
+  workerThreadId: Schema.NullOr(ThreadId),
+  bindingId: TrimmedNonEmptyString,
+  outboxActionId: TrimmedNonEmptyString,
+  controlVersion: NonNegativeInt,
+  dispatchStatus: BotWorkerDispatchStatus,
+  remoteThreadKey: Schema.NullOr(TrimmedNonEmptyString),
+  remoteCommandKey: Schema.NullOr(TrimmedNonEmptyString),
+  replayed: Schema.Boolean,
+});
+export type BotWorkerDispatchResult = typeof BotWorkerDispatchResult.Type;
+
+export const BotWorkerControlState = Schema.Literals([
+  "user_owned",
+  "bot_managed",
+  "user_taken_over",
+]);
+export type BotWorkerControlState = typeof BotWorkerControlState.Type;
+
+export const BotWorkerListInput = Schema.Struct({
+  itemId: Schema.optionalKey(
+    BotItemId.annotate({ description: "Only list workers of this item." }),
+  ),
+  ...botClaimFields,
+});
+export type BotWorkerListInput = typeof BotWorkerListInput.Type;
+
+export const BotMcpWorkerView = Schema.Struct({
+  workerId: TrimmedNonEmptyString,
+  botId: BotId,
+  itemId: BotItemId,
+  chatId: BotChatId,
+  originChatId: Schema.NullOr(BotChatId),
+  targetEnvironmentId: EnvironmentId,
+  workerThreadId: Schema.NullOr(ThreadId),
+  dispatchId: TrimmedNonEmptyString,
+  commandId: TrimmedNonEmptyString,
+  commandType: TrimmedNonEmptyString,
+  bindingId: TrimmedNonEmptyString,
+  controlVersion: NonNegativeInt,
+  dispatchStatus: BotWorkerDispatchStatus,
+  remoteThreadKey: Schema.NullOr(TrimmedNonEmptyString),
+  remoteCommandKey: Schema.NullOr(TrimmedNonEmptyString),
+  controlState: BotWorkerControlState,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotMcpWorkerView = typeof BotMcpWorkerView.Type;
+
+export const BotWorkerListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  workers: Schema.Array(BotMcpWorkerView),
+});
+export type BotWorkerListResult = typeof BotWorkerListResult.Type;
+
+export const BotWorkerReportInput = Schema.Struct({
+  workerId: TrimmedNonEmptyString.annotate({ description: "Worker that produced the report." }),
+  body: Schema.String.annotate({ description: "Worker report text recorded on the item." }),
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({
+      description: "Optional idempotency key; retry with the same key and body to replay.",
+    }),
+  ),
+  deliveryChatId: Schema.optionalKey(
+    BotChatId.annotate({
+      description:
+        "Explicit delivery chat. A closed, missing or different-bot chat fails instead of being silently rerouted.",
+    }),
+  ),
+  ...botClaimFields,
+});
+export type BotWorkerReportInput = typeof BotWorkerReportInput.Type;
+
+export const BotWorkerReportResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  workerId: TrimmedNonEmptyString,
+  itemId: BotItemId,
+  commentId: TrimmedNonEmptyString,
+  chatId: BotChatId,
+  destination: Schema.Literals(["chat", "home"]),
+  handedOver: Schema.Boolean,
+  delivered: Schema.Boolean,
+});
+export type BotWorkerReportResult = typeof BotWorkerReportResult.Type;

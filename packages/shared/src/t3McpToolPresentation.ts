@@ -481,6 +481,15 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "environment-update",
   ),
   bot_ask_owner: tool(["Ask", "Asking", "Asked", "the bot owner"], "environment-update"),
+  bot_worker_dispatch: tool(
+    ["Dispatch", "Dispatching", "Dispatched", "a bot worker"],
+    "environment-update",
+  ),
+  bot_worker_list: tool(["List", "Listing", "Listed", "bot workers"], "environment-read"),
+  bot_worker_report: tool(
+    ["Report", "Reporting", "Reported", "a bot worker result"],
+    "environment-update",
+  ),
   t3_mcp_servers_read: tool(["List", "Listing", "Listed", "MCP servers"], "mcp-server-list"),
   t3_mcp_server_update: tool(
     ["Set up", "Setting up", "Set up", "an MCP server"],

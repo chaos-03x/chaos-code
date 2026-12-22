@@ -47,6 +47,12 @@ import {
   type BotWaitResolveResult,
   type BotWaitUpsertInput,
   type BotWaitUpsertResult,
+  type BotWorkerDispatchInput,
+  type BotWorkerDispatchResult,
+  type BotWorkerListInput,
+  type BotWorkerListResult,
+  type BotWorkerReportInput,
+  type BotWorkerReportResult,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -59,6 +65,7 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import { isKnownTimeZone, unknownTimeZoneMessage } from "../automations/scheduleParsing.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
@@ -1314,6 +1321,18 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotAskOwnerInput,
     ) => Effect.Effect<BotAskOwnerResult, OrchestratorMcpFailure>;
+    readonly dispatchWorker: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotWorkerDispatchInput,
+    ) => Effect.Effect<BotWorkerDispatchResult, OrchestratorMcpFailure>;
+    readonly listWorkerDispatches: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotWorkerListInput,
+    ) => Effect.Effect<BotWorkerListResult, OrchestratorMcpFailure>;
+    readonly reportWorker: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotWorkerReportInput,
+    ) => Effect.Effect<BotWorkerReportResult, OrchestratorMcpFailure>;
   }
 >()("t3/bots/mcp/BotMcpService") {}
 
@@ -1355,6 +1374,64 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
   ): Effect.Effect<A, OrchestratorMcpFailure> => withBot(scope, input, effect, { mode: "write" });
+
+  /** Resolves the explicit non-TOFU session binding and its claims in one transaction. */
+  const authorizeBotAction = (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
+    mode: "read" | "write",
+  ): Effect.Effect<BotSessionBinding, OrchestratorMcpFailure> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const binding = yield* resolveBindingWithSql(sql, scope, mode);
+          yield* assertClaims(binding, input);
+          return binding;
+        }),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+
+  const resolveHandoffService = Effect.fnUntraced(function* () {
+    const handoff = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
+    if (Option.isNone(handoff)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "Bot worker dispatch is unavailable on this server.",
+      });
+    }
+    return handoff.value;
+  });
+
+  const mapHandoffFailure = (
+    error: BotHandoffService.BotHandoffServiceError,
+  ): OrchestratorMcpFailure => {
+    const message =
+      "message" in error && typeof error.message === "string" && error.message.length > 0
+        ? error.message
+        : "Bot worker request failed.";
+    switch (error._tag) {
+      case "BotHandoffNotFoundError":
+        return new OrchestratorMcpFailure({ code: "task_not_found", message });
+      case "BotHandoffValidationError":
+      case "BotHandoffConflictError":
+      case "BotHandoffIdempotencyConflictError":
+      case "BotHandoffFlowError":
+        return new OrchestratorMcpFailure({ code: "invalid_request", message });
+      case "BotHandoffCapabilityError":
+        return new OrchestratorMcpFailure({
+          code:
+            error.code === "attachments_unsupported" || error.code === "capability_unavailable"
+              ? "capability_denied"
+              : error.code === "target_rejected"
+                ? "invalid_request"
+                : "orchestration_error",
+          message,
+        });
+      default:
+        return new OrchestratorMcpFailure({ code: "orchestration_error", message });
+    }
+  };
 
   const readMemory = Effect.fn("BotMcpService.readMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
@@ -2604,6 +2681,124 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
   });
 
+  const dispatchWorker = Effect.fn("BotMcpService.dispatchWorker")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerDispatchInput,
+  ) {
+    const binding = yield* authorizeBotAction(scope, input, "write");
+    const handoff = yield* resolveHandoffService();
+    const dispatchId = optionalTrimmed(input.dispatchId) ?? input.clientRequestId;
+    const targetEnvironmentId = input.targetEnvironmentId ?? scope.environmentId;
+    const commandId =
+      optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
+    const result = yield* handoff
+      .dispatchWorkerForItem({
+        botId: binding.botId,
+        itemId: input.itemId,
+        chatId: input.chatId,
+        workerEnvironmentId: targetEnvironmentId,
+        ...(input.workerThreadId === undefined ? {} : { workerThreadId: input.workerThreadId }),
+        commandId,
+        dispatchId,
+        targetEnvironmentId,
+        projectId: input.projectId ?? null,
+        workspaceRoot: input.workspaceRoot ?? null,
+        attachments: input.attachments ?? [],
+        payload: input.payload,
+        botEpoch: binding.epoch,
+        idempotencyKey: `bot-mcp:${scope.requestNamespace}:${binding.botId}:worker-dispatch:${input.clientRequestId}`,
+      })
+      .pipe(Effect.mapError(mapHandoffFailure));
+    return {
+      botId: result.botId,
+      epoch: binding.epoch,
+      workerId: result.workerId,
+      itemId: result.itemId,
+      chatId: result.chatId,
+      dispatchId: result.dispatchId,
+      commandId: result.commandId,
+      targetEnvironmentId: result.targetEnvironmentId,
+      workerThreadId: result.workerThreadId.length > 0 ? result.workerThreadId : null,
+      bindingId: result.bindingId,
+      outboxActionId: result.outboxActionId,
+      controlVersion: result.controlVersion,
+      dispatchStatus: result.dispatchStatus,
+      remoteThreadKey: result.remoteThreadKey,
+      remoteCommandKey: result.remoteCommandKey,
+      replayed: result.replayed,
+    } satisfies BotWorkerDispatchResult;
+  });
+
+  const listWorkerDispatches = Effect.fn("BotMcpService.listWorkerDispatches")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerListInput,
+  ) {
+    const binding = yield* authorizeBotAction(scope, input, "read");
+    const handoff = yield* resolveHandoffService();
+    const workers = yield* handoff
+      .listWorkers({ botId: binding.botId, itemId: input.itemId })
+      .pipe(Effect.mapError(mapHandoffFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      workers: workers.map((worker) => ({
+        workerId: worker.workerId,
+        botId: worker.botId,
+        itemId: worker.itemId,
+        chatId: worker.chatId,
+        originChatId: worker.originChatId,
+        targetEnvironmentId: worker.targetEnvironmentId,
+        workerThreadId: worker.workerThreadId.length > 0 ? worker.workerThreadId : null,
+        dispatchId: worker.dispatchId,
+        commandId: worker.commandId,
+        commandType: worker.commandType,
+        bindingId: worker.bindingId,
+        controlVersion: worker.control.controlVersion,
+        dispatchStatus: worker.dispatchStatus,
+        remoteThreadKey: worker.remoteThreadKey,
+        remoteCommandKey: worker.remoteCommandKey,
+        controlState: worker.control.state,
+        createdAt: worker.createdAt,
+        updatedAt: worker.updatedAt,
+      })),
+    } satisfies BotWorkerListResult;
+  });
+
+  const reportWorker = Effect.fn("BotMcpService.reportWorker")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerReportInput,
+  ) {
+    const binding = yield* authorizeBotAction(scope, input, "write");
+    const handoff = yield* resolveHandoffService();
+    const result = yield* handoff
+      .routeWorkerReport({
+        botId: binding.botId,
+        workerId: input.workerId,
+        body: input.body,
+        ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+        ...(input.deliveryChatId === undefined
+          ? {}
+          : { explicitDeliveryChatId: input.deliveryChatId }),
+      })
+      .pipe(Effect.mapError(mapHandoffFailure));
+    if (!result.ok) {
+      return yield* invalidRequest(
+        `Worker report could not be routed to the explicit delivery chat (${result.error}).`,
+      );
+    }
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      workerId: result.workerId,
+      itemId: result.itemId,
+      commentId: result.commentId,
+      chatId: result.chatId,
+      destination: result.destination,
+      handedOver: result.handedOver,
+      delivered: true,
+    } satisfies BotWorkerReportResult;
+  });
+
   return BotMcpService.of({
     resolveCallerBinding,
     readMemory,
@@ -2621,6 +2816,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     listAutomations,
     upsertAutomation,
     askOwner,
+    dispatchWorker,
+    listWorkerDispatches,
+    reportWorker,
   });
 });
 

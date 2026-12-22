@@ -103,6 +103,7 @@ export interface BotSideChatOpenInput {
 export interface BotSideChatCloseResult {
   readonly chat: BotChatLocationView;
   readonly handover: BotService.CloseSideChatResult["handover"];
+  readonly migration: BotService.CloseSideChatResult["migration"];
 }
 
 export class BotConversationService extends Context.Service<
@@ -129,6 +130,10 @@ export class BotConversationService extends Context.Service<
     readonly closeSideChat: (
       input: BotService.CloseSideChatInput,
     ) => Effect.Effect<BotSideChatCloseResult, BotRepository.BotRepositoryError>;
+    readonly ensureChatReady: (
+      botId: string,
+      chatId: string,
+    ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
     readonly getChatView: (
       chatId: string,
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
@@ -926,6 +931,44 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const ensureChatReady: BotConversationService["Service"]["ensureChatReady"] = Effect.fn(
+    "BotConversationService.ensureChatReady",
+  )(function* (botId, chatId) {
+    const bot = yield* repository.getBot(botId);
+    const chats = yield* repository.listChats(botId);
+    const chat = chats.find((candidate) => candidate.chatId === chatId);
+    if (chat === undefined) {
+      return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
+    }
+    if (chat.status !== "open") {
+      return yield* new BotRepository.BotValidationError({
+        field: "chatId",
+        reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
+      });
+    }
+    const existing = yield* readBindingRow(chatId);
+    if (
+      existing !== undefined &&
+      existing.status === "ready" &&
+      existing.is_current === 1 &&
+      existing.thread_id.length > 0
+    ) {
+      return viewFor(chat, existing);
+    }
+    const generation =
+      existing === undefined
+        ? 1
+        : existing.status === "closed" || existing.status === "superseded"
+          ? Number(existing.generation) + 1
+          : Number(existing.generation);
+    return yield* ensureChatThreadReady({
+      bot,
+      chat,
+      generation,
+      preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
+    });
+  });
+
   const resetHomeChat: BotConversationService["Service"]["resetHomeChat"] = Effect.fn(
     "BotConversationService.resetHomeChat",
   )(function* (input) {
@@ -1074,20 +1117,9 @@ const make = Effect.gen(function* () {
   const closeSideChat: BotConversationService["Service"]["closeSideChat"] = Effect.fn(
     "BotConversationService.closeSideChat",
   )(function* (input) {
+    // BotService owns the single transaction that migrates workers/items/waits/outbox routes to
+    // Home, closes the side chat and its bindings, and enqueues the Home summary action.
     const closed = yield* bots.closeSideChat(input);
-    yield* run(
-      "closeChatBinding",
-      Effect.flatMap(SqlClient.SqlClient, (sql) =>
-        Effect.gen(function* () {
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          yield* sql`
-            UPDATE chat_bindings
-            SET status = 'closed', is_current = 0, updated_at = ${nowIso}
-            WHERE chat_id = ${input.chatId}
-          `;
-        }),
-      ),
-    );
     const chatRow = yield* readChatRow(input.chatId);
     if (chatRow === undefined) {
       return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: input.chatId });
@@ -1096,6 +1128,7 @@ const make = Effect.gen(function* () {
     return {
       chat: viewFor(toChatRecord(chatRow), bindingRow),
       handover: closed.handover,
+      migration: closed.migration,
     } satisfies BotSideChatCloseResult;
   });
 
@@ -1200,6 +1233,7 @@ const make = Effect.gen(function* () {
     createBot,
     openHomeChat,
     openSideChat,
+    ensureChatReady,
     resetHomeChat,
     closeSideChat,
     getChatView,

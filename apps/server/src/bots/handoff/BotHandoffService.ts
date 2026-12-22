@@ -97,6 +97,21 @@ export class BotHandoffFlowError extends Schema.TaggedError<BotHandoffFlowError>
   }
 }
 
+export class BotHandoffCapabilityError extends Schema.TaggedError<BotHandoffCapabilityError>()(
+  "BotHandoffCapabilityError",
+  {
+    code: Schema.String,
+    dispatchId: Schema.String,
+    reason: Schema.String,
+    retryable: Schema.Boolean,
+    preservedFiles: Schema.Array(Schema.Unknown),
+  },
+) {
+  override get message(): string {
+    return `Worker dispatch ${this.dispatchId} blocked (${this.code}): ${this.reason}`;
+  }
+}
+
 export type HandOffTarget =
   | {
       readonly kind: "existing";
@@ -129,11 +144,36 @@ export interface HandoffNotification {
   readonly sourceThreadId: ThreadId;
   readonly messagePosition: number;
   readonly goal: string | null;
+  /** The source thread already has an active run, so the bot observes it instead of starting a competing turn. */
+  readonly observedExistingRun: boolean;
 }
 
-export type HandoffNotifyResult = string | Promise<string> | Effect.Effect<string, Error, never>;
+/**
+ * What the bot notification handler did. A plain string is a synchronously confirmed session id.
+ * An outbox enqueue returns `{ delivered: false, queued: true }` (or `status: "pending_delivery"`):
+ * the handoff is then only pending delivery, never completed.
+ */
+export type HandoffNotifyOutcome =
+  | string
+  | {
+      readonly delivered?: boolean | undefined;
+      readonly queued?: boolean | undefined;
+      readonly status?: "delivered" | "pending_delivery" | undefined;
+      readonly sessionId?: string | null | undefined;
+      readonly actionId?: string | null | undefined;
+      readonly runId?: string | null | undefined;
+    };
+
+export type HandoffNotifyResult =
+  | HandoffNotifyOutcome
+  | Promise<HandoffNotifyOutcome>
+  | Effect.Effect<HandoffNotifyOutcome, Error, never>;
 
 export type HandoffNotify = (notification: HandoffNotification) => HandoffNotifyResult;
+
+export type HandoffDeliveryStatus = "delivered" | "pending_delivery";
+
+export type HandoffKickoff = "observed_existing_run" | "handoff_goal" | "handoff_no_goal";
 
 export interface HandOffThreadInput {
   readonly sourceEnvironmentId: EnvironmentId;
@@ -141,6 +181,10 @@ export interface HandOffThreadInput {
   readonly messagePosition: number;
   readonly target: HandOffTarget;
   readonly goal?: string | null | undefined;
+  /** Explicit receiving business chat for an existing bot. It can never be the source work thread. */
+  readonly targetChatId?: string | null | undefined;
+  /** The source work thread already has an active running turn; observe it instead of starting another. */
+  readonly sourceThreadBusy?: boolean | undefined;
   readonly clientRequestId: string;
   readonly notifyBot: HandoffNotify;
 }
@@ -152,20 +196,111 @@ export interface HandoffResult {
   readonly itemId: string | null;
   readonly bindingId: string;
   readonly replayed: boolean;
+  readonly deliveryStatus: HandoffDeliveryStatus;
+  readonly sessionId: string | null;
+  readonly observedExistingRun: boolean;
+  readonly kickoff: HandoffKickoff;
 }
+
+export interface MarkHandoffDeliveredOptions {
+  readonly sessionId?: string | null | undefined;
+}
+
+export interface MarkHandoffDeliveredResult {
+  readonly handoffId: string;
+  readonly delivered: boolean;
+  readonly status: "completed" | "pending_delivery";
+  readonly sessionId: string | null;
+  readonly reason: string | null;
+}
+
+export interface WorkerDispatchAttachment {
+  readonly path: string;
+  readonly name?: string | undefined;
+  readonly mediaType?: string | undefined;
+}
+
+export interface WorkerDispatchTarget {
+  readonly dispatchId: string;
+  readonly botId: string;
+  readonly itemId: string;
+  readonly chatId: string;
+  readonly commandId: string;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly projectId: string | null;
+  readonly workspaceRoot: string | null;
+  readonly workerThreadId: ThreadId | null;
+  readonly payload: unknown;
+  readonly attachments: ReadonlyArray<WorkerDispatchAttachment>;
+}
+
+export type WorkerDispatchCapabilityCode =
+  | "attachments_unsupported"
+  | "capability_unavailable"
+  | "target_rejected"
+  | "unknown_outcome";
+
+export type WorkerDispatchAdapterOutcome =
+  | {
+      readonly ok: true;
+      readonly threadId: ThreadId;
+      /** The command key the target environment actually accepted (already namespaced there). */
+      readonly acceptedCommandKey: string;
+      readonly runId?: string | null | undefined;
+    }
+  | {
+      readonly ok: false;
+      readonly code: WorkerDispatchCapabilityCode;
+      readonly message: string;
+      readonly retryable?: boolean | undefined;
+    };
+
+export class WorkerDispatchAdapterError extends Schema.TaggedError<WorkerDispatchAdapterError>()(
+  "WorkerDispatchAdapterError",
+  {
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export type WorkerDispatchAdapter = (
+  target: WorkerDispatchTarget,
+) =>
+  | WorkerDispatchAdapterOutcome
+  | Promise<WorkerDispatchAdapterOutcome>
+  | Effect.Effect<WorkerDispatchAdapterOutcome, WorkerDispatchAdapterError, never>;
 
 export interface DispatchWorkerForItemInput {
   readonly botId: string;
   readonly itemId: string;
   readonly chatId: string;
   readonly workerEnvironmentId: EnvironmentId;
-  readonly workerThreadId: ThreadId;
-  readonly commandId: string;
+  readonly workerThreadId?: ThreadId | undefined;
+  readonly commandId?: string | undefined;
+  readonly dispatchId?: string | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly workspaceRoot?: string | null | undefined;
+  readonly targetEnvironmentId?: EnvironmentId | undefined;
+  readonly attachments?: ReadonlyArray<WorkerDispatchAttachment> | undefined;
+  /** The remote transport can forward the dispatch's attachments. Off by default, as PeerForwarding is. */
+  readonly remoteSupportsAttachments?: boolean | undefined;
+  readonly remoteDispatchAdapter?: WorkerDispatchAdapter | undefined;
+  readonly localLaunchAdapter?: WorkerDispatchAdapter | undefined;
   readonly payload: unknown;
   readonly botEpoch: number;
   readonly idempotencyKey: string;
   readonly commandType?: string | undefined;
 }
+
+export type WorkerDispatchStatus =
+  | "planned"
+  | "launched"
+  | "blocked"
+  | "failed"
+  | "unknown_outcome";
 
 export interface WorkerDispatchResult {
   readonly workerId: string;
@@ -174,11 +309,16 @@ export interface WorkerDispatchResult {
   readonly chatId: string;
   readonly workerEnvironmentId: EnvironmentId;
   readonly workerThreadId: ThreadId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly dispatchId: string;
   readonly commandId: string;
   readonly bindingId: string;
   readonly outboxActionId: string;
   readonly botEpoch: number;
   readonly controlVersion: number;
+  readonly dispatchStatus: WorkerDispatchStatus;
+  readonly remoteThreadKey: string | null;
+  readonly remoteCommandKey: string | null;
   readonly replayed: boolean;
 }
 
@@ -188,14 +328,24 @@ export interface BotWorkerRecord {
   readonly botId: string;
   readonly itemId: string;
   readonly chatId: string;
+  readonly originChatId: string | null;
   readonly workerEnvironmentId: EnvironmentId;
   readonly workerThreadId: ThreadId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly dispatchId: string;
   readonly commandId: string;
   readonly commandType: string;
   readonly bindingId: string;
   readonly outboxActionId: string;
   readonly botEpoch: number;
   readonly controlVersion: number;
+  readonly dispatchStatus: WorkerDispatchStatus;
+  readonly remoteThreadKey: string | null;
+  readonly remoteCommandKey: string | null;
+  readonly remoteRunId: string | null;
+  readonly projectId: string | null;
+  readonly workspaceRoot: string | null;
+  readonly attachments: ReadonlyArray<WorkerDispatchAttachment>;
   readonly payload: unknown;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -226,7 +376,10 @@ export interface HandBackWorkerInput {
 export interface RouteWorkerReportInput {
   readonly botId: string;
   readonly workerId: string;
-  readonly originChatId: string;
+  readonly originChatId?: string | null | undefined;
+  /** Explicit delivery chat. A closed, missing or wrong-bot chat fails instead of being rerouted. */
+  readonly explicitDeliveryChatId?: string | null | undefined;
+  readonly clientRequestId?: string | undefined;
   readonly body: string;
 }
 
@@ -257,6 +410,7 @@ export type BotHandoffServiceError =
   | BotHandoffConflictError
   | BotHandoffIdempotencyConflictError
   | BotHandoffFlowError
+  | BotHandoffCapabilityError
   | BotRepository.BotRepositoryError
   | ThreadControlStore.ThreadControlError
   | BotActionOutbox.BotOutboxError
@@ -264,56 +418,172 @@ export type BotHandoffServiceError =
   | BotPersistence.BotDatabaseDisabledError
   | SqlError.SqlError;
 
+const BOT_HANDOFFS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS bot_handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    client_request_id TEXT NOT NULL UNIQUE,
+    request_json TEXT NOT NULL,
+    source_environment_id TEXT NOT NULL,
+    source_thread_id TEXT NOT NULL,
+    message_position INTEGER NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('existing', 'new_blank', 'new_template')),
+    goal TEXT,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT,
+    item_id TEXT,
+    binding_id TEXT NOT NULL,
+    session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed', 'completed', 'pending_delivery')),
+    delivery_status TEXT NOT NULL DEFAULT 'pending_delivery' CHECK (delivery_status IN ('delivered', 'pending_delivery')),
+    delivery_binding_version INTEGER,
+    delivered_at TEXT,
+    observed_existing_run INTEGER NOT NULL DEFAULT 0,
+    failure_stage TEXT,
+    failure_placement TEXT,
+    failure_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`;
+
+const BOT_WORKERS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS bot_workers (
+    worker_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    bot_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    origin_chat_id TEXT,
+    worker_environment_id TEXT NOT NULL,
+    worker_thread_id TEXT NOT NULL,
+    target_environment_id TEXT NOT NULL DEFAULT '',
+    dispatch_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT,
+    workspace_root TEXT,
+    command_id TEXT NOT NULL,
+    command_type TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    outbox_action_id TEXT NOT NULL,
+    bot_epoch INTEGER NOT NULL,
+    control_version INTEGER NOT NULL,
+    dispatch_status TEXT NOT NULL DEFAULT 'planned',
+    remote_thread_key TEXT,
+    remote_command_key TEXT,
+    remote_run_id TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`;
+
 export const initBotHandoffSchema = Effect.fn("BotHandoffService.initBotHandoffSchema")(function* (
   sql: SqlClient.SqlClient,
 ) {
-  yield* sql`
-    CREATE TABLE IF NOT EXISTS bot_handoffs (
-      handoff_id TEXT PRIMARY KEY,
-      client_request_id TEXT NOT NULL UNIQUE,
-      request_json TEXT NOT NULL,
-      source_environment_id TEXT NOT NULL,
-      source_thread_id TEXT NOT NULL,
-      message_position INTEGER NOT NULL,
-      target_kind TEXT NOT NULL CHECK (target_kind IN ('existing', 'new_blank', 'new_template')),
-      goal TEXT,
-      bot_id TEXT NOT NULL,
-      chat_id TEXT,
-      item_id TEXT,
-      binding_id TEXT NOT NULL,
-      session_id TEXT,
-      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed', 'completed')),
-      failure_stage TEXT,
-      failure_placement TEXT,
-      failure_reason TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )
+  yield* sql.unsafe(BOT_HANDOFFS_TABLE_SQL);
+  // Early installs constrained `status` to pending/failed/completed. SQLite cannot widen a CHECK
+  // in place, so rebuild the small handoff ledger once while preserving every row.
+  const tableRows = yield* sql<{ readonly sql: string | null }>`
+    SELECT sql FROM sqlite_master
+    WHERE type = 'table' AND name = 'bot_handoffs'
+    LIMIT 1
   `;
+  const tableSql = tableRows[0]?.sql ?? "";
+  if (!tableSql.includes("pending_delivery") || !tableSql.includes("observed_existing_run")) {
+    yield* sql.unsafe(`DROP TABLE IF EXISTS bot_handoffs__rebuild`);
+    yield* sql.unsafe(`ALTER TABLE bot_handoffs RENAME TO bot_handoffs__rebuild`);
+    yield* sql.unsafe(BOT_HANDOFFS_TABLE_SQL);
+    yield* sql.unsafe(`
+      INSERT INTO bot_handoffs (
+        handoff_id,
+        client_request_id,
+        request_json,
+        source_environment_id,
+        source_thread_id,
+        message_position,
+        target_kind,
+        goal,
+        bot_id,
+        chat_id,
+        item_id,
+        binding_id,
+        session_id,
+        status,
+        failure_stage,
+        failure_placement,
+        failure_reason,
+        created_at,
+        updated_at,
+        delivery_status,
+        delivered_at
+      )
+      SELECT
+        handoff_id,
+        client_request_id,
+        request_json,
+        source_environment_id,
+        source_thread_id,
+        message_position,
+        target_kind,
+        goal,
+        bot_id,
+        chat_id,
+        item_id,
+        binding_id,
+        session_id,
+        status,
+        failure_stage,
+        failure_placement,
+        failure_reason,
+        created_at,
+        updated_at,
+        CASE WHEN status = 'completed' THEN 'delivered' ELSE 'pending_delivery' END,
+        CASE WHEN status = 'completed' THEN updated_at ELSE NULL END
+      FROM bot_handoffs__rebuild
+    `);
+    yield* sql.unsafe(`DROP TABLE bot_handoffs__rebuild`);
+  } else {
+    const columns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_handoffs"})
+    `;
+    const present = new Set(columns.map((column) => column.name));
+    for (const [name, definition] of [
+      ["delivery_status", "TEXT NOT NULL DEFAULT 'pending_delivery'"],
+      ["delivery_binding_version", "INTEGER"],
+      ["delivered_at", "TEXT"],
+      ["observed_existing_run", "INTEGER NOT NULL DEFAULT 0"],
+    ] as const) {
+      if (!present.has(name)) {
+        yield* sql.unsafe(`ALTER TABLE bot_handoffs ADD COLUMN ${name} ${definition}`);
+      }
+    }
+  }
   yield* sql`
     CREATE INDEX IF NOT EXISTS bot_handoffs_source_idx
     ON bot_handoffs (source_environment_id, source_thread_id)
   `;
-  yield* sql`
-    CREATE TABLE IF NOT EXISTS bot_workers (
-      worker_id TEXT PRIMARY KEY,
-      idempotency_key TEXT NOT NULL UNIQUE,
-      bot_id TEXT NOT NULL,
-      item_id TEXT NOT NULL,
-      chat_id TEXT NOT NULL,
-      worker_environment_id TEXT NOT NULL,
-      worker_thread_id TEXT NOT NULL,
-      command_id TEXT NOT NULL,
-      command_type TEXT NOT NULL,
-      binding_id TEXT NOT NULL,
-      outbox_action_id TEXT NOT NULL,
-      bot_epoch INTEGER NOT NULL,
-      control_version INTEGER NOT NULL,
-      payload_json TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )
+
+  yield* sql.unsafe(BOT_WORKERS_TABLE_SQL);
+  const workerColumns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_workers"})
   `;
+  const workerPresent = new Set(workerColumns.map((column) => column.name));
+  for (const [name, definition] of [
+    ["origin_chat_id", "TEXT"],
+    ["target_environment_id", "TEXT NOT NULL DEFAULT ''"],
+    ["dispatch_id", "TEXT NOT NULL DEFAULT ''"],
+    ["project_id", "TEXT"],
+    ["workspace_root", "TEXT"],
+    ["dispatch_status", "TEXT NOT NULL DEFAULT 'planned'"],
+    ["remote_thread_key", "TEXT"],
+    ["remote_command_key", "TEXT"],
+    ["remote_run_id", "TEXT"],
+    ["attachments_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ] as const) {
+    if (!workerPresent.has(name)) {
+      yield* sql.unsafe(`ALTER TABLE bot_workers ADD COLUMN ${name} ${definition}`);
+    }
+  }
   yield* sql`
     CREATE INDEX IF NOT EXISTS bot_workers_bot_idx
     ON bot_workers (bot_id, created_at, worker_id)
@@ -325,6 +595,11 @@ export const initBotHandoffSchema = Effect.fn("BotHandoffService.initBotHandoffS
   yield* sql`
     CREATE INDEX IF NOT EXISTS bot_workers_thread_idx
     ON bot_workers (worker_environment_id, worker_thread_id)
+  `;
+  yield* sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS bot_workers_dispatch_idx
+    ON bot_workers (bot_id, dispatch_id)
+    WHERE dispatch_id <> ''
   `;
 });
 
@@ -348,6 +623,10 @@ interface HandoffRow {
   readonly failure_reason: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly delivery_status: string;
+  readonly delivery_binding_version: number | null;
+  readonly delivered_at: string | null;
+  readonly observed_existing_run: number;
 }
 
 interface WorkerRow {
@@ -356,14 +635,24 @@ interface WorkerRow {
   readonly bot_id: string;
   readonly item_id: string;
   readonly chat_id: string;
+  readonly origin_chat_id: string | null;
   readonly worker_environment_id: string;
   readonly worker_thread_id: string;
+  readonly target_environment_id: string;
+  readonly dispatch_id: string;
+  readonly project_id: string | null;
+  readonly workspace_root: string | null;
   readonly command_id: string;
   readonly command_type: string;
   readonly binding_id: string;
   readonly outbox_action_id: string;
   readonly bot_epoch: number;
   readonly control_version: number;
+  readonly dispatch_status: string;
+  readonly remote_thread_key: string | null;
+  readonly remote_command_key: string | null;
+  readonly remote_run_id: string | null;
+  readonly attachments_json: string;
   readonly payload_json: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -446,18 +735,61 @@ const buildHandoffRequestJson = (
     messagePosition,
     target: normalizeTargetForRequest(input.target),
     goal,
+    ...(optionalTrimmed(input.targetChatId) === null
+      ? {}
+      : { targetChatId: optionalTrimmed(input.targetChatId) }),
   });
 
 const sideChatIdForHandoff = (handoffId: string): string => `chat-${handoffId}-side`;
 
-const rowToHandoffResult = (row: HandoffRow, replayed: boolean): HandoffResult => ({
-  handoffId: row.handoff_id,
-  botId: row.bot_id,
-  chatId: row.chat_id ?? "",
-  itemId: row.item_id,
-  bindingId: row.binding_id,
-  replayed,
-});
+const kickoffForHandoff = (goal: string | null, observedExistingRun: boolean): HandoffKickoff =>
+  observedExistingRun
+    ? "observed_existing_run"
+    : goal === null
+      ? "handoff_no_goal"
+      : "handoff_goal";
+
+const rowToHandoffResult = (row: HandoffRow, replayed: boolean): HandoffResult => {
+  const observedExistingRun = Number(row.observed_existing_run ?? 0) === 1;
+  return {
+    handoffId: row.handoff_id,
+    botId: row.bot_id,
+    chatId: row.chat_id ?? "",
+    itemId: row.item_id,
+    bindingId: row.binding_id,
+    replayed,
+    deliveryStatus: row.status === "pending_delivery" ? "pending_delivery" : "delivered",
+    sessionId: row.session_id,
+    observedExistingRun,
+    kickoff: kickoffForHandoff(row.goal, observedExistingRun),
+  };
+};
+
+const parseAttachmentsJson = (raw: string): ReadonlyArray<WorkerDispatchAttachment> => {
+  const parsed = parseJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  const attachments: Array<WorkerDispatchAttachment> = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record["path"] !== "string" || record["path"].trim().length === 0) continue;
+    attachments.push({
+      path: record["path"],
+      ...(typeof record["name"] === "string" ? { name: record["name"] } : {}),
+      ...(typeof record["mediaType"] === "string" ? { mediaType: record["mediaType"] } : {}),
+    });
+  }
+  return attachments;
+};
+
+const asDispatchStatus = (value: string): WorkerDispatchStatus =>
+  value === "planned" ||
+  value === "launched" ||
+  value === "blocked" ||
+  value === "failed" ||
+  value === "unknown_outcome"
+    ? value
+    : "planned";
 
 const rowToWorkerRecord = (row: WorkerRow): BotWorkerRecord => ({
   workerId: row.worker_id,
@@ -465,14 +797,24 @@ const rowToWorkerRecord = (row: WorkerRow): BotWorkerRecord => ({
   botId: row.bot_id,
   itemId: row.item_id,
   chatId: row.chat_id,
+  originChatId: row.origin_chat_id,
   workerEnvironmentId: row.worker_environment_id as EnvironmentId,
   workerThreadId: row.worker_thread_id as ThreadId,
+  targetEnvironmentId: (row.target_environment_id || row.worker_environment_id) as EnvironmentId,
+  dispatchId: row.dispatch_id || row.idempotency_key,
   commandId: row.command_id,
   commandType: row.command_type,
   bindingId: row.binding_id,
   outboxActionId: row.outbox_action_id,
   botEpoch: Number(row.bot_epoch),
   controlVersion: Number(row.control_version),
+  dispatchStatus: asDispatchStatus(row.dispatch_status),
+  remoteThreadKey: row.remote_thread_key,
+  remoteCommandKey: row.remote_command_key,
+  remoteRunId: row.remote_run_id,
+  projectId: row.project_id,
+  workspaceRoot: row.workspace_root,
+  attachments: parseAttachmentsJson(row.attachments_json ?? "[]"),
   payload: parseJson(row.payload_json),
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -485,11 +827,16 @@ const rowToWorkerDispatchResult = (row: WorkerRow, replayed: boolean): WorkerDis
   chatId: row.chat_id,
   workerEnvironmentId: row.worker_environment_id as EnvironmentId,
   workerThreadId: row.worker_thread_id as ThreadId,
+  targetEnvironmentId: (row.target_environment_id || row.worker_environment_id) as EnvironmentId,
+  dispatchId: row.dispatch_id || row.idempotency_key,
   commandId: row.command_id,
   bindingId: row.binding_id,
   outboxActionId: row.outbox_action_id,
   botEpoch: Number(row.bot_epoch),
   controlVersion: Number(row.control_version),
+  dispatchStatus: asDispatchStatus(row.dispatch_status),
+  remoteThreadKey: row.remote_thread_key,
+  remoteCommandKey: row.remote_command_key,
   replayed,
 });
 
@@ -513,6 +860,32 @@ const chatToTarget = (chat: BotRepository.ChatRecord): BotChatTarget => {
   };
 };
 
+const normalizedDispatchRequest = (input: DispatchWorkerForItemInput) => {
+  const idempotencyKey = input.idempotencyKey.trim();
+  const dispatchId = optionalTrimmed(input.dispatchId) ?? idempotencyKey;
+  const commandId = optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
+  const targetEnvironmentId = input.targetEnvironmentId ?? input.workerEnvironmentId;
+  const workerThreadId = input.workerThreadId?.trim() ?? "";
+  const projectId = optionalTrimmed(input.projectId);
+  const workspaceRoot = optionalTrimmed(input.workspaceRoot);
+  const attachments = (input.attachments ?? []).filter(
+    (attachment) => attachment.path.trim().length > 0,
+  );
+  return {
+    botId: input.botId.trim(),
+    itemId: input.itemId.trim(),
+    chatId: input.chatId.trim(),
+    idempotencyKey,
+    dispatchId,
+    commandId,
+    targetEnvironmentId,
+    workerThreadId,
+    projectId,
+    workspaceRoot,
+    attachments,
+  };
+};
+
 const workerRequestMatches = (
   row: WorkerRow,
   input: DispatchWorkerForItemInput,
@@ -525,24 +898,60 @@ const workerRequestMatches = (
   } catch {
     return false;
   }
+  const normalized = normalizedDispatchRequest(input);
+  const storedDispatchId = row.dispatch_id || row.idempotency_key;
+  const storedTargetEnvironment = row.target_environment_id || row.worker_environment_id;
   return (
-    row.bot_id === input.botId &&
-    row.item_id === input.itemId &&
-    row.chat_id === input.chatId &&
+    row.bot_id === input.botId.trim() &&
+    row.item_id === input.itemId.trim() &&
+    row.chat_id === input.chatId.trim() &&
     row.worker_environment_id === input.workerEnvironmentId &&
-    row.worker_thread_id === input.workerThreadId &&
-    row.command_id === input.commandId &&
+    storedTargetEnvironment === normalized.targetEnvironmentId &&
+    (normalized.workerThreadId === "" || row.worker_thread_id === normalized.workerThreadId) &&
+    storedDispatchId === normalized.dispatchId &&
+    row.command_id === normalized.commandId &&
     row.command_type === commandType &&
     row.bot_epoch === input.botEpoch &&
-    row.idempotency_key === input.idempotencyKey &&
+    row.idempotency_key === normalized.idempotencyKey &&
     storedPayloadDigest === payloadDigest
   );
 };
 
-const notifyPromise = (notify: HandoffNotify, input: HandoffNotification): Promise<string> => {
+const normalizeHandoffNotifyOutcome = (
+  raw: HandoffNotifyOutcome,
+): {
+  readonly delivered: boolean;
+  readonly sessionRef: string;
+  readonly queuedActionId: string | null;
+} => {
+  if (typeof raw === "string") {
+    return { delivered: true, sessionRef: raw, queuedActionId: null };
+  }
+  const queued =
+    raw.queued === true || raw.status === "pending_delivery" || raw.delivered === false;
+  if (queued) {
+    const actionId = optionalTrimmed(raw.actionId);
+    const ref = actionId ?? optionalTrimmed(raw.sessionId) ?? "";
+    return { delivered: false, sessionRef: ref, queuedActionId: actionId };
+  }
+  return {
+    delivered: true,
+    sessionRef:
+      optionalTrimmed(raw.sessionId) ??
+      optionalTrimmed(raw.runId) ??
+      optionalTrimmed(raw.actionId) ??
+      "",
+    queuedActionId: null,
+  };
+};
+
+const notifyPromise = (
+  notify: HandoffNotify,
+  input: HandoffNotification,
+): Promise<HandoffNotifyOutcome> => {
   const result = notify(input);
   if (Effect.isEffect(result)) {
-    const effect = result as Effect.Effect<string, Error, never>;
+    const effect = result as Effect.Effect<HandoffNotifyOutcome, Error, never>;
     return Effect.runPromiseExit(effect).then((exit) => {
       if (Exit.isSuccess(exit)) return exit.value;
       throw Cause.squash(exit.cause);
@@ -553,6 +962,35 @@ const notifyPromise = (notify: HandoffNotify, input: HandoffNotification): Promi
   }
   return Promise.resolve(result);
 };
+
+const resolveWorkerDispatchOutcome = (
+  adapter: WorkerDispatchAdapter,
+  target: WorkerDispatchTarget,
+): Effect.Effect<WorkerDispatchAdapterOutcome> =>
+  // Adapter failures are data (a structured outcome), never defects that hide the dispatch record.
+  Effect.promise(async (): Promise<WorkerDispatchAdapterOutcome> => {
+    const raw = adapter(target);
+    if (Effect.isEffect(raw)) {
+      const exit = await Effect.runPromiseExit(raw);
+      if (Exit.isSuccess(exit)) return exit.value;
+      return {
+        ok: false,
+        code: "unknown_outcome",
+        message: describeCause(Cause.squash(exit.cause)),
+        retryable: true,
+      };
+    }
+    return await Promise.resolve(raw);
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.succeed<WorkerDispatchAdapterOutcome>({
+        ok: false,
+        code: "unknown_outcome",
+        message: describeCause(Cause.squash(cause)),
+        retryable: true,
+      }),
+    ),
+  );
 
 const movedError = (message: string): Error => {
   const error = new Error(`${LINEAGE_PARENT_CHANGED}: ${message}`);
@@ -576,6 +1014,10 @@ export class BotHandoffService extends Context.Service<
     readonly handOffThread: (
       input: HandOffThreadInput,
     ) => Effect.Effect<HandoffResult, BotHandoffServiceError>;
+    readonly markHandoffDelivered: (
+      handoffId: string,
+      options?: MarkHandoffDeliveredOptions,
+    ) => Effect.Effect<MarkHandoffDeliveredResult, BotHandoffServiceError>;
     readonly dispatchWorkerForItem: (
       input: DispatchWorkerForItemInput,
     ) => Effect.Effect<WorkerDispatchResult, BotHandoffServiceError>;
@@ -647,6 +1089,7 @@ const make = Effect.gen(function* () {
             updated_at = ${nowIso}
           WHERE handoff_id = ${handoffId}
             AND status <> 'completed'
+            AND status <> 'pending_delivery'
         `;
       }),
     );
@@ -707,8 +1150,32 @@ const make = Effect.gen(function* () {
         reason: "must be a function",
       });
     }
+    const requestedTargetChatId = optionalTrimmed(input.targetChatId);
+    if (
+      input.targetChatId !== undefined &&
+      input.targetChatId !== null &&
+      requestedTargetChatId === null
+    ) {
+      return yield* new BotHandoffValidationError({
+        field: "targetChatId",
+        reason: "must not be empty",
+      });
+    }
+    if (requestedTargetChatId !== null && requestedTargetChatId === String(input.sourceThreadId)) {
+      return yield* new BotHandoffValidationError({
+        field: "targetChatId",
+        reason: "the source work thread can never serve as the receiving business chat",
+      });
+    }
+    if (requestedTargetChatId !== null && target.kind !== "existing") {
+      return yield* new BotHandoffValidationError({
+        field: "targetChatId",
+        reason: "only supported when handing off to an existing bot",
+      });
+    }
 
     const goal = normalizeGoal(input.goal);
+    const observedExistingRun = input.sourceThreadBusy === true;
     const requestJson = buildHandoffRequestJson(input, goal, input.messagePosition);
 
     const reservation = yield* database.transaction(
@@ -729,7 +1196,7 @@ const make = Effect.gen(function* () {
               existingHandoffId: existing.handoff_id,
             });
           }
-          if (existing.status === "completed") {
+          if (existing.status === "completed" || existing.status === "pending_delivery") {
             return { row: existing, replayed: true } as const;
           }
           if (existing.status === "pending") {
@@ -773,6 +1240,8 @@ const make = Effect.gen(function* () {
             binding_id,
             session_id,
             status,
+            delivery_status,
+            observed_existing_run,
             failure_stage,
             failure_placement,
             failure_reason,
@@ -793,6 +1262,8 @@ const make = Effect.gen(function* () {
             ${bindingId},
             NULL,
             'pending',
+            'pending_delivery',
+            ${observedExistingRun ? 1 : 0},
             NULL,
             NULL,
             NULL,
@@ -828,6 +1299,11 @@ const make = Effect.gen(function* () {
       const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
       let botId = row.bot_id;
       let chatId: string | null = row.chat_id;
+      const kickoffSource = goal === null ? "handoff_no_goal" : "handoff_goal";
+      const conversation = {
+        kickoffSource,
+        ...(goal === null ? {} : { goal }),
+      } as const;
       if (target.kind === "existing") {
         const bot = yield* repository.getBot(botId);
         botId = bot.botId;
@@ -839,6 +1315,7 @@ const make = Effect.gen(function* () {
           projectBindings: target.projectBindings,
           defaultMachine: target.defaultMachine,
           mascot: target.mascot,
+          conversation,
         });
         botId = created.bot.botId;
         chatId = chatId ?? created.homeChat.chatId;
@@ -852,11 +1329,29 @@ const make = Effect.gen(function* () {
           defaultMachine: target.defaultMachine,
           mascot: target.mascot,
           timeZone: target.timeZone,
+          conversation,
         });
         botId = created.bot.botId;
         chatId = chatId ?? created.homeChat.chatId;
       }
 
+      if (chatId === null && requestedTargetChatId !== null) {
+        const chats = yield* repository.listChats(botId);
+        const requestedChat = chats.find((chat) => chat.chatId === requestedTargetChatId);
+        if (requestedChat === undefined) {
+          return yield* new BotHandoffValidationError({
+            field: "targetChatId",
+            reason: `chat ${requestedTargetChatId} was not found for bot ${botId}`,
+          });
+        }
+        if (requestedChat.status !== "open") {
+          return yield* new BotHandoffValidationError({
+            field: "targetChatId",
+            reason: `chat ${requestedTargetChatId} is ${requestedChat.status}, not open`,
+          });
+        }
+        chatId = requestedChat.chatId;
+      }
       if (chatId === null) {
         if (target.kind === "existing") {
           const sideChatId = sideChatIdForHandoff(handoffId);
@@ -894,6 +1389,12 @@ const make = Effect.gen(function* () {
           entity: "handoff",
           id: handoffId,
           reason: "handoff chat was not resolved",
+        });
+      }
+      if (chatId === String(input.sourceThreadId)) {
+        return yield* new BotHandoffValidationError({
+          field: "targetChatId",
+          reason: "the source work thread can never serve as the receiving business chat",
         });
       }
       if (row.chat_id !== chatId) {
@@ -954,6 +1455,14 @@ const make = Effect.gen(function* () {
         sourceThreadId: input.sourceThreadId,
         messagePosition: input.messagePosition,
         goal,
+        observedExistingRun,
+      };
+      // `handOverThread` carries one string back; the exact delivery outcome (confirmed vs queued
+      // in the async outbox) stays here so completion is never inferred from an enqueue.
+      let delivery = {
+        delivered: true,
+        sessionRef: "",
+        queuedActionId: null as string | null,
       };
 
       const moveEffect = Effect.gen(function* () {
@@ -1029,7 +1538,11 @@ const make = Effect.gen(function* () {
           move: async () => {
             await runPromise(moveEffect);
           },
-          notify: async () => notifyPromise(input.notifyBot, notification),
+          notify: async () => {
+            const raw = await notifyPromise(input.notifyBot, notification);
+            delivery = normalizeHandoffNotifyOutcome(raw);
+            return delivery.sessionRef;
+          },
           restore: async () => {
             try {
               await runPromise(restoreEffect);
@@ -1053,15 +1566,25 @@ const make = Effect.gen(function* () {
         });
       }
 
-      yield* database.transaction(
+      const delivered = delivery.delivered && outcome.ok;
+      const finalSessionId =
+        delivery.sessionRef.length > 0 ? delivery.sessionRef : outcome.sessionId;
+      const finalStatus = delivered ? "completed" : "pending_delivery";
+      const completed = yield* database.transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           yield* sql`
             UPDATE bot_handoffs
             SET
-              status = 'completed',
-              session_id = ${outcome.sessionId},
+              status = ${finalStatus},
+              delivery_status = ${delivered ? "delivered" : "pending_delivery"},
+              delivery_binding_version = ${boundVersion},
+              delivered_at = ${delivered ? nowIso : null},
+              session_id = ${finalSessionId},
+              observed_existing_run = ${observedExistingRun ? 1 : 0},
+              chat_id = ${chatId},
+              item_id = ${itemId},
               failure_stage = NULL,
               failure_placement = NULL,
               failure_reason = NULL,
@@ -1075,17 +1598,25 @@ const make = Effect.gen(function* () {
             environmentId: input.sourceEnvironmentId,
             threadId: input.sourceThreadId,
           });
+          const rows = yield* sql<HandoffRow>`
+            SELECT *
+            FROM bot_handoffs
+            WHERE handoff_id = ${handoffId}
+            LIMIT 1
+          `;
+          const updated = rows[0];
+          if (updated === undefined) {
+            return yield* new BotHandoffConflictError({
+              entity: "handoff",
+              id: handoffId,
+              reason: "handoff row disappeared after completion",
+            });
+          }
+          return updated;
         }),
       );
 
-      return {
-        handoffId,
-        botId,
-        chatId,
-        itemId,
-        bindingId,
-        replayed: false,
-      } satisfies HandoffResult;
+      return rowToHandoffResult(completed, false);
     });
 
     return yield* flow.pipe(
@@ -1095,6 +1626,96 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const markHandoffDelivered: BotHandoffService["Service"]["markHandoffDelivered"] = Effect.fn(
+    "BotHandoffService.markHandoffDelivered",
+  )(function* (handoffIdInput, options) {
+    const handoffId = handoffIdInput.trim();
+    if (handoffId.length === 0) {
+      return yield* new BotHandoffValidationError({
+        field: "handoffId",
+        reason: "must not be empty",
+      });
+    }
+    const row = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<HandoffRow>`
+          SELECT *
+          FROM bot_handoffs
+          WHERE handoff_id = ${handoffId}
+          LIMIT 1
+        `,
+      ),
+    );
+    const existing = row[0];
+    if (existing === undefined) {
+      return yield* new BotHandoffNotFoundError({ entity: "handoff", id: handoffId });
+    }
+    if (existing.status === "completed") {
+      return {
+        handoffId,
+        delivered: true,
+        status: "completed",
+        sessionId: existing.session_id,
+        reason: null,
+      } satisfies MarkHandoffDeliveredResult;
+    }
+    if (existing.status !== "pending_delivery") {
+      return yield* new BotHandoffConflictError({
+        entity: "handoff",
+        id: handoffId,
+        reason: `cannot mark handoff delivered from status ${existing.status}`,
+      });
+    }
+    // Delivery evidence may only complete the handoff while the moved binding is still the current
+    // one: a later user takeover must never be rolled back by a late retry.
+    const control = yield* controlStore.getState(
+      existing.source_environment_id as EnvironmentId,
+      existing.source_thread_id as ThreadId,
+    );
+    const expectedVersion = existing.delivery_binding_version;
+    const bindingStillMatches =
+      control.state === "bot_managed" &&
+      control.botId === existing.bot_id &&
+      control.bindingId === existing.binding_id &&
+      (expectedVersion === null || control.controlVersion === Number(expectedVersion));
+    if (!bindingStillMatches) {
+      return {
+        handoffId,
+        delivered: false,
+        status: "pending_delivery",
+        sessionId: existing.session_id,
+        reason: "binding_version_mismatch",
+      } satisfies MarkHandoffDeliveredResult;
+    }
+    const sessionId = optionalTrimmed(options?.sessionId) ?? existing.session_id;
+    yield* database.transaction(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          UPDATE bot_handoffs
+          SET
+            status = 'completed',
+            delivery_status = 'delivered',
+            delivered_at = ${nowIso},
+            session_id = ${sessionId},
+            updated_at = ${nowIso}
+          WHERE handoff_id = ${handoffId}
+            AND status = 'pending_delivery'
+        `;
+      }),
+    );
+    return {
+      handoffId,
+      delivered: true,
+      status: "completed",
+      sessionId,
+      reason: null,
+    } satisfies MarkHandoffDeliveredResult;
+  });
+
   const dispatchWorkerForItem: BotHandoffService["Service"]["dispatchWorkerForItem"] = Effect.fn(
     "BotHandoffService.dispatchWorkerForItem",
   )(function* (input) {
@@ -1102,12 +1723,6 @@ const make = Effect.gen(function* () {
     if (idempotencyKey.length === 0) {
       return yield* new BotHandoffValidationError({
         field: "idempotencyKey",
-        reason: "must not be empty",
-      });
-    }
-    if (input.commandId.trim().length === 0) {
-      return yield* new BotHandoffValidationError({
-        field: "commandId",
         reason: "must not be empty",
       });
     }
@@ -1122,7 +1737,7 @@ const make = Effect.gen(function* () {
       botId: input.botId.trim(),
       itemId: input.itemId.trim(),
       chatId: input.chatId.trim(),
-      commandId: input.commandId.trim(),
+      commandId: optionalTrimmed(input.commandId) ?? undefined,
       idempotencyKey,
     };
     if (
@@ -1135,19 +1750,71 @@ const make = Effect.gen(function* () {
         reason: "botId, itemId and chatId must not be empty",
       });
     }
+    const dispatch = normalizedDispatchRequest(normalized);
+    if (dispatch.dispatchId.length === 0) {
+      return yield* new BotHandoffValidationError({
+        field: "dispatchId",
+        reason: "must not be empty",
+      });
+    }
+    const adapter = input.remoteDispatchAdapter ?? input.localLaunchAdapter;
+    if (dispatch.workerThreadId.length === 0 && adapter === undefined) {
+      return yield* new BotHandoffValidationError({
+        field: "workerThreadId",
+        reason: "is required unless a launch adapter creates the worker thread",
+      });
+    }
+    const crossMachine =
+      input.remoteDispatchAdapter !== undefined ||
+      (input.targetEnvironmentId !== undefined &&
+        String(input.targetEnvironmentId) !== String(input.workerEnvironmentId));
+    // PeerForwarding refuses to forward attachments today. Report that capability gap honestly and
+    // keep the original files instead of silently launching a worker without them.
+    if (
+      crossMachine &&
+      dispatch.attachments.length > 0 &&
+      input.remoteSupportsAttachments !== true
+    ) {
+      return yield* new BotHandoffCapabilityError({
+        code: "attachments_unsupported",
+        dispatchId: dispatch.dispatchId,
+        reason:
+          "A dispatch to a linked environment cannot carry attachments yet; the original files are preserved.",
+        retryable: false,
+        preservedFiles: dispatch.attachments,
+      });
+    }
     const commandType = optionalTrimmed(input.commandType) ?? BOT_WORKER_DISPATCH_COMMAND_TYPE;
     const payloadJson = serializeJson(normalized.payload);
     const payloadDigest = BotActionOutbox.computePayloadDigest(normalized.payload);
+    const attachmentsJson = serializeJson(dispatch.attachments);
+    const knownThread = dispatch.workerThreadId.length > 0;
 
-    return yield* database.transaction(
+    // Phase 1: persist the dispatch identity before any side effect on the target environment.
+    const persisted:
+      | { readonly kind: "replayed"; readonly result: WorkerDispatchResult }
+      | {
+          readonly kind: "fresh";
+          readonly result: WorkerDispatchResult;
+          readonly bindingId: string;
+          readonly outboxActionId: string;
+        } = yield* database.transaction(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const existingRows = yield* sql<WorkerRow>`
-          SELECT *
-          FROM bot_workers
-          WHERE idempotency_key = ${idempotencyKey}
-          LIMIT 1
-        `;
+            SELECT *
+            FROM bot_workers
+            WHERE idempotency_key = ${idempotencyKey}
+              OR (bot_id = ${dispatch.botId} AND dispatch_id = ${dispatch.dispatchId})
+            LIMIT 2
+          `;
+        if (existingRows.length > 1) {
+          return yield* new BotHandoffConflictError({
+            entity: "worker",
+            id: dispatch.dispatchId,
+            reason: "dispatchId and idempotencyKey resolve to different worker records",
+          });
+        }
         const existing = existingRows[0];
         if (existing !== undefined) {
           if (!workerRequestMatches(existing, normalized, commandType, payloadDigest)) {
@@ -1157,7 +1824,10 @@ const make = Effect.gen(function* () {
               reason: "idempotencyKey was already used for a different worker dispatch",
             });
           }
-          return rowToWorkerDispatchResult(existing, true);
+          return {
+            kind: "replayed" as const,
+            result: rowToWorkerDispatchResult(existing, true),
+          };
         }
 
         yield* repository.getBot(normalized.botId);
@@ -1169,12 +1839,12 @@ const make = Effect.gen(function* () {
           });
         }
         const chatRows = yield* sql<{ readonly chat_id: string }>`
-          SELECT chat_id
-          FROM chats
-          WHERE chat_id = ${normalized.chatId}
-            AND bot_id = ${normalized.botId}
-          LIMIT 1
-        `;
+            SELECT chat_id
+            FROM chats
+            WHERE chat_id = ${normalized.chatId}
+              AND bot_id = ${normalized.botId}
+            LIMIT 1
+          `;
         if (chatRows[0] === undefined) {
           return yield* new BotHandoffValidationError({
             field: "chatId",
@@ -1185,34 +1855,110 @@ const make = Effect.gen(function* () {
         const workerId = newId("worker");
         const bindingId = newId("binding");
         const outboxActionId = newId("worker-action");
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+
+        if (!knownThread) {
+          yield* sql`
+              INSERT INTO bot_workers (
+                worker_id,
+                idempotency_key,
+                bot_id,
+                item_id,
+                chat_id,
+                origin_chat_id,
+                worker_environment_id,
+                worker_thread_id,
+                target_environment_id,
+                dispatch_id,
+                project_id,
+                workspace_root,
+                command_id,
+                command_type,
+                binding_id,
+                outbox_action_id,
+                bot_epoch,
+                control_version,
+                dispatch_status,
+                attachments_json,
+                payload_json,
+                created_at,
+                updated_at
+              ) VALUES (
+                ${workerId},
+                ${idempotencyKey},
+                ${dispatch.botId},
+                ${dispatch.itemId},
+                ${dispatch.chatId},
+                ${dispatch.chatId},
+                ${normalized.workerEnvironmentId},
+                '',
+                ${dispatch.targetEnvironmentId},
+                ${dispatch.dispatchId},
+                ${dispatch.projectId},
+                ${dispatch.workspaceRoot},
+                ${dispatch.commandId},
+                ${commandType},
+                ${bindingId},
+                '',
+                ${normalized.botEpoch},
+                0,
+                'planned',
+                ${attachmentsJson},
+                ${payloadJson},
+                ${nowIso},
+                ${nowIso}
+              )
+            `;
+          const insertedRows = yield* sql<WorkerRow>`
+              SELECT * FROM bot_workers WHERE worker_id = ${workerId} LIMIT 1
+            `;
+          const inserted = insertedRows[0];
+          if (inserted === undefined) {
+            return yield* new BotHandoffConflictError({
+              entity: "worker",
+              id: workerId,
+              reason: "worker row disappeared after insert",
+            });
+          }
+          return {
+            kind: "fresh" as const,
+            result: rowToWorkerDispatchResult(inserted, false),
+            bindingId,
+            outboxActionId,
+          };
+        }
+
         const currentControl = yield* controlStore.getState(
-          normalized.workerEnvironmentId,
-          normalized.workerThreadId,
+          dispatch.targetEnvironmentId,
+          dispatch.workerThreadId as ThreadId,
         );
         const bound = yield* controlStore.bindToBot(
-          normalized.workerEnvironmentId,
-          normalized.workerThreadId,
-          normalized.botId,
+          dispatch.targetEnvironmentId,
+          dispatch.workerThreadId as ThreadId,
+          dispatch.botId,
           bindingId,
           currentControl.controlVersion,
         );
         // The worker thread acts through the bot's tools: write its pending binding now so its
         // first MCP call can pin the provider session it actually runs in.
         yield* upsertBotSessionBindingWithSql(sql, {
-          botId: normalized.botId,
-          environmentId: normalized.workerEnvironmentId,
-          threadId: normalized.workerThreadId,
+          botId: dispatch.botId,
+          environmentId: dispatch.targetEnvironmentId,
+          threadId: dispatch.workerThreadId as ThreadId,
         });
 
         const action: BotActionOutbox.BotOutboxActionInput = {
           actionId: outboxActionId,
           idempotencyKey,
-          targetEnvironmentId: normalized.workerEnvironmentId,
-          targetThreadId: normalized.workerThreadId,
+          targetEnvironmentId: dispatch.targetEnvironmentId,
+          targetThreadId: dispatch.workerThreadId as ThreadId,
           commandType,
           payload: normalized.payload,
-          itemId: normalized.itemId,
-          botId: normalized.botId,
+          operationId: dispatch.dispatchId,
+          stepKey: "dispatch",
+          commandId: dispatch.commandId,
+          itemId: dispatch.itemId,
+          botId: dispatch.botId,
           botEpoch: normalized.botEpoch,
           controlVersion: bound.controlVersion,
           bindingId,
@@ -1223,69 +1969,264 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const txSql = yield* SqlClient.SqlClient;
             yield* repository.linkItemResource({
-              itemId: normalized.itemId,
+              itemId: dispatch.itemId,
               kind: BOT_HANDOFF_WORKER_LINK_KIND,
-              ref: `${normalized.workerEnvironmentId}:${normalized.workerThreadId}`,
-              label: `Worker thread ${normalized.workerThreadId} on ${normalized.workerEnvironmentId}`,
+              ref: `${dispatch.targetEnvironmentId}:${dispatch.workerThreadId}`,
+              label: `Worker thread ${dispatch.workerThreadId} on ${dispatch.targetEnvironmentId}`,
             });
-            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            const insertedAt = DateTime.formatIso(yield* DateTime.now);
             yield* txSql`
-              INSERT INTO bot_workers (
-                worker_id,
-                idempotency_key,
-                bot_id,
-                item_id,
-                chat_id,
-                worker_environment_id,
-                worker_thread_id,
-                command_id,
-                command_type,
-                binding_id,
-                outbox_action_id,
-                bot_epoch,
-                control_version,
-                payload_json,
-                created_at,
-                updated_at
-              ) VALUES (
-                ${workerId},
-                ${idempotencyKey},
-                ${normalized.botId},
-                ${normalized.itemId},
-                ${normalized.chatId},
-                ${normalized.workerEnvironmentId},
-                ${normalized.workerThreadId},
-                ${normalized.commandId},
-                ${commandType},
-                ${bindingId},
-                ${outboxActionId},
-                ${normalized.botEpoch},
-                ${bound.controlVersion},
-                ${payloadJson},
-                ${nowIso},
-                ${nowIso}
-              )
-            `;
+                INSERT INTO bot_workers (
+                  worker_id,
+                  idempotency_key,
+                  bot_id,
+                  item_id,
+                  chat_id,
+                  origin_chat_id,
+                  worker_environment_id,
+                  worker_thread_id,
+                  target_environment_id,
+                  dispatch_id,
+                  project_id,
+                  workspace_root,
+                  command_id,
+                  command_type,
+                  binding_id,
+                  outbox_action_id,
+                  bot_epoch,
+                  control_version,
+                  dispatch_status,
+                  attachments_json,
+                  payload_json,
+                  created_at,
+                  updated_at
+                ) VALUES (
+                  ${workerId},
+                  ${idempotencyKey},
+                  ${dispatch.botId},
+                  ${dispatch.itemId},
+                  ${dispatch.chatId},
+                  ${dispatch.chatId},
+                  ${normalized.workerEnvironmentId},
+                  ${dispatch.workerThreadId},
+                  ${dispatch.targetEnvironmentId},
+                  ${dispatch.dispatchId},
+                  ${dispatch.projectId},
+                  ${dispatch.workspaceRoot},
+                  ${dispatch.commandId},
+                  ${commandType},
+                  ${bindingId},
+                  ${outboxActionId},
+                  ${normalized.botEpoch},
+                  ${bound.controlVersion},
+                  'planned',
+                  ${attachmentsJson},
+                  ${payloadJson},
+                  ${insertedAt},
+                  ${insertedAt}
+                )
+              `;
           }),
         );
-
+        const insertedRows = yield* sql<WorkerRow>`
+            SELECT * FROM bot_workers WHERE worker_id = ${workerId} LIMIT 1
+          `;
+        const inserted = insertedRows[0];
+        if (inserted === undefined) {
+          return yield* new BotHandoffConflictError({
+            entity: "worker",
+            id: workerId,
+            reason: "worker row disappeared after insert",
+          });
+        }
         return {
-          workerId,
-          botId: normalized.botId,
-          itemId: normalized.itemId,
-          chatId: normalized.chatId,
-          workerEnvironmentId: normalized.workerEnvironmentId,
-          workerThreadId: normalized.workerThreadId,
-          commandId: normalized.commandId,
+          kind: "fresh" as const,
+          result: {
+            ...rowToWorkerDispatchResult(inserted, false),
+            outboxActionId: enqueued.actionId,
+          },
           bindingId,
           outboxActionId: enqueued.actionId,
-          botEpoch: normalized.botEpoch,
-          controlVersion: bound.controlVersion,
-          replayed: false,
-        } satisfies WorkerDispatchResult;
+        };
       }),
     );
+
+    if (persisted.kind === "replayed" || adapter === undefined) {
+      return persisted.result;
+    }
+
+    const target: WorkerDispatchTarget = {
+      dispatchId: dispatch.dispatchId,
+      botId: dispatch.botId,
+      itemId: dispatch.itemId,
+      chatId: dispatch.chatId,
+      commandId: dispatch.commandId,
+      targetEnvironmentId: dispatch.targetEnvironmentId,
+      projectId: dispatch.projectId,
+      workspaceRoot: dispatch.workspaceRoot,
+      workerThreadId: knownThread ? (dispatch.workerThreadId as ThreadId) : null,
+      payload: normalized.payload,
+      attachments: dispatch.attachments,
+    };
+    const outcome = yield* resolveWorkerDispatchOutcome(adapter, target);
+    if (!outcome.ok) {
+      const failedStatus: WorkerDispatchStatus =
+        outcome.code === "unknown_outcome"
+          ? "unknown_outcome"
+          : outcome.code === "target_rejected" || outcome.code === "capability_unavailable"
+            ? "blocked"
+            : "failed";
+      yield* database.transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
+            UPDATE bot_workers
+            SET dispatch_status = ${failedStatus}, updated_at = ${nowIso}
+            WHERE worker_id = ${persisted.result.workerId}
+          `;
+          if (knownThread) {
+            yield* BotActionOutbox.reject(persisted.outboxActionId, outcome.message);
+          }
+        }),
+      );
+      return yield* new BotHandoffCapabilityError({
+        code: outcome.code,
+        dispatchId: dispatch.dispatchId,
+        reason: outcome.message,
+        retryable: outcome.retryable ?? true,
+        preservedFiles: dispatch.attachments,
+      });
+    }
+    if (knownThread && String(outcome.threadId) !== dispatch.workerThreadId) {
+      yield* database.transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
+            UPDATE bot_workers
+            SET dispatch_status = 'failed', updated_at = ${nowIso}
+            WHERE worker_id = ${persisted.result.workerId}
+          `;
+          yield* BotActionOutbox.reject(
+            persisted.outboxActionId,
+            `dispatch adapter accepted thread ${outcome.threadId}, not the reserved ${dispatch.workerThreadId}`,
+          );
+        }),
+      );
+      return yield* new BotHandoffCapabilityError({
+        code: "target_rejected",
+        dispatchId: dispatch.dispatchId,
+        reason: `dispatch adapter accepted thread ${outcome.threadId}, not the reserved ${dispatch.workerThreadId}`,
+        retryable: false,
+        preservedFiles: dispatch.attachments,
+      });
+    }
+
+    // Phase 2: record the keys the target actually accepted. A retry on the same dispatchId returns
+    // this row before any adapter runs, so the remote side never sees a second launch.
+    const launched = yield* database.transaction(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const acceptedThreadId = outcome.threadId;
+        let boundVersion = persisted.result.controlVersion;
+        let outboxActionId = persisted.outboxActionId;
+        if (!knownThread) {
+          const currentControl = yield* controlStore.getState(
+            dispatch.targetEnvironmentId,
+            acceptedThreadId,
+          );
+          const bound = yield* controlStore.bindToBot(
+            dispatch.targetEnvironmentId,
+            acceptedThreadId,
+            dispatch.botId,
+            persisted.bindingId,
+            currentControl.controlVersion,
+          );
+          boundVersion = bound.controlVersion;
+          yield* upsertBotSessionBindingWithSql(sql, {
+            botId: dispatch.botId,
+            environmentId: dispatch.targetEnvironmentId,
+            threadId: acceptedThreadId,
+          });
+          const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
+            {
+              actionId: outboxActionId,
+              idempotencyKey,
+              targetEnvironmentId: dispatch.targetEnvironmentId,
+              targetThreadId: acceptedThreadId,
+              commandType,
+              payload: normalized.payload,
+              operationId: dispatch.dispatchId,
+              stepKey: "dispatch",
+              commandId: outcome.acceptedCommandKey,
+              itemId: dispatch.itemId,
+              botId: dispatch.botId,
+              botEpoch: normalized.botEpoch,
+              controlVersion: boundVersion,
+              bindingId: persisted.bindingId,
+            },
+            Effect.gen(function* () {
+              const txSql = yield* SqlClient.SqlClient;
+              yield* repository.linkItemResource({
+                itemId: dispatch.itemId,
+                kind: BOT_HANDOFF_WORKER_LINK_KIND,
+                ref: `${dispatch.targetEnvironmentId}:${acceptedThreadId}`,
+                label: `Worker thread ${acceptedThreadId} on ${dispatch.targetEnvironmentId}`,
+              });
+              yield* txSql`
+                UPDATE bot_workers
+                SET
+                  worker_thread_id = ${acceptedThreadId},
+                  outbox_action_id = ${outboxActionId},
+                  updated_at = ${nowIso}
+                WHERE worker_id = ${persisted.result.workerId}
+              `;
+            }),
+          );
+          outboxActionId = enqueued.actionId;
+        } else if (outcome.acceptedCommandKey !== dispatch.commandId) {
+          // The peer namespaces request keys per link session; persist what the target accepted.
+          yield* sql`
+            UPDATE bot_outbox_actions
+            SET command_id = ${outcome.acceptedCommandKey}, updated_at = ${nowIso}
+            WHERE action_id = ${outboxActionId}
+              AND status = 'pending'
+          `;
+        }
+        yield* sql`
+          UPDATE bot_workers
+          SET
+            worker_thread_id = ${acceptedThreadId},
+            remote_thread_key = ${String(acceptedThreadId)},
+            remote_command_key = ${outcome.acceptedCommandKey},
+            remote_run_id = ${outcome.runId ?? null},
+            control_version = ${boundVersion},
+            dispatch_status = 'launched',
+            outbox_action_id = ${outboxActionId},
+            updated_at = ${nowIso}
+          WHERE worker_id = ${persisted.result.workerId}
+        `;
+        const rows = yield* sql<WorkerRow>`
+          SELECT * FROM bot_workers WHERE worker_id = ${persisted.result.workerId} LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotHandoffConflictError({
+            entity: "worker",
+            id: persisted.result.workerId,
+            reason: "worker row disappeared after launch",
+          });
+        }
+        return rowToWorkerDispatchResult(row, false);
+      }),
+    );
+    return launched;
   });
+
+  const effectiveEnvironmentOf = (row: WorkerRow): EnvironmentId =>
+    (row.target_environment_id || row.worker_environment_id) as EnvironmentId;
 
   const findWorkerByThread = (workerEnvironmentId: EnvironmentId, workerThreadId: ThreadId) =>
     database.transaction(
@@ -1294,7 +2235,8 @@ const make = Effect.gen(function* () {
         const rows = yield* sql<WorkerRow>`
           SELECT *
           FROM bot_workers
-          WHERE worker_environment_id = ${workerEnvironmentId}
+          WHERE (worker_environment_id = ${workerEnvironmentId}
+              OR target_environment_id = ${workerEnvironmentId})
             AND worker_thread_id = ${workerThreadId}
           ORDER BY created_at DESC, worker_id DESC
           LIMIT 1
@@ -1315,7 +2257,7 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const row = yield* findWorkerByThread(input.workerEnvironmentId, input.workerThreadId);
     const control = yield* controlStore.takeOverByUser(
-      input.workerEnvironmentId,
+      effectiveEnvironmentOf(row),
       input.workerThreadId,
     );
     return { ...rowToWorkerRecord(row), control } satisfies WorkerWithControl;
@@ -1339,7 +2281,7 @@ const make = Effect.gen(function* () {
       });
     }
     const control = yield* controlStore.handBackToBot(
-      input.workerEnvironmentId,
+      effectiveEnvironmentOf(row),
       input.workerThreadId,
       input.botId,
       input.bindingId,
@@ -1368,7 +2310,7 @@ const make = Effect.gen(function* () {
     const workers: Array<WorkerWithControl> = [];
     for (const row of rows) {
       const control = yield* controlStore.getState(
-        row.worker_environment_id as EnvironmentId,
+        effectiveEnvironmentOf(row),
         row.worker_thread_id as ThreadId,
       );
       workers.push({ ...rowToWorkerRecord(row), control });
@@ -1406,11 +2348,66 @@ const make = Effect.gen(function* () {
       }),
     );
 
+    const reportClientRequestId = optionalTrimmed(input.clientRequestId);
     const homeChat = yield* bots.openOrGetHomeChat(input.botId);
     const chats = yield* repository.listChats(input.botId);
-    const originChat = chats.find((chat) => chat.chatId === input.originChatId);
+    const explicitRequested =
+      input.explicitDeliveryChatId !== undefined && input.explicitDeliveryChatId !== null;
+    const explicitChatId = optionalTrimmed(input.explicitDeliveryChatId);
+    if (explicitRequested && explicitChatId === null) {
+      return yield* new BotHandoffValidationError({
+        field: "explicitDeliveryChatId",
+        reason: "must not be empty",
+      });
+    }
+    if (explicitChatId !== null) {
+      // An explicitly named delivery target follows the Orca rule: closed, missing or wrong-bot
+      // targets fail honestly instead of being silently rerouted to Home Chat.
+      const explicitChat = chats.find((chat) => chat.chatId === explicitChatId);
+      const deliverable =
+        explicitChat !== undefined &&
+        explicitChat.botId === input.botId &&
+        explicitChat.status === "open";
+      if (!deliverable) {
+        return {
+          ok: false,
+          workerId: worker.worker_id,
+          botId: worker.bot_id,
+          itemId: worker.item_id,
+          commentId: null,
+          error: "target_chat_missing",
+        } satisfies WorkerReportRouteResult;
+      }
+      const comment = yield* repository.addItemComment({
+        itemId: worker.item_id,
+        authorKind: "worker",
+        authorId: worker.worker_id,
+        body,
+        ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
+      });
+      return {
+        ok: true,
+        workerId: worker.worker_id,
+        botId: worker.bot_id,
+        itemId: worker.item_id,
+        commentId: comment.commentId,
+        chatId: explicitChatId,
+        sessionId: explicitChatId,
+        destination: explicitChat.kind === "home" ? "home" : "chat",
+        handedOver: false,
+      } satisfies WorkerReportRouteResult;
+    }
+
+    // The worker's active chat id is its delivery route. closeSideChat moves it to the bot's open
+    // Home chat while keeping origin_chat_id as provenance, so a late report still lands there.
+    const deliveryChatId = optionalTrimmed(worker.chat_id) ?? optionalTrimmed(input.originChatId);
+    const deliveryChat = chats.find((chat) => chat.chatId === deliveryChatId);
+    const migrated =
+      worker.origin_chat_id !== null &&
+      worker.origin_chat_id !== undefined &&
+      worker.chat_id !== worker.origin_chat_id;
     const route: MailRouteResult = routeWorkerMail({
-      ownerChat: originChat === undefined ? null : chatToTarget(originChat),
+      ownerChat: deliveryChat === undefined ? null : chatToTarget(deliveryChat),
       home: chatToTarget(homeChat),
     });
     if (!route.ok) {
@@ -1423,11 +2420,17 @@ const make = Effect.gen(function* () {
         error: route.error,
       } satisfies WorkerReportRouteResult;
     }
+    const handedOver = route.handedOver || migrated;
+    const destination =
+      migrated && route.destination === "chat" && deliveryChat?.kind === "home"
+        ? ("home" as const)
+        : route.destination;
     const comment = yield* repository.addItemComment({
       itemId: worker.item_id,
       authorKind: "worker",
       authorId: worker.worker_id,
       body,
+      ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
     });
     return {
       ok: true,
@@ -1437,13 +2440,14 @@ const make = Effect.gen(function* () {
       commentId: comment.commentId,
       chatId: route.chatId,
       sessionId: route.sessionId,
-      destination: route.destination,
-      handedOver: route.handedOver,
+      destination,
+      handedOver,
     } satisfies WorkerReportRouteResult;
   });
 
   return BotHandoffService.of({
     handOffThread,
+    markHandoffDelivered,
     dispatchWorkerForItem,
     takeOverWorker,
     handBackWorker,

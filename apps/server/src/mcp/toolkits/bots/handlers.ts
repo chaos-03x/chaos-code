@@ -134,4 +134,29 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_worker_dispatch: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.dispatchWorker(scope, input);
+      }),
+    { linkedCallers },
+  ),
+  bot_worker_list: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.listWorkerDispatches(scope, input);
+    }),
+  ),
+  bot_worker_report: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.reportWorker(scope, input);
+      }),
+    { linkedCallers },
+  ),
 });

@@ -17,6 +17,7 @@ import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
 import * as BotService from "../bots/runtime/BotService.ts";
 import * as BotSchema from "../bots/store/BotSchema.ts";
+import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -69,9 +70,16 @@ const layerHarness = (
   const layerDatabase = BotDatabase.layerBotDatabase(stateDir, migrations).pipe(
     Layer.provide(NodeServices.layer),
   );
-  const layerControl = ThreadControlStore.layer.pipe(Layer.provideMerge(layerDatabase));
+  const layerRepository = BotRepository.layer.pipe(Layer.provideMerge(layerDatabase));
+  const layerBotService = BotService.layer.pipe(Layer.provideMerge(layerRepository));
+  const layerControl = ThreadControlStore.layer.pipe(Layer.provideMerge(layerRepository));
+  const layerHandoff = BotHandoffService.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(layerControl, layerBotService, layerRepository, layerDatabase),
+    ),
+  );
   return McpHttpServer.layerBotToolkit.pipe(
-    Layer.provideMerge(layerControl),
+    Layer.provideMerge(layerHandoff),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
@@ -2031,4 +2039,276 @@ it.effect("initializes memory tools on the V1 BotDatabase scaffold", () =>
       expect(read.structuredContent).toMatchObject({ revision: 1, content: "v1 scaffold" });
     }).pipe(Effect.provide(layerHarness(stateDir, BotDatabase.CORE_BOT_MIGRATIONS))),
   ),
+);
+
+it.effect(
+  "an authenticated session dispatches, lists and reports a bot worker, and spoofed, paused or revoked sessions are refused",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-worker");
+        yield* bindSession({
+          botId: "bot-worker",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "worker-item-1", title: "Dispatch a worker", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const workerEnvironmentId = EnvironmentId.make("env-bot-mcp-worker");
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "worker-dispatch-1",
+            itemId,
+            chatId,
+            targetEnvironmentId: workerEnvironmentId,
+            workerThreadId: "thread-bot-mcp-worker-1",
+            projectId: "project-bot-mcp",
+            payload: { prompt: "Run the checks" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError).toBe(false);
+        const dispatchContent = dispatched.structuredContent as Record<string, unknown>;
+        expect(dispatchContent).toMatchObject({
+          botId: "bot-worker",
+          epoch: 1,
+          itemId,
+          chatId,
+          dispatchId: "worker-dispatch-1",
+          commandId: "command:bot:worker-dispatch:worker-dispatch-1",
+          targetEnvironmentId: workerEnvironmentId,
+          workerThreadId: "thread-bot-mcp-worker-1",
+          dispatchStatus: "planned",
+          replayed: false,
+        });
+        const workerId = String(dispatchContent["workerId"]);
+        const bindingId = String(dispatchContent["bindingId"]);
+        expect(bindingId.length).toBeGreaterThan(0);
+        expect(dispatchContent["controlVersion"]).toBe(1);
+
+        const db = yield* BotDatabase.BotDatabase;
+        const workerRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly worker_id: string;
+                readonly binding_id: string;
+                readonly control_version: number;
+                readonly dispatch_id: string;
+                readonly command_id: string;
+                readonly item_id: string;
+                readonly chat_id: string;
+              }>`
+                SELECT
+                  worker_id,
+                  binding_id,
+                  control_version,
+                  dispatch_id,
+                  command_id,
+                  item_id,
+                  chat_id
+                FROM bot_workers
+                WHERE worker_id = ${workerId}
+                LIMIT 1
+              `,
+          ),
+        );
+        expect(workerRows).toHaveLength(1);
+        expect(workerRows[0]).toMatchObject({
+          binding_id: bindingId,
+          control_version: 1,
+          dispatch_id: "worker-dispatch-1",
+          command_id: "command:bot:worker-dispatch:worker-dispatch-1",
+          item_id: itemId,
+          chat_id: chatId,
+        });
+        const outboxRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly operation_id: string | null;
+                readonly step_key: string | null;
+                readonly command_id: string | null;
+                readonly binding_id: string | null;
+                readonly control_version: number | null;
+                readonly status: string;
+              }>`
+                SELECT operation_id, step_key, command_id, binding_id, control_version, status
+                FROM bot_outbox_actions
+                WHERE action_id = ${String(dispatchContent["outboxActionId"])}
+                LIMIT 1
+              `,
+          ),
+        );
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0]).toMatchObject({
+          operation_id: "worker-dispatch-1",
+          step_key: "dispatch",
+          command_id: "command:bot:worker-dispatch:worker-dispatch-1",
+          binding_id: bindingId,
+          control_version: 1,
+          status: "pending",
+        });
+
+        const replay = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "worker-dispatch-1",
+            itemId,
+            chatId,
+            targetEnvironmentId: workerEnvironmentId,
+            workerThreadId: "thread-bot-mcp-worker-1",
+            projectId: "project-bot-mcp",
+            payload: { prompt: "Run the checks" },
+          },
+          boundScope,
+        );
+        expect(replay.isError).toBe(false);
+        expect(replay.structuredContent).toMatchObject({ workerId, replayed: true });
+
+        const listed = yield* callTool("bot_worker_list", { itemId }, boundScope);
+        expect(listed.isError).toBe(false);
+        expect(listed.structuredContent).toMatchObject({
+          botId: "bot-worker",
+          epoch: 1,
+          workers: [
+            {
+              workerId,
+              itemId,
+              chatId,
+              dispatchId: "worker-dispatch-1",
+              commandId: "command:bot:worker-dispatch:worker-dispatch-1",
+              bindingId,
+              controlVersion: 1,
+              controlState: "bot_managed",
+              dispatchStatus: "planned",
+            },
+          ],
+        });
+
+        const reported = yield* callTool(
+          "bot_worker_report",
+          {
+            workerId,
+            clientRequestId: "worker-report-1",
+            body: "The worker finished the checks",
+          },
+          boundScope,
+        );
+        expect(reported.isError).toBe(false);
+        expect(reported.structuredContent).toMatchObject({
+          botId: "bot-worker",
+          epoch: 1,
+          workerId,
+          itemId,
+          chatId,
+          destination: "chat",
+          handedOver: false,
+          delivered: true,
+        });
+        expect(yield* countItemComments(itemId)).toBe(1);
+
+        const reportReplay = yield* callTool(
+          "bot_worker_report",
+          {
+            workerId,
+            clientRequestId: "worker-report-1",
+            body: "The worker finished the checks",
+          },
+          boundScope,
+        );
+        expect(reportReplay.isError).toBe(false);
+        expect(reportReplay.structuredContent).toMatchObject({
+          commentId: (reported.structuredContent as { commentId: string }).commentId,
+        });
+        expect(yield* countItemComments(itemId)).toBe(1);
+
+        const closedTarget = yield* callTool(
+          "bot_worker_report",
+          {
+            workerId,
+            body: "Must not be routed",
+            deliveryChatId: "chat-closed-target",
+          },
+          boundScope,
+        );
+        expect(closedTarget.isError).toBe(true);
+        expect(declaredFailure(closedTarget)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(yield* countItemComments(itemId)).toBe(1);
+
+        const spoofedScope = threadScope(boundThreadId, "session-bot-spoofed");
+        const spoofedDispatch = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "worker-dispatch-spoofed",
+            itemId,
+            chatId,
+            workerThreadId: "thread-bot-mcp-worker-2",
+            payload: { prompt: "Hijack" },
+          },
+          spoofedScope,
+        );
+        expect(spoofedDispatch.isError).toBe(true);
+        expect(declaredFailure(spoofedDispatch)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        const spoofedReport = yield* callTool(
+          "bot_worker_report",
+          { workerId, body: "Spoofed report" },
+          spoofedScope,
+        );
+        expect(spoofedReport.isError).toBe(true);
+
+        yield* setBotStatus("bot-worker", "paused");
+        const pausedDispatch = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "worker-dispatch-paused",
+            itemId,
+            chatId,
+            workerThreadId: "thread-bot-mcp-worker-3",
+            payload: { prompt: "Paused" },
+          },
+          boundScope,
+        );
+        expect(pausedDispatch.isError).toBe(true);
+        expect(declaredFailure(pausedDispatch)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        yield* setBotStatus("bot-worker", "active");
+
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMcpService.revokeBotSessionBindingsForThreadWithSql(sql, {
+              environmentId,
+              threadId: boundThreadId,
+              revokedAt: "2026-01-02T00:00:00.000Z",
+            }),
+          ),
+        );
+        const revokedList = yield* callTool("bot_worker_list", { itemId }, boundScope);
+        expect(revokedList.isError).toBe(true);
+        expect(declaredFailure(revokedList)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
 );

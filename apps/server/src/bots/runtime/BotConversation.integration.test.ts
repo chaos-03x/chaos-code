@@ -23,6 +23,8 @@ import { McpSchema, McpServer } from "effect/ai";
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
@@ -815,4 +817,193 @@ it.live("home reset supersedes a failed old Home binding", () =>
       assert.equal(reset.homeChat.locationState, "ready");
     }),
   ),
+);
+
+it.live(
+  "closeSideChat migrates active workers, items and waits to Home and enqueues a Home summary action",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const database = yield* BotDatabase.BotDatabase;
+
+        const created = yield* conversation.createBot({ name: "Close side chat bot" });
+        const bot = created.bot;
+        const home = yield* bots.openOrGetHomeChat(bot.botId);
+        const homeThreadId = created.homeChat.threadId;
+        const side = yield* conversation.openSideChat({
+          botId: bot.botId,
+          title: "Investigation side",
+        });
+        const sideChatId = side.chat.chatId;
+        assert.equal(side.locationState, "ready");
+
+        const item = yield* repository.createItem({
+          botId: bot.botId,
+          chatId: sideChatId,
+          title: "Active investigation",
+        });
+        const wait = yield* bots.upsertWait({
+          botId: bot.botId,
+          chatId: sideChatId,
+          itemId: item.itemId,
+          kind: "decision",
+          reason: "Which branch should ship?",
+          metadata: { ask: "decision" },
+        });
+        const workerEnvironment = EnvironmentId.make("env-side-worker");
+        const dispatched = yield* handoff.dispatchWorkerForItem({
+          botId: bot.botId,
+          itemId: item.itemId,
+          chatId: sideChatId,
+          workerEnvironmentId: workerEnvironment,
+          workerThreadId: ThreadId.make("thread-side-worker-1"),
+          commandId: "command-side-worker-1",
+          payload: { prompt: "Investigate the failure" },
+          botEpoch: bot.activeEpoch,
+          idempotencyKey: "side-worker-dispatch-1",
+        });
+        yield* database.transaction(
+          BotActionOutbox.enqueueWithBusinessEffect(
+            {
+              actionId: "side-item-pending-action",
+              idempotencyKey: "side-item-pending-action",
+              targetEnvironmentId: workerEnvironment,
+              targetThreadId: "thread-side-worker-1",
+              commandType: "bot.worker.followup",
+              payload: { prompt: "Continue" },
+              itemId: item.itemId,
+              botId: bot.botId,
+              botEpoch: bot.activeEpoch,
+            },
+            Effect.void,
+          ),
+        );
+
+        const closed = yield* conversation.closeSideChat({
+          botId: bot.botId,
+          chatId: sideChatId,
+        });
+        assert.equal(closed.chat.chat.status, "closed");
+        assert.equal(closed.chat.locationState, "closed");
+        assert.deepStrictEqual(closed.migration.migratedWorkerIds, [dispatched.workerId]);
+        assert.deepStrictEqual(closed.migration.migratedItemIds, [item.itemId]);
+        assert.deepStrictEqual(closed.migration.migratedWaitIds, [wait.waitId]);
+        assert.deepStrictEqual(closed.migration.pendingOutboxActionIds, [
+          dispatched.outboxActionId,
+          "side-item-pending-action",
+        ]);
+        assert.isFalse(closed.migration.clean);
+
+        const migratedItem = yield* repository.getItem(item.itemId);
+        assert.equal(migratedItem.chatId, home.chatId);
+        const links = yield* repository.listItemLinks(item.itemId);
+        assert.isTrue(links.some((link) => link.kind === "chat-origin" && link.ref === sideChatId));
+        const activeWaits = yield* repository.listActiveWaits({ botId: bot.botId });
+        assert.equal(activeWaits.length, 1);
+        assert.equal(activeWaits[0]?.chatId, home.chatId);
+        const workers = yield* handoff.listWorkers({ botId: bot.botId });
+        assert.equal(workers.length, 1);
+        assert.equal(workers[0]?.chatId, home.chatId);
+        assert.equal(workers[0]?.originChatId, sideChatId);
+
+        const sideBindings = yield* bindingRows(sideChatId);
+        assert.equal(sideBindings[0]?.status, "closed");
+        assert.equal(sideBindings[0]?.is_current, 0);
+
+        const summaryRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly action_id: string;
+                readonly target_environment_id: string;
+                readonly target_thread_id: string | null;
+                readonly command_type: string;
+                readonly payload_json: string;
+                readonly status: string;
+              }>`
+                SELECT
+                  action_id,
+                  target_environment_id,
+                  target_thread_id,
+                  command_type,
+                  payload_json,
+                  status
+                FROM bot_outbox_actions
+                WHERE idempotency_key = ${`chat-close-summary:${sideChatId}`}
+                LIMIT 1
+              `,
+          ),
+        );
+        assert.equal(summaryRows.length, 1);
+        const summary = summaryRows[0];
+        assert.equal(summary?.command_type, "chat.close.summary");
+        assert.equal(summary?.status, "pending");
+        assert.equal(summary?.target_thread_id, homeThreadId);
+        const payload = JSON.parse(summary?.payload_json ?? "{}") as Record<string, unknown>;
+        assert.equal(payload["fromChatId"], sideChatId);
+        assert.equal(payload["toChatId"], home.chatId);
+        assert.equal(payload["clean"], false);
+        assert.deepStrictEqual(payload["migratedWorkerIds"], [dispatched.workerId]);
+        assert.deepStrictEqual(payload["migratedItemIds"], [item.itemId]);
+        assert.deepStrictEqual(payload["migratedWaitIds"], [wait.waitId]);
+      }),
+    ),
+);
+
+it.live(
+  "ensureChatReady relaunches a failed side chat to ready with its deterministic binding",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const database = yield* BotDatabase.BotDatabase;
+
+        const created = yield* conversation.createBot({ name: "Retry side chat bot" });
+        const side = yield* conversation.openSideChat({
+          botId: created.bot.botId,
+          title: "Retryable side chat",
+        });
+        assert.equal(side.locationState, "ready");
+        const chatId = side.chat.chatId;
+
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+            UPDATE chat_bindings
+            SET
+              status = 'failed',
+              is_current = 0,
+              thread_id = '',
+              failure_json = ${JSON.stringify({
+                code: "unknown_outcome",
+                message: "simulated launch failure",
+                retryable: true,
+              })}
+            WHERE chat_id = ${chatId}
+          `,
+          ),
+        );
+        const failed = yield* conversation.getChatView(chatId);
+        assert.equal(failed.locationState, "failed");
+
+        const retried = yield* conversation.ensureChatReady(created.bot.botId, chatId);
+        assert.equal(retried.locationState, "ready");
+        assert.isNotNull(retried.threadId);
+        const rows = yield* bindingRows(chatId);
+        assert.equal(rows[0]?.status, "ready");
+        assert.equal(rows[0]?.is_current, 1);
+        assert.isAbove(rows[0]?.thread_id.length ?? 0, 0);
+
+        // An already ready chat is returned without relaunching.
+        const again = yield* conversation.ensureChatReady(created.bot.botId, chatId);
+        assert.equal(again.threadId, retried.threadId);
+        assert.equal(again.locationState, "ready");
+      }),
+    ),
 );
