@@ -1511,6 +1511,8 @@ interface BotTestHarnessOptions {
   readonly missingThreadShells?: ReadonlyArray<string> | undefined;
   /** When set, sendToThread fails with this message instead of succeeding. */
   readonly sendToThreadError?: string | undefined;
+  /** Live-mutated list of thread ids whose projection read fails. */
+  readonly failingProjectionThreads?: Array<string> | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -1643,14 +1645,21 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
               : { status: scripted.status, latestRunId: scripted.latestRunId }),
           });
         },
-        getThreadProjection: (threadId: ThreadId) =>
-          Effect.succeed({
+        getThreadProjection: (threadId: ThreadId) => {
+          if (options.failingProjectionThreads?.includes(String(threadId))) {
+            return Effect.fail({
+              _tag: "TestProjectionReadError" as const,
+              message: "projection unreadable",
+            });
+          }
+          return Effect.succeed({
             runtimeRequests: (options.nativeRuntimeRequests?.[String(threadId)] ?? []).map(
               (request) => ({ id: request.requestId, status: request.status }),
             ),
             runs: options.nativeProjections?.[String(threadId)]?.runs ?? [],
             messages: options.nativeProjections?.[String(threadId)]?.messages ?? [],
-          }),
+          });
+        },
         dispatch: (command: {
           readonly type: string;
           readonly commandId: string;
@@ -5747,6 +5756,44 @@ it.effect(
         }),
       { wiredAutomation: false },
     ),
+);
+
+it.effect(
+  "R2 P1-3: a group dispatched-turn checker fails its turn when projection reads fail",
+  () => {
+    const failingProjectionThreads: Array<string> = [];
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Checker Failure Bot" });
+          const botId = created.bot.botId;
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const groups = yield* BotGroupService.BotGroupService;
+          const group = yield* groups.createGroup({
+            name: "Checker Failure Room",
+            members: [{ botId }],
+          });
+          yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: `@${botId} survive projection failure`,
+            clientRequestId: "r2-checker-projection-fail",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const dispatched = (yield* groups.getTurnState(group.id)).turns[0];
+          assert.equal(dispatched?.status, "dispatched");
+          const threadId = dispatched?.dispatchedThreadId ?? "";
+          assert.isTrue(threadId.length > 0);
+          failingProjectionThreads.push(threadId);
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const after = (yield* groups.getTurnState(group.id)).turns[0];
+          assert.equal(after?.status, "failed");
+          assert.lengthOf((yield* groups.getTurnState(group.id)).activeTurns, 0);
+        }),
+      { wiredAutomation: true, failingProjectionThreads },
+    );
+  },
 );
 
 it.effect("R2 P0-1: reconcile skips outcomes until the bot is the active local coordinator", () => {
