@@ -5,6 +5,8 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  WS_METHODS,
+  type BotActionTraceView,
   type BotItemSummary,
   type BotNeedSummary,
   type BotSummary,
@@ -26,6 +28,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  botActionTraceChain,
   botAutomationPromptFromView,
   botAutomationSummaryFromView,
   botChatThreadState,
@@ -38,16 +41,25 @@ import {
   botSoulSeed,
   botSummaryFromRecord,
   botVersionConflict,
+  botWaitAnswerIntentKey,
+  botWaitAnswerNotice,
+  botWaitVersion,
   botWorkerBindingId,
   botWorkerBindingsFromViews,
+  botWorkerLatestRunId,
   botWorkerRunStatusFromView,
   botWorkerSummaryFromView,
+  BOT_WAIT_ANSWER_OPERATION,
+  buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
+  buildBotChatEnsureReadyRequest,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
   buildBotHandoffThreadPayload,
+  buildBotWaitAnswerPayload,
   deviceTimeZone,
+  frozenBotActions,
   isBotsDisabledError,
   isBotVersionConflict,
   isValidIanaTimeZone,
@@ -56,6 +68,7 @@ import {
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
   toBotRpcFailure,
+  upsertBotActionTrace,
   upsertBotAutomationSummary,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
@@ -425,17 +438,62 @@ describe("bot live list helpers", () => {
       controlState: "user_taken_over",
       controlVersion: 4,
       status: "unknown",
+      latestRunId: null,
       updatedAt: "2026-12-22T00:00:00.000Z",
     });
     expect(botWorkerRunStatusFromView(view)).toBe("unknown");
-    expect(botWorkerRunStatusFromView({ ...view, status: "needs_you" })).toBe("needs_you");
-    expect(botWorkerRunStatusFromView({ ...view, status: "not_a_status" })).toBe("unknown");
+    expect(botWorkerRunStatusFromView({ ...view, runStatus: "idle" })).toBe("idle");
+    expect(botWorkerRunStatusFromView({ ...view, runStatus: "waiting" })).toBe("waiting");
+    expect(botWorkerRunStatusFromView({ ...view, runStatus: "needs_you" })).toBe("unknown");
+    expect(botWorkerRunStatusFromView({ ...view, runStatus: "not_a_status" })).toBe("unknown");
 
     const bindings = botWorkerBindingsFromViews([view]);
     expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), String(THREAD_ID))).toBe(
       "binding-1",
     );
     expect(botWorkerBindingId(bindings, String(ENVIRONMENT_ID), "missing")).toBeNull();
+  });
+
+  it("reads the native runStatus and latestRunId from the wire without touching control state", () => {
+    const base: BotWorkerViewLike = {
+      botId: String(BOT_ID),
+      workerEnvironmentId: String(ENVIRONMENT_ID),
+      workerThreadId: String(THREAD_ID),
+      bindingId: "binding-1",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      control: { state: "bot_managed", controlVersion: 3 },
+      runStatus: "running",
+      latestRunId: " run-42 ",
+    };
+    expect(botWorkerLatestRunId(base)).toBe("run-42");
+    expect(botWorkerSummaryFromView(base)).toMatchObject({
+      controlState: "bot_managed",
+      controlVersion: 3,
+      status: "running",
+      latestRunId: "run-42",
+    });
+
+    // The same control state can carry any execution state: a takeover never implies a run.
+    for (const state of ["bot_managed", "user_taken_over", "user_owned"] as const) {
+      for (const runStatus of ["running", "waiting", "idle", "completed", "failed"] as const) {
+        const summary = botWorkerSummaryFromView({
+          ...base,
+          control: { state, controlVersion: 9 },
+          runStatus,
+        });
+        expect(summary.controlState).toBe(state);
+        expect(summary.status).toBe(runStatus);
+      }
+    }
+    expect(
+      botWorkerSummaryFromView({ ...base, runStatus: "failed", latestRunId: "" }).latestRunId,
+    ).toBeNull();
+    expect(
+      botWorkerSummaryFromView({ ...base, runStatus: "failed", latestRunId: null }),
+    ).toMatchObject({
+      status: "failed",
+      latestRunId: null,
+    });
   });
 
   it("never derives a run status from control state", async () => {
@@ -1126,5 +1184,257 @@ describe("pooled mobile bot RPC transport", () => {
         "wss://remote.example.test/ws?connectionMethod=direct&wsTicket=two&dpop=proof-b",
       ),
     );
+  });
+});
+
+function actionTrace(overrides: Partial<BotActionTraceView> = {}): BotActionTraceView {
+  return {
+    actionId: "action-1",
+    operationId: "operation-1",
+    stepKey: "deliver",
+    commandType: "thread.send",
+    commandId: "command-1",
+    runId: "run-1",
+    targetEnvironmentId: String(ENVIRONMENT_ID),
+    targetThreadId: String(THREAD_ID),
+    status: "frozen_unknown",
+    attemptNumber: 2,
+    lastError: "The target did not acknowledge the command.",
+    createdAt: SNAPSHOT_TIMESTAMP,
+    updatedAt: SNAPSHOT_TIMESTAMP,
+    ...overrides,
+  };
+}
+
+describe("bot action trace & frozen recovery", () => {
+  it("renders operation → action → command → run, with absent links marked", () => {
+    expect(botActionTraceChain(actionTrace())).toBe("operation-1 → action-1 → command-1 → run-1");
+    expect(
+      botActionTraceChain(actionTrace({ operationId: null, commandId: null, runId: null })),
+    ).toBe("- → action-1 → - → -");
+  });
+
+  it("picks frozen_unknown actions for recheck and upserts the rechecked row", () => {
+    const frozen = actionTrace();
+    const settled = actionTrace({ actionId: "action-2", status: "completed" });
+    expect(frozenBotActions([frozen, settled]).map((row) => row.actionId)).toEqual(["action-1"]);
+
+    expect(
+      upsertBotActionTrace([frozen, settled], { ...frozen, status: "completed" })[0],
+    ).toMatchObject({ actionId: "action-1", status: "completed" });
+    expect(
+      upsertBotActionTrace([frozen], actionTrace({ actionId: "action-3" })).map(
+        (row) => row.actionId,
+      ),
+    ).toEqual(["action-1", "action-3"]);
+  });
+
+  it("builds the exact bots.actions.recheck payload and rejects an empty action", () => {
+    expect(buildBotActionRecheckRequest({ botId: ` ${BOT_ID} `, actionId: " action-1 " })).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, actionId: "action-1" },
+    });
+    expect(buildBotActionRecheckRequest({ botId: String(BOT_ID), actionId: "  " })).toEqual({
+      ok: false,
+      message: "Choose an action to recheck.",
+    });
+    expect(buildBotActionRecheckRequest({ botId: " ", actionId: "action-1" })).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+  });
+
+  it("carries actions and real worker runStatus through the workspace snapshot", () => {
+    const mapped = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        actions: [actionTrace()],
+        workers: [
+          {
+            workerId: "worker-1",
+            idempotencyKey: "worker-key-1",
+            botId: BOT_ID,
+            itemId: "item-1",
+            chatId: "chat-home",
+            workerEnvironmentId: ENVIRONMENT_ID,
+            workerThreadId: THREAD_ID,
+            commandId: "command-1",
+            commandType: "thread.send",
+            bindingId: "binding-1",
+            outboxActionId: "action-1",
+            botEpoch: 1,
+            controlVersion: 4,
+            payload: {},
+            createdAt: SNAPSHOT_TIMESTAMP,
+            updatedAt: SNAPSHOT_TIMESTAMP,
+            control: {
+              environmentId: ENVIRONMENT_ID,
+              threadId: THREAD_ID,
+              botId: BOT_ID,
+              bindingId: "binding-1",
+              state: "user_taken_over",
+              controlVersion: 4,
+              updatedAt: SNAPSHOT_TIMESTAMP,
+            },
+            runStatus: "running",
+            latestRunId: "run-7",
+          },
+        ],
+      }),
+    );
+    expect(mapped.actions.map((action) => action.actionId)).toEqual(["action-1"]);
+    expect(mapped.workers).toHaveLength(1);
+    expect(mapped.workers[0]).toMatchObject({
+      controlState: "user_taken_over",
+      status: "running",
+      latestRunId: "run-7",
+    });
+
+    const withoutTrace = botHomeSnapshotFromView(workspaceSnapshot());
+    expect(withoutTrace.actions).toEqual([]);
+  });
+});
+
+describe("single-effective wait answers", () => {
+  it("builds the exact bots.waits.answer payload with expectedVersion when known", () => {
+    expect(BOT_WAIT_ANSWER_OPERATION).toBe(WS_METHODS.botWaitsAnswer);
+    expect(
+      buildBotWaitAnswerPayload({
+        botId: ` ${BOT_ID} `,
+        waitId: " wait-1 ",
+        clientRequestId: " request-1 ",
+        expectedVersion: 3,
+        decision: { kind: "approve" },
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        waitId: "wait-1",
+        clientRequestId: "request-1",
+        expectedVersion: 3,
+        decision: { kind: "approve" },
+      },
+    });
+    const withoutVersion = buildBotWaitAnswerPayload({
+      botId: String(BOT_ID),
+      waitId: "wait-1",
+      clientRequestId: "request-1",
+      expectedVersion: -1,
+      decision: { kind: "reject", text: "  " },
+    });
+    expect(withoutVersion).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        waitId: "wait-1",
+        clientRequestId: "request-1",
+        decision: { kind: "reject" },
+      },
+    });
+    expect(
+      "expectedVersion" in
+        (withoutVersion.ok ? withoutVersion.value : { expectedVersion: undefined }),
+    ).toBe(false);
+  });
+
+  it("derives a stable request id for the same wait intent", () => {
+    const draft = {
+      botId: String(BOT_ID),
+      waitId: "wait-1",
+      decision: { kind: "answer" as const, text: "  Approve the rollout " },
+    };
+    const first = buildBotWaitAnswerPayload(draft);
+    const retry = buildBotWaitAnswerPayload(draft);
+    expect(first.ok && retry.ok).toBe(true);
+    const firstId = first.ok ? first.value.clientRequestId : "";
+    expect(firstId).toMatch(/^bot-wait-answer-/);
+    expect(retry.ok ? retry.value.clientRequestId : "").toBe(firstId);
+    expect(first.ok ? first.value.decision : null).toEqual({
+      kind: "answer",
+      text: "Approve the rollout",
+    });
+    expect(
+      buildBotWaitAnswerPayload({
+        ...draft,
+        decision: { kind: "answer", text: "Reject the rollout" },
+      }),
+    ).toMatchObject({ ok: true });
+    expect(botWaitAnswerIntentKey({ botId: String(BOT_ID), waitId: " wait-1 " })).toBe(
+      `${BOT_ID}:wait-1`,
+    );
+
+    expect(
+      buildBotWaitAnswerPayload({ ...draft, decision: { kind: "answer", text: "   " } }),
+    ).toEqual({ ok: false, message: "Enter an answer for the bot." });
+    expect(buildBotWaitAnswerPayload({ ...draft, waitId: " " })).toEqual({
+      ok: false,
+      message: "Choose a wait to answer.",
+    });
+    expect(buildBotWaitAnswerPayload({ ...draft, botId: " " })).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+  });
+
+  it("surfaces an answer another device already recorded without treating it as an error", () => {
+    expect(botWaitAnswerNotice("already_resolved")).toBe("Already answered on another device");
+    expect(botWaitAnswerNotice("applied")).toBeNull();
+    expect(botWaitAnswerNotice("replayed")).toBeNull();
+    expect(botWaitVersion({ version: 3 })).toBe(3);
+    expect(botWaitVersion({ version: -1 })).toBeNull();
+    expect(botWaitVersion({})).toBeNull();
+    expect(botWaitVersion(null)).toBeNull();
+  });
+});
+
+describe("side chat ensure-ready request", () => {
+  it("builds the exact bots.chats.ensureReady payload for a failed side chat", () => {
+    expect(buildBotChatEnsureReadyRequest({ botId: ` ${BOT_ID} `, chatId: " chat-side " })).toEqual(
+      { ok: true, value: { botId: BOT_ID, chatId: "chat-side" } },
+    );
+    expect(buildBotChatEnsureReadyRequest({ botId: String(BOT_ID), chatId: "  " })).toEqual({
+      ok: false,
+      message: "Choose a chat to prepare.",
+    });
+    expect(buildBotChatEnsureReadyRequest({ botId: "", chatId: "chat-side" })).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+  });
+});
+
+describe("bot recovery RPC wiring", () => {
+  const source = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+
+  const hookFunction = (declaration: string): string => {
+    const start = source.indexOf(declaration);
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf("\n  };\n", start);
+    expect(end).toBeGreaterThan(start);
+    return source.slice(start, end);
+  };
+
+  it("answers waits, rechecks actions and ensures chat threads through the exact new RPCs", () => {
+    const answer = hookFunction("const answerWait = async");
+    expect(source).toContain("const botWaitAnswers = createBotIdempotencyRegistry();");
+    expect(answer).toContain("botWaitAnswers.clientRequestIdFor(");
+    expect(answer).toContain("BOT_WAIT_ANSWER_OPERATION");
+    expect(answer).toContain("expectedVersion: input.expectedVersion ?? null");
+    expect(answer).toContain("client[BOT_WS_METHODS.waitsAnswer](payload.value)");
+    expect(answer).toContain("botWaitAnswers.acknowledge(BOT_WAIT_ANSWER_OPERATION, intentKey)");
+
+    const recheck = hookFunction("const recheckAction = async");
+    expect(recheck).toContain("client[BOT_WS_METHODS.actionsRecheck](request.value)");
+    expect(recheck).toContain("upsertBotActionTrace(current, result.value.action)");
+    expect(recheck).toContain("refresh();");
+
+    const ensure = hookFunction("const ensureChatReady = async");
+    expect(ensure).toContain("client[BOT_WS_METHODS.chatsEnsureReady](request.value)");
+    expect(ensure).toContain("setSideChats(");
+  });
+
+  it("reads actions from the workspace snapshot into bot home state", () => {
+    expect(source).toContain("actions: view.actions ?? []");
+    expect(source).toContain("setActions(snapshot.actions)");
   });
 });

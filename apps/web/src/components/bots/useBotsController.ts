@@ -269,6 +269,10 @@ type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.R
 type BotRpcSuccess<M extends keyof BotWsRpcClient> = Effect.Success<ReturnType<BotWsRpcClient[M]>>;
 
 export type BotWorkerView = BotRpcSuccess<typeof BOT_WS_METHODS.workersList>["workers"][number];
+export type BotActionTraceView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.actionsList
+>["actions"][number];
+export type BotWaitAnswerView = BotRpcSuccess<typeof BOT_WS_METHODS.waitsAnswer>;
 export type BotHandoffResultView = BotRpcSuccess<typeof BOT_WS_METHODS.handoffThread>;
 export type BotAutomationView = BotRpcSuccess<
   typeof BOT_WS_METHODS.automationsList
@@ -292,6 +296,26 @@ export type BotImportPlanView = BotRpcSuccess<typeof BOT_WS_METHODS.importPlan>;
 export type BotImportApplyResultView = BotRpcSuccess<typeof BOT_WS_METHODS.importApply>;
 
 export type BotAutomationStatus = BotAutomationView["status"];
+
+/** Honest native run state of a worker's thread; `unknown` when this client cannot read it. */
+export type BotWorkerRunStatus =
+  | "running"
+  | "waiting"
+  | "idle"
+  | "completed"
+  | "failed"
+  | "unknown";
+
+/** Execution state, carried beside `controlState` so the two are never rendered as one. */
+export interface BotWorkerRunView {
+  readonly runStatus: BotWorkerRunStatus;
+  readonly latestRunId: string | null;
+}
+
+export interface BotWaitDecision {
+  readonly kind: "approve" | "reject" | "answer";
+  readonly text?: string;
+}
 
 export interface BotHandoffRpcInput {
   readonly clientRequestId: string;
@@ -468,6 +492,27 @@ export interface BotRpcInvoker {
       readonly resolution?: string | null;
     },
   ) => Promise<BotRpcResult<{ readonly wait: BotWaitView }>>;
+  /** One answer per wait: the same `clientRequestId` replays, a second answer reads `already_resolved`. */
+  readonly waitsAnswer: (input: {
+    readonly botId: BotId;
+    readonly waitId: string;
+    readonly clientRequestId: string;
+    readonly expectedVersion?: number;
+    readonly decision: BotWaitDecision;
+  }) => Promise<BotRpcResult<BotWaitAnswerView>>;
+  /**
+   * Asks the target environment to prove what happened to one action. `resolved: false` means the
+   * target still cannot say, so the row stays `frozen_unknown` for a human to look at again.
+   */
+  readonly actionsRecheck: (input: {
+    readonly botId: BotId;
+    readonly actionId: string;
+  }) => Promise<BotRpcResult<{ readonly action: BotActionTraceView; readonly resolved: boolean }>>;
+  /** Relaunches a failed or closed chat's native thread; the answer carries the new binding. */
+  readonly chatsEnsureReady: (input: {
+    readonly botId: BotId;
+    readonly chatId: string;
+  }) => Promise<BotRpcResult<{ readonly chat: BotChatView }>>;
   readonly nowGet: (botId: BotId) => Promise<BotRpcResult<BotNowView>>;
   /** One batched read of a Bot's chats, items, per-item comments, waits and settings. */
   readonly workspaceGet: (input: {
@@ -871,6 +916,14 @@ export function threadControlToWorker(
 const workerThreadKey = (ref: { readonly environmentId: string; readonly threadId: string }) =>
   `${ref.environmentId}:${ref.threadId}`;
 
+/** The worker's real run state, kept out of `workerFromView`'s control-derived summary. */
+export function workerRunFromView(view: BotWorkerView): BotWorkerRunView {
+  return {
+    runStatus: view.runStatus ?? "unknown",
+    latestRunId: view.latestRunId ?? null,
+  };
+}
+
 export function workerFromView(
   view: BotWorkerView,
   thread: BotThreadContext | null = null,
@@ -909,12 +962,17 @@ export function mergeWorkersWithThreadScan(
   workerViews: ReadonlyArray<BotWorkerView>,
   scannedControls: ReadonlyArray<BotThreadControlView>,
   scanThreads: ReadonlyArray<BotThreadScanThread>,
-): { readonly workers: BotWorkerSummary[]; readonly controls: BotThreadControlView[] } {
+): {
+  readonly workers: BotWorkerSummary[];
+  readonly controls: BotThreadControlView[];
+  readonly runs: Readonly<Record<string, BotWorkerRunView>>;
+} {
   const threadByKey = new Map<string, BotThreadScanThread>(
     scanThreads.map((thread) => [`${thread.environmentId}:${thread.id}`, thread] as const),
   );
   const controlsByKey = new Map<string, BotThreadControlView>();
   const workersByKey = new Map<string, BotWorkerSummary>();
+  const runsByKey: Record<string, BotWorkerRunView> = {};
   for (const view of workerViews) {
     const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
     const control: BotThreadControlView = {
@@ -927,6 +985,7 @@ export function mergeWorkersWithThreadScan(
       updatedAt: view.control.updatedAt ?? view.updatedAt,
     };
     controlsByKey.set(key, control);
+    runsByKey[key] = workerRunFromView(view);
     workersByKey.set(key, workerFromView({ ...view, control }, threadByKey.get(key) ?? null));
   }
   for (const control of scannedControls) {
@@ -936,7 +995,11 @@ export function mergeWorkersWithThreadScan(
     const worker = threadControlToWorker(control, threadByKey.get(key) ?? null);
     if (worker !== null) workersByKey.set(key, worker);
   }
-  return { workers: [...workersByKey.values()], controls: [...controlsByKey.values()] };
+  return {
+    workers: [...workersByKey.values()],
+    controls: [...controlsByKey.values()],
+    runs: runsByKey,
+  };
 }
 
 export function defaultAutomationTimeZone(): string {
@@ -959,6 +1022,12 @@ export interface BotsControllerState {
   readonly waits: ReadonlyArray<BotWaitView>;
   readonly comments: ReadonlyArray<BotCommentView>;
   readonly serverItemStatusById: Readonly<Record<string, BotItemView["status"]>>;
+  /** Wait decision version learned from an answer's result; the workspace list omits it. */
+  readonly waitVersions: Readonly<Record<string, number>>;
+  /** Recent action traces, `frozen_unknown` included, from the same workspace read. */
+  readonly actions: ReadonlyArray<BotActionTraceView>;
+  /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
+  readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly automationRuns: ReadonlyArray<BotAutomationRunView>;
   readonly connectors: ReadonlyArray<BotConnectorAccountView>;
@@ -1005,6 +1074,9 @@ export function createInitialBotsControllerState(): BotsControllerState {
     waits: [],
     comments: [],
     serverItemStatusById: {},
+    waitVersions: {},
+    actions: [],
+    workerRuns: {},
     automations: [],
     automationRuns: [],
     connectors: [],
@@ -1091,6 +1163,8 @@ export type BotsControllerAction =
       readonly comments: ReadonlyArray<BotCommentView>;
     }
   | { readonly type: "wait-upserted"; readonly wait: BotWaitView }
+  | { readonly type: "wait-answered"; readonly wait: BotWaitAnswerView["wait"] }
+  | { readonly type: "action-rechecked"; readonly action: BotActionTraceView }
   | { readonly type: "needs-replaced"; readonly needs: ReadonlyArray<BotNeedSummary> }
   | { readonly type: "side-chat-upserted"; readonly chat: BotChatView }
   | { readonly type: "home-chat-updated"; readonly chat: BotChatView }
@@ -1102,6 +1176,7 @@ export type BotsControllerAction =
       readonly type: "workers-loaded";
       readonly workers: ReadonlyArray<BotWorkerSummary>;
       readonly controls: ReadonlyArray<BotThreadControlView>;
+      readonly runs: Readonly<Record<string, BotWorkerRunView>>;
       readonly scanKey: string;
       readonly workerError?: string | null;
     }
@@ -1312,6 +1387,8 @@ export function reduceBotsControllerState(
         waits: [],
         comments: [],
         serverItemStatusById: {},
+        waitVersions: {},
+        actions: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1352,6 +1429,8 @@ export function reduceBotsControllerState(
         sideChats: selected ? [] : state.sideChats,
         waits: selected ? [] : state.waits,
         comments: selected ? [] : state.comments,
+        waitVersions: selected ? {} : state.waitVersions,
+        actions: selected ? [] : state.actions,
         ...(selected
           ? {
               automations: [],
@@ -1384,6 +1463,8 @@ export function reduceBotsControllerState(
         waits: [],
         comments: [],
         serverItemStatusById: {},
+        waitVersions: {},
+        actions: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1449,6 +1530,28 @@ export function reduceBotsControllerState(
         ...state,
         waits: upsertByKey(state.waits, (wait) => wait.waitId, action.wait),
       };
+    case "wait-answered": {
+      const answered = action.wait;
+      return {
+        ...state,
+        waits: state.waits.map((wait) =>
+          wait.waitId === answered.waitId
+            ? {
+                ...wait,
+                status: answered.status,
+                resolution: answered.resolution,
+                resolvedAt: answered.resolvedAt,
+              }
+            : wait,
+        ),
+        waitVersions: { ...state.waitVersions, [answered.waitId]: answered.version },
+      };
+    }
+    case "action-rechecked":
+      return {
+        ...state,
+        actions: upsertByKey(state.actions, (trace) => trace.actionId, action.action),
+      };
     case "chats-loaded": {
       if (state.selectedBotId !== action.botId) return state;
       const homeChat =
@@ -1485,6 +1588,47 @@ export function reduceBotsControllerState(
       const homeChat =
         snapshot.chats.find((chat) => chat.chatId === snapshot.homeChat.chatId) ??
         snapshot.homeChat;
+      const snapshotWorkers = snapshot.workers;
+      const snapshotRuns: Record<string, BotWorkerRunView> = {};
+      const snapshotControls: BotThreadControlView[] = [];
+      for (const view of snapshotWorkers) {
+        const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
+        snapshotRuns[key] = workerRunFromView(view);
+        snapshotControls.push({
+          environmentId: view.workerEnvironmentId,
+          threadId: view.workerThreadId,
+          state: view.control.state,
+          botId: view.control.botId ?? view.botId,
+          bindingId: view.control.bindingId ?? view.bindingId,
+          controlVersion: view.controlVersion,
+          updatedAt: view.control.updatedAt ?? view.updatedAt,
+        });
+      }
+      const existingWorkerByKey = new Map<string, BotWorkerSummary>(
+        state.shell.workers.map(
+          (worker) => [`${worker.environmentId}:${worker.threadId}`, worker] as const,
+        ),
+      );
+      const shellWorkers = [...state.shell.workers];
+      for (const view of snapshotWorkers) {
+        const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
+        const existing = existingWorkerByKey.get(key);
+        const next = workerFromView(view, null);
+        const merged =
+          existing?.title !== undefined && next.title === undefined
+            ? { ...next, title: existing.title }
+            : next;
+        const index = shellWorkers.findIndex(
+          (worker) => `${worker.environmentId}:${worker.threadId}` === key,
+        );
+        if (index === -1) shellWorkers.push(merged);
+        else shellWorkers[index] = merged;
+      }
+      const threadControls = snapshotControls.reduce(
+        (rows, control) =>
+          upsertByKey(rows, (row) => `${row.environmentId}:${row.threadId}`, control),
+        state.threadControls,
+      );
       return {
         ...state,
         botRecords: upsertRecord(state.botRecords, snapshot.bot),
@@ -1494,11 +1638,17 @@ export function reduceBotsControllerState(
         comments: Object.values(snapshot.itemCommentsByItemId).flat(),
         serverItemStatusById,
         waits: [...snapshot.waits],
+        actions: snapshot.actions === undefined ? state.actions : [...snapshot.actions],
+        workerRuns:
+          snapshotWorkers.length === 0
+            ? state.workerRuns
+            : { ...state.workerRuns, ...snapshotRuns },
         automations: [...snapshot.automations],
         connectors: [...snapshot.connectors],
         coordinatorState: snapshot.switchStatus,
         groups: [...snapshot.groups],
-        shell,
+        shell: { ...shell, workers: shellWorkers },
+        threadControls,
         globalNeedsYou: computeGlobalNeedsYouBadge(shell.needs),
       };
     }
@@ -1546,6 +1696,7 @@ export function reduceBotsControllerState(
         ...state,
         shell,
         threadControls: [...action.controls],
+        workerRuns: { ...action.runs },
         workerScanning: false,
         workerError: action.workerError ?? null,
       };
@@ -2209,6 +2360,29 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.resolution === undefined ? {} : { resolution: input.resolution }),
         }),
       ),
+    waitsAnswer: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.waitsAnswer]({
+          botId: input.botId,
+          waitId: input.waitId,
+          clientRequestId: input.clientRequestId,
+          ...(input.expectedVersion === undefined
+            ? {}
+            : { expectedVersion: input.expectedVersion }),
+          decision: {
+            kind: input.decision.kind,
+            ...(input.decision.text === undefined ? {} : { text: input.decision.text }),
+          },
+        }),
+      ),
+    actionsRecheck: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.actionsRecheck]({ botId: input.botId, actionId: input.actionId }),
+      ),
+    chatsEnsureReady: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.chatsEnsureReady]({ botId: input.botId, chatId: input.chatId }),
+      ),
     nowGet: (botId) =>
       wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.nowGet]({ botId })),
     workspaceGet: (input) => loadBotWorkspace(environmentId, input.botId),
@@ -2525,6 +2699,20 @@ export interface BotsStore {
     resolution?: string,
     status?: "resolved" | "cancelled" | "expired",
   ) => Promise<void>;
+  /** One effective answer per wait: retries reuse the request key; `already_resolved` is reported. */
+  readonly answerWait: (
+    botId: BotId,
+    waitId: string,
+    decision: BotWaitDecision,
+    expectedVersion?: number,
+  ) => Promise<BotRpcResult<BotWaitAnswerView>>;
+  /** Asks the target to prove what happened to a `frozen_unknown` action, then reloads the trace. */
+  readonly recheckAction: (
+    botId: BotId,
+    actionId: string,
+  ) => Promise<BotRpcResult<{ readonly action: BotActionTraceView; readonly resolved: boolean }>>;
+  /** Relaunches a failed or closed chat's native thread and answers the chat the server bound. */
+  readonly ensureChatReady: (botId: BotId, chatId: string) => Promise<BotChatView | null>;
   readonly scanWorkers: (scanKey: string) => Promise<void>;
   readonly takeOverThread: (worker: BotWorkerSummary) => Promise<void>;
   readonly handBackThread: (
@@ -2928,6 +3116,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           type: "workers-loaded",
           workers: merged.workers,
           controls: merged.controls,
+          runs: merged.runs,
           scanKey,
           ...(workerError === null ? {} : { workerError }),
         }),
@@ -3213,6 +3402,89 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           wait: result.value.wait,
         }),
       }));
+    },
+    answerWait: async (botId, waitId, decision, expectedVersion) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const intentKey = `${botId}|${waitId}|${decision.kind}|${decision.text ?? ""}`;
+      const clientRequestId = idempotency.clientRequestIdFor("bots.waits.answer", intentKey);
+      const version = expectedVersion ?? get().controller.waitVersions[waitId];
+      const result = await defaultInvokerFor(environmentId).waitsAnswer({
+        botId,
+        waitId,
+        clientRequestId,
+        ...(version === undefined ? {} : { expectedVersion: version }),
+        decision,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      idempotency.acknowledge("bots.waits.answer", intentKey);
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "wait-answered",
+          wait: result.value.wait,
+        }),
+      }));
+      if (result.value.outcome === "already_resolved") {
+        set((state) => ({
+          controller: {
+            ...state.controller,
+            notice: mSource(msg`Already answered. This wait no longer accepts a decision.`),
+          },
+        }));
+      } else if (result.value.notice !== undefined && result.value.notice !== null) {
+        set((state) => ({
+          controller: {
+            ...state.controller,
+            notice: result.value.notice ?? null,
+          },
+        }));
+      }
+      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId);
+      return result;
+    },
+    recheckAction: async (botId, actionId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).actionsRecheck({
+        botId,
+        actionId,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "action-rechecked",
+          action: result.value.action,
+        }),
+      }));
+      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId);
+      return result;
+    },
+    ensureChatReady: async (botId, chatId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return null;
+      const result = await defaultInvokerFor(environmentId).chatsEnsureReady({ botId, chatId });
+      if (!result.ok) {
+        if (result.error.kind === "disabled") markFailure(result.error);
+        else
+          set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+        return null;
+      }
+      const chat = result.value.chat;
+      set((state) => ({
+        controller: reduceBotsControllerState(
+          state.controller,
+          chat.kind === "home"
+            ? { type: "home-chat-updated", chat }
+            : { type: "side-chat-upserted", chat },
+        ),
+      }));
+      return chat;
     },
     scanWorkers: async (scanKey) => scanWorkersWithTransport(scanKey),
     takeOverThread: async (worker) => {

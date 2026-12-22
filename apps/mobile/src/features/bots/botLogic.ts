@@ -2,6 +2,7 @@ import {
   BotId,
   EnvironmentId,
   ThreadId,
+  type BotActionTraceView,
   type BotAutomationRunStatus,
   type BotAutomationSummary,
   type BotConnectorPlatform,
@@ -27,6 +28,11 @@ const BOT_AUTOMATION_TIME_ZONE_INVALID = msg(
 );
 const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram or Lark.");
 const BOT_CONNECTOR_ACCOUNT_REQUIRED = msg("Enter a connector account ID.");
+const BOT_WAIT_REQUIRED = msg("Choose a wait to answer.");
+const BOT_WAIT_ANSWER_REQUIRED = msg("Enter an answer for the bot.");
+const BOT_WAIT_ALREADY_ANSWERED = msg("Already answered on another device");
+const BOT_ACTION_REQUIRED = msg("Choose an action to recheck.");
+const BOT_CHAT_REQUIRED = msg("Choose a chat to prepare.");
 const BOT_NOT_SELECTED = msg("No bot is selected.");
 
 export const BOT_MEMORY_FILES = ["MEMORY.md", "SOUL.md"] as const;
@@ -410,31 +416,47 @@ export interface BotWorkerViewLike {
   readonly bindingId: string;
   readonly updatedAt: string;
   readonly control: BotWorkerControlLike;
-  /** A native run status, when the worker record reports one. */
-  readonly status?: string | null | undefined;
+  /** The native run the server observed; absent on servers or environments that cannot read it. */
+  readonly runStatus?: string | null | undefined;
+  /** The run the server last observed on the worker's thread. */
+  readonly latestRunId?: string | null | undefined;
 }
 
-/** Control state says who drives a thread; it never says whether a run is happening. */
-export type BotWorkerRunStatus = BotWorkerSummary["status"] | "unknown";
+/**
+ * What the native run is doing. A wire `runStatus` is the only source: control state says who
+ * drives a thread, never whether it is running, waiting or finished.
+ */
+export type BotWorkerRunStatus =
+  | "running"
+  | "waiting"
+  | "idle"
+  | "completed"
+  | "failed"
+  | "unknown";
 
 const BOT_WORKER_RUN_STATUSES: ReadonlySet<string> = new Set([
   "running",
   "waiting",
-  "needs_you",
+  "idle",
   "completed",
   "failed",
-  "cancelled",
+  "unknown",
 ]);
 
 export interface MobileBotWorkerSummary extends Omit<BotWorkerSummary, "status"> {
   readonly status: BotWorkerRunStatus;
+  readonly latestRunId: string | null;
 }
 
 export function botWorkerRunStatusFromView(view: BotWorkerViewLike): BotWorkerRunStatus {
-  const status = typeof view.status === "string" ? view.status : null;
+  const status = typeof view.runStatus === "string" ? view.runStatus : null;
   return status !== null && BOT_WORKER_RUN_STATUSES.has(status)
-    ? (status as BotWorkerSummary["status"])
+    ? (status as BotWorkerRunStatus)
     : "unknown";
+}
+
+export function botWorkerLatestRunId(view: BotWorkerViewLike): string | null {
+  return trimmedOrNull(typeof view.latestRunId === "string" ? view.latestRunId : null);
 }
 
 export function botWorkerSummaryFromView(view: BotWorkerViewLike): MobileBotWorkerSummary {
@@ -445,6 +467,7 @@ export function botWorkerSummaryFromView(view: BotWorkerViewLike): MobileBotWork
     controlState: view.control.state,
     controlVersion: view.control.controlVersion,
     status: botWorkerRunStatusFromView(view),
+    latestRunId: botWorkerLatestRunId(view),
     updatedAt: view.updatedAt,
   };
 }
@@ -469,6 +492,162 @@ export function botWorkerBindingId(
   threadId: string,
 ): string | null {
   return bindings[botWorkerKey(environmentId, threadId)] ?? null;
+}
+
+export type BotActionStatus = BotActionTraceView["status"];
+
+/** The retryable side effect of one owner operation, as the action trace reports it. */
+export interface BotActionTraceLike {
+  readonly actionId: string;
+  readonly operationId: string | null;
+  readonly commandType: string;
+  readonly commandId: string | null;
+  readonly runId: string | null;
+  readonly status: BotActionStatus;
+  readonly lastError: string | null;
+}
+
+const BOT_ACTION_TRACE_ABSENT = "-";
+
+/** `operationId → actionId → commandId → runId`, the chain one recheck tries to settle. */
+export function botActionTraceChain(action: BotActionTraceLike): string {
+  return [action.operationId, action.actionId, action.commandId, action.runId]
+    .map((step) => step ?? BOT_ACTION_TRACE_ABSENT)
+    .join(" → ");
+}
+
+/** Actions the target could not prove, which is exactly the set a human has to recheck. */
+export function frozenBotActions<T extends { readonly status: BotActionStatus }>(
+  actions: ReadonlyArray<T>,
+): T[] {
+  return actions.filter((action) => action.status === "frozen_unknown");
+}
+
+export function upsertBotActionTrace<T extends { readonly actionId: string }>(
+  rows: ReadonlyArray<T>,
+  next: T,
+): T[] {
+  const index = rows.findIndex((row) => row.actionId === next.actionId);
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+export interface BotActionRecheckPayload {
+  readonly botId: BotId;
+  readonly actionId: string;
+}
+
+export function buildBotActionRecheckRequest(input: {
+  readonly botId: string;
+  readonly actionId: string;
+}): BotFormValidation<BotActionRecheckPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const actionId = input.actionId.trim();
+  if (actionId.length === 0) return { ok: false, message: mSource(BOT_ACTION_REQUIRED) };
+  return { ok: true, value: { botId: BotId.make(botId), actionId } };
+}
+
+export interface BotChatEnsureReadyPayload {
+  readonly botId: BotId;
+  readonly chatId: string;
+}
+
+/** The failed-side-chat retry: the server relaunches the chat's native thread on demand. */
+export function buildBotChatEnsureReadyRequest(input: {
+  readonly botId: string;
+  readonly chatId: string;
+}): BotFormValidation<BotChatEnsureReadyPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const chatId = input.chatId.trim();
+  if (chatId.length === 0) return { ok: false, message: mSource(BOT_CHAT_REQUIRED) };
+  return { ok: true, value: { botId: BotId.make(botId), chatId } };
+}
+
+export const BOT_WAIT_ANSWER_OPERATION = "bots.waits.answer";
+
+export type BotWaitDecisionKind = "approve" | "reject" | "answer";
+
+export interface BotWaitDecisionInput {
+  readonly kind: BotWaitDecisionKind;
+  readonly text?: string | null | undefined;
+}
+
+export interface BotWaitAnswerDraftInput {
+  readonly botId: string;
+  readonly waitId: string;
+  readonly decision: BotWaitDecisionInput;
+  /** Minted once per wait by the idempotency registry so a retry replays instead of answering twice. */
+  readonly clientRequestId?: string | null | undefined;
+  readonly expectedVersion?: number | null | undefined;
+}
+
+export interface BotWaitAnswerPayload {
+  readonly botId: BotId;
+  readonly waitId: string;
+  readonly clientRequestId: string;
+  readonly decision: { readonly kind: BotWaitDecisionKind; readonly text?: string };
+  readonly expectedVersion?: number;
+}
+
+/** One intent key per wait: every retry of the same decision reuses its request id. */
+export function botWaitAnswerIntentKey(input: {
+  readonly botId: string;
+  readonly waitId: string;
+}): string {
+  return `${input.botId.trim()}:${input.waitId.trim()}`;
+}
+
+export function buildBotWaitAnswerPayload(
+  input: BotWaitAnswerDraftInput,
+): BotFormValidation<BotWaitAnswerPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const waitId = input.waitId.trim();
+  if (waitId.length === 0) return { ok: false, message: mSource(BOT_WAIT_REQUIRED) };
+  const text = trimmedOrNull(input.decision.text);
+  if (input.decision.kind === "answer" && text === null) {
+    return { ok: false, message: mSource(BOT_WAIT_ANSWER_REQUIRED) };
+  }
+  const clientRequestId =
+    trimmedOrNull(input.clientRequestId) ??
+    botRequestId("bot-wait-answer", [botId, waitId, input.decision.kind, text]);
+  // The wait list carries no version, so a caller passes one only when it already knows it.
+  const expectedVersion =
+    typeof input.expectedVersion === "number" &&
+    Number.isInteger(input.expectedVersion) &&
+    input.expectedVersion >= 0
+      ? input.expectedVersion
+      : null;
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      waitId,
+      clientRequestId,
+      decision: {
+        kind: input.decision.kind,
+        ...(text === null ? {} : { text }),
+      },
+      ...(expectedVersion === null ? {} : { expectedVersion }),
+    },
+  };
+}
+
+/** The list view omits a wait's version; only an answer's result hands the next one back. */
+export function botWaitVersion(
+  wait: { readonly version?: number | null | undefined } | null | undefined,
+): number | null {
+  const version = wait?.version;
+  return typeof version === "number" && Number.isInteger(version) && version >= 0 ? version : null;
+}
+
+/** A decision another device already recorded is a settled fact, not a failure to retry. */
+export function botWaitAnswerNotice(
+  outcome: "applied" | "replayed" | "already_resolved",
+): string | null {
+  return outcome === "already_resolved" ? mSource(BOT_WAIT_ALREADY_ANSWERED) : null;
 }
 
 export interface BotHandoffThreadDraftInput {

@@ -27,6 +27,7 @@ import { BotTopBar } from "./BotTopBar";
 import { BotWorkerList } from "./BotWorkerList";
 import { HandToBotDialog } from "./HandToBotDialog";
 import {
+  type BotActionTraceView,
   type BotAutomationRunView,
   type BotAutomationView,
   type BotCommentView,
@@ -433,6 +434,25 @@ function itemFixture(overrides: Partial<BotItemView> = {}): BotItemView {
     createdAt: T0,
     updatedAt: T0,
     closedAt: null,
+    ...overrides,
+  };
+}
+
+function actionTraceFixture(overrides: Partial<BotActionTraceView> = {}): BotActionTraceView {
+  return {
+    actionId: "action-1",
+    operationId: "operation-1",
+    stepKey: null,
+    commandType: "thread.handoff",
+    commandId: "command-1",
+    runId: "run-1",
+    targetEnvironmentId: "environment:target",
+    targetThreadId: "thread-target",
+    status: "frozen_unknown",
+    attemptNumber: 1,
+    lastError: "target did not acknowledge the command",
+    createdAt: T0,
+    updatedAt: T0,
     ...overrides,
   };
 }
@@ -1777,6 +1797,249 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
     expect(chat?.locationState).toBe("preparing");
     expect(botChatThreadRef(chat)).toBeNull();
     expect(useBotsStore.getState().controller.selectedHomeChat?.chatId).toBe("chat-home");
+  });
+});
+
+describe("desktop Bot UI Stage 2 Wave 2-C2 recovery actions", () => {
+  const noop = () => {};
+
+  it("rechecks a frozen action through bots.actions.recheck and refreshes the trace", async () => {
+    const recheckInputs: unknown[] = [];
+    let workspaceReads = 0;
+    const frozen = actionTraceFixture();
+    const settled = actionTraceFixture({
+      status: "completed",
+      lastError: null,
+      attemptNumber: 2,
+      updatedAt: T1,
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        actionsRecheck: async (input) => {
+          recheckInputs.push(input);
+          return { ok: true, value: { action: settled, resolved: true } };
+        },
+        workspaceGet: async () => {
+          workspaceReads += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({ actions: [settled] }),
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "workspace-loaded",
+        snapshot: workspaceSnapshotFixture({ actions: [frozen] }),
+      }),
+    }));
+    expect(useBotsStore.getState().controller.actions[0]?.status).toBe("frozen_unknown");
+
+    const result = await useBotsStore.getState().recheckAction(BOT_ID, frozen.actionId);
+    expect(result.ok).toBe(true);
+    expect(recheckInputs).toEqual([{ botId: BOT_ID, actionId: frozen.actionId }]);
+    expect(workspaceReads).toBe(1);
+    const actions = useBotsStore.getState().controller.actions;
+    expect(actions).toHaveLength(1);
+    expect(actions[0]?.actionId).toBe(frozen.actionId);
+    expect(actions[0]?.status).toBe("completed");
+    expect(actions[0]?.lastError).toBeNull();
+  });
+
+  it("answers a wait once with a stable clientRequestId and surfaces already answered", async () => {
+    const answerInputs: Array<Parameters<BotRpcInvoker["waitsAnswer"]>[0]> = [];
+    let workspaceReads = 0;
+    const answeredWait = {
+      waitId: "wait-1",
+      botId: BOT_ID,
+      kind: "approval",
+      status: "resolved" as const,
+      version: 4,
+      resolution: "approve",
+      resolvedAt: T1,
+      decision: { kind: "approve" as const },
+    };
+    const alreadyWait = { ...answeredWait, version: 5 };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        waitsAnswer: async (input) => {
+          answerInputs.push(input);
+          if (answerInputs.length === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          if (answerInputs.length === 2) {
+            return {
+              ok: true,
+              value: {
+                outcome: "applied" as const,
+                wait: answeredWait,
+                deliveryActionId: null,
+                deliveryDeferredReason: null,
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              outcome: "already_resolved" as const,
+              wait: alreadyWait,
+              deliveryActionId: null,
+              deliveryDeferredReason: null,
+            },
+          };
+        },
+        workspaceGet: async () => {
+          workspaceReads += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              waits: [
+                waitFixture({
+                  waitId: "wait-1",
+                  status: "resolved",
+                  resolution: "approve",
+                  resolvedAt: T1,
+                }),
+              ],
+            }),
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const decision = { kind: "approve" as const };
+    const failed = await useBotsStore.getState().answerWait(BOT_ID, "wait-1", decision, 3);
+    expect(failed.ok).toBe(false);
+    expect(workspaceReads).toBe(0);
+
+    const applied = await useBotsStore.getState().answerWait(BOT_ID, "wait-1", decision, 3);
+    expect(applied.ok).toBe(true);
+    expect(answerInputs).toHaveLength(2);
+    expect(answerInputs[0]?.clientRequestId).toBeTruthy();
+    expect(answerInputs[1]?.clientRequestId).toBe(answerInputs[0]?.clientRequestId);
+    expect(answerInputs[0]?.expectedVersion).toBe(3);
+    expect(answerInputs[1]?.expectedVersion).toBe(3);
+    expect(answerInputs[0]?.decision).toEqual({ kind: "approve" });
+    expect(workspaceReads).toBe(1);
+    const afterApplied = useBotsStore.getState().controller;
+    expect(afterApplied.waits[0]?.status).toBe("resolved");
+    expect(afterApplied.waitVersions["wait-1"]).toBe(4);
+
+    const already = await useBotsStore.getState().answerWait(BOT_ID, "wait-1", decision, 5);
+    expect(already.ok).toBe(true);
+    if (already.ok) expect(already.value.outcome).toBe("already_resolved");
+    expect(answerInputs[2]?.expectedVersion).toBe(5);
+    expect(workspaceReads).toBe(2);
+    expect(useBotsStore.getState().controller.notice).toContain("Already answered");
+  });
+
+  it("ensures a failed side chat ready through bots.chats.ensureReady", async () => {
+    const ensureInputs: unknown[] = [];
+    const failedChat = chatFixture({
+      chatId: "chat-side",
+      kind: "side",
+      title: "Side chat",
+      locationState: "failed",
+    });
+    const readyChat = chatFixture({
+      chatId: "chat-side",
+      kind: "side",
+      title: "Side chat",
+      locationState: "ready",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      generation: 2,
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        chatsEnsureReady: async (input) => {
+          ensureInputs.push(input);
+          return { ok: true, value: { chat: readyChat } };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "workspace-loaded",
+        snapshot: workspaceSnapshotFixture({ chats: [failedChat] }),
+      }),
+    }));
+    const sideChat = useBotsStore
+      .getState()
+      .controller.sideChats.find((chat) => chat.chatId === "chat-side");
+    expect(sideChat?.locationState).toBe("failed");
+    expect(botChatThreadRef(sideChat ?? null)).toBeNull();
+
+    const ready = await useBotsStore.getState().ensureChatReady(BOT_ID, "chat-side");
+    expect(ensureInputs).toEqual([{ botId: BOT_ID, chatId: "chat-side" }]);
+    expect(ready?.threadId).toBe(THREAD_ID);
+    expect(botChatThreadRef(ready)).toEqual({
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    const updated = useBotsStore
+      .getState()
+      .controller.sideChats.find((chat) => chat.chatId === "chat-side");
+    expect(updated?.locationState).toBe("ready");
+    expect(updated?.threadId).toBe(THREAD_ID);
+  });
+
+  it("keeps native worker runStatus separate from thread controlState", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workersList: async () => ({
+          ok: true,
+          value: {
+            workers: [
+              workerViewFixture({
+                runStatus: "idle",
+                latestRunId: "run-latest-1",
+                control: threadControl({ state: "user_taken_over" }),
+              }),
+            ],
+          },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    setWorkerScanThreadsForTest([]);
+    await useBotsStore.getState().scanWorkers("scan-run-status");
+
+    const controller = useBotsStore.getState().controller;
+    expect(controller.shell.workers[0]?.controlState).toBe("user_taken_over");
+    expect(controller.workerRuns[`${ENVIRONMENT_ID}:${THREAD_ID}`]).toEqual({
+      runStatus: "idle",
+      latestRunId: "run-latest-1",
+    });
+    const html = renderToStaticMarkup(
+      createElement(BotWorkerList, {
+        workers: controller.shell.workers,
+        controls: controller.threadControls,
+        runs: controller.workerRuns,
+        bots: [botSummary()],
+        query: "",
+        status: "ready",
+        disabled: false,
+        error: null,
+        scanning: false,
+        workerError: null,
+        busy: false,
+        onQueryChange: noop,
+        onRetry: noop,
+        onScan: noop,
+        onTakeOver: noop,
+        onHandBack: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="worker-run-status-thread-1"');
+    expect(html).toContain("Run: Idle");
+    expect(html).toContain('data-testid="worker-control-state-thread-1"');
+    expect(html).toContain("Control: Taken over");
+    expect(html).toContain('data-testid="worker-latest-run-thread-1"');
+    expect(html).toContain("Latest run: run-latest-1");
   });
 });
 

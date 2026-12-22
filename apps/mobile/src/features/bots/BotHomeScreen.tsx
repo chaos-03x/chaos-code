@@ -1,5 +1,5 @@
 import type { StaticScreenProps } from "@react-navigation/native";
-import type { BotConnectorPlatform, ThreadId } from "@t3tools/contracts";
+import type { BotActionTraceView, BotConnectorPlatform, ThreadId } from "@t3tools/contracts";
 import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState, type ReactNode } from "react";
@@ -18,13 +18,18 @@ import { useOpenThread } from "../threads/thread-inspector-navigation";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   BOT_MEMORY_FILES,
+  botActionTraceChain,
   botAutomationPromptFromView,
   botChatThreadState,
+  botWaitAnswerNotice,
+  botWaitVersion,
   deviceTimeZone,
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
+  type BotActionStatus,
   type BotConnectorAccountSummary,
   type BotMemoryFileName,
+  type BotWaitDecisionKind,
   type MobileBotWorkerSummary,
 } from "./botLogic";
 import {
@@ -39,7 +44,7 @@ import {
   type BotNowView,
   type BotRecordView,
   type BotThreadControlView,
-  type BotWaitView,
+  type MobileBotWaitRow,
   type MobileBotHomeReturn,
   type MobileBotMemoryReturn,
   type BotCallResult,
@@ -221,6 +226,7 @@ function SideChatRow(props: {
   readonly chat: BotChatView;
   readonly busy: string | null;
   readonly onClose: (chatId: string) => void;
+  readonly onRetry: (chatId: string) => void;
 }) {
   const gt = useGT();
   const openThread = useOpenThread();
@@ -257,6 +263,17 @@ function SideChatRow(props: {
             }
           />
         )}
+        {thread.locationState === "failed" ? (
+          <Button
+            label={gt`Retry`}
+            icon="arrow.clockwise"
+            size="compact"
+            tone="secondary"
+            loading={props.busy === `ensure:${props.chat.chatId}`}
+            disabled={props.busy !== null}
+            onPress={() => props.onRetry(props.chat.chatId)}
+          />
+        ) : null}
         {props.chat.status === "open" ? (
           <Button
             label={gt`Close`}
@@ -276,8 +293,10 @@ function SideChatsCard(props: {
   readonly chats: ReadonlyArray<BotChatView>;
   readonly onOpen: MobileBotHomeReturn["openSideChat"];
   readonly onClose: MobileBotHomeReturn["closeSideChat"];
+  readonly onEnsureReady: MobileBotHomeReturn["ensureChatReady"];
 }) {
   const gt = useGT();
+  const openThread = useOpenThread();
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -304,6 +323,25 @@ function SideChatsCard(props: {
     const result = await props.onClose(chatId);
     if (result !== null && !result.ok) setError(errorMessage(result));
     setBusy(null);
+  };
+
+  const retry = async (chatId: string) => {
+    setBusy(`ensure:${chatId}`);
+    setError(null);
+    const result = await props.onEnsureReady(chatId);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    const target = botChatThreadState(result.value.chat).target;
+    if (target !== null) {
+      openThread({
+        environmentId: String(target.environmentId),
+        threadId: String(target.threadId),
+      });
+    }
   };
 
   return (
@@ -337,6 +375,7 @@ function SideChatsCard(props: {
               chat={chat}
               busy={busy}
               onClose={(chatId) => void close(chatId)}
+              onRetry={(chatId) => void retry(chatId)}
             />
           ))}
         </View>
@@ -605,10 +644,129 @@ function ItemsCard(props: {
   );
 }
 
+function WaitRow(props: {
+  readonly wait: MobileBotWaitRow;
+  readonly busy: boolean;
+  readonly onAnswer: MobileBotHomeReturn["answerWait"];
+  readonly onResolve: MobileBotHomeReturn["resolveWait"];
+}) {
+  const gt = useGT();
+  const [answer, setAnswer] = useState("");
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const active = props.wait.status === "active";
+
+  const answerWith = async (decision: BotWaitDecisionKind, text?: string) => {
+    setPending(decision);
+    setError(null);
+    setNotice(null);
+    const result = await props.onAnswer({
+      waitId: props.wait.waitId,
+      decision: { kind: decision, ...(text === undefined ? {} : { text }) },
+      // The wait list has no version until an answer's result hands one back.
+      expectedVersion: botWaitVersion(props.wait),
+    });
+    setPending(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    const settled = botWaitAnswerNotice(result.value.outcome);
+    if (settled !== null) {
+      setNotice(settled);
+      return;
+    }
+    setAnswer("");
+  };
+
+  const submitAnswer = async () => {
+    const trimmed = answer.trim();
+    if (trimmed.length === 0) {
+      setError(gt`Enter an answer for the bot.`);
+      return;
+    }
+    await answerWith("answer", trimmed);
+  };
+
+  const resolve = async () => {
+    setPending("resolve");
+    setError(null);
+    setNotice(null);
+    const result = await props.onResolve({ waitId: props.wait.waitId, status: "resolved" });
+    setPending(null);
+    if (result !== null && !result.ok) setError(errorMessage(result));
+  };
+
+  return (
+    <View className="gap-2 rounded-xl border border-border-subtle p-3">
+      <View className="min-w-0 gap-0.5">
+        <Text className="font-t3-medium text-foreground">{props.wait.reason}</Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`${{ id: props.wait.waitId }} · ${{ status: props.wait.status }} · ${{ kind: props.wait.kind }}`}
+        </Text>
+      </View>
+      {active ? (
+        <View className="gap-2">
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              label={gt`Approve`}
+              size="compact"
+              loading={pending === "approve"}
+              disabled={props.busy || pending !== null}
+              onPress={() => void answerWith("approve")}
+            />
+            <Button
+              label={gt`Reject`}
+              size="compact"
+              tone="secondary"
+              loading={pending === "reject"}
+              disabled={props.busy || pending !== null}
+              onPress={() => void answerWith("reject")}
+            />
+            <Button
+              label={gt`Resolve`}
+              size="compact"
+              tone="secondary"
+              loading={pending === "resolve"}
+              disabled={props.busy || pending !== null}
+              onPress={() => void resolve()}
+            />
+          </View>
+          <View className="flex-row gap-2">
+            <AppTextInput
+              accessibilityLabel={gt`Answer for wait ${{ id: props.wait.waitId }}`}
+              placeholder={gt`Answer the bot`}
+              value={answer}
+              onChangeText={setAnswer}
+              className="min-h-11 flex-1 py-2"
+            />
+            <Button
+              label={gt`Answer`}
+              size="compact"
+              loading={pending === "answer"}
+              disabled={props.busy || pending !== null}
+              onPress={() => void submitAnswer()}
+            />
+          </View>
+        </View>
+      ) : props.wait.resolution === null ? null : (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Resolution: ${{ resolution: props.wait.resolution }}`}
+        </Text>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+    </View>
+  );
+}
+
 function WaitsCard(props: {
-  readonly waits: ReadonlyArray<BotWaitView>;
+  readonly waits: ReadonlyArray<MobileBotWaitRow>;
   readonly onUpsert: MobileBotHomeReturn["upsertWait"];
   readonly onResolve: MobileBotHomeReturn["resolveWait"];
+  readonly onAnswer: MobileBotHomeReturn["answerWait"];
 }) {
   const gt = useGT();
   const [reason, setReason] = useState("");
@@ -651,33 +809,20 @@ function WaitsCard(props: {
   return (
     <BotCard
       title={gt`Waits`}
-      subtitle={gt`Upsert a wait for decisions or events, then resolve it`}
+      subtitle={gt`Upsert a wait for decisions or events, then answer or resolve it`}
     >
       {props.waits.length === 0 ? (
         <Text className="text-sm text-foreground-muted">{gt`No active waits right now.`}</Text>
       ) : (
         <View className="gap-2">
           {props.waits.map((wait) => (
-            <View
+            <WaitRow
               key={wait.waitId}
-              className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
-            >
-              <View className="min-w-0 flex-1">
-                <Text className="font-t3-medium text-foreground">{wait.reason}</Text>
-                <Text selectable className="text-xs text-foreground-muted">
-                  {gt`${{ id: wait.waitId }} · ${{ status: wait.status }} · ${{ kind: wait.kind }}`}
-                </Text>
-              </View>
-              {wait.status === "active" ? (
-                <Button
-                  label={gt`Resolve`}
-                  size="compact"
-                  loading={busy === wait.waitId}
-                  disabled={busy !== null}
-                  onPress={() => void resolve(wait.waitId)}
-                />
-              ) : null}
-            </View>
+              wait={wait}
+              busy={busy !== null}
+              onAnswer={props.onAnswer}
+              onResolve={props.onResolve}
+            />
           ))}
         </View>
       )}
@@ -866,6 +1011,47 @@ function workerBucketLabel(bucket: BotWorkerControlBucket, gt: ReturnType<typeof
   }
 }
 
+function workerRunStatusLabel(
+  status: MobileBotWorkerSummary["status"],
+  gt: ReturnType<typeof useGT>,
+): string {
+  switch (status) {
+    case "running":
+      return gt`Running`;
+    case "waiting":
+      return gt`Waiting`;
+    case "idle":
+      return gt`Idle`;
+    case "completed":
+      return gt`Completed`;
+    case "failed":
+      return gt`Failed`;
+    case "unknown":
+      return gt`Unknown`;
+  }
+}
+
+function actionStatusLabel(status: BotActionStatus, gt: ReturnType<typeof useGT>): string {
+  switch (status) {
+    case "pending":
+      return gt`Pending`;
+    case "claimed":
+      return gt`Claimed`;
+    case "dispatched_unknown":
+      return gt`Dispatch unconfirmed`;
+    case "accepted":
+      return gt`Accepted`;
+    case "frozen_unknown":
+      return gt`Frozen (unknown)`;
+    case "completed":
+      return gt`Completed`;
+    case "cancelled":
+      return gt`Canceled`;
+    case "rejected":
+      return gt`Rejected`;
+  }
+}
+
 type BotWorkerControlBucket = MobileBotWorkerSummary["controlState"];
 
 const BOT_WORKER_CONTROL_BUCKETS: ReadonlyArray<BotWorkerControlBucket> = [
@@ -917,10 +1103,11 @@ function WorkerRow(props: {
         <Text selectable className="text-xs text-foreground-muted">
           {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · v${{ version: String(props.worker.controlVersion) }}`}
         </Text>
-        <Text className="text-xs text-foreground-muted">
-          {props.worker.status === "unknown"
-            ? gt`Run status unknown`
-            : gt`Run status: ${{ status: props.worker.status }}`}
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Run status: ${{ status: workerRunStatusLabel(props.worker.status, gt) }}`}
+          {props.worker.latestRunId === null
+            ? ""
+            : gt` · run ${{ runId: props.worker.latestRunId }}`}
         </Text>
       </View>
       <View className="flex-row flex-wrap gap-2">
@@ -1080,6 +1267,91 @@ function ThreadControlCard(props: {
           </Text>
         </View>
       ) : null}
+    </BotCard>
+  );
+}
+
+function ActionsCard(props: {
+  readonly actions: ReadonlyArray<BotActionTraceView>;
+  readonly onRecheck: MobileBotHomeReturn["recheckAction"];
+}) {
+  const gt = useGT();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const recheck = async (actionId: string) => {
+    setBusy(actionId);
+    setError(null);
+    setNotice(null);
+    const result = await props.onRecheck(actionId);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      result.value.resolved
+        ? gt`Action ${{ actionId }} is settled.`
+        : gt`Action ${{ actionId }} is still unconfirmed; its target cannot prove what happened.`,
+    );
+  };
+
+  return (
+    <BotCard
+      title={gt`Actions & recovery`}
+      subtitle={gt`Operation → action → command → run, with a recheck for frozen actions`}
+    >
+      {props.actions.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`No bot actions are recorded yet.`}
+        </Text>
+      ) : (
+        <View className="gap-2">
+          {props.actions.map((action) => (
+            <View
+              key={action.actionId}
+              className="gap-2 rounded-xl border border-border-subtle p-3"
+            >
+              <View className="flex-row items-start gap-2">
+                <View className="min-w-0 flex-1 gap-0.5">
+                  <Text numberOfLines={1} className="font-t3-medium text-foreground">
+                    {action.commandType}
+                  </Text>
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {botActionTraceChain(action)}
+                  </Text>
+                </View>
+                <Chip
+                  size="small"
+                  label={actionStatusLabel(action.status, gt)}
+                  selected={action.status === "frozen_unknown"}
+                />
+              </View>
+              <Text selectable className="text-xs text-foreground-muted">
+                {gt`Attempt ${{ attempt: String(action.attemptNumber) }}`}
+                {` · ${formatMoment(action.updatedAt) ?? action.updatedAt}`}
+              </Text>
+              {action.lastError === null ? null : (
+                <Notice tone="danger" message={action.lastError} />
+              )}
+              {action.status === "frozen_unknown" ? (
+                <Button
+                  label={gt`Recheck`}
+                  icon="arrow.clockwise"
+                  size="compact"
+                  loading={busy === action.actionId}
+                  disabled={busy !== null}
+                  onPress={() => void recheck(action.actionId)}
+                />
+              ) : null}
+            </View>
+          ))}
+        </View>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
     </BotCard>
   );
 }
@@ -1623,6 +1895,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   chats={home.sideChats}
                   onOpen={home.openSideChat}
                   onClose={home.closeSideChat}
+                  onEnsureReady={home.ensureChatReady}
                 />
                 <NeedsNowCard now={home.now} needsYou={home.needsYou} />
                 <ItemsCard
@@ -1636,6 +1909,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   waits={home.waits}
                   onUpsert={home.upsertWait}
                   onResolve={home.resolveWait}
+                  onAnswer={home.answerWait}
                 />
                 <MemoryCard path={memoryPath} onPathChange={setMemoryPath} memory={memory} />
                 <ThreadControlCard
@@ -1649,6 +1923,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   onHandOff={home.handOffThread}
                   workerBindingId={home.workerBindingId}
                 />
+                <ActionsCard actions={home.actions} onRecheck={home.recheckAction} />
                 <AutomationsCard
                   botId={botId === null ? null : String(botId)}
                   automations={home.automations}

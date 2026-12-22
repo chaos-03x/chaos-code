@@ -11,6 +11,7 @@ import {
   ArrowLeftIcon,
   BotIcon,
   BrainIcon,
+  CheckIcon,
   CircleAlertIcon,
   ClockIcon,
   CopyIcon,
@@ -60,8 +61,14 @@ import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import {
+  workerControlStateLabel,
+  workerRunStatusLabel,
+  workerRunStatusVariant,
+} from "./BotWorkerList";
 import { BotAvatar } from "./BotTopBar";
 import {
+  type BotActionTraceView,
   type BotAutomationView,
   type BotChatView,
   type BotConnectorAccountView,
@@ -69,6 +76,8 @@ import {
   type BotMachineOption,
   type BotsControllerState,
   type BotItemView,
+  type BotWaitDecision,
+  type BotWaitView,
   botChatThreadRef,
   botItemSummaryStatusToServer,
   createMemoryEditorState,
@@ -188,9 +197,20 @@ function NativeChatThread({
   const state = chat.locationState ?? null;
   if (state === "closed") {
     return (
-      <p className="rounded-lg border border-border/70 px-3 py-2 text-muted-foreground text-xs">
-        {gt`This chat's native thread is closed.`}
-      </p>
+      <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
+        <span className="text-muted-foreground">{gt`This chat's native thread is closed.`}</span>
+        <Button
+          type="button"
+          size="micro"
+          variant="outline"
+          disabled={disabled}
+          data-testid="bot-chat-thread-retry"
+          onClick={onRetry}
+        >
+          <RefreshCwIcon />
+          {gt`Retry`}
+        </Button>
+      </div>
     );
   }
   return (
@@ -786,7 +806,24 @@ export function BotWorkspaceView() {
                             onOpen={() => openNativeThread(chat)}
                             onRetry={() =>
                               void runAction(`retry-side-chat:${chat.chatId}`, async () => {
-                                await useBotsStore.getState().refreshSelectedBot();
+                                const ready = await useBotsStore
+                                  .getState()
+                                  .ensureChatReady(selectedBot.botId, chat.chatId);
+                                if (ready === null) {
+                                  toastManager.add({
+                                    type: "error",
+                                    title: gt`Could not start this side chat`,
+                                    description: gt`The server did not report a native thread for it.`,
+                                  });
+                                  return;
+                                }
+                                if (!openNativeThread(ready)) {
+                                  toastManager.add({
+                                    type: "info",
+                                    title: gt`Side chat is not ready yet`,
+                                    description: gt`The server did not bind a ready native thread yet.`,
+                                  });
+                                }
                               })
                             }
                           />
@@ -849,11 +886,15 @@ export function BotWorkspaceView() {
             {tab === "groups" ? <GroupsPanel controller={controller} /> : null}
 
             {tab === "machine" ? (
-              <MachinePanel
-                controller={controller}
-                botId={selectedBot.botId}
-                machines={bots.machines}
-              />
+              <div className="flex flex-col gap-4">
+                <MachinePanel
+                  controller={controller}
+                  botId={selectedBot.botId}
+                  machines={bots.machines}
+                />
+                <WorkersPanel controller={controller} botId={selectedBot.botId} />
+                <ActionsPanel controller={controller} botId={selectedBot.botId} />
+              </div>
             ) : null}
           </div>
         </ScrollArea>
@@ -934,6 +975,266 @@ export function BotWorkspaceView() {
 }
 
 const ITEM_STATUSES = ["planned", "working", "waiting", "needs_you", "done", "canceled"] as const;
+
+function actionTraceChain(action: BotActionTraceView): string {
+  return [
+    action.operationId ?? "-",
+    action.actionId,
+    action.commandId ?? "-",
+    action.runId ?? "-",
+  ].join(" → ");
+}
+
+function actionStatusLabel(
+  gt: ReturnType<typeof useGT>,
+  status: BotActionTraceView["status"],
+): string {
+  switch (status) {
+    case "pending":
+      return gt`Pending`;
+    case "claimed":
+      return gt`Claimed`;
+    case "dispatched_unknown":
+      return gt`Dispatch unconfirmed`;
+    case "accepted":
+      return gt`Accepted`;
+    case "frozen_unknown":
+      return gt`Frozen, unknown`;
+    case "completed":
+      return gt`Completed`;
+    case "cancelled":
+      return gt`Canceled`;
+    case "rejected":
+      return gt`Rejected`;
+  }
+}
+
+function actionStatusVariant(
+  status: BotActionTraceView["status"],
+): "secondary" | "warning" | "success" | "error" | "outline" {
+  switch (status) {
+    case "pending":
+    case "claimed":
+    case "accepted":
+      return "secondary";
+    case "dispatched_unknown":
+    case "frozen_unknown":
+      return "warning";
+    case "completed":
+      return "success";
+    case "cancelled":
+      return "outline";
+    case "rejected":
+      return "error";
+  }
+}
+
+export function WorkersPanel({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  const gt = useGT();
+  const workers = controller.shell.workers.filter((worker) => worker.botId === botId);
+  return (
+    <section
+      data-testid="bot-workers-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center gap-2">
+        <ServerIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`Workers`}</h2>
+        <Badge size="sm" variant="secondary">
+          {workers.length}
+        </Badge>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {gt`Run status comes from the thread's native run; control state says who drives the thread. They are shown separately.`}
+      </p>
+      {workers.length === 0 ? (
+        <p className="text-muted-foreground text-sm">{gt`No workers recorded for this Bot yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-1.5">
+          {workers.map((worker) => {
+            const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
+            const runStatus = run?.runStatus ?? "unknown";
+            const latestRunId = run?.latestRunId ?? null;
+            const title = worker.title?.trim() || gt`Thread ${{ id: worker.threadId.slice(0, 8) }}`;
+            return (
+              <li
+                key={`${worker.botId}:${worker.environmentId}:${worker.threadId}`}
+                data-testid={`bot-worker-${worker.threadId}`}
+                className="flex flex-col gap-1.5 rounded-lg border border-border/70 px-3 py-2 text-xs"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
+                  <Badge
+                    size="sm"
+                    variant={workerRunStatusVariant(runStatus)}
+                    data-testid={`bot-worker-run-status-${worker.threadId}`}
+                  >
+                    {gt`Run: ${{ status: workerRunStatusLabel(gt, runStatus) }}`}
+                  </Badge>
+                  <Badge
+                    size="sm"
+                    variant="outline"
+                    data-testid={`bot-worker-control-state-${worker.threadId}`}
+                  >
+                    {gt`Control: ${{ state: workerControlStateLabel(gt, worker.controlState) }}`}
+                  </Badge>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground text-2xs">
+                  <span className="truncate">
+                    {worker.environmentId} · {worker.threadId}
+                  </span>
+                  <span
+                    className="truncate font-mono"
+                    data-testid={`bot-worker-latest-run-${worker.threadId}`}
+                  >
+                    {latestRunId === null
+                      ? gt`Latest run: none`
+                      : gt`Latest run: ${{ runId: latestRunId }}`}
+                  </span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export function ActionsPanel({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  const gt = useGT();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const recheck = async (actionId: string) => {
+    if (busy !== null) return;
+    setBusy(actionId);
+    setNotice(null);
+    setError(null);
+    try {
+      const result = await useBotsStore.getState().recheckAction(botId, actionId);
+      if (!result.ok) {
+        setError(result.error.message);
+        return;
+      }
+      setNotice(
+        result.value.resolved
+          ? gt`The target confirmed this action settled.`
+          : gt`The target still cannot prove what happened to this action.`,
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section
+      data-testid="bot-actions-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center gap-2">
+        <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`Actions & Recovery`}</h2>
+        <Badge size="sm" variant="secondary">
+          {controller.actions.length}
+        </Badge>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {gt`Operation → action → command → run. Frozen actions need a target receipt recheck.`}
+      </p>
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+      {notice !== null ? (
+        <Alert variant="info" size="compact" data-testid="bot-action-recheck-notice">
+          <AlertDescription>{notice}</AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="icon-micro"
+              variant="ghost-muted"
+              aria-label={gt`Dismiss notice`}
+              onClick={() => setNotice(null)}
+            >
+              <XIcon />
+            </Button>
+          </AlertAction>
+        </Alert>
+      ) : null}
+      {controller.actions.length === 0 ? (
+        <p className="text-muted-foreground text-sm">{gt`No Bot actions are recorded yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {controller.actions.map((action) => (
+            <li
+              key={action.actionId}
+              data-testid={`bot-action-${action.actionId}`}
+              className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+            >
+              <div className="flex flex-wrap items-start gap-2">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate font-medium">{action.commandType}</span>
+                  <span
+                    data-testid="bot-action-trace-chain"
+                    className="wrap-break-word font-mono text-2xs text-muted-foreground"
+                  >
+                    {actionTraceChain(action)}
+                  </span>
+                </div>
+                <Badge size="sm" variant={actionStatusVariant(action.status)}>
+                  {actionStatusLabel(gt, action.status)}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-2xs">
+                <span data-testid="bot-action-target" className="truncate font-mono">
+                  {action.targetEnvironmentId}
+                  {action.targetThreadId === null ? "" : ` · ${action.targetThreadId}`}
+                </span>
+                <span>{gt`Attempt ${{ attempt: action.attemptNumber }}`}</span>
+                <span>{new Date(action.updatedAt).toLocaleString()}</span>
+              </div>
+              {action.lastError !== null ? (
+                <p data-testid="bot-action-error" className="text-destructive text-xs">
+                  {action.lastError}
+                </p>
+              ) : null}
+              {action.status === "frozen_unknown" ? (
+                <div>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    disabled={busy !== null}
+                    data-testid={`bot-action-recheck-${action.actionId}`}
+                    onClick={() => void recheck(action.actionId)}
+                  >
+                    {busy === action.actionId ? <Spinner size="xs" /> : <RefreshCwIcon />}
+                    {gt`Recheck target receipt`}
+                  </Button>
+                </div>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function itemStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   switch (status) {
@@ -1021,6 +1322,9 @@ export function ItemsPanel({
   const [waitKind, setWaitKind] = useState("decision");
   const [resolvingWaitId, setResolvingWaitId] = useState<string | null>(null);
   const [resolutionText, setResolutionText] = useState("");
+  const [answeringWaitId, setAnsweringWaitId] = useState<string | null>(null);
+  const [answerText, setAnswerText] = useState("");
+  const [answerNotice, setAnswerNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const queryWords = itemQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1092,6 +1396,40 @@ export function ItemsPanel({
         chatId: homeChatId,
       });
       setWaitReason("");
+    });
+  };
+
+  const answerWaitFor = (wait: BotWaitView, decision: BotWaitDecision) => {
+    if (busy !== null) return;
+    const expectedVersion = controller.waitVersions[wait.waitId];
+    void perform(`answer-wait:${wait.waitId}:${decision.kind}`, async () => {
+      setAnswerNotice(null);
+      const result = await useBotsStore
+        .getState()
+        .answerWait(botId, wait.waitId, decision, expectedVersion);
+      if (!result.ok) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not answer this wait`,
+          description: result.error.message,
+        });
+        return;
+      }
+      setAnsweringWaitId(null);
+      setAnswerText("");
+      if (result.value.outcome === "already_resolved") {
+        setAnswerNotice(gt`Already answered. The latest waits were refreshed.`);
+        return;
+      }
+      if (result.value.notice !== undefined && result.value.notice !== null) {
+        setAnswerNotice(result.value.notice);
+        return;
+      }
+      setAnswerNotice(
+        result.value.outcome === "replayed"
+          ? gt`Decision already recorded.`
+          : gt`Decision recorded.`,
+      );
     });
   };
 
@@ -1415,6 +1753,22 @@ export function ItemsPanel({
               {gt`Add wait`}
             </Button>
           </div>
+          {answerNotice !== null ? (
+            <Alert variant="info" size="compact" data-testid="bot-wait-answer-notice">
+              <AlertDescription>{answerNotice}</AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="icon-micro"
+                  variant="ghost-muted"
+                  aria-label={gt`Dismiss notice`}
+                  onClick={() => setAnswerNotice(null)}
+                >
+                  <XIcon />
+                </Button>
+              </AlertAction>
+            </Alert>
+          ) : null}
           {controller.waits.length === 0 ? (
             <p className="text-muted-foreground text-sm">{gt`No active waits for this Bot.`}</p>
           ) : (
@@ -1422,6 +1776,7 @@ export function ItemsPanel({
               {controller.waits.map((wait) => (
                 <li
                   key={wait.waitId}
+                  data-testid={`bot-wait-${wait.waitId}`}
                   className="flex flex-col gap-1.5 rounded-md border border-border/70 px-2.5 py-2 text-xs"
                 >
                   <div className="flex min-w-0 items-start gap-2">
@@ -1446,38 +1801,42 @@ export function ItemsPanel({
                     </Badge>
                   </div>
                   {wait.status === "active" ? (
-                    resolvingWaitId === wait.waitId ? (
-                      <div className="flex items-end gap-2">
-                        <Input
-                          value={resolutionText}
-                          disabled={busy !== null}
-                          onChange={(event) => setResolutionText(event.currentTarget.value)}
-                          placeholder={gt`Resolution note`}
-                          aria-label={gt`Wait resolution`}
-                        />
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-wrap gap-1.5">
                         <Button
                           type="button"
-                          size="sm"
+                          size="micro"
+                          variant="outline"
                           disabled={busy !== null}
-                          onClick={() =>
-                            void perform(`resolve-wait:${wait.waitId}`, async () => {
-                              await useBotsStore
-                                .getState()
-                                .resolveWait(
-                                  wait.waitId,
-                                  resolutionText.trim() || undefined,
-                                  "resolved",
-                                );
-                              setResolvingWaitId(null);
-                              setResolutionText("");
-                            })
-                          }
+                          onClick={() => answerWaitFor(wait, { kind: "approve" })}
                         >
-                          {gt`Resolve`}
+                          <CheckIcon />
+                          {gt`Approve`}
                         </Button>
-                      </div>
-                    ) : (
-                      <div className="flex gap-1.5">
+                        <Button
+                          type="button"
+                          size="micro"
+                          variant="outline"
+                          disabled={busy !== null}
+                          onClick={() => answerWaitFor(wait, { kind: "reject" })}
+                        >
+                          <XIcon />
+                          {gt`Reject`}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="micro"
+                          variant="ghost-muted"
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setAnsweringWaitId(
+                              answeringWaitId === wait.waitId ? null : wait.waitId,
+                            );
+                            setAnswerText("");
+                          }}
+                        >
+                          {gt`Answer`}
+                        </Button>
                         <Button
                           type="button"
                           size="micro"
@@ -1506,7 +1865,67 @@ export function ItemsPanel({
                           {gt`Cancel`}
                         </Button>
                       </div>
-                    )
+                      {answeringWaitId === wait.waitId ? (
+                        <div className="flex items-end gap-2">
+                          <Input
+                            value={answerText}
+                            disabled={busy !== null}
+                            onChange={(event) => setAnswerText(event.currentTarget.value)}
+                            placeholder={gt`Answer the Bot`}
+                            aria-label={gt`Wait answer`}
+                            onKeyDown={(event) => {
+                              if (event.key !== "Enter") return;
+                              event.preventDefault();
+                              const text = answerText.trim();
+                              if (text.length > 0) answerWaitFor(wait, { kind: "answer", text });
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={busy !== null || answerText.trim().length === 0}
+                            onClick={() => {
+                              const text = answerText.trim();
+                              if (text.length > 0) answerWaitFor(wait, { kind: "answer", text });
+                            }}
+                          >
+                            <SendIcon />
+                            {gt`Send answer`}
+                          </Button>
+                        </div>
+                      ) : null}
+                      {resolvingWaitId === wait.waitId ? (
+                        <div className="flex items-end gap-2">
+                          <Input
+                            value={resolutionText}
+                            disabled={busy !== null}
+                            onChange={(event) => setResolutionText(event.currentTarget.value)}
+                            placeholder={gt`Resolution note`}
+                            aria-label={gt`Wait resolution`}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void perform(`resolve-wait:${wait.waitId}`, async () => {
+                                await useBotsStore
+                                  .getState()
+                                  .resolveWait(
+                                    wait.waitId,
+                                    resolutionText.trim() || undefined,
+                                    "resolved",
+                                  );
+                                setResolvingWaitId(null);
+                                setResolutionText("");
+                              })
+                            }
+                          >
+                            {gt`Resolve`}
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
                 </li>
               ))}

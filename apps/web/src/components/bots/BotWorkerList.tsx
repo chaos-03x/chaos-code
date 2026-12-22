@@ -1,6 +1,6 @@
 import type {
   BotSummary,
-  BotWorkerStatus,
+  BotWorkerControlState,
   BotWorkerSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
@@ -24,11 +24,19 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import { BotAvatar } from "./BotTopBar";
-import type { BotRpcStatus, BotThreadControlView } from "./useBotsController";
+import {
+  type BotRpcStatus,
+  type BotThreadControlView,
+  type BotWorkerRunStatus,
+  type BotWorkerRunView,
+  useBotsStore,
+} from "./useBotsController";
 
 export interface BotWorkerListProps {
   readonly workers: ReadonlyArray<BotWorkerSummary>;
   readonly controls: ReadonlyArray<BotThreadControlView>;
+  /** Real native run state per `environmentId:threadId`, separate from thread control. */
+  readonly runs?: Readonly<Record<string, BotWorkerRunView>> | undefined;
   readonly bots: ReadonlyArray<BotSummary>;
   readonly query: string;
   readonly status: BotRpcStatus;
@@ -69,44 +77,63 @@ export function filterWorkersByQuery(
 
 const controlKey = (environmentId: string, threadId: string) => `${environmentId}:${threadId}`;
 
-function workerStatusLabel(gt: ReturnType<typeof useGT>, status: BotWorkerStatus): string {
+export function workerRunStatusLabel(
+  gt: ReturnType<typeof useGT>,
+  status: BotWorkerRunStatus,
+): string {
   switch (status) {
     case "running":
       return gt`Running`;
     case "waiting":
       return gt`Waiting`;
-    case "needs_you":
-      return gt`Needs you`;
+    case "idle":
+      return gt`Idle`;
     case "completed":
       return gt`Completed`;
     case "failed":
       return gt`Failed`;
-    case "cancelled":
-      return gt`Cancelled`;
+    case "unknown":
+      return gt`Unknown`;
   }
 }
 
-function workerStatusVariant(
-  status: BotWorkerStatus,
-): "default" | "secondary" | "warning" | "success" | "error" {
+export function workerRunStatusVariant(
+  status: BotWorkerRunStatus,
+): "secondary" | "warning" | "success" | "error" | "outline" {
   switch (status) {
     case "running":
-    case "waiting":
       return "secondary";
-    case "needs_you":
+    case "waiting":
       return "warning";
+    case "idle":
+      return "outline";
     case "completed":
       return "success";
     case "failed":
       return "error";
-    case "cancelled":
-      return "secondary";
+    case "unknown":
+      return "outline";
+  }
+}
+
+export function workerControlStateLabel(
+  gt: ReturnType<typeof useGT>,
+  state: BotWorkerControlState,
+): string {
+  switch (state) {
+    case "bot_managed":
+      return gt`Bot managed`;
+    case "user_taken_over":
+      return gt`Taken over`;
+    case "user_owned":
+      return gt`User owned`;
   }
 }
 
 export function BotWorkerList({
   workers,
   controls,
+  runs,
   bots,
   query,
   status,
@@ -124,6 +151,8 @@ export function BotWorkerList({
   onOpenThread,
 }: BotWorkerListProps) {
   const gt = useGT();
+  const storeRuns = useBotsStore((state) => state.controller.workerRuns);
+  const runsByKey = runs ?? storeRuns;
   const botById = new Map(bots.map((bot) => [bot.id, bot] as const));
   const controlByKey = new Map(
     controls.map((control) => [controlKey(control.environmentId, control.threadId), control]),
@@ -269,6 +298,9 @@ export function BotWorkerList({
                     const environmentLabel =
                       environmentLabels?.get(worker.environmentId) ?? worker.environmentId;
                     const takenOver = worker.controlState === "user_taken_over";
+                    const run = runsByKey[controlKey(worker.environmentId, worker.threadId)];
+                    const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
+                    const latestRunId = run?.latestRunId ?? null;
                     return (
                       <li
                         key={`${worker.botId}:${worker.environmentId}:${worker.threadId}`}
@@ -284,8 +316,12 @@ export function BotWorkerList({
                           <span className="min-w-0 flex-1 truncate text-xs font-medium text-sidebar-foreground">
                             {title}
                           </span>
-                          <Badge size="sm" variant={workerStatusVariant(worker.status)}>
-                            {workerStatusLabel(gt, worker.status)}
+                          <Badge
+                            size="sm"
+                            variant={workerRunStatusVariant(runStatus)}
+                            data-testid={`worker-run-status-${worker.threadId}`}
+                          >
+                            {gt`Run: ${{ status: workerRunStatusLabel(gt, runStatus) }}`}
                           </Badge>
                         </div>
                         <div className="flex min-w-0 items-center justify-between gap-1 text-2xs text-sidebar-muted-foreground">
@@ -293,6 +329,7 @@ export function BotWorkerList({
                             {bot?.name ?? worker.botId} · {environmentLabel}
                           </span>
                           <span
+                            data-testid={`worker-control-state-${worker.threadId}`}
                             className={cn(
                               "shrink-0 rounded-sm px-1",
                               takenOver
@@ -300,9 +337,17 @@ export function BotWorkerList({
                                 : "text-sidebar-muted-foreground/80",
                             )}
                           >
-                            {takenOver ? gt`Taken over` : gt`Bot managed`}
+                            {gt`Control: ${{ state: workerControlStateLabel(gt, worker.controlState) }}`}
                           </span>
                         </div>
+                        <span
+                          data-testid={`worker-latest-run-${worker.threadId}`}
+                          className="truncate font-mono text-2xs text-sidebar-muted-foreground"
+                        >
+                          {latestRunId === null
+                            ? gt`Latest run: none`
+                            : gt`Latest run: ${{ runId: latestRunId }}`}
+                        </span>
                         <div className="flex flex-wrap items-center gap-1">
                           {takenOver ? (
                             <Button

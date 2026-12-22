@@ -6,6 +6,7 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
+  type BotActionTraceView,
   type BotCreateInput,
   type BotId,
   type BotNeedSummary,
@@ -67,19 +68,25 @@ import {
   botConnectorAccountSummaryFromView,
   botSideChatsFromViews,
   botSummaryFromRecord,
+  botWaitAnswerIntentKey,
   botWorkerBindingsFromViews,
   botWorkerBindingId,
   botWorkerKey,
   botWorkerSummaryFromView,
   botCreateInputFromDraft,
+  BOT_WAIT_ANSWER_OPERATION,
+  buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
+  buildBotChatEnsureReadyRequest,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
   buildBotHandoffThreadPayload,
+  buildBotWaitAnswerPayload,
   deviceTimeZone,
   isBotsDisabledError,
   toBotRpcFailure,
+  upsertBotActionTrace,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
   type BotAutomationDraftInput,
@@ -87,6 +94,7 @@ import {
   type BotConnectorConnectDraftInput,
   type BotRpcFailure,
   type BotVersionConflict,
+  type BotWaitDecisionInput,
   type MobileBotWorkerSummary,
 } from "./botLogic";
 
@@ -229,12 +237,23 @@ type BotGroupsListResult = Effect.Success<
 type BotSwitchStatusResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchStatus]>
 >;
+type BotWaitAnswerResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.waitsAnswer]>
+>;
+type BotActionRecheckResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.actionsRecheck]>
+>;
+type BotChatEnsureReadyResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.chatsEnsureReady]>
+>;
 
 export type BotRecordView = BotGetResult["bot"];
 export type BotChatView = BotGetResult["homeChat"];
 export type BotItemView = BotItemsResult["items"][number];
 export type BotNowView = BotNowResult;
 export type BotWaitView = BotWaitResolveResult["wait"];
+/** A wait row plus the version an answer's result reports, which the list view omits. */
+export type MobileBotWaitRow = BotWaitView & { readonly version?: number };
 export type BotCommentView = BotItemCommentResult["comment"];
 export type BotHomeFileView = BotHomeFileReadResult;
 export type BotMemoryRevisionView = BotMemoryRevisionsResult["revisions"][number];
@@ -442,6 +461,8 @@ const mobileBotRpcPool = createBotRpcClientPool<
 const botListGuard = createBotEnvironmentController();
 const botHomeGuard = createBotEnvironmentController();
 const botCreateRequests = createBotIdempotencyRegistry();
+// One answer per wait intent: a retried tap replays the first decision instead of answering twice.
+const botWaitAnswers = createBotIdempotencyRegistry();
 
 /** Starts a bot-list read and returns the token its result must present before applying. */
 export function beginBotListRequest(environmentId: EnvironmentId): BotRequestToken {
@@ -526,10 +547,11 @@ export interface BotHomeSnapshotState {
   readonly sideChats: ReadonlyArray<BotChatView>;
   readonly items: ReadonlyArray<BotItemView>;
   readonly comments: Readonly<Record<string, ReadonlyArray<BotCommentView>>>;
-  readonly waits: ReadonlyArray<BotWaitView>;
+  readonly waits: ReadonlyArray<MobileBotWaitRow>;
   readonly now: BotNowView;
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly workerBindings: Readonly<Record<string, string>>;
+  readonly actions: ReadonlyArray<BotActionTraceView>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly connectorAccounts: ReadonlyArray<BotConnectorAccountSummary>;
   readonly groups: ReadonlyArray<BotGroupView>;
@@ -547,6 +569,8 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
     now: view.now,
     workers: view.workers.map(botWorkerSummaryFromView),
     workerBindings: botWorkerBindingsFromViews(view.workers),
+    // The trace ships inside the same snapshot, so `frozen_unknown` needs no second round trip.
+    actions: view.actions ?? [],
     automations: view.automations,
     connectorAccounts: view.connectors.map(botConnectorAccountSummaryFromView),
     groups: view.groups,
@@ -708,10 +732,11 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   const [comments, setComments] = useState<Readonly<Record<string, ReadonlyArray<BotCommentView>>>>(
     {},
   );
-  const [waits, setWaits] = useState<ReadonlyArray<BotWaitView>>([]);
+  const [waits, setWaits] = useState<ReadonlyArray<MobileBotWaitRow>>([]);
   const [threadControl, setThreadControl] = useState<BotThreadControlView | null>(null);
   const [workers, setWorkers] = useState<ReadonlyArray<MobileBotWorkerSummary>>([]);
   const [workerBindings, setWorkerBindings] = useState<Readonly<Record<string, string>>>({});
+  const [actions, setActions] = useState<ReadonlyArray<BotActionTraceView>>([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
@@ -751,6 +776,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       setComments(snapshot.comments);
       setWorkers(snapshot.workers);
       setWorkerBindings(snapshot.workerBindings);
+      setActions(snapshot.actions);
       setAutomations(snapshot.automations);
       setConnectorAccounts(snapshot.connectorAccounts);
       setGroups(snapshot.groups);
@@ -822,6 +848,33 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
         botSideChatsFromViews(
           current.map((candidate) => (candidate.chatId === chat.chatId ? chat : candidate)),
         ),
+      );
+    }
+    return result;
+  };
+
+  const ensureChatReady = async (
+    chatId: string,
+  ): Promise<BotCallResult<BotChatEnsureReadyResult> | null> => {
+    if (botId === null) return null;
+    const request = buildBotChatEnsureReadyRequest({ botId: String(botId), chatId });
+    if (!request.ok) {
+      return { ok: false, error: { message: request.message, disabled: false, conflict: null } };
+    }
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.chatsEnsureReady](request.value),
+    );
+    if (result.ok) {
+      const chat = result.value.chat;
+      setSideChats((current) =>
+        botSideChatsFromViews(
+          current.some((candidate) => candidate.chatId === chat.chatId)
+            ? current.map((candidate) => (candidate.chatId === chat.chatId ? chat : candidate))
+            : [...current, chat],
+        ),
+      );
+      setHomeChat((current) =>
+        current !== null && current.chatId === chat.chatId ? chat : current,
       );
     }
     return result;
@@ -963,6 +1016,68 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     return result;
   };
 
+  const answerWait = async (input: {
+    readonly waitId: string;
+    readonly decision: BotWaitDecisionInput;
+    readonly expectedVersion?: number | null | undefined;
+  }): Promise<BotCallResult<BotWaitAnswerResult> | null> => {
+    if (botId === null) return null;
+    const wireBotId = String(botId);
+    const intentKey = botWaitAnswerIntentKey({ botId: wireBotId, waitId: input.waitId });
+    const clientRequestId = botWaitAnswers.clientRequestIdFor(BOT_WAIT_ANSWER_OPERATION, intentKey);
+    const payload = buildBotWaitAnswerPayload({
+      botId: wireBotId,
+      waitId: input.waitId,
+      decision: input.decision,
+      clientRequestId,
+      expectedVersion: input.expectedVersion ?? null,
+    });
+    if (!payload.ok) {
+      return { ok: false, error: { message: payload.message, disabled: false, conflict: null } };
+    }
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.waitsAnswer](payload.value),
+    );
+    if (result.ok) {
+      // The server settled this decision; a later tap on the same wait is a new intent.
+      botWaitAnswers.acknowledge(BOT_WAIT_ANSWER_OPERATION, intentKey);
+      const answered = result.value.wait;
+      setWaits((current) =>
+        current.map((candidate) =>
+          candidate.waitId === answered.waitId
+            ? {
+                ...candidate,
+                status: answered.status,
+                resolution: answered.resolution,
+                resolvedAt: answered.resolvedAt,
+                version: answered.version,
+              }
+            : candidate,
+        ),
+      );
+      void refreshNow();
+    }
+    return result;
+  };
+
+  const recheckAction = async (
+    actionId: string,
+  ): Promise<BotCallResult<BotActionRecheckResult> | null> => {
+    if (botId === null) return null;
+    const request = buildBotActionRecheckRequest({ botId: String(botId), actionId });
+    if (!request.ok) {
+      return { ok: false, error: { message: request.message, disabled: false, conflict: null } };
+    }
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.actionsRecheck](request.value),
+    );
+    if (result.ok) {
+      setActions((current) => upsertBotActionTrace(current, result.value.action));
+      refresh();
+    }
+    return result;
+  };
+
   const observedNeeds: ReadonlyArray<BotNeedSummary> =
     now === null || botId === null
       ? []
@@ -1002,6 +1117,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
             controlState: control.state,
             controlVersion: control.controlVersion,
             status: "unknown",
+            latestRunId: null,
           },
         ];
       }
@@ -1208,6 +1324,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     waits,
     threadControl,
     workers,
+    actions,
     automations,
     connectorAccounts,
     groups,
@@ -1220,11 +1337,14 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     resetHomeChat,
     openSideChat,
     closeSideChat,
+    ensureChatReady,
     createItem,
     updateItem,
     addItemComment,
     upsertWait,
     resolveWait,
+    answerWait,
+    recheckAction,
     inspectThreadControl,
     takeOverThread,
     handBackThread,
