@@ -1553,3 +1553,97 @@ it.effect("reject refuses accepted actions and any lease that no longer holds th
     }),
   ),
 );
+
+it.effect("persists the target command id before dispatch and refuses to overwrite it", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const action = makeAction({ actionId: "action-command", idempotencyKey: "key-command" });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+          const claimed = yield* outbox.claimPending(action.actionId, 1, {
+            leaseId: "lease-command",
+          });
+          assert.equal(claimed[0]?.leaseId, "lease-command");
+          const dispatched = yield* outbox.markDispatchedUnknown(action.actionId, {
+            leaseId: "lease-command",
+            commandId: `command:bot:outbox:${action.actionId}`,
+            targetThreadId: "thread-resolved",
+          });
+          assert.equal(dispatched.status, "dispatched_unknown");
+          assert.equal(dispatched.commandId, `command:bot:outbox:${action.actionId}`);
+          assert.equal(dispatched.targetThreadId, "thread-resolved");
+          const conflicting = yield* Effect.exit(
+            outbox.markDispatchedUnknown(action.actionId, {
+              leaseId: "lease-command",
+              commandId: "command:bot:outbox:other",
+            }),
+          );
+          assert.equal(Exit.isFailure(conflicting), true);
+        }),
+      );
+      const stored = yield* getAction(filename, action.actionId);
+      assert.equal(stored.commandId, `command:bot:outbox:${action.actionId}`);
+      assert.equal(stored.targetThreadId, "thread-resolved");
+    }),
+  ),
+);
+
+it.effect(
+  "rechecks a frozen action only with real receipt evidence and never reopens it as pending",
+  () =>
+    runTest((filename) =>
+      Effect.gen(function* () {
+        yield* initDb(filename);
+        const action = makeAction({ actionId: "action-frozen", idempotencyKey: "key-frozen" });
+        yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+            yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-frozen" });
+            yield* outbox.markDispatchedUnknown(action.actionId, {
+              leaseId: "lease-frozen",
+              commandId: "command:bot:outbox:action-frozen",
+            });
+            const frozen = yield* outbox.reconcileWithTargetReceipt(action.actionId, "env-A", () =>
+              Effect.succeed({ state: "unknown" as const, reason: "target offline" }),
+            );
+            assert.equal(frozen.status, "frozen_unknown");
+            // A confirmed absence cannot reopen a frozen command as pending.
+            const reopened = yield* Effect.exit(
+              outbox.reconcileWithTargetReceipt(action.actionId, "env-A", () =>
+                Effect.succeed({ state: "absent_confirmed" as const, replaySafe: true }),
+              ),
+            );
+            assert.equal(Exit.isFailure(reopened), true);
+            const accepted = yield* outbox.reconcileWithTargetReceipt(
+              action.actionId,
+              "env-A",
+              () =>
+                Effect.succeed({
+                  state: "found" as const,
+                  receipt: {
+                    commandId: "command:bot:outbox:action-frozen",
+                    commandType: action.commandType,
+                    targetThreadId: "thread-A",
+                    receiptSequence: 42,
+                    status: "accepted" as const,
+                    acceptedAt: "2026-01-01T00:00:00.000Z",
+                    receiptJson: '{"resultSequence":42}',
+                  },
+                }),
+            );
+            assert.equal(accepted.status, "accepted");
+            assert.equal(accepted.receiptSequence, 42);
+            assert.equal(accepted.receiptJson, '{"resultSequence":42}');
+            const listed = yield* outbox.listByStatus("dispatched_unknown");
+            assert.deepEqual(listed, []);
+          }),
+        );
+      }),
+    ),
+);

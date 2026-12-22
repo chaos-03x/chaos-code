@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
   command_type TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   payload_digest TEXT NOT NULL,
+  operation_id TEXT,
+  step_key TEXT,
+  command_id TEXT,
   item_id TEXT,
   bot_id TEXT NOT NULL,
   bot_epoch INTEGER NOT NULL,
@@ -62,6 +65,9 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
   lease_expires_at TEXT,
   attempt_number INTEGER NOT NULL DEFAULT 0,
   receipt_sequence INTEGER,
+  receipt_json TEXT,
+  run_id TEXT,
+  source_lifecycle_version INTEGER,
   last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -168,6 +174,10 @@ export interface BotOutboxActionInput {
   readonly targetThreadId?: string | null | undefined;
   readonly commandType: string;
   readonly payload: unknown;
+  readonly operationId?: string | null | undefined;
+  readonly stepKey?: string | null | undefined;
+  /** The command id the target will actually see; persists before any dispatch. */
+  readonly commandId?: string | null | undefined;
   readonly itemId?: string | null | undefined;
   readonly botId: string;
   readonly botEpoch: number;
@@ -183,6 +193,9 @@ export interface BotOutboxAction {
   readonly commandType: string;
   readonly payloadJson: string;
   readonly payloadDigest: string;
+  readonly operationId: string | null;
+  readonly stepKey: string | null;
+  readonly commandId: string | null;
   readonly itemId: string | null;
   readonly botId: string;
   readonly botEpoch: number;
@@ -193,6 +206,8 @@ export interface BotOutboxAction {
   readonly leaseExpiresAt: string | null;
   readonly attemptNumber: number;
   readonly receiptSequence: number | null;
+  readonly receiptJson: string | null;
+  readonly runId: string | null;
   readonly lastError: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -206,6 +221,9 @@ export interface TargetCommandReceipt {
   readonly status?: "accepted" | "rejected" | undefined;
   readonly error?: string | null | undefined;
   readonly environmentId?: string | undefined;
+  readonly acceptedAt?: string | null | undefined;
+  readonly receiptJson?: string | null | undefined;
+  readonly runId?: string | null | undefined;
 }
 
 export type TargetReceiptLookup =
@@ -235,6 +253,9 @@ interface OutboxRow {
   readonly command_type: string;
   readonly payload_json: string;
   readonly payload_digest: string;
+  readonly operation_id: string | null;
+  readonly step_key: string | null;
+  readonly command_id: string | null;
   readonly item_id: string | null;
   readonly bot_id: string;
   readonly bot_epoch: number;
@@ -245,6 +266,8 @@ interface OutboxRow {
   readonly lease_expires_at: string | null;
   readonly attempt_number: number;
   readonly receipt_sequence: number | null;
+  readonly receipt_json: string | null;
+  readonly run_id: string | null;
   readonly last_error: string | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -287,6 +310,9 @@ function rowToAction(row: OutboxRow): BotOutboxAction {
     commandType: row.command_type,
     payloadJson: row.payload_json,
     payloadDigest: row.payload_digest,
+    operationId: row.operation_id,
+    stepKey: row.step_key,
+    commandId: row.command_id,
     itemId: row.item_id,
     botId: row.bot_id,
     botEpoch: row.bot_epoch,
@@ -297,6 +323,8 @@ function rowToAction(row: OutboxRow): BotOutboxAction {
     leaseExpiresAt: row.lease_expires_at,
     attemptNumber: Number(row.attempt_number ?? 0),
     receiptSequence: row.receipt_sequence,
+    receiptJson: row.receipt_json,
+    runId: row.run_id,
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -355,12 +383,20 @@ const requireRow = (
     ),
   );
 
+interface TransitionEvidence {
+  readonly receiptSequence?: number | null | undefined;
+  readonly lastError?: string | null | undefined;
+  readonly commandId?: string | null | undefined;
+  readonly targetThreadId?: string | null | undefined;
+  readonly receiptJson?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+}
+
 const writeTransition = (
   sql: SqlClient.SqlClient,
   actionId: string,
   status: BotOutboxActionStatus,
-  receiptSequence: number | null,
-  lastError: string | null,
+  evidence: TransitionEvidence,
   nowIso: string,
   expectedStatus?: BotOutboxActionStatus,
   operation = "transition",
@@ -368,15 +404,23 @@ const writeTransition = (
   BotOutboxAction,
   BotOutboxNotFoundError | BotOutboxConflictError | BotOutboxIllegalTransitionError | SqlError
 > => {
-  if (expectedStatus === "dispatched_unknown" && status === "pending") {
-    return illegalTransition(actionId, "dispatched_unknown", operation);
+  if (
+    (expectedStatus === "dispatched_unknown" || expectedStatus === "frozen_unknown") &&
+    status === "pending"
+  ) {
+    return illegalTransition(actionId, expectedStatus, operation);
   }
+  const receiptSequence = evidence.receiptSequence ?? null;
   return sql<OutboxRow>`
     UPDATE bot_outbox_actions
     SET
       status = ${status},
       receipt_sequence = ${receiptSequence},
-      last_error = ${lastError},
+      receipt_json = COALESCE(${evidence.receiptJson ?? null}, receipt_json),
+      run_id = COALESCE(${evidence.runId ?? null}, run_id),
+      command_id = COALESCE(${evidence.commandId ?? null}, command_id),
+      target_thread_id = COALESCE(${evidence.targetThreadId ?? null}, target_thread_id),
+      last_error = ${evidence.lastError ?? null},
       updated_at = ${nowIso}
     WHERE action_id = ${actionId}
       ${expectedStatus === undefined ? sql`` : sql`AND status = ${expectedStatus}`}
@@ -484,6 +528,9 @@ function normalizeAction(action: BotOutboxActionInput) {
     commandType: action.commandType,
     payloadJson: canonicalizeJson(action.payload),
     payloadDigest: computePayloadDigest(action.payload),
+    operationId: action.operationId ?? null,
+    stepKey: action.stepKey ?? null,
+    commandId: action.commandId ?? null,
     itemId: action.itemId ?? null,
     botId: action.botId,
     botEpoch: action.botEpoch,
@@ -517,6 +564,12 @@ export const initOutboxSchema: Effect.Effect<void, BotOutboxStorageError, SqlCli
         ["lease_id", "TEXT"],
         ["lease_expires_at", "TEXT"],
         ["attempt_number", "INTEGER NOT NULL DEFAULT 0"],
+        ["operation_id", "TEXT"],
+        ["step_key", "TEXT"],
+        ["command_id", "TEXT"],
+        ["receipt_json", "TEXT"],
+        ["run_id", "TEXT"],
+        ["source_lifecycle_version", "INTEGER"],
       ] as const) {
         if (!present.has(name)) {
           yield* sql.unsafe(`ALTER TABLE bot_outbox_actions ADD COLUMN ${name} ${definition}`);
@@ -530,6 +583,11 @@ export const initOutboxSchema: Effect.Effect<void, BotOutboxStorageError, SqlCli
         CREATE INDEX IF NOT EXISTS bot_outbox_actions_target_environment
         ON bot_outbox_actions (target_environment_id, status)
       `;
+      yield* sql`
+        CREATE UNIQUE INDEX IF NOT EXISTS bot_outbox_actions_operation_step
+        ON bot_outbox_actions (operation_id, step_key)
+        WHERE operation_id IS NOT NULL AND step_key IS NOT NULL
+      `;
     }),
   );
 
@@ -542,6 +600,25 @@ export const get = (
       const sql = yield* SqlClient.SqlClient;
       const row = yield* getRow(sql, actionId);
       return Option.map(row, rowToAction);
+    }),
+  );
+
+export const listByStatus = (
+  status: BotOutboxActionStatus,
+  limit?: number,
+): Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError, SqlClient.SqlClient> =>
+  catchStorageErrors(
+    "listByStatus",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<OutboxRow>`
+        SELECT *
+        FROM bot_outbox_actions
+        WHERE status = ${status}
+        ORDER BY created_at ASC, action_id ASC
+        LIMIT ${Math.max(0, Math.trunc(limit ?? 100))}
+      `;
+      return rows.map(rowToAction);
     }),
   );
 
@@ -561,6 +638,12 @@ export const enqueueWithBusinessEffect = <A, E, R>(
             FROM bot_outbox_actions
             WHERE action_id = ${normalized.actionId}
               OR idempotency_key = ${normalized.idempotencyKey}
+              OR (
+                ${normalized.operationId} IS NOT NULL
+                AND ${normalized.stepKey} IS NOT NULL
+                AND operation_id = ${normalized.operationId}
+                AND step_key = ${normalized.stepKey}
+              )
           `;
           if (matches.length > 1) {
             return yield* new BotOutboxConflictError({
@@ -593,7 +676,10 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               existing.botId !== normalized.botId ||
               existing.botEpoch !== normalized.botEpoch ||
               existing.controlVersion !== normalized.controlVersion ||
-              existing.bindingId !== normalized.bindingId
+              existing.bindingId !== normalized.bindingId ||
+              (normalized.commandId !== null &&
+                existing.commandId !== null &&
+                existing.commandId !== normalized.commandId)
             ) {
               return yield* new BotOutboxConflictError({
                 actionId: normalized.actionId,
@@ -615,6 +701,9 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               command_type,
               payload_json,
               payload_digest,
+              operation_id,
+              step_key,
+              command_id,
               item_id,
               bot_id,
               bot_epoch,
@@ -636,6 +725,9 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               ${normalized.commandType},
               ${normalized.payloadJson},
               ${normalized.payloadDigest},
+              ${normalized.operationId},
+              ${normalized.stepKey},
+              ${normalized.commandId},
               ${normalized.itemId},
               ${normalized.botId},
               ${normalized.botEpoch},
@@ -723,8 +815,7 @@ export const claimPending = (
                 sql,
                 row.action_id,
                 "cancelled",
-                row.receipt_sequence,
-                eligibility.reason,
+                { receiptSequence: row.receipt_sequence, lastError: eligibility.reason },
                 nowIso,
                 "pending",
                 "claimPending",
@@ -776,8 +867,7 @@ export const claimPending = (
                 sql,
                 candidate.action_id,
                 "frozen_unknown",
-                candidate.receipt_sequence,
-                staleReason,
+                { receiptSequence: candidate.receipt_sequence, lastError: staleReason },
                 nowIso,
                 "pending",
                 "claimPending",
@@ -797,8 +887,7 @@ export const claimPending = (
                 sql,
                 candidate.action_id,
                 "cancelled",
-                candidate.receipt_sequence,
-                eligibility.reason,
+                { receiptSequence: candidate.receipt_sequence, lastError: eligibility.reason },
                 nowIso,
                 "pending",
                 "claimPending",
@@ -834,15 +923,25 @@ export const claimPending = (
     }),
   );
 
+export interface MarkDispatchedUnknownOptions {
+  readonly leaseId?: string | undefined;
+  /** Persisted with the transition, before the target is called. Never overwritten. */
+  readonly commandId?: string | undefined;
+  /** Pins the thread resolved at dispatch time, so the target receipt can match it. */
+  readonly targetThreadId?: string | null | undefined;
+}
+
 export const markDispatchedUnknown = (
   actionId: string,
-  options?: { readonly leaseId?: string | undefined } | string,
+  options?: MarkDispatchedUnknownOptions | string,
 ): Effect.Effect<BotOutboxAction, BotOutboxError, SqlClient.SqlClient> =>
   catchStorageErrors(
     "markDispatchedUnknown",
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const leaseId = typeof options === "string" ? options : options?.leaseId;
+      const commandId = typeof options === "string" ? undefined : options?.commandId;
+      const targetThreadId = typeof options === "string" ? undefined : options?.targetThreadId;
       const nowIso = DateTime.formatIso(yield* DateTime.now);
       const outcome = yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -853,6 +952,17 @@ export const markDispatchedUnknown = (
                 actionId,
                 idempotencyKey: row.idempotency_key ?? "",
                 reason: `lease ${leaseId ?? "<none>"} does not hold the dispatched action (current lease ${row.lease_id})`,
+              });
+            }
+            if (
+              commandId !== undefined &&
+              row.command_id !== null &&
+              row.command_id !== commandId
+            ) {
+              return yield* new BotOutboxConflictError({
+                actionId,
+                idempotencyKey: row.idempotency_key ?? "",
+                reason: `command ${commandId} does not match the recorded command ${row.command_id}`,
               });
             }
             return { kind: "ok" as const, action: rowToAction(row) };
@@ -878,6 +988,13 @@ export const markDispatchedUnknown = (
               reason: "Outbox claim lease has expired",
             });
           }
+          if (row.command_id !== null && commandId !== undefined && row.command_id !== commandId) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `command ${commandId} does not match the recorded command ${row.command_id}`,
+            });
+          }
           const eligibility = yield* checkControlEligibility(sql, {
             botId: row.bot_id,
             targetEnvironmentId: row.target_environment_id,
@@ -890,8 +1007,7 @@ export const markDispatchedUnknown = (
               sql,
               actionId,
               "cancelled",
-              row.receipt_sequence,
-              eligibility.reason,
+              { receiptSequence: row.receipt_sequence, lastError: eligibility.reason },
               nowIso,
               "claimed",
               "markDispatchedUnknown",
@@ -906,8 +1022,11 @@ export const markDispatchedUnknown = (
             sql,
             actionId,
             "dispatched_unknown",
-            row.receipt_sequence,
-            null,
+            {
+              receiptSequence: row.receipt_sequence,
+              commandId,
+              targetThreadId,
+            },
             nowIso,
             "claimed",
             "markDispatchedUnknown",
@@ -993,27 +1112,35 @@ export const reconcileWithTargetReceipt = <E, R>(
             }
             const matches =
               receipt.commandType === current.commandType &&
-              receipt.targetThreadId === current.targetThreadId;
+              receipt.targetThreadId === current.targetThreadId &&
+              (current.commandId === null || receipt.commandId === current.commandId);
             if (!matches) {
-              const diagnostic = `Target receipt mismatch: expected commandType=${current.commandType} thread=${current.targetThreadId ?? "<none>"}, received commandType=${receipt.commandType} thread=${receipt.targetThreadId}`;
+              const diagnostic = `Target receipt mismatch: expected commandType=${current.commandType} thread=${current.targetThreadId ?? "<none>"} command=${current.commandId ?? "<none>"}, received commandType=${receipt.commandType} thread=${receipt.targetThreadId} command=${receipt.commandId}`;
               return yield* writeTransition(
                 sql,
                 actionId,
                 "frozen_unknown",
-                current.receiptSequence,
-                diagnostic,
+                { receiptSequence: current.receiptSequence, lastError: diagnostic },
                 nowIso,
                 initial.status,
               );
             }
+            const receiptEvidence = {
+              receiptSequence: receipt.receiptSequence,
+              receiptJson: receipt.receiptJson ?? null,
+              commandId: receipt.commandId,
+              runId: receipt.runId ?? current.runId,
+            } as const;
             const receiptStatus = receipt.status ?? "accepted";
             if (receiptStatus === "rejected") {
               return yield* writeTransition(
                 sql,
                 actionId,
                 "rejected",
-                receipt.receiptSequence,
-                receipt.error ?? "Target rejected the command",
+                {
+                  ...receiptEvidence,
+                  lastError: receipt.error ?? "Target rejected the command",
+                },
                 nowIso,
                 initial.status,
               );
@@ -1028,8 +1155,7 @@ export const reconcileWithTargetReceipt = <E, R>(
               sql,
               actionId,
               "accepted",
-              receipt.receiptSequence,
-              null,
+              receiptEvidence,
               nowIso,
               initial.status,
             );
@@ -1038,10 +1164,10 @@ export const reconcileWithTargetReceipt = <E, R>(
           if (lookup.state === "absent_confirmed") {
             if (current.status === "accepted") return current;
             if (lookup.replaySafe) {
-              if (current.status === "dispatched_unknown") {
+              if (current.status === "dispatched_unknown" || current.status === "frozen_unknown") {
                 return yield* illegalTransition(
                   actionId,
-                  "dispatched_unknown",
+                  current.status,
                   "reconcileWithTargetReceipt",
                 );
               }
@@ -1057,8 +1183,7 @@ export const reconcileWithTargetReceipt = <E, R>(
                   sql,
                   actionId,
                   "cancelled",
-                  current.receiptSequence,
-                  eligibility.reason,
+                  { receiptSequence: current.receiptSequence, lastError: eligibility.reason },
                   nowIso,
                   initial.status,
                   "reconcileWithTargetReceipt",
@@ -1068,8 +1193,7 @@ export const reconcileWithTargetReceipt = <E, R>(
                 sql,
                 actionId,
                 "pending",
-                null,
-                null,
+                {},
                 nowIso,
                 initial.status,
                 "reconcileWithTargetReceipt",
@@ -1079,8 +1203,10 @@ export const reconcileWithTargetReceipt = <E, R>(
               sql,
               actionId,
               "frozen_unknown",
-              current.receiptSequence,
-              "Target confirmed the action absent, but the action is not replay-safe",
+              {
+                receiptSequence: current.receiptSequence,
+                lastError: "Target confirmed the action absent, but the action is not replay-safe",
+              },
               nowIso,
               initial.status,
               "reconcileWithTargetReceipt",
@@ -1096,8 +1222,7 @@ export const reconcileWithTargetReceipt = <E, R>(
             sql,
             actionId,
             "frozen_unknown",
-            current.receiptSequence,
-            reason,
+            { receiptSequence: current.receiptSequence, lastError: reason },
             nowIso,
             initial.status,
           );
@@ -1166,8 +1291,7 @@ export const complete = (
             sql,
             actionId,
             "completed",
-            options?.receiptSequence ?? row.receipt_sequence,
-            null,
+            { receiptSequence: options?.receiptSequence ?? row.receipt_sequence },
             nowIso,
             "accepted",
           );
@@ -1196,8 +1320,7 @@ export const cancel = (
             sql,
             actionId,
             "cancelled",
-            row.receipt_sequence,
-            reason ?? null,
+            { receiptSequence: row.receipt_sequence, lastError: reason ?? null },
             nowIso,
             status,
           );
@@ -1260,8 +1383,7 @@ export const reject = (
             sql,
             actionId,
             "rejected",
-            row.receipt_sequence,
-            reason ?? null,
+            { receiptSequence: row.receipt_sequence, lastError: reason ?? null },
             nowIso,
             status,
           );
@@ -1284,8 +1406,12 @@ export interface BotActionOutboxShape {
   ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
   readonly markDispatchedUnknown: (
     actionId: string,
-    options?: { readonly leaseId?: string | undefined } | string,
+    options?: MarkDispatchedUnknownOptions | string,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
+  readonly listByStatus: (
+    status: BotOutboxActionStatus,
+    limit?: number,
+  ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
   readonly reclaimExpiredClaims: (
     nowIso: string,
   ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
@@ -1344,9 +1470,12 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
       }),
       markDispatchedUnknown: Effect.fnUntraced(function* (
         actionId: string,
-        options?: { readonly leaseId?: string | undefined } | string,
+        options?: MarkDispatchedUnknownOptions | string,
       ) {
         return yield* run(markDispatchedUnknown(actionId, options));
+      }),
+      listByStatus: Effect.fnUntraced(function* (status: BotOutboxActionStatus, limit?: number) {
+        return yield* run(listByStatus(status, limit));
       }),
       reclaimExpiredClaims: Effect.fnUntraced(function* (nowIso: string) {
         return yield* run(reclaimExpiredClaims(nowIso));

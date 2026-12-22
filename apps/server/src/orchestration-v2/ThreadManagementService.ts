@@ -73,7 +73,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -188,7 +188,7 @@ export interface ThreadManagementSendInput {
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
-  readonly botControl?: ThreadControlStore.ThreadControlBotOrigin | undefined;
+  readonly botControl?: BotUpstreamHooks.BotOrchestrationControlOrigin | undefined;
 }
 
 export interface ThreadManagementSendResult {
@@ -938,42 +938,9 @@ const make = Effect.gen(function* () {
     );
   };
 
-  // Composer sends arrive here rather than sendToThread, so they must pass the same thread
-  // control gate: a user send takes over a bot-managed thread and quarantines its queued work.
-  // Internal server dispatches (agent/system) pass through and let the Orchestrator's queued-run
-  // guard decide whether they may start.
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
-    const raw = rawDispatch(command);
-    if (command.type !== "message.dispatch" || command.createdBy !== "user") return raw;
-    return Effect.gen(function* () {
-      const controlGuard = Option.getOrUndefined(
-        yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
-      );
-      if (controlGuard === undefined) return yield* raw;
-      return yield* controlGuard
-        .gateSend(
-          {
-            threadId: command.threadId,
-            commandId: command.commandId,
-            createdBy: command.createdBy,
-            messageId: command.messageId,
-            queued: command.dispatchMode.type === "queue_after_active",
-          },
-          raw,
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            ThreadControlStore.isThreadControlError(cause)
-              ? new Orchestrator.OrchestratorCommandRejectedError({
-                  commandId: command.commandId,
-                  commandType: "message.dispatch",
-                  cause: cause.message,
-                })
-              : cause,
-          ),
-        );
-    });
-  };
+  // Composer sends and sends both reach the Orchestrator's serial dispatch lock, where bot control
+  // decides who may start work. Nothing here holds a lock the Orchestrator would need itself.
+  const dispatch: ThreadManagementServiceShape["dispatch"] = rawDispatch;
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -1111,9 +1078,6 @@ const make = Effect.gen(function* () {
         );
     }
 
-    const controlGuard = Option.getOrUndefined(
-      yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
-    );
     const dispatchEffect = rawDispatch({
       type: "message.dispatch",
       commandId: input.commandId,
@@ -1133,29 +1097,15 @@ const make = Effect.gen(function* () {
       createdBy: input.createdBy,
       creationSource: input.creationSource,
     });
-    const dispatched = yield* controlGuard === undefined
-      ? dispatchEffect
-      : controlGuard
-          .gateSend(
-            {
-              threadId: input.threadId,
-              commandId: input.commandId,
-              createdBy: input.createdBy,
-              messageId: input.messageId,
-              botControl: input.botControl,
-            },
+    // The origin rides the Effect context into the Orchestrator's own thread lock, so a bot send
+    // is verified and guarded there instead of under an outer lock taken before dispatch.
+    const dispatched =
+      input.botControl === undefined
+        ? yield* dispatchEffect
+        : yield* Effect.provideService(
             dispatchEffect,
-          )
-          .pipe(
-            Effect.mapError((cause) =>
-              ThreadControlStore.isThreadControlError(cause)
-                ? new Orchestrator.OrchestratorCommandRejectedError({
-                    commandId: input.commandId,
-                    commandType: "message.dispatch",
-                    cause: cause.message,
-                  })
-                : cause,
-            ),
+            BotUpstreamHooks.CurrentBotControlOrigin,
+            input.botControl,
           );
     const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
       messageIds: [input.messageId],

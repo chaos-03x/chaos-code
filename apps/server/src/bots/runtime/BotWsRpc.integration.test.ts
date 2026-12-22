@@ -50,6 +50,8 @@ import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
@@ -1148,32 +1150,51 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   const currentEnvironmentId = options.environmentId ?? environmentId;
   const sendCalls = options.sendCalls ?? [];
   const timelinePosition = options.timelinePosition ?? 7;
-  const threadManagement = {
-    getTimelinePage: () =>
-      Effect.succeed({
-        items: timelinePosition > 0 ? [{ position: timelinePosition }] : [],
-        totalItems: timelinePosition > 0 ? 1 : 0,
-        hasMore: false,
-        hasEarlier: false,
-      }),
-    getThreadShell: (threadId: ThreadId) =>
-      Effect.succeed({ id: threadId, projectId: ProjectId.make("project:bots-ws-test") }),
-    sendToThread: (input: unknown) =>
-      Effect.sync(() => {
-        sendCalls.push(input as Record<string, unknown>);
-        return {
-          dispatch: {},
-          message: { id: "message:bots-ws-test" },
-          run: { id: "run:bots-ws-test" },
-          turnItem: null,
-          delivery: "started",
-        };
-      }),
-  } as unknown as ThreadManagementService.ThreadManagementService["Service"];
-  const threadManagementLayer = Layer.succeed(
-    ThreadManagementService.ThreadManagementService,
-    threadManagement,
+  // The "target" here is a controlled adapter, but its acceptance is a real receipt in the real
+  // T3 command receipt store, so the drainer reconciles against persisted evidence rather than a
+  // fabricated success.
+  const layerReceipts = CommandReceiptStore.layer.pipe(
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.orDie,
   );
+  const threadManagementLayer = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.gen(function* () {
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const threadManagement = {
+        getTimelinePage: () =>
+          Effect.succeed({
+            items: timelinePosition > 0 ? [{ position: timelinePosition }] : [],
+            totalItems: timelinePosition > 0 ? 1 : 0,
+            hasMore: false,
+            hasEarlier: false,
+          }),
+        getThreadShell: (threadId: ThreadId) =>
+          Effect.succeed({ id: threadId, projectId: ProjectId.make("project:bots-ws-test") }),
+        sendToThread: (input: { readonly commandId: string; readonly threadId: ThreadId }) =>
+          Effect.gen(function* () {
+            sendCalls.push(input as unknown as Record<string, unknown>);
+            yield* receipts.insertIfAbsent({
+              commandId: input.commandId as never,
+              threadId: input.threadId,
+              commandType: "message.dispatch",
+              acceptedAt: yield* DateTime.now,
+              resultSequence: sendCalls.length,
+              status: "accepted",
+              error: null,
+            });
+            return {
+              dispatch: {},
+              message: { id: "message:bots-ws-test" },
+              run: { id: "run:bots-ws-test" },
+              turnItem: null,
+              delivery: "started",
+            };
+          }),
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+      return ThreadManagementService.ThreadManagementService.of(threadManagement);
+    }),
+  ).pipe(Layer.provide(layerReceipts));
   const serverEnvironmentLayer = Layer.succeed(
     ServerEnvironment.ServerEnvironment,
     ServerEnvironment.ServerEnvironment.of({
@@ -1226,6 +1247,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
         );
   return Layer.mergeAll(
     automationLayer,
+    layerReceipts,
     serverEnvironmentLayer,
     serverEnvironmentIdentityLayer,
     threadManagementLayer,
@@ -1505,8 +1527,12 @@ it.effect("auto-registers local coordinators on bot creation and background tick
         );
         const firstTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         assert.isAtLeast(firstTick.actionsCompleted, 1);
-        const drained = yield* outbox.get(actionId);
-        assert.equal(Option.getOrUndefined(drained)?.status, "completed");
+        const drained = Option.getOrThrow(yield* outbox.get(actionId));
+        // Real target receipt evidence, not a synthesized completion.
+        assert.equal(drained.status, "accepted");
+        assert.equal(drained.commandId, `command:bot:outbox:${actionId}`);
+        assert.isAtLeast(drained.receiptSequence ?? 0, 1);
+        assert.equal(drained.runId, "run:bots-ws-test");
 
         const bots = yield* BotService.BotService;
         const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
@@ -1532,8 +1558,9 @@ it.effect("auto-registers local coordinators on bot creation and background tick
         assert.equal(Option.getOrUndefined(legacyState)?.activeMachineId, String(environmentId));
         assert.equal(Option.getOrUndefined(legacyState)?.activeEpoch, 1);
         assert.isAtLeast(secondTick.actionsCompleted, 1);
-        const legacyDrained = yield* outbox.get(legacyActionId);
-        assert.equal(Option.getOrUndefined(legacyDrained)?.status, "completed");
+        const legacyDrained = Option.getOrThrow(yield* outbox.get(legacyActionId));
+        assert.equal(legacyDrained.status, "accepted");
+        assert.equal(legacyDrained.commandId, `command:bot:outbox:${legacyActionId}`);
       }),
     { wiredAutomation: false },
   ),
@@ -1692,8 +1719,10 @@ it.effect("drains pending outbox actions and completes a committed coordinator s
         assert.equal(Option.getOrUndefined(after)?.status, "active");
         assert.equal(Option.getOrUndefined(after)?.activeEpoch, 2);
         assert.isNull(Option.getOrUndefined(after)?.pendingSwitchId ?? null);
-        const drained = yield* outbox.get(actionId);
-        assert.equal(Option.getOrUndefined(drained)?.status, "completed");
+        const drained = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(drained.status, "accepted");
+        assert.equal(drained.commandId, `command:bot:outbox:${actionId}`);
+        assert.isAtLeast(drained.receiptSequence ?? 0, 1);
       }),
     { wiredAutomation: false },
   ),

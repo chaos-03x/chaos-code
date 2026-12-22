@@ -34,6 +34,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -41,6 +42,7 @@ import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotExecutionService from "../execution/BotExecutionService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -1178,6 +1180,7 @@ const disabledThreadControlStore = (() => {
     transferToBot: fail,
     releaseToUser: fail,
     registerBotQueuedCommand: fail,
+    gateDispatch: fail,
     verifyDispatchAllowed: fail,
     getQueuedCommandGuard: fail,
     listQueuedCommandGuards: fail,
@@ -1374,17 +1377,29 @@ const layerDisabledRuntime = (): Layer.Layer<
   );
 };
 
-const passThroughThreadControlGuard: ThreadControlStore.ThreadControlGuardShape = {
-  gateSend: (_input, dispatch) => dispatch,
-  canStartQueuedRun: () => Effect.succeed(true),
+const botControlRejectionCode = (
+  cause: ThreadControlStore.ThreadControlError,
+): BotUpstreamHooks.BotOrchestrationControlRejectionCode => {
+  if (cause._tag === "ThreadControlStorageError") return "control_unavailable";
+  switch (cause._tag) {
+    case "ThreadControlDispatchRejectedError": {
+      const reason = cause.reason.toLowerCase();
+      if (reason.includes("quarantined")) return "quarantined";
+      if (reason.includes("stale") || reason.includes("version")) return "stale_control";
+      if (reason.includes("bot_managed")) return "thread_not_bot_managed";
+      return "missing_bot_control";
+    }
+    default:
+      return "thread_not_bot_managed";
+  }
 };
 
 /**
- * The live guard reads the shared Bot store; the disabled runtime never touches a store,
- * so ordinary T3 threads keep dispatching with no control lookup at all.
+ * The live hook reads the shared Bot store; the disabled runtime serves the no-op hook, so
+ * ordinary T3 threads keep dispatching with no control lookup at all.
  */
-export const layerThreadControlGuard: Layer.Layer<
-  ThreadControlStore.ThreadControlGuard,
+export const layerBotOrchestrationControlHook: Layer.Layer<
+  BotUpstreamHooks.BotOrchestrationControlHook,
   never,
   | BotPersistence.BotDatabase
   | ThreadControlStore.ThreadControlStore
@@ -1392,19 +1407,59 @@ export const layerThreadControlGuard: Layer.Layer<
 > = Layer.unwrap(
   Effect.gen(function* () {
     const database = yield* BotPersistence.BotDatabase;
-    if (!database.enabled) {
-      return Layer.succeed(
-        ThreadControlStore.ThreadControlGuard,
-        ThreadControlStore.ThreadControlGuard.of(passThroughThreadControlGuard),
-      );
-    }
+    if (!database.enabled) return BotUpstreamHooks.layerBotOrchestrationControlHookNoop;
     return Layer.effect(
-      ThreadControlStore.ThreadControlGuard,
+      BotUpstreamHooks.BotOrchestrationControlHook,
       Effect.gen(function* () {
         const store = yield* ThreadControlStore.ThreadControlStore;
         const environment = yield* ServerEnvironment.ServerEnvironment;
         const environmentId = yield* environment.getEnvironmentId;
-        return yield* ThreadControlStore.makeThreadControlGuard({ store, environmentId });
+        const rejected = (
+          threadId: ThreadId,
+          commandId: string,
+          cause: ThreadControlStore.ThreadControlError,
+        ) =>
+          new BotUpstreamHooks.BotOrchestrationControlRejectedError({
+            threadId: String(threadId),
+            commandId: String(commandId),
+            reason: cause.message,
+            code: botControlRejectionCode(cause),
+          });
+        return BotUpstreamHooks.BotOrchestrationControlHook.of({
+          beforeDispatchInsideLock: Effect.fn(
+            "BotOrchestrationControlHook.beforeDispatchInsideLock",
+          )((input) =>
+            store
+              .gateDispatch({
+                environmentId,
+                threadId: input.threadId,
+                commandId: input.commandId,
+                createdBy: input.createdBy ?? "system",
+                messageId: input.messageId ?? MessageId.make(String(input.commandId)),
+                ...(input.botControl === undefined ? {} : { botControl: input.botControl }),
+              })
+              .pipe(Effect.mapError((cause) => rejected(input.threadId, input.commandId, cause))),
+          ),
+          canStartQueuedRun: Effect.fn("BotOrchestrationControlHook.canStartQueuedRun")((input) =>
+            store
+              .canStartQueuedRun({
+                environmentId,
+                threadId: input.threadId,
+                runId: input.runId,
+                messageId: input.messageId,
+                createdBy: input.createdBy ?? "system",
+              })
+              .pipe(
+                Effect.mapError((cause) =>
+                  rejected(input.threadId, String(input.messageId), cause),
+                ),
+              ),
+          ),
+          onDispatchRejected: Effect.fn("BotOrchestrationControlHook.onDispatchRejected")(
+            (input) =>
+              store.cancelQueuedCommandGuard?.(input.commandId).pipe(Effect.ignore) ?? Effect.void,
+          ),
+        });
       }),
     );
   }),
@@ -1490,17 +1545,8 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
   const threadManagement = Option.getOrUndefined(threadManagementOpt);
 
   let switchesCompleted = 0;
-  let actionsCompleted = 0;
-  let actionsRejected = 0;
 
   const nowIso = DateTime.formatIso(yield* DateTime.now);
-  yield* outbox.reclaimExpiredClaims(nowIso).pipe(
-    Effect.catch((cause) =>
-      Effect.logWarning("Bot background driver could not reclaim expired outbox claims", {
-        cause,
-      }).pipe(Effect.as([] as ReadonlyArray<BotActionOutbox.BotOutboxAction>)),
-    ),
-  );
 
   const missingCoordinatorRows = yield* database
     .transaction(
@@ -1611,38 +1657,15 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
     }
   }
 
-  const finishAcceptedAction = Effect.fn("BotRuntimeLayer.finishAcceptedAction")(function* (
+  // A bot send must carry the exact control it was created under. Resolving the chat and thread
+  // stays here; BotExecutionService owns the outbox state machine and target receipt lookup.
+  const resolveOutboxTarget = Effect.fn("BotRuntimeLayer.resolveOutboxTarget")(function* (
     action: BotActionOutbox.BotOutboxAction,
-  ) {
-    yield* outbox.reconcileWithTargetReceipt(action.actionId, currentEnvironmentId, () =>
-      Effect.succeed({
-        state: "found" as const,
-        receipt: {
-          commandId: action.actionId,
-          commandType: action.commandType,
-          targetThreadId: (action.targetThreadId ?? null) as unknown as string,
-          receiptSequence: 1,
-          status: "accepted" as const,
-        },
-      }),
-    );
-    yield* outbox.complete(action.actionId);
-    actionsCompleted += 1;
-  });
-
-  const rejectAction = (action: BotActionOutbox.BotOutboxAction, reason: string) =>
-    outbox.reject(action.actionId, reason, { leaseId: action.leaseId }).pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          actionsRejected += 1;
-        }),
-      ),
-      Effect.asVoid,
-    );
-
-  const dispatchClaimedAction = Effect.fn("BotRuntimeLayer.dispatchClaimedAction")(function* (
-    action: BotActionOutbox.BotOutboxAction,
-  ) {
+  ): Effect.fn.Return<BotExecutionService.BotExecutionTarget> {
+    const chats = () =>
+      repository
+        .listChats(action.botId)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
     const payload = parsePayloadObject(action.payloadJson) ?? {};
     if (action.commandType === "handoff.notify") {
       const notification = handoffNotificationText(payload);
@@ -1656,165 +1679,115 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
             ? payload.notification.chatId
             : null;
       if (notification === null || chatId === null) {
-        yield* rejectAction(action, "Handoff notification payload is missing its chat or id.");
-        return;
+        return {
+          kind: "rejected",
+          reason: "Handoff notification payload is missing its chat or id.",
+        };
       }
-      if (threadManagement === undefined) {
-        yield* rejectAction(action, "No thread service is available to deliver the handoff.");
-        return;
-      }
-      const chats = yield* repository
-        .listChats(action.botId)
-        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
-      const chat = chats.find((candidate) => candidate.chatId === chatId);
+      const chat = (yield* chats()).find((candidate) => candidate.chatId === chatId);
       if (chat === undefined) {
-        yield* rejectAction(action, `Handoff chat ${chatId} no longer exists.`);
-        return;
+        return { kind: "rejected", reason: `Handoff chat ${chatId} no longer exists.` };
       }
       const bound = yield* resolveBoundBotThread(database, action.botId, chat);
       if (Option.isNone(bound)) {
-        yield* rejectAction(action, `Chat ${chatId} has no bound T3 thread yet.`);
-        return;
+        return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
       }
-      yield* outbox.markDispatchedUnknown(action.actionId, {
-        leaseId: action.leaseId ?? undefined,
-      });
-      const sent = yield* sendBotThreadTurn(
-        { threadManagement, threadControl },
-        {
-          environmentId: currentEnvironmentId,
-          botId: action.botId,
-          threadId: bound.value.threadId,
-          text: notification,
-          commandId: `outbox:${action.actionId}`,
-          messageId: `outbox-message:${action.actionId}`,
-          mode: "auto",
-          createdBy: "system",
-          expectedControlVersion: action.controlVersion,
-          bindingId: action.bindingId ?? undefined,
-          allowInitialBind: action.controlVersion === null && action.bindingId === null,
-        },
-      ).pipe(Effect.exit);
-      if (Exit.isFailure(sent)) {
-        yield* rejectAction(action, `Handoff notification could not be sent: ${sent.cause}`);
-        return;
-      }
-      yield* finishAcceptedAction(action);
-      return;
+      return { kind: "target", threadId: bound.value.threadId, text: notification };
     }
-
-    const text =
-      typeof payload.text === "string" && payload.text.trim().length > 0
-        ? payload.text.trim()
-        : typeof payload.message === "string" && payload.message.trim().length > 0
-          ? payload.message.trim()
-          : typeof payload.prompt === "string" && payload.prompt.trim().length > 0
-            ? payload.prompt.trim()
-            : null;
+    const text = BotExecutionService.outboxTextOf(action);
     if (text === null) {
-      yield* rejectAction(action, `No local handler for outbox command ${action.commandType}.`);
-      return;
+      return {
+        kind: "rejected",
+        reason: `No local handler for outbox command ${action.commandType}.`,
+      };
     }
-    if (threadManagement === undefined) {
-      yield* rejectAction(action, "No thread service is available to dispatch the action.");
-      return;
+    if (action.targetThreadId !== null) {
+      return { kind: "target", threadId: action.targetThreadId, text };
     }
-    let threadId = action.targetThreadId;
-    if (threadId === null) {
-      const chats = yield* repository
-        .listChats(action.botId)
-        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
-      const home = chats.find(
-        (candidate) => candidate.kind === "home" && candidate.status === "open",
-      );
-      const bound =
-        home === undefined
-          ? Option.none<BoundBotThread>()
-          : yield* resolveBoundBotThread(database, action.botId, home);
-      if (Option.isNone(bound)) {
-        yield* rejectAction(action, "Action has no target thread and the bot has no bound chat.");
-        return;
-      }
-      threadId = bound.value.threadId;
+    const home = (yield* chats()).find(
+      (candidate) => candidate.kind === "home" && candidate.status === "open",
+    );
+    const bound =
+      home === undefined
+        ? Option.none<BoundBotThread>()
+        : yield* resolveBoundBotThread(database, action.botId, home);
+    if (Option.isNone(bound)) {
+      return {
+        kind: "rejected",
+        reason: "Action has no target thread and the bot has no bound chat.",
+      };
     }
-    yield* outbox.markDispatchedUnknown(action.actionId, {
-      leaseId: action.leaseId ?? undefined,
-    });
-    const sent = yield* sendBotThreadTurn(
-      { threadManagement, threadControl },
-      {
-        environmentId: currentEnvironmentId,
-        botId: action.botId,
-        threadId,
-        text,
-        commandId: `outbox:${action.actionId}`,
-        messageId: `outbox-message:${action.actionId}`,
-        mode: "auto",
-        createdBy: "system",
-        expectedControlVersion: action.controlVersion,
-        bindingId: action.bindingId ?? undefined,
-        allowInitialBind: action.controlVersion === null && action.bindingId === null,
-      },
-    ).pipe(Effect.exit);
-    if (Exit.isFailure(sent)) {
-      yield* rejectAction(action, `Outbox action could not be dispatched: ${sent.cause}`);
-      return;
-    }
-    yield* finishAcceptedAction(action);
+    return { kind: "target", threadId: bound.value.threadId, text };
   });
-  const runClaimedAction = (action: BotActionOutbox.BotOutboxAction) =>
-    dispatchClaimedAction(action).pipe(
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.void
-          : Effect.logWarning("Bot background driver could not dispatch an outbox action", {
-              actionId: action.actionId,
-              cause,
-            }),
-      ),
-    );
 
-  const activeRows = yield* database
-    .transaction(
-      Effect.flatMap(
-        SqlClient.SqlClient,
-        (sql) =>
-          sql<ActiveCoordinatorRow>`
-          SELECT bot_id, active_epoch
-          FROM bot_coordinator_state
-          WHERE active_machine_id = ${currentEnvironmentId}
-            AND status = 'active'
-          ORDER BY bot_id ASC
-        `,
-      ),
-    )
-    .pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Bot background driver could not read active coordinators", {
-          cause,
-        }).pipe(Effect.as([] as ReadonlyArray<ActiveCoordinatorRow>)),
-      ),
-    );
-  for (const row of activeRows) {
-    const bot = yield* repository.getBot(row.bot_id).pipe(Effect.orElseSucceed(() => null));
-    if (bot === null || bot.status !== "active") continue;
-    const claimed = yield* outbox
-      .claimPending(
-        { botId: row.bot_id, targetEnvironmentId: currentEnvironmentId },
-        bot.activeEpoch,
-      )
-      .pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Bot background driver could not claim outbox actions", {
-            botId: row.bot_id,
-            cause,
-          }).pipe(Effect.as([] as ReadonlyArray<BotActionOutbox.BotOutboxAction>)),
+  const listActiveBots = Effect.fn("BotRuntimeLayer.listActiveBots")(function* () {
+    const rows = yield* database
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<ActiveCoordinatorRow>`
+              SELECT bot_id, active_epoch
+              FROM bot_coordinator_state
+              WHERE active_machine_id = ${currentEnvironmentId}
+                AND status = 'active'
+              ORDER BY bot_id ASC
+            `,
         ),
-      );
-    for (const action of claimed) {
-      yield* runClaimedAction(action);
+      )
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ActiveCoordinatorRow>));
+    const bots: Array<BotExecutionService.BotExecutionActiveBot> = [];
+    for (const row of rows) {
+      const bot = yield* repository.getBot(row.bot_id).pipe(Effect.orElseSucceed(() => null));
+      if (bot === null || bot.status !== "active") continue;
+      bots.push({ botId: row.bot_id, activeEpoch: bot.activeEpoch });
     }
-  }
+    return bots;
+  });
+
+  const drained =
+    threadManagement === undefined
+      ? { reclaimed: 0, reconciled: 0, frozen: 0, completed: 0, rejected: 0 }
+      : yield* BotExecutionService.makeBotExecutionService({
+          environmentId: currentEnvironmentId,
+          outbox,
+          receipts: Option.getOrUndefined(
+            yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+          ),
+          readControl: (threadId) =>
+            threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),
+          listActiveBots,
+          resolveTarget: resolveOutboxTarget,
+          dispatch: Effect.fn("BotRuntimeLayer.dispatchOutboxAction")(function* (input) {
+            const threadId = ThreadId.make(input.targetThreadId);
+            const dispatchError = (reason: string) =>
+              new BotExecutionService.BotExecutionDispatchError({ reason });
+            const shell = yield* threadManagement
+              .getThreadShell(threadId)
+              .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+            if (shell === null) {
+              return yield* dispatchError(`Thread ${input.targetThreadId} was not found.`);
+            }
+            const sent = yield* threadManagement
+              .sendToThread({
+                projectId: shell.projectId,
+                threadId,
+                commandId: CommandId.make(input.commandId),
+                messageId: MessageId.make(`outbox-message:${input.action.actionId}`),
+                text: input.text,
+                attachments: [],
+                mode: "auto",
+                createdBy: "system",
+                creationSource: "server",
+                ...(input.botControl === undefined ? {} : { botControl: input.botControl }),
+              })
+              .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+            return { runId: String(sent.run.id) };
+          }),
+        }).drainLocalOutbox(nowIso);
+
+  const actionsCompleted = drained.completed;
+  const actionsRejected = drained.rejected;
 
   return { switchesCompleted, actionsCompleted, actionsRejected };
 });

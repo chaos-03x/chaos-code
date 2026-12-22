@@ -1,4 +1,6 @@
 import type {
+  CommandId,
+  MessageId,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -8,6 +10,9 @@ import type {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+import type { ThreadControlBotOrigin } from "../control/ThreadControlStore.ts";
 
 /**
  * Narrow optional seams the upstream orchestration graph reads for Bot threads.
@@ -55,6 +60,95 @@ export class BotMcpIdentityHook extends Context.Service<
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotMcpIdentityHook") {}
 
+export const BOT_ORCHESTRATION_CONTROL_REJECTION_CODES = [
+  "thread_not_bot_managed",
+  "stale_control",
+  "quarantined",
+  "missing_bot_control",
+  "control_unavailable",
+] as const;
+export type BotOrchestrationControlRejectionCode =
+  (typeof BOT_ORCHESTRATION_CONTROL_REJECTION_CODES)[number];
+
+export class BotOrchestrationControlRejectedError extends Schema.TaggedError<BotOrchestrationControlRejectedError>()(
+  "BotOrchestrationControlRejectedError",
+  {
+    threadId: Schema.String,
+    commandId: Schema.String,
+    reason: Schema.String,
+    code: Schema.Literals(BOT_ORCHESTRATION_CONTROL_REJECTION_CODES),
+  },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} rejected bot control for ${this.commandId}: ${this.reason}`;
+  }
+}
+
+export const isBotOrchestrationControlRejectedError = Schema.is(
+  BotOrchestrationControlRejectedError,
+);
+
+/** The exact control a bot send was created under; upstream never builds or edits one. */
+export type BotOrchestrationControlOrigin = ThreadControlBotOrigin;
+
+/**
+ * The bot control origin a send carries into the Orchestrator's serial dispatch lock. Supplying it
+ * as a context reference keeps the upstream `message.dispatch` contract free of bot metadata.
+ */
+export const CurrentBotControlOrigin = Context.Reference<ThreadControlBotOrigin | undefined>(
+  "t3/bots/CurrentBotControlOrigin",
+  { defaultValue: () => undefined },
+);
+
+export interface BotOrchestrationDispatchInput {
+  readonly commandType: string;
+  readonly threadId: ThreadId;
+  readonly commandId: CommandId;
+  readonly messageId?: MessageId | undefined;
+  readonly createdBy?: "user" | "agent" | "system" | undefined;
+  readonly botControl?: ThreadControlBotOrigin | undefined;
+}
+
+export interface BotOrchestrationQueuedRunInput {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly messageId: MessageId;
+  readonly createdBy?: "user" | "agent" | "system" | undefined;
+}
+
+/**
+ * The target environment decides who may start work, inside T3's own thread lock. Upstream only
+ * calls these seams; every bot table stays behind the Bot module's own services.
+ */
+export class BotOrchestrationControlHook extends Context.Service<
+  BotOrchestrationControlHook,
+  {
+    /**
+     * Runs inside the target thread's dispatch lock, after its command receipt replay and before
+     * any queued run starts. A user send takes over a bot-managed work thread here; a bot send is
+     * verified and its queued-command guard registered before the native send.
+     */
+    readonly beforeDispatchInsideLock: (
+      input: BotOrchestrationDispatchInput,
+    ) => Effect.Effect<void, BotOrchestrationControlRejectedError>;
+    /**
+     * Re-checked before a queued run starts, is started manually, or is promoted to Steer, so a
+     * command a takeover quarantined can never start through a later queue path.
+     */
+    readonly canStartQueuedRun: (
+      input: BotOrchestrationQueuedRunInput,
+    ) => Effect.Effect<boolean, BotOrchestrationControlRejectedError>;
+    /**
+     * A send the Orchestrator refused before commit never reached the target, so its queued
+     * command guard is dropped again. A guard a takeover already quarantined stays on record.
+     */
+    readonly onDispatchRejected: (input: {
+      readonly threadId: ThreadId;
+      readonly commandId: CommandId;
+    }) => Effect.Effect<void>;
+  }
+>()("t3/bots/runtime/BotUpstreamHooks/BotOrchestrationControlHook") {}
+
 export const layerBotTurnContextHookNoop: Layer.Layer<BotTurnContextHook> = Layer.succeed(
   BotTurnContextHook,
   BotTurnContextHook.of({
@@ -77,5 +171,38 @@ export const layerBotMcpIdentityHookNoop: Layer.Layer<BotMcpIdentityHook> = Laye
   }),
 );
 
-export const layerBotUpstreamHooksNoop: Layer.Layer<BotTurnContextHook | BotMcpIdentityHook> =
-  Layer.mergeAll(layerBotTurnContextHookNoop, layerBotMcpIdentityHookNoop);
+export const layerBotOrchestrationControlHookNoop: Layer.Layer<BotOrchestrationControlHook> =
+  Layer.succeed(
+    BotOrchestrationControlHook,
+    BotOrchestrationControlHook.of({
+      beforeDispatchInsideLock: Effect.fn("BotOrchestrationControlHook.beforeDispatchInsideLock")(
+        (input): Effect.Effect<void, BotOrchestrationControlRejectedError> =>
+          // Without a bot control store an identified bot send can never be verified, so it is
+          // refused instead of degrading into an ordinary send. Ordinary sends pass untouched.
+          input.botControl === undefined
+            ? Effect.void
+            : Effect.fail(
+                new BotOrchestrationControlRejectedError({
+                  threadId: String(input.threadId),
+                  commandId: String(input.commandId),
+                  reason: "Bot control is unavailable on this server.",
+                  code: "control_unavailable",
+                }),
+              ),
+      ),
+      canStartQueuedRun: Effect.fn("BotOrchestrationControlHook.canStartQueuedRun")(() =>
+        Effect.succeed(true),
+      ),
+      onDispatchRejected: Effect.fn("BotOrchestrationControlHook.onDispatchRejected")(
+        () => Effect.void,
+      ),
+    }),
+  );
+
+export const layerBotUpstreamHooksNoop: Layer.Layer<
+  BotTurnContextHook | BotMcpIdentityHook | BotOrchestrationControlHook
+> = Layer.mergeAll(
+  layerBotTurnContextHookNoop,
+  layerBotMcpIdentityHookNoop,
+  layerBotOrchestrationControlHookNoop,
+);

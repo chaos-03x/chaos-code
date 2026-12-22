@@ -216,7 +216,7 @@ import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import {
   DispatchModeLimit,
   exceededDispatchModeLimit,
@@ -424,13 +424,14 @@ export class OrchestratorSteerBlockedByQuestionError extends Schema.TaggedError<
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
-/** The thread-control failure under a dispatch error, when a queued start could not read control. */
-function threadControlStorageCause(
-  error: unknown,
-): ThreadControlStore.ThreadControlError | undefined {
-  if (ThreadControlStore.isThreadControlError(error)) return error;
-  if (!isOrchestratorDispatchError(error)) return undefined;
-  return ThreadControlStore.isThreadControlError(error.cause) ? error.cause : undefined;
+/** A bot control read that failed, under however many dispatch errors wrapped it. */
+function botControlUnavailableCause(error: unknown): boolean {
+  let current = error;
+  while (isOrchestratorDispatchError(current)) current = current.cause;
+  return (
+    BotUpstreamHooks.isBotOrchestrationControlRejectedError(current) &&
+    current.code === "control_unavailable"
+  );
 }
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
@@ -1992,6 +1993,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.map((policy) => policy.cwd));
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  // Bot control is an optional seam: an ordinary install runs the no-op layer, so every call
+  // site keeps working with no bot database in its dependency graph.
+  const botOrchestrationControl = Effect.serviceOption(
+    BotUpstreamHooks.BotOrchestrationControlHook,
+  ).pipe(Effect.map(Option.getOrUndefined));
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
   // another steer under the thread lock can give this attempt something to deliver.
   const checkedSteers = new Map<
@@ -3152,12 +3158,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Queued run ${queuedRun.id} is missing projection state.`,
         });
       }
-      const controlGuard = Option.getOrUndefined(
-        yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
-      );
+      const botControl = yield* botOrchestrationControl;
       if (
-        controlGuard !== undefined &&
-        !(yield* controlGuard
+        botControl !== undefined &&
+        !(yield* botControl
           .canStartQueuedRun({
             threadId,
             runId: queuedRun.id,
@@ -3975,7 +3979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A control read that failed says nothing about the run: keep it queued and unheld, and let
         // the caller retry, instead of failing the user's message on a busy bots.sqlite.
         Effect.catchIf(
-          (cause) => threadControlStorageCause(cause) === undefined,
+          (cause) => !botControlUnavailableCause(cause),
           (cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId),
         ),
       ),
@@ -14200,6 +14204,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${queuedRun.id} is missing message or execution state.`,
       });
     }
+    // A command a takeover quarantined may not reach the running turn through Steer either.
+    const botControl = yield* botOrchestrationControl;
+    if (
+      botControl !== undefined &&
+      !(yield* botControl
+        .canStartQueuedRun({
+          threadId: command.threadId,
+          runId: queuedRun.id,
+          messageId: queuedRun.userMessageId,
+          createdBy: queuedMessage.createdBy,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
+          ),
+        ))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A bot command held by thread control cannot be promoted to Steer.",
+      });
+    }
     if (
       queuedMessage.delegatedCompletion !== undefined ||
       queuedMessage.notification !== undefined
@@ -19504,6 +19536,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // The target environment decides control inside its own serial entry, after the receipt
+    // replay above (a replayed user command never takes over twice) and before any queued work
+    // starts. A user send takes over a bot-managed work thread; a bot send is verified and its
+    // queued-command guard is registered before the native send.
+    if (command.type === "message.dispatch") {
+      const botControl = yield* botOrchestrationControl;
+      if (botControl !== undefined) {
+        const origin = yield* BotUpstreamHooks.CurrentBotControlOrigin;
+        yield* botControl
+          .beforeDispatchInsideLock({
+            commandType: command.type,
+            threadId: command.threadId,
+            commandId: command.commandId,
+            messageId: command.messageId,
+            createdBy: command.createdBy,
+            ...(origin === undefined ? {} : { botControl: origin }),
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorCommandRejectedError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: cause.message,
+                }),
+            ),
+          );
+      }
+    }
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
@@ -19583,6 +19645,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // a follow-up commits, so a failed plan must not consume its command ID.
           if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) {
             return yield* cause;
+          }
+          // The send never reached the target, so its bot queued-command guard is released.
+          if (command.type === "message.dispatch") {
+            const botControl = yield* botOrchestrationControl;
+            if (botControl !== undefined) {
+              yield* botControl
+                .onDispatchRejected({
+                  threadId: command.threadId,
+                  commandId: command.commandId,
+                })
+                .pipe(Effect.ignore);
+            }
           }
           const rejectedAt = yield* DateTime.now;
           const receipt = yield* eventSink

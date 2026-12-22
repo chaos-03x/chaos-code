@@ -1,0 +1,474 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the crash-point test restarts a real worker in a separate process on the same SQLite files.
+import * as NodeChildProcess from "node:child_process";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
+
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as BotExecutionService from "../execution/BotExecutionService.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "../store/BotSchema.ts";
+
+const environmentId = EnvironmentId.make("environment:bot-execution-test");
+const targetThreadId = "thread:execution-target";
+
+class ChildProcessFailure extends Schema.TaggedError<ChildProcessFailure>()("ChildProcessFailure", {
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+interface ExecutionFiles {
+  readonly root: string;
+  readonly botsPath: string;
+  readonly t3Path: string;
+}
+
+const withFiles = <A, E>(
+  use: (files: ExecutionFiles) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectory({ prefix: "t3-bot-execution-" });
+    return yield* use({
+      root,
+      botsPath: path.join(root, "bots.sqlite"),
+      t3Path: path.join(root, "statev2.sqlite"),
+    }).pipe(Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+/** The same one-connection shape the server builds: one SqlClient for the bot database. */
+const botsLayer = (files: ExecutionFiles) => {
+  const sqlClient = NodeSqliteClient.layer({ filename: files.botsPath });
+  const base = Layer.mergeAll(
+    BotPersistence.layerBotDatabaseFromSqlClient({
+      stateDir: files.root,
+      dbPath: files.botsPath,
+      migrations: BotSchema.BOT_FULL_MIGRATIONS,
+    }).pipe(Layer.orDie),
+    BotActionOutbox.layer,
+  ).pipe(Layer.provide(sqlClient));
+  const initialized = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      yield* outbox.initSchema();
+    }),
+  ).pipe(Layer.provideMerge(base));
+  return initialized;
+};
+
+const receiptsLayer = (files: ExecutionFiles) =>
+  CommandReceiptStore.layer.pipe(
+    Layer.provide(SqlitePersistence.layerFromPath(files.t3Path)),
+    Layer.orDie,
+  );
+
+const outboxLayer = (files: ExecutionFiles) =>
+  Layer.mergeAll(botsLayer(files), receiptsLayer(files));
+
+const makeAction = (
+  overrides: Partial<BotActionOutbox.BotOutboxActionInput> = {},
+): BotActionOutbox.BotOutboxActionInput => ({
+  actionId: "action-execution-1",
+  idempotencyKey: "idem-execution-1",
+  targetEnvironmentId: environmentId,
+  targetThreadId,
+  commandType: "thread.send",
+  payload: { text: "Run the queued work" },
+  botId: "bot-1",
+  botEpoch: 1,
+  ...overrides,
+});
+
+interface HarnessOptions {
+  readonly dispatchReceipt?: boolean;
+  readonly receiptSequence?: number;
+  readonly botId?: string;
+  readonly activeEpoch?: number;
+}
+
+const makeHarness = (options: HarnessOptions = {}) =>
+  Effect.gen(function* () {
+    const outbox = yield* BotActionOutbox.BotActionOutbox;
+    const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+    const dispatchCount = yield* Effect.sync(() => {
+      const state = { count: 0 };
+      return state;
+    });
+    const service = BotExecutionService.makeBotExecutionService({
+      environmentId,
+      outbox,
+      receipts,
+      listActiveBots: () =>
+        Effect.succeed([
+          { botId: options.botId ?? "bot-1", activeEpoch: options.activeEpoch ?? 1 },
+        ]),
+      resolveTarget: (action) =>
+        Effect.succeed(
+          action.targetThreadId === null
+            ? { kind: "rejected" as const, reason: "No target thread" }
+            : {
+                kind: "target" as const,
+                threadId: action.targetThreadId,
+                text: "Run the queued work",
+              },
+        ),
+      dispatch: (input) =>
+        Effect.gen(function* () {
+          dispatchCount.count += 1;
+          if (options.dispatchReceipt !== false) {
+            yield* receipts
+              .insertIfAbsent({
+                commandId: CommandId.make(input.commandId),
+                threadId: ThreadId.make(input.targetThreadId),
+                commandType: "message.dispatch",
+                acceptedAt: yield* DateTime.now,
+                resultSequence: options.receiptSequence ?? 7,
+                status: "accepted",
+                error: null,
+              })
+              .pipe(Effect.orDie);
+          }
+          return { runId: "run:dispatched" };
+        }),
+    });
+    return { outbox, receipts, service, dispatchCount };
+  });
+
+const enqueueAndClaim = (leaseDurationMs?: number) =>
+  Effect.gen(function* () {
+    const outbox = yield* BotActionOutbox.BotActionOutbox;
+    const action = makeAction();
+    yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+    const claimed = yield* outbox.claimPending(action.actionId, 1, {
+      leaseId: "lease-worker-1",
+      ...(leaseDurationMs === undefined ? {} : { leaseDurationMs }),
+    });
+    assert.equal(claimed.length, 1);
+    return action;
+  });
+
+it.effect(
+  "crash point 1: an expired claim is reclaimed and dispatched once with a real receipt",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const { outbox, service, dispatchCount } = yield* makeHarness();
+        const action = yield* enqueueAndClaim(0);
+        // Worker 1 dies after claiming, before dispatched_unknown.
+        assert.equal(dispatchCount.count, 0);
+        const now = yield* DateTime.now;
+        const later = DateTime.formatIso(DateTime.add(now, { seconds: 5 }));
+        const result = yield* service.drainLocalOutbox(later);
+        assert.equal(dispatchCount.count, 1);
+        assert.isAtLeast(result.completed, 1);
+        const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+        assert.equal(stored.status, "accepted");
+        assert.equal(stored.commandId, `command:bot:outbox:${action.actionId}`);
+        assert.equal(stored.receiptSequence, 7);
+        assert.equal(stored.runId, "run:dispatched");
+        assert.isNotNull(stored.receiptJson);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect(
+  "crash point 2: a real separate process crashes after T3 accepted, and restart reconciles without resending",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const action = makeAction({ actionId: "action-real-restart", idempotencyKey: "idem-real" });
+        const commandId = `command:bot:outbox:${action.actionId}`;
+        // Worker 1: migrate both databases and claim the action.
+        yield* Effect.gen(function* () {
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+          yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-worker-1" });
+        }).pipe(Effect.provide(outboxLayer(files)));
+
+        // Worker 1 also persisted the T3 accepted receipt. A separate process writes the exact
+        // on-disk state left behind when the process died before updating bots.sqlite.
+        const crashScript = String.raw`
+const { DatabaseSync } = require("node:sqlite");
+const [botsPath, t3Path, actionId, commandId, acceptedAt] = process.argv.slice(1);
+const bots = new DatabaseSync(botsPath);
+bots.exec("PRAGMA busy_timeout = 5000");
+bots
+  .prepare(
+    "UPDATE bot_outbox_actions SET status = 'dispatched_unknown', command_id = ?, target_thread_id = ?, updated_at = ? WHERE action_id = ?",
+  )
+  .run(commandId, "thread:execution-target", acceptedAt, actionId);
+bots.close();
+const t3 = new DatabaseSync(t3Path);
+t3.exec("PRAGMA busy_timeout = 5000");
+t3
+  .prepare(
+    "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error) VALUES (?, 'thread', ?, 'message.dispatch', ?, 9, 'accepted', NULL)",
+  )
+  .run(commandId, "thread:execution-target", acceptedAt);
+t3.close();
+process.stdout.write("crashed-after-target-accepted");
+`;
+        const acceptedAt = "2026-01-01T00:00:00.000Z";
+        const runChild = Effect.tryPromise({
+          try: () =>
+            new Promise<string>((resolve, reject) => {
+              NodeChildProcess.execFile(
+                process.execPath,
+                [
+                  "-e",
+                  crashScript,
+                  files.botsPath,
+                  files.t3Path,
+                  action.actionId,
+                  commandId,
+                  acceptedAt,
+                ],
+                { timeout: 30000, maxBuffer: 1024 * 1024 },
+                (error, stdout, stderr) => {
+                  if (error !== null) {
+                    reject(
+                      new ChildProcessFailure({
+                        detail: `crash worker failed: ${error.message}\nstdout: ${stdout}\nstderr: ${stderr}`,
+                      }),
+                    );
+                    return;
+                  }
+                  resolve(stdout.trim());
+                },
+              );
+            }),
+          catch: (cause) =>
+            new ChildProcessFailure({
+              detail: cause instanceof Error ? cause.message : String(cause),
+            }),
+        });
+        assert.equal(yield* runChild, "crashed-after-target-accepted");
+
+        // Worker 2: fresh connections to the same files. The receipt, not the dispatch call, is
+        // the only evidence that the target accepted the command.
+        yield* Effect.gen(function* () {
+          const { outbox, service, dispatchCount } = yield* makeHarness();
+          const before = Option.getOrThrow(yield* outbox.get(action.actionId));
+          assert.equal(before.status, "dispatched_unknown");
+          const reconciled = yield* service.reconcileUnknownActions();
+          assert.equal(reconciled.reconciled, 1);
+          assert.equal(dispatchCount.count, 0);
+          const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+          assert.equal(stored.status, "accepted");
+          assert.equal(stored.receiptSequence, 9);
+          assert.match(stored.receiptJson ?? "", /"resultSequence":9/);
+          assert.deepEqual(yield* outbox.listByStatus("dispatched_unknown"), []);
+        }).pipe(Effect.provide(outboxLayer(files)));
+      }),
+    ),
+);
+
+it.effect(
+  "crash point 3: an unverifiable dispatch freezes, then a real receipt recheck accepts it",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const action = makeAction({ actionId: "action-frozen", idempotencyKey: "idem-frozen" });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-frozen" });
+        const commandId = `command:bot:outbox:${action.actionId}`;
+        yield* outbox.markDispatchedUnknown(action.actionId, {
+          leaseId: "lease-frozen",
+          commandId,
+          targetThreadId,
+        });
+
+        // The target's receipt store has not recorded the command: never bounce to pending.
+        const noReceipt = yield* makeHarness();
+        const reconciled = yield* noReceipt.service.reconcileUnknownActions();
+        assert.equal(reconciled.frozen, 1);
+        const frozen = Option.getOrThrow(yield* outbox.get(action.actionId));
+        assert.equal(frozen.status, "frozen_unknown");
+        assert.match(frozen.lastError ?? "", /no receipt/);
+
+        // Once the target's real receipt appears, the operator recheck resolves it.
+        yield* receipts.insertIfAbsent({
+          commandId: CommandId.make(commandId),
+          threadId: ThreadId.make(targetThreadId),
+          commandType: "message.dispatch",
+          acceptedAt: yield* DateTime.now,
+          resultSequence: 12,
+          status: "accepted",
+          error: null,
+        });
+        const rechecked = Option.getOrThrow(
+          yield* noReceipt.service.recheckFrozenAction(action.actionId),
+        );
+        assert.equal(rechecked.status, "accepted");
+        assert.equal(rechecked.receiptSequence, 12);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect("crash point 3b: a remote target with no receipt adapter is frozen, never accepted", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const action = makeAction({
+        actionId: "action-remote",
+        idempotencyKey: "idem-remote",
+        targetEnvironmentId: "environment:remote",
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-remote" });
+      yield* outbox.markDispatchedUnknown(action.actionId, {
+        leaseId: "lease-remote",
+        commandId: `command:bot:outbox:${action.actionId}`,
+        targetThreadId,
+      });
+      const harness = yield* makeHarness();
+      assert.equal(harness.dispatchCount.count, 0);
+      const lookup = yield* harness.service.lookupTargetReceipt(
+        "environment:remote",
+        `command:bot:outbox:${action.actionId}`,
+      );
+      assert.equal(lookup.kind, "unreachable");
+      const reconciled = yield* harness.service.reconcileUnknownActions();
+      assert.equal(reconciled.frozen, 1);
+      const frozen = Option.getOrThrow(yield* outbox.get(action.actionId));
+      assert.equal(frozen.status, "frozen_unknown");
+      assert.match(frozen.lastError ?? "", /unreachable/);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);
+
+it.effect(
+  "crash point 4: a legacy unknown dispatch without a command id freezes with an inspection message",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const action = makeAction({
+          actionId: "action-legacy-unknown",
+          idempotencyKey: "idem-legacy-unknown",
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-legacy" });
+        // The deployed code marked the row unknown without recording a target command id.
+        yield* outbox.markDispatchedUnknown(action.actionId, { leaseId: "lease-legacy" });
+        const harness = yield* makeHarness();
+        const reconciled = yield* harness.service.reconcileUnknownActions();
+        assert.equal(reconciled.frozen, 1);
+        const frozen = Option.getOrThrow(yield* outbox.get(action.actionId));
+        assert.equal(frozen.status, "frozen_unknown");
+        assert.match(frozen.lastError ?? "", /Legacy unknown dispatch lacks command receipt/);
+        // Without a command id there is nothing a recheck could ever prove.
+        const rechecked = Option.getOrThrow(
+          yield* harness.service.recheckFrozenAction(action.actionId),
+        );
+        assert.equal(rechecked.status, "frozen_unknown");
+        assert.isNull(rechecked.commandId);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect(
+  "an accepted dispatch records the real receipt sequence and completes a delivery action",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const { outbox, service, dispatchCount } = yield* makeHarness({ receiptSequence: 3 });
+        const action = makeAction({
+          actionId: "action-notify",
+          idempotencyKey: "idem-notify",
+          commandType: "handoff.notify",
+          payload: { text: "Handoff ready" },
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: "lease-notify",
+        });
+        assert.equal(claimed.length, 1);
+        const dispatched = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+        assert.equal(dispatchCount.count, 1);
+        assert.equal(dispatched.status, "completed");
+        assert.equal(dispatched.receiptSequence, 3);
+        assert.equal(dispatched.commandId, `command:bot:outbox:${action.actionId}`);
+        assert.isAtLeast(dispatched.attemptNumber, 1);
+        assert.isDefined(dispatched.leaseId);
+        assert.equal(
+          (yield* Effect.exit(
+            outbox.reject(action.actionId, "late reject", { leaseId: dispatched.leaseId }),
+          ))._tag,
+          "Failure",
+        );
+        assert.equal(dispatched.targetThreadId, targetThreadId);
+        assert.equal(dispatched.targetEnvironmentId, environmentId);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect(
+  "a controlled thread refuses an action that carries no control metadata instead of upgrading it",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        let dispatches = 0;
+        const service = BotExecutionService.makeBotExecutionService({
+          environmentId,
+          outbox,
+          receipts,
+          readControl: () =>
+            Effect.succeed({
+              environmentId,
+              threadId: ThreadId.make(targetThreadId),
+              state: "bot_managed",
+              botId: "bot-1",
+              bindingId: "binding-1",
+              controlVersion: 4,
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            }),
+          listActiveBots: () => Effect.succeed([{ botId: "bot-1", activeEpoch: 1 }]),
+          resolveTarget: () =>
+            Effect.succeed({ kind: "target", threadId: targetThreadId, text: "Do work" }),
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatches += 1;
+              return { runId: "run:should-not-run" };
+            }),
+        });
+        const action = makeAction({
+          actionId: "action-no-control",
+          idempotencyKey: "idem-no-control",
+          controlVersion: null,
+          bindingId: null,
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: "lease-no-control",
+        });
+        const outcome = yield* service.dispatchAction(claimed[0]!);
+        assert.equal(dispatches, 0);
+        assert.equal(Option.isSome(outcome) && outcome.value.status, "rejected");
+        assert.equal(outcome._tag, "Some");
+        if (outcome._tag === "Some") {
+          assert.match(outcome.value.lastError ?? "", /no control metadata/);
+        }
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);

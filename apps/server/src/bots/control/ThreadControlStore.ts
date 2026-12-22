@@ -6,7 +6,6 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -140,11 +139,11 @@ export type ThreadControlActor =
     };
 
 export interface ThreadControlSendGateInput {
+  readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly commandId: CommandId;
   readonly createdBy: OrchestrationV2Actor;
   readonly messageId: MessageId;
-  readonly queued?: boolean | undefined;
   readonly botControl?: ThreadControlBotOrigin | undefined;
 }
 
@@ -192,6 +191,14 @@ export interface ThreadControlStoreShape {
     expectedVersion: number,
     messageId?: MessageId | undefined,
   ) => Effect.Effect<QueuedCommandGuard, ThreadControlError>;
+  /**
+   * The serial-lock gate. Runs inside T3's target thread lock: a user send takes over a
+   * bot-managed work thread, and a bot send is verified with its queued-command guard registered
+   * before the native send. It never holds a lock of its own while a dispatch runs.
+   */
+  readonly gateDispatch: (
+    input: ThreadControlSendGateInput,
+  ) => Effect.Effect<void, ThreadControlError>;
   readonly verifyDispatchAllowed: (
     actor: ThreadControlActor,
     environmentId: EnvironmentId,
@@ -605,6 +612,228 @@ const runTransaction = Effect.fn("ThreadControlStore.runTransaction")(function* 
     );
 });
 
+const loadGuardByCommandOrMessage = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  commandId: CommandId,
+  messageId: MessageId | null,
+) {
+  const rows = yield* sql<QueuedCommandGuardRow>`
+    SELECT environment_id, command_id, thread_id, bot_id, binding_id,
+      expected_control_version, status, message_id
+    FROM bot_queued_command_guards
+    WHERE environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND (command_id = ${commandId} OR (${messageId} IS NOT NULL AND message_id = ${messageId}))
+    LIMIT 1
+  `;
+  return rows[0];
+});
+
+/** Shared by the store method and the serial-lock gate, so both commit the same takeover rows. */
+const takeOverByUserWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+) {
+  const current = yield* loadControl(sql, environmentId, threadId);
+  // A Bot conversation thread (home/side) is never a worker control record; user messages
+  // in the bot chat must pass through without taking over the thread.
+  if (yield* hasCurrentConversationBindingWithSql(sql, environmentId, threadId)) {
+    return current;
+  }
+  if (current.state !== "bot_managed") return current;
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  const updated = yield* sql<ThreadControlRow>`
+    UPDATE bot_thread_control
+    SET state = 'user_taken_over',
+        control_version = control_version + 1,
+        updated_at = ${nowIso}
+    WHERE environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND state = 'bot_managed'
+      AND control_version = ${current.controlVersion}
+    RETURNING environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+  `;
+  const row = updated[0];
+  if (row === undefined) {
+    const latest = yield* loadControl(sql, environmentId, threadId);
+    if (latest.state !== "bot_managed") return latest;
+    return yield* new ThreadControlVersionConflictError({
+      environmentId,
+      threadId,
+      expectedVersion: current.controlVersion,
+      actualVersion: latest.controlVersion,
+    });
+  }
+  yield* sql`
+    UPDATE bot_queued_command_guards
+    SET status = 'quarantined'
+    WHERE environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND status = 'active'
+  `;
+  yield* revokeThreadSessionBindingsWithSql(sql, environmentId, threadId, nowIso);
+  yield* cancelThreadOutboxActionsWithSql(sql, {
+    environmentId,
+    threadId,
+    botId: current.botId,
+    bindingId: current.bindingId,
+    nowIso,
+    reason: "Cancelled due to user takeover",
+  });
+  return rowToControl(row);
+});
+
+const verifyDispatchAllowedWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  actor: ThreadControlActor,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+) {
+  const control = yield* loadControl(sql, environmentId, threadId);
+  let guard: QueuedCommandGuardRow | undefined;
+  if (actor.commandId !== undefined) {
+    const guardRows = yield* sql<QueuedCommandGuardRow>`
+      SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+      FROM bot_queued_command_guards
+      WHERE command_id = ${actor.commandId}
+      LIMIT 1
+    `;
+    guard = guardRows[0];
+    if (guard !== undefined) {
+      if (guard.environment_id !== environmentId || guard.thread_id !== threadId) {
+        return yield* new ThreadControlDispatchRejectedError({
+          threadId,
+          commandId: actor.commandId,
+          reason: "The queued command belongs to another thread.",
+        });
+      }
+      if (guard.status === "quarantined") {
+        return yield* new ThreadControlDispatchRejectedError({
+          threadId,
+          commandId: actor.commandId,
+          reason: "The queued bot command is quarantined.",
+        });
+      }
+      if (guard.status === "dispatched") {
+        return yield* new ThreadControlDispatchRejectedError({
+          threadId,
+          commandId: actor.commandId,
+          reason: "The queued bot command was already dispatched.",
+        });
+      }
+    }
+  }
+  if (actor.kind === "user") return control;
+  if (control.state !== "bot_managed") {
+    return yield* new ThreadControlDispatchRejectedError({
+      threadId,
+      commandId: actor.commandId,
+      reason: `The thread is ${control.state}, not bot_managed.`,
+    });
+  }
+  if (actor.botId === undefined || actor.botId !== control.botId) {
+    return yield* new ThreadControlDispatchRejectedError({
+      threadId,
+      commandId: actor.commandId,
+      reason: "The bot is not the thread's current controller.",
+    });
+  }
+  if (actor.bindingId === undefined || actor.bindingId !== control.bindingId) {
+    return yield* new ThreadControlDispatchRejectedError({
+      threadId,
+      commandId: actor.commandId,
+      reason: "The binding is not the thread's current binding.",
+    });
+  }
+  if (actor.expectedVersion === undefined || actor.expectedVersion !== control.controlVersion) {
+    return yield* new ThreadControlDispatchRejectedError({
+      threadId,
+      commandId: actor.commandId,
+      reason: `The bot command version ${actor.expectedVersion ?? "missing"} is stale; the thread is at version ${control.controlVersion}.`,
+    });
+  }
+  if (guard !== undefined) {
+    if (
+      guard.environment_id !== environmentId ||
+      guard.bot_id !== actor.botId ||
+      guard.binding_id !== actor.bindingId ||
+      guard.expected_control_version !== control.controlVersion
+    ) {
+      return yield* new ThreadControlDispatchRejectedError({
+        threadId,
+        commandId: actor.commandId,
+        reason: "The queued command guard does not match the current control binding or version.",
+      });
+    }
+  }
+  return control;
+});
+
+const registerBotQueuedCommandWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  commandId: CommandId,
+  threadId: ThreadId,
+  botId: string,
+  bindingId: string,
+  expectedVersion: number,
+  messageId?: MessageId | undefined,
+) {
+  const controlRows = yield* sql<ThreadControlRow>`
+    SELECT environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+    FROM bot_thread_control
+    WHERE environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND state = 'bot_managed'
+      AND bot_id = ${botId}
+      AND binding_id = ${bindingId}
+      AND control_version = ${expectedVersion}
+    LIMIT 1
+  `;
+  if (controlRows[0] === undefined) {
+    return yield* new ThreadControlDispatchRejectedError({
+      threadId,
+      commandId,
+      reason: `No bot-managed control at version ${expectedVersion} for bot ${botId} binding ${bindingId}.`,
+    });
+  }
+  const existingRows = yield* sql<QueuedCommandGuardRow>`
+    SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+    FROM bot_queued_command_guards
+    WHERE command_id = ${commandId}
+    LIMIT 1
+  `;
+  const existing = existingRows[0];
+  if (existing !== undefined) {
+    if (
+      existing.environment_id !== environmentId ||
+      existing.thread_id !== threadId ||
+      existing.bot_id !== botId ||
+      existing.binding_id !== bindingId ||
+      existing.expected_control_version !== expectedVersion
+    ) {
+      return yield* new ThreadControlDispatchRejectedError({
+        threadId,
+        commandId,
+        reason: "Queued command guard metadata conflicts with the existing command.",
+      });
+    }
+    return rowToGuard(existing);
+  }
+  const inserted = yield* sql<QueuedCommandGuardRow>`
+    INSERT INTO bot_queued_command_guards (
+      command_id, environment_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+    ) VALUES (
+      ${commandId}, ${environmentId}, ${threadId}, ${botId}, ${bindingId}, ${expectedVersion}, 'active', ${messageId ?? null}
+    )
+    RETURNING environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
+  `;
+  return rowToGuard(inserted[0]!);
+});
+
 const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadControlStoreShape => {
   const getState: ThreadControlStoreShape["getState"] = (environmentId, threadId) =>
     runTransaction(
@@ -677,56 +906,9 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
   const takeOverByUser: ThreadControlStoreShape["takeOverByUser"] = (environmentId, threadId) =>
     runTransaction(
       "takeOverByUser",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const current = yield* loadControl(sql, environmentId, threadId);
-        // A Bot conversation thread (home/side) is never a worker control record; user messages
-        // in the bot chat must pass through without taking over the thread.
-        if (yield* hasCurrentConversationBindingWithSql(sql, environmentId, threadId)) {
-          return current;
-        }
-        if (current.state !== "bot_managed") return current;
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const updated = yield* sql<ThreadControlRow>`
-          UPDATE bot_thread_control
-          SET state = 'user_taken_over',
-              control_version = control_version + 1,
-              updated_at = ${nowIso}
-          WHERE environment_id = ${environmentId}
-            AND thread_id = ${threadId}
-            AND state = 'bot_managed'
-            AND control_version = ${current.controlVersion}
-          RETURNING environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
-        `;
-        const row = updated[0];
-        if (row === undefined) {
-          const latest = yield* loadControl(sql, environmentId, threadId);
-          if (latest.state !== "bot_managed") return latest;
-          return yield* new ThreadControlVersionConflictError({
-            environmentId,
-            threadId,
-            expectedVersion: current.controlVersion,
-            actualVersion: latest.controlVersion,
-          });
-        }
-        yield* sql`
-          UPDATE bot_queued_command_guards
-          SET status = 'quarantined'
-          WHERE environment_id = ${environmentId}
-            AND thread_id = ${threadId}
-            AND status = 'active'
-        `;
-        yield* revokeThreadSessionBindingsWithSql(sql, environmentId, threadId, nowIso);
-        yield* cancelThreadOutboxActionsWithSql(sql, {
-          environmentId,
-          threadId,
-          botId: current.botId,
-          bindingId: current.bindingId,
-          nowIso,
-          reason: "Cancelled due to user takeover",
-        });
-        return rowToControl(row);
-      }),
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        takeOverByUserWithSql(sql, environmentId, threadId),
+      ),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
   const handBackToBot: ThreadControlStoreShape["handBackToBot"] = (
@@ -991,59 +1173,18 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
   ) =>
     runTransaction(
       "registerBotQueuedCommand",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const controlRows = yield* sql<ThreadControlRow>`
-          SELECT environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
-          FROM bot_thread_control
-          WHERE environment_id = ${environmentId}
-            AND thread_id = ${threadId}
-            AND state = 'bot_managed'
-            AND bot_id = ${botId}
-            AND binding_id = ${bindingId}
-            AND control_version = ${expectedVersion}
-          LIMIT 1
-        `;
-        if (controlRows[0] === undefined) {
-          return yield* new ThreadControlDispatchRejectedError({
-            threadId,
-            commandId,
-            reason: `No bot-managed control at version ${expectedVersion} for bot ${botId} binding ${bindingId}.`,
-          });
-        }
-        const existingRows = yield* sql<QueuedCommandGuardRow>`
-          SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
-          FROM bot_queued_command_guards
-          WHERE command_id = ${commandId}
-          LIMIT 1
-        `;
-        const existing = existingRows[0];
-        if (existing !== undefined) {
-          if (
-            existing.environment_id !== environmentId ||
-            existing.thread_id !== threadId ||
-            existing.bot_id !== botId ||
-            existing.binding_id !== bindingId ||
-            existing.expected_control_version !== expectedVersion
-          ) {
-            return yield* new ThreadControlDispatchRejectedError({
-              threadId,
-              commandId,
-              reason: "Queued command guard metadata conflicts with the existing command.",
-            });
-          }
-          return rowToGuard(existing);
-        }
-        const inserted = yield* sql<QueuedCommandGuardRow>`
-          INSERT INTO bot_queued_command_guards (
-            command_id, environment_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
-          ) VALUES (
-            ${commandId}, ${environmentId}, ${threadId}, ${botId}, ${bindingId}, ${expectedVersion}, 'active', ${messageId ?? null}
-          )
-          RETURNING environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
-        `;
-        return rowToGuard(inserted[0]!);
-      }),
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        registerBotQueuedCommandWithSql(
+          sql,
+          environmentId,
+          commandId,
+          threadId,
+          botId,
+          bindingId,
+          expectedVersion,
+          messageId,
+        ),
+      ),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
   const verifyDispatchAllowed: ThreadControlStoreShape["verifyDispatchAllowed"] = (
@@ -1053,90 +1194,67 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
   ) =>
     runTransaction(
       "verifyDispatchAllowed",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        verifyDispatchAllowedWithSql(sql, actor, environmentId, threadId),
+      ),
+    ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
+
+  const gateDispatch: ThreadControlStoreShape["gateDispatch"] = (input) =>
+    runTransaction(
+      "gateDispatch",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const control = yield* loadControl(sql, environmentId, threadId);
-        let guard: QueuedCommandGuardRow | undefined;
-        if (actor.commandId !== undefined) {
-          const guardRows = yield* sql<QueuedCommandGuardRow>`
-            SELECT environment_id, command_id, thread_id, bot_id, binding_id, expected_control_version, status, message_id
-            FROM bot_queued_command_guards
-            WHERE command_id = ${actor.commandId}
-            LIMIT 1
-          `;
-          guard = guardRows[0];
-          if (guard !== undefined) {
-            if (guard.environment_id !== environmentId || guard.thread_id !== threadId) {
-              return yield* new ThreadControlDispatchRejectedError({
-                threadId,
-                commandId: actor.commandId,
-                reason: "The queued command belongs to another thread.",
-              });
-            }
-            if (guard.status === "quarantined") {
-              return yield* new ThreadControlDispatchRejectedError({
-                threadId,
-                commandId: actor.commandId,
-                reason: "The queued bot command is quarantined.",
-              });
-            }
-            if (guard.status === "dispatched") {
-              return yield* new ThreadControlDispatchRejectedError({
-                threadId,
-                commandId: actor.commandId,
-                reason: "The queued bot command was already dispatched.",
-              });
-            }
-          }
+        const current = yield* loadControl(sql, input.environmentId, input.threadId);
+        if (input.botControl !== undefined) {
+          yield* verifyDispatchAllowedWithSql(
+            sql,
+            {
+              kind: "bot",
+              botId: input.botControl.botId,
+              bindingId: input.botControl.bindingId,
+              expectedVersion: input.botControl.expectedControlVersion,
+              commandId: input.commandId,
+            },
+            input.environmentId,
+            input.threadId,
+          );
+          // A bot send can queue in the Orchestrator even when it asks to start now, so every bot
+          // send registers its guard here. A takeover quarantines it before it could start.
+          yield* registerBotQueuedCommandWithSql(
+            sql,
+            input.environmentId,
+            input.commandId,
+            input.threadId,
+            input.botControl.botId,
+            input.botControl.bindingId,
+            input.botControl.expectedControlVersion,
+            input.messageId,
+          );
+          return;
         }
-        if (actor.kind === "user") return control;
-        if (control.state !== "bot_managed") {
+        if (current.state === "user_owned") return;
+        if (input.createdBy === "user") {
+          // The takeover commits with this gate. Even if the send itself is refused afterwards,
+          // the user keeps control instead of the bot silently resuming the thread.
+          yield* takeOverByUserWithSql(sql, input.environmentId, input.threadId);
+          return;
+        }
+        // An internal wake on a controlled thread still passes, but a command already identified
+        // as a bot command must never lose its control metadata on the way in.
+        const guard = yield* loadGuardByCommandOrMessage(
+          sql,
+          input.environmentId,
+          input.threadId,
+          input.commandId,
+          input.messageId,
+        );
+        if (guard !== undefined && guard.status === "active") {
           return yield* new ThreadControlDispatchRejectedError({
-            threadId,
-            commandId: actor.commandId,
-            reason: `The thread is ${control.state}, not bot_managed.`,
+            threadId: input.threadId,
+            commandId: input.commandId,
+            reason: "A bot-origin command is missing its control metadata and was quarantined.",
           });
         }
-        if (actor.botId === undefined || actor.botId !== control.botId) {
-          return yield* new ThreadControlDispatchRejectedError({
-            threadId,
-            commandId: actor.commandId,
-            reason: "The bot is not the thread's current controller.",
-          });
-        }
-        if (actor.bindingId === undefined || actor.bindingId !== control.bindingId) {
-          return yield* new ThreadControlDispatchRejectedError({
-            threadId,
-            commandId: actor.commandId,
-            reason: "The binding is not the thread's current binding.",
-          });
-        }
-        if (
-          actor.expectedVersion === undefined ||
-          actor.expectedVersion !== control.controlVersion
-        ) {
-          return yield* new ThreadControlDispatchRejectedError({
-            threadId,
-            commandId: actor.commandId,
-            reason: `The bot command version ${actor.expectedVersion ?? "missing"} is stale; the thread is at version ${control.controlVersion}.`,
-          });
-        }
-        if (guard !== undefined) {
-          if (
-            guard.environment_id !== environmentId ||
-            guard.bot_id !== actor.botId ||
-            guard.binding_id !== actor.bindingId ||
-            guard.expected_control_version !== control.controlVersion
-          ) {
-            return yield* new ThreadControlDispatchRejectedError({
-              threadId,
-              commandId: actor.commandId,
-              reason:
-                "The queued command guard does not match the current control binding or version.",
-            });
-          }
-        }
-        return control;
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
@@ -1255,6 +1373,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
     transferToBot,
     releaseToUser,
     registerBotQueuedCommand,
+    gateDispatch,
     verifyDispatchAllowed,
     getQueuedCommandGuard,
     listQueuedCommandGuards,
@@ -1278,106 +1397,4 @@ export const layer: Layer.Layer<ThreadControlStore, never, BotPersistence.BotDat
       yield* database.transaction(initThreadControlSchema).pipe(Effect.orDie);
       return makeStore(database);
     }),
-  );
-
-export interface ThreadControlGuardShape {
-  readonly gateSend: <A, E, R>(
-    input: ThreadControlSendGateInput,
-    dispatch: Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E | ThreadControlError, R>;
-  readonly canStartQueuedRun: (input: {
-    readonly threadId: ThreadId;
-    readonly runId: RunId;
-    readonly messageId: MessageId;
-    readonly createdBy: OrchestrationV2Actor;
-  }) => Effect.Effect<boolean, ThreadControlError>;
-}
-
-export class ThreadControlGuard extends Context.Service<
-  ThreadControlGuard,
-  ThreadControlGuardShape
->()("t3/bots/control/ThreadControlStore/ThreadControlGuard") {}
-
-export const makeThreadControlGuard = Effect.fn("ThreadControlGuard.make")(function* (options: {
-  readonly store: ThreadControlStoreShape;
-  readonly environmentId: EnvironmentId;
-}) {
-  // Control checks serialize on their own keyed lock: a send's dispatch must never run inside it,
-  // because the Orchestrator takes the thread's own non-reentrant lock for that same dispatch.
-  const controlLock = yield* KeyedLock.make<string>();
-  const lockKey = (threadId: ThreadId) => `${options.environmentId}:${threadId}`;
-
-  const gateSend: ThreadControlGuardShape["gateSend"] = Effect.fn("ThreadControlGuard.gateSend")(
-    function* <A, E, R>(
-      input: ThreadControlSendGateInput,
-      dispatch: Effect.Effect<A, E, R>,
-    ): Effect.fn.Return<A, E | ThreadControlError, R> {
-      const botGuardRegistered = yield* controlLock.withLock(
-        lockKey(input.threadId),
-        Effect.gen(function* () {
-          const current = yield* options.store.getState(options.environmentId, input.threadId);
-          if (input.botControl === undefined) {
-            if (current.state === "user_owned") return false;
-            if (input.createdBy === "user") {
-              yield* options.store.takeOverByUser(options.environmentId, input.threadId);
-              return false;
-            }
-            return yield* new ThreadControlDispatchRejectedError({
-              threadId: input.threadId,
-              commandId: input.commandId,
-              reason: `The thread is ${current.state} and the send carries no bot control origin.`,
-            });
-          }
-          yield* options.store.verifyDispatchAllowed(
-            {
-              kind: "bot",
-              botId: input.botControl.botId,
-              bindingId: input.botControl.bindingId,
-              expectedVersion: input.botControl.expectedControlVersion,
-              commandId: input.commandId,
-            },
-            options.environmentId,
-            input.threadId,
-          );
-          // A bot send can queue in the Orchestrator even when it asks to start now (mode "auto", or
-          // a race with a starting run), so every bot send registers its guard. A dispatch that
-          // fails drops it again, and a takeover quarantines it before that can happen.
-          yield* options.store.registerBotQueuedCommand(
-            options.environmentId,
-            input.commandId,
-            input.threadId,
-            input.botControl.botId,
-            input.botControl.bindingId,
-            input.botControl.expectedControlVersion,
-            input.messageId,
-          );
-          return true;
-        }),
-      );
-      const cancelGuard = options.store.cancelQueuedCommandGuard;
-      if (!botGuardRegistered || cancelGuard === undefined) return yield* dispatch;
-      return yield* dispatch.pipe(
-        Effect.onError(() => cancelGuard(input.commandId).pipe(Effect.ignore)),
-      );
-    },
-  );
-  return {
-    gateSend,
-    canStartQueuedRun: (input) =>
-      options.store.canStartQueuedRun({
-        environmentId: options.environmentId,
-        threadId: input.threadId,
-        runId: input.runId,
-        messageId: input.messageId,
-        createdBy: input.createdBy,
-      }),
-  } satisfies ThreadControlGuardShape;
-});
-
-export const layerThreadControlGuard = (
-  environmentId: EnvironmentId,
-): Layer.Layer<ThreadControlGuard, never, ThreadControlStore> =>
-  Layer.effect(
-    ThreadControlGuard,
-    Effect.flatMap(ThreadControlStore, (store) => makeThreadControlGuard({ store, environmentId })),
   );

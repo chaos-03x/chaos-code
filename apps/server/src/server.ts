@@ -650,10 +650,10 @@ const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
 );
 
-// Bots run on their own database, so the guard reads the environment id from the same
-// ServerEnvironment layer the rest of the server uses; BotRuntimeLayer serves the disabled
-// pass-through guard when persistence is off.
-const layerBotThreadControlGuard = BotRuntimeLayer.layerThreadControlGuard;
+// Bots run on their own database, so the control hook reads the environment id from the same
+// ServerEnvironment layer the rest of the server uses; BotRuntimeLayer serves the no-op hook
+// when persistence is off.
+const layerBotOrchestrationControlHook = BotRuntimeLayer.layerBotOrchestrationControlHook;
 
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
   layerRelayClient,
@@ -740,7 +740,7 @@ const layerOrchestrationApplication = Layer.merge(
 ).pipe(
   Layer.provideMerge(layerCheckpointStore),
   Layer.provideMerge(layerOrchestrationV2Runtime),
-  Layer.provideMerge(layerBotThreadControlGuard),
+  Layer.provideMerge(layerBotOrchestrationControlHook),
 );
 
 // Automations and observation need the orchestrated thread service and the shared
