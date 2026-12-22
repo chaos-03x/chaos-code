@@ -64,6 +64,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -1347,6 +1348,27 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   snapshot?: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined,
 ) {
   yield* database.transaction(ensureBotMcpSchema).pipe(Effect.orDie);
+
+  // Maintenance restores replace the whole bot store; write tools fail fast instead of racing
+  // the swap. Captured at construction and re-resolved per call for standalone harnesses.
+  const maintenanceGateAtMake = yield* Effect.serviceOption(BotMaintenanceGate);
+  const withMaintenanceWrite = Effect.fn("BotMcpService.withMaintenanceWrite")(function* <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    const gate = Option.isSome(maintenanceGateAtMake)
+      ? maintenanceGateAtMake
+      : yield* Effect.serviceOption(BotMaintenanceGate);
+    if (Option.isNone(gate)) return yield* effect;
+    return yield* gate.value.runWrite(
+      effect,
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message:
+            "Bot database maintenance restore is in progress (maintenance_restore_in_progress); retry after restore completes.",
+        }),
+    );
+  });
 
   const resolveCallerBinding = Effect.fn("BotMcpService.resolveCallerBinding")(function* (
     scope: McpInvocationContext.McpInvocationScope,
@@ -2765,23 +2787,47 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   return BotMcpService.of({
     resolveCallerBinding,
     readMemory,
-    writeMemory,
-    undoMemory,
+    writeMemory: Effect.fn("BotMcpService.writeMemory")((scope, input) =>
+      withMaintenanceWrite(writeMemory(scope, input)),
+    ),
+    undoMemory: Effect.fn("BotMcpService.undoMemory")((scope, input) =>
+      withMaintenanceWrite(undoMemory(scope, input)),
+    ),
     listChats,
-    openChat,
-    resetChat,
-    createItem,
+    openChat: Effect.fn("BotMcpService.openChat")((scope, input) =>
+      withMaintenanceWrite(openChat(scope, input)),
+    ),
+    resetChat: Effect.fn("BotMcpService.resetChat")((scope, input) =>
+      withMaintenanceWrite(resetChat(scope, input)),
+    ),
+    createItem: Effect.fn("BotMcpService.createItem")((scope, input) =>
+      withMaintenanceWrite(createItem(scope, input)),
+    ),
     listItems,
-    updateItem,
-    addItemComment,
-    upsertWait,
-    resolveWait,
+    updateItem: Effect.fn("BotMcpService.updateItem")((scope, input) =>
+      withMaintenanceWrite(updateItem(scope, input)),
+    ),
+    addItemComment: Effect.fn("BotMcpService.addItemComment")((scope, input) =>
+      withMaintenanceWrite(addItemComment(scope, input)),
+    ),
+    upsertWait: Effect.fn("BotMcpService.upsertWait")((scope, input) =>
+      withMaintenanceWrite(upsertWait(scope, input)),
+    ),
+    resolveWait: Effect.fn("BotMcpService.resolveWait")((scope, input) =>
+      withMaintenanceWrite(resolveWait(scope, input)),
+    ),
     listAutomations,
-    upsertAutomation,
+    upsertAutomation: Effect.fn("BotMcpService.upsertAutomation")((scope, input) =>
+      withMaintenanceWrite(upsertAutomation(scope, input)),
+    ),
     askOwner,
-    dispatchWorker,
+    dispatchWorker: Effect.fn("BotMcpService.dispatchWorker")((scope, input) =>
+      withMaintenanceWrite(dispatchWorker(scope, input)),
+    ),
     listWorkerDispatches,
-    reportWorker,
+    reportWorker: Effect.fn("BotMcpService.reportWorker")((scope, input) =>
+      withMaintenanceWrite(reportWorker(scope, input)),
+    ),
   });
 });
 

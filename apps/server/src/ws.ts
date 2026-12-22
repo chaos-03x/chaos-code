@@ -54,6 +54,7 @@ import {
   AuthTerminalOperateScope,
   BotId,
   type BotRpcError,
+  BotConflictError,
   BotNotFoundError,
   BotRuntimeError,
   BotValidationError,
@@ -3626,13 +3627,30 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         );
       const botCallerNamespace =
         currentSession.subject.trim().length > 0 ? `ws:${currentSession.subject.trim()}` : "ws";
+      // A maintenance restore swaps every live bot table; a write that starts during it would
+      // race the swap, so it fails fast and the client retries once the restore completes.
+      const withBotMaintenanceWrite = Effect.fn("ws.withBotMaintenanceWrite")(function* <A, E, R>(
+        effect: Effect.Effect<A, E, R>,
+      ) {
+        const maintenanceGate = yield* Effect.serviceOption(BotRuntimeLayer.BotMaintenanceGate);
+        if (Option.isNone(maintenanceGate)) return yield* effect;
+        return yield* maintenanceGate.value.runWrite(
+          effect,
+          () =>
+            new BotConflictError({
+              message:
+                "Bot database maintenance restore is in progress; retry after restore completes.",
+              code: "maintenance_restore_in_progress",
+            }),
+        );
+      });
       const botWrite = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, BotRpcError | BotRuntimeError | EnvironmentAuthorizationError, R> =>
         authorizeBotScope(
           currentSession,
           [AuthOrchestrationOperateScope],
-          BotRuntimeLayer.asBotRpc(effect),
+          withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
       const botFsRead = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
@@ -3643,6 +3661,16 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           BotRuntimeLayer.asBotRpc(effect),
         );
       const botFsWrite = <A, E extends { readonly _tag: string }, R>(
+        effect: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, BotRpcError | BotRuntimeError | EnvironmentAuthorizationError, R> =>
+        authorizeBotScope(
+          currentSession,
+          [AuthOrchestrationOperateScope, AuthFilesystemWriteScope],
+          withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
+        );
+      // `botBackupRestore` takes the gate itself (`runExclusive`); wrapping it in `runWrite`
+      // would make it wait on the permit it already holds.
+      const botFsWriteMaintenance = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, BotRpcError | BotRuntimeError | EnvironmentAuthorizationError, R> =>
         authorizeBotScope(
@@ -4664,7 +4692,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             }),
           ),
         [WS_METHODS.botBackupRestore]: (input) =>
-          botFsWrite(
+          botFsWriteMaintenance(
             Effect.gen(function* () {
               yield* validateBotFsPath("backupDir", input.backupDir);
               if (input.confirmMaintenanceRestore !== true) {

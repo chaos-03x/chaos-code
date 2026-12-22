@@ -33,6 +33,7 @@ import {
   type AutomationTargetKind,
   type BotChatTarget,
 } from "../domain/mailRouting.ts";
+import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -202,6 +203,7 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
     `;
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_pr_watch_events (
+        bot_id TEXT NOT NULL,
         pr_key TEXT NOT NULL,
         head_sha TEXT NOT NULL,
         event_kind TEXT NOT NULL,
@@ -209,9 +211,55 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
         source TEXT NOT NULL,
         source_event_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        PRIMARY KEY (pr_key, head_sha, event_kind)
+        PRIMARY KEY (bot_id, pr_key, head_sha, event_kind)
       )
     `;
+    const prWatchEventColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info('bot_pr_watch_events')
+    `;
+    if (!prWatchEventColumns.some((column) => column.name === "bot_id")) {
+      yield* sql`DROP TABLE IF EXISTS bot_pr_watch_events_v4`;
+      yield* sql`
+        CREATE TABLE bot_pr_watch_events_v4 (
+          bot_id TEXT NOT NULL,
+          pr_key TEXT NOT NULL,
+          head_sha TEXT NOT NULL,
+          event_kind TEXT NOT NULL,
+          automation_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          source_event_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (bot_id, pr_key, head_sha, event_kind)
+        )
+      `;
+      yield* sql`
+        INSERT INTO bot_pr_watch_events_v4 (
+          bot_id,
+          pr_key,
+          head_sha,
+          event_kind,
+          automation_id,
+          source,
+          source_event_id,
+          created_at
+        )
+        SELECT
+          COALESCE(
+            (SELECT a.bot_id FROM automations a WHERE a.automation_id = old.automation_id),
+            'unknown'
+          ),
+          old.pr_key,
+          old.head_sha,
+          old.event_kind,
+          old.automation_id,
+          old.source,
+          old.source_event_id,
+          old.created_at
+        FROM bot_pr_watch_events AS old
+      `;
+      yield* sql`DROP TABLE bot_pr_watch_events`;
+      yield* sql`ALTER TABLE bot_pr_watch_events_v4 RENAME TO bot_pr_watch_events`;
+    }
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_look_around_state (
         bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
@@ -1345,6 +1393,25 @@ const SCHEDULER_OWNED_CONFIG_KEYS = [
   "resumeFloorMs",
 ] as const;
 
+const SCHEDULER_WATERMARK_CONFIG_KEYS = [
+  "pausedAt",
+  "resumedAt",
+  "executableAfterMs",
+  "resumeFloorMs",
+] as const;
+
+const preserveSchedulerWatermarks = (
+  config: Record<string, unknown>,
+  rawExistingConfig: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  for (const key of SCHEDULER_WATERMARK_CONFIG_KEYS) {
+    if (!(key in config) && key in rawExistingConfig) {
+      config[key] = rawExistingConfig[key];
+    }
+  }
+  return config;
+};
+
 /** Callers never set ownership, pause windows or the next trigger; the service owns those fields. */
 const sanitizeAutomationConfig = (
   config: Readonly<Record<string, unknown>>,
@@ -2187,6 +2254,10 @@ export const layerWithOptions = (
       const injectedSnapshot = yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot);
       // Due PR watches expire on the same production tick; absent in isolated module tests.
       const injectedPrWatchBridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
+      // Maintenance gate pauses scheduler-driven ticks during restores; absent in module tests.
+      const maintenanceGateAtMake = yield* Effect.serviceOption(
+        BotMaintenanceGate.BotMaintenanceGate,
+      );
 
       const syncHomeFile = Effect.fn("BotAutomationService.syncHomeFile")(function* (
         botId: string,
@@ -3825,6 +3896,26 @@ export const layerWithOptions = (
           }
           const timeZone = input.timeZone.trim();
           const sanitizedConfig = sanitizeAutomationConfig(input.config ?? {});
+          if (
+            typeof sanitizedConfig.executionChatId === "string" &&
+            sanitizedConfig.executionChatId.trim().length > 0
+          ) {
+            yield* assertChatOwnedByBot(
+              input.botId,
+              "config.executionChatId",
+              sanitizedConfig.executionChatId,
+            );
+          }
+          if (
+            typeof sanitizedConfig.deliveryChatId === "string" &&
+            sanitizedConfig.deliveryChatId.trim().length > 0
+          ) {
+            yield* assertChatOwnedByBot(
+              input.botId,
+              "config.deliveryChatId",
+              sanitizedConfig.deliveryChatId,
+            );
+          }
           if (input.expectedEpoch !== undefined) {
             yield* assertExpectedEpoch(input.botId, input.expectedEpoch);
           }
@@ -3843,18 +3934,8 @@ export const layerWithOptions = (
               reason: "automation belongs to another bot",
             });
           }
-          const existingConfig = existing === null ? {} : sanitizeAutomationConfig(existing.config);
-          const config: Record<string, unknown> = { ...sanitizedConfig };
-          for (const key of [
-            "pausedAt",
-            "resumedAt",
-            "executableAfterMs",
-            "resumeFloorMs",
-          ] as const) {
-            if (!(key in config) && key in existingConfig) {
-              config[key] = existingConfig[key];
-            }
-          }
+          const rawExistingConfig = existing === null ? {} : existing.config;
+          const config = preserveSchedulerWatermarks({ ...sanitizedConfig }, rawExistingConfig);
           const nextStatus: BotRepository.AutomationStatus = input.status ?? "active";
           const nextEnabled = input.enabled ?? nextStatus === "active";
           const wasActive = existing !== null && existing.enabled && existing.status === "active";
@@ -3879,7 +3960,7 @@ export const layerWithOptions = (
             // Re-enabling an automation that stayed `status: 'active'` must move the resume floor
             // too, or the tick backfills everything that came due while it was disabled.
             const nowMillis = yield* nowMillisEffect;
-            const previousFloor = automationResumeFloorMs(readConfig(existingConfig));
+            const previousFloor = automationResumeFloorMs(readConfig(rawExistingConfig));
             config.resumedAt = nowMillis;
             config.executableAfterMs =
               previousFloor === undefined ? nowMillis : Math.max(previousFloor, nowMillis);
@@ -4196,8 +4277,9 @@ export const layerWithOptions = (
             yield* assertAutomationPreconditions(automation);
           }
           const nowMillis = yield* nowMillisEffect;
-          const existingConfig = sanitizeAutomationConfig(automation.config);
-          const config: Record<string, unknown> = { ...existingConfig };
+          const rawExistingConfig = automation.config;
+          const existingConfig = sanitizeAutomationConfig(rawExistingConfig);
+          const config = preserveSchedulerWatermarks({ ...existingConfig }, rawExistingConfig);
           const wasActive = automation.enabled && automation.status === "active";
           if (!enabled) {
             if (wasActive || typeof config.pausedAt !== "number") {
@@ -4205,7 +4287,7 @@ export const layerWithOptions = (
             }
             delete config.resumedAt;
           } else if (!wasActive) {
-            const previousFloor = automationResumeFloorMs(readConfig(existingConfig));
+            const previousFloor = automationResumeFloorMs(readConfig(rawExistingConfig));
             config.resumedAt = nowMillis;
             config.executableAfterMs =
               previousFloor === undefined ? nowMillis : Math.max(previousFloor, nowMillis);
@@ -4641,14 +4723,18 @@ export const layerWithOptions = (
               }
               if (prKey !== undefined && headSha !== undefined) {
                 const seen = yield* sql<{
+                  readonly bot_id: string;
                   readonly pr_key: string;
                   readonly head_sha: string;
                   readonly event_kind: string;
                   readonly automation_id: string;
                 }>`
-                  SELECT pr_key, head_sha, event_kind, automation_id
+                  SELECT bot_id, pr_key, head_sha, event_kind, automation_id
                   FROM bot_pr_watch_events
-                  WHERE pr_key = ${prKey} AND head_sha = ${headSha} AND event_kind = ${eventKind}
+                  WHERE bot_id = ${automation.botId}
+                    AND pr_key = ${prKey}
+                    AND head_sha = ${headSha}
+                    AND event_kind = ${eventKind}
                   LIMIT 1
                 `;
                 if (seen[0] !== undefined) {
@@ -4757,11 +4843,25 @@ export const layerWithOptions = (
               if (prKey !== undefined && headSha !== undefined) {
                 const claimed = yield* sql<{ readonly source_event_id: string }>`
                   INSERT INTO bot_pr_watch_events (
-                    pr_key, head_sha, event_kind, automation_id, source, source_event_id, created_at
+                    bot_id,
+                    pr_key,
+                    head_sha,
+                    event_kind,
+                    automation_id,
+                    source,
+                    source_event_id,
+                    created_at
                   ) VALUES (
-                    ${prKey}, ${headSha}, ${eventKind}, ${automation.automationId}, ${source}, ${eventId}, ${nowIso}
+                    ${automation.botId},
+                    ${prKey},
+                    ${headSha},
+                    ${eventKind},
+                    ${automation.automationId},
+                    ${source},
+                    ${eventId},
+                    ${nowIso}
                   )
-                  ON CONFLICT(pr_key, head_sha, event_kind) DO NOTHING
+                  ON CONFLICT(bot_id, pr_key, head_sha, event_kind) DO NOTHING
                   RETURNING source_event_id
                 `;
                 if (claimed.length === 0) {
@@ -5365,8 +5465,18 @@ export const layerWithOptions = (
           yield* scheduler.register(
             name,
             Effect.gen(function* () {
-              const now = yield* nowMillisEffect;
-              yield* tick(now);
+              const maintenanceGate = Option.isSome(maintenanceGateAtMake)
+                ? maintenanceGateAtMake
+                : yield* Effect.serviceOption(BotMaintenanceGate.BotMaintenanceGate);
+              const runTick = Effect.gen(function* () {
+                const now = yield* nowMillisEffect;
+                yield* tick(now);
+              });
+              if (Option.isSome(maintenanceGate)) {
+                yield* maintenanceGate.value.runBackground(runTick).pipe(Effect.asVoid);
+              } else {
+                yield* runTick;
+              }
             }).pipe(
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),

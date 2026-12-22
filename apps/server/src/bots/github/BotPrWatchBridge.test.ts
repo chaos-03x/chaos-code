@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -640,10 +641,10 @@ describe("BotPrWatchBridge", () => {
           assert.isFalse(fromWatchAfterDirect.followUp.woken);
           assert.lengthOf(wakes, 3);
 
-          // A paused bot skips cleanly: no run row and no wake; resuming does not lose the commit.
+          // A paused bot returns a non-duplicate paused result without burning the delivery key.
           yield* repo.updateBot({ botId: bot.botId, status: "paused" });
           const thirdItem = yield* repo.createItem({ botId: bot.botId, title: "Paused PR" });
-          yield* bridge.registerPrWatch({
+          const pausedRegistration = yield* bridge.registerPrWatch({
             botId: bot.botId,
             itemId: thirdItem.itemId,
             prKey: "owner/repo#23",
@@ -659,23 +660,37 @@ describe("BotPrWatchBridge", () => {
             eventKind: "ci_failed",
             source: "t3_watch",
           });
-          assert.isTrue(pausedIngest.delivered);
-          assert.equal(pausedIngest.followUp.attempted, 1);
-          assert.isFalse(pausedIngest.followUp.accepted);
+          assert.isFalse(pausedIngest.delivered);
+          assert.isFalse(pausedIngest.duplicate);
+          assert.equal(pausedIngest.reason, "bot_paused");
+          assert.equal(pausedIngest.followUp.attempted, 0);
           assert.isFalse(pausedIngest.followUp.woken);
-          assert.equal(pausedIngest.followUp.reason, "bot_paused");
           assert.lengthOf(wakes, 3);
           assert.lengthOf(yield* automation.listRuns("pr-ci-follow-up"), runsBeforePause.length);
+          assert.lengthOf(
+            yield* bridge.listDeliveries({
+              botId: bot.botId,
+              prKey: "owner/repo#23",
+              headSha: "sha-ci-paused",
+              eventKind: "ci_failed",
+            }),
+            0,
+          );
+          assert.equal((yield* bridge.getWatch(pausedRegistration.watchId))?.status, "active");
+          assert.equal((yield* repo.getWait(pausedRegistration.waitId)).status, "active");
           yield* repo.updateBot({ botId: bot.botId, status: "active" });
-          const resumed = yield* automation.deliverPrWatchEvent({
+          const resumed = yield* bridge.ingestPrEvent({
             botId: bot.botId,
             prKey: "owner/repo#23",
             headSha: "sha-ci-paused",
             eventKind: "ci_failed",
-            watchSource: "t3_watch",
+            source: "t3_watch",
           });
-          assert.isTrue(resumed.accepted);
-          assert.isTrue(resumed.woken);
+          assert.isTrue(resumed.delivered);
+          assert.isFalse(resumed.duplicate);
+          assert.equal(resumed.followUp.automationId, "pr-ci-follow-up");
+          assert.isTrue(resumed.followUp.accepted);
+          assert.isTrue(resumed.followUp.woken);
           assert.lengthOf(wakes, 4);
           assert.lengthOf(
             yield* automation.listRuns("pr-ci-follow-up"),
@@ -683,5 +698,168 @@ describe("BotPrWatchBridge", () => {
           );
         }).pipe(Effect.provide(Layer.merge(automationLayer, bridgeLayer)));
       }),
+  );
+
+  it.effect("delivers the same PR commit independently to two bots watching it", () =>
+    withTempDir((stateDir) => {
+      const wakes: Array<string> = [];
+      const database = BotPersistence.layerBotDatabase(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+      ).pipe(Layer.provide(NodeServices.layer));
+      const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+      const scheduler = Layer.succeed(
+        Scheduler.Scheduler,
+        Scheduler.Scheduler.of({ register: () => Effect.void }),
+      );
+      const dependencies = Layer.merge(repository, scheduler);
+      const automationLayer = BotAutomationService.layerWithOptions({
+        dispatch: (input) =>
+          Effect.sync(() => {
+            wakes.push(`${input.automation.botId}:${input.automation.automationId}`);
+          }),
+      }).pipe(Layer.provideMerge(dependencies));
+      const bridgeLayer = BotPrWatchBridgeModule.layer.pipe(Layer.provideMerge(dependencies));
+      return Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        const automation = yield* BotAutomationService.BotAutomationService;
+        const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+        const sharedPrKey = "owner/repo#99";
+        const sharedHeadSha = "sha-shared";
+        const watchers = [
+          { name: "Watcher A", automationId: "fix-ci-a" },
+          { name: "Watcher B", automationId: "fix-ci-b" },
+        ] as const;
+        const bots: Array<{ readonly botId: string }> = [];
+        for (const watcher of watchers) {
+          const bot = yield* repo.createBot({ name: watcher.name });
+          bots.push({ botId: bot.botId });
+          const item = yield* repo.createItem({ botId: bot.botId, title: "Fix CI" });
+          yield* automation.linkConnectorAccount({
+            botId: bot.botId,
+            platform: "github",
+            externalAccountId: "owner/repo",
+          });
+          yield* automation.saveAutomation({
+            automationId: watcher.automationId,
+            botId: bot.botId,
+            kind: "event",
+            name: "Fix CI",
+            eventSource: "github",
+            eventName: "ci_failed",
+            timeZone: "UTC",
+            config: { wakeBot: true, prompt: "Fix the failing checks" },
+          });
+          yield* bridge.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey: sharedPrKey,
+            headSha: sharedHeadSha,
+            deadlineAt: "2027-01-01T12:00:00.000Z",
+            source: "t3_watch",
+          });
+        }
+        const [botA, botB] = bots;
+        assert.isDefined(botA);
+        assert.isDefined(botB);
+
+        const first = yield* bridge.ingestPrEvent({
+          botId: botA.botId,
+          prKey: sharedPrKey,
+          headSha: sharedHeadSha,
+          eventKind: "ci_failed",
+          source: "t3_watch",
+        });
+        assert.isTrue(first.delivered);
+        assert.isFalse(first.duplicate);
+        assert.isTrue(first.followUp.accepted);
+        assert.isTrue(first.followUp.woken);
+        assert.equal(first.followUp.automationId, "fix-ci-a");
+        assert.deepStrictEqual(wakes, [`${botA.botId}:fix-ci-a`]);
+        if (first.followUp.runId !== null) {
+          yield* automation.completeRun(first.followUp.runId);
+        }
+
+        const second = yield* bridge.ingestPrEvent({
+          botId: botB.botId,
+          prKey: sharedPrKey,
+          headSha: sharedHeadSha,
+          eventKind: "ci_failed",
+          source: "webhook",
+        });
+        assert.isTrue(second.delivered);
+        assert.isFalse(second.duplicate);
+        assert.isTrue(second.followUp.accepted);
+        assert.isFalse(second.followUp.deduplicated);
+        assert.isTrue(second.followUp.woken);
+        assert.equal(second.followUp.automationId, "fix-ci-b");
+        assert.deepStrictEqual(wakes, [`${botA.botId}:fix-ci-a`, `${botB.botId}:fix-ci-b`]);
+      }).pipe(Effect.provide(Layer.merge(automationLayer, bridgeLayer)));
+    }),
+  );
+
+  it.effect("rejects an inactive coordinator without burning the PR event delivery key", () =>
+    withTempDir((stateDir) =>
+      withBridge(
+        stateDir,
+        Effect.gen(function* () {
+          const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+          const database = yield* BotPersistence.BotDatabase;
+          const { bot, item } = yield* setupItem("Coordinator Bot");
+          yield* bridge.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey: "owner/repo#60",
+            headSha: "sha-60",
+            source: "t3_watch",
+          });
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  INSERT INTO bot_coordinator_state (
+                    bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+                  ) VALUES (
+                    ${bot.botId}, 'machine-a', 1, 'recovering', NULL,
+                    '2027-01-01T00:00:00.000Z'
+                  )
+                `,
+            ),
+          );
+          const blocked = yield* bridge.ingestPrEvent({
+            botId: bot.botId,
+            prKey: "owner/repo#60",
+            headSha: "sha-60",
+            eventKind: "ci_failed",
+            source: "t3_watch",
+          });
+          assert.isFalse(blocked.delivered);
+          assert.isFalse(blocked.duplicate);
+          assert.equal(blocked.reason, "coordinator_recovering");
+          assert.lengthOf(yield* bridge.listDeliveries({ botId: bot.botId }), 0);
+
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  UPDATE bot_coordinator_state
+                  SET status = 'active'
+                  WHERE bot_id = ${bot.botId}
+                `,
+            ),
+          );
+          const delivered = yield* bridge.ingestPrEvent({
+            botId: bot.botId,
+            prKey: "owner/repo#60",
+            headSha: "sha-60",
+            eventKind: "ci_failed",
+            source: "t3_watch",
+          });
+          assert.isTrue(delivered.delivered);
+          assert.isFalse(delivered.duplicate);
+          assert.lengthOf(yield* bridge.listDeliveries({ botId: bot.botId }), 1);
+        }),
+      ),
+    ),
   );
 });

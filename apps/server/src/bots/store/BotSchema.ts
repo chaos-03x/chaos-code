@@ -556,6 +556,17 @@ const CORE_V2_RUNTIME_SCHEMA = [
     paused_at TEXT,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS bot_proactive_settings (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(bot_id) ON DELETE CASCADE,
+    look_around_json TEXT,
+    tidy_up_json TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_automation_bot_pause_watermarks (
+    bot_id TEXT PRIMARY KEY,
+    paused_watermark_ms INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS bot_automation_runs (
     run_id TEXT PRIMARY KEY,
     automation_id TEXT NOT NULL,
@@ -608,6 +619,7 @@ const CORE_V2_RUNTIME_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS bot_automation_suggestions_bot_status_idx
     ON bot_automation_suggestions (bot_id, status, created_at)`,
   `CREATE TABLE IF NOT EXISTS bot_pr_watch_events (
+    bot_id TEXT NOT NULL,
     pr_key TEXT NOT NULL,
     head_sha TEXT NOT NULL,
     event_kind TEXT NOT NULL,
@@ -615,7 +627,7 @@ const CORE_V2_RUNTIME_SCHEMA = [
     source TEXT NOT NULL,
     source_event_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    PRIMARY KEY (pr_key, head_sha, event_kind)
+    PRIMARY KEY (bot_id, pr_key, head_sha, event_kind)
   )`,
   `CREATE TABLE IF NOT EXISTS bot_look_around_state (
     bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
@@ -1254,8 +1266,84 @@ export const BOT_V3_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V3,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V4: BotPersistence.BotMigration = {
+  version: 4,
+  name: "PerBotPrWatchEventsAndAutomationState",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_proactive_settings (
+        bot_id TEXT PRIMARY KEY REFERENCES bots(bot_id) ON DELETE CASCADE,
+        look_around_json TEXT,
+        tidy_up_json TEXT,
+        updated_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_automation_bot_pause_watermarks (
+        bot_id TEXT PRIMARY KEY,
+        paused_watermark_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `;
+
+    const prWatchEventColumns = yield* tableColumns(sql, "bot_pr_watch_events");
+    if (!prWatchEventColumns.has("bot_id")) {
+      yield* sql`DROP TABLE IF EXISTS bot_pr_watch_events_v4`;
+      yield* sql`
+        CREATE TABLE bot_pr_watch_events_v4 (
+          bot_id TEXT NOT NULL,
+          pr_key TEXT NOT NULL,
+          head_sha TEXT NOT NULL,
+          event_kind TEXT NOT NULL,
+          automation_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          source_event_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (bot_id, pr_key, head_sha, event_kind)
+        )
+      `;
+      if (prWatchEventColumns.size > 0) {
+        yield* sql`
+          INSERT INTO bot_pr_watch_events_v4 (
+            bot_id,
+            pr_key,
+            head_sha,
+            event_kind,
+            automation_id,
+            source,
+            source_event_id,
+            created_at
+          )
+          SELECT
+            COALESCE(
+              (SELECT a.bot_id FROM automations a WHERE a.automation_id = old.automation_id),
+              'unknown'
+            ),
+            old.pr_key,
+            old.head_sha,
+            old.event_kind,
+            old.automation_id,
+            old.source,
+            old.source_event_id,
+            old.created_at
+          FROM bot_pr_watch_events AS old
+        `;
+        yield* sql`DROP TABLE bot_pr_watch_events`;
+      }
+      yield* sql`ALTER TABLE bot_pr_watch_events_v4 RENAME TO bot_pr_watch_events`;
+    }
+  }),
+};
+
+export const BOT_V4_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V4,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
   ...BOT_V3_MIGRATIONS,
+  ...BOT_V4_MIGRATIONS,
 ];

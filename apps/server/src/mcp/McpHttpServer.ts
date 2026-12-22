@@ -94,6 +94,7 @@ import { BotToolkit } from "./toolkits/bots/tools.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
+import * as BotMaintenanceGate from "../bots/core/BotMaintenanceGate.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
@@ -1691,6 +1692,9 @@ export const layerBotToolkit = Layer.unwrap(
     // Automation tools share the server's single BotAutomationService (and scheduler), never a
     // second copy; standalone harnesses without it fall back inside BotMcpService.
     const automations = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
+    // Bot MCP writes fail fast while a maintenance restore holds the gate, so the toolkit must
+    // carry the server's single gate into every tool call's context.
+    const maintenanceGate = yield* Effect.serviceOption(BotMaintenanceGate.BotMaintenanceGate);
     const registration = servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
       Layer.provide(mcpService),
     );
@@ -1701,11 +1705,18 @@ export const layerBotToolkit = Layer.unwrap(
           ),
         )
       : registration;
-    return Option.isSome(handoffs)
+    const withGate = Option.isSome(maintenanceGate)
       ? withAutomations.pipe(
-          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+          Layer.provideMerge(
+            Layer.succeed(BotMaintenanceGate.BotMaintenanceGate, maintenanceGate.value),
+          ),
         )
       : withAutomations;
+    return Option.isSome(handoffs)
+      ? withGate.pipe(
+          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+        )
+      : withGate;
   }),
 );
 

@@ -1275,6 +1275,56 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "P0-2: write RPCs fail with maintenance_restore_in_progress while a restore holds the gate",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Gated Bot",
+          clientRequestId: "gated-create-1",
+        });
+        const botId = created.bot.botId;
+        const expectMaintenanceBlocked = (exit: Exit.Exit<unknown, unknown>): void => {
+          assert.isTrue(Exit.isFailure(exit));
+          if (!Exit.isFailure(exit)) return;
+          const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as
+            | { readonly _tag?: string; readonly code?: string }
+            | undefined;
+          assert.equal(error?._tag, "BotConflictError");
+          assert.equal(error?.code, "maintenance_restore_in_progress");
+        };
+        const gate = yield* BotRuntimeLayer.BotMaintenanceGate;
+        const blocked = yield* gate.runExclusive(
+          Effect.gen(function* () {
+            const update = yield* Effect.exit(
+              client[WS_METHODS.botUpdate]({ botId, name: "Renamed during restore" }),
+            );
+            const upsert = yield* Effect.exit(
+              client[WS_METHODS.botAutomationsUpsert]({
+                botId,
+                title: "Gated hourly",
+                prompt: "Run the gated job",
+                schedule: "0 * * * *",
+                timeZone: "UTC",
+              }),
+            );
+            return { update, upsert };
+          }),
+        );
+        expectMaintenanceBlocked(blocked.update);
+        expectMaintenanceBlocked(blocked.upsert);
+
+        // The same write goes through once the restore releases the gate.
+        const renamed = yield* client[WS_METHODS.botUpdate]({
+          botId,
+          name: "Renamed after restore",
+        });
+        decodeWire(WS_METHODS.botUpdate, renamed);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 interface BotTestHarnessOptions {
   readonly environmentId?: EnvironmentId | undefined;
   readonly sendCalls?: Array<Record<string, unknown>> | undefined;

@@ -273,12 +273,20 @@ const COPY_CHAT_REFERENCE_KEYS = new Set([
   "executionChatId",
   "targetChatId",
 ]);
+const COPY_SCHEDULER_OWNED_CONFIG_KEYS = new Set([
+  "ownerEpoch",
+  "nextRunAt",
+  "lastRunAt",
+  "pausedAt",
+  "resumedAt",
+  "executableAfterMs",
+  "resumeFloorMs",
+]);
 const COPY_FOREIGN_ID_KEYS = new Set([
   "itemId",
   "waitId",
   "workerId",
   "bindingId",
-  "ownerEpoch",
   "handoffId",
   "accountId",
   "threadId",
@@ -332,12 +340,16 @@ const sanitizeCopiedAutomation = (input: {
   readonly targetBotId: string;
   readonly sourceHomeChatId: string | null;
   readonly targetHomeChatId: string;
+  readonly nowMillis: number;
 }): CopiedAutomationFields => {
   const rebindReasons: Array<string> = [];
   const noteRebind = (reason: string): void => {
     if (!rebindReasons.includes(reason)) rebindReasons.push(reason);
   };
   const sanitizeValue = (value: unknown, key: string | null): unknown => {
+    if (key !== null && COPY_SCHEDULER_OWNED_CONFIG_KEYS.has(key)) {
+      return undefined;
+    }
     if (key !== null && COPY_CHAT_REFERENCE_KEYS.has(key)) {
       if (typeof value !== "string") {
         if (value === null || value === undefined) return value;
@@ -360,8 +372,11 @@ const sanitizeCopiedAutomation = (input: {
       }
       const reference = value.trim();
       if (reference.length === 0) return value;
-      if (key === "botId" && reference === input.sourceBotId) return input.targetBotId;
-      if (key === "botId") return value;
+      if (key === "botId") {
+        if (reference === input.sourceBotId) return input.targetBotId;
+        noteRebind("config.botId referenced another bot");
+        return undefined;
+      }
       noteRebind(`config.${key} referenced source runtime state`);
       return undefined;
     }
@@ -385,6 +400,13 @@ const sanitizeCopiedAutomation = (input: {
       noteRebind("automation targeted a source side chat");
     }
   }
+  const eventSource = input.automation.eventSource?.trim() ?? "";
+  if (eventSource.length > 0) {
+    noteRebind(`automation event source ${eventSource} needs a paired connector`);
+  }
+  if (input.automation.config.prWatch !== undefined) {
+    noteRebind("config.prWatch needs a paired GitHub connector");
+  }
   if (input.automation.kind !== "schedule") {
     noteRebind(`automation kind ${input.automation.kind} needs an external binding`);
   }
@@ -401,6 +423,7 @@ const sanitizeCopiedAutomation = (input: {
   if (needsRebind) {
     config.needsRebind = true;
     config.rebindReason = rebindReasons.join("; ");
+    config.pausedAt = input.nowMillis;
   }
   return {
     chatId,
@@ -1236,6 +1259,7 @@ const make = Effect.gen(function* () {
             sourceChats.find((chat) => chat.kind === "home")?.chatId ??
             null;
           const sourceAutomations = yield* repository.listAutomations(source.botId);
+          const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
           const automations = yield* Effect.forEach(sourceAutomations, (automation) => {
             const sanitized = sanitizeCopiedAutomation({
               automation,
@@ -1243,6 +1267,7 @@ const make = Effect.gen(function* () {
               targetBotId: bot.botId,
               sourceHomeChatId,
               targetHomeChatId: homeChat.chatId,
+              nowMillis,
             });
             return repository.upsertAutomation({
               automationId: `${bot.botId}:copy:${automation.automationId}`,

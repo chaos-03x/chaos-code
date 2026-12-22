@@ -279,6 +279,23 @@ export interface BotPrWatchBridgeOptions {
     | undefined;
 }
 
+export type PrWatchIngestRejectionReason =
+  | "duplicate_delivery"
+  | "stale_head_sha"
+  | "no_active_watch"
+  | "bot_missing"
+  | "bot_paused"
+  | "bot_archived"
+  | "bot_not_active"
+  | "coordinator_paused_switching"
+  | "coordinator_recovering"
+  | "coordinator_not_active";
+
+type PrWatchEligibilityRejectionReason = Exclude<
+  PrWatchIngestRejectionReason,
+  "duplicate_delivery" | "stale_head_sha" | "no_active_watch"
+>;
+
 export interface IngestPrEventResult {
   readonly delivered: boolean;
   readonly duplicate: boolean;
@@ -288,7 +305,7 @@ export interface IngestPrEventResult {
   readonly actionable: boolean;
   readonly needsOwnerAction: boolean;
   readonly outcome: PrWatchOutcome | null;
-  readonly reason: "duplicate_delivery" | "stale_head_sha" | "no_active_watch" | null;
+  readonly reason: PrWatchIngestRejectionReason | null;
   readonly botId: string;
   readonly prKey: string;
   readonly headSha: string;
@@ -479,6 +496,47 @@ const serializeDetail = (detail: unknown): string | null => {
     return JSON.stringify(String(detail));
   }
 };
+
+const resolveBotWatchEligibility = Effect.fn("BotPrWatchBridge.resolveBotWatchEligibility")(
+  function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+  ): Effect.fn.Return<PrWatchEligibilityRejectionReason | null, SqlError.SqlError> {
+    const botRows = yield* sql<{ readonly status?: string | null }>`
+    SELECT * FROM bots WHERE bot_id = ${botId} LIMIT 1
+  `;
+    const botRow = botRows[0];
+    if (botRow === undefined) return "bot_missing" as const;
+    const status =
+      typeof botRow.status === "string" && botRow.status.length > 0 ? botRow.status : "active";
+    if (status !== "active") {
+      return status === "paused"
+        ? ("bot_paused" as const)
+        : status === "archived"
+          ? ("bot_archived" as const)
+          : ("bot_not_active" as const);
+    }
+    const coordinatorTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema
+    WHERE type = 'table' AND name = 'bot_coordinator_state'
+    LIMIT 1
+  `;
+    if (coordinatorTable.length > 0) {
+      const coordinatorRows = yield* sql<{ readonly status: string }>`
+      SELECT status FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+    `;
+      const coordinator = coordinatorRows[0];
+      if (coordinator !== undefined && coordinator.status !== "active") {
+        return coordinator.status === "paused_switching"
+          ? ("coordinator_paused_switching" as const)
+          : coordinator.status === "recovering"
+            ? ("coordinator_recovering" as const)
+            : ("coordinator_not_active" as const);
+      }
+    }
+    return null;
+  },
+);
 
 const waitPassiveMetadata = (input: {
   readonly watchId: string;
@@ -812,6 +870,33 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
             watchStatus: null,
             itemStatus: null,
             deliveryId: existingDelivery.delivery_id,
+          } satisfies IngestPrEventBase;
+        }
+
+        const eligibilityReason = yield* resolveBotWatchEligibility(sql, botId);
+        if (eligibilityReason !== null) {
+          return {
+            delivered: false,
+            duplicate: false,
+            stale: false,
+            accepted: false,
+            wakeBot: false,
+            actionable: false,
+            needsOwnerAction: false,
+            outcome: null,
+            reason: eligibilityReason,
+            botId,
+            prKey,
+            headSha,
+            eventKind,
+            source,
+            watchId: null,
+            itemId: null,
+            waitId: null,
+            waitStatus: null,
+            watchStatus: null,
+            itemStatus: null,
+            deliveryId: null,
           } satisfies IngestPrEventBase;
         }
 

@@ -32,6 +32,11 @@ const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR =
   "Frozen after backup restore; inspect target before retrying";
 const IN_FLIGHT_OUTBOX_STATUSES_SQL = "('pending', 'claimed', 'dispatched_unknown')";
+const IN_FLIGHT_AUTOMATION_RUN_STATUSES_SQL = "('pending', 'dispatching', 'dispatched')";
+/** Placeholder coordinator owner on a restored bot until its owner reconfirms the epoch. */
+export const BOT_POST_RESTORE_RECONFIRM_MACHINE_ID = "restore-pending";
+export const BOT_POST_RESTORE_FROZEN_AUTOMATION_ERROR =
+  "Frozen after backup restore; requires coordinator reconfirmation";
 
 export class BotBackupError extends Schema.TaggedError<BotBackupError>()("BotBackupError", {
   operation: Schema.String,
@@ -803,33 +808,83 @@ const verifyRestoredTarget = async (
   }
 };
 
-const freezeRestoredOutboxInFile = (dbPath: string, frozenAt: string): number => {
+/**
+ * Freezes everything a restored epoch must never resume on its own: mid-flight automations and
+ * connector intents become `frozen_unknown`, and every restored bot needs its owner to
+ * reconfirm the coordinator row before background work is eligible again.
+ */
+const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
+  const at = sqliteStringLiteral(frozenAt);
+  const machine = sqliteStringLiteral(BOT_POST_RESTORE_RECONFIRM_MACHINE_ID);
+  const automationError = sqliteStringLiteral(BOT_POST_RESTORE_FROZEN_AUTOMATION_ERROR);
+  return {
+    reconfirmCoordinator: [
+      `UPDATE ${schema}bot_coordinator_state
+       SET status = 'recovering',
+           updated_at = ${at}
+       WHERE status <> 'recovering'`,
+      `INSERT OR IGNORE INTO ${schema}bot_coordinator_state (
+         bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+       )
+       SELECT bot_id, ${machine}, 0, 'recovering', NULL, ${at}
+       FROM ${schema}bots
+       WHERE bot_id NOT IN (SELECT bot_id FROM ${schema}bot_coordinator_state)`,
+    ],
+    freezeAutomationRuns: `UPDATE ${schema}bot_automation_runs
+       SET status = 'frozen_unknown',
+           error_code = 'frozen_after_restore',
+           error_message = COALESCE(error_message, ${automationError}),
+           finished_at = COALESCE(finished_at, ${at}),
+           updated_at = ${at}
+       WHERE status IN ${IN_FLIGHT_AUTOMATION_RUN_STATUSES_SQL}`,
+    freezeConnectorIntents: `UPDATE ${schema}bot_connector_outbound_intents
+       SET status = 'frozen_unknown',
+           frozen_at = COALESCE(frozen_at, ${at}),
+           updated_at = ${at}
+       WHERE status = 'pending'`,
+  };
+};
+
+const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => {
   const db = new NodeSqlite.DatabaseSync(dbPath);
+  const hasTable = (name: string): boolean =>
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+    undefined;
   try {
-    const table = db
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_outbox_actions'",
-      )
-      .get();
-    if (table === undefined) return 0;
-    const row = db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM bot_outbox_actions WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
-      )
-      .get();
-    const count = Number(row?.count ?? 0);
-    if (count > 0) {
-      db.prepare(
-        `UPDATE bot_outbox_actions
-         SET status = 'frozen_unknown',
-             lease_id = NULL,
-             lease_expires_at = NULL,
-             last_error = ?,
-             updated_at = ?
-         WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
-      ).run(BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR, frozenAt);
+    const statements = restoredStateFreezeSql("", frozenAt);
+    let frozenOutboxCount = 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (hasTable("bot_outbox_actions")) {
+        const row = db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM bot_outbox_actions WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
+          )
+          .get();
+        frozenOutboxCount = Number(row?.count ?? 0);
+        if (frozenOutboxCount > 0) {
+          db.prepare(
+            `UPDATE bot_outbox_actions
+             SET status = 'frozen_unknown',
+                 lease_id = NULL,
+                 lease_expires_at = NULL,
+                 last_error = ?,
+                 updated_at = ?
+             WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
+          ).run(BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR, frozenAt);
+        }
+      }
+      if (hasTable("bot_automation_runs")) db.exec(statements.freezeAutomationRuns);
+      if (hasTable("bot_connector_outbound_intents")) db.exec(statements.freezeConnectorIntents);
+      if (hasTable("bot_coordinator_state") && hasTable("bots")) {
+        for (const statement of statements.reconfirmCoordinator) db.exec(statement);
+      }
+      db.exec("COMMIT");
+    } catch (cause) {
+      db.exec("ROLLBACK");
+      throw cause;
     }
-    return count;
+    return frozenOutboxCount;
   } finally {
     db.close();
   }
@@ -862,6 +917,52 @@ export const freezeRestoredOutboxActionsWithSql = Effect.fn(
     `;
   }
   return count;
+});
+
+const mainTableExistsWithSql = Effect.fn("BotBackupService.mainTableExistsWithSql")(function* (
+  sql: SqlClient.SqlClient,
+  name: string,
+) {
+  const rows = yield* sql<{ readonly name: string }>`
+    SELECT name FROM main.sqlite_master
+    WHERE type = 'table' AND name = ${name}
+    LIMIT 1
+  `;
+  return rows.length > 0;
+});
+
+interface RestoredStateFreezeResult {
+  readonly frozenOutboxCount: number;
+}
+
+/**
+ * After rows are restored, no mid-flight work may resume on its own: automations and connector
+ * intents captured by the backup are frozen, and every restored bot waits for its owner to
+ * reconfirm the coordinator row before background ticks can run it.
+ */
+const freezeRestoredInFlightStateWithSql = Effect.fn(
+  "BotBackupService.freezeRestoredInFlightStateWithSql",
+)(function* (sql: SqlClient.SqlClient, frozenAt: string) {
+  const statements = restoredStateFreezeSql("main.", frozenAt);
+  let frozenOutboxCount = 0;
+  if (yield* mainTableExistsWithSql(sql, "bot_outbox_actions")) {
+    frozenOutboxCount = yield* freezeRestoredOutboxActionsWithSql(sql, frozenAt);
+  }
+  if (yield* mainTableExistsWithSql(sql, "bot_automation_runs")) {
+    yield* sql.unsafe(statements.freezeAutomationRuns);
+  }
+  if (yield* mainTableExistsWithSql(sql, "bot_connector_outbound_intents")) {
+    yield* sql.unsafe(statements.freezeConnectorIntents);
+  }
+  if (
+    (yield* mainTableExistsWithSql(sql, "bot_coordinator_state")) &&
+    (yield* mainTableExistsWithSql(sql, "bots"))
+  ) {
+    for (const statement of statements.reconfirmCoordinator) {
+      yield* sql.unsafe(statement);
+    }
+  }
+  return { frozenOutboxCount } satisfies RestoredStateFreezeResult;
 });
 
 const verifyStagedForeignKeys = (dbPath: string): void => {
@@ -1132,7 +1233,7 @@ const restoreBackupImpl = async (
     const frozenOutboxCount =
       options.freezePendingOutbound === false
         ? 0
-        : freezeRestoredOutboxInFile(targetDbPath, frozenAt);
+        : freezeRestoredStateInFile(targetDbPath, frozenAt);
 
     return {
       backupDir,
@@ -1192,6 +1293,11 @@ export interface RestoreBotBackupIntoLiveDatabaseOptions {
    * Defaults to `true`: restored in-flight outbox rows become `frozen_unknown`.
    */
   readonly freezePendingOutbound?: boolean | undefined;
+  /**
+   * Test seam invoked after the snapshot commits and before the post-commit integrity check.
+   * Throwing takes the same failure path as a failed integrity check.
+   */
+  readonly afterApply?: (() => void) | undefined;
 }
 
 export interface BotBackupLiveRestoreResult {
@@ -1204,8 +1310,8 @@ export interface BotBackupLiveRestoreResult {
   readonly frozenOutboxCount: number;
   /** Pre-restore database snapshot kept for manual rollback. */
   readonly rollbackBackupDir: string;
-  /** A restored epoch always needs coordinator confirmation before resuming delivery. */
-  readonly requiresCoordinatorReconfirm: true;
+  /** A restored epoch needs owner confirmation before automations or delivery resume. */
+  readonly requiresCoordinatorReconfirm: boolean;
 }
 
 const validatedTableName = (name: string): string => {
@@ -1301,22 +1407,27 @@ const applySnapshotToLive = Effect.fn("BotBackupService.applySnapshotToLive")(fu
         });
       }
     }
+    // Order across every live table, not only the restored ones: a table absent from an older
+    // backup still holds stale rows here, and it must be emptied before the rows go back.
+    const liveTableNames = [...liveTables];
     const constraints: Array<{ readonly child: string; readonly parent: string }> = [];
-    for (const table of restoredTables) {
+    for (const table of liveTableNames) {
       const foreignKeys = yield* sql.unsafe<{ readonly parent: string }>(
-        `SELECT "table" AS parent FROM pragma_foreign_key_list(${sqliteStringLiteral(table)}, ${sqliteStringLiteral(alias)})`,
+        `SELECT "table" AS parent FROM pragma_foreign_key_list(${sqliteStringLiteral(table)}, 'main')`,
       );
       for (const foreignKey of foreignKeys) {
         constraints.push({ child: table, parent: foreignKey.parent });
       }
     }
-    const ordered = orderTablesParentsFirst(restoredTables, constraints);
+    const orderedLive = orderTablesParentsFirst(liveTableNames, constraints);
+    const restoredSet = new Set(restoredTables);
+    const orderedRestored = orderedLive.filter((table) => restoredSet.has(table));
     // Deferred checks let rows arrive in any order; they are verified before COMMIT.
     yield* sql.unsafe("PRAGMA defer_foreign_keys = ON");
-    for (const table of [...ordered].reverse()) {
+    for (const table of [...orderedLive].reverse()) {
       yield* sql.unsafe(`DELETE FROM main."${table}"`);
     }
-    for (const table of ordered) {
+    for (const table of orderedRestored) {
       const liveColumns = yield* sql.unsafe<{ readonly name: string }>(
         `SELECT name FROM pragma_table_info(${sqliteStringLiteral(table)}, 'main')`,
       );
@@ -1340,8 +1451,9 @@ const applySnapshotToLive = Effect.fn("BotBackupService.applySnapshotToLive")(fu
       );
     }
     let frozenOutboxCount = 0;
-    if (input.freezePendingOutbound && liveTables.has("bot_outbox_actions")) {
-      frozenOutboxCount = yield* freezeRestoredOutboxActionsWithSql(sql, input.frozenAt);
+    if (input.freezePendingOutbound) {
+      frozenOutboxCount = (yield* freezeRestoredInFlightStateWithSql(sql, input.frozenAt))
+        .frozenOutboxCount;
     }
     const foreignKeyViolations = yield* sql<{ readonly table: string }>`
       PRAGMA main.foreign_key_check
@@ -1373,10 +1485,9 @@ const applySnapshotToLive = Effect.fn("BotBackupService.applySnapshotToLive")(fu
 });
 
 /**
- * Maintenance-mode restore over an already-open bot database. The backup is verified and
- * staged (integrity + foreign keys), the live database is snapshotted to `.pre-restore-*`,
- * blobs are copied additively, and user tables are replaced atomically on the live connection.
- * Restored in-flight outbound rows are frozen so an old epoch never replays.
+ * Maintenance-mode restore over an already-open bot database: verified and staged backup,
+ * `.pre-restore-*` snapshot, additive blobs, then one atomic row swap. In-flight outbound work
+ * is frozen and every restored bot waits for owner coordinator reconfirmation.
  */
 export const restoreBackupIntoLiveDatabase = Effect.fn(
   "BotBackupService.restoreBackupIntoLiveDatabase",
@@ -1393,6 +1504,8 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
   const rollbackDir = NodePath.join(stateDir, `.pre-restore-${token}`);
   const rollbackDbPath = NodePath.join(rollbackDir, BOT_BACKUP_DB_FILENAME);
   const alias = `restore_src_${token}`;
+  let enteredLiveApply = false;
+  let rollbackFailed = false;
 
   const program = Effect.gen(function* () {
     const verification = yield* Effect.tryPromise({
@@ -1448,11 +1561,17 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
       freezePendingOutbound,
       frozenAt,
     });
+    enteredLiveApply = true;
 
     const postCommitIntegrity = yield* sql<{ readonly integrity_check: string }>`
       PRAGMA main.integrity_check
     `;
-    if (postCommitIntegrity[0]?.integrity_check !== "ok") {
+    const integrity = postCommitIntegrity[0]?.integrity_check;
+    const seamFailed =
+      options.afterApply === undefined
+        ? false
+        : Exit.isFailure(yield* Effect.exit(Effect.sync(() => options.afterApply?.())));
+    if (seamFailed || integrity !== "ok") {
       const rolledBack = yield* Effect.exit(
         applySnapshotToLive(sql, {
           stagedDbPath: rollbackDbPath,
@@ -1461,6 +1580,7 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
           frozenAt,
         }),
       );
+      rollbackFailed = Exit.isFailure(rolledBack);
       return yield* new BotBackupError({
         operation: "restoreBackup",
         detail: Exit.isSuccess(rolledBack)
@@ -1478,12 +1598,19 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
       restoredBlobs: verification.manifest.blobs.length,
       frozenOutboxCount: applied.frozenOutboxCount,
       rollbackBackupDir: rollbackDir,
-      requiresCoordinatorReconfirm: true,
+      requiresCoordinatorReconfirm: freezePendingOutbound,
     } satisfies BotBackupLiveRestoreResult;
   });
 
   const exit = yield* Effect.exit(program);
-  const discarded = Exit.isFailure(exit) ? [stagingDir, rollbackDir] : [stagingDir];
+  // A failed rollback leaves the live database in the restored state, so the pre-restore
+  // snapshot is the operator's only recovery path: never delete it in that case.
+  const preserveRollbackDir = enteredLiveApply && rollbackFailed;
+  const discarded = Exit.isFailure(exit)
+    ? preserveRollbackDir
+      ? [stagingDir]
+      : [stagingDir, rollbackDir]
+    : [stagingDir];
   yield* Effect.promise(async () => {
     for (const target of discarded) {
       await removePath(target).catch(() => undefined);

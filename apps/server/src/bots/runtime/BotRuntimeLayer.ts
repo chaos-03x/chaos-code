@@ -28,7 +28,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import * as Semaphore from "effect/Semaphore";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -56,6 +55,7 @@ import * as BotSchema from "../store/BotSchema.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotAnswerService from "./BotAnswerService.ts";
 import * as BotService from "./BotService.ts";
@@ -69,50 +69,11 @@ export const BOT_HOME_BLOBS_DIRNAME = "home";
 
 /**
  * Serializes maintenance restores with background ticks. A restore holds the gate for its
- * whole run; ticks that would overlap it are skipped instead of racing the database swap.
+ * whole run; writes that would overlap it fail fast and ticks are skipped instead of racing
+ * the database swap.
  */
-export class BotMaintenanceGate extends Context.Service<
-  BotMaintenanceGate,
-  {
-    readonly active: Effect.Effect<boolean>;
-    readonly runExclusive: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
-    /** Runs background work only when no maintenance restore is pending or running. */
-    readonly runBackground: <A, E, R>(
-      effect: Effect.Effect<A, E, R>,
-    ) => Effect.Effect<Option.Option<A>, E, R>;
-  }
->()("t3/bots/runtime/BotRuntimeLayer/BotMaintenanceGate") {}
-
-const layerBotMaintenanceGate: Layer.Layer<BotMaintenanceGate> = Layer.effect(
-  BotMaintenanceGate,
-  Effect.gen(function* () {
-    const permits = yield* Semaphore.make(1);
-    const active = yield* Ref.make(false);
-    const pending = yield* Ref.make(0);
-    const runExclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      Effect.acquireUseRelease(
-        Ref.update(pending, (count) => count + 1),
-        () =>
-          permits.withPermits(1)(
-            Effect.acquireUseRelease(
-              Ref.set(active, true),
-              () => effect,
-              () => Ref.set(active, false),
-            ),
-          ),
-        () => Ref.update(pending, (count) => count - 1),
-      );
-    const runBackground = Effect.fn("BotMaintenanceGate.runBackground")(function* <A, E, R>(
-      effect: Effect.Effect<A, E, R>,
-    ) {
-      if ((yield* Ref.get(pending)) > 0) return Option.none<A>();
-      const acquired = yield* permits.takeIfAvailable(1);
-      if (!acquired) return Option.none<A>();
-      return yield* Effect.ensuring(effect.pipe(Effect.asSome), permits.release(1));
-    });
-    return BotMaintenanceGate.of({ active: Ref.get(active), runExclusive, runBackground });
-  }),
-);
+export { BotMaintenanceGate, layerBotMaintenanceGate };
+export type { BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
 
 export type BotRuntimeServices =
   | BotPersistence.BotDatabase
@@ -1429,8 +1390,12 @@ const layerEnabledRuntime = (
       ).pipe(Layer.provide(layerDatabase));
 
       // Bot MCP memory writes mirror into the snapshot store, so the snapshot service must be
-      // in context when the MCP service is built.
-      const layerMcpService = BotMcpService.layer.pipe(Layer.provide(layerStorage));
+      // in context when the MCP service is built. The maintenance gate is captured too so MCP
+      // writes fail fast while a restore holds it.
+      const layerMcpService = BotMcpService.layer.pipe(
+        Layer.provide(layerStorage),
+        Layer.provideMerge(layerBotMaintenanceGate),
+      );
       // Chat creation records its bot through BotService before launching the native thread.
       const layerConversationService = BotConversationService.layer.pipe(
         Layer.provide(BotService.layer),

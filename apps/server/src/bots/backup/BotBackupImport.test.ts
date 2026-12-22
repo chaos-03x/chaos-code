@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -20,10 +21,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as BotBackup from "./BotBackupService.ts";
 import * as BotImport from "./BotImportService.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 
 class TestFixtureError extends Schema.TaggedError<TestFixtureError>()("TestFixtureError", {
   detail: Schema.String,
@@ -287,7 +290,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 3);
+        assert.equal(verification.manifest.db.schemaVersion, 4);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1152,6 +1155,591 @@ it.effect(
             assert.equal(manifestAfterRetry.files.length, 4);
           }),
         );
+      }),
+    ),
+);
+
+const automationLayerFor = (stateDir: string, dispatches: Array<string>) =>
+  BotAutomationService.layerWithOptions({
+    dispatch: (input) =>
+      Effect.sync(() => {
+        dispatches.push(input.run.runId);
+      }),
+  }).pipe(
+    Layer.provideMerge(
+      Layer.merge(
+        botLayerFor(stateDir),
+        Layer.succeed(Scheduler.Scheduler, Scheduler.Scheduler.of({ register: () => Effect.void })),
+      ),
+    ),
+  );
+
+const execOnDatabase = (dbPath: string, statement: string) =>
+  attempt(async () => {
+    const handle = new NodeSqlite.DatabaseSync(dbPath);
+    try {
+      handle.exec(statement);
+    } finally {
+      handle.close();
+    }
+  });
+
+/** Rewrites a flat backup's database and manifest so a tampered-but-consistent release verifies. */
+const rewriteFlatBackupManifest = (contentDir: string) =>
+  attempt(async () => {
+    const dbPath = NodePath.join(contentDir, "bots.sqlite");
+    const dbBytes = await NodeFSP.readFile(dbPath);
+    const manifestPath = NodePath.join(contentDir, "manifest.json");
+    const manifest = JSON.parse(
+      await NodeFSP.readFile(manifestPath, "utf8"),
+    ) as BotBackup.BotBackupManifest;
+    const payload = {
+      format: manifest.format,
+      manifestVersion: manifest.manifestVersion,
+      createdAt: manifest.createdAt,
+      db: {
+        path: manifest.db.path,
+        sha256: sha256Bytes(dbBytes),
+        bytes: dbBytes.byteLength,
+        schemaVersion: manifest.db.schemaVersion,
+      },
+      blobs: manifest.blobs,
+    };
+    await NodeFSP.writeFile(
+      manifestPath,
+      JSON.stringify({
+        ...payload,
+        manifestDigest: BotBackup.computeBackupManifestDigest(payload),
+      }),
+    );
+  });
+
+it.effect(
+  "P0-1: a live restore reconfirms every bot and freezes outbox, automation runs and connector intents",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "reconfirm-state");
+        const blobDir = path.join(root, "reconfirm-blobs");
+        const backupDir = path.join(root, "reconfirm-backup");
+        const nowMillis = 1780308000000;
+        const nowIso = "2026-06-01T10:00:00.000Z";
+
+        const seeded = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-reconfirm-a", name: "Reconfirm A" });
+          yield* repo.createBot({ botId: "bot-reconfirm-b", name: "Reconfirm B" });
+          const automation = yield* repo.upsertAutomation({
+            botId: "bot-reconfirm-a",
+            name: "Hourly",
+            schedule: "0 * * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+          });
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  UPDATE bots SET status = 'active'
+                  WHERE bot_id IN ('bot-reconfirm-a', 'bot-reconfirm-b')
+                `;
+                yield* sql`
+                  INSERT INTO bot_coordinator_state (
+                    bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+                  ) VALUES (
+                    'bot-reconfirm-a', 'env-reconfirm', 3, 'active', NULL, ${nowIso}
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_outbox_actions (
+                    action_id, idempotency_key, target_environment_id, target_thread_id,
+                    command_type, payload_json, payload_digest, bot_id, bot_epoch, status,
+                    created_at, updated_at
+                  ) VALUES (
+                    'action-reconfirm-pending', 'idem-reconfirm-pending', 'env-reconfirm',
+                    'thread:reconfirm', 'thread.send', '{"text":"pending"}', 'digest',
+                    'bot-reconfirm-a', 3, 'pending', ${nowIso}, ${nowIso}
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_automation_runs (
+                    run_id, automation_id, bot_id, trigger, dedupe_key, status,
+                    scheduled_for, created_at, updated_at
+                  ) VALUES (
+                    'run-reconfirm-inflight', ${automation.automationId}, 'bot-reconfirm-a',
+                    'scheduled', 'reconfirm-inflight', 'dispatching', ${nowIso},
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_connector_outbound_intents (
+                    intent_id, platform, account_id, inbound_event_id, origin_json, body,
+                    status, created_at, updated_at
+                  ) VALUES (
+                    'intent-reconfirm-pending', 'discord', 'account-reconfirm',
+                    'event-reconfirm', '{}', 'hello', 'pending', ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const manifest = yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+          return { automationId: automation.automationId, manifest };
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const restored = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const result = yield* BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir,
+            stateDir,
+            blobDir,
+            freezePendingOutbound: true,
+          });
+          const coordinators = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly bot_id: string;
+                  readonly status: string;
+                  readonly active_machine_id: string;
+                  readonly active_epoch: number;
+                }>`
+                  SELECT bot_id, status, active_machine_id, active_epoch
+                  FROM bot_coordinator_state
+                  ORDER BY bot_id ASC
+                `,
+            ),
+          );
+          const outbox = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly status: string; readonly last_error: string | null }>`
+                  SELECT status, last_error FROM bot_outbox_actions
+                  WHERE action_id = 'action-reconfirm-pending'
+                `,
+            ),
+          );
+          const runs = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly status: string;
+                  readonly error_code: string | null;
+                  readonly error_message: string | null;
+                  readonly finished_at: string | null;
+                }>`
+                  SELECT status, error_code, error_message, finished_at
+                  FROM bot_automation_runs
+                  WHERE run_id = 'run-reconfirm-inflight'
+                `,
+            ),
+          );
+          const intents = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly status: string; readonly frozen_at: string | null }>`
+                  SELECT status, frozen_at FROM bot_connector_outbound_intents
+                  WHERE intent_id = 'intent-reconfirm-pending'
+                `,
+            ),
+          );
+          return { result, coordinators, outbox, runs, intents };
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        assert.isTrue(restored.result.requiresCoordinatorReconfirm);
+        assert.equal(restored.result.frozenOutboxCount, 1);
+        assert.deepStrictEqual(
+          restored.coordinators.map((row) => row.bot_id),
+          ["bot-reconfirm-a", "bot-reconfirm-b"],
+        );
+        assert.isTrue(restored.coordinators.every((row) => row.status === "recovering"));
+        const botA = restored.coordinators.find((row) => row.bot_id === "bot-reconfirm-a");
+        assert.equal(botA?.active_machine_id, "env-reconfirm");
+        assert.equal(Number(botA?.active_epoch), 3);
+        const botB = restored.coordinators.find((row) => row.bot_id === "bot-reconfirm-b");
+        assert.equal(botB?.active_machine_id, "restore-pending");
+        assert.equal(Number(botB?.active_epoch), 0);
+
+        assert.equal(restored.outbox[0]?.status, "frozen_unknown");
+        assert.include(restored.outbox[0]?.last_error ?? "", "Frozen after backup restore");
+        assert.equal(restored.runs[0]?.status, "frozen_unknown");
+        assert.equal(restored.runs[0]?.error_code, "frozen_after_restore");
+        assert.include(
+          restored.runs[0]?.error_message ?? "",
+          "requires coordinator reconfirmation",
+        );
+        assert.isNotNull(restored.runs[0]?.finished_at ?? null);
+        assert.equal(restored.intents[0]?.status, "frozen_unknown");
+        assert.isNotNull(restored.intents[0]?.frozen_at ?? null);
+
+        // A run that becomes due right after the restore must not dispatch: the coordinator row
+        // is `recovering` until the owner reconfirms it.
+        const dispatches: Array<string> = [];
+        const ticked = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const automation = yield* BotAutomationService.BotAutomationService;
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  INSERT INTO bot_automation_runs (
+                    run_id, automation_id, bot_id, trigger, dedupe_key, status,
+                    scheduled_for, epoch, created_at, updated_at
+                  ) VALUES (
+                    'run-reconfirm-due', ${seeded.automationId}, 'bot-reconfirm-a',
+                    'scheduled', 'reconfirm-due', 'pending', ${nowIso}, 3, ${nowIso}, ${nowIso}
+                  )
+                `,
+            ),
+          );
+          const touched = yield* automation.tick(nowMillis);
+          const rows = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly status: string;
+                  readonly error_code: string | null;
+                }>`
+                  SELECT status, error_code FROM bot_automation_runs
+                  WHERE run_id = 'run-reconfirm-due'
+                `,
+            ),
+          );
+          return { touched, row: rows[0] };
+        }).pipe(Effect.provide(automationLayerFor(stateDir, dispatches)));
+
+        // A recovering coordinator leaves pending work queued instead of dispatching or dropping
+        // it, so the run waits for the owner reconfirmation.
+        assert.deepStrictEqual(dispatches, []);
+        assert.lengthOf(ticked.touched, 0);
+        assert.equal(ticked.row?.status, "pending");
+        assert.isNull(ticked.row?.error_code ?? null);
+        assert.isFalse(
+          yield* Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            const rows = yield* db.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_automation_runs
+                    WHERE status IN ('dispatching', 'dispatched')
+                  `,
+              ),
+            );
+            return Number(rows[0]?.count ?? 0) > 0;
+          }).pipe(Effect.provide(botLayerFor(stateDir))),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "P1-3: a backup carrying proactive settings and pause watermarks restores into a migrated database",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "v4-state");
+        const blobDir = path.join(root, "v4-blobs");
+        const backupDir = path.join(root, "v4-backup");
+        const botId = "bot-v4-tables";
+        const savedAt = "2026-02-01T00:00:00.000Z";
+        const watermark = 1893456000000;
+
+        const manifest = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId, name: "V4 Tables" });
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  INSERT INTO bot_proactive_settings (
+                    bot_id, look_around_json, tidy_up_json, updated_at
+                  ) VALUES (${botId}, '{"enabled":true}', NULL, ${savedAt})
+                `;
+                yield* sql`
+                  INSERT INTO bot_automation_bot_pause_watermarks (
+                    bot_id, paused_watermark_ms, updated_at
+                  ) VALUES (${botId}, ${watermark}, ${savedAt})
+                `;
+              }),
+            ),
+          );
+          return yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const restoredStateDir = path.join(root, "v4-restored");
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(restoredStateDir, "bots.sqlite"),
+          targetBlobDir: path.join(restoredStateDir, "home-blobs"),
+        });
+        assert.equal(restored.manifest.manifestDigest, manifest.manifestDigest);
+
+        const rows = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const proactive = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly look_around_json: string | null }>`
+                  SELECT look_around_json FROM bot_proactive_settings WHERE bot_id = ${botId}
+                `,
+            ),
+          );
+          const watermarks = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly paused_watermark_ms: number }>`
+                  SELECT paused_watermark_ms FROM bot_automation_bot_pause_watermarks
+                  WHERE bot_id = ${botId}
+                `,
+            ),
+          );
+          const bots = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly bot_id: string }>`SELECT bot_id FROM bots`,
+            ),
+          );
+          return { proactive, watermarks, bots };
+        }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
+
+        assert.equal(rows.proactive[0]?.look_around_json, '{"enabled":true}');
+        assert.equal(Number(rows.watermarks[0]?.paused_watermark_ms), watermark);
+        assert.deepStrictEqual(
+          rows.bots.map((bot) => bot.bot_id),
+          [botId],
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "P1-3: a live restore clears stale rows from live tables the backup does not contain",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "stale-table-state");
+        const blobDir = path.join(root, "stale-table-blobs");
+        const backupDir = path.join(root, "stale-table-backup");
+        const savedAt = "2026-02-01T00:00:00.000Z";
+        const staleBotId = "bot-stale-watermark";
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-older-backup", name: "Older Backup" });
+          yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        // Re-stage the release as a legacy flat backup that predates the v4 table, keeping the
+        // manifest internally consistent so only the missing table distinguishes it.
+        const verification = yield* BotBackup.verifyBackup(backupDir);
+        const olderDir = path.join(root, "older-flat-backup");
+        yield* attempt(() =>
+          NodeFSP.cp(NodePath.dirname(verification.dbPath), olderDir, { recursive: true }),
+        );
+        yield* execOnDatabase(
+          NodePath.join(olderDir, "bots.sqlite"),
+          "DROP TABLE bot_automation_bot_pause_watermarks",
+        );
+        yield* rewriteFlatBackupManifest(olderDir);
+
+        const outcome = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  INSERT INTO bot_automation_bot_pause_watermarks (
+                    bot_id, paused_watermark_ms, updated_at
+                  ) VALUES (${staleBotId}, ${1893456000000}, ${savedAt})
+                `,
+            ),
+          );
+          const before = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count FROM bot_automation_bot_pause_watermarks
+                `,
+            ),
+          );
+          const restored = yield* BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir: olderDir,
+            stateDir,
+            blobDir,
+            freezePendingOutbound: true,
+          });
+          const after = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly bot_id: string }>`
+                  SELECT bot_id FROM bot_automation_bot_pause_watermarks
+                `,
+            ),
+          );
+          const bots = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly bot_id: string }>`SELECT bot_id FROM bots`,
+            ),
+          );
+          return { before: Number(before[0]?.count ?? 0), restored, after, bots };
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        assert.equal(outcome.before, 1);
+        assert.equal(outcome.restored.schemaVersion, 4);
+        assert.deepStrictEqual(outcome.after, []);
+        assert.deepStrictEqual(
+          outcome.bots.map((bot) => bot.bot_id),
+          ["bot-older-backup"],
+        );
+      }),
+    ),
+);
+
+it.effect("P2-1: a failed post-commit rollback keeps the pre-restore snapshot on disk", () =>
+  withTempRoot((root) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const stateDir = path.join(root, "rollback-preserve-state");
+      const blobDir = path.join(root, "rollback-preserve-blobs");
+      const backupDir = path.join(root, "rollback-preserve-backup");
+
+      yield* Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        const repo = yield* BotRepository.BotRepository;
+        yield* repo.createBot({ botId: "bot-rollback-preserve", name: "Rollback Preserve" });
+        yield* BotBackup.createBackup({
+          sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+          blobDir,
+          backupDir,
+        });
+      }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+      const failure = yield* Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        return yield* Effect.flip(
+          BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir,
+            stateDir,
+            blobDir,
+            freezePendingOutbound: true,
+            afterApply: () => {
+              const rollbackDir = NodeFS.readdirSync(stateDir).find((entry) =>
+                entry.startsWith(".pre-restore-"),
+              );
+              assert.isDefined(rollbackDir);
+              NodeFS.writeFileSync(
+                NodePath.join(stateDir, rollbackDir ?? "", "bots.sqlite"),
+                "not a database",
+              );
+              throw new Error("simulated post-commit failure");
+            },
+          }),
+        );
+      }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+      assert.equal(failure._tag, "BotBackupError");
+      assert.include(failure.message, "rollback to");
+      assert.include(failure.message, "failed");
+      const entries = yield* attempt(() => NodeFSP.readdir(stateDir));
+      const rollbackDir = entries.find((entry) => entry.startsWith(".pre-restore-"));
+      assert.isDefined(rollbackDir);
+      assert.isTrue(yield* exists(path.join(stateDir, rollbackDir ?? "", "bots.sqlite")));
+      assert.isFalse(entries.some((entry) => entry.startsWith(".restore-staging-")));
+    }),
+  ),
+);
+
+it.effect(
+  "P2-2: an imported draft automation drops scheduler-owned config and records pausedAt",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "scheduler-owned-source");
+        yield* writeFile(
+          NodePath.join(sourceDir, "schedules.json"),
+          JSON.stringify([
+            {
+              name: "Draft",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              enabled: true,
+              config: {
+                prompt: "Review the queue.",
+                pausedAt: 1,
+                resumedAt: 2,
+                ownerEpoch: 3,
+                nextRunAt: "2030-01-01T00:00:00.000Z",
+                lastRunAt: "2029-01-01T00:00:00.000Z",
+                executableAfterMs: 4,
+                resumeFloorMs: 5,
+              },
+            },
+          ]),
+        );
+        const plan = yield* BotImport.planImport(sourceDir);
+        const stateDir = path.join(root, "scheduler-owned-state");
+        const automations = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-scheduler-owned", name: "Scheduler Owned" });
+          yield* BotImport.applyImportPlan(plan, {
+            botId: "bot-scheduler-owned",
+            selectedIds: plan.items.map((item) => item.id),
+            botRepo: repo,
+          });
+          return yield* repo.listAutomations("bot-scheduler-owned");
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        assert.equal(automations.length, 1);
+        const imported = automations[0];
+        assert.equal(imported?.status, "paused");
+        assert.isFalse(imported?.enabled ?? true);
+        const config = imported?.config ?? {};
+        assert.equal(config.prompt, "Review the queue.");
+        assert.isNumber(config.pausedAt);
+        for (const key of [
+          "resumedAt",
+          "ownerEpoch",
+          "nextRunAt",
+          "lastRunAt",
+          "executableAfterMs",
+          "resumeFloorMs",
+        ]) {
+          assert.isFalse(key in config, `expected imported config to drop ${key}`);
+        }
       }),
     ),
 );

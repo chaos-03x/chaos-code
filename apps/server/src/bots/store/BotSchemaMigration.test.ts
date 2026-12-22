@@ -23,6 +23,8 @@ const LEGACY_V2_MIGRATIONS = [
   ...BotSchema.BOT_V2_MIGRATIONS,
 ];
 
+const LEGACY_V3_MIGRATIONS = [...LEGACY_V2_MIGRATIONS, ...BotSchema.BOT_V3_MIGRATIONS];
+
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -95,7 +97,7 @@ const seedLegacyBot = (botId: string) =>
     `;
   });
 
-it.effect("upgrades a fresh database to v3 and reopens idempotently", () =>
+it.effect("upgrades a fresh database to v4 and reopens idempotently", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
       const first = yield* openWith(
@@ -111,6 +113,13 @@ it.effect("upgrades a fresh database to v3 and reopens idempotently", () =>
               `,
             ),
             tables: yield* db.transaction(tableNames),
+            prWatchEventPk: yield* db.transaction(
+              sqlRows<{ readonly name: string }>`
+                SELECT name FROM pragma_table_info('bot_pr_watch_events')
+                WHERE pk > 0
+                ORDER BY pk
+              `.pipe(Effect.map((rows) => rows.map((row) => row.name))),
+            ),
             checks: yield* db.transaction(integrityCheck),
             reapplied: yield* db.migrate,
           };
@@ -118,14 +127,16 @@ it.effect("upgrades a fresh database to v3 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 3);
-      assert.equal(first.health.latestMigrationVersion, 3);
+      assert.equal(first.health.schemaVersion, 4);
+      assert.equal(first.health.latestMigrationVersion, 4);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
         { version: 2, name: "UnifiedBotTables" },
         { version: 3, name: "CoreV2AuthoritativeSchema" },
+        { version: 4, name: "PerBotPrWatchEventsAndAutomationState" },
       ]);
+      assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
       assert.deepStrictEqual(first.checks.integrity, ["ok"]);
       assert.deepStrictEqual(first.checks.foreignKeys, []);
 
@@ -150,6 +161,8 @@ it.effect("upgrades a fresh database to v3 and reopens idempotently", () =>
         "bot_automation_runs",
         "bot_automation_suggestions",
         "bot_pr_watch_events",
+        "bot_proactive_settings",
+        "bot_automation_bot_pause_watermarks",
         "bot_look_around_state",
         "bot_groups",
         "bot_group_members",
@@ -272,7 +285,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 3);
+      assert.equal(upgraded.health.schemaVersion, 4);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -804,6 +817,155 @@ it.effect(
         assert.equal(byThread.get("thread-no-instance")?.status, "needs_rebuild");
         assert.equal(byThread.get("thread-no-instance")?.provider_session_id, "provider-session-2");
         assert.equal(byThread.get("thread-complete")?.status, "active");
+      }),
+    ),
+);
+
+it.effect(
+  "upgrades a v3 database to v4, preserves legacy PR watch events with backfilled bot ids, and adds missing automation tables",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* openWith(
+          stateDir,
+          LEGACY_V3_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            yield* db.transaction(seedLegacyBot("bot-v3"));
+            yield* db.transaction(seedLegacyBot("bot-v3-peer"));
+            yield* db.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`
+                  INSERT INTO automations (
+                    automation_id, bot_id, chat_id, name, time_zone, created_at, updated_at
+                  ) VALUES (
+                    'automation-v3', 'bot-v3', 'bot-v3-home', 'Legacy automation',
+                    'UTC', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                  )
+                `;
+                // Reproduce the pre-v4 shape: no proactive/watermark tables and a global PR event key.
+                yield* sql`DROP TABLE IF EXISTS bot_proactive_settings`;
+                yield* sql`DROP TABLE IF EXISTS bot_automation_bot_pause_watermarks`;
+                yield* sql`DROP TABLE bot_pr_watch_events`;
+                yield* sql`
+                  CREATE TABLE bot_pr_watch_events (
+                    pr_key TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    automation_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    source_event_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (pr_key, head_sha, event_kind)
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_pr_watch_events (
+                    pr_key, head_sha, event_kind, automation_id, source, source_event_id, created_at
+                  ) VALUES
+                    (
+                      'owner/repo#1', 'sha-1', 'ci_failed', 'automation-v3', 't3_watch',
+                      'evt-1', '2026-01-01T00:00:00.000Z'
+                    ),
+                    (
+                      'owner/repo#2', 'sha-2', 'ci_passed', 'automation-missing', 'webhook',
+                      'evt-2', '2026-01-01T00:00:00.000Z'
+                    )
+                `;
+              }),
+            );
+          }),
+        );
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            const rows = yield* db.transaction(
+              sqlRows<{
+                readonly bot_id: string;
+                readonly pr_key: string;
+                readonly head_sha: string;
+                readonly event_kind: string;
+                readonly automation_id: string;
+                readonly source: string;
+                readonly source_event_id: string;
+                readonly created_at: string;
+              }>`
+                SELECT
+                  bot_id, pr_key, head_sha, event_kind, automation_id, source,
+                  source_event_id, created_at
+                FROM bot_pr_watch_events
+                ORDER BY pr_key
+              `,
+            );
+            const primaryKey = yield* db.transaction(
+              sqlRows<{ readonly name: string }>`
+                SELECT name FROM pragma_table_info('bot_pr_watch_events')
+                WHERE pk > 0
+                ORDER BY pk
+              `.pipe(Effect.map((pkRows) => pkRows.map((row) => row.name))),
+            );
+            const proactive = yield* db.transaction(columnNames("bot_proactive_settings"));
+            const watermarks = yield* db.transaction(
+              columnNames("bot_automation_bot_pause_watermarks"),
+            );
+            return {
+              health: yield* db.health,
+              reapplied: yield* db.migrate,
+              tables: yield* db.transaction(tableNames),
+              rows,
+              primaryKey,
+              proactive,
+              watermarks,
+              checks: yield* db.transaction(integrityCheck),
+            };
+          }),
+        );
+
+        assert.isTrue(upgraded.health.ok);
+        assert.equal(upgraded.health.schemaVersion, 4);
+        assert.deepStrictEqual(upgraded.reapplied, []);
+        assert.include(upgraded.tables, "bot_proactive_settings");
+        assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
+        assert.deepStrictEqual(upgraded.primaryKey, ["bot_id", "pr_key", "head_sha", "event_kind"]);
+        assert.deepStrictEqual(upgraded.proactive, [
+          "bot_id",
+          "look_around_json",
+          "tidy_up_json",
+          "updated_at",
+        ]);
+        assert.deepStrictEqual(upgraded.watermarks, [
+          "bot_id",
+          "paused_watermark_ms",
+          "updated_at",
+        ]);
+        assert.deepStrictEqual(upgraded.rows, [
+          {
+            bot_id: "bot-v3",
+            pr_key: "owner/repo#1",
+            head_sha: "sha-1",
+            event_kind: "ci_failed",
+            automation_id: "automation-v3",
+            source: "t3_watch",
+            source_event_id: "evt-1",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            bot_id: "unknown",
+            pr_key: "owner/repo#2",
+            head_sha: "sha-2",
+            event_kind: "ci_passed",
+            automation_id: "automation-missing",
+            source: "webhook",
+            source_event_id: "evt-2",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        ]);
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
       }),
     ),
 );

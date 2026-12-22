@@ -573,6 +573,94 @@ it.effect(
 );
 
 it.effect(
+  "copyBot pauses scheduler automations bound to event sources, prWatch or foreign bots and strips scheduler-owned config",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+
+          const source = yield* bots.createBotBlank({ name: "Adversarial Copy Source" });
+          const sourceId = source.bot.botId;
+          yield* repository.upsertAutomation({
+            automationId: "source-slack-schedule",
+            botId: sourceId,
+            kind: "schedule",
+            eventSource: "slack",
+            name: "Slack scheduled brief",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+            config: {
+              executableAfterMs: 9999999999999,
+              pausedAt: 11111,
+              resumedAt: 22222,
+              nextRunAt: "2099-01-01T00:00:00.000Z",
+              lastRunAt: "2020-01-01T00:00:00.000Z",
+              ownerEpoch: 5,
+              resumeFloorMs: 33333,
+              botId: "some-third-bot",
+            },
+          });
+          yield* repository.upsertAutomation({
+            automationId: "source-self-bot-schedule",
+            botId: sourceId,
+            kind: "schedule",
+            name: "Self bot schedule",
+            schedule: "0 10 * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+            config: { botId: sourceId, prompt: "Keep me." },
+          });
+
+          const copied = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "Adversarial Copy",
+            includeMemory: false,
+          });
+          const byName = new Map(copied.automations.map((item) => [item.name, item]));
+          const slackSchedule = byName.get("Slack scheduled brief");
+          const selfBotSchedule = byName.get("Self bot schedule");
+          assert.isDefined(slackSchedule);
+          assert.isDefined(selfBotSchedule);
+          if (slackSchedule === undefined || selfBotSchedule === undefined) return;
+
+          assert.isFalse(slackSchedule.enabled);
+          assert.equal(slackSchedule.status, "paused");
+          assert.equal(slackSchedule.config.needsRebind, true);
+          for (const strippedKey of [
+            "executableAfterMs",
+            "resumedAt",
+            "nextRunAt",
+            "lastRunAt",
+            "ownerEpoch",
+            "resumeFloorMs",
+            "botId",
+          ]) {
+            assert.equal(
+              strippedKey in slackSchedule.config,
+              false,
+              `expected ${strippedKey} stripped from copied automation config`,
+            );
+          }
+          assert.isNumber(slackSchedule.config.pausedAt);
+          assert.notEqual(slackSchedule.config.pausedAt, 11111);
+
+          // A botId that references the source bot is remapped to the copy instead of stripped.
+          assert.equal(selfBotSchedule.config.botId, copied.bot.botId);
+          assert.equal("needsRebind" in selfBotSchedule.config, false);
+          assert.isTrue(selfBotSchedule.enabled);
+          assert.equal(selfBotSchedule.status, "active");
+        }),
+      ),
+    ),
+);
+
+it.effect(
   "turn context applies first-run rules, detects external memory changes and re-injects on compaction",
   () =>
     withTempDir((stateDir) =>

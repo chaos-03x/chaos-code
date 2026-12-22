@@ -420,6 +420,48 @@ it.effect("a bound session writes and reads bot memory with baseVersion checks",
   ),
 );
 
+it.effect("P0-2: MCP writes fail while a maintenance restore holds the gate", () =>
+  withRuntimeDir(() =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-gated");
+      yield* bindSession({
+        botId: "bot-gated",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const gate = yield* BotRuntimeLayer.BotMaintenanceGate;
+      const blocked = yield* gate.runExclusive(
+        callTool(
+          "bot_memory_write",
+          { clientRequestId: "gated-write", path: memoryPath, content: "blocked" },
+          boundScope,
+        ),
+      );
+      expect(blocked.isError).toBe(true);
+      expect(declaredFailure(blocked)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "orchestration_error",
+        message: expect.stringContaining("maintenance_restore_in_progress"),
+      });
+      expect(yield* countRevisions("bot-gated")).toBe(0);
+
+      // The identical write is accepted once the restore releases the gate.
+      const allowed = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "gated-write", path: memoryPath, content: "allowed" },
+        boundScope,
+      );
+      expect(allowed.isError).toBe(false);
+      expect(allowed.structuredContent).toMatchObject({
+        botId: "bot-gated",
+        content: "allowed",
+        revision: 1,
+        replayed: false,
+      });
+    }),
+  ),
+);
+
 it.effect("replays the same clientRequestId after reopen without a duplicate revision", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {

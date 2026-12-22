@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
+import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -228,6 +229,7 @@ describe("BotAutomationService", () => {
             const service = yield* BotAutomationService.BotAutomationService;
             const bot = yield* repository.createBot({ name: "Ranking Bot" });
             const dtstart = BASE - DAY;
+            const failingChat = yield* repository.createChat({ botId: bot.botId, kind: "side" });
 
             yield* createAutomation(service, {
               automationId: "failing",
@@ -237,10 +239,16 @@ describe("BotAutomationService", () => {
               timeZone: "UTC",
               config: {
                 dtstart,
-                executionChatId: "deleted-chat",
+                executionChatId: failingChat.chatId,
                 targetKind: "user-named",
               },
             });
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`DELETE FROM chats WHERE chat_id = ${failingChat.chatId}`,
+              ),
+            );
             yield* service.runNow("failing", { nowMillis: BASE });
 
             yield* createAutomation(service, {
@@ -577,6 +585,10 @@ describe("BotAutomationService", () => {
             assert.isNull(missingRun.targetDestination);
             assert.notEqual(missingRun.executionChatId, home.chatId);
 
+            const fallbackTarget = yield* repository.createChat({
+              botId: bot.botId,
+              kind: "side",
+            });
             yield* createAutomation(service, {
               automationId: "system-wait",
               botId: bot.botId,
@@ -584,7 +596,7 @@ describe("BotAutomationService", () => {
               name: "System wait",
               timeZone: "UTC",
               config: {
-                executionChatId: target.chatId,
+                executionChatId: fallbackTarget.chatId,
                 targetKind: "system-wait",
                 allowHomeFallback: true,
                 once: { by: BASE + HOUR, systemWait: true, itemId: item.itemId },
@@ -592,6 +604,12 @@ describe("BotAutomationService", () => {
                 wakeBot: false,
               },
             });
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`DELETE FROM chats WHERE chat_id = ${fallbackTarget.chatId}`,
+              ),
+            );
             const fallbackRun = yield* service.runNow("system-wait", { nowMillis: BASE });
             assert.equal(fallbackRun.status, "completed");
             assert.equal(fallbackRun.executionChatId, home.chatId);
@@ -2813,5 +2831,213 @@ describe("BotAutomationService", () => {
           );
         }).pipe(Effect.provide(service));
       }),
+  );
+
+  it.effect(
+    "P0-2: scheduler ticks skip while BotMaintenanceGate.runExclusive is held and run after release",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const dispatches: Array<string> = [];
+          const callbacks: Array<Effect.Effect<void, never, never>> = [];
+          const scheduler = Layer.succeed(
+            Scheduler.Scheduler,
+            Scheduler.Scheduler.of({
+              register: (_name, runDueWork) => {
+                callbacks.push(runDueWork as unknown as Effect.Effect<void, never, never>);
+                return Effect.void;
+              },
+            }),
+          );
+          const database = BotPersistence.layerBotDatabase(
+            stateDir,
+            BotSchema.BOT_FULL_MIGRATIONS,
+          ).pipe(Layer.provide(NodeServices.layer));
+          const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+          const dependencies = Layer.mergeAll(
+            repository,
+            scheduler,
+            BotMaintenanceGate.layerBotMaintenanceGate,
+          );
+          const serviceLayer = BotAutomationService.layerWithOptions({
+            dispatch: (input) =>
+              Effect.sync(() => {
+                dispatches.push(input.automation.automationId);
+              }),
+          }).pipe(Layer.provideMerge(dependencies));
+          yield* Effect.gen(function* () {
+            const repo = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const gate = yield* BotMaintenanceGate.BotMaintenanceGate;
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const bot = yield* repo.createBot({ name: "Gated Bot" });
+            yield* createAutomation(service, {
+              automationId: "gated",
+              botId: bot.botId,
+              name: "Gated",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { dtstart: BASE - DAY },
+            });
+            yield* service.registerWithScheduler();
+            const runScheduled = callbacks[0];
+            assert.isDefined(runScheduled);
+            const scheduledCallback = runScheduled!;
+
+            const entered = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            const exclusiveFiber = yield* Effect.forkChild(
+              gate.runExclusive(
+                Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ),
+              { startImmediately: true },
+            );
+            yield* Deferred.await(entered);
+
+            yield* scheduledCallback;
+            assert.lengthOf(yield* service.listRuns("gated"), 0);
+            assert.lengthOf(dispatches, 0);
+
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(exclusiveFiber);
+            yield* scheduledCallback;
+            assert.lengthOf(yield* service.listRuns("gated"), 1);
+            assert.lengthOf(dispatches, 1);
+          }).pipe(Effect.provide(serviceLayer));
+        }),
+      ),
+  );
+
+  it.effect("P1-1: pausing an automation twice preserves the original pausedAt watermark", () =>
+    withTempDir((stateDir) =>
+      withServices(
+        stateDir,
+        {},
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const pauseAt = at("2027-01-01T08:00:00.000Z");
+          const secondPauseAt = at("2027-01-01T09:30:00.000Z");
+          yield* TestClock.adjust(Duration.millis(pauseAt));
+          const bot = yield* repository.createBot({ name: "Double Pause Bot" });
+          yield* createAutomation(service, {
+            automationId: "double-pause",
+            botId: bot.botId,
+            name: "Double pause",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { wakeBot: false, dtstart: at("2026-12-31T00:00:00.000Z") },
+          });
+          const firstPaused = yield* service.pauseAutomation("double-pause");
+          assert.equal(firstPaused.config.pausedAt, pauseAt);
+          yield* TestClock.adjust(Duration.millis(secondPauseAt - pauseAt));
+          const secondPaused = yield* service.pauseAutomation("double-pause");
+          assert.equal(secondPaused.config.pausedAt, pauseAt);
+        }),
+        silentSchedulerLayer,
+      ),
+    ),
+  );
+
+  it.effect(
+    "P1-1: editing a resumed automation preserves its resume floor and does not backfill paused occurrences",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const pauseAt = at("2027-01-01T08:00:00.000Z");
+            const pausedOccurrence = at("2027-01-01T09:00:00.000Z");
+            const resumeAt = at("2027-01-01T10:00:00.000Z");
+            const nextOccurrence = at("2027-01-02T09:00:00.000Z");
+            const dtstart = at("2026-12-31T00:00:00.000Z");
+            yield* TestClock.adjust(Duration.millis(pauseAt));
+            const bot = yield* repository.createBot({ name: "Edited Floor Bot" });
+            yield* createAutomation(service, {
+              automationId: "edited-floor",
+              botId: bot.botId,
+              name: "Original name",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Original prompt" },
+            });
+            yield* service.pauseAutomation("edited-floor");
+            yield* service.tick(pausedOccurrence);
+            assert.lengthOf(yield* service.listRuns("edited-floor"), 0);
+
+            yield* TestClock.adjust(Duration.millis(resumeAt - pauseAt));
+            const resumed = yield* service.resumeAutomation("edited-floor");
+            assert.equal(resumed.config.resumedAt, resumeAt);
+            assert.equal(resumed.config.executableAfterMs, resumeAt);
+
+            const edited = yield* service.saveAutomation({
+              automationId: "edited-floor",
+              botId: bot.botId,
+              name: "Edited name",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Edited prompt" },
+            });
+            assert.equal(edited.name, "Edited name");
+            assert.equal(edited.config.prompt, "Edited prompt");
+            assert.equal(edited.config.resumedAt, resumeAt);
+            assert.equal(edited.config.executableAfterMs, resumeAt);
+            assert.isUndefined(edited.config.pausedAt);
+
+            yield* service.tick(resumeAt);
+            assert.lengthOf(yield* service.listRuns("edited-floor"), 0);
+
+            yield* service.tick(nextOccurrence);
+            const runs = yield* service.listRuns("edited-floor");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-02T09:00:00.000Z");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "P1-5: saveAutomation rejects executionChatId and deliveryChatId owned by another bot",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const owner = yield* repository.createBot({ name: "Chat Owner" });
+            const other = yield* repository.createBot({ name: "Other Bot" });
+            const otherChat = yield* repository.createChat({
+              botId: other.botId,
+              kind: "side",
+            });
+
+            const executionDenied = yield* createAutomation(service, {
+              automationId: "cross-bot-execution",
+              botId: owner.botId,
+              name: "Cross bot execution",
+              timeZone: "UTC",
+              config: { executionChatId: otherChat.chatId },
+            }).pipe(Effect.flip);
+            assert.equal(executionDenied._tag, "BotValidationError");
+
+            const deliveryDenied = yield* createAutomation(service, {
+              automationId: "cross-bot-delivery",
+              botId: owner.botId,
+              name: "Cross bot delivery",
+              timeZone: "UTC",
+              config: { deliveryChatId: otherChat.chatId },
+            }).pipe(Effect.flip);
+            assert.equal(deliveryDenied._tag, "BotValidationError");
+            assert.lengthOf(yield* repository.listAutomations(owner.botId), 0);
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
   );
 });
