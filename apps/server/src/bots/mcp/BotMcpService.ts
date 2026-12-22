@@ -2820,7 +2820,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     upsertAutomation: Effect.fn("BotMcpService.upsertAutomation")((scope, input) =>
       withMaintenanceWrite(upsertAutomation(scope, input)),
     ),
-    askOwner,
+    askOwner: Effect.fn("BotMcpService.askOwner")((scope, input) =>
+      withMaintenanceWrite(askOwner(scope, input)),
+    ),
     dispatchWorker: Effect.fn("BotMcpService.dispatchWorker")((scope, input) =>
       withMaintenanceWrite(dispatchWorker(scope, input)),
     ),

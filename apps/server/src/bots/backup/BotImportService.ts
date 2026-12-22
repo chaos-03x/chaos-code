@@ -157,7 +157,7 @@ const isNotFoundError = (cause: unknown): boolean => {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const SCHEDULER_OWNED_CONFIG_KEYS = [
+const SCHEDULER_OWNED_CONFIG_KEYS = new Set([
   "ownerEpoch",
   "nextRunAt",
   "lastRunAt",
@@ -165,16 +165,74 @@ const SCHEDULER_OWNED_CONFIG_KEYS = [
   "resumedAt",
   "executableAfterMs",
   "resumeFloorMs",
-] as const;
+]);
 
-const stripSchedulerOwnedConfigKeys = (
+/**
+ * Imported schedules come from another Bot's folder, so their config can name chats, items and
+ * waits that only exist there. Import applies the same trust boundary as `copyBot`: scheduler
+ * bookkeeping is dropped and every foreign runtime reference is stripped and marked for rebinding.
+ */
+const IMPORTED_SCHEDULE_FOREIGN_CONFIG_KEYS = new Set([
+  "botId",
+  "chatId",
+  "deliveryChatId",
+  "executionChatId",
+  "itemId",
+  "waitId",
+]);
+
+interface SanitizedImportedScheduleConfig {
+  readonly config: Record<string, unknown>;
+  readonly rebindReasons: ReadonlyArray<string>;
+}
+
+const sanitizeImportedScheduleConfig = (
   config: Readonly<Record<string, unknown>>,
+): SanitizedImportedScheduleConfig => {
+  const rebindReasons: Array<string> = [];
+  const noteRebind = (reason: string): void => {
+    if (!rebindReasons.includes(reason)) rebindReasons.push(reason);
+  };
+  const sanitizeValue = (value: unknown, key: string | null): unknown => {
+    if (key !== null && SCHEDULER_OWNED_CONFIG_KEYS.has(key)) {
+      return undefined;
+    }
+    if (key !== null && IMPORTED_SCHEDULE_FOREIGN_CONFIG_KEYS.has(key)) {
+      if (typeof value !== "string") {
+        if (value === null || value === undefined) return value;
+        noteRebind(`config.${key} referenced the source Bot's runtime state`);
+        return undefined;
+      }
+      if (value.trim().length === 0) return value;
+      noteRebind(`config.${key} referenced the source Bot's runtime state`);
+      return undefined;
+    }
+    if (Array.isArray(value)) return value.map((entry) => sanitizeValue(entry, key));
+    if (isRecord(value)) {
+      const next: Record<string, unknown> = {};
+      for (const [childKey, childValue] of Object.entries(value)) {
+        const sanitized = sanitizeValue(childValue, childKey);
+        if (sanitized !== undefined) next[childKey] = sanitized;
+      }
+      return next;
+    }
+    return value;
+  };
+  const sanitized = sanitizeValue(config, null);
+  return { config: isRecord(sanitized) ? sanitized : {}, rebindReasons };
+};
+
+const withRebindMarkers = (
+  config: Record<string, unknown>,
+  rebindReasons: ReadonlyArray<string>,
 ): Record<string, unknown> => {
-  const sanitized: Record<string, unknown> = { ...config };
-  for (const key of SCHEDULER_OWNED_CONFIG_KEYS) {
-    delete sanitized[key];
+  if (rebindReasons.length === 0) return config;
+  const prior = typeof config.rebindReason === "string" ? config.rebindReason : "";
+  const merged = prior.split("; ").filter((reason) => reason.length > 0);
+  for (const reason of rebindReasons) {
+    if (!merged.includes(reason)) merged.push(reason);
   }
-  return sanitized;
+  return { ...config, needsRebind: true, rebindReason: merged.join("; ") };
 };
 
 const stringField = (
@@ -285,15 +343,16 @@ const parseSchedules = (raw: string): ScheduleParseResult => {
       );
     }
     const rawConfig = isRecord(entry.config) ? entry.config : null;
-    const config = rawConfig === null ? null : stripSchedulerOwnedConfigKeys(rawConfig);
+    const sanitizedConfig = rawConfig === null ? null : sanitizeImportedScheduleConfig(rawConfig);
+    const config =
+      sanitizedConfig === null
+        ? null
+        : withRebindMarkers(sanitizedConfig.config, sanitizedConfig.rebindReasons);
     const hasConfig = config !== null && Object.keys(config).length > 0;
-    const record = {
-      name,
-      schedule,
-      description,
-      timeZone,
-      ...(hasConfig ? { config } : {}),
-    };
+    // Schedules imported before config passthrough were identified by this tuple alone. Identity
+    // must stay exactly that, or an existing import stops matching `already_imported` and the
+    // re-import creates a duplicate automation.
+    const record = { name, schedule, description, timeZone };
     const encoded = JSON.stringify(record);
     const bytes = new TextEncoder().encode(encoded);
     const sha256 = sha256Bytes(bytes);
@@ -715,20 +774,26 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
             continue;
           }
           existingAutomationIds.add(automationId);
+          const stagedConfig = sanitizeImportedScheduleConfig(
+            isRecord(item.config) ? item.config : {},
+          );
           staged.push({
             kind: "schedule",
             item,
             automationId,
             timeZone,
-            config: {
-              ...stripSchedulerOwnedConfigKeys(isRecord(item.config) ? item.config : {}),
-              importedFrom: BOT_IMPORT_SCHEDULES_FILE,
-              sourceItemId: item.id,
-              sourcePath: item.sourcePath,
-              sourceDir: plan.sourceDir,
-              sourceSha256: item.sha256,
-              pausedAt: nowMillis,
-            },
+            config: withRebindMarkers(
+              {
+                ...stagedConfig.config,
+                importedFrom: BOT_IMPORT_SCHEDULES_FILE,
+                sourceItemId: item.id,
+                sourcePath: item.sourcePath,
+                sourceDir: plan.sourceDir,
+                sourceSha256: item.sha256,
+                pausedAt: nowMillis,
+              },
+              stagedConfig.rebindReasons,
+            ),
           });
           continue;
         }

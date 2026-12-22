@@ -323,6 +323,21 @@ const countItems = (botId: string) =>
     return rows[0]?.count ?? 0;
   });
 
+const countWaits = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM waits WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
 const activeEpoch = (botId: string) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
@@ -445,6 +460,22 @@ it.effect("P0-2: MCP writes fail while a maintenance restore holds the gate", ()
       });
       expect(yield* countRevisions("bot-gated")).toBe(0);
 
+      const blockedAsk = yield* gate.runExclusive(
+        callTool(
+          "bot_ask_owner",
+          { clientRequestId: "gated-ask", title: "Blocked ask", question: "Proceed?" },
+          boundScope,
+        ),
+      );
+      expect(blockedAsk.isError).toBe(true);
+      expect(declaredFailure(blockedAsk)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "orchestration_error",
+        message: expect.stringContaining("maintenance_restore_in_progress"),
+      });
+      expect(yield* countItems("bot-gated")).toBe(0);
+      expect(yield* countWaits("bot-gated")).toBe(0);
+
       // The identical write is accepted once the restore releases the gate.
       const allowed = yield* callTool(
         "bot_memory_write",
@@ -457,6 +488,20 @@ it.effect("P0-2: MCP writes fail while a maintenance restore holds the gate", ()
         content: "allowed",
         revision: 1,
         replayed: false,
+      });
+
+      // So is the ask that was rejected while the gate was held.
+      const allowedAsk = yield* callTool(
+        "bot_ask_owner",
+        { clientRequestId: "gated-ask", title: "Allowed ask", question: "Proceed?" },
+        boundScope,
+      );
+      expect(allowedAsk.isError).toBe(false);
+      expect(allowedAsk.structuredContent).toMatchObject({
+        botId: "bot-gated",
+        replayed: false,
+        item: { title: "Allowed ask", number: 1, status: "needs_you" },
+        wait: { status: "active" },
       });
     }),
   ),

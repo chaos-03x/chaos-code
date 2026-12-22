@@ -1743,3 +1743,99 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "P2-1/P2-2: re-importing a schedule with config is already_imported and foreign chat refs are stripped",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "schedules-config-source");
+        yield* writeFile(
+          NodePath.join(sourceDir, "schedules.json"),
+          JSON.stringify([
+            {
+              name: "Queue review",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: {
+                prompt: "Review the queue.",
+                botId: "bot-source",
+                chatId: "chat-source",
+                executionChatId: "chat-source-exec",
+                deliveryChatId: "chat-source-delivery",
+                itemId: "item-source",
+                waitId: "wait-source",
+              },
+            },
+          ]),
+        );
+        const plan = yield* BotImport.planImport(sourceDir);
+        const scheduleItems = plan.items.filter((item) => item.kind === "schedule");
+        assert.equal(scheduleItems.length, 1);
+        const legacyId = `schedule:${sha256Bytes(
+          new TextEncoder().encode(
+            JSON.stringify({
+              name: "Queue review",
+              schedule: "0 9 * * *",
+              description: null,
+              timeZone: "UTC",
+            }),
+          ),
+        )}`;
+        assert.equal(
+          scheduleItems[0]?.id,
+          legacyId,
+          "config must not change the schedule identity imported before config passthrough",
+        );
+        const selectedIds = plan.items.map((item) => item.id);
+        const stateDir = path.join(root, "schedules-config-state");
+        const outcome = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-import-schedules", name: "Schedules Import" });
+          const first = yield* BotImport.applyImportPlan(plan, {
+            botId: "bot-import-schedules",
+            selectedIds,
+            botRepo: repo,
+          });
+          // The same source folder re-planned after config passthrough must keep the identity the
+          // pre-config importer derived, so the second pass is a no-op.
+          const replanned = yield* BotImport.planImport(sourceDir);
+          const second = yield* BotImport.applyImportPlan(replanned, {
+            botId: "bot-import-schedules",
+            selectedIds: replanned.items.map((item) => item.id),
+            botRepo: repo,
+          });
+          return {
+            first,
+            second,
+            automations: yield* repo.listAutomations("bot-import-schedules"),
+          };
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        assert.equal(outcome.first.applied.length, 1);
+        assert.equal(outcome.second.applied.length, 0);
+        assert.isTrue(
+          outcome.second.skipped.some(
+            (entry) => entry.kind === "schedule" && entry.reason === "already_imported",
+          ),
+          "expected the re-imported schedule to be already_imported",
+        );
+        assert.equal(outcome.automations.length, 1);
+
+        const config = outcome.automations[0]?.config ?? {};
+        assert.equal(config.prompt, "Review the queue.");
+        assert.equal(config.needsRebind, true);
+        for (const key of [
+          "botId",
+          "chatId",
+          "executionChatId",
+          "deliveryChatId",
+          "itemId",
+          "waitId",
+        ]) {
+          assert.isFalse(key in config, `expected imported config to strip ${key}`);
+        }
+      }),
+    ),
+);
