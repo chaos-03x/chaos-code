@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
+import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -2180,5 +2181,637 @@ describe("BotAutomationService", () => {
         Effect.provide(harnessLayerWithHomeSnapshot(stateDir, blobDir, {}, silentSchedulerLayer)),
       );
     }),
+  );
+  it.effect("A03: local wall-clock schedules fire at the right UTC instant across time zones", () =>
+    withTempDir((stateDir) =>
+      withServices(
+        stateDir,
+        { dispatch: () => Effect.void },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Zone Bot" });
+          const dtstart = at("2027-01-01T00:00:00.000Z");
+          for (const [automationId, timeZone] of [
+            ["shanghai", "Asia/Shanghai"],
+            ["new-york", "America/New_York"],
+            ["utc", "UTC"],
+          ] as const) {
+            yield* createAutomation(service, {
+              automationId,
+              botId: bot.botId,
+              name: automationId,
+              schedule: "0 9 * * *",
+              timeZone,
+              config: { dtstart },
+            });
+          }
+
+          // 09:00 Asia/Shanghai is 01:00Z; 09:00 America/New_York (EST) is 14:00Z.
+          yield* service.tick(at("2027-01-01T00:30:00.000Z"));
+          assert.lengthOf(yield* service.listRuns("shanghai"), 0);
+          yield* service.tick(at("2027-01-01T01:00:00.000Z"));
+          const shanghaiRuns = yield* service.listRuns("shanghai");
+          assert.lengthOf(shanghaiRuns, 1);
+          assert.equal(shanghaiRuns[0]?.scheduledFor, "2027-01-01T01:00:00.000Z");
+          assert.lengthOf(yield* service.listRuns("new-york"), 0);
+          assert.lengthOf(yield* service.listRuns("utc"), 0);
+
+          yield* service.tick(at("2027-01-01T08:59:00.000Z"));
+          assert.lengthOf(yield* service.listRuns("utc"), 0);
+          yield* service.tick(at("2027-01-01T09:00:00.000Z"));
+          const utcRuns = yield* service.listRuns("utc");
+          assert.lengthOf(utcRuns, 1);
+          assert.equal(utcRuns[0]?.scheduledFor, "2027-01-01T09:00:00.000Z");
+          assert.lengthOf(yield* service.listRuns("new-york"), 0);
+          assert.lengthOf(yield* service.listRuns("shanghai"), 1);
+
+          yield* service.tick(at("2027-01-01T13:59:00.000Z"));
+          assert.lengthOf(yield* service.listRuns("new-york"), 0);
+          yield* service.tick(at("2027-01-01T14:00:00.000Z"));
+          const nyRuns = yield* service.listRuns("new-york");
+          assert.lengthOf(nyRuns, 1);
+          assert.equal(nyRuns[0]?.scheduledFor, "2027-01-01T14:00:00.000Z");
+
+          yield* service.tick(at("2027-01-01T14:01:00.000Z"));
+          assert.lengthOf(yield* service.listRuns("new-york"), 1);
+          assert.lengthOf(yield* service.listRuns("shanghai"), 1);
+          assert.lengthOf(yield* service.listRuns("utc"), 1);
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "A03: DST spring-forward and fall-back fire each local slot once without skipping or doubling",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+
+            // Spring forward: 2027-03-14 02:00 EST jumps to 03:00 EDT; 02:30 moves to 03:30 EDT (07:30Z).
+            const springBot = yield* repository.createBot({ name: "Spring Bot" });
+            yield* createAutomation(service, {
+              automationId: "spring-230",
+              botId: springBot.botId,
+              name: "Spring 02:30",
+              schedule: "30 2 * * *",
+              timeZone: "America/New_York",
+              config: { dtstart: at("2027-03-13T05:00:00.000Z") },
+            });
+            yield* service.tick(at("2027-03-13T08:00:00.000Z"));
+            assert.lengthOf(yield* service.listRuns("spring-230"), 1);
+            yield* service.tick(at("2027-03-14T06:30:00.000Z"));
+            assert.lengthOf(yield* service.listRuns("spring-230"), 1);
+            yield* service.tick(at("2027-03-14T07:30:00.000Z"));
+            yield* service.tick(at("2027-03-14T08:00:00.000Z"));
+            const springRuns = yield* service.listRuns("spring-230");
+            assert.deepStrictEqual(
+              springRuns.map((run) => run.scheduledFor),
+              ["2027-03-13T07:30:00.000Z", "2027-03-14T07:30:00.000Z"],
+            );
+            assert.lengthOf(springRuns, 2);
+
+            // Fall back: 2027-11-07 01:30 occurs twice; it fires on the first pass only.
+            const fallBot = yield* repository.createBot({ name: "Fall Bot" });
+            yield* createAutomation(service, {
+              automationId: "fall-130",
+              botId: fallBot.botId,
+              name: "Fall 01:30",
+              schedule: "30 1 * * *",
+              timeZone: "America/New_York",
+              config: { dtstart: at("2027-11-06T04:00:00.000Z") },
+            });
+            yield* service.tick(at("2027-11-06T05:30:00.000Z"));
+            yield* service.tick(at("2027-11-07T05:30:00.000Z"));
+            yield* service.tick(at("2027-11-07T06:30:00.000Z"));
+            yield* service.tick(at("2027-11-08T06:30:00.000Z"));
+            yield* service.tick(at("2027-11-08T07:00:00.000Z"));
+            const fallRuns = yield* service.listRuns("fall-130");
+            assert.deepStrictEqual(
+              fallRuns.map((run) => run.scheduledFor),
+              ["2027-11-06T05:30:00.000Z", "2027-11-07T05:30:00.000Z", "2027-11-08T06:30:00.000Z"],
+            );
+            assert.lengthOf(fallRuns, 3);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "A08: server downtime catches up only the latest missed slot, never a backlog storm",
+    () =>
+      withTempDir((stateDir) => {
+        const wakes: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            dispatch: (input) =>
+              Effect.sync(() => {
+                wakes.push(input.automation.automationId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Downtime Bot" });
+            yield* createAutomation(service, {
+              automationId: "downtime-daily",
+              botId: bot.botId,
+              name: "Downtime daily",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: {
+                dtstart: at("2026-12-31T00:00:00.000Z"),
+                wakeBot: true,
+                prompt: "Daily review",
+              },
+            });
+
+            // The server was offline from Dec 31 to Jan 10 12:00: ten 09:00 slots were missed.
+            const ticked = yield* service.tick(at("2027-01-10T12:00:00.000Z"));
+            assert.lengthOf(ticked, 1);
+            const runs = yield* service.listRuns("downtime-daily");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-10T09:00:00.000Z");
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.isTrue(runs[0]?.modelWoken);
+            assert.deepStrictEqual(wakes, ["downtime-daily"]);
+
+            yield* service.tick(at("2027-01-10T12:01:00.000Z"));
+            assert.lengthOf(yield* service.listRuns("downtime-daily"), 1);
+            assert.deepStrictEqual(wakes, ["downtime-daily"]);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "A06: connector preconditions allow drafts but re-verify on enable, runNow and dispatch",
+    () =>
+      withTempDir((stateDir) => {
+        const wakes: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            dispatch: (input) =>
+              Effect.sync(() => {
+                wakes.push(input.automation.automationId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Connector Rule Bot" });
+
+            const draft = yield* createAutomation(service, {
+              automationId: "slack-draft",
+              botId: bot.botId,
+              kind: "event",
+              name: "Slack draft",
+              eventSource: "slack",
+              eventName: "mentioned",
+              timeZone: "UTC",
+              enabled: false,
+              status: "paused",
+              config: { wakeBot: true, prompt: "Answer it" },
+            });
+            assert.isFalse(draft.enabled);
+            assert.isDefined(draft.config.pausedAt);
+
+            const enableDenied = yield* service
+              .setAutomationEnabled("slack-draft", true)
+              .pipe(Effect.flip);
+            assert.equal(enableDenied._tag, "BotAutomationConnectorMissingError");
+            assert.isFalse((yield* repository.listAutomations(bot.botId))[0]?.enabled);
+
+            yield* service.linkConnectorAccount({
+              botId: bot.botId,
+              platform: "slack",
+              externalAccountId: "T1",
+            });
+            const enabled = yield* service.setAutomationEnabled("slack-draft", true);
+            assert.isTrue(enabled.enabled);
+
+            // Dispatch-time precondition: queue a pending scheduled run, then revoke the connector.
+            const scheduledDraft = yield* createAutomation(service, {
+              automationId: "slack-scheduled",
+              botId: bot.botId,
+              kind: "event",
+              name: "Slack scheduled",
+              schedule: "0 9 * * *",
+              eventSource: "slack",
+              eventName: "mentioned",
+              timeZone: "UTC",
+              enabled: false,
+              status: "paused",
+              config: {
+                dtstart: at("2026-12-31T00:00:00.000Z"),
+                wakeBot: true,
+                prompt: "Run while paired",
+              },
+            });
+            assert.isFalse(scheduledDraft.enabled);
+            yield* service.setAutomationEnabled("slack-scheduled", true);
+            yield* service.tick(at("2027-01-01T09:00:00.000Z"), { dispatch: false });
+            const pending = yield* service.listRuns("slack-scheduled");
+            assert.lengthOf(pending, 1);
+            assert.equal(pending[0]?.status, "pending");
+
+            yield* service.disconnectConnectorAccount(bot.botId, "slack");
+            const runDenied = yield* service
+              .runNow("slack-draft", { nowMillis: at("2027-01-01T09:01:00.000Z") })
+              .pipe(Effect.flip);
+            assert.equal(runDenied._tag, "BotAutomationConnectorMissingError");
+            assert.lengthOf(yield* service.listRuns("slack-draft"), 0);
+
+            yield* service.tick(at("2027-01-01T09:01:00.000Z"));
+            const skipped = yield* service.listRuns("slack-scheduled");
+            assert.lengthOf(skipped, 1);
+            assert.equal(skipped[0]?.status, "skipped_precheck");
+            assert.equal(skipped[0]?.errorCode, "connector_missing");
+            assert.lengthOf(wakes, 0);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "A10: proactive look-around from tick records read-only suggestions and respects cooldown and weekdays",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Look Around Bot" });
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              title: "Approve the release",
+            });
+            yield* repository.updateItem({ itemId: item.itemId, status: "needs_you" });
+
+            const saved = yield* service.saveProactiveSettings(bot.botId, {
+              lookAround: {
+                on: true,
+                every: "every-4h",
+                weekdaysOnly: true,
+                focus: "items",
+              },
+            });
+            assert.isTrue(saved.lookAround?.on);
+            assert.equal(saved.lookAround?.every, "every-4h");
+            const fetched = yield* service.getProactiveSettings(bot.botId);
+            assert.equal(fetched?.lookAround?.weekdaysOnly, true);
+
+            const fridayNoon = at("2027-01-01T10:00:00.000Z"); // Friday
+            yield* service.tick(fridayNoon);
+            assert.lengthOf(yield* service.listRuns(`look-around:${bot.botId}`), 0);
+            assert.lengthOf(yield* service.listSuggestions(bot.botId), 0);
+            const armedRows = yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql<{ readonly next_due_at: string | null }>`
+                SELECT next_due_at FROM bot_look_around_state
+                WHERE bot_id = ${bot.botId} AND kind = 'look-around'
+                LIMIT 1
+              `,
+              ),
+            );
+            assert.equal(armedRows[0]?.next_due_at, "2027-01-01T14:00:00.000Z");
+
+            const fridayDue = at("2027-01-01T14:00:00.000Z");
+            const ticked = yield* service.tick(fridayDue);
+            const lookRuns = yield* service.listRuns(`look-around:${bot.botId}`);
+            assert.lengthOf(lookRuns, 1);
+            assert.equal(lookRuns[0]?.trigger, "look-around");
+            assert.equal(lookRuns[0]?.status, "completed");
+            assert.isFalse(lookRuns[0]?.modelWoken);
+            assert.isFalse(lookRuns[0]?.wakeBot);
+            assert.lengthOf(
+              ticked.filter((run) => run.trigger === "look-around"),
+              1,
+            );
+            const open = yield* service.listSuggestions(bot.botId, "open");
+            assert.lengthOf(open, 1);
+            assert.equal(open[0]?.title, "Answer: Approve the release");
+            assert.equal(open[0]?.source, "look-around");
+            assert.equal(open[0]?.link, `item:${item.itemId}`);
+            // Read-only: neither the item nor bot home files were mutated.
+            assert.equal((yield* repository.getItem(item.itemId)).status, "needs_you");
+            assert.isNull((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content);
+
+            // Cooldown: a tick a minute later neither re-runs nor duplicates the suggestion.
+            yield* service.tick(fridayDue + 60_000);
+            assert.lengthOf(yield* service.listRuns(`look-around:${bot.botId}`), 1);
+            assert.lengthOf(yield* service.listSuggestions(bot.botId, "open"), 1);
+
+            // Saturday is skipped while weekdaysOnly is on; the overdue slot waits for Monday.
+            yield* service.tick(at("2027-01-02T14:00:00.000Z"));
+            assert.lengthOf(yield* service.listRuns(`look-around:${bot.botId}`), 1);
+            yield* service.tick(at("2027-01-04T08:00:00.000Z"));
+            const afterWeekend = yield* service.listRuns(`look-around:${bot.botId}`);
+            assert.lengthOf(afterWeekend, 2);
+            assert.isTrue(afterWeekend.every((run) => run.trigger === "look-around"));
+            assert.lengthOf(yield* service.listSuggestions(bot.botId, "open"), 1);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "A10: proactive tidy-up from tick revises MEMORY.md, syncs the snapshot, and undo restores exact bytes",
+    () =>
+      withTempDir((stateDir) => {
+        const blobDir = `${stateDir}/home-blobs`;
+        return Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const home = yield* BotHomeSnapshot.BotHomeSnapshot;
+          const bot = yield* repository.createBot({ name: "Proactive Tidy Bot" });
+          const original = "# Memory  \nOwner likes tea.\n\n\n- keep short\n- keep short\n";
+          const tidied = "# Memory\nOwner likes tea.\n\n- keep short\n";
+          const seeded = yield* repository.writeHomeFile({
+            botId: bot.botId,
+            path: "MEMORY.md",
+            content: original,
+            clientRequestId: "seed-memory",
+          });
+          assert.equal(seeded.revision, 1);
+          yield* home.syncFile(bot.botId, "MEMORY.md", original);
+          assert.equal(BotAutomationService.tidyMemoryContent(original), tidied);
+
+          yield* service.saveProactiveSettings(bot.botId, {
+            tidyUp: { on: true, every: "night", at: "03:00" },
+          });
+
+          // First tick arms the next 03:00 UTC slot without rewriting memory.
+          yield* service.tick(at("2027-01-01T10:00:00.000Z"));
+          assert.lengthOf(yield* service.listRuns(`tidy-up:${bot.botId}`), 0);
+          const armed = yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly next_due_at: string | null }>`
+              SELECT next_due_at FROM bot_look_around_state
+              WHERE bot_id = ${bot.botId} AND kind = 'tidy-up'
+              LIMIT 1
+            `,
+            ),
+          );
+          assert.equal(armed[0]?.next_due_at, "2027-01-02T03:00:00.000Z");
+          assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, original);
+
+          const due = at("2027-01-02T03:00:00.000Z");
+          yield* service.tick(due);
+          const tidyRuns = yield* service.listRuns(`tidy-up:${bot.botId}`);
+          assert.lengthOf(tidyRuns, 1);
+          assert.equal(tidyRuns[0]?.trigger, "tidy-up");
+          assert.equal(tidyRuns[0]?.status, "completed");
+          assert.isFalse(tidyRuns[0]?.modelWoken);
+          assert.equal(tidyRuns[0]?.context.revision, 2);
+          const stored = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+          assert.equal(stored.content, tidied);
+          assert.equal(stored.revision, 2);
+          const tidiedSha = BotHomeSnapshot.sha256Hex(new TextEncoder().encode(tidied));
+          const synced = Option.getOrThrow(yield* home.readFile(bot.botId, "MEMORY.md"));
+          assert.equal(synced.content, tidied);
+          assert.equal(synced.sha256, tidiedSha);
+          const revisions = yield* repository.listMemoryRevisions(bot.botId, {
+            path: "MEMORY.md",
+          });
+          assert.deepStrictEqual(
+            revisions.map((entry) => entry.revision),
+            [1, 2],
+          );
+          const manifest = yield* home.exportSnapshotManifest(bot.botId);
+          assert.equal(manifest.files[0]?.sha256, tidiedSha);
+
+          // Cooldown until the next nightly slot.
+          yield* service.tick(due + HOUR);
+          assert.lengthOf(yield* service.listRuns(`tidy-up:${bot.botId}`), 1);
+          assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).revision, 2);
+
+          // Undo restores the exact prior bytes in storage and in the read-only snapshot.
+          const undone = yield* service.undoTidyUp(bot.botId, 1);
+          assert.equal(undone.undo.content, original);
+          const restored = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+          assert.equal(restored.content, original);
+          const restoredSnapshot = Option.getOrThrow(yield* home.readFile(bot.botId, "MEMORY.md"));
+          assert.equal(restoredSnapshot.content, original);
+          assert.equal(
+            restoredSnapshot.sha256,
+            BotHomeSnapshot.sha256Hex(new TextEncoder().encode(original)),
+          );
+        }).pipe(
+          Effect.provide(harnessLayerWithHomeSnapshot(stateDir, blobDir, {}, silentSchedulerLayer)),
+        );
+      }),
+  );
+
+  it.effect(
+    "A12: deliverPrWatchEvent wakes one matching automation per commit and respects paused or already-triggered bots",
+    () =>
+      withTempDir((stateDir) => {
+        const wakes: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            dispatch: (input) =>
+              Effect.sync(() => {
+                wakes.push(input.automation.automationId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Watch Wake Bot" });
+            yield* service.linkConnectorAccount({
+              botId: bot.botId,
+              platform: "github",
+              externalAccountId: "owner/repo",
+            });
+            for (const [automationId, eventName] of [
+              ["ci-fix", "ci_failed"],
+              ["ci-retry", "ci_failed"],
+              ["approved", "approved"],
+            ] as const) {
+              yield* createAutomation(service, {
+                automationId,
+                botId: bot.botId,
+                kind: "event",
+                name: automationId,
+                eventSource: "github",
+                eventName,
+                timeZone: "UTC",
+                config: { wakeBot: true, prompt: "Check the pull request" },
+              });
+            }
+
+            const first = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-a",
+              eventKind: "ci_failed",
+              watchSource: "t3_watch",
+            });
+            assert.isTrue(first.accepted);
+            assert.isTrue(first.woken);
+            assert.isNull(first.reason);
+            assert.equal(first.automationId, "ci-fix");
+            assert.equal(first.attempted, 1);
+            assert.lengthOf(wakes, 1);
+            assert.lengthOf(yield* service.listRuns("ci-fix"), 1);
+            assert.lengthOf(yield* service.listRuns("ci-retry"), 0);
+            assert.isNotNull(first.runId);
+            yield* service.completeRun(first.runId!);
+
+            // Another source for the same commit is deduped by the commit ledger.
+            const secondSource = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-a",
+              eventKind: "ci_failed",
+              watchSource: "webhook",
+            });
+            assert.isFalse(secondSource.accepted);
+            assert.isTrue(secondSource.deduplicated);
+            assert.isFalse(secondSource.woken);
+            assert.equal(secondSource.reason, "duplicate_pr_commit");
+            assert.lengthOf(wakes, 1);
+            const duplicateRuns = yield* service.listRuns("ci-fix");
+            assert.lengthOf(duplicateRuns, 2);
+            assert.lengthOf(
+              duplicateRuns.filter((run) => run.status === "skipped_duplicate"),
+              1,
+            );
+            assert.lengthOf(
+              duplicateRuns.filter((run) => run.status === "completed"),
+              1,
+            );
+
+            // A direct webhook trigger on a commit also blocks the watch source.
+            const direct = yield* service.recordExternalEvent("ci-fix", {
+              source: "github",
+              eventId: "direct-1",
+              eventKind: "ci_failed",
+              prKey: "owner/repo#11",
+              headSha: "sha-b",
+              payload: { eventKind: "ci_failed" },
+            });
+            assert.isTrue(direct.accepted);
+            assert.isNotNull(direct.run);
+            yield* service.completeRun(direct.run!.runId);
+            assert.lengthOf(wakes, 2);
+            const fromWatchAfterDirect = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-b",
+              eventKind: "ci_failed",
+              watchSource: "t3_watch",
+            });
+            assert.isTrue(fromWatchAfterDirect.deduplicated);
+            assert.equal(fromWatchAfterDirect.reason, "duplicate_pr_commit");
+            assert.lengthOf(wakes, 2);
+
+            const nextCommit = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-c",
+              eventKind: "ci_failed",
+              watchSource: "webhook",
+            });
+            assert.isTrue(nextCommit.accepted);
+            assert.isTrue(nextCommit.woken);
+            assert.lengthOf(wakes, 3);
+            assert.isNotNull(nextCommit.runId);
+            yield* service.completeRun(nextCommit.runId!);
+
+            // A paused bot skips cleanly without writing a run or burning the commit key.
+            yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+            const paused = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-d",
+              eventKind: "ci_failed",
+              watchSource: "t3_watch",
+            });
+            assert.isFalse(paused.accepted);
+            assert.isFalse(paused.deduplicated);
+            assert.isFalse(paused.woken);
+            assert.equal(paused.reason, "bot_paused");
+            assert.lengthOf(wakes, 3);
+            assert.lengthOf(yield* service.listRuns("ci-fix"), 5);
+
+            yield* repository.updateBot({ botId: bot.botId, status: "active" });
+            const resumed = yield* service.deliverPrWatchEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-d",
+              eventKind: "ci_failed",
+              watchSource: "webhook",
+            });
+            assert.isTrue(resumed.accepted);
+            assert.isTrue(resumed.woken);
+            assert.lengthOf(wakes, 4);
+            assert.lengthOf(yield* service.listRuns("ci-fix"), 6);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "tick expires due PR watches through the production BotPrWatchBridge when one is in context",
+    () =>
+      withTempDir((stateDir) => {
+        const database = BotPersistence.layerBotDatabase(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+        ).pipe(Layer.provide(NodeServices.layer));
+        const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+        const scheduler = Layer.succeed(
+          Scheduler.Scheduler,
+          Scheduler.Scheduler.of({ register: () => Effect.void }),
+        );
+        const bridge = BotPrWatchBridge.layer.pipe(
+          Layer.provideMerge(Layer.merge(repository, scheduler)),
+        );
+        const service = BotAutomationService.layerWithOptions({}).pipe(
+          Layer.provideMerge(Layer.mergeAll(repository, bridge, scheduler)),
+        );
+        return Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          const automation = yield* BotAutomationService.BotAutomationService;
+          const watches = yield* BotPrWatchBridge.BotPrWatchBridge;
+          const bot = yield* repo.createBot({ name: "Watch Expiry Bot" });
+          const item = yield* repo.createItem({ botId: bot.botId, title: "Expiring PR" });
+          yield* watches.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey: "owner/repo#9",
+            headSha: "sha-expire",
+            deadlineAt: "2027-01-01T10:00:00.000Z",
+            source: "t3_watch",
+          });
+
+          yield* automation.tick(at("2027-01-01T10:30:00.000Z"));
+          const expired = yield* watches.listWatches({ botId: bot.botId });
+          assert.lengthOf(expired, 1);
+          assert.equal(expired[0]?.status, "expired");
+          assert.equal(expired[0]?.endReason, "deadline_expired");
+          const comments = yield* repo.listItemComments(item.itemId);
+          assert.isTrue(
+            comments.some(
+              (comment) =>
+                comment.authorKind === "system" && comment.body.includes("watch deadline expired"),
+            ),
+          );
+        }).pipe(Effect.provide(service));
+      }),
   );
 });

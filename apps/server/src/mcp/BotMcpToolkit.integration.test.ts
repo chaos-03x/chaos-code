@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -10,7 +11,9 @@ import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
+import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
@@ -63,9 +66,15 @@ const threadScope = (
 
 const boundScope = threadScope(boundThreadId, boundProviderSessionId);
 
+interface LayerHarnessOptions {
+  readonly includeAutomation?: boolean | undefined;
+  readonly automationCalls?: Array<string> | undefined;
+}
+
 const layerHarness = (
   stateDir: string,
   migrations: ReadonlyArray<BotDatabase.BotMigration> = BotSchema.BOT_FULL_MIGRATIONS,
+  options?: LayerHarnessOptions,
 ) => {
   const layerDatabase = BotDatabase.layerBotDatabase(stateDir, migrations).pipe(
     Layer.provide(NodeServices.layer),
@@ -78,13 +87,50 @@ const layerHarness = (
       Layer.mergeAll(layerControl, layerBotService, layerRepository, layerDatabase),
     ),
   );
-  return McpHttpServer.layerBotToolkit.pipe(
+  const layerScheduler = Layer.succeed(
+    Scheduler.Scheduler,
+    Scheduler.Scheduler.of({ register: () => Effect.void }),
+  );
+  const sharedDependencies = Layer.merge(layerRepository, layerScheduler);
+  const automationCalls = options?.automationCalls;
+  const realAutomationLayer = BotAutomationService.layerWithOptions({}).pipe(
+    Layer.provideMerge(sharedDependencies),
+  );
+  const spyAutomationLayer = Layer.effect(
+    BotAutomationService.BotAutomationService,
+    Effect.gen(function* () {
+      const built = yield* Effect.scoped(Layer.build(BotAutomationService.layerWithOptions({})));
+      const real = Context.get(built, BotAutomationService.BotAutomationService);
+      return BotAutomationService.BotAutomationService.of({
+        ...real,
+        listAutomations: (botId) =>
+          Effect.suspend(() => {
+            automationCalls!.push(`list:${botId}`);
+            return real.listAutomations(botId);
+          }),
+        saveAutomation: (input) =>
+          Effect.suspend(() => {
+            automationCalls!.push(`save:${input.botId}:${input.name}`);
+            return real.saveAutomation(input);
+          }),
+      });
+    }),
+  ).pipe(Layer.provideMerge(sharedDependencies));
+  const layerAutomation =
+    options?.includeAutomation === false
+      ? undefined
+      : automationCalls === undefined
+        ? realAutomationLayer
+        : spyAutomationLayer;
+  const base = McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(layerHandoff),
+    Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(NodeCrypto.layer),
   );
+  return layerAutomation === undefined ? base : base.pipe(Layer.provideMerge(layerAutomation));
 };
 
 /**
@@ -2495,4 +2541,264 @@ it.effect(
         expect(yield* workerEnvironments("remote-worker-env-attachments")).toEqual([]);
       }),
     ),
+);
+
+it.effect("routes bot automation tools through the provided shared BotAutomationService", () =>
+  withTempDir((stateDir) => {
+    const calls: Array<string> = [];
+    return Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const saved = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "shared-auto",
+          name: "Shared rule",
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+        },
+        boundScope,
+      );
+      expect(saved.isError).toBe(false);
+      expect(saved.structuredContent).toMatchObject({
+        botId: "bot-1",
+        epoch: 1,
+        automation: { automationId: "shared-auto", name: "Shared rule", timeZone: "UTC" },
+      });
+      const listed = yield* callTool("bot_automation_list", {}, boundScope);
+      expect(listed.isError).toBe(false);
+      expect(listed.structuredContent).toMatchObject({
+        botId: "bot-1",
+        automations: [{ automationId: "shared-auto", name: "Shared rule" }],
+      });
+      expect(calls).toEqual(["save:bot-1:Shared rule", "list:bot-1"]);
+    }).pipe(
+      Effect.provide(
+        layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { automationCalls: calls }),
+      ),
+    );
+  }),
+);
+
+it.effect(
+  "falls back to a BotAutomationService on the shared database when none is in context",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const saved = yield* callTool(
+          "bot_automation_upsert",
+          {
+            automationId: "fallback-auto",
+            name: "Fallback rule",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+          },
+          boundScope,
+        );
+        expect(saved.isError).toBe(false);
+        const listed = yield* callTool("bot_automation_list", {}, boundScope);
+        expect(listed.isError).toBe(false);
+        expect(listed.structuredContent).toMatchObject({
+          automations: [{ automationId: "fallback-auto", name: "Fallback rule" }],
+        });
+      }).pipe(
+        Effect.provide(
+          layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { includeAutomation: false }),
+        ),
+      ),
+    ),
+);
+
+it.effect("applies shared automation validation to MCP upserts and list", () =>
+  withTempDir((stateDir) => {
+    const secondThreadId = ThreadId.make("thread-bot-auto-two");
+    const secondSessionId = "session-bot-auto-two";
+    const secondScope = threadScope(secondThreadId, secondSessionId);
+    return Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      yield* seedBot("bot-2");
+      yield* bindSession({
+        botId: "bot-2",
+        threadId: secondThreadId,
+        providerSessionId: secondSessionId,
+      });
+      const repo = yield* BotRepository.BotRepository;
+      const foreignChat = yield* repo.createChat({ botId: "bot-2", kind: "side" });
+
+      // A not-yet-connected event draft saves; enabling it is refused until paired.
+      const draft = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "slack-draft",
+          kind: "event",
+          name: "Slack draft",
+          eventSource: "slack",
+          eventName: "mentioned",
+          timeZone: "UTC",
+          enabled: false,
+          status: "paused",
+          config: { ownerEpoch: 99, nextRunAt: "2099-01-01T00:00:00.000Z", prompt: "Read Slack" },
+        },
+        boundScope,
+      );
+      expect(draft.isError).toBe(false);
+      expect(draft.structuredContent).toMatchObject({
+        automation: {
+          automationId: "slack-draft",
+          enabled: false,
+          status: "paused",
+          nextRunAt: null,
+        },
+      });
+      const draftConfig = (
+        draft.structuredContent as { automation: { config: Record<string, unknown> } }
+      ).automation.config;
+      expect(draftConfig).toMatchObject({ prompt: "Read Slack" });
+      expect(draftConfig.ownerEpoch).toBeUndefined();
+      expect(draftConfig.nextRunAt).toBeUndefined();
+
+      const enableDenied = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "slack-draft",
+          kind: "event",
+          name: "Slack draft",
+          eventSource: "slack",
+          eventName: "mentioned",
+          timeZone: "UTC",
+          enabled: true,
+          status: "active",
+        },
+        boundScope,
+      );
+      expect(enableDenied.isError).toBe(true);
+      expect(declaredFailure(enableDenied)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      // Scheduler-owned config and top-level trigger timestamps cannot be forged.
+      const scheduled = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "forged-schedule",
+          name: "Forged schedule",
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+          nextRunAt: "2099-01-01T00:00:00.000Z",
+          lastRunAt: "2000-01-01T00:00:00.000Z",
+          config: { ownerEpoch: 7, resumeFloorMs: 0, prompt: "Run" },
+        },
+        boundScope,
+      );
+      expect(scheduled.isError).toBe(false);
+      expect(scheduled.structuredContent).toMatchObject({
+        automation: {
+          automationId: "forged-schedule",
+          nextRunAt: null,
+          lastRunAt: null,
+        },
+      });
+      const scheduledConfig = (
+        scheduled.structuredContent as { automation: { config: Record<string, unknown> } }
+      ).automation.config;
+      expect(scheduledConfig).toMatchObject({ prompt: "Run" });
+      expect(scheduledConfig.ownerEpoch).toBeUndefined();
+      expect(scheduledConfig.resumeFloorMs).toBeUndefined();
+      expect(scheduledConfig.pausedAt).toBeUndefined();
+
+      const badSchedule = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "bad-schedule", name: "Bad", schedule: "0 9 * *", timeZone: "UTC" },
+        boundScope,
+      );
+      expect(badSchedule.isError).toBe(true);
+      expect(declaredFailure(badSchedule)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const badZone = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "bad-zone", name: "Bad zone", timeZone: "Mars/Olympus" },
+        boundScope,
+      );
+      expect(badZone.isError).toBe(true);
+      expect(declaredFailure(badZone)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      // A chat owned by another bot is refused.
+      const crossChat = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "cross-chat",
+          name: "Cross chat",
+          timeZone: "UTC",
+          chatId: foreignChat.chatId,
+        },
+        boundScope,
+      );
+      expect(crossChat.isError).toBe(true);
+      expect(declaredFailure(crossChat)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      // Overwriting another bot's automation id is refused.
+      const crossOwner = yield* callTool(
+        "bot_automation_upsert",
+        { automationId: "forged-schedule", name: "Hijack", timeZone: "UTC" },
+        secondScope,
+      );
+      expect(crossOwner.isError).toBe(true);
+      expect(declaredFailure(crossOwner)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const listed = yield* callTool("bot_automation_list", {}, boundScope);
+      expect(listed.isError).toBe(false);
+      const automations = (
+        listed.structuredContent as {
+          automations: Array<{
+            automationId: string;
+            botId: string;
+            config: Record<string, unknown>;
+          }>;
+        }
+      ).automations;
+      expect(automations.map((entry) => entry.automationId).sort()).toEqual([
+        "forged-schedule",
+        "slack-draft",
+      ]);
+      expect(automations.every((entry) => entry.botId === "bot-1")).toBe(true);
+      const listedDraft = automations.find((entry) => entry.automationId === "slack-draft");
+      expect(listedDraft?.config).toMatchObject({ prompt: "Read Slack" });
+      expect(listedDraft?.config.ownerEpoch).toBeUndefined();
+      const listedScheduled = automations.find((entry) => entry.automationId === "forged-schedule");
+      expect(listedScheduled?.config).toMatchObject({ prompt: "Run" });
+      expect(listedScheduled?.config.resumeFloorMs).toBeUndefined();
+
+      const otherList = yield* callTool("bot_automation_list", {}, secondScope);
+      expect(otherList.isError).toBe(false);
+      expect(otherList.structuredContent).toMatchObject({ automations: [] });
+    }).pipe(Effect.provide(layerHarness(stateDir)));
+  }),
 );

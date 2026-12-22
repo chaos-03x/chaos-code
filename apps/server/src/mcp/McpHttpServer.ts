@@ -92,6 +92,7 @@ import { HomeWidgetToolkit } from "./toolkits/homeWidgets/tools.ts";
 import * as HomeWidgetHandlers from "./toolkits/homeWidgets/handlers.ts";
 import { BotToolkit } from "./toolkits/bots/tools.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
+import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
@@ -1687,14 +1688,24 @@ export const layerBotToolkit = Layer.unwrap(
     // the calling fiber's context. Binding it to the toolkit's own registration keeps that context
     // complete however the transport is mounted, instead of relying on the server graph above.
     const handoffs = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
+    // Automation tools share the server's single BotAutomationService (and scheduler), never a
+    // second copy; standalone harnesses without it fall back inside BotMcpService.
+    const automations = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
     const registration = servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
       Layer.provide(mcpService),
     );
-    return Option.isSome(handoffs)
+    const withAutomations = Option.isSome(automations)
       ? registration.pipe(
-          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+          Layer.provideMerge(
+            Layer.succeed(BotAutomationService.BotAutomationService, automations.value),
+          ),
         )
       : registration;
+    return Option.isSome(handoffs)
+      ? withAutomations.pipe(
+          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+        )
+      : withAutomations;
   }),
 );
 

@@ -78,6 +78,7 @@ export const BOT_WS_METHODS = {
   switchCommit: "bots.switch.commit",
   backupCreate: "bots.backup.create",
   backupVerify: "bots.backup.verify",
+  backupRestore: "bots.backup.restore",
   importPlan: "bots.import.plan",
   importApply: "bots.import.apply",
 } as const;
@@ -120,6 +121,7 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.switchInitiate,
   BOT_WS_METHODS.switchCommit,
   BOT_WS_METHODS.backupCreate,
+  BOT_WS_METHODS.backupRestore,
   BOT_WS_METHODS.importApply,
 ]);
 

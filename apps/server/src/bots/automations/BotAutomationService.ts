@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local run and suggestion ids; ids are not replay seeds or credentials.
+// oxlint-disable effecttsgo/global-date -- Pure UTC wall-clock slot helpers read Date fields outside an Effect runtime.
 import * as NodeCrypto from "node:crypto";
 
 import * as Cause from "effect/Cause";
@@ -35,6 +36,7 @@ import {
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import {
   latestAutomationOccurrenceAtOrBefore,
   nextAutomationOccurrenceAfter,
@@ -80,6 +82,11 @@ export const DEFAULT_HANG_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 30 * 1000;
 export const USAGE_LIMIT_UNKNOWN_RESET_HOLD_MS = 60 * 60 * 1000;
 const LOOK_AROUND_DEFAULT_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const PROACTIVE_LOOK_AROUND_TICK_CAP = 8;
+const PROACTIVE_TIDY_UP_TICK_CAP = 2;
+const PROACTIVE_LOOK_AROUND_SUGGESTION_CAP = 5;
 const EVENT_ONLY_DTSTART = DateTime.toEpochMillis(DateTime.makeUnsafe("9999-01-01T00:00:00.000Z"));
 
 export const SUGGESTION_STATUSES = ["open", "accepted", "dismissed"] as const;
@@ -228,6 +235,14 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
         bot_id TEXT PRIMARY KEY,
         resumed_at TEXT NOT NULL,
         paused_at TEXT,
+        updated_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_proactive_settings (
+        bot_id TEXT PRIMARY KEY REFERENCES bots(bot_id) ON DELETE CASCADE,
+        look_around_json TEXT,
+        tidy_up_json TEXT,
         updated_at TEXT NOT NULL
       )
     `;
@@ -428,6 +443,57 @@ export interface LookAroundOutcomeInput {
   readonly nowMillis?: number | undefined;
   readonly suggestions?: ReadonlyArray<LookAroundSuggestionInput> | undefined;
   readonly context?: Readonly<Record<string, unknown>> | undefined;
+  /** False when a local read-only review produced the suggestions without a model run. */
+  readonly modelWoken?: boolean | undefined;
+}
+
+export interface BotLookAroundSetting {
+  readonly on: boolean;
+  readonly every?: "every-4h" | "every-2h" | "twice-daily" | "mornings" | undefined;
+  readonly weekdaysOnly?: boolean | undefined;
+  readonly focus?: string | undefined;
+  readonly since?: number | undefined;
+}
+
+export interface BotTidyUpSetting {
+  readonly on: boolean;
+  readonly every?: "night" | "week" | undefined;
+  readonly at?: string | undefined;
+  readonly since?: number | undefined;
+}
+
+export interface SaveProactiveSettingsInput {
+  readonly lookAround?: BotLookAroundSetting | null | undefined;
+  readonly tidyUp?: BotTidyUpSetting | null | undefined;
+}
+
+export interface BotProactiveSettingsRecord {
+  readonly botId: string;
+  readonly lookAround: BotLookAroundSetting | null;
+  readonly tidyUp: BotTidyUpSetting | null;
+  readonly updatedAt: string;
+}
+
+export interface PrWatchAutomationEventInput {
+  readonly botId: string;
+  readonly prKey: string;
+  readonly headSha: string;
+  readonly eventKind: string;
+  readonly watchSource?: string | undefined;
+  readonly watchId?: string | undefined;
+  readonly itemId?: string | undefined;
+  readonly payload?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface PrWatchAutomationDeliveryResult {
+  readonly attempted: number;
+  readonly accepted: boolean;
+  readonly deduplicated: boolean;
+  readonly coalesced: boolean;
+  readonly woken: boolean;
+  readonly runId: string | null;
+  readonly automationId: string | null;
+  readonly reason: string | null;
 }
 
 export interface LookAroundOutcomeResult {
@@ -784,6 +850,18 @@ const serializeJson = (value: unknown): string => {
   } catch {
     return "{}";
   }
+};
+
+const proactiveErrorMessage = (cause: Cause.Cause<unknown>): string => {
+  const failure = Cause.findErrorOption(cause);
+  if (Option.isSome(failure)) {
+    const value: unknown = failure.value;
+    if (typeof value === "object" && value !== null && "message" in value) {
+      const message = (value as { readonly message?: unknown }).message;
+      if (typeof message === "string" && message.length > 0) return message;
+    }
+  }
+  return "Proactive maintenance failed.";
 };
 
 const readConfig = (config: Readonly<Record<string, unknown>>): BotAutomationConfig =>
@@ -1257,13 +1335,241 @@ const validEpoch = (value: unknown, fallback: number): number => {
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : fallback;
 };
 
-const stripLegacyOwnerEpoch = (
+const SCHEDULER_OWNED_CONFIG_KEYS = [
+  "ownerEpoch",
+  "nextRunAt",
+  "lastRunAt",
+  "pausedAt",
+  "resumedAt",
+  "executableAfterMs",
+  "resumeFloorMs",
+] as const;
+
+/** Callers never set ownership, pause windows or the next trigger; the service owns those fields. */
+const sanitizeAutomationConfig = (
   config: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> => {
   const sanitized: Record<string, unknown> = { ...config };
-  delete sanitized.ownerEpoch;
+  for (const key of SCHEDULER_OWNED_CONFIG_KEYS) {
+    delete sanitized[key];
+  }
   return sanitized;
 };
+
+const automationConnectorPlatform = (input: {
+  readonly eventSource: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+}): string | undefined => {
+  const eventSource = input.eventSource?.trim();
+  if (eventSource !== undefined && eventSource.length > 0) {
+    return connectorPlatformFor(eventSource);
+  }
+  return readConfig(input.config).prWatch !== undefined ? "github" : undefined;
+};
+
+const lookAroundIntervalFor = (setting: BotLookAroundSetting): number => {
+  switch (setting.every) {
+    case "every-2h":
+      return 2 * HOUR_MS;
+    case "twice-daily":
+      return 12 * HOUR_MS;
+    case "mornings":
+      return DAY_MS;
+    default:
+      return LOOK_AROUND_DEFAULT_INTERVAL_MS;
+  }
+};
+
+const isWeekendUtc = (nowMillis: number): boolean => {
+  const day = new Date(nowMillis).getUTCDay();
+  return day === 0 || day === 6;
+};
+
+/** Next look-around slot after a run, aligned to the cadence slot and never in the past. */
+const nextLookAroundDueAt = (
+  setting: BotLookAroundSetting,
+  slotMillis: number | null,
+  nowMillis: number,
+): number => {
+  const interval = lookAroundIntervalFor(setting);
+  let next = (slotMillis ?? nowMillis) + interval;
+  while (next <= nowMillis) {
+    next += interval;
+  }
+  return next;
+};
+
+const TIDY_UP_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+const tidyUpClock = (
+  setting: BotTidyUpSetting,
+): { readonly hour: number; readonly minute: number } => {
+  const at =
+    typeof setting.at === "string" && TIDY_UP_TIME_PATTERN.test(setting.at) ? setting.at : "03:00";
+  return { hour: Number(at.slice(0, 2)), minute: Number(at.slice(3, 5)) };
+};
+
+/** First tidy-up slot strictly after `afterMillis` in UTC at the configured wall time. */
+const firstTidyUpSlotAfter = (setting: BotTidyUpSetting, afterMillis: number): number => {
+  const { hour, minute } = tidyUpClock(setting);
+  const day = new Date(afterMillis);
+  let candidate = Date.UTC(
+    day.getUTCFullYear(),
+    day.getUTCMonth(),
+    day.getUTCDate(),
+    hour,
+    minute,
+    0,
+    0,
+  );
+  while (candidate <= afterMillis) {
+    candidate += DAY_MS;
+  }
+  return candidate;
+};
+
+/** Next slot after a run keeps the configured wall time and drops backlogged intervals. */
+const nextTidyUpDueAt = (
+  setting: BotTidyUpSetting,
+  slotMillis: number,
+  nowMillis: number,
+): number => {
+  const period = setting.every === "week" ? 7 * DAY_MS : DAY_MS;
+  let next = slotMillis + period;
+  while (next <= nowMillis) {
+    next += period;
+  }
+  return next;
+};
+
+/** Deterministic, reversible memory compaction: whitespace, duplicate lines and blank runs. */
+export function tidyMemoryContent(content: string): string {
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
+  const compacted: Array<string> = [];
+  let blankRun = 0;
+  for (const raw of lines) {
+    const line = raw.replace(/[ \t]+$/g, "");
+    if (line.trim().length === 0) {
+      blankRun += 1;
+      if (blankRun > 1) continue;
+      compacted.push("");
+      continue;
+    }
+    blankRun = 0;
+    if (compacted.length > 0 && compacted[compacted.length - 1] === line) {
+      continue;
+    }
+    compacted.push(line);
+  }
+  while (compacted.length > 0 && compacted[compacted.length - 1] === "") {
+    compacted.pop();
+  }
+  return compacted.length === 0 ? "" : `${compacted.join("\n")}\n`;
+}
+
+const normalizeLookAroundSetting = (
+  input: BotLookAroundSetting,
+): BotLookAroundSetting | BotRepository.BotValidationError => {
+  if (typeof input.on !== "boolean") {
+    return new BotRepository.BotValidationError({
+      field: "lookAround.on",
+      reason: "must be a boolean",
+    });
+  }
+  if (
+    input.every !== undefined &&
+    !["every-4h", "every-2h", "twice-daily", "mornings"].includes(input.every)
+  ) {
+    return new BotRepository.BotValidationError({
+      field: "lookAround.every",
+      reason: "must be every-4h, every-2h, twice-daily, or mornings",
+    });
+  }
+  if (input.weekdaysOnly !== undefined && typeof input.weekdaysOnly !== "boolean") {
+    return new BotRepository.BotValidationError({
+      field: "lookAround.weekdaysOnly",
+      reason: "must be a boolean",
+    });
+  }
+  if (input.focus !== undefined && typeof input.focus !== "string") {
+    return new BotRepository.BotValidationError({
+      field: "lookAround.focus",
+      reason: "must be a string",
+    });
+  }
+  if (
+    input.since !== undefined &&
+    (typeof input.since !== "number" || !Number.isFinite(input.since))
+  ) {
+    return new BotRepository.BotValidationError({
+      field: "lookAround.since",
+      reason: "must be a millisecond timestamp",
+    });
+  }
+  return {
+    on: input.on,
+    every: input.every ?? "every-4h",
+    weekdaysOnly: input.weekdaysOnly ?? true,
+    focus: input.focus ?? "",
+    ...(input.since === undefined ? {} : { since: input.since }),
+  };
+};
+
+const normalizeTidyUpSetting = (
+  input: BotTidyUpSetting,
+): BotTidyUpSetting | BotRepository.BotValidationError => {
+  if (typeof input.on !== "boolean") {
+    return new BotRepository.BotValidationError({
+      field: "tidyUp.on",
+      reason: "must be a boolean",
+    });
+  }
+  if (input.every !== undefined && input.every !== "night" && input.every !== "week") {
+    return new BotRepository.BotValidationError({
+      field: "tidyUp.every",
+      reason: "must be night or week",
+    });
+  }
+  if (input.at !== undefined && !TIDY_UP_TIME_PATTERN.test(input.at)) {
+    return new BotRepository.BotValidationError({
+      field: "tidyUp.at",
+      reason: "must be an HH:MM time",
+    });
+  }
+  if (
+    input.since !== undefined &&
+    (typeof input.since !== "number" || !Number.isFinite(input.since))
+  ) {
+    return new BotRepository.BotValidationError({
+      field: "tidyUp.since",
+      reason: "must be a millisecond timestamp",
+    });
+  }
+  return {
+    on: input.on,
+    every: input.every ?? "night",
+    at: input.at ?? "03:00",
+    ...(input.since === undefined ? {} : { since: input.since }),
+  };
+};
+
+const parseLookAroundSetting = (json: string | null): BotLookAroundSetting | null => {
+  if (json === null) return null;
+  const parsed = parseJsonObject(json);
+  if (typeof parsed.on !== "boolean") return null;
+  const normalized = normalizeLookAroundSetting(parsed as unknown as BotLookAroundSetting);
+  return isBotValidationError(normalized) ? null : normalized;
+};
+
+const parseTidyUpSetting = (json: string | null): BotTidyUpSetting | null => {
+  if (json === null) return null;
+  const parsed = parseJsonObject(json);
+  if (typeof parsed.on !== "boolean") return null;
+  const normalized = normalizeTidyUpSetting(parsed as unknown as BotTidyUpSetting);
+  return isBotValidationError(normalized) ? null : normalized;
+};
+
+const isBotValidationError = Schema.is(BotRepository.BotValidationError);
 
 const automationResumeFloorMs = (config: BotAutomationConfig): number | undefined => {
   for (const key of ["executableAfterMs", "resumeFloorMs"] as const) {
@@ -1273,6 +1579,33 @@ const automationResumeFloorMs = (config: BotAutomationConfig): number | undefine
     }
   }
   return undefined;
+};
+
+const automationRuleError = (input: {
+  readonly name?: string | undefined;
+  readonly schedule: string | null | undefined;
+  readonly timeZone: string;
+}): BotRepository.BotRepositoryError | null => {
+  if (input.name !== undefined && input.name.trim().length === 0) {
+    return new BotRepository.BotValidationError({ field: "name", reason: "must not be empty" });
+  }
+  const timeZone = input.timeZone.trim();
+  if (timeZone.length === 0 || !isKnownTimeZone(timeZone)) {
+    return new BotRepository.BotInvalidTimeZoneError({ timeZone: input.timeZone });
+  }
+  const schedule = input.schedule?.trim();
+  if (schedule !== undefined && schedule.length > 0) {
+    const scheduleError = getAutomationScheduleInputError(
+      schedule,
+      "Invalid automation trigger.",
+      {},
+      timeZone,
+    );
+    if (scheduleError !== null) {
+      return new BotRepository.BotValidationError({ field: "schedule", reason: scheduleError });
+    }
+  }
+  return null;
 };
 
 const resolveBotExecutionEligibility = Effect.fn(
@@ -1419,6 +1752,43 @@ const isConnectorPairedSql = Effect.fn("BotAutomationService.isConnectorPaired")
     LIMIT 1
   `;
   return rows.length > 0;
+});
+
+const missingConnectorPlatformSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  automation: Pick<BotRepository.AutomationRecord, "botId" | "eventSource" | "config">,
+) {
+  const platform = automationConnectorPlatform({
+    eventSource: automation.eventSource,
+    config: automation.config,
+  });
+  if (platform === undefined) return undefined;
+  const paired = yield* isConnectorPairedSql(sql, automation.botId, platform);
+  return paired ? undefined : platform;
+});
+
+interface ProactiveSettingsRow {
+  readonly bot_id: string;
+  readonly look_around_json: string | null;
+  readonly tidy_up_json: string | null;
+  readonly updated_at: string;
+}
+
+const rowToProactiveSettings = (row: ProactiveSettingsRow): BotProactiveSettingsRecord => ({
+  botId: row.bot_id,
+  lookAround: parseLookAroundSetting(row.look_around_json),
+  tidyUp: parseTidyUpSetting(row.tidy_up_json),
+  updatedAt: row.updated_at,
+});
+
+const getProactiveSettingsSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const rows = yield* sql<ProactiveSettingsRow>`
+    SELECT * FROM bot_proactive_settings WHERE bot_id = ${botId} LIMIT 1
+  `;
+  return rows[0] === undefined ? null : rowToProactiveSettings(rows[0]);
 });
 
 const getLookState = Effect.fn("BotAutomationService.getLookState")(function* (
@@ -1662,6 +2032,19 @@ export class BotAutomationService extends Context.Service<
     readonly saveAutomation: (
       input: SaveAutomationInput,
     ) => Effect.Effect<BotRepository.AutomationRecord, BotAutomationServiceError>;
+    readonly listAutomations: (
+      botId: string,
+    ) => Effect.Effect<ReadonlyArray<BotRepository.AutomationRecord>, BotAutomationServiceError>;
+    readonly saveProactiveSettings: (
+      botId: string,
+      input: SaveProactiveSettingsInput,
+    ) => Effect.Effect<BotProactiveSettingsRecord, BotAutomationServiceError>;
+    readonly getProactiveSettings: (
+      botId: string,
+    ) => Effect.Effect<BotProactiveSettingsRecord | null, BotAutomationServiceError>;
+    readonly deliverPrWatchEvent: (
+      input: PrWatchAutomationEventInput,
+    ) => Effect.Effect<PrWatchAutomationDeliveryResult, BotAutomationServiceError>;
     readonly deleteAutomation: (
       automationId: string,
       options?: BotAutomationPrecondition | undefined,
@@ -1802,6 +2185,8 @@ export const layerWithOptions = (
       // bytes or a later export and backup would miss them. Captured here, resolved again per
       // call so a runtime that builds this service before the snapshot layer still finds it.
       const injectedSnapshot = yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot);
+      // Due PR watches expire on the same production tick; absent in isolated module tests.
+      const injectedPrWatchBridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
 
       const syncHomeFile = Effect.fn("BotAutomationService.syncHomeFile")(function* (
         botId: string,
@@ -1913,15 +2298,6 @@ export const layerWithOptions = (
         return eligibility;
       });
 
-      const assertConnectorPaired = Effect.fnUntraced(function* (botId: string, platform: string) {
-        const paired = yield* withSql(
-          Effect.flatMap(SqlClient.SqlClient, (sql) => isConnectorPairedSql(sql, botId, platform)),
-        );
-        if (!paired) {
-          return yield* new BotAutomationConnectorMissingError({ botId, platform });
-        }
-      });
-
       const rememberItemEnded = Effect.fnUntraced(function* (
         itemId: string | null | undefined,
         body: string,
@@ -2027,6 +2403,18 @@ export const layerWithOptions = (
                 );
                 return { claimed: false as const, run: failed ?? currentRun };
               }
+            }
+            const missingPlatform = yield* missingConnectorPlatformSql(sql, automation);
+            if (missingPlatform !== undefined) {
+              const skipped = yield* markRunTerminal(
+                sql,
+                runId,
+                "skipped_precheck",
+                "connector_missing",
+                `The ${missingPlatform} connector is not connected, so the run was skipped.`,
+                nowIso,
+              );
+              return { claimed: false as const, run: skipped ?? currentRun };
             }
             const next = yield* markRunDispatching(sql, runId, eligibility.activeEpoch, nowIso);
             return { claimed: next !== null, run: next };
@@ -2371,6 +2759,536 @@ export const layerWithOptions = (
           return failed;
         }
         return yield* new BotRepository.BotNotFoundError({ entity: "automation", id: runId });
+      });
+
+      const performTidyUp = Effect.fnUntraced(function* (botId: string, input: TidyUpInput) {
+        yield* assertExpectedEpoch(botId, input.expectedEpoch);
+        const bot = yield* repository.getBot(botId);
+        const path = input.path?.trim() || "MEMORY.md";
+        const before = yield* repository.readHomeFile(botId, path);
+        const written = yield* repository.writeHomeFile({
+          botId,
+          path,
+          content: input.content,
+          baseVersion: input.baseVersion ?? before.revision,
+          ...(input.clientRequestId === undefined
+            ? {}
+            : { clientRequestId: input.clientRequestId }),
+        });
+        yield* syncHomeFile(botId, path, written.content);
+        const diff = memoryDiff(before.content, input.content);
+        const nowMillis = yield* nowMillisEffect;
+        const nowIso = isoFromMillis(nowMillis);
+        const dedupeKey = `tidy-up:${path}:${written.revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`;
+        const inserted = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            insertRun(sql, {
+              automationId: tidyUpAutomationId(botId),
+              botId,
+              trigger: "tidy-up",
+              dedupeKey,
+              status: "completed",
+              scheduledFor: nowIso,
+              wakeBot: false,
+              modelWoken: false,
+              deliveryStatus: "noted",
+              resultNote: `Tidy-up revised ${path}.`,
+              context: {
+                kind: "tidy-up",
+                path,
+                revision: written.revision,
+                previousRevision: before.revision,
+                previousContent: before.content,
+                content: input.content,
+                diff,
+              },
+              epoch: bot.activeEpoch,
+              createdAt: nowIso,
+              finishedAt: nowIso,
+            }),
+          ),
+        );
+        return {
+          run: inserted.run,
+          path,
+          revision: written.revision,
+          content: input.content,
+          previousContent: before.content,
+          diff,
+          replayed: written.replayed,
+        } satisfies TidyUpResult;
+      });
+
+      const collectLookAroundSuggestions = Effect.fnUntraced(function* (
+        bot: BotRepository.BotRecord,
+        nowMillis: number,
+      ) {
+        const needsYou = yield* repository.listItems(bot.botId, { status: "needs_you" });
+        const activeWaits = yield* repository.listActiveWaits({ botId: bot.botId });
+        const automations = yield* repository.listAutomations(bot.botId);
+        const automationNames = new Map(
+          automations.map((automation) => [automation.automationId, automation.name] as const),
+        );
+        const failingRows = yield* withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<RunRow>`
+            SELECT * FROM bot_automation_runs
+            WHERE bot_id = ${bot.botId}
+              AND status IN ('dispatch_failed', 'failed', 'frozen_unknown')
+            ORDER BY created_at DESC, run_id DESC
+            LIMIT 25
+          `,
+          ),
+        );
+        const existingRows = yield* withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{
+              readonly suggestion_id: string;
+              readonly title: string;
+              readonly link: string | null;
+              readonly status: string;
+            }>`
+            SELECT suggestion_id, title, link, status
+            FROM bot_automation_suggestions
+            WHERE bot_id = ${bot.botId}
+          `,
+          ),
+        );
+        const seenIds = new Set(existingRows.map((row) => row.suggestion_id));
+        const seenOpenPairs = new Set(
+          existingRows
+            .filter((row) => row.status === "open")
+            .map((row) => `${row.title}\u0000${row.link ?? ""}`),
+        );
+        const suggestions: Array<LookAroundSuggestionInput> = [];
+        const push = (suggestion: LookAroundSuggestionInput): void => {
+          if (suggestions.length >= PROACTIVE_LOOK_AROUND_SUGGESTION_CAP) return;
+          if (suggestion.suggestionId !== undefined && seenIds.has(suggestion.suggestionId)) return;
+          const pair = `${suggestion.title}\u0000${suggestion.link ?? ""}`;
+          if (seenOpenPairs.has(pair)) return;
+          if (suggestion.suggestionId !== undefined) seenIds.add(suggestion.suggestionId);
+          seenOpenPairs.add(pair);
+          suggestions.push(suggestion);
+        };
+        for (const item of needsYou) {
+          push({
+            suggestionId: `look-around:item:${item.itemId}`,
+            title: `Answer: ${item.title}`,
+            why: `Item #${item.number} is waiting for your answer.`,
+            ask: `Answer "${item.title}"?`,
+            link: `item:${item.itemId}`,
+            source: "look-around",
+          });
+        }
+        for (const wait of activeWaits) {
+          const dueAt = millisFromIso(wait.dueAt);
+          if (dueAt === null || dueAt > nowMillis) continue;
+          push({
+            suggestionId: `look-around:wait:${wait.waitId}`,
+            title: `Follow up: ${wait.reason}`,
+            why: `The wait is past its ${wait.dueAt ?? "deadline"}.`,
+            ask: `Follow up on "${wait.reason}"?`,
+            link: `wait:${wait.waitId}`,
+            source: "look-around",
+          });
+        }
+        for (const row of failingRows) {
+          const run = rowToRun(row);
+          const name = automationNames.get(run.automationId) ?? run.automationId;
+          push({
+            suggestionId: `look-around:run:${run.runId}`,
+            title: `Fix: ${name}`,
+            why: run.errorMessage ?? `A run ended ${run.status}.`,
+            ask: `Review the failed automation ${name}?`,
+            link: `run:${run.runId}`,
+            source: "look-around",
+          });
+        }
+        return suggestions;
+      });
+
+      const recordTidyUpFailureState = Effect.fnUntraced(function* (
+        botId: string,
+        existing: BotLookAroundStateRecord | null,
+        error: string,
+        nowMillis: number,
+      ) {
+        const failures = (existing?.consecutiveFailures ?? 0) + 1;
+        const disabled = existing?.disabled === true || failures >= LOOK_FAILURES_TO_TURN_OFF;
+        const nowIso = isoFromMillis(nowMillis);
+        yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            upsertLookState(sql, {
+              botId,
+              kind: "tidy-up",
+              consecutiveFailures: failures,
+              suppressed: failures > 1,
+              disabled,
+              disabledReason: disabled ? (existing?.disabledReason ?? error) : null,
+              lastOutcome: "failure",
+              lastError: error,
+              lastRunId: existing?.lastRunId ?? null,
+              lastLookedAt: existing?.lastLookedAt ?? null,
+              nextDueAt: existing?.nextDueAt ?? null,
+              usageLimitedUntil: existing?.usageLimitedUntil ?? null,
+              updatedAt: nowIso,
+            }),
+          ),
+        );
+      });
+
+      const runProactiveMaintenance = Effect.fnUntraced(function* (
+        bots: ReadonlyArray<BotRepository.BotRecord>,
+        nowMillis: number,
+        nowIso: string,
+      ) {
+        const proactiveRuns: Array<BotAutomationRunRecord> = [];
+        interface LookCandidate {
+          readonly bot: BotRepository.BotRecord;
+          readonly setting: BotLookAroundSetting;
+          readonly state: BotLookAroundStateRecord;
+          readonly dueAt: number;
+        }
+        interface TidyCandidate {
+          readonly bot: BotRepository.BotRecord;
+          readonly setting: BotTidyUpSetting;
+          readonly state: BotLookAroundStateRecord | null;
+          readonly dueAt: number;
+          readonly epoch: number;
+        }
+        const lookCandidates: Array<LookCandidate> = [];
+        const tidyCandidates: Array<TidyCandidate> = [];
+
+        const loadState = (botId: string, kind: "look-around" | "tidy-up") =>
+          withSql(Effect.flatMap(SqlClient.SqlClient, (sql) => getLookState(sql, botId, kind)));
+
+        const armState = (
+          botId: string,
+          kind: "look-around" | "tidy-up",
+          existing: BotLookAroundStateRecord | null,
+          nextDueAt: number,
+        ) =>
+          withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              upsertLookState(sql, {
+                botId,
+                kind,
+                consecutiveFailures: existing?.consecutiveFailures ?? 0,
+                suppressed: existing?.suppressed ?? false,
+                disabled: existing?.disabled ?? false,
+                disabledReason: existing?.disabledReason ?? null,
+                lastOutcome: existing?.lastOutcome ?? null,
+                lastError: existing?.lastError ?? null,
+                lastRunId: existing?.lastRunId ?? null,
+                lastLookedAt: existing?.lastLookedAt ?? null,
+                nextDueAt: isoFromMillis(nextDueAt),
+                usageLimitedUntil: existing?.usageLimitedUntil ?? null,
+                updatedAt: nowIso,
+              }),
+            ),
+          );
+
+        const logProactiveWarning = (message: string, botId: string, cause: unknown) =>
+          Effect.logWarning(message, { botId, cause });
+
+        for (const bot of bots) {
+          if (bot.status !== "active") continue;
+          const prepared = yield* Effect.gen(function* () {
+            const eligibility = yield* withSql(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                resolveBotExecutionEligibility(sql, bot.botId, localMachineId),
+              ),
+            );
+            if (!eligibility.eligible) return null;
+            const settings = yield* withSql(
+              Effect.flatMap(SqlClient.SqlClient, (sql) => getProactiveSettingsSql(sql, bot.botId)),
+            );
+            if (settings === null) return null;
+            return { settings, epoch: eligibility.activeEpoch };
+          }).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                logProactiveWarning(
+                  "Proactive maintenance could not inspect bot",
+                  bot.botId,
+                  cause,
+                ).pipe(Effect.as(null)),
+            ),
+          );
+          if (prepared === null) continue;
+
+          const lookSetting = prepared.settings.lookAround;
+          if (
+            lookSetting !== null &&
+            lookSetting.on &&
+            (lookSetting.since === undefined || nowMillis >= lookSetting.since)
+          ) {
+            yield* Effect.gen(function* () {
+              const state = yield* loadState(bot.botId, "look-around");
+              if (state !== null && state.disabled) return;
+              if (
+                state !== null &&
+                state.usageLimitedUntil !== null &&
+                (millisFromIso(state.usageLimitedUntil) ?? 0) > nowMillis
+              ) {
+                return;
+              }
+              const dueAt = millisFromIso(state?.nextDueAt);
+              if (dueAt === null) {
+                yield* armState(
+                  bot.botId,
+                  "look-around",
+                  state,
+                  nextLookAroundDueAt(lookSetting, null, nowMillis),
+                );
+                return;
+              }
+              if (dueAt > nowMillis) return;
+              if (lookSetting.weekdaysOnly !== false && isWeekendUtc(nowMillis)) return;
+              const inFlight = yield* withSql(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) => sql<{ readonly run_id: string }>`
+                  SELECT run_id FROM bot_automation_runs
+                  WHERE automation_id = ${lookAroundAutomationId(bot.botId)}
+                    AND status IN ('pending', 'dispatching', 'dispatched')
+                  LIMIT 1
+                `,
+                ),
+              );
+              if (inFlight.length > 0) return;
+              lookCandidates.push({
+                bot,
+                setting: lookSetting,
+                state: state ?? {
+                  botId: bot.botId,
+                  kind: "look-around",
+                  consecutiveFailures: 0,
+                  suppressed: false,
+                  disabled: false,
+                  disabledReason: null,
+                  lastOutcome: null,
+                  lastError: null,
+                  lastRunId: null,
+                  lastLookedAt: null,
+                  nextDueAt: null,
+                  usageLimitedUntil: null,
+                  updatedAt: nowIso,
+                },
+                dueAt,
+              });
+            }).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  logProactiveWarning(
+                    "Proactive look-around could not be prepared",
+                    bot.botId,
+                    cause,
+                  ),
+              ),
+            );
+          }
+
+          const tidySetting = prepared.settings.tidyUp;
+          if (
+            tidySetting !== null &&
+            tidySetting.on &&
+            (tidySetting.since === undefined || nowMillis >= tidySetting.since)
+          ) {
+            yield* Effect.gen(function* () {
+              const state = yield* loadState(bot.botId, "tidy-up");
+              if (state !== null && state.disabled) return;
+              const dueAt = millisFromIso(state?.nextDueAt);
+              if (dueAt === null) {
+                yield* armState(
+                  bot.botId,
+                  "tidy-up",
+                  state,
+                  firstTidyUpSlotAfter(tidySetting, nowMillis),
+                );
+                return;
+              }
+              if (dueAt > nowMillis) return;
+              tidyCandidates.push({
+                bot,
+                setting: tidySetting,
+                state,
+                dueAt,
+                epoch: prepared.epoch,
+              });
+            }).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  logProactiveWarning("Proactive tidy-up could not be prepared", bot.botId, cause),
+              ),
+            );
+          }
+        }
+
+        const byDueThenBot = (
+          a: { readonly bot: BotRepository.BotRecord; readonly dueAt: number },
+          b: { readonly bot: BotRepository.BotRecord; readonly dueAt: number },
+        ): number =>
+          a.dueAt - b.dueAt ||
+          a.bot.createdAt.localeCompare(b.bot.createdAt) ||
+          a.bot.botId.localeCompare(b.bot.botId);
+
+        lookCandidates.sort(byDueThenBot);
+        for (const candidate of lookCandidates.slice(0, PROACTIVE_LOOK_AROUND_TICK_CAP)) {
+          const run = yield* Effect.gen(function* () {
+            const suggestions = yield* collectLookAroundSuggestions(candidate.bot, nowMillis);
+            const result = yield* recordLookAroundOutcome(candidate.bot.botId, {
+              outcome: "success",
+              nowMillis,
+              nextDueAt: nextLookAroundDueAt(candidate.setting, candidate.dueAt, nowMillis),
+              suggestions,
+              modelWoken: false,
+            });
+            return result.run;
+          }).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.gen(function* () {
+                  yield* logProactiveWarning(
+                    "Proactive look-around failed",
+                    candidate.bot.botId,
+                    cause,
+                  );
+                  const failed = yield* recordLookAroundOutcome(candidate.bot.botId, {
+                    outcome: "failure",
+                    error: proactiveErrorMessage(cause),
+                    nowMillis,
+                  }).pipe(
+                    Effect.catchCauseIf(
+                      (failureCause) => !Cause.hasInterruptsOnly(failureCause),
+                      (failureCause) =>
+                        logProactiveWarning(
+                          "Proactive look-around failure could not be recorded",
+                          candidate.bot.botId,
+                          failureCause,
+                        ).pipe(Effect.as(null)),
+                    ),
+                  );
+                  return failed === null ? null : failed.run;
+                }),
+            ),
+          );
+          if (run !== null) {
+            proactiveRuns.push(run);
+          }
+        }
+
+        tidyCandidates.sort(byDueThenBot);
+        for (const candidate of tidyCandidates.slice(0, PROACTIVE_TIDY_UP_TICK_CAP)) {
+          const run = yield* Effect.gen(function* () {
+            const memory = yield* repository.readHomeFile(candidate.bot.botId, "MEMORY.md");
+            const original = memory.content;
+            const tidied = original === null ? null : tidyMemoryContent(original);
+            let runRecord: BotAutomationRunRecord;
+            if (original === null || tidied === null || tidied === original) {
+              const inserted = yield* withSql(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  insertRun(sql, {
+                    automationId: tidyUpAutomationId(candidate.bot.botId),
+                    botId: candidate.bot.botId,
+                    trigger: "tidy-up",
+                    dedupeKey: `tidy-up:slot:${candidate.dueAt}`,
+                    status: "completed",
+                    scheduledFor: isoFromMillis(candidate.dueAt),
+                    wakeBot: false,
+                    modelWoken: false,
+                    deliveryStatus: "noted",
+                    resultNote:
+                      original === null
+                        ? "Tidy-up found no MEMORY.md to tidy."
+                        : "Tidy-up found MEMORY.md already tidy.",
+                    context: {
+                      kind: "tidy-up",
+                      path: "MEMORY.md",
+                      revision: memory.revision,
+                      changed: false,
+                    },
+                    epoch: candidate.epoch,
+                    createdAt: nowIso,
+                    finishedAt: nowIso,
+                  }),
+                ),
+              );
+              runRecord = inserted.run;
+            } else {
+              const result = yield* performTidyUp(candidate.bot.botId, {
+                path: "MEMORY.md",
+                content: tidied,
+                baseVersion: memory.revision,
+                clientRequestId: `proactive-tidy:${candidate.bot.botId}:${candidate.dueAt}`,
+                expectedEpoch: candidate.epoch,
+              });
+              runRecord = result.run;
+            }
+            yield* withSql(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                upsertLookState(sql, {
+                  botId: candidate.bot.botId,
+                  kind: "tidy-up",
+                  consecutiveFailures: 0,
+                  suppressed: false,
+                  disabled: candidate.state?.disabled ?? false,
+                  disabledReason: candidate.state?.disabledReason ?? null,
+                  lastOutcome: "success",
+                  lastError: null,
+                  lastRunId: runRecord.runId,
+                  lastLookedAt: nowIso,
+                  nextDueAt: isoFromMillis(
+                    nextTidyUpDueAt(candidate.setting, candidate.dueAt, nowMillis),
+                  ),
+                  usageLimitedUntil: null,
+                  updatedAt: nowIso,
+                }),
+              ),
+            );
+            return runRecord;
+          }).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.gen(function* () {
+                  yield* logProactiveWarning(
+                    "Proactive tidy-up failed",
+                    candidate.bot.botId,
+                    cause,
+                  );
+                  yield* recordTidyUpFailureState(
+                    candidate.bot.botId,
+                    candidate.state,
+                    proactiveErrorMessage(cause),
+                    nowMillis,
+                  ).pipe(
+                    Effect.catchCauseIf(
+                      (failureCause) => !Cause.hasInterruptsOnly(failureCause),
+                      (failureCause) =>
+                        logProactiveWarning(
+                          "Proactive tidy-up failure could not be recorded",
+                          candidate.bot.botId,
+                          failureCause,
+                        ),
+                    ),
+                  );
+                  return null;
+                }),
+            ),
+          );
+          if (run !== null) {
+            proactiveRuns.push(run);
+          }
+        }
+
+        return proactiveRuns;
       });
 
       const tick: BotAutomationService["Service"]["tick"] = Effect.fnUntraced(function* (
@@ -2813,46 +3731,104 @@ export const layerWithOptions = (
             { concurrency: "unbounded", discard: true },
           );
         }
+        const proactiveRuns = yield* runProactiveMaintenance(bots, nowMillis, nowIso).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Bot automation tick proactive maintenance failed", {
+                cause,
+              }).pipe(Effect.as([] as ReadonlyArray<BotAutomationRunRecord>)),
+          ),
+        );
+        for (const run of proactiveRuns) {
+          results.set(run.runId, run);
+        }
+        const prWatchBridge =
+          Option.getOrUndefined(injectedPrWatchBridge) ??
+          Option.getOrUndefined(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge));
+        if (prWatchBridge !== undefined) {
+          const expired = yield* Effect.exit(prWatchBridge.expireDueWatches(nowIso));
+          if (Exit.isFailure(expired)) {
+            if (Cause.hasInterruptsOnly(expired.cause)) {
+              return yield* Effect.interrupt;
+            }
+            yield* Effect.logWarning("Bot automation tick could not expire PR watches", {
+              cause: expired.cause,
+            });
+          }
+        }
         return [...results.values()];
+      });
+
+      const assertChatOwnedByBot = Effect.fnUntraced(function* (
+        botId: string,
+        field: string,
+        chatId: string | null | undefined,
+      ) {
+        const trimmed = chatId?.trim();
+        if (trimmed === undefined || trimmed.length === 0) return;
+        const rows = yield* withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM chats WHERE chat_id = ${trimmed} LIMIT 1
+          `,
+          ),
+        );
+        const chat = rows[0];
+        if (chat === undefined) {
+          return yield* new BotRepository.BotValidationError({
+            field,
+            reason: `chat ${trimmed} was not found`,
+          });
+        }
+        if (chat.bot_id !== botId) {
+          return yield* new BotRepository.BotValidationError({
+            field,
+            reason: "chat belongs to another bot",
+          });
+        }
+      });
+
+      const assertAutomationPreconditions = Effect.fnUntraced(function* (
+        automation: BotRepository.AutomationRecord,
+      ) {
+        const ruleError = automationRuleError({
+          schedule: automation.schedule,
+          timeZone: automation.timeZone,
+        });
+        if (ruleError !== null) {
+          return yield* ruleError;
+        }
+        const missingPlatform = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            missingConnectorPlatformSql(sql, automation),
+          ),
+        );
+        if (missingPlatform !== undefined) {
+          return yield* new BotAutomationConnectorMissingError({
+            botId: automation.botId,
+            platform: missingPlatform,
+          });
+        }
       });
 
       const saveAutomation: BotAutomationService["Service"]["saveAutomation"] = Effect.fnUntraced(
         function* (input: SaveAutomationInput) {
+          const ruleError = automationRuleError({
+            name: input.name,
+            schedule: input.schedule,
+            timeZone: input.timeZone,
+          });
+          if (ruleError !== null) {
+            return yield* ruleError;
+          }
           const timeZone = input.timeZone.trim();
-          if (timeZone.length === 0 || !isKnownTimeZone(timeZone)) {
-            return yield* new BotRepository.BotInvalidTimeZoneError({
-              timeZone: input.timeZone,
-            });
-          }
-          const schedule = input.schedule?.trim();
-          if (schedule !== undefined && schedule.length > 0) {
-            const scheduleError = getAutomationScheduleInputError(
-              schedule,
-              "Invalid automation trigger.",
-              {},
-              timeZone,
-            );
-            if (scheduleError !== null) {
-              return yield* new BotRepository.BotValidationError({
-                field: "schedule",
-                reason: scheduleError,
-              });
-            }
-          }
-          const sanitizedConfig = stripLegacyOwnerEpoch(input.config ?? {});
+          const sanitizedConfig = sanitizeAutomationConfig(input.config ?? {});
           if (input.expectedEpoch !== undefined) {
             yield* assertExpectedEpoch(input.botId, input.expectedEpoch);
           }
-          const eventSource = input.eventSource?.trim() || undefined;
-          const platform =
-            eventSource !== undefined
-              ? connectorPlatformFor(eventSource)
-              : sanitizedConfig.prWatch !== undefined
-                ? "github"
-                : undefined;
-          if (platform !== undefined) {
-            yield* assertConnectorPaired(input.botId, platform);
-          }
+          yield* assertChatOwnedByBot(input.botId, "chatId", input.chatId);
           const existing =
             input.automationId === undefined
               ? null
@@ -2861,7 +3837,13 @@ export const layerWithOptions = (
                     getAutomationRow(sql, input.automationId ?? ""),
                   ),
                 );
-          const existingConfig = existing === null ? {} : stripLegacyOwnerEpoch(existing.config);
+          if (existing !== null && existing.botId !== input.botId) {
+            return yield* new BotRepository.BotValidationError({
+              field: "automationId",
+              reason: "automation belongs to another bot",
+            });
+          }
+          const existingConfig = existing === null ? {} : sanitizeAutomationConfig(existing.config);
           const config: Record<string, unknown> = { ...sanitizedConfig };
           for (const key of [
             "pausedAt",
@@ -2877,6 +3859,22 @@ export const layerWithOptions = (
           const nextEnabled = input.enabled ?? nextStatus === "active";
           const wasActive = existing !== null && existing.enabled && existing.status === "active";
           const nextIsActive = nextEnabled && nextStatus === "active";
+          const eventSource =
+            input.eventSource === undefined ? null : input.eventSource?.trim() || null;
+          const platform = automationConnectorPlatform({ eventSource, config });
+          if (nextIsActive && platform !== undefined) {
+            const paired = yield* withSql(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                isConnectorPairedSql(sql, input.botId, platform),
+              ),
+            );
+            if (!paired) {
+              return yield* new BotAutomationConnectorMissingError({
+                botId: input.botId,
+                platform,
+              });
+            }
+          }
           if (existing !== null && !wasActive && nextIsActive) {
             // Re-enabling an automation that stayed `status: 'active'` must move the resume floor
             // too, or the tick backfills everything that came due while it was disabled.
@@ -2916,6 +3914,263 @@ export const layerWithOptions = (
         },
       );
 
+      const listAutomations: BotAutomationService["Service"]["listAutomations"] = Effect.fnUntraced(
+        function* (botId: string) {
+          return yield* repository.listAutomations(botId);
+        },
+      );
+
+      const saveProactiveSettings: BotAutomationService["Service"]["saveProactiveSettings"] =
+        Effect.fnUntraced(function* (botId: string, input: SaveProactiveSettingsInput) {
+          if (input.lookAround === undefined && input.tidyUp === undefined) {
+            return yield* new BotRepository.BotValidationError({
+              field: "settings",
+              reason: "at least one of lookAround or tidyUp must be provided",
+            });
+          }
+          yield* repository.getBot(botId);
+          const nextLookAround =
+            input.lookAround === undefined || input.lookAround === null
+              ? input.lookAround
+              : normalizeLookAroundSetting(input.lookAround);
+          if (isBotValidationError(nextLookAround)) {
+            return yield* nextLookAround;
+          }
+          const nextTidyUp =
+            input.tidyUp === undefined || input.tidyUp === null
+              ? input.tidyUp
+              : normalizeTidyUpSetting(input.tidyUp);
+          if (isBotValidationError(nextTidyUp)) {
+            return yield* nextTidyUp;
+          }
+          const nowIso = isoFromMillis(yield* nowMillisEffect);
+          return yield* withSql(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const existingRows = yield* sql<ProactiveSettingsRow>`
+                SELECT * FROM bot_proactive_settings WHERE bot_id = ${botId} LIMIT 1
+              `;
+              const existing = existingRows[0];
+              const lookAroundJson =
+                nextLookAround === undefined
+                  ? (existing?.look_around_json ?? null)
+                  : nextLookAround === null
+                    ? null
+                    : serializeJson(nextLookAround);
+              const tidyUpJson =
+                nextTidyUp === undefined
+                  ? (existing?.tidy_up_json ?? null)
+                  : nextTidyUp === null
+                    ? null
+                    : serializeJson(nextTidyUp);
+              yield* sql`
+                INSERT INTO bot_proactive_settings (
+                  bot_id, look_around_json, tidy_up_json, updated_at
+                ) VALUES (
+                  ${botId}, ${lookAroundJson}, ${tidyUpJson}, ${nowIso}
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  look_around_json = excluded.look_around_json,
+                  tidy_up_json = excluded.tidy_up_json,
+                  updated_at = excluded.updated_at
+              `;
+              if (nextLookAround !== undefined) {
+                yield* sql`
+                  INSERT INTO bot_look_around_state (bot_id, kind, updated_at)
+                  VALUES (${botId}, 'look-around', ${nowIso})
+                  ON CONFLICT(bot_id, kind) DO UPDATE SET
+                    consecutive_failures = 0,
+                    suppressed = 0,
+                    disabled = 0,
+                    disabled_reason = NULL,
+                    next_due_at = NULL,
+                    usage_limited_until = NULL,
+                    updated_at = excluded.updated_at
+                `;
+              }
+              if (nextTidyUp !== undefined) {
+                yield* sql`
+                  INSERT INTO bot_look_around_state (bot_id, kind, updated_at)
+                  VALUES (${botId}, 'tidy-up', ${nowIso})
+                  ON CONFLICT(bot_id, kind) DO UPDATE SET
+                    consecutive_failures = 0,
+                    suppressed = 0,
+                    disabled = 0,
+                    disabled_reason = NULL,
+                    next_due_at = NULL,
+                    usage_limited_until = NULL,
+                    updated_at = excluded.updated_at
+                `;
+              }
+              return {
+                botId,
+                lookAround: parseLookAroundSetting(lookAroundJson),
+                tidyUp: parseTidyUpSetting(tidyUpJson),
+                updatedAt: nowIso,
+              } satisfies BotProactiveSettingsRecord;
+            }),
+          );
+        });
+
+      const getProactiveSettings: BotAutomationService["Service"]["getProactiveSettings"] =
+        Effect.fnUntraced(function* (botId: string) {
+          yield* repository.getBot(botId);
+          return yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) => getProactiveSettingsSql(sql, botId)),
+          );
+        });
+
+      const deliverPrWatchEvent: BotAutomationService["Service"]["deliverPrWatchEvent"] =
+        Effect.fnUntraced(function* (input: PrWatchAutomationEventInput) {
+          const prKey = input.prKey.trim();
+          const headSha = input.headSha.trim();
+          const eventKind = input.eventKind.trim();
+          if (prKey.length === 0 || headSha.length === 0 || eventKind.length === 0) {
+            return yield* new BotRepository.BotValidationError({
+              field: "event",
+              reason: "prKey, headSha and eventKind must not be empty",
+            });
+          }
+          const watchSource = input.watchSource?.trim() || "unknown";
+          const automations = yield* repository.listAutomations(input.botId).pipe(
+            Effect.catchTags({
+              BotNotFoundError: () =>
+                Effect.succeed([] as ReadonlyArray<BotRepository.AutomationRecord>),
+            }),
+          );
+          const candidates = automations
+            .filter((automation) => automation.kind === "event")
+            .filter((automation) => isAutomationActive(automation))
+            .filter((automation) => {
+              const source = automation.eventSource?.trim();
+              return (
+                source === undefined ||
+                source.length === 0 ||
+                connectorPlatformFor(source) === "github"
+              );
+            })
+            .filter((automation) => {
+              const name = automation.eventName?.trim();
+              return name === undefined || name.length === 0 || name === eventKind;
+            })
+            .sort(
+              (a, b) =>
+                a.createdAt.localeCompare(b.createdAt) ||
+                a.automationId.localeCompare(b.automationId),
+            );
+          const baseOutcome = {
+            attempted: 0,
+            accepted: false,
+            deduplicated: false,
+            coalesced: false,
+            woken: false,
+            runId: null,
+            automationId: null,
+            reason: "no_matching_automation",
+          } satisfies PrWatchAutomationDeliveryResult;
+          if (candidates.length === 0) {
+            return baseOutcome;
+          }
+          const payload: Record<string, unknown> = {
+            ...input.payload,
+            eventKind,
+            watchSource,
+            ...(input.watchId === undefined ? {} : { watchId: input.watchId }),
+            ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+          };
+          let attempted = 0;
+          let lastReason: string | null = "no_matching_automation";
+          for (const automation of candidates) {
+            attempted += 1;
+            const outcome = yield* recordExternalEvent(automation.automationId, {
+              source: "github",
+              eventId: `prwatch:${watchSource}:${prKey}:${headSha}:${eventKind}`,
+              eventKind,
+              prKey,
+              headSha,
+              payload,
+            }).pipe(
+              Effect.map((result) => ({ ok: true as const, result })),
+              Effect.catchTags({
+                BotAutomationConnectorMissingError: () =>
+                  Effect.succeed({ ok: false as const, reason: "connector_missing" }),
+                BotAutomationOwnershipError: () =>
+                  Effect.succeed({ ok: false as const, reason: "ownership_conflict" }),
+                BotValidationError: () =>
+                  Effect.succeed({ ok: false as const, reason: "validation_error" }),
+                BotNotFoundError: () =>
+                  Effect.succeed({ ok: false as const, reason: "automation_missing" }),
+              }),
+            );
+            if (!outcome.ok) {
+              return {
+                attempted,
+                accepted: false,
+                deduplicated: false,
+                coalesced: false,
+                woken: false,
+                runId: null,
+                automationId: automation.automationId,
+                reason: outcome.reason,
+              } satisfies PrWatchAutomationDeliveryResult;
+            }
+            const result = outcome.result;
+            if (result.accepted) {
+              if (result.coalesced) {
+                return {
+                  attempted,
+                  accepted: true,
+                  deduplicated: false,
+                  coalesced: true,
+                  woken: false,
+                  runId: result.run?.runId ?? null,
+                  automationId: automation.automationId,
+                  reason: "coalesced",
+                } satisfies PrWatchAutomationDeliveryResult;
+              }
+              return {
+                attempted,
+                accepted: true,
+                deduplicated: false,
+                coalesced: false,
+                woken: result.run?.modelWoken === true,
+                runId: result.run?.runId ?? null,
+                automationId: automation.automationId,
+                reason: null,
+              } satisfies PrWatchAutomationDeliveryResult;
+            }
+            if (result.deduplicated) {
+              return {
+                attempted,
+                accepted: false,
+                deduplicated: true,
+                coalesced: false,
+                woken: false,
+                runId: result.run?.runId ?? null,
+                automationId: automation.automationId,
+                reason: result.reason ?? "duplicate_pr_commit",
+              } satisfies PrWatchAutomationDeliveryResult;
+            }
+            lastReason = result.reason ?? "not_accepted";
+            if (
+              result.reason === "bot_paused" ||
+              result.reason === "bot_archived" ||
+              result.reason === "bot_not_active" ||
+              result.reason === "coordinator_paused_switching" ||
+              result.reason === "coordinator_recovering" ||
+              result.reason === "coordinator_not_active" ||
+              result.reason === "coordinator_other_machine"
+            ) {
+              break;
+            }
+          }
+          return {
+            ...baseOutcome,
+            attempted,
+            reason: lastReason,
+          } satisfies PrWatchAutomationDeliveryResult;
+        });
+
       const getAutomationOrThrow = Effect.fnUntraced(function* (automationId: string) {
         const automation = yield* withSql(
           Effect.flatMap(SqlClient.SqlClient, (sql) => getAutomationRow(sql, automationId)),
@@ -2937,8 +4192,11 @@ export const layerWithOptions = (
         ) {
           const automation = yield* getAutomationOrThrow(automationId);
           yield* assertAutomationOwnership(automation, precondition?.expectedEpoch);
+          if (enabled) {
+            yield* assertAutomationPreconditions(automation);
+          }
           const nowMillis = yield* nowMillisEffect;
-          const existingConfig = stripLegacyOwnerEpoch(automation.config);
+          const existingConfig = sanitizeAutomationConfig(automation.config);
           const config: Record<string, unknown> = { ...existingConfig };
           const wasActive = automation.enabled && automation.status === "active";
           if (!enabled) {
@@ -3129,6 +4387,7 @@ export const layerWithOptions = (
           automation.automationId,
           runOptions?.expectedEpoch,
         );
+        yield* assertAutomationPreconditions(automation);
         const nowMillis = runOptions?.nowMillis ?? (yield* nowMillisEffect);
         const nowIso = isoFromMillis(nowMillis);
         const config = readConfig(automation.config);
@@ -3496,14 +4755,50 @@ export const layerWithOptions = (
                 }
               }
               if (prKey !== undefined && headSha !== undefined) {
-                yield* sql`
+                const claimed = yield* sql<{ readonly source_event_id: string }>`
                   INSERT INTO bot_pr_watch_events (
                     pr_key, head_sha, event_kind, automation_id, source, source_event_id, created_at
                   ) VALUES (
                     ${prKey}, ${headSha}, ${eventKind}, ${automation.automationId}, ${source}, ${eventId}, ${nowIso}
                   )
                   ON CONFLICT(pr_key, head_sha, event_kind) DO NOTHING
+                  RETURNING source_event_id
                 `;
+                if (claimed.length === 0) {
+                  // Another source or watcher claimed this commit between the check and insert.
+                  const duplicate = yield* insertRun(sql, {
+                    automationId: automation.automationId,
+                    botId: automation.botId,
+                    trigger: "event",
+                    dedupeKey,
+                    status: "skipped_duplicate",
+                    scheduledFor: nowIso,
+                    wakeBot: config.wakeBot ?? true,
+                    itemId: config.itemId ?? config.once?.itemId ?? null,
+                    context: { ...payload, eventKind, duplicateOf: "another_source" },
+                    eventSource: source,
+                    eventId,
+                    prKey,
+                    headSha,
+                    eventKind,
+                    errorCode: "duplicate_pr_commit",
+                    errorMessage: "This pull request commit was already delivered to a watcher.",
+                    epoch: activeEpoch,
+                    createdAt: nowIso,
+                    finishedAt: nowIso,
+                  });
+                  return {
+                    result: {
+                      accepted: false,
+                      deduplicated: true,
+                      coalesced: false,
+                      reason: "duplicate_pr_commit",
+                      run: duplicate.run,
+                      eventRun: duplicate.run,
+                    } satisfies RecordExternalEventResult,
+                    dispatchRunId: null,
+                  };
+                }
               }
               const itemId = config.itemId ?? config.once?.itemId ?? null;
               const inserted = yield* insertRun(sql, {
@@ -3818,6 +5113,7 @@ export const layerWithOptions = (
                 resultNote = "Look around missed while the host slept.";
               }
               const contextInput = input.context ?? {};
+              const modelWoken = classification === "success" && (input.modelWoken ?? true);
               const inserted = yield* insertRun(sql, {
                 automationId: lookAroundAutomationId(botId),
                 botId,
@@ -3825,7 +5121,7 @@ export const layerWithOptions = (
                 dedupeKey: `look-around:${nowMillis}:${NodeCrypto.randomUUID()}`,
                 status: runStatus,
                 scheduledFor: nowIso,
-                wakeBot: true,
+                wakeBot: input.modelWoken ?? true,
                 context: { ...contextInput, outcome: input.outcome },
                 errorCode,
                 errorMessage,
@@ -3833,7 +5129,7 @@ export const layerWithOptions = (
                 epoch: bot.activeEpoch,
                 createdAt: nowIso,
                 finishedAt: nowIso,
-                modelWoken: classification === "success",
+                modelWoken,
                 deliveryStatus: classification === "success" ? "noted" : "not_applicable",
               });
               const storedState = yield* upsertLookState(sql, {
@@ -3936,66 +5232,7 @@ export const layerWithOptions = (
         );
       });
 
-      const runTidyUp: BotAutomationService["Service"]["runTidyUp"] = Effect.fnUntraced(function* (
-        botId: string,
-        input: TidyUpInput,
-      ) {
-        yield* assertExpectedEpoch(botId, input.expectedEpoch);
-        const bot = yield* repository.getBot(botId);
-        const path = input.path?.trim() || "MEMORY.md";
-        const before = yield* repository.readHomeFile(botId, path);
-        const written = yield* repository.writeHomeFile({
-          botId,
-          path,
-          content: input.content,
-          baseVersion: input.baseVersion ?? before.revision,
-          ...(input.clientRequestId === undefined
-            ? {}
-            : { clientRequestId: input.clientRequestId }),
-        });
-        yield* syncHomeFile(botId, path, written.content);
-        const diff = memoryDiff(before.content, input.content);
-        const nowMillis = yield* nowMillisEffect;
-        const nowIso = isoFromMillis(nowMillis);
-        const dedupeKey = `tidy-up:${path}:${written.revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`;
-        const inserted = yield* withSql(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            insertRun(sql, {
-              automationId: tidyUpAutomationId(botId),
-              botId,
-              trigger: "tidy-up",
-              dedupeKey,
-              status: "completed",
-              scheduledFor: nowIso,
-              wakeBot: false,
-              modelWoken: false,
-              deliveryStatus: "noted",
-              resultNote: `Tidy-up revised ${path}.`,
-              context: {
-                kind: "tidy-up",
-                path,
-                revision: written.revision,
-                previousRevision: before.revision,
-                previousContent: before.content,
-                content: input.content,
-                diff,
-              },
-              epoch: bot.activeEpoch,
-              createdAt: nowIso,
-              finishedAt: nowIso,
-            }),
-          ),
-        );
-        return {
-          run: inserted.run,
-          path,
-          revision: written.revision,
-          content: input.content,
-          previousContent: before.content,
-          diff,
-          replayed: written.replayed,
-        } satisfies TidyUpResult;
-      });
+      const runTidyUp: BotAutomationService["Service"]["runTidyUp"] = performTidyUp;
 
       const undoTidyUp: BotAutomationService["Service"]["undoTidyUp"] = Effect.fnUntraced(
         function* (botId: string, revision: number, undoOptions?: TidyUpUndoOptions) {
@@ -4169,6 +5406,10 @@ export const layerWithOptions = (
         cancelRun,
         listRuns,
         recordExternalEvent,
+        listAutomations,
+        saveProactiveSettings,
+        getProactiveSettings,
+        deliverPrWatchEvent,
         getHomepageCard,
         closeWait,
         recordLookAroundOutcome,

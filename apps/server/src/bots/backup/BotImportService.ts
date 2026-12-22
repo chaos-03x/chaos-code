@@ -123,6 +123,15 @@ export interface ApplyBotImportOptions {
   readonly timeZone?: string | undefined;
   /** Standalone callers inject the snapshot store; otherwise the fiber context is used. */
   readonly homeSnapshot?: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined;
+  /**
+   * Ops/test seam that runs inside the import transaction after one item's writes. Failing here
+   * rolls back every item staged before it.
+   */
+  readonly onApplyItem?:
+    | ((
+        item: BotImportItem,
+      ) => Effect.Effect<void, BotImportError | BotRepositoryStore.BotRepositoryError>)
+    | undefined;
 }
 
 export interface ApplyBotImportResult {
@@ -534,6 +543,78 @@ const syncImportedFile = (
         ),
       );
 
+/**
+ * The raw source identity (absolute source folder + the item id the planner derived from the
+ * original path or record) is what distinguishes two sources whose sanitized names would collide.
+ */
+const importSourceDigest = (sourceDir: string, rawItemId: string): string =>
+  NodeCrypto.createHash("sha256").update(`${sourceDir}\0${rawItemId}`).digest("hex").slice(0, 24);
+
+const importedAutomationId = (botId: string, sourceDir: string, rawItemId: string): string =>
+  `import:${botId}:${importSourceDigest(sourceDir, rawItemId)}`;
+
+const importedFileRequestId = (
+  botId: string,
+  sourceDir: string,
+  item: BotImportFileItem,
+  revisionSuffix: number,
+): string =>
+  `${BOT_IMPORT_REQUEST_PREFIX}${botId}:${importSourceDigest(sourceDir, item.id)}:${item.sha256}:${revisionSuffix}`;
+
+const importPathViolation = (path: string): string | null => {
+  if (path.length === 0 || path.length > 1024) {
+    return "must be a non-empty relative path under 1024 characters";
+  }
+  if (path.startsWith("/") || path.includes("\\") || path.includes("\0")) {
+    return "must be a normalized relative path";
+  }
+  const segments = path.split("/");
+  if (
+    segments.some(
+      (segment) =>
+        segment.length === 0 || segment === "." || segment === ".." || segment.startsWith("."),
+    )
+  ) {
+    return "must be a normalized relative path without hidden segments";
+  }
+  return null;
+};
+
+const verifyImportSourceDir = (sourceDir: string): Effect.Effect<void, BotImportError> =>
+  sourceDir.trim().length === 0
+    ? Effect.void
+    : Effect.tryPromise({
+        try: async () => {
+          const stat = await NodeFSP.stat(sourceDir);
+          if (!stat.isDirectory()) {
+            throw new BotImportError({
+              operation: "applyImportPlan",
+              detail: "The import source is no longer a folder.",
+              path: sourceDir,
+            });
+          }
+        },
+        catch: mapImportError("applyImportPlan"),
+      }).pipe(Effect.asVoid);
+
+interface StagedImportFileWrite {
+  readonly kind: "file";
+  readonly item: BotImportFileItem;
+  readonly status: "imported" | "updated";
+  readonly baseVersion: number | undefined;
+  readonly clientRequestId: string;
+}
+
+interface StagedImportScheduleWrite {
+  readonly kind: "schedule";
+  readonly item: BotImportScheduleItem;
+  readonly automationId: string;
+  readonly timeZone: string;
+  readonly config: Readonly<Record<string, unknown>>;
+}
+
+type StagedImportWrite = StagedImportFileWrite | StagedImportScheduleWrite;
+
 export const planImport = Effect.fn("BotImportService.planImport")(function* (sourceDir: string) {
   const scannedAt = DateTime.formatIso(yield* DateTime.now);
   return yield* Effect.tryPromise({
@@ -560,9 +641,14 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
   const applied: Array<BotImportAppliedItem> = [];
   const skipped: Array<BotImportSkippedItem> = [];
   const warnings: Array<string> = [];
-  const existingAutomations = yield* options.botRepo.listAutomations(botId);
+
+  // Stage and validate everything before the first write so a bad item can never leave the
+  // preceding items committed. The transaction below then applies the whole set or nothing.
+  const staged: Array<StagedImportWrite> = [];
+  yield* verifyImportSourceDir(plan.sourceDir);
+  yield* options.botRepo.getBot(botId);
   const existingAutomationIds = new Set(
-    existingAutomations.map((automation) => automation.automationId),
+    (yield* options.botRepo.listAutomations(botId)).map((automation) => automation.automationId),
   );
 
   for (const item of plan.items) {
@@ -583,7 +669,7 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
         warnings.push(`${item.name}: ${detail}`);
         continue;
       }
-      const automationId = `bot-import-${item.id.replaceAll(/[^A-Za-z0-9_-]/g, "-")}`;
+      const automationId = importedAutomationId(botId, plan.sourceDir, item.id);
       if (existingAutomationIds.has(automationId)) {
         skipped.push({
           id: item.id,
@@ -593,45 +679,47 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
         });
         continue;
       }
-      yield* options.botRepo.upsertAutomation({
-        automationId,
-        botId,
-        kind: "schedule",
-        name: item.name,
-        description: item.description,
-        schedule: item.schedule,
-        timeZone,
-        enabled: false,
-        status: "paused",
-        nextRunAt: null,
-        lastRunAt: null,
-        config: { importedFrom: BOT_IMPORT_SCHEDULES_FILE, sourceItemId: item.id },
-      });
       existingAutomationIds.add(automationId);
-      applied.push({
-        id: item.id,
-        kind: item.kind,
-        status: "imported",
+      staged.push({
+        kind: "schedule",
+        item,
         automationId,
         timeZone,
+        config: {
+          importedFrom: BOT_IMPORT_SCHEDULES_FILE,
+          sourceItemId: item.id,
+          sourcePath: item.sourcePath,
+          sourceDir: plan.sourceDir,
+          sourceSha256: item.sha256,
+        },
       });
       continue;
     }
 
+    const violation = importPathViolation(item.targetPath);
+    if (violation !== null) {
+      return yield* new BotImportError({
+        operation: "applyImportPlan",
+        detail: `Target path ${quoteText(item.targetPath)} ${violation}.`,
+        path: item.targetPath,
+      });
+    }
+    if (sha256Bytes(new TextEncoder().encode(item.content)) !== item.sha256) {
+      return yield* new BotImportError({
+        operation: "applyImportPlan",
+        detail: `Planned content no longer matches sha256 ${item.sha256}.`,
+        path: item.targetPath,
+      });
+    }
+
     const current = yield* options.botRepo.readHomeFile(botId, item.targetPath);
     if (current.content === null) {
-      const written = yield* options.botRepo.writeHomeFile({
-        botId,
-        path: item.targetPath,
-        content: item.content,
-        clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}`,
-      });
-      yield* syncImportedFile(homeSnapshot, botId, item.targetPath, written.content);
-      applied.push({
-        id: item.id,
-        kind: item.kind,
+      staged.push({
+        kind: "file",
+        item,
         status: "imported",
-        targetPath: item.targetPath,
+        baseVersion: undefined,
+        clientRequestId: importedFileRequestId(botId, plan.sourceDir, item, 1),
       });
       continue;
     }
@@ -644,6 +732,8 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
       });
       continue;
     }
+    // The previously imported revision is what a re-import may safely replace. Anything else
+    // means the owner edited the file, and their edit wins over the incoming source.
     const revisions = yield* options.botRepo.listMemoryRevisions(botId, { path: item.targetPath });
     let latestImport: (typeof revisions)[number] | undefined;
     for (let index = revisions.length - 1; index >= 0; index -= 1) {
@@ -671,21 +761,72 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
       });
       continue;
     }
-    const updated = yield* options.botRepo.writeHomeFile({
-      botId,
-      path: item.targetPath,
-      content: item.content,
-      baseVersion: current.revision,
-      clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}:${current.revision + 1}`,
-    });
-    yield* syncImportedFile(homeSnapshot, botId, item.targetPath, updated.content);
-    applied.push({
-      id: item.id,
-      kind: item.kind,
+    staged.push({
+      kind: "file",
+      item,
       status: "updated",
-      targetPath: item.targetPath,
+      baseVersion: current.revision,
+      clientRequestId: importedFileRequestId(botId, plan.sourceDir, item, current.revision + 1),
     });
   }
+
+  applied.push(
+    ...(yield* options.botRepo.transaction(
+      "applyImportPlan",
+      Effect.gen(function* () {
+        const committed: Array<BotImportAppliedItem> = [];
+        for (const write of staged) {
+          if (write.kind === "schedule") {
+            const automation = yield* options.botRepo.upsertAutomation({
+              automationId: write.automationId,
+              botId,
+              kind: "schedule",
+              name: write.item.name,
+              description: write.item.description,
+              schedule: write.item.schedule,
+              timeZone: write.timeZone,
+              enabled: false,
+              status: "paused",
+              nextRunAt: null,
+              lastRunAt: null,
+              config: write.config,
+            });
+            committed.push({
+              id: write.item.id,
+              kind: "schedule",
+              status: "imported",
+              automationId: automation.automationId,
+              timeZone: write.timeZone,
+            });
+          } else {
+            yield* options.botRepo.writeHomeFile({
+              botId,
+              path: write.item.targetPath,
+              content: write.item.content,
+              ...(write.baseVersion === undefined ? {} : { baseVersion: write.baseVersion }),
+              clientRequestId: write.clientRequestId,
+            });
+            committed.push({
+              id: write.item.id,
+              kind: write.item.kind,
+              status: write.status,
+              targetPath: write.item.targetPath,
+            });
+          }
+          if (options.onApplyItem !== undefined) yield* options.onApplyItem(write.item);
+        }
+        return committed;
+      }),
+    )),
+  );
+
+  // Snapshot blobs are only written once the authoritative rows are committed, so a rolled-back
+  // import never leaves a manifest that claims files the Bot does not own.
+  for (const write of staged) {
+    if (write.kind !== "file") continue;
+    yield* syncImportedFile(homeSnapshot, botId, write.item.targetPath, write.item.content);
+  }
+
   return { botId, applied, skipped, warnings } satisfies ApplyBotImportResult;
 });
 

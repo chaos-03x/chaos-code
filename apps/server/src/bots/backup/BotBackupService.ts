@@ -8,8 +8,12 @@ import * as NodeSqlite from "node:sqlite";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as BotPersistence from "../persistence/BotDatabase.ts";
 
 export const BOT_BACKUP_FORMAT = "t3-bot-backup" as const;
 export const BOT_BACKUP_MANIFEST_VERSION = 1;
@@ -22,6 +26,12 @@ const BOT_BACKUP_CURRENT_VERSION = 1;
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const RELEASE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Outbox statuses that could still reach a target if replayed after a restore. */
+export const BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR =
+  "Frozen after backup restore; inspect target before retrying";
+const IN_FLIGHT_OUTBOX_STATUSES_SQL = "('pending', 'claimed', 'dispatched_unknown')";
 
 export class BotBackupError extends Schema.TaggedError<BotBackupError>()("BotBackupError", {
   operation: Schema.String,
@@ -72,6 +82,11 @@ export interface RestoreBotBackupOptions {
   readonly backupDir: string;
   readonly targetDbPath: string;
   readonly targetBlobDir: string;
+  /**
+   * Maintenance restores must never auto-replay outbound actions captured in the backup.
+   * Defaults to `true`; restored in-flight rows become `frozen_unknown` for review.
+   */
+  readonly freezePendingOutbound?: boolean | undefined;
   /** Test seam invoked after files are swapped and before the post-swap integrity check. */
   readonly afterSwap?: (targets: {
     readonly targetDbPath: string;
@@ -87,6 +102,10 @@ export interface BotBackupRestoreResult {
   readonly prevDbPath: string | null;
   readonly prevBlobDir: string | null;
   readonly restoredBlobs: number;
+  /** Restored pending/claimed/dispatched_unknown outbox rows transitioned to `frozen_unknown`. */
+  readonly frozenOutboxCount: number;
+  /** Path of the preserved pre-restore state, kept for rollback until an operator retires it. */
+  readonly previousBackupPath: string | null;
 }
 
 const sha256Bytes = (bytes: Uint8Array): string =>
@@ -784,8 +803,181 @@ const verifyRestoredTarget = async (
   }
 };
 
+const freezeRestoredOutboxInFile = (dbPath: string, frozenAt: string): number => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    const table = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_outbox_actions'",
+      )
+      .get();
+    if (table === undefined) return 0;
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM bot_outbox_actions WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
+      )
+      .get();
+    const count = Number(row?.count ?? 0);
+    if (count > 0) {
+      db.prepare(
+        `UPDATE bot_outbox_actions
+         SET status = 'frozen_unknown',
+             lease_id = NULL,
+             lease_expires_at = NULL,
+             last_error = ?,
+             updated_at = ?
+         WHERE status IN ${IN_FLIGHT_OUTBOX_STATUSES_SQL}`,
+      ).run(BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR, frozenAt);
+    }
+    return count;
+  } finally {
+    db.close();
+  }
+};
+
+/** Freezes restored in-flight outbox rows so an old epoch never replays outbound actions. */
+export const freezeRestoredOutboxActionsWithSql = Effect.fn(
+  "BotBackupService.freezeRestoredOutboxActionsWithSql",
+)(function* (sql: SqlClient.SqlClient, frozenAt: string) {
+  const table = yield* sql<{ readonly name: string }>`
+    SELECT name FROM main.sqlite_master
+    WHERE type = 'table' AND name = 'bot_outbox_actions'
+    LIMIT 1
+  `;
+  if (table.length === 0) return 0;
+  const rows = yield* sql<{ readonly count: number }>`
+    SELECT COUNT(*) AS count FROM main.bot_outbox_actions
+    WHERE status IN ('pending', 'claimed', 'dispatched_unknown')
+  `;
+  const count = Number(rows[0]?.count ?? 0);
+  if (count > 0) {
+    yield* sql`
+      UPDATE main.bot_outbox_actions
+      SET status = 'frozen_unknown',
+          lease_id = NULL,
+          lease_expires_at = NULL,
+          last_error = ${BOT_POST_RESTORE_FROZEN_OUTBOX_ERROR},
+          updated_at = ${frozenAt}
+      WHERE status IN ('pending', 'claimed', 'dispatched_unknown')
+    `;
+  }
+  return count;
+});
+
+const verifyStagedForeignKeys = (dbPath: string): void => {
+  let db: NodeSqlite.DatabaseSync;
+  try {
+    db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+  } catch (cause) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: `Staged database could not be opened: ${errorMessage(cause)}`,
+      path: dbPath,
+    });
+  }
+  try {
+    const violations = db.prepare("PRAGMA foreign_key_check").all();
+    if (violations.length > 0) {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Staged database has ${violations.length} foreign key violation(s).`,
+        path: dbPath,
+      });
+    }
+  } finally {
+    db.close();
+  }
+};
+
+const verifyRollbackSnapshot = (dbPath: string): void => {
+  let db: NodeSqlite.DatabaseSync;
+  try {
+    db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+  } catch (cause) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: `Pre-restore snapshot could not be opened: ${errorMessage(cause)}`,
+      path: dbPath,
+    });
+  }
+  try {
+    const integrity = db.prepare("PRAGMA integrity_check").get()?.integrity_check;
+    if (integrity !== "ok") {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Pre-restore snapshot integrity check failed: ${String(integrity)}`,
+        path: dbPath,
+      });
+    }
+  } finally {
+    db.close();
+  }
+};
+
+const stageRestoredDatabase = async (
+  verification: BotBackupVerification,
+  stagingDir: string,
+): Promise<string> => {
+  const manifest = verification.manifest;
+  const dbBytes = await NodeFSP.readFile(verification.dbPath);
+  if (dbBytes.byteLength !== manifest.db.bytes || sha256Bytes(dbBytes) !== manifest.db.sha256) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: "Backup database changed during restore staging.",
+      path: verification.dbPath,
+    });
+  }
+  await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  const stagedDbPath = NodePath.join(stagingDir, BOT_BACKUP_DB_FILENAME);
+  await NodeFSP.writeFile(stagedDbPath, dbBytes, { mode: 0o600 });
+  await NodeFSP.chmod(stagedDbPath, 0o600);
+  await fsyncFile(stagedDbPath);
+  verifySqliteSnapshot(stagedDbPath, manifest.db.schemaVersion, "restoreBackup");
+  verifyStagedForeignKeys(stagedDbPath);
+  return stagedDbPath;
+};
+
+/** Copies verified backup blobs into a content-addressed blob directory without deleting live ones. */
+const copyVerifiedBackupBlobs = async (
+  verification: BotBackupVerification,
+  targetBlobDir: string,
+): Promise<number> => {
+  const manifest = verification.manifest;
+  const backupContentDir = NodePath.dirname(verification.dbPath);
+  const blobsDir = NodePath.join(targetBlobDir, "blobs");
+  await NodeFSP.mkdir(blobsDir, { recursive: true, mode: 0o755 });
+  await NodeFSP.mkdir(NodePath.join(targetBlobDir, "tmp"), { recursive: true, mode: 0o755 });
+  for (const blob of manifest.blobs) {
+    const sourceBlob = NodePath.join(backupContentDir, "blobs", blob.sha256);
+    const bytes = await NodeFSP.readFile(sourceBlob);
+    if (bytes.byteLength !== blob.bytes || sha256Bytes(bytes) !== blob.sha256) {
+      throw new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Backup blob ${blob.sha256} changed during restore staging.`,
+        path: sourceBlob,
+      });
+    }
+    const targetBlob = NodePath.join(blobsDir, blob.sha256);
+    if (await pathExists(targetBlob)) {
+      const existing = await NodeFSP.readFile(targetBlob).catch(() => null);
+      if (
+        existing !== null &&
+        existing.byteLength === blob.bytes &&
+        sha256Bytes(existing) === blob.sha256
+      ) {
+        continue;
+      }
+    }
+    await writeFileAtomic(targetBlob, bytes, 0o444);
+  }
+  await fsyncDirectory(blobsDir);
+  await fsyncDirectory(targetBlobDir);
+  return manifest.blobs.length;
+};
+
 const restoreBackupImpl = async (
   options: RestoreBotBackupOptions,
+  frozenAt: string,
 ): Promise<BotBackupRestoreResult> => {
   const verification = await verifyBackupInternal(options.backupDir);
   const backupDir = verification.backupDir;
@@ -937,6 +1129,11 @@ const restoreBackupImpl = async (
       });
     }
 
+    const frozenOutboxCount =
+      options.freezePendingOutbound === false
+        ? 0
+        : freezeRestoredOutboxInFile(targetDbPath, frozenAt);
+
     return {
       backupDir,
       targetDbPath,
@@ -945,6 +1142,8 @@ const restoreBackupImpl = async (
       prevDbPath: hadDb ? prevDbPath : null,
       prevBlobDir: hadBlob ? prevBlobDir : null,
       restoredBlobs: manifest.blobs.length,
+      frozenOutboxCount,
+      previousBackupPath: hadDb ? prevDbPath : null,
     };
   } catch (cause) {
     if (swappedDb || swappedBlob || dbMovedToPrev || blobMovedToPrev) {
@@ -981,6 +1180,318 @@ const mapBackupError =
       ? cause
       : new BotBackupError({ operation, detail: errorMessage(cause) });
 
+export interface RestoreBotBackupIntoLiveDatabaseOptions {
+  /** Backup root directory (`current.json`) or a legacy flat backup content directory. */
+  readonly backupDir: string;
+  /** Live bot state directory; also receives the `.pre-restore-*` rollback snapshot. */
+  readonly stateDir: string;
+  /** Live content-addressed blob directory (usually `<stateDir>/home`). */
+  readonly blobDir: string;
+  /**
+   * Maintenance restores must never auto-replay outbound actions captured in the backup.
+   * Defaults to `true`: restored in-flight outbox rows become `frozen_unknown`.
+   */
+  readonly freezePendingOutbound?: boolean | undefined;
+}
+
+export interface BotBackupLiveRestoreResult {
+  readonly backupDir: string;
+  readonly manifest: BotBackupManifest;
+  /** Restored backup identity (the manifest digest). */
+  readonly backupId: string;
+  readonly schemaVersion: number;
+  readonly restoredBlobs: number;
+  readonly frozenOutboxCount: number;
+  /** Pre-restore database snapshot kept for manual rollback. */
+  readonly rollbackBackupDir: string;
+  /** A restored epoch always needs coordinator confirmation before resuming delivery. */
+  readonly requiresCoordinatorReconfirm: true;
+}
+
+const validatedTableName = (name: string): string => {
+  if (!TABLE_NAME_PATTERN.test(name)) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: `Unsupported table name ${JSON.stringify(name)} in the restored database.`,
+    });
+  }
+  return name;
+};
+
+const validatedColumnName = (name: string): string => {
+  if (!TABLE_NAME_PATTERN.test(name)) {
+    throw new BotBackupError({
+      operation: "restoreBackup",
+      detail: `Unsupported column name ${JSON.stringify(name)} in the restored database.`,
+    });
+  }
+  return name;
+};
+
+/** Parents before children, so deletes (reversed) and inserts hold foreign keys at each statement. */
+const orderTablesParentsFirst = (
+  tables: ReadonlyArray<string>,
+  constraints: ReadonlyArray<{ readonly child: string; readonly parent: string }>,
+): ReadonlyArray<string> => {
+  const known = new Set(tables);
+  const parents = new Map<string, Set<string>>(tables.map((table) => [table, new Set<string>()]));
+  for (const constraint of constraints) {
+    if (!known.has(constraint.child) || !known.has(constraint.parent)) continue;
+    if (constraint.child === constraint.parent) continue;
+    const set = parents.get(constraint.child);
+    if (set !== undefined) set.add(constraint.parent);
+  }
+  const ordered: Array<string> = [];
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (table: string): void => {
+    if (visited.has(table) || visiting.has(table)) return;
+    visiting.add(table);
+    for (const parent of parents.get(table) ?? []) visit(parent);
+    visiting.delete(table);
+    visited.add(table);
+    ordered.push(table);
+  };
+  for (const table of tables) visit(table);
+  return ordered;
+};
+
+interface SqlRestoreResult {
+  readonly frozenOutboxCount: number;
+}
+
+/**
+ * Replaces every live table's rows from an attached, verified snapshot inside one
+ * `BEGIN IMMEDIATE` transaction. The open `SqlClient` stays valid, and any failure (including
+ * foreign-key or integrity checks) fails the effect so SQLite rolls the replacement back.
+ */
+const applySnapshotToLive = Effect.fn("BotBackupService.applySnapshotToLive")(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly stagedDbPath: string;
+    readonly alias: string;
+    readonly freezePendingOutbound: boolean;
+    readonly frozenAt: string;
+  },
+) {
+  const { alias, stagedDbPath } = input;
+  yield* sql.unsafe(`ATTACH DATABASE ${sqliteStringLiteral(stagedDbPath)} AS ${alias}`);
+  const body = Effect.gen(function* () {
+    const restoredRows = yield* sql.unsafe<{ readonly name: string }>(
+      `SELECT name FROM ${alias}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`,
+    );
+    const liveRows = yield* sql.unsafe<{ readonly name: string }>(
+      "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+    );
+    const liveTables = new Set(liveRows.map((row) => row.name));
+    const restoredTables = restoredRows.map((row) => validatedTableName(row.name));
+    if (restoredTables.length === 0) {
+      return yield* new BotBackupError({
+        operation: "restoreBackup",
+        detail: "Restored database contains no bot tables.",
+        path: stagedDbPath,
+      });
+    }
+    for (const table of restoredTables) {
+      if (!liveTables.has(table)) {
+        return yield* new BotBackupError({
+          operation: "restoreBackup",
+          detail: `Live bot database is missing table ${table} present in the backup.`,
+          path: stagedDbPath,
+        });
+      }
+    }
+    const constraints: Array<{ readonly child: string; readonly parent: string }> = [];
+    for (const table of restoredTables) {
+      const foreignKeys = yield* sql.unsafe<{ readonly parent: string }>(
+        `SELECT "table" AS parent FROM pragma_foreign_key_list(${sqliteStringLiteral(table)}, ${sqliteStringLiteral(alias)})`,
+      );
+      for (const foreignKey of foreignKeys) {
+        constraints.push({ child: table, parent: foreignKey.parent });
+      }
+    }
+    const ordered = orderTablesParentsFirst(restoredTables, constraints);
+    // Deferred checks let rows arrive in any order; they are verified before COMMIT.
+    yield* sql.unsafe("PRAGMA defer_foreign_keys = ON");
+    for (const table of [...ordered].reverse()) {
+      yield* sql.unsafe(`DELETE FROM main."${table}"`);
+    }
+    for (const table of ordered) {
+      const liveColumns = yield* sql.unsafe<{ readonly name: string }>(
+        `SELECT name FROM pragma_table_info(${sqliteStringLiteral(table)}, 'main')`,
+      );
+      const restoredColumns = yield* sql.unsafe<{ readonly name: string }>(
+        `SELECT name FROM pragma_table_info(${sqliteStringLiteral(table)}, ${sqliteStringLiteral(alias)})`,
+      );
+      const restoredNames = new Set(restoredColumns.map((column) => column.name));
+      const sharedColumns = liveColumns
+        .map((column) => validatedColumnName(column.name))
+        .filter((name) => restoredNames.has(name));
+      if (sharedColumns.length === 0) {
+        return yield* new BotBackupError({
+          operation: "restoreBackup",
+          detail: `Table ${table} shares no columns with the live bot database.`,
+          path: stagedDbPath,
+        });
+      }
+      const columnList = sharedColumns.map((name) => `"${name}"`).join(", ");
+      yield* sql.unsafe(
+        `INSERT INTO main."${table}" (${columnList}) SELECT ${columnList} FROM ${alias}."${table}"`,
+      );
+    }
+    let frozenOutboxCount = 0;
+    if (input.freezePendingOutbound && liveTables.has("bot_outbox_actions")) {
+      frozenOutboxCount = yield* freezeRestoredOutboxActionsWithSql(sql, input.frozenAt);
+    }
+    const foreignKeyViolations = yield* sql<{ readonly table: string }>`
+      PRAGMA main.foreign_key_check
+    `;
+    if (foreignKeyViolations.length > 0) {
+      return yield* new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Restored database has ${foreignKeyViolations.length} foreign key violation(s); rolled back.`,
+        path: stagedDbPath,
+      });
+    }
+    const integrityRows = yield* sql<{ readonly integrity_check: string }>`
+      PRAGMA main.integrity_check
+    `;
+    const integrity = integrityRows[0]?.integrity_check;
+    if (integrity !== "ok") {
+      return yield* new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Restored database integrity check failed: ${String(integrity)}; rolled back.`,
+        path: stagedDbPath,
+      });
+    }
+    return { frozenOutboxCount } satisfies SqlRestoreResult;
+  });
+  return yield* Effect.ensuring(
+    sql.withTransaction(body),
+    sql.unsafe(`DETACH DATABASE ${alias}`).pipe(Effect.ignore),
+  );
+});
+
+/**
+ * Maintenance-mode restore over an already-open bot database. The backup is verified and
+ * staged (integrity + foreign keys), the live database is snapshotted to `.pre-restore-*`,
+ * blobs are copied additively, and user tables are replaced atomically on the live connection.
+ * Restored in-flight outbound rows are frozen so an old epoch never replays.
+ */
+export const restoreBackupIntoLiveDatabase = Effect.fn(
+  "BotBackupService.restoreBackupIntoLiveDatabase",
+)(function* (
+  database: BotPersistence.BotDatabase["Service"],
+  options: RestoreBotBackupIntoLiveDatabaseOptions,
+) {
+  const freezePendingOutbound = options.freezePendingOutbound !== false;
+  const frozenAt = DateTime.formatIso(yield* DateTime.now);
+  const stateDir = NodePath.resolve(options.stateDir);
+  const blobDir = NodePath.resolve(options.blobDir);
+  const token = NodeCrypto.randomUUID().replaceAll("-", "");
+  const stagingDir = NodePath.join(stateDir, `.restore-staging-${token}`);
+  const rollbackDir = NodePath.join(stateDir, `.pre-restore-${token}`);
+  const rollbackDbPath = NodePath.join(rollbackDir, BOT_BACKUP_DB_FILENAME);
+  const alias = `restore_src_${token}`;
+
+  const program = Effect.gen(function* () {
+    const verification = yield* Effect.tryPromise({
+      try: () => verifyBackupInternal(options.backupDir),
+      catch: mapBackupError("restoreBackup"),
+    });
+    // The runtime's shared client lives inside BotDatabase; one empty transaction hands it
+    // back so ATTACH/DETACH can run outside any transaction, as SQLite requires.
+    const sql = yield* database.transaction(SqlClient.SqlClient);
+
+    const stagedDbPath = yield* Effect.tryPromise({
+      try: async () => {
+        await NodeFSP.mkdir(stateDir, { recursive: true });
+        const staged = await stageRestoredDatabase(verification, stagingDir);
+        await copyVerifiedBackupBlobs(verification, blobDir);
+        return staged;
+      },
+      catch: mapBackupError("restoreBackup"),
+    });
+
+    const schemaRows = yield* sql<{ readonly version: number | null }>`
+      SELECT MAX(version) AS version FROM main.bot_schema_migrations
+    `;
+    const liveSchemaVersion = Number(schemaRows[0]?.version ?? 0);
+    if (liveSchemaVersion !== verification.manifest.db.schemaVersion) {
+      return yield* new BotBackupError({
+        operation: "restoreBackup",
+        detail: `Backup schema version ${verification.manifest.db.schemaVersion} does not match live bot schema version ${liveSchemaVersion}.`,
+        path: options.backupDir,
+      });
+    }
+
+    yield* Effect.tryPromise({
+      try: async () => {
+        await removePath(rollbackDir);
+        await NodeFSP.mkdir(rollbackDir, { recursive: true, mode: 0o700 });
+      },
+      catch: mapBackupError("restoreBackup"),
+    });
+    yield* sql.unsafe(`VACUUM INTO ${sqliteStringLiteral(rollbackDbPath)}`);
+    yield* Effect.tryPromise({
+      try: async () => {
+        await fsyncFile(rollbackDbPath);
+        verifyRollbackSnapshot(rollbackDbPath);
+        await fsyncDirectory(rollbackDir);
+      },
+      catch: mapBackupError("restoreBackup"),
+    });
+
+    const applied = yield* applySnapshotToLive(sql, {
+      stagedDbPath,
+      alias,
+      freezePendingOutbound,
+      frozenAt,
+    });
+
+    const postCommitIntegrity = yield* sql<{ readonly integrity_check: string }>`
+      PRAGMA main.integrity_check
+    `;
+    if (postCommitIntegrity[0]?.integrity_check !== "ok") {
+      const rolledBack = yield* Effect.exit(
+        applySnapshotToLive(sql, {
+          stagedDbPath: rollbackDbPath,
+          alias: `${alias}_rollback`,
+          freezePendingOutbound: false,
+          frozenAt,
+        }),
+      );
+      return yield* new BotBackupError({
+        operation: "restoreBackup",
+        detail: Exit.isSuccess(rolledBack)
+          ? `Post-restore integrity check failed; rolled back to ${rollbackDir}.`
+          : `Post-restore integrity check failed and rollback to ${rollbackDir} failed.`,
+        path: options.backupDir,
+      });
+    }
+
+    return {
+      backupDir: verification.backupDir,
+      manifest: verification.manifest,
+      backupId: verification.manifest.manifestDigest,
+      schemaVersion: verification.manifest.db.schemaVersion,
+      restoredBlobs: verification.manifest.blobs.length,
+      frozenOutboxCount: applied.frozenOutboxCount,
+      rollbackBackupDir: rollbackDir,
+      requiresCoordinatorReconfirm: true,
+    } satisfies BotBackupLiveRestoreResult;
+  });
+
+  const exit = yield* Effect.exit(program);
+  const discarded = Exit.isFailure(exit) ? [stagingDir, rollbackDir] : [stagingDir];
+  yield* Effect.promise(async () => {
+    for (const target of discarded) {
+      await removePath(target).catch(() => undefined);
+    }
+  });
+  return yield* exit;
+});
+
 export const createBackup = Effect.fn("BotBackupService.createBackup")(function* (
   options: CreateBotBackupOptions,
 ) {
@@ -1003,8 +1514,9 @@ export const verifyBackup = Effect.fn("BotBackupService.verifyBackup")(function*
 export const restoreBackup = Effect.fn("BotBackupService.restoreBackup")(function* (
   options: RestoreBotBackupOptions,
 ) {
+  const frozenAt = DateTime.formatIso(yield* DateTime.now);
   return yield* Effect.tryPromise({
-    try: () => restoreBackupImpl(options),
+    try: () => restoreBackupImpl(options, frozenAt),
     catch: mapBackupError("restoreBackup"),
   });
 });
@@ -1013,6 +1525,7 @@ export interface BotBackupServiceShape {
   readonly createBackup: typeof createBackup;
   readonly verifyBackup: typeof verifyBackup;
   readonly restoreBackup: typeof restoreBackup;
+  readonly restoreBackupIntoLiveDatabase: typeof restoreBackupIntoLiveDatabase;
 }
 
 export class BotBackupService extends Context.Service<BotBackupService, BotBackupServiceShape>()(
@@ -1021,5 +1534,10 @@ export class BotBackupService extends Context.Service<BotBackupService, BotBacku
 
 export const layer: Layer.Layer<BotBackupService> = Layer.succeed(
   BotBackupService,
-  BotBackupService.of({ createBackup, verifyBackup, restoreBackup }),
+  BotBackupService.of({
+    createBackup,
+    verifyBackup,
+    restoreBackup,
+    restoreBackupIntoLiveDatabase,
+  }),
 );

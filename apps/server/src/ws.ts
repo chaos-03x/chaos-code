@@ -4663,6 +4663,46 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               return yield* botBackup.verifyBackup(input.backupDir);
             }),
           ),
+        [WS_METHODS.botBackupRestore]: (input) =>
+          botFsWrite(
+            Effect.gen(function* () {
+              yield* validateBotFsPath("backupDir", input.backupDir);
+              if (input.confirmMaintenanceRestore !== true) {
+                return yield* new BotValidationError({
+                  field: "confirmMaintenanceRestore",
+                  message:
+                    "Restoring a backup replaces live bot data; confirmMaintenanceRestore must be true.",
+                });
+              }
+              if (
+                !botDatabase.enabled ||
+                botDatabase.stateDir === null ||
+                botDatabase.dbPath === null
+              ) {
+                return yield* new BotRuntimeError({
+                  message: "Bot persistence is disabled on this server.",
+                });
+              }
+              const maintenanceGate = yield* BotRuntimeLayer.BotMaintenanceGate;
+              const restored = yield* maintenanceGate.runExclusive(
+                botBackup.restoreBackupIntoLiveDatabase(botDatabase, {
+                  backupDir: input.backupDir,
+                  stateDir: botDatabase.stateDir,
+                  blobDir: `${botDatabase.stateDir}/${BotRuntimeLayer.BOT_HOME_BLOBS_DIRNAME}`,
+                  freezePendingOutbound: true,
+                }),
+              );
+              return {
+                restored: true as const,
+                backupId: restored.backupId,
+                schemaVersion: restored.schemaVersion,
+                blobCount: restored.restoredBlobs,
+                frozenOutboxCount: restored.frozenOutboxCount,
+                rollbackBackupDir: restored.rollbackBackupDir,
+                requiresCoordinatorReconfirm: restored.requiresCoordinatorReconfirm,
+              };
+            }),
+          ),
         [WS_METHODS.botImportPlan]: (input) =>
           botFsRead(
             Effect.gen(function* () {

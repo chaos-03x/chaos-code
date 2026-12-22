@@ -8,15 +8,18 @@
  */
 import * as NodeCrypto from "node:crypto";
 
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 
@@ -236,6 +239,46 @@ export interface RearmAfterFixResult extends BotPrWatchRegistration {
   readonly previousHeadSha: string;
 }
 
+export interface PrWatchFollowUpOutcome {
+  readonly attempted: number;
+  readonly accepted: boolean;
+  readonly deduplicated: boolean;
+  readonly coalesced: boolean;
+  readonly woken: boolean;
+  readonly runId: string | null;
+  readonly automationId: string | null;
+  readonly reason: string | null;
+}
+
+export const NO_PR_WATCH_FOLLOW_UP: PrWatchFollowUpOutcome = {
+  attempted: 0,
+  accepted: false,
+  deduplicated: false,
+  coalesced: false,
+  woken: false,
+  runId: null,
+  automationId: null,
+  reason: null,
+};
+
+export interface PrWatchDeliveryInput {
+  readonly botId: string;
+  readonly prKey: string;
+  readonly headSha: string;
+  readonly eventKind: PrWatchEventKind;
+  readonly source: PrWatchSource;
+  readonly watchId: string;
+  readonly itemId: string;
+  readonly detail: unknown;
+}
+
+export interface BotPrWatchBridgeOptions {
+  /** Injectable delivery seam; when omitted the bridge uses the shared BotAutomationService. */
+  readonly deliverEvent?:
+    | ((input: PrWatchDeliveryInput) => Effect.Effect<PrWatchFollowUpOutcome, never>)
+    | undefined;
+}
+
 export interface IngestPrEventResult {
   readonly delivered: boolean;
   readonly duplicate: boolean;
@@ -258,7 +301,10 @@ export interface IngestPrEventResult {
   readonly watchStatus: PrWatchStatus | null;
   readonly itemStatus: BotRepository.ItemStatus | null;
   readonly deliveryId: string | null;
+  readonly followUp: PrWatchFollowUpOutcome;
 }
+
+type IngestPrEventBase = Omit<IngestPrEventResult, "followUp">;
 
 export interface BotPrWatchDeliveryRecord {
   readonly deliveryId: string;
@@ -453,7 +499,7 @@ const waitPassiveMetadata = (input: {
   ...(input.outcome === undefined ? {} : { outcome: input.outcome }),
 });
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBridgeOptions = {}) {
   const repository = yield* BotRepository.BotRepository;
   const database = yield* BotPersistence.BotDatabase;
 
@@ -463,6 +509,69 @@ const make = Effect.gen(function* () {
   yield* withSql(Effect.flatMap(SqlClient.SqlClient, (sql) => initBotPrWatchSchema(sql))).pipe(
     Effect.orDie,
   );
+
+  // Delivers a waking event to the bot's event automations without double-waking on a commit.
+  // The shared BotAutomationService is the production seam; tests may inject the same contract.
+  const deliverFollowUp = Effect.fnUntraced(function* (input: PrWatchDeliveryInput) {
+    if (options.deliverEvent !== undefined) {
+      return yield* options.deliverEvent(input);
+    }
+    const automation = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
+    if (Option.isNone(automation)) {
+      return {
+        ...NO_PR_WATCH_FOLLOW_UP,
+        reason: "no_delivery_target",
+      };
+    }
+    const attempt = yield* Effect.exit(
+      automation.value.deliverPrWatchEvent({
+        botId: input.botId,
+        prKey: input.prKey,
+        headSha: input.headSha,
+        eventKind: input.eventKind,
+        watchSource: input.source,
+        watchId: input.watchId,
+        itemId: input.itemId,
+        payload: {
+          ...(typeof input.detail === "object" &&
+          input.detail !== null &&
+          !Array.isArray(input.detail)
+            ? (input.detail as Readonly<Record<string, unknown>>)
+            : {}),
+          detail: input.detail,
+          watchId: input.watchId,
+        },
+      }),
+    );
+    if (Exit.isSuccess(attempt)) {
+      const outcome = attempt.value;
+      return {
+        attempted: outcome.attempted,
+        accepted: outcome.accepted,
+        deduplicated: outcome.deduplicated,
+        coalesced: outcome.coalesced,
+        woken: outcome.woken,
+        runId: outcome.runId,
+        automationId: outcome.automationId,
+        reason: outcome.reason,
+      } satisfies PrWatchFollowUpOutcome;
+    }
+    if (Cause.hasInterruptsOnly(attempt.cause)) {
+      return yield* Effect.interrupt;
+    }
+    yield* Effect.logWarning("PR watch follow-up delivery failed", {
+      botId: input.botId,
+      prKey: input.prKey,
+      headSha: input.headSha,
+      eventKind: input.eventKind,
+      cause: attempt.cause,
+    });
+    return {
+      ...NO_PR_WATCH_FOLLOW_UP,
+      attempted: 1,
+      reason: "delivery_error",
+    } satisfies PrWatchFollowUpOutcome;
+  });
 
   const getWatchRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, watchId: string) {
     const rows = yield* sql<WatchRow>`
@@ -665,7 +774,7 @@ const make = Effect.gen(function* () {
     }
     const classification = classifyPrWatchEvent(eventKind);
 
-    return yield* withSql(
+    const base: IngestPrEventBase = yield* withSql(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const nowIso = DateTime.formatIso(yield* DateTime.now);
@@ -703,7 +812,7 @@ const make = Effect.gen(function* () {
             watchStatus: null,
             itemStatus: null,
             deliveryId: existingDelivery.delivery_id,
-          } satisfies IngestPrEventResult;
+          } satisfies IngestPrEventBase;
         }
 
         const activeRows = yield* sql<WatchRow>`
@@ -736,7 +845,7 @@ const make = Effect.gen(function* () {
             watchStatus: null,
             itemStatus: null,
             deliveryId: null,
-          } satisfies IngestPrEventResult;
+          } satisfies IngestPrEventBase;
         }
 
         const watch = toWatchRecord(matchingActive);
@@ -799,7 +908,7 @@ const make = Effect.gen(function* () {
             watchStatus: null,
             itemStatus: null,
             deliveryId: null,
-          } satisfies IngestPrEventResult;
+          } satisfies IngestPrEventBase;
         }
 
         const terminal = eventKind === "merged" || eventKind === "closed" ? eventKind : null;
@@ -881,9 +990,23 @@ const make = Effect.gen(function* () {
           watchStatus: updatedWatch.status,
           itemStatus: item.status,
           deliveryId,
-        } satisfies IngestPrEventResult;
+        } satisfies IngestPrEventBase;
       }),
     );
+    const followUp =
+      base.delivered && base.wakeBot && base.watchId !== null && base.itemId !== null
+        ? yield* deliverFollowUp({
+            botId: base.botId,
+            prKey: base.prKey,
+            headSha: base.headSha,
+            eventKind: base.eventKind,
+            source: base.source,
+            watchId: base.watchId,
+            itemId: base.itemId,
+            detail: input.detail,
+          })
+        : NO_PR_WATCH_FOLLOW_UP;
+    return { ...base, followUp };
   });
 
   const rearmAfterFix: BotPrWatchBridge["Service"]["rearmAfterFix"] = Effect.fn(
@@ -938,7 +1061,12 @@ const make = Effect.gen(function* () {
         `;
         yield* setItemStatus(repository, watch.itemId, "waiting");
         const updated = toWatchRecord(yield* requireWatchRow(sql, watchId));
-        return { ...updated, wait, watch: updated, previousHeadSha } satisfies RearmAfterFixResult;
+        return {
+          ...updated,
+          wait,
+          watch: updated,
+          previousHeadSha,
+        } satisfies RearmAfterFixResult;
       }),
     );
   });
@@ -1082,8 +1210,9 @@ export class BotPrWatchBridge extends Context.Service<
   }
 >()("t3/bots/github/BotPrWatchBridge") {}
 
-export const layer: Layer.Layer<
-  BotPrWatchBridge,
-  never,
-  BotRepository.BotRepository | BotPersistence.BotDatabase
-> = Layer.effect(BotPrWatchBridge, make);
+export const layerWithOptions = (
+  options: BotPrWatchBridgeOptions = {},
+): Layer.Layer<BotPrWatchBridge, never, BotRepository.BotRepository | BotPersistence.BotDatabase> =>
+  Layer.effect(BotPrWatchBridge, make(options));
+
+export const layer = layerWithOptions();

@@ -292,6 +292,7 @@ export type BotPreflightReportView = BotRpcSuccess<typeof BOT_WS_METHODS.switchP
 export type BotCoordinatorSwitchView = BotRpcSuccess<typeof BOT_WS_METHODS.switchInitiate>;
 export type BotBackupManifestView = BotRpcSuccess<typeof BOT_WS_METHODS.backupCreate>;
 export type BotBackupVerificationView = BotRpcSuccess<typeof BOT_WS_METHODS.backupVerify>;
+export type BotBackupRestoreView = BotRpcSuccess<typeof BOT_WS_METHODS.backupRestore>;
 export type BotImportPlanView = BotRpcSuccess<typeof BOT_WS_METHODS.importPlan>;
 export type BotImportApplyResultView = BotRpcSuccess<typeof BOT_WS_METHODS.importApply>;
 
@@ -615,6 +616,10 @@ export interface BotRpcInvoker {
   readonly backupVerify: (input: {
     readonly backupDir: string;
   }) => Promise<BotRpcResult<BotBackupVerificationView>>;
+  readonly backupRestore: (input: {
+    readonly backupDir: string;
+    readonly confirmMaintenanceRestore: boolean;
+  }) => Promise<BotRpcResult<BotBackupRestoreView>>;
   readonly importPlan: (input: {
     readonly sourceDir: string;
   }) => Promise<BotRpcResult<BotImportPlanView>>;
@@ -1040,6 +1045,7 @@ export interface BotsControllerState {
   readonly coordinatorSwitch: BotCoordinatorSwitchView | null;
   readonly backupManifest: BotBackupManifestView | null;
   readonly backupVerification: BotBackupVerificationView | null;
+  readonly backupRestoreResult: BotBackupRestoreView | null;
   readonly importPlan: BotImportPlanView | null;
   readonly importApplyResult: BotImportApplyResultView | null;
   readonly threadControls: ReadonlyArray<BotThreadControlView>;
@@ -1089,6 +1095,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     coordinatorSwitch: null,
     backupManifest: null,
     backupVerification: null,
+    backupRestoreResult: null,
     importPlan: null,
     importApplyResult: null,
     threadControls: [],
@@ -1236,6 +1243,7 @@ export type BotsControllerAction =
     }
   | { readonly type: "backup-created"; readonly manifest: BotBackupManifestView }
   | { readonly type: "backup-verified"; readonly verification: BotBackupVerificationView }
+  | { readonly type: "backup-restored"; readonly result: BotBackupRestoreView }
   | { readonly type: "import-plan-loaded"; readonly plan: BotImportPlanView }
   | { readonly type: "import-applied"; readonly result: BotImportApplyResultView };
 
@@ -1827,6 +1835,11 @@ export function reduceBotsControllerState(
       };
     case "backup-verified":
       return { ...state, backupVerification: action.verification };
+    case "backup-restored":
+      return {
+        ...state,
+        backupRestoreResult: action.result,
+      };
     case "import-plan-loaded":
       return { ...state, importPlan: action.plan, importApplyResult: null };
     case "import-applied":
@@ -2572,6 +2585,13 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.backupVerify]({ backupDir: input.backupDir }),
       ),
+    backupRestore: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.backupRestore]({
+          backupDir: input.backupDir,
+          confirmMaintenanceRestore: input.confirmMaintenanceRestore,
+        }),
+      ),
     importPlan: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.importPlan]({ sourceDir: input.sourceDir }),
@@ -2763,6 +2783,10 @@ export interface BotsStore {
   readonly commitSwitch: (switchId: string) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
   readonly createBackup: (outputDir: string) => Promise<BotRpcResult<BotBackupManifestView>>;
   readonly verifyBackup: (backupDir: string) => Promise<BotRpcResult<BotBackupVerificationView>>;
+  readonly restoreBackup: (
+    backupDir: string,
+    confirmMaintenanceRestore: boolean,
+  ) => Promise<BotRpcResult<BotBackupRestoreView>>;
   readonly planImport: (sourceDir: string) => Promise<BotRpcResult<BotImportPlanView>>;
   readonly applyImport: (input: {
     readonly sourceDir: string;
@@ -3850,6 +3874,41 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           verification: result.value,
         }),
       }));
+      return result;
+    },
+    restoreBackup: async (backupDir, confirmMaintenanceRestore) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      // A maintenance restore replaces live bot data, so it only runs on explicit confirmation.
+      if (!confirmMaintenanceRestore) {
+        return {
+          ok: false,
+          error: {
+            kind: "validation",
+            message: mSource(
+              msg("Confirm the maintenance restore impact before restoring a backup."),
+            ),
+          },
+        };
+      }
+      const result = await defaultInvokerFor(environmentId).backupRestore({
+        backupDir,
+        confirmMaintenanceRestore: true,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "backup-restored",
+          result: result.value,
+        }),
+      }));
+      // Restored rows replace everything the stale list and workspace showed.
+      await get().reload();
+      const selectedBotId = get().controller.selectedBotId;
+      if (selectedBotId !== null) await get().refreshSelectedBot();
       return result;
     },
     planImport: async (sourceDir) => {

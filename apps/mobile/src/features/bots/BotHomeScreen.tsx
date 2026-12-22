@@ -1820,6 +1820,76 @@ function CoordinatorCard(props: {
   );
 }
 
+function MaintenanceRestoreCard(props: {
+  readonly onRestore: MobileBotHomeReturn["restoreBackup"];
+}) {
+  const gt = useGT();
+  const [backupDir, setBackupDir] = useState("");
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const restore = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const result = await props.onRestore(backupDir.trim(), true);
+    setBusy(false);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setArmed(false);
+    setNotice(
+      gt`Restored ${{ backup: result.value.backupId }} · ${{ frozen: result.value.frozenOutboxCount }} frozen outbound actions · rollback at ${{ rollback: result.value.rollbackBackupDir }}`,
+    );
+  };
+
+  return (
+    <BotCard
+      title={gt`Restore backup (maintenance mode)`}
+      subtitle={gt`Replaces this server's live bot data from a verified backup`}
+    >
+      <Notice
+        message={gt`Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything sends again.`}
+      />
+      <AppTextInput
+        accessibilityLabel={gt`Backup directory to restore`}
+        placeholder={gt`Backup directory`}
+        value={backupDir}
+        onChangeText={(value) => {
+          setBackupDir(value);
+          setArmed(false);
+        }}
+      />
+      {armed ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt`Confirming replaces live bot data and requires coordinator reconfirmation before delivery resumes.`}
+        </Text>
+      ) : null}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+      <Button
+        label={armed ? gt`Confirm maintenance restore` : gt`Restore backup`}
+        size="compact"
+        tone={armed ? "danger" : "secondary"}
+        loading={busy}
+        disabled={busy || backupDir.trim().length === 0}
+        onPress={() => {
+          if (!armed) {
+            setArmed(true);
+            setError(null);
+            return;
+          }
+          void restore();
+        }}
+      />
+    </BotCard>
+  );
+}
+
 export type BotHomeScreenParams = {
   readonly botId: string;
   readonly environmentId?: string;
@@ -1938,6 +2008,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   onDisconnect={home.disconnectConnector}
                 />
                 <CoordinatorCard status={home.coordinatorStatus} groups={home.groups} />
+                <MaintenanceRestoreCard onRestore={home.restoreBackup} />
               </>
             )}
           </>

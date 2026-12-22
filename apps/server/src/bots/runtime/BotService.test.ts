@@ -266,7 +266,7 @@ it.effect(
           assert.equal(withoutMemory.homeChat.chatId === sideChat.chatId, false);
           assert.equal(
             (yield* bots.readHomeFile(withoutMemory.bot.botId, "SOUL.md")).content,
-            null,
+            "source soul",
           );
           assert.equal(
             (yield* bots.readHomeFile(withoutMemory.bot.botId, "MEMORY.md")).content,
@@ -310,6 +310,263 @@ it.effect(
           });
           assert.equal(replay.bot.botId, withMemory.bot.botId);
           assert.equal((yield* repository.listBots()).length, 3);
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "copyBot copies SOUL.md and every skill file recursively, and memory subdirectories only when requested",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const dbPath = `${stateDir}/bots.sqlite`;
+        const sqlClient = NodeSqliteClient.layer({ filename: dbPath });
+        const database = BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir,
+          dbPath,
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }).pipe(Layer.provideMerge(sqlClient));
+        const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+        const snapshot = BotHomeSnapshot.layer(`${stateDir}/home`).pipe(Layer.provide(database));
+        const runtime = BotService.layer.pipe(
+          Layer.provideMerge(repository),
+          Layer.provideMerge(snapshot),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const built = yield* Layer.build(runtime);
+            const bots = Context.get(built, BotService.BotService);
+            const repo = Context.get(built, BotRepository.BotRepository);
+            const snapshots = Context.get(built, BotHomeSnapshot.BotHomeSnapshot);
+
+            const source = yield* bots.createBotBlank({ name: "Recursive Source" });
+            const sourceId = source.bot.botId;
+            const portableFiles: ReadonlyArray<readonly [string, string]> = [
+              ["SOUL.md", "source soul"],
+              ["MEMORY.md", "source memory"],
+              ["memory/sub/note.md", "nested memory note"],
+              ["skills/my-skill/SKILL.md", "my skill body"],
+              ["skills/nested/a/b.md", "nested skill helper"],
+            ];
+            for (const [filePath, content] of portableFiles) {
+              yield* bots.writeHomeFile({ botId: sourceId, path: filePath, content });
+            }
+            const sourceManifest = yield* snapshots.exportSnapshotManifest(sourceId);
+            const expectedPaths = portableFiles.map(([filePath]) => filePath).toSorted();
+            assert.deepStrictEqual(
+              sourceManifest.files.map((file) => file.path).toSorted(),
+              expectedPaths,
+            );
+
+            const withMemory = yield* bots.copyBot({
+              sourceBotId: sourceId,
+              name: "Recursive With Memory",
+              includeMemory: true,
+            });
+            assert.deepStrictEqual(withMemory.skills, [
+              "skills/my-skill/SKILL.md",
+              "skills/nested/a/b.md",
+            ]);
+            for (const [filePath, content] of portableFiles) {
+              assert.equal(
+                (yield* bots.readHomeFile(withMemory.bot.botId, filePath)).content,
+                content,
+                `expected ${filePath} to be copied`,
+              );
+            }
+            const copiedManifest = yield* snapshots.exportSnapshotManifest(withMemory.bot.botId);
+            assert.deepStrictEqual(
+              copiedManifest.files.map((file) => [file.path, file.sha256]).toSorted(),
+              sourceManifest.files.map((file) => [file.path, file.sha256]).toSorted(),
+            );
+
+            const withoutMemory = yield* bots.copyBot({
+              sourceBotId: sourceId,
+              name: "Recursive Without Memory",
+              includeMemory: false,
+            });
+            for (const [filePath, content] of portableFiles) {
+              const copied = yield* bots.readHomeFile(withoutMemory.bot.botId, filePath);
+              if (filePath === "SOUL.md" || filePath.startsWith("skills/")) {
+                assert.equal(copied.content, content, `expected ${filePath} to be copied`);
+              } else {
+                assert.equal(copied.content, null, `expected ${filePath} to stay behind`);
+              }
+            }
+            const strippedManifest = yield* snapshots.exportSnapshotManifest(
+              withoutMemory.bot.botId,
+            );
+            assert.deepStrictEqual(
+              strippedManifest.files.map((file) => file.path).toSorted(),
+              ["SOUL.md", "skills/my-skill/SKILL.md", "skills/nested/a/b.md"].toSorted(),
+            );
+
+            // Non-portable rows (credentials under memory/, chat transcripts) never travel.
+            yield* repo.writeHomeFile({
+              botId: sourceId,
+              path: "memory/secret-token.md",
+              content: "rotated credential",
+            });
+            yield* repo.writeHomeFile({
+              botId: sourceId,
+              path: "chats/home.json",
+              content: '{"message":"chat history"}',
+            });
+            const filtered = yield* bots.copyBot({
+              sourceBotId: sourceId,
+              name: "Recursive Filtered",
+              includeMemory: true,
+            });
+            assert.equal(
+              (yield* bots.readHomeFile(filtered.bot.botId, "memory/secret-token.md")).content,
+              null,
+            );
+            assert.equal(
+              (yield* bots.readHomeFile(filtered.bot.botId, "chats/home.json")).content,
+              null,
+            );
+            assert.equal(
+              (yield* bots.readHomeFile(filtered.bot.botId, "memory/sub/note.md")).content,
+              "nested memory note",
+            );
+            const filteredManifest = yield* snapshots.exportSnapshotManifest(filtered.bot.botId);
+            assert.deepStrictEqual(
+              filteredManifest.files.map((file) => file.path).toSorted(),
+              expectedPaths,
+            );
+          }),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "copyBot remaps Home chat targets and strips or pauses automations tied to source-only state",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+
+          const source = yield* bots.createBotBlank({ name: "Automation Source" });
+          const sourceId = source.bot.botId;
+          const side = yield* bots.openSideChat(sourceId, "Source side chat");
+          yield* repository.upsertAutomation({
+            automationId: "source-home",
+            botId: sourceId,
+            chatId: source.homeChat.chatId,
+            name: "Home brief",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+            config: {
+              chatId: source.homeChat.chatId,
+              deliveryChatId: source.homeChat.chatId,
+              executionChatId: source.homeChat.chatId,
+              itemId: "item-1",
+              waitId: "wait-1",
+              ownerEpoch: 4,
+              prompt: "Summarize the day.",
+            },
+          });
+          yield* repository.upsertAutomation({
+            automationId: "source-clean-home",
+            botId: sourceId,
+            chatId: source.homeChat.chatId,
+            name: "Clean home brief",
+            schedule: "0 10 * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+            config: { chatId: source.homeChat.chatId, prompt: "Clean." },
+          });
+          yield* repository.upsertAutomation({
+            automationId: "source-side",
+            botId: sourceId,
+            chatId: side.chatId,
+            name: "Side chat report",
+            schedule: "0 11 * * *",
+            timeZone: "UTC",
+            enabled: true,
+            status: "active",
+            config: {
+              chatId: side.chatId,
+              deliveryChatId: side.chatId,
+              executionChatId: side.chatId,
+              targetChatId: side.chatId,
+              threadId: "thread-9",
+              accountId: "acct-9",
+              prompt: "Report to Slack.",
+            },
+          });
+
+          const copied = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "Automation Copy",
+            includeMemory: false,
+          });
+          const copiedHomeId = copied.homeChat.chatId;
+          assert.notEqual(copiedHomeId, source.homeChat.chatId);
+          const byName = new Map(copied.automations.map((item) => [item.name, item]));
+          const homeBrief = byName.get("Home brief");
+          const cleanHome = byName.get("Clean home brief");
+          const sideReport = byName.get("Side chat report");
+          assert.isDefined(homeBrief);
+          assert.isDefined(cleanHome);
+          assert.isDefined(sideReport);
+          if (homeBrief === undefined || cleanHome === undefined || sideReport === undefined) {
+            return;
+          }
+
+          // Home-targeted references follow the new Home, while item/wait/epoch are stripped.
+          assert.equal(homeBrief.chatId, copiedHomeId);
+          assert.equal(homeBrief.config.chatId, copiedHomeId);
+          assert.equal(homeBrief.config.deliveryChatId, copiedHomeId);
+          assert.equal(homeBrief.config.executionChatId, copiedHomeId);
+          assert.equal("itemId" in homeBrief.config, false);
+          assert.equal("waitId" in homeBrief.config, false);
+          assert.equal("ownerEpoch" in homeBrief.config, false);
+          assert.equal(homeBrief.config.prompt, "Summarize the day.");
+          assert.equal(homeBrief.config.needsRebind, true);
+          assert.isString(homeBrief.config.rebindReason);
+          assert.isFalse(homeBrief.enabled);
+          assert.equal(homeBrief.status, "paused");
+
+          // A Home-only automation still runs and keeps its remapped Home target.
+          assert.equal(cleanHome.chatId, copiedHomeId);
+          assert.equal(cleanHome.config.chatId, copiedHomeId);
+          assert.equal("needsRebind" in cleanHome.config, false);
+          assert.isTrue(cleanHome.enabled);
+          assert.equal(cleanHome.status, "active");
+
+          // Side chats, accounts and threads have no mapping on the copy: strip and pause.
+          assert.equal(sideReport.chatId, null);
+          for (const strippedKey of [
+            "chatId",
+            "deliveryChatId",
+            "executionChatId",
+            "targetChatId",
+            "threadId",
+            "accountId",
+          ]) {
+            assert.equal(strippedKey in sideReport.config, false, `expected ${strippedKey} gone`);
+          }
+          assert.equal(sideReport.config.needsRebind, true);
+          assert.isString(sideReport.config.rebindReason);
+          assert.isFalse(sideReport.enabled);
+          assert.equal(sideReport.status, "paused");
+
+          // Source state is untouched by copying.
+          const sourceAutomations = yield* repository.listAutomations(sourceId);
+          assert.equal(sourceAutomations.length, 3);
+          const sourceSide = sourceAutomations.find((item) => item.name === "Side chat report");
+          assert.equal(sourceSide?.chatId, side.chatId);
+          assert.isTrue(sourceSide?.enabled ?? false);
+          assert.equal(sourceSide?.status, "active");
         }),
       ),
     ),

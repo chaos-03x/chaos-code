@@ -246,6 +246,9 @@ type BotActionRecheckResult = Effect.Success<
 type BotChatEnsureReadyResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.chatsEnsureReady]>
 >;
+type BotBackupRestoreResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupRestore]>
+>;
 
 export type BotRecordView = BotGetResult["bot"];
 export type BotChatView = BotGetResult["homeChat"];
@@ -1266,6 +1269,33 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     );
   };
 
+  const restoreBackup = async (
+    backupDir: string,
+    confirmMaintenanceRestore: boolean,
+  ): Promise<BotCallResult<BotBackupRestoreResult> | null> => {
+    if (environmentId === null) return null;
+    if (!confirmMaintenanceRestore) {
+      return {
+        ok: false,
+        error: {
+          message: mSource(
+            msg("Confirm the maintenance restore impact before restoring a backup."),
+          ),
+          disabled: false,
+          conflict: null,
+        },
+      };
+    }
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.backupRestore]({
+        backupDir,
+        confirmMaintenanceRestore: true,
+      }),
+    );
+    if (result.ok) refresh();
+    return result;
+  };
+
   const connectConnector = async (
     input: BotConnectorConnectDraftInput,
   ): Promise<BotCallResult<BotConnectorsConnectResult> | null> => {
@@ -1356,6 +1386,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     upsertAutomation,
     setAutomationEnabled,
     runAutomationNow,
+    restoreBackup,
     connectConnector,
     disconnectConnector,
     workerBindingId: (environmentIdInput: string, threadIdInput: string) =>

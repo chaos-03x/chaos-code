@@ -261,6 +261,155 @@ const parseMetadataJson = (raw: string | null | undefined): Record<string, unkno
   }
 };
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const COPY_SKIP_ROOT_DIRECTORIES = new Set(["chats", "history"]);
+const COPY_SKIP_ROOT_FILES = new Set(["models.json", "settings.json"]);
+const COPY_SECRET_PATH_PATTERN = /(?:token|secret|credential|auth)/i;
+const COPY_CHAT_REFERENCE_KEYS = new Set([
+  "chatId",
+  "deliveryChatId",
+  "executionChatId",
+  "targetChatId",
+]);
+const COPY_FOREIGN_ID_KEYS = new Set([
+  "itemId",
+  "waitId",
+  "workerId",
+  "bindingId",
+  "ownerEpoch",
+  "handoffId",
+  "accountId",
+  "threadId",
+  "botId",
+]);
+
+/**
+ * A copy only carries portable Home content. Chat history, credentials and model settings stay
+ * behind, and only a normalized relative path can describe a copyable Home file.
+ */
+const isPortableCopiedHomePath = (path: string): boolean => {
+  if (path.length === 0 || path.startsWith("/") || path.includes("\\") || path.includes("\0")) {
+    return false;
+  }
+  const segments = path.split("/");
+  if (
+    segments.some(
+      (segment) =>
+        segment.length === 0 || segment === "." || segment === ".." || segment.startsWith("."),
+    )
+  ) {
+    return false;
+  }
+  const root = (segments[0] ?? "").toLowerCase();
+  if (COPY_SKIP_ROOT_DIRECTORIES.has(root)) return false;
+  if (segments.length === 1 && COPY_SKIP_ROOT_FILES.has(root)) return false;
+  return !segments.some(
+    (segment) => segment.toLowerCase() === ".env" || COPY_SECRET_PATH_PATTERN.test(segment),
+  );
+};
+
+/** SOUL.md and every skill file always travel with a copy; the rest is optional memory. */
+const isAlwaysCopiedHomePath = (path: string): boolean =>
+  path === BOT_SOUL_PATH || path.startsWith("skills/");
+
+interface CopiedAutomationFields {
+  readonly chatId: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly enabled: boolean;
+  readonly status: BotRepository.AutomationStatus;
+}
+
+/**
+ * Source automations may point at the source Bot's chats, items, waits, workers, accounts or
+ * threads. None of those exist on the copy, so every reference is either remapped to the copy's
+ * Home chat or stripped and marked for rebinding before the automation is allowed to run.
+ */
+const sanitizeCopiedAutomation = (input: {
+  readonly automation: BotRepository.AutomationRecord;
+  readonly sourceBotId: string;
+  readonly targetBotId: string;
+  readonly sourceHomeChatId: string | null;
+  readonly targetHomeChatId: string;
+}): CopiedAutomationFields => {
+  const rebindReasons: Array<string> = [];
+  const noteRebind = (reason: string): void => {
+    if (!rebindReasons.includes(reason)) rebindReasons.push(reason);
+  };
+  const sanitizeValue = (value: unknown, key: string | null): unknown => {
+    if (key !== null && COPY_CHAT_REFERENCE_KEYS.has(key)) {
+      if (typeof value !== "string") {
+        if (value === null || value === undefined) return value;
+        noteRebind(`config.${key} targeted a source chat instead of Home`);
+        return undefined;
+      }
+      const reference = value.trim();
+      if (reference.length === 0) return value;
+      if (input.sourceHomeChatId !== null && reference === input.sourceHomeChatId) {
+        return input.targetHomeChatId;
+      }
+      noteRebind(`config.${key} targeted a source chat instead of Home`);
+      return undefined;
+    }
+    if (key !== null && COPY_FOREIGN_ID_KEYS.has(key)) {
+      if (typeof value !== "string") {
+        if (value === null || value === undefined) return value;
+        noteRebind(`config.${key} referenced source runtime state`);
+        return undefined;
+      }
+      const reference = value.trim();
+      if (reference.length === 0) return value;
+      if (key === "botId" && reference === input.sourceBotId) return input.targetBotId;
+      if (key === "botId") return value;
+      noteRebind(`config.${key} referenced source runtime state`);
+      return undefined;
+    }
+    if (Array.isArray(value)) return value.map((entry) => sanitizeValue(entry, key));
+    if (isPlainRecord(value)) {
+      const next: Record<string, unknown> = {};
+      for (const [childKey, childValue] of Object.entries(value)) {
+        const sanitized = sanitizeValue(childValue, childKey);
+        if (sanitized !== undefined) next[childKey] = sanitized;
+      }
+      return next;
+    }
+    return value;
+  };
+
+  let chatId: string | null = null;
+  if (input.automation.chatId !== null) {
+    if (input.automation.chatId === input.sourceHomeChatId) {
+      chatId = input.targetHomeChatId;
+    } else {
+      noteRebind("automation targeted a source side chat");
+    }
+  }
+  if (input.automation.kind !== "schedule") {
+    noteRebind(`automation kind ${input.automation.kind} needs an external binding`);
+  }
+
+  const sanitized = sanitizeValue(input.automation.config, null);
+  const config: Record<string, unknown> = {
+    ...(isPlainRecord(sanitized) ? sanitized : {}),
+    copiedFrom: {
+      botId: input.sourceBotId,
+      automationId: input.automation.automationId,
+    },
+  };
+  const needsRebind = rebindReasons.length > 0;
+  if (needsRebind) {
+    config.needsRebind = true;
+    config.rebindReason = rebindReasons.join("; ");
+  }
+  return {
+    chatId,
+    config,
+    enabled: needsRebind ? false : input.automation.enabled,
+    status: needsRebind ? "paused" : input.automation.status,
+  };
+};
+
 const resolveCustomSkill = Effect.fn("BotService.resolveCustomSkill")(function* (
   entry: unknown,
   index: number,
@@ -1034,8 +1183,27 @@ const make = Effect.gen(function* () {
         "copyBot",
         Effect.gen(function* () {
           const source = yield* repository.getBot(input.sourceBotId);
-          const template = botTemplate(source.templateId ?? undefined);
-          const skillPaths = template === null ? [] : template.skills.map(skillPath);
+          // The authoritative list of Home files is the source Bot's own row set, never a
+          // hardcoded SOUL.md/MEMORY.md pair: skills and memory notes live in subdirectories.
+          const sourceHomeFiles = yield* runInBotDatabase(
+            "copyBot",
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly path: string; readonly content: string }>`
+                SELECT path, content
+                FROM bot_home_files
+                WHERE bot_id = ${source.botId}
+                ORDER BY path ASC
+              `,
+            ),
+          );
+          const portableSourceFiles = sourceHomeFiles.filter((file) =>
+            isPortableCopiedHomePath(file.path),
+          );
+          const skillPaths = portableSourceFiles
+            .filter((file) => file.path.startsWith("skills/"))
+            .map((file) => file.path);
           const replay = yield* lookupCreationReplay(identity, skillPaths);
           if (replay !== null) return replay;
           const bot = yield* createRequestedBot(identity, {
@@ -1048,56 +1216,50 @@ const make = Effect.gen(function* () {
             mascot: input.mascot === undefined ? source.mascot : input.mascot,
           });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
+          const filesToCopy = portableSourceFiles.filter(
+            (file) => input.includeMemory || isAlwaysCopiedHomePath(file.path),
+          );
           const skills: string[] = [];
-          if (template !== null) {
-            for (const skill of template.skills) {
-              yield* writeHomeFileWithSnapshot({
-                botId: bot.botId,
-                path: skillPath(skill),
-                content: BOT_TEMPLATE_SKILL_TEXT[skill],
-                clientRequestId: requestClientRequestId(`skill:${skill}`),
-              });
-              skills.push(skillPath(skill));
-            }
+          for (const file of filesToCopy) {
+            yield* writeHomeFileWithSnapshot({
+              botId: bot.botId,
+              path: file.path,
+              content: file.content,
+              clientRequestId: requestClientRequestId(`home:${file.path}`),
+            });
+            if (file.path.startsWith("skills/")) skills.push(file.path);
           }
-          if (input.includeMemory) {
-            const soul = yield* repository.readHomeFile(source.botId, BOT_SOUL_PATH);
-            if (soul.content !== null) {
-              yield* writeHomeFileWithSnapshot({
-                botId: bot.botId,
-                path: BOT_SOUL_PATH,
-                content: soul.content,
-                clientRequestId: requestClientRequestId("soul"),
-              });
-            }
-            const memory = yield* repository.readHomeFile(source.botId, BOT_MEMORY_PATH);
-            if (memory.content !== null) {
-              yield* writeHomeFileWithSnapshot({
-                botId: bot.botId,
-                path: BOT_MEMORY_PATH,
-                content: memory.content,
-                clientRequestId: requestClientRequestId("memory"),
-              });
-            }
-          }
+
+          const sourceChats = yield* repository.listChats(source.botId);
+          const sourceHomeChatId =
+            sourceChats.find((chat) => chat.kind === "home" && chat.status === "open")?.chatId ??
+            sourceChats.find((chat) => chat.kind === "home")?.chatId ??
+            null;
           const sourceAutomations = yield* repository.listAutomations(source.botId);
-          const automations = yield* Effect.forEach(sourceAutomations, (automation) =>
-            repository.upsertAutomation({
+          const automations = yield* Effect.forEach(sourceAutomations, (automation) => {
+            const sanitized = sanitizeCopiedAutomation({
+              automation,
+              sourceBotId: source.botId,
+              targetBotId: bot.botId,
+              sourceHomeChatId,
+              targetHomeChatId: homeChat.chatId,
+            });
+            return repository.upsertAutomation({
               automationId: `${bot.botId}:copy:${automation.automationId}`,
               botId: bot.botId,
-              chatId: automation.chatId === null ? null : homeChat.chatId,
+              chatId: sanitized.chatId,
               kind: automation.kind,
               name: automation.name,
               description: automation.description,
               schedule: automation.schedule,
               timeZone: automation.timeZone,
-              enabled: automation.enabled,
-              status: automation.status,
+              enabled: sanitized.enabled,
+              status: sanitized.status,
               eventSource: automation.eventSource,
               eventName: automation.eventName,
-              config: automation.config,
-            }),
-          );
+              config: sanitized.config,
+            });
+          });
           yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
           return { bot, homeChat, skills, automations } satisfies BotCreationResult;
         }),

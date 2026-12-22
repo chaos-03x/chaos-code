@@ -9,6 +9,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -956,6 +957,199 @@ it.effect(
               assert.equal(stored.content, item.content);
               assert.equal(stored.sha256, sha256Bytes(new TextEncoder().encode(item.content)));
             }
+          }),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "importing the same external source into two bots yields distinct bot-scoped automation ids",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "shared-source");
+        yield* writeFile(NodePath.join(sourceDir, "SOUL.md"), "# Soul\nShared soul.\n");
+        yield* writeFile(NodePath.join(sourceDir, "skills", "ops", "SKILL.md"), "# Ops\n");
+        yield* writeFile(
+          NodePath.join(sourceDir, "schedules.json"),
+          JSON.stringify([{ name: "Morning", schedule: "0 9 * * *", timeZone: "UTC" }]),
+        );
+        const plan = yield* BotImport.planImport(sourceDir);
+        const selectedIds = plan.items.map((item) => item.id);
+        const stateDir = path.join(root, "two-bot-state");
+        const outcome = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-import-a", name: "Import A" });
+          yield* repo.createBot({ botId: "bot-import-b", name: "Import B" });
+          const first = yield* BotImport.applyImportPlan(plan, {
+            botId: "bot-import-a",
+            selectedIds,
+            botRepo: repo,
+          });
+          const second = yield* BotImport.applyImportPlan(plan, {
+            botId: "bot-import-b",
+            selectedIds,
+            botRepo: repo,
+          });
+          return {
+            first,
+            second,
+            automationsA: yield* repo.listAutomations("bot-import-a"),
+            automationsB: yield* repo.listAutomations("bot-import-b"),
+            soulA: yield* repo.readHomeFile("bot-import-a", "SOUL.md"),
+            soulB: yield* repo.readHomeFile("bot-import-b", "SOUL.md"),
+          };
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        assert.equal(outcome.first.applied.length, plan.items.length);
+        assert.equal(outcome.second.applied.length, plan.items.length);
+        assert.equal(outcome.first.skipped.length, 0);
+        assert.equal(outcome.second.skipped.length, 0);
+
+        const automationA = outcome.first.applied.find((item) => item.kind === "schedule");
+        const automationB = outcome.second.applied.find((item) => item.kind === "schedule");
+        assert.isDefined(automationA);
+        assert.isDefined(automationB);
+        assert.equal(outcome.automationsA.length, 1);
+        assert.equal(outcome.automationsB.length, 1);
+        assert.equal(outcome.automationsA[0]?.automationId, automationA?.automationId);
+        assert.equal(outcome.automationsB[0]?.automationId, automationB?.automationId);
+        assert.notEqual(automationA?.automationId, automationB?.automationId);
+        assert.include(automationA?.automationId ?? "", "bot-import-a");
+        assert.include(automationB?.automationId ?? "", "bot-import-b");
+        assert.equal(outcome.soulA.content, "# Soul\nShared soul.\n");
+        assert.equal(outcome.soulB.content, "# Soul\nShared soul.\n");
+      }),
+    ),
+);
+
+it.effect("re-importing after a user edit preserves the edit and reports it as user_edited", () =>
+  withTempRoot((root) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const sourceDir = path.join(root, "edit-source");
+      yield* writeFile(NodePath.join(sourceDir, "SOUL.md"), "# Soul\nImported soul.\n");
+      yield* writeFile(NodePath.join(sourceDir, "MEMORY.md"), "# Memory\nImported memory.\n");
+      const plan = yield* BotImport.planImport(sourceDir);
+      const selectedIds = plan.items.map((item) => item.id);
+      const stateDir = path.join(root, "edit-state");
+      const outcome = yield* Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        yield* repo.createBot({ botId: "bot-import-edit", name: "Edited Import" });
+        const first = yield* BotImport.applyImportPlan(plan, {
+          botId: "bot-import-edit",
+          selectedIds,
+          botRepo: repo,
+        });
+        yield* repo.writeHomeFile({
+          botId: "bot-import-edit",
+          path: "SOUL.md",
+          content: "# Soul\nOwner rewrote this.\n",
+        });
+        const second = yield* BotImport.applyImportPlan(plan, {
+          botId: "bot-import-edit",
+          selectedIds,
+          botRepo: repo,
+        });
+        return {
+          first,
+          second,
+          soul: yield* repo.readHomeFile("bot-import-edit", "SOUL.md"),
+          soulRevisions: yield* repo.listMemoryRevisions("bot-import-edit", { path: "SOUL.md" }),
+        };
+      }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+      assert.equal(outcome.first.applied.length, 2);
+      assert.equal(outcome.soul.content, "# Soul\nOwner rewrote this.\n");
+      assert.equal(outcome.soulRevisions.length, 2);
+      assert.isTrue(outcome.second.applied.every((item) => item.targetPath !== "SOUL.md"));
+      assert.isTrue(
+        outcome.second.skipped.some(
+          (entry) => entry.id === "file:SOUL.md" && entry.reason === "user_edited",
+        ),
+      );
+      assert.isTrue(
+        outcome.second.skipped.some(
+          (entry) => entry.id === "file:MEMORY.md" && entry.reason === "already_imported",
+        ),
+      );
+    }),
+  ),
+);
+
+it.effect(
+  "a failing item rolls back every earlier file, automation and snapshot write in applyImportPlan",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "rollback-source");
+        yield* writeImportFixture(sourceDir);
+        const stateDir = path.join(root, "rollback-state");
+        const blobDir = path.join(root, "rollback-blobs");
+        yield* attempt(() => NodeFSP.mkdir(stateDir, { recursive: true }));
+        const plan = yield* BotImport.planImport(sourceDir);
+        const selectedIds = plan.items.map((item) => item.id);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const built = yield* Layer.build(botLayerWithHomeSnapshotFor(stateDir, blobDir));
+            const repo = Context.get(built, BotRepository.BotRepository);
+            const snapshot = Context.get(built, BotHomeSnapshot.BotHomeSnapshot);
+            yield* repo.createBot({ botId: "bot-import-rollback", name: "Rollback Bot" });
+
+            let appliedCount = 0;
+            const failed = yield* Effect.exit(
+              BotImport.applyImportPlan(plan, {
+                botId: "bot-import-rollback",
+                selectedIds,
+                botRepo: repo,
+                homeSnapshot: snapshot,
+                onApplyItem: () =>
+                  Effect.suspend(() => {
+                    appliedCount += 1;
+                    return appliedCount >= 4
+                      ? Effect.fail(
+                          new BotRepository.BotValidationError({
+                            field: "item",
+                            reason: "injected failure at item N",
+                          }),
+                        )
+                      : Effect.void;
+                  }),
+              }),
+            );
+            assert.isTrue(Exit.isFailure(failed));
+            assert.isAtLeast(appliedCount, 4);
+
+            // Items #1..#(N-1) wrote rows inside the transaction; all of them must be gone.
+            assert.isNull((yield* repo.readHomeFile("bot-import-rollback", "SOUL.md")).content);
+            assert.isNull((yield* repo.readHomeFile("bot-import-rollback", "MEMORY.md")).content);
+            assert.equal((yield* repo.listMemoryRevisions("bot-import-rollback")).length, 0);
+            assert.equal((yield* repo.listAutomations("bot-import-rollback")).length, 0);
+            const manifestAfterFailure =
+              yield* snapshot.exportSnapshotManifest("bot-import-rollback");
+            assert.equal(manifestAfterFailure.files.length, 0);
+            assert.isTrue(
+              Option.isNone(yield* snapshot.readFile("bot-import-rollback", "SOUL.md")),
+            );
+
+            // Retrying without the injected failure commits the whole plan cleanly.
+            const retried = yield* BotImport.applyImportPlan(plan, {
+              botId: "bot-import-rollback",
+              selectedIds,
+              botRepo: repo,
+              homeSnapshot: snapshot,
+            });
+            assert.isTrue(retried.applied.length > 0);
+            assert.equal(retried.applied.length + retried.skipped.length, plan.items.length);
+            assert.isDefined((yield* repo.readHomeFile("bot-import-rollback", "SOUL.md")).content);
+            assert.equal((yield* repo.listAutomations("bot-import-rollback")).length, 2);
+            const manifestAfterRetry =
+              yield* snapshot.exportSnapshotManifest("bot-import-rollback");
+            assert.equal(manifestAfterRetry.files.length, 4);
           }),
         );
       }),

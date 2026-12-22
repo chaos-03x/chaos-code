@@ -63,10 +63,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
-import { isKnownTimeZone, unknownTimeZoneMessage } from "../automations/scheduleParsing.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
+import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
 const BOT_MCP_COLUMNS: ReadonlyArray<{
@@ -865,6 +867,30 @@ const mapStorageFailure = (
         message: "The bot persistence store is unavailable.",
       });
 
+const mapAutomationFailure = (
+  error: BotAutomationService.BotAutomationServiceError | OrchestratorMcpFailure,
+): OrchestratorMcpFailure => {
+  if (isOrchestratorMcpFailure(error)) return error;
+  switch (error._tag) {
+    case "BotInvalidTimeZoneError":
+    case "BotValidationError":
+    case "BotAutomationConnectorMissingError":
+    case "BotAutomationOwnershipError":
+    case "BotNotFoundError":
+    case "BotConflictError":
+    case "BotIdempotencyConflictError":
+    case "BotMemoryVersionConflictError":
+    case "BotMemoryRevisionNotFoundError":
+    case "BotItemVersionConflictError":
+      return invalidRequest(error.message);
+    default:
+      return new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "The bot persistence store is unavailable.",
+      });
+  }
+};
+
 interface HomeFileRow {
   readonly content: string;
   readonly revision: number;
@@ -950,26 +976,6 @@ interface WaitRow {
   readonly created_at: string;
   readonly updated_at: string;
   readonly resolved_at: string | null;
-}
-
-interface AutomationRow {
-  readonly automation_id: string;
-  readonly bot_id: string;
-  readonly chat_id: string | null;
-  readonly kind: string;
-  readonly name: string;
-  readonly description: string | null;
-  readonly schedule: string | null;
-  readonly time_zone: string;
-  readonly enabled: number;
-  readonly status: string;
-  readonly event_source: string | null;
-  readonly event_name: string | null;
-  readonly config_json: string;
-  readonly next_run_at: string | null;
-  readonly last_run_at: string | null;
-  readonly created_at: string;
-  readonly updated_at: string;
 }
 
 const optionalTrimmed = (value: string | null | undefined): string | null => {
@@ -1084,24 +1090,24 @@ const toWaitView = (row: WaitRow): BotMcpWaitView => ({
   resolvedAt: row.resolved_at,
 });
 
-const toAutomationView = (row: AutomationRow): BotMcpAutomationView => ({
-  automationId: row.automation_id,
-  botId: row.bot_id,
-  chatId: row.chat_id,
-  kind: row.kind,
-  name: row.name,
-  description: row.description,
-  schedule: row.schedule,
-  timeZone: row.time_zone,
-  enabled: Number(row.enabled) === 1,
-  status: toAutomationStatus(row.status),
-  eventSource: row.event_source,
-  eventName: row.event_name,
-  config: parseJsonObject(row.config_json),
-  nextRunAt: row.next_run_at,
-  lastRunAt: row.last_run_at,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
+const toAutomationView = (automation: BotRepository.AutomationRecord): BotMcpAutomationView => ({
+  automationId: automation.automationId,
+  botId: automation.botId,
+  chatId: automation.chatId,
+  kind: automation.kind,
+  name: automation.name,
+  description: automation.description,
+  schedule: automation.schedule,
+  timeZone: automation.timeZone,
+  enabled: automation.enabled,
+  status: toAutomationStatus(automation.status),
+  eventSource: automation.eventSource,
+  eventName: automation.eventName,
+  config: automation.config,
+  nextRunAt: automation.nextRunAt,
+  lastRunAt: automation.lastRunAt,
+  createdAt: automation.createdAt,
+  updatedAt: automation.updatedAt,
 });
 
 const requireOwnedChatRow = Effect.fnUntraced(function* (
@@ -1401,6 +1407,37 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       });
     }
     return handoff.value;
+  });
+
+  // Production provides the one shared BotAutomationService into the toolkit. Standalone unit
+  // tests that mount only the database still get the same rule module on that shared connection.
+  let fallbackAutomationService: BotAutomationService.BotAutomationService["Service"] | undefined;
+  const resolveAutomationService = Effect.fnUntraced(function* () {
+    const provided = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
+    if (Option.isSome(provided)) return provided.value;
+    if (fallbackAutomationService !== undefined) return fallbackAutomationService;
+    const repositoryLayer = BotRepository.layer.pipe(
+      Layer.provideMerge(Layer.succeed(BotDatabase.BotDatabase, database)),
+    );
+    const baseDependencies = Layer.merge(
+      repositoryLayer,
+      Layer.succeed(
+        Scheduler.Scheduler,
+        Scheduler.Scheduler.of({
+          register: Effect.fn("BotMcpService.silentScheduler.register")(() => Effect.void),
+        }),
+      ),
+    );
+    const dependencies =
+      snapshot === undefined
+        ? baseDependencies
+        : Layer.merge(baseDependencies, Layer.succeed(BotHomeSnapshot.BotHomeSnapshot, snapshot));
+    const context = yield* Effect.scoped(
+      Layer.build(BotAutomationService.layerWithOptions({}).pipe(Layer.provideMerge(dependencies))),
+    );
+    const service = Context.get(context, BotAutomationService.BotAutomationService);
+    fallbackAutomationService = service;
+    return service;
   });
 
   const mapHandoffFailure = (
@@ -2364,131 +2401,52 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAutomationListInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const rows = yield* sql<AutomationRow>`
-          SELECT *
-          FROM automations
-          WHERE bot_id = ${binding.botId}
-          ORDER BY created_at ASC, automation_id ASC
-        `;
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          automations: rows.map(toAutomationView),
-        };
-      }),
-    );
+    const binding = yield* authorizeBotAction(scope, input, "read");
+    const automationService = yield* resolveAutomationService();
+    const automations = yield* automationService
+      .listAutomations(binding.botId)
+      .pipe(Effect.mapError(mapAutomationFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      automations: automations.map(toAutomationView),
+    };
   });
 
   const upsertAutomation = Effect.fn("BotMcpService.upsertAutomation")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAutomationUpsertInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const timeZone = input.timeZone.trim();
-        if (timeZone.length === 0 || !isKnownTimeZone(timeZone)) {
-          return yield* invalidRequest(unknownTimeZoneMessage(input.timeZone));
-        }
-        const name = input.name.trim();
-        if (name.length === 0) return yield* invalidRequest("Automation name must not be empty.");
-        const explicitAutomationId = optionalTrimmed(input.automationId);
-        if (input.automationId !== undefined && explicitAutomationId === null) {
-          return yield* invalidRequest("automationId must not be empty.");
-        }
-        const chatId = optionalTrimmed(input.chatId);
-        if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
-        const status = input.status ?? "active";
-        const enabled = input.enabled ?? status === "active";
-        const kind = optionalTrimmed(input.kind) ?? "schedule";
-        const configJson = serializeJson(input.config ?? {});
-        const automationId = explicitAutomationId ?? newId("automation");
-        const existingRows = yield* sql<AutomationRow>`
-          SELECT * FROM automations WHERE automation_id = ${automationId} LIMIT 1
-        `;
-        const existing = existingRows[0];
-        if (existing !== undefined && existing.bot_id !== binding.botId) {
-          return yield* invalidRequest(`Bot automation "${automationId}" belongs to another bot.`);
-        }
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        if (existing === undefined) {
-          yield* sql`
-            INSERT INTO automations (
-              automation_id,
-              bot_id,
-              chat_id,
-              kind,
-              name,
-              description,
-              schedule,
-              time_zone,
-              enabled,
-              status,
-              event_source,
-              event_name,
-              config_json,
-              next_run_at,
-              last_run_at,
-              created_at,
-              updated_at
-            ) VALUES (
-              ${automationId},
-              ${binding.botId},
-              ${chatId},
-              ${kind},
-              ${name},
-              ${optionalTrimmed(input.description)},
-              ${optionalTrimmed(input.schedule)},
-              ${timeZone},
-              ${enabled ? 1 : 0},
-              ${status},
-              ${optionalTrimmed(input.eventSource)},
-              ${optionalTrimmed(input.eventName)},
-              ${configJson},
-              ${optionalTrimmed(input.nextRunAt)},
-              ${optionalTrimmed(input.lastRunAt)},
-              ${nowIso},
-              ${nowIso}
-            )
-          `;
-        } else {
-          yield* sql`
-            UPDATE automations
-            SET
-              chat_id = ${chatId},
-              kind = ${kind},
-              name = ${name},
-              description = ${optionalTrimmed(input.description)},
-              schedule = ${optionalTrimmed(input.schedule)},
-              time_zone = ${timeZone},
-              enabled = ${enabled ? 1 : 0},
-              status = ${status},
-              event_source = ${optionalTrimmed(input.eventSource)},
-              event_name = ${optionalTrimmed(input.eventName)},
-              config_json = ${configJson},
-              next_run_at = ${optionalTrimmed(input.nextRunAt)},
-              last_run_at = ${optionalTrimmed(input.lastRunAt)},
-              updated_at = ${nowIso}
-            WHERE automation_id = ${automationId} AND bot_id = ${binding.botId}
-          `;
-        }
-        const rows = yield* sql<AutomationRow>`
-          SELECT * FROM automations WHERE automation_id = ${automationId} LIMIT 1
-        `;
-        const row = rows[0];
-        if (row === undefined) {
-          return yield* invalidRequest(
-            `Bot automation "${automationId}" was not found after saving.`,
-          );
-        }
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          automation: toAutomationView(row),
-        };
-      }),
-    );
+    const binding = yield* authorizeBotAction(scope, input, "write");
+    const name = input.name.trim();
+    if (name.length === 0) return yield* invalidRequest("Automation name must not be empty.");
+    const explicitAutomationId = optionalTrimmed(input.automationId);
+    if (input.automationId !== undefined && explicitAutomationId === null) {
+      return yield* invalidRequest("automationId must not be empty.");
+    }
+    const automationService = yield* resolveAutomationService();
+    const saved = yield* automationService
+      .saveAutomation({
+        ...(explicitAutomationId === null ? {} : { automationId: explicitAutomationId }),
+        botId: binding.botId,
+        ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
+        name,
+        ...(input.description === undefined ? {} : { description: input.description }),
+        ...(input.schedule === undefined ? {} : { schedule: input.schedule }),
+        timeZone: input.timeZone,
+        ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+        ...(input.status === undefined ? {} : { status: input.status }),
+        ...(input.eventSource === undefined ? {} : { eventSource: input.eventSource }),
+        ...(input.eventName === undefined ? {} : { eventName: input.eventName }),
+        config: (input.config ?? {}) as BotAutomationService.BotAutomationConfig,
+      })
+      .pipe(Effect.mapError(mapAutomationFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      automation: toAutomationView(saved),
+    };
   });
 
   const askOwner = Effect.fn("BotMcpService.askOwner")(function* (

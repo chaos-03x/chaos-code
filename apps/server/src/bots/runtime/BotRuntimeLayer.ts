@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -66,8 +67,56 @@ export const BOT_DISABLED_ENV_VAR = "CHAOS_BOTS_DISABLED";
 
 export const BOT_HOME_BLOBS_DIRNAME = "home";
 
+/**
+ * Serializes maintenance restores with background ticks. A restore holds the gate for its
+ * whole run; ticks that would overlap it are skipped instead of racing the database swap.
+ */
+export class BotMaintenanceGate extends Context.Service<
+  BotMaintenanceGate,
+  {
+    readonly active: Effect.Effect<boolean>;
+    readonly runExclusive: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+    /** Runs background work only when no maintenance restore is pending or running. */
+    readonly runBackground: <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<Option.Option<A>, E, R>;
+  }
+>()("t3/bots/runtime/BotRuntimeLayer/BotMaintenanceGate") {}
+
+const layerBotMaintenanceGate: Layer.Layer<BotMaintenanceGate> = Layer.effect(
+  BotMaintenanceGate,
+  Effect.gen(function* () {
+    const permits = yield* Semaphore.make(1);
+    const active = yield* Ref.make(false);
+    const pending = yield* Ref.make(0);
+    const runExclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Ref.update(pending, (count) => count + 1),
+        () =>
+          permits.withPermits(1)(
+            Effect.acquireUseRelease(
+              Ref.set(active, true),
+              () => effect,
+              () => Ref.set(active, false),
+            ),
+          ),
+        () => Ref.update(pending, (count) => count - 1),
+      );
+    const runBackground = Effect.fn("BotMaintenanceGate.runBackground")(function* <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) {
+      if ((yield* Ref.get(pending)) > 0) return Option.none<A>();
+      const acquired = yield* permits.takeIfAvailable(1);
+      if (!acquired) return Option.none<A>();
+      return yield* Effect.ensuring(effect.pipe(Effect.asSome), permits.release(1));
+    });
+    return BotMaintenanceGate.of({ active: Ref.get(active), runExclusive, runBackground });
+  }),
+);
+
 export type BotRuntimeServices =
   | BotPersistence.BotDatabase
+  | BotMaintenanceGate
   | ThreadControlStore.ThreadControlStore
   | BotRepository.BotRepository
   | BotTurnContextService.BotTurnContextService
@@ -1388,6 +1437,7 @@ const layerEnabledRuntime = (
       );
 
       const layerServices = Layer.mergeAll(
+        layerBotMaintenanceGate,
         BotTurnContextService.layer,
         BotService.layer,
         BotAnswerService.layer,
@@ -1427,6 +1477,7 @@ const layerDisabledRuntime = (): Layer.Layer<
   ).pipe(Layer.provide(layerSqlClient));
 
   return Layer.mergeAll(
+    layerBotMaintenanceGate,
     BotTurnContextService.layer,
     BotService.layer,
     disabledBotAnswerService,
@@ -1634,9 +1685,24 @@ const chatCloseSummaryText = (payload: Record<string, unknown>): string | null =
 
 /**
  * One background tick: completes coordinator switches this machine committed, then claims and
- * drains local outbox actions for the active bots it coordinates.
+ * drains local outbox actions for the active bots it coordinates. Skipped while a maintenance
+ * restore holds the gate so nothing touches the store mid-swap.
  */
 export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundTick")(function* (
+  input?: EnvironmentId | { readonly environmentId?: EnvironmentId } | undefined,
+): Effect.fn.Return<BotBackgroundTickResult, never, BotRuntimeServices> {
+  const maintenanceGate = yield* BotMaintenanceGate;
+  const ran = yield* maintenanceGate.runBackground(runBotBackgroundTickInner(input));
+  return (
+    Option.getOrUndefined(ran) ?? {
+      switchesCompleted: 0,
+      actionsCompleted: 0,
+      actionsRejected: 0,
+    }
+  );
+});
+
+const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTickInner")(function* (
   input?: EnvironmentId | { readonly environmentId?: EnvironmentId } | undefined,
 ): Effect.fn.Return<BotBackgroundTickResult, never, BotRuntimeServices> {
   const explicit = typeof input === "string" ? input : input?.environmentId;

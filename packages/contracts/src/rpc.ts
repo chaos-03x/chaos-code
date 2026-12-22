@@ -785,6 +785,7 @@ export const WS_METHODS = {
   botSwitchCommit: "bots.switch.commit",
   botBackupCreate: "bots.backup.create",
   botBackupVerify: "bots.backup.verify",
+  botBackupRestore: "bots.backup.restore",
   botImportPlan: "bots.import.plan",
   botImportApply: "bots.import.apply",
   scheduledTasksUpsert: "scheduledTasks.upsert",
@@ -3657,6 +3658,16 @@ const BotBackupVerificationView = Schema.Struct({
   dbPath: Schema.String,
 });
 
+const BotBackupRestoreView = Schema.Struct({
+  restored: Schema.Boolean,
+  backupId: TrimmedNonEmptyString,
+  schemaVersion: NonNegativeInt,
+  blobCount: NonNegativeInt,
+  frozenOutboxCount: NonNegativeInt,
+  rollbackBackupDir: Schema.String,
+  requiresCoordinatorReconfirm: Schema.Boolean,
+});
+
 const BotImportFileItemView = Schema.Struct({
   id: TrimmedNonEmptyString,
   kind: Schema.Literals(["soul", "memory", "memory_topic", "skill"]),
@@ -3910,6 +3921,11 @@ const BotBackupVerifyInput = Schema.Struct({
   backupDir: TrimmedNonEmptyString,
 });
 
+const BotBackupRestoreInput = Schema.Struct({
+  backupDir: TrimmedNonEmptyString,
+  confirmMaintenanceRestore: Schema.Boolean,
+});
+
 const BotImportPlanInput = Schema.Struct({
   sourceDir: TrimmedNonEmptyString,
 });
@@ -4100,6 +4116,12 @@ const WsBotBackupVerifyRpc = Rpc.make(WS_METHODS.botBackupVerify, {
   error: BotRpcFailure,
 });
 
+const WsBotBackupRestoreRpc = Rpc.make(WS_METHODS.botBackupRestore, {
+  payload: BotBackupRestoreInput,
+  success: BotBackupRestoreView,
+  error: BotRpcFailure,
+});
+
 const WsBotImportPlanRpc = Rpc.make(WS_METHODS.botImportPlan, {
   payload: BotImportPlanInput,
   success: BotImportPlanView,
@@ -4173,6 +4195,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotSwitchCommitRpc,
   WsBotBackupCreateRpc,
   WsBotBackupVerifyRpc,
+  WsBotBackupRestoreRpc,
   WsBotImportPlanRpc,
   WsBotImportApplyRpc,
 );

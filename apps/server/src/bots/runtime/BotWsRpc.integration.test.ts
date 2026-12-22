@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -437,7 +439,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 57);
+    assert.equal(tags.length, 58);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1088,6 +1090,191 @@ it.effect("creates and verifies a backup and plans and applies a read-only impor
   ),
 );
 
+it.effect(
+  "restores a verified backup in maintenance mode, freezes restored outbox rows and never replays them",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backupMemory = "# Backup memory v1\n";
+      const laterMemory = "# Live memory v2\n";
+      yield* withBotWsClient(
+        [
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ],
+        ({ client, stateDir, sendCalls }) =>
+          Effect.gen(function* () {
+            const created = yield* client[WS_METHODS.botCreate]({
+              name: "Restore Bot",
+              clientRequestId: "restore-create-1",
+            });
+            const botId = created.bot.botId;
+            const outbox = yield* BotActionOutbox.BotActionOutbox;
+            const home = yield* BotHomeSnapshot.BotHomeSnapshot;
+            const written = yield* client[WS_METHODS.botHomeFileWrite]({
+              botId,
+              path: "MEMORY.md",
+              content: backupMemory,
+              clientRequestId: "restore-write-1",
+            });
+            assert.equal(written.content, backupMemory);
+            const pendingActionId = "action-restore-pending";
+            yield* outbox.enqueueWithBusinessEffect(
+              {
+                actionId: pendingActionId,
+                idempotencyKey: "idem-restore-pending",
+                targetEnvironmentId: environmentId,
+                targetThreadId: "thread:restore-target",
+                commandType: "thread.send",
+                payload: { text: "Pending before backup" },
+                botId,
+                botEpoch: created.bot.activeEpoch,
+              },
+              Effect.void,
+            );
+            const backupBefore = yield* home.exportSnapshotManifest(botId);
+            const backedUpFile = backupBefore.files.find((file) => file.path === "MEMORY.md");
+            assert.equal(
+              backedUpFile?.sha256,
+              BotHomeSnapshot.sha256Hex(new TextEncoder().encode(backupMemory)),
+            );
+
+            const backupDir = path.join(stateDir, "backup-out");
+            const manifest = yield* client[WS_METHODS.botBackupCreate]({ outputDir: backupDir });
+            decodeWire(WS_METHODS.botBackupCreate, manifest);
+            decodeWire(
+              WS_METHODS.botBackupVerify,
+              yield* client[WS_METHODS.botBackupVerify]({ backupDir }),
+            );
+
+            // Diverge every surface after the backup: memory, a fresh outbox row and a side file.
+            yield* client[WS_METHODS.botHomeFileWrite]({
+              botId,
+              path: "MEMORY.md",
+              content: laterMemory,
+              baseVersion: written.revision,
+              clientRequestId: "restore-write-2",
+            });
+            const laterActionId = "action-restore-later";
+            yield* outbox.enqueueWithBusinessEffect(
+              {
+                actionId: laterActionId,
+                idempotencyKey: "idem-restore-later",
+                targetEnvironmentId: environmentId,
+                targetThreadId: "thread:restore-target",
+                commandType: "thread.send",
+                payload: { text: "Queued after backup" },
+                botId,
+                botEpoch: created.bot.activeEpoch,
+              },
+              Effect.void,
+            );
+            assert.equal(
+              (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+              laterMemory,
+            );
+
+            const restored = yield* client[WS_METHODS.botBackupRestore]({
+              backupDir,
+              confirmMaintenanceRestore: true,
+            });
+            decodeWire(WS_METHODS.botBackupRestore, restored);
+            assert.isTrue(restored.restored);
+            assert.equal(restored.backupId, manifest.manifestDigest);
+            assert.equal(restored.schemaVersion, manifest.db.schemaVersion);
+            assert.equal(restored.blobCount, manifest.blobs.length);
+            assert.isAtLeast(restored.frozenOutboxCount, 1);
+            assert.isTrue(restored.requiresCoordinatorReconfirm);
+
+            // The live connection serves restored rows immediately, including exact snapshot hashes.
+            const liveMemory = yield* client[WS_METHODS.botHomeFileRead]({
+              botId,
+              path: "MEMORY.md",
+            });
+            assert.equal(liveMemory.content, backupMemory);
+            const backupAfter = yield* home.exportSnapshotManifest(botId);
+            assert.equal(backupAfter.manifestDigest, backupBefore.manifestDigest);
+            assert.equal(
+              backupAfter.files.find((file) => file.path === "MEMORY.md")?.sha256,
+              backedUpFile?.sha256,
+            );
+            const listed = yield* client[WS_METHODS.botList]({});
+            assert.deepStrictEqual(
+              listed.bots.map((bot) => bot.botId),
+              [botId],
+            );
+
+            // Restored in-flight outbox rows are frozen, and the later row did not survive the restore.
+            const frozen = Option.getOrUndefined(yield* outbox.get(pendingActionId));
+            assert.equal(frozen?.status, "frozen_unknown");
+            assert.isNull(frozen?.leaseId ?? null);
+            assert.include(frozen?.lastError ?? "", "Frozen after backup restore");
+            assert.isTrue(Option.isNone(yield* outbox.get(laterActionId)));
+
+            // A background tick must not auto-replay old-epoch outbound actions.
+            const sendsBeforeTick = sendCalls.length;
+            const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            assert.equal(sendCalls.length, sendsBeforeTick);
+            assert.equal(tick.actionsCompleted, 0);
+            assert.equal(
+              Option.getOrUndefined(yield* outbox.get(pendingActionId))?.status,
+              "frozen_unknown",
+            );
+
+            // The pre-restore snapshot is preserved for manual rollback.
+            const rollbackDb = path.join(restored.rollbackBackupDir, "bots.sqlite");
+            assert.isTrue(yield* fs.exists(rollbackDb));
+            const rollbackDbHandle = new NodeSqlite.DatabaseSync(rollbackDb, { readOnly: true });
+            try {
+              const rollbackRows = rollbackDbHandle
+                .prepare("SELECT content FROM bot_home_files WHERE path = 'MEMORY.md'")
+                .all();
+              assert.equal(rollbackRows[0]?.content, laterMemory);
+            } finally {
+              rollbackDbHandle.close();
+            }
+
+            // A tampered backup fails without touching the live rows.
+            const tamperedDir = path.join(stateDir, "tampered-backup");
+            yield* fs.copy(backupDir, tamperedDir);
+            const pointer = JSON.parse(
+              yield* fs.readFileString(path.join(tamperedDir, "current.json")),
+            ) as { readonly releaseId: string };
+            const tamperedDbPath = path.join(
+              tamperedDir,
+              "releases",
+              pointer.releaseId,
+              "bots.sqlite",
+            );
+            const tamperedBytes = new Uint8Array(yield* fs.readFile(tamperedDbPath));
+            tamperedBytes[tamperedBytes.length - 1] =
+              (tamperedBytes[tamperedBytes.length - 1] ?? 0) ^ 0xff;
+            yield* fs.writeFile(tamperedDbPath, tamperedBytes);
+            const tamperedExit = yield* Effect.exit(
+              client[WS_METHODS.botBackupRestore]({
+                backupDir: tamperedDir,
+                confirmMaintenanceRestore: true,
+              }),
+            );
+            expectFailureTag(tamperedExit, "BotValidationError", "backup");
+            assert.equal(
+              (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+              backupMemory,
+            );
+            const leftovers = yield* fs.readDirectory(stateDir);
+            assert.isFalse(
+              leftovers.some((entry) => entry.startsWith(".restore-staging-")),
+              "failed restore must not leave staging directories behind",
+            );
+          }),
+        { wiredAutomation: false },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 interface BotTestHarnessOptions {
   readonly environmentId?: EnvironmentId | undefined;
   readonly sendCalls?: Array<Record<string, unknown>> | undefined;
@@ -1562,6 +1749,13 @@ it.effect("enforces bot and filesystem scopes over real ws.ts handlers", () =>
           client[WS_METHODS.botImportApply]({ sourceDir, dryRun: true }),
         );
         expectFailureTag(applyExit, "EnvironmentAuthorizationError");
+        const restoreExit = yield* Effect.exit(
+          client[WS_METHODS.botBackupRestore]({
+            backupDir: path.join(stateDir, "restore-denied"),
+            confirmMaintenanceRestore: true,
+          }),
+        );
+        expectFailureTag(restoreExit, "EnvironmentAuthorizationError");
       }),
     );
     yield* withBotWsClient(
@@ -1583,6 +1777,28 @@ it.effect("enforces bot and filesystem scopes over real ws.ts handlers", () =>
             client[WS_METHODS.botBackupVerify]({ backupDir: `${stateDir}/../escape` }),
           );
           expectFailureTag(traversalExit, "BotValidationError", "backupDir");
+
+          const unconfirmedRestore = yield* Effect.exit(
+            client[WS_METHODS.botBackupRestore]({
+              backupDir,
+              confirmMaintenanceRestore: false,
+            }),
+          );
+          expectFailureTag(unconfirmedRestore, "BotValidationError", "confirmMaintenanceRestore");
+          const traversalRestore = yield* Effect.exit(
+            client[WS_METHODS.botBackupRestore]({
+              backupDir: `${stateDir}/../escape`,
+              confirmMaintenanceRestore: true,
+            }),
+          );
+          expectFailureTag(traversalRestore, "BotValidationError", "backupDir");
+          const userdataRestore = yield* Effect.exit(
+            client[WS_METHODS.botBackupRestore]({
+              backupDir: `${stateDir}/nested/.t3/userdata`,
+              confirmMaintenanceRestore: true,
+            }),
+          );
+          expectFailureTag(userdataRestore, "BotValidationError", "backupDir");
         }),
     );
   }),

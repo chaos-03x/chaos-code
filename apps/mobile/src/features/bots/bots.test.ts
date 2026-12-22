@@ -1468,4 +1468,18 @@ describe("bot recovery RPC wiring", () => {
     expect(source).toContain("actions: view.actions ?? []");
     expect(source).toContain("setActions(snapshot.actions)");
   });
+
+  it("restores a backup only after maintenance confirmation and refreshes the bot home", () => {
+    const restore = hookFunction("const restoreBackup = async");
+    expect(restore).toContain("if (!confirmMaintenanceRestore)");
+    expect(restore).toContain("client[BOT_WS_METHODS.backupRestore](");
+    expect(restore).toContain("confirmMaintenanceRestore: true");
+    expect(restore).toContain("refresh();");
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("Restore backup (maintenance mode)");
+    expect(screen).toContain("Pauses background ticks, saves a rollback copy");
+    expect(screen).toContain("Confirm maintenance restore");
+    expect(screen).toContain("onRestore={home.restoreBackup}");
+  });
 });

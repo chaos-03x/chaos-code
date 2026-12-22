@@ -34,6 +34,7 @@ import {
   type BotCommentView,
   type BotItemView,
   type BotBackupManifestView,
+  type BotBackupRestoreView,
   type BotBackupVerificationView,
   type BotConnectorAccountView,
   type BotCoordinatorStateView,
@@ -1542,6 +1543,59 @@ describe("bots live Stage 2-5 controller actions", () => {
       .applyImport({ sourceDir: "/tmp/import", botId: BOT_ID, dryRun: false });
     expect(applyInput).toEqual({ sourceDir: "/tmp/import", botId: BOT_ID, dryRun: false });
     expect(useBotsStore.getState().controller.importApplyResult?.applied).toHaveLength(1);
+  });
+
+  it("restores a backup only with maintenance confirmation and reloads bots and workspace", async () => {
+    let restoreInput: unknown;
+    let listCalls = 0;
+    let workspaceCalls = 0;
+    const restored: BotBackupRestoreView = {
+      restored: true,
+      backupId: "manifest-digest",
+      schemaVersion: 3,
+      blobCount: 1,
+      frozenOutboxCount: 2,
+      rollbackBackupDir: "/tmp/bots/.pre-restore-1",
+      requiresCoordinatorReconfirm: true,
+    };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        backupRestore: async (input) => {
+          restoreInput = input;
+          return { ok: true, value: restored };
+        },
+        list: async () => {
+          listCalls += 1;
+          return { ok: true, value: { bots: [botRecord({ name: "Restored Bot" })] } };
+        },
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        nowGet: async () => ({
+          ok: true,
+          value: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+        }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({ bot: botRecord({ name: "Restored Bot" }) }),
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+
+    const unconfirmed = await useBotsStore.getState().restoreBackup("/tmp/backup", false);
+    expect(unconfirmed.ok).toBe(false);
+    expect(restoreInput).toBeUndefined();
+    expect(useBotsStore.getState().controller.backupRestoreResult).toBeNull();
+
+    const result = await useBotsStore.getState().restoreBackup("/tmp/backup", true);
+    expect(result.ok).toBe(true);
+    expect(restoreInput).toEqual({ backupDir: "/tmp/backup", confirmMaintenanceRestore: true });
+    expect(useBotsStore.getState().controller.backupRestoreResult).toEqual(restored);
+    expect(listCalls).toBeGreaterThan(0);
+    expect(workspaceCalls).toBeGreaterThan(0);
+    expect(useBotsStore.getState().controller.botRecords[0]?.name).toBe("Restored Bot");
   });
 
   it("loads real workers through bots.workers.list and merges thread control", async () => {

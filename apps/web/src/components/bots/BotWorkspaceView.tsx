@@ -43,6 +43,7 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import {
   Dialog,
   DialogDescription,
@@ -3135,6 +3136,7 @@ export function MachinePanel({
   const [reason, setReason] = useState("");
   const [outputDir, setOutputDir] = useState("");
   const [backupDir, setBackupDir] = useState("");
+  const [restoreConfirmed, setRestoreConfirmed] = useState(false);
   const [sourceDir, setSourceDir] = useState("");
   const [importBotId, setImportBotId] = useState<BotId | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -3194,6 +3196,16 @@ export function MachinePanel({
     if (backupDir.trim().length === 0) return;
     run("verify", async () => {
       const result = await useBotsStore.getState().verifyBackup(backupDir.trim());
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const restoreBackup = () => {
+    if (backupDir.trim().length === 0 || !restoreConfirmed) return;
+    run("restore", async () => {
+      const result = await useBotsStore
+        .getState()
+        .restoreBackup(backupDir.trim(), restoreConfirmed);
       if (!result.ok) setError(result.error.message);
     });
   };
@@ -3435,6 +3447,41 @@ export function MachinePanel({
             {gt`Verified`}: {controller.backupVerification.dbPath}
           </p>
         ) : null}
+        <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3">
+          <h3 className="font-medium text-xs">{gt`Restore backup (maintenance mode)`}</h3>
+          <p className="text-muted-foreground text-2xs" data-testid="bot-backup-restore-notice">
+            {gt`Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything can send again.`}
+          </p>
+          <label className="flex cursor-pointer items-start gap-2 text-xs">
+            <Checkbox
+              checked={restoreConfirmed}
+              onCheckedChange={(checked) => setRestoreConfirmed(checked)}
+            />
+            <span>
+              {gt`I understand this replaces live bot data with the verified backup directory.`}
+            </span>
+          </label>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive-outline"
+              disabled={busy !== null || backupDir.trim().length === 0 || !restoreConfirmed}
+              onClick={restoreBackup}
+            >
+              {busy === "restore" ? <Spinner size="xs" /> : null}
+              {gt`Restore backup`}
+            </Button>
+          </div>
+          {controller.backupRestoreResult !== null ? (
+            <p
+              className="truncate font-mono text-2xs text-muted-foreground"
+              data-testid="bot-backup-restore-result"
+            >
+              {gt`Restored ${{ backup: controller.backupRestoreResult.backupId }} · ${{ frozen: controller.backupRestoreResult.frozenOutboxCount }} frozen outbound actions · rollback at ${{ rollback: controller.backupRestoreResult.rollbackBackupDir }}`}
+            </p>
+          ) : null}
+        </div>
       </section>
 
       <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
