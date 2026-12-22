@@ -598,7 +598,7 @@ export interface BotConnectorAccountViewLike {
   readonly platform: BotConnectorPlatform;
   readonly externalAccountId: string;
   readonly displayName: string | null;
-  readonly status: "paired" | "revoked" | "error";
+  readonly status: "configured" | "paired" | "disconnected" | "revoked" | "error";
   readonly updatedAt: string;
 }
 
@@ -608,7 +608,7 @@ export interface BotConnectorAccountSummary {
   readonly platform: BotConnectorPlatform;
   readonly displayName: string;
   readonly externalAccountId: string;
-  readonly status: "paired" | "revoked" | "error";
+  readonly status: "configured" | "paired" | "disconnected" | "revoked" | "error";
   readonly updatedAt: string;
 }
 

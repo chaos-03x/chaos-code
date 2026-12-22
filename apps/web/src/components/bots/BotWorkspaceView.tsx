@@ -2074,9 +2074,16 @@ export function AutomationsPanel({
 function connectorStatusVariant(
   status: BotConnectorAccountView["status"],
 ): "success" | "secondary" | "error" {
-  if (status === "paired") return "success";
-  if (status === "revoked") return "secondary";
-  return "error";
+  switch (status) {
+    case "paired":
+      return "success";
+    case "configured":
+    case "disconnected":
+    case "revoked":
+      return "secondary";
+    case "error":
+      return "error";
+  }
 }
 
 export function ConnectorsPanel({
@@ -2201,7 +2208,7 @@ export function ConnectorsPanel({
               <Badge size="sm" variant={connectorStatusVariant(account.status)}>
                 {account.status}
               </Badge>
-              {account.status === "paired" ? (
+              {account.status === "paired" || account.status === "configured" ? (
                 <Button
                   type="button"
                   size="micro"

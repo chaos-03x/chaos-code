@@ -44,6 +44,7 @@ import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -696,11 +697,12 @@ it.effect("connects, lists and disconnects connector accounts", () =>
         allowedSenderIds: ["owner-1"],
       });
       assert.equal(account.accountId, "connector-account-1");
-      assert.equal(account.status, "paired");
+      assert.equal(account.status, "configured");
       decodeWire(WS_METHODS.botConnectorsConnect, { account });
 
       const accounts = yield* connectors.listAccounts({ botId: bot.botId, platform: "telegram" });
       assert.equal(accounts.length, 1);
+      assert.equal(accounts[0]?.status, "configured");
       decodeWire(WS_METHODS.botConnectorsList, { accounts });
 
       const disconnected = yield* connectors.disconnectAccount("connector-account-1");
@@ -805,6 +807,11 @@ it.effect("creates and verifies a backup and plans and applies a read-only impor
       if (database.dbPath === null || database.stateDir === null) {
         throw new Error("expected an enabled bot database");
       }
+      yield* bots.writeHomeFile({
+        botId: bot.botId,
+        path: "MEMORY.md",
+        content: "# Backup memory\n",
+      });
 
       const backupDir = path.join(stateDir, "backup-out");
       const manifest = yield* backup.createBackup({
@@ -1306,17 +1313,18 @@ it.effect("dispatches a wired automation into the chat's bound thread", () =>
       const { bot, homeChat } = yield* bots.createBotBlank({ name: "Wired Automation Bot" });
       const threadId = ThreadId.make("thread:automation-bound");
       yield* database.transaction(
-        Effect.flatMap(
-          SqlClient.SqlClient,
-          (sql) => sql`
-            INSERT INTO bot_session_bindings (
-              bot_id, session_id, created_at, environment_id, thread_id,
-              provider_instance_id, provider_session_id, epoch
-            ) VALUES (
-              ${bot.botId}, ${homeChat.chatId}, ${"2026-01-01T00:00:00.000Z"},
-              ${environmentId}, ${threadId}, ${"codex"}, ${"provider-session-1"}, 1
-            )
-          `,
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          BotMcpService.issueBotSessionBindingWithSql(sql, {
+            botId: bot.botId,
+            environmentId: String(environmentId),
+            threadId: String(threadId),
+            providerInstanceId: "codex",
+            providerSessionId: homeChat.chatId,
+            bindingId: `binding-${bot.botId}-automation`,
+            botEpoch: bot.activeEpoch,
+            roleKind: "conversation",
+            controlVersion: 0,
+          }),
         ),
       );
       yield* automations.saveAutomation({
@@ -1371,6 +1379,15 @@ it.effect("drains pending outbox actions and completes a committed coordinator s
         const { bot } = yield* bots.createBotBlank({ name: "Background Driver Bot" });
         yield* coordinator.registerCoordinator(bot.botId, "machine-other", { initialEpoch: 1 });
         const targetMachineId = String(environmentId);
+        const preflight = yield* coordinator.preflight(bot.botId, targetMachineId, {
+          connected: true,
+          modelAvailable: true,
+          repoMapped: true,
+          requiredTools: [],
+          availableTools: [],
+          authValid: true,
+        });
+        assert.isTrue(preflight.ok);
         const initiated = yield* coordinator.initiateSwitch(bot.botId, targetMachineId, {
           switchId: "switch-background-1",
           expectedEpoch: 1,
@@ -1461,6 +1478,192 @@ it.effect(
         };
         assert.equal(payload.messagePosition, 7);
         assert.equal(payload.sourceThreadId, "thread:handoff-source");
+      }),
+    ),
+);
+
+it.effect(
+  "stage 0 regression C08: connector connect over ws.ts decodes configured and conflicts on reuse",
+  () =>
+    withBotWsClient(stage0Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const first = yield* client[WS_METHODS.botCreate]({
+          name: "Connector Owner",
+          clientRequestId: "connector-owner",
+        });
+        const second = yield* client[WS_METHODS.botCreate]({
+          name: "Connector Other",
+          clientRequestId: "connector-other",
+        });
+
+        const connected = yield* client[WS_METHODS.botConnectorsConnect]({
+          botId: first.bot.botId,
+          platform: "telegram",
+          accountId: "connector-ws-account",
+          displayName: "Telegram Bot",
+          pairingCode: "pair-1",
+          allowedSenderIds: ["owner-1"],
+        });
+        assert.equal(connected.account.accountId, "connector-ws-account");
+        assert.equal(connected.account.status, "configured");
+        decodeWire(WS_METHODS.botConnectorsConnect, connected);
+
+        const conflict = yield* Effect.exit(
+          client[WS_METHODS.botConnectorsConnect]({
+            botId: second.bot.botId,
+            platform: "telegram",
+            accountId: "connector-ws-account",
+            displayName: "Telegram Bot",
+          }),
+        );
+        expectFailureTag(conflict, "BotConflictError");
+        if (Exit.isFailure(conflict)) {
+          const error = Option.getOrUndefined(Cause.findErrorOption(conflict.cause)) as
+            | { readonly _tag?: string; readonly code?: string }
+            | undefined;
+          assert.equal(error?.code, "connector_account_conflict");
+        }
+      }),
+    ),
+);
+
+const stage0Scopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] as const;
+
+it.effect("stage 0 regression C01: same create request replays the same bot and home", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const request = { name: "Ada", clientRequestId: "create-one" };
+      const first = yield* client[WS_METHODS.botCreate](request);
+      const second = yield* client[WS_METHODS.botCreate](request);
+      assert.equal(first.bot.botId, second.bot.botId);
+      assert.equal(first.homeChat.chatId, second.homeChat.chatId);
+      const { bots } = yield* client[WS_METHODS.botList]({});
+      assert.lengthOf(bots, 1);
+    }),
+  ),
+);
+
+it.effect("stage 0 regression C02: changed create payload with the same key conflicts", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const request = { name: "Ada", clientRequestId: "create-one" };
+      yield* client[WS_METHODS.botCreate](request);
+      const replay = yield* Effect.exit(
+        client[WS_METHODS.botCreate]({ ...request, name: "Grace" }),
+      );
+      const { bots } = yield* client[WS_METHODS.botList]({});
+      assert.deepEqual(
+        bots.map((bot) => bot.name),
+        ["Ada"],
+      );
+      expectFailureTag(replay, "BotConflictError");
+    }),
+  ),
+);
+
+it.effect("stage 0 regression C03: unverified switch target cannot pause the source", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const {
+        bot: { botId },
+      } = yield* client[WS_METHODS.botCreate]({
+        name: "Switch",
+        clientRequestId: "switch-create",
+      });
+      const input = { botId, targetEnvironmentId: EnvironmentId.make("unreachable-machine") };
+      const before = yield* client[WS_METHODS.botSwitchStatus]({ botId });
+      assert.equal(before?.status, "active");
+      assert.isFalse((yield* client[WS_METHODS.botSwitchPreflight](input)).ok);
+      const attempt = yield* Effect.exit(client[WS_METHODS.botSwitchInitiate](input));
+      const after = yield* client[WS_METHODS.botSwitchStatus]({ botId });
+      assert.equal(after?.status, "active");
+      assert.equal(after?.activeMachineId, before?.activeMachineId);
+      assert.equal(after?.activeEpoch, before?.activeEpoch);
+      expectFailureTag(attempt, "BotValidationError");
+    }),
+  ),
+);
+
+it.effect("stage 0 regression C04: deleting a bot releases its local work thread", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const {
+        bot: { botId },
+      } = yield* client[WS_METHODS.botCreate]({ name: "Delete", clientRequestId: "del-create" });
+      const source = { environmentId, threadId: ThreadId.make("thread:existing") };
+      yield* client[WS_METHODS.botHandoffThread]({
+        botId,
+        ...source,
+        goal: "Check",
+        clientRequestId: "del-handoff",
+      });
+      const before = yield* client[WS_METHODS.botThreadControlGet](source);
+      assert.equal(before.botId, botId);
+      const result = yield* client[WS_METHODS.botDelete]({ botId });
+      assert.isTrue(result.deleted);
+      const after = yield* client[WS_METHODS.botThreadControlGet](source);
+      assert.equal(after.state, "user_owned");
+      assert.isNull(after.botId);
+    }),
+  ),
+);
+
+it.effect("stage 0 regression C05: saved home file edit is present in the snapshot manifest", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const {
+        bot: { botId },
+      } = yield* client[WS_METHODS.botCreate]({ name: "Files", clientRequestId: "files-create" });
+      const path = "MEMORY.md";
+      const content = "Stored text";
+      yield* client[WS_METHODS.botHomeFileWrite]({
+        botId,
+        path,
+        content,
+        clientRequestId: "edit-1",
+      });
+      const read = yield* client[WS_METHODS.botHomeFileRead]({ botId, path });
+      assert.equal(read.content, content);
+      const home = yield* BotHomeSnapshot.BotHomeSnapshot;
+      const manifest = yield* home.exportSnapshotManifest(botId);
+      const file = manifest.files.find((entry) => entry.path === path);
+      assert.isDefined(file);
+      assert.equal(file?.bytes, new TextEncoder().encode(content).length);
+      assert.equal(file?.sha256, BotHomeSnapshot.sha256Hex(new TextEncoder().encode(content)));
+    }),
+  ),
+);
+
+it.effect.each([false, true] as const)(
+  "stage 0 regression C06/C07: scheduled ticks honor paused state",
+  (paused) =>
+    withBotWsClient(stage0Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const {
+          bot: { botId },
+        } = yield* client[WS_METHODS.botCreate]({
+          name: "Schedule",
+          clientRequestId: "schedule-create",
+        });
+        const automations = yield* BotAutomationService.BotAutomationService;
+        const automationId = "daily";
+        yield* automations.saveAutomation({
+          automationId,
+          botId,
+          name: "Daily",
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+          config: { wakeBot: false, dtstart: Date.parse("2026-12-31T00:00:00Z") },
+        });
+        if (paused) yield* client[WS_METHODS.botUpdate]({ botId, status: "paused" });
+        const due = Date.parse("2027-01-01T09:00:00Z");
+        yield* automations.tick(due);
+        yield* automations.tick(due + 1000);
+        const runs = yield* automations.listRuns(automationId);
+        const applied = runs.filter(
+          (run) => run.deliveryStatus === "noted" || run.status === "dispatched" || run.modelWoken,
+        );
+        assert.lengthOf(applied, paused ? 0 : 1);
       }),
     ),
 );

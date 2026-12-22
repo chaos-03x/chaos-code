@@ -1265,8 +1265,12 @@ function connectorStatusLabel(
   gt: ReturnType<typeof useGT>,
 ): string {
   switch (status) {
+    case "configured":
+      return gt`Configured`;
     case "paired":
       return gt`Paired`;
+    case "disconnected":
+      return gt`Disconnected`;
     case "revoked":
       return gt`Revoked`;
     case "error":

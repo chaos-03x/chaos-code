@@ -17,6 +17,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -209,7 +210,36 @@ export const toBotRpcError = (error: {
       });
     case "BotIdempotencyConflictError":
     case "BotHandoffIdempotencyConflictError":
-      return new BotConflictError({ message, code: "client_request_id_reused" });
+      return new BotConflictError({
+        message,
+        code: "client_request_id_reused",
+        ...(botId === undefined ? {} : { botId }),
+      });
+    case "BotHomeConflictUnresolvedError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "home_conflict_unresolved",
+      });
+    case "BotHomeVersionConflictError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "version_conflict",
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
+      });
+    case "BotHomeDigestMismatchError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "home_digest_mismatch",
+      });
+    case "BotHomeInvalidPathError":
+      return new BotValidationError({
+        message,
+        ...(typeof record.path === "string" ? { field: "path" } : {}),
+      });
     case "BotHandoffFlowError":
       return new BotConflictError({
         message,
@@ -554,6 +584,7 @@ const disabledThreadControlStore = (() => {
     listQueuedCommandGuards: fail,
     markQueuedCommandDispatched: fail,
     canStartQueuedRun: fail,
+    releaseAllForBot: fail,
   };
   return Layer.succeed(ThreadControlStore.ThreadControlStore, store);
 })();
@@ -848,6 +879,15 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
   let actionsCompleted = 0;
   let actionsRejected = 0;
 
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  yield* outbox.reclaimExpiredClaims(nowIso).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("Bot background driver could not reclaim expired outbox claims", {
+        cause,
+      }).pipe(Effect.as([] as ReadonlyArray<BotActionOutbox.BotOutboxAction>)),
+    ),
+  );
+
   const missingCoordinatorRows = yield* database
     .transaction(
       Effect.flatMap(
@@ -915,6 +955,17 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
     let digest = row.snapshot_digest;
     if (digest === null || !/^[0-9a-f]{64}$/.test(digest)) {
       const manifest = yield* homeSnapshot.exportSnapshotManifest(row.bot_id).pipe(
+        Effect.catchTags({
+          BotHomeConflictUnresolvedError: (error) =>
+            Effect.logWarning(
+              "Bot background driver skipped a switch with unresolved home conflicts",
+              {
+                botId: row.bot_id,
+                switchId: row.switch_id,
+                paths: error.paths,
+              },
+            ).pipe(Effect.as(null)),
+        }),
         Effect.catch((cause) =>
           Effect.logWarning("Bot background driver could not export the target snapshot", {
             botId: row.bot_id,
@@ -1011,7 +1062,9 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
         yield* rejectAction(action, `Chat ${chatId} has no bound T3 thread yet.`);
         return;
       }
-      yield* outbox.markDispatchedUnknown(action.actionId);
+      yield* outbox.markDispatchedUnknown(action.actionId, {
+        leaseId: action.leaseId ?? undefined,
+      });
       const sent = yield* sendBotThreadTurn(
         { threadManagement, threadControl },
         {
@@ -1067,7 +1120,9 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
       }
       threadId = bound.value.threadId;
     }
-    yield* outbox.markDispatchedUnknown(action.actionId);
+    yield* outbox.markDispatchedUnknown(action.actionId, {
+      leaseId: action.leaseId ?? undefined,
+    });
     const sent = yield* sendBotThreadTurn(
       { threadManagement, threadControl },
       {

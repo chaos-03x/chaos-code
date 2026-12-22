@@ -1,8 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -868,5 +871,101 @@ describe("local connector host service", () => {
       assert.isFalse(mock.isSubscribed());
       assert.strictEqual(mock.unsubscribeCount(), 1);
     }),
+  );
+
+  it.effect("rejects connecting an account id owned by another bot without overwriting it", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeTelegramMock();
+        const result = yield* withHostStore(
+          stateDir,
+          { telegramTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-owner-a");
+            yield* seedBot("bot-owner-b");
+            const service = yield* LocalConnectorHostService;
+            const original = yield* service.connectAccount({
+              accountId: "collision-account",
+              botId: "bot-owner-a",
+              platform: "telegram",
+              externalAccountId: "tg-owner-a",
+            });
+            const conflict = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "collision-account",
+                botId: "bot-owner-b",
+                platform: "telegram",
+                externalAccountId: "tg-owner-b",
+              }),
+            );
+            const after = yield* service.getAccount("collision-account");
+            return { original, conflict, after };
+          }),
+        );
+        assert.strictEqual(result.original.botId, "bot-owner-a");
+        assert.isTrue(Exit.isFailure(result.conflict));
+        if (Exit.isFailure(result.conflict)) {
+          const error = Option.getOrUndefined(Cause.findErrorOption(result.conflict.cause)) as
+            | { readonly _tag?: string; readonly detail?: string }
+            | undefined;
+          assert.strictEqual(error?._tag, "LocalConnectorHostError");
+          assert.include((error?.detail ?? "").toLowerCase(), "conflict");
+        }
+        assert.strictEqual(result.after?.botId, "bot-owner-a");
+        assert.strictEqual(result.after?.externalAccountId, "tg-owner-a");
+      }),
+    ),
+  );
+
+  it.effect("stores configured status when no live platform transport is bound", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-configured");
+            const service = yield* LocalConnectorHostService;
+            const account = yield* service.connectAccount({
+              accountId: "configured-account",
+              botId: "bot-configured",
+              platform: "telegram",
+              externalAccountId: "tg-configured",
+            });
+            return { account };
+          }),
+        );
+        assert.strictEqual(result.account.status, "configured");
+      }),
+    ),
+  );
+
+  it.effect("reports botWorkCreated false when no work dispatcher is bound", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeTelegramMock();
+        mock.setUpdates([telegramDmUpdate]);
+        const result = yield* withHostStore(
+          stateDir,
+          { telegramTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-no-dispatch");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-no-dispatch-account",
+              botId: "bot-no-dispatch",
+              platform: "telegram",
+              externalAccountId: "tg-bot-no-dispatch",
+              ownerExternalId: "777",
+            });
+            const poll = yield* service.pollTelegramOnce("tg-no-dispatch-account");
+            const accepted = requireAccepted(poll.events[0]!);
+            return { accepted, poll };
+          }),
+        );
+        assert.strictEqual(result.accepted.botWorkCreated, false);
+        assert.strictEqual(result.poll.events[0]?.botWorkCreated, false);
+      }),
+    ),
   );
 });

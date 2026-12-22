@@ -61,7 +61,7 @@ export class LocalConnectorHostError extends Schema.TaggedError<LocalConnectorHo
 
 const isLocalConnectorHostError = Schema.is(LocalConnectorHostError);
 
-export type ConnectorAccountStatus = "paired" | "revoked" | "error";
+export type ConnectorAccountStatus = "paired" | "revoked" | "error" | "configured" | "disconnected";
 
 export interface ConnectorAccountRecord {
   readonly accountId: string;
@@ -246,7 +246,15 @@ const asPlatform = (value: string): ConnectorPlatform => {
 };
 
 const asAccountStatus = (value: string): ConnectorAccountStatus => {
-  if (value === "paired" || value === "revoked" || value === "error") return value;
+  if (
+    value === "paired" ||
+    value === "revoked" ||
+    value === "error" ||
+    value === "configured" ||
+    value === "disconnected"
+  ) {
+    return value;
+  }
   throw new Error(`Unknown connector account status: ${value}`);
 };
 
@@ -346,6 +354,20 @@ const rejectedResult = (
   reason,
   botWorkCreated: false,
 });
+
+const acceptedResult = (
+  eventKey: string,
+  message: ConnectorExternalMessage,
+  route: ConnectorReplyRoute,
+  botWorkCreated: boolean,
+): ConnectorIngestResult =>
+  ({
+    disposition: "accepted",
+    eventKey,
+    message,
+    route,
+    botWorkCreated,
+  }) as unknown as ConnectorIngestResult;
 
 const currentNow = Effect.fn("LocalConnectorHostService.now")(function* () {
   return DateTime.formatIso(yield* DateTime.now);
@@ -527,13 +549,7 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
       ${stringifyJson(message)}, ${stringifyJson(route)}, ${event.receivedAt}, ${nowIso}
     )
   `;
-    return {
-      disposition: "accepted",
-      eventKey,
-      message,
-      route,
-      botWorkCreated: true,
-    } satisfies ConnectorIngestResult;
+    return acceptedResult(eventKey, message, route, false);
   },
 );
 
@@ -605,6 +621,13 @@ export interface LocalConnectorHostOptions {
     | LarkConnectorTransport
     | ((account: ConnectorAccountRecord) => LarkConnectorTransport | undefined)
     | undefined;
+  readonly dispatchInboundEvent?:
+    | ((input: {
+        readonly account: ConnectorAccountRecord;
+        readonly message: ConnectorExternalMessage;
+        readonly route: ConnectorReplyRoute;
+      }) => Effect.Effect<boolean, LocalConnectorHostError>)
+    | undefined;
   readonly sendTimeoutMs?: number | undefined;
 }
 
@@ -639,12 +662,35 @@ const makeService = (
         }
         if (input.botUsername !== undefined) mergedConfig.botUsername = input.botUsername;
         if (input.botOpenId !== undefined) mergedConfig.botOpenId = input.botOpenId;
+        const provisionalAccount: ConnectorAccountRecord = {
+          accountId: input.accountId ?? "",
+          botId: input.botId,
+          platform: input.platform,
+          externalAccountId: input.externalAccountId,
+          displayName: input.displayName ?? null,
+          status: "configured",
+          config: mergedConfig,
+          createdAt: "",
+          updatedAt: "",
+          revokedAt: null,
+        };
+        const hasLiveTransport =
+          input.platform === "telegram"
+            ? pickTelegramTransport(options, provisionalAccount) !== undefined
+            : pickLarkTransport(options, provisionalAccount) !== undefined;
+        const nextStatus: ConnectorAccountStatus = hasLiveTransport ? "paired" : "configured";
 
         const byIdRows =
           input.accountId === undefined
             ? []
             : yield* sql<AccountRow>`SELECT * FROM connector_accounts WHERE account_id = ${input.accountId} LIMIT 1`;
         let existing = byIdRows[0];
+        if (existing !== undefined && existing.bot_id !== input.botId) {
+          return yield* new LocalConnectorHostError({
+            operation: "connectAccount",
+            detail: `Account id ${existing.account_id} conflicts: it already belongs to bot ${existing.bot_id}.`,
+          });
+        }
         if (existing === undefined) {
           const byUnique = yield* sql<AccountRow>`
             SELECT * FROM connector_accounts
@@ -672,7 +718,7 @@ const makeService = (
                 platform = ${input.platform},
                 external_account_id = ${input.externalAccountId},
                 display_name = ${input.displayName ?? null},
-                status = 'paired',
+                status = ${nextStatus},
                 config_json = ${stringifyJson(mergedConfig)},
                 updated_at = ${nowIso},
                 revoked_at = NULL
@@ -695,7 +741,7 @@ const makeService = (
             config_json, created_at, updated_at, revoked_at
           ) VALUES (
             ${accountId}, ${input.botId}, ${input.platform}, ${input.externalAccountId},
-            ${input.displayName ?? null}, 'paired', ${stringifyJson(mergedConfig)},
+            ${input.displayName ?? null}, ${nextStatus}, ${stringifyJson(mergedConfig)},
             ${nowIso}, ${nowIso}, NULL
           )
           RETURNING *
@@ -770,6 +816,32 @@ const makeService = (
         return yield* loadAccount(sql, accountId);
       }),
     );
+
+  const dispatchAccepted = Effect.fn("LocalConnectorHostService.dispatchAccepted")(function* (
+    account: ConnectorAccountRecord,
+    result: ConnectorIngestResult,
+  ) {
+    if (result.disposition !== "accepted") return result;
+    const dispatcher = options.dispatchInboundEvent;
+    if (dispatcher === undefined) return result;
+    const outcome = yield* Effect.exit(
+      dispatcher({
+        account,
+        message: result.message,
+        route: result.route,
+      }),
+    );
+    if (Exit.isFailure(outcome)) {
+      yield* Effect.logWarning("Connector inbound event dispatch failed", {
+        accountId: account.accountId,
+        eventKey: result.eventKey,
+        cause: outcome.cause,
+      });
+      return result;
+    }
+    if (outcome.value !== true) return result;
+    return acceptedResult(result.eventKey, result.message, result.route, true);
+  });
 
   const pollTelegramOnce: LocalConnectorHostShape["pollTelegramOnce"] = Effect.fn(
     "LocalConnectorHostService.pollTelegramOnce",
@@ -851,7 +923,7 @@ const makeService = (
           );
         }),
       );
-      events.push(result);
+      events.push(yield* dispatchAccepted(account, result));
     }
     let lastUpdateId = cursor;
     const maxUpdateId = pollResult.lastUpdateId;
@@ -914,7 +986,7 @@ const makeService = (
     }
     const event = normalized.event;
     const pairingCodeMatched = normalized.pairingCodeMatched;
-    return yield* runTransaction(
+    const ingested = yield* runTransaction(
       database,
       "handleLarkEvent.ingest",
       Effect.gen(function* () {
@@ -936,6 +1008,7 @@ const makeService = (
         );
       }),
     );
+    return yield* dispatchAccepted(account, ingested);
   });
 
   const sendReply: LocalConnectorHostShape["sendReply"] = Effect.fn(

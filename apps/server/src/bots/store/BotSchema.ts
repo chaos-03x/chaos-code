@@ -405,6 +405,7 @@ const CORE_V2_RUNTIME_SCHEMA = [
     bot_id TEXT NOT NULL,
     bot_epoch INTEGER NOT NULL,
     control_version INTEGER,
+    binding_id TEXT,
     status TEXT NOT NULL CHECK (
       status IN (
         'pending',
@@ -445,8 +446,21 @@ const CORE_V2_RUNTIME_SCHEMA = [
     status TEXT NOT NULL CHECK (status IN ('initiated', 'committed', 'ready', 'failed')),
     in_flight_json TEXT NOT NULL,
     snapshot_digest TEXT,
+    preflight_verified_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_switch_preflights (
+    bot_id TEXT NOT NULL,
+    source_epoch INTEGER NOT NULL,
+    target_machine_id TEXT NOT NULL,
+    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    verified_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    reasons_json TEXT NOT NULL,
+    checks_json TEXT NOT NULL,
+    snapshot_digest TEXT,
+    PRIMARY KEY (bot_id, source_epoch, target_machine_id)
   )`,
   `CREATE TABLE IF NOT EXISTS bot_approvals (
     approval_id TEXT PRIMARY KEY,
@@ -536,6 +550,12 @@ const CORE_V2_RUNTIME_SCHEMA = [
     ON bot_workers (item_id, created_at, worker_id)`,
   `CREATE INDEX IF NOT EXISTS bot_workers_thread_idx
     ON bot_workers (worker_environment_id, worker_thread_id)`,
+  `CREATE TABLE IF NOT EXISTS bot_automation_bot_pauses (
+    bot_id TEXT PRIMARY KEY,
+    resumed_at TEXT NOT NULL,
+    paused_at TEXT,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS bot_automation_runs (
     run_id TEXT PRIMARY KEY,
     automation_id TEXT NOT NULL,
@@ -1062,6 +1082,7 @@ export const BOT_SCHEMA_MIGRATIONS_V3: BotPersistence.BotMigration = {
 
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "operation_id", "TEXT");
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "step_key", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "binding_id", "TEXT");
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "lease_id", "TEXT");
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "lease_expires_at", "TEXT");
     yield* addColumnIfMissing(
@@ -1074,6 +1095,16 @@ export const BOT_SCHEMA_MIGRATIONS_V3: BotPersistence.BotMigration = {
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "run_id", "TEXT");
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "receipt_json", "TEXT");
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "source_lifecycle_version", "INTEGER");
+    yield* addColumnIfMissing(sql, "bot_switch_log", "preflight_verified_at", "TEXT");
+    yield* sql`
+      CREATE TRIGGER IF NOT EXISTS bot_automation_bot_resume_trigger
+      AFTER UPDATE OF status ON bots
+      WHEN OLD.status <> 'active' AND NEW.status = 'active'
+      BEGIN
+        INSERT OR REPLACE INTO bot_automation_bot_pauses (bot_id, resumed_at, paused_at, updated_at)
+        VALUES (NEW.bot_id, NEW.updated_at, OLD.paused_at, NEW.updated_at);
+      END
+    `;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS bot_requests (

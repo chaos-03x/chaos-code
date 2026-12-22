@@ -3419,6 +3419,8 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationReadScope],
           BotRuntimeLayer.asBotRpc(effect),
         );
+      const botCallerNamespace =
+        currentSession.subject.trim().length > 0 ? `ws:${currentSession.subject.trim()}` : "ws";
       const botWrite = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, BotRpcError | BotRuntimeError | EnvironmentAuthorizationError, R> =>
@@ -3497,6 +3499,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 input.templateId === undefined
                   ? yield* bots.createBotBlank({
                       name: input.name ?? "New bot",
+                      callerNamespace: botCallerNamespace,
                       ...(input.clientRequestId === undefined
                         ? {}
                         : { clientRequestId: input.clientRequestId }),
@@ -3512,6 +3515,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     })
                   : yield* bots.createBotFromTemplate({
                       templateId: input.templateId,
+                      callerNamespace: botCallerNamespace,
                       ...(input.name === undefined ? {} : { name: input.name }),
                       ...(input.clientRequestId === undefined
                         ? {}
@@ -3560,6 +3564,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 sourceBotId: input.sourceBotId,
                 name: input.name,
                 includeMemory: input.includeMemory,
+                callerNamespace: botCallerNamespace,
                 ...(input.clientRequestId === undefined
                   ? {}
                   : { clientRequestId: input.clientRequestId }),

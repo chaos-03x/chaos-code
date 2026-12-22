@@ -3383,7 +3383,13 @@ const BotAutomationRunView = Schema.Struct({
   finishedAt: Schema.NullOr(IsoDateTime),
 });
 
-const BotConnectorAccountStatusView = Schema.Literals(["paired", "revoked", "error"]);
+const BotConnectorAccountStatusView = Schema.Literals([
+  "configured",
+  "paired",
+  "disconnected",
+  "revoked",
+  "error",
+]);
 
 const BotConnectorAccountView = Schema.Struct({
   accountId: TrimmedNonEmptyString,

@@ -10,6 +10,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { isKnownTimeZone } from "../automations/scheduleParsing.ts";
+import { releaseAllForBotWithSql } from "../control/ThreadControlStore.ts";
+import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 
 export const BOT_STATUSES = ["active", "paused", "archived"] as const;
@@ -187,6 +189,11 @@ export interface BotRecord {
 
 export interface CreateBotInput {
   readonly clientRequestId?: string | undefined;
+  readonly callerNamespace?: string | undefined;
+  readonly operation?: string | undefined;
+  readonly payloadDigest?: string | undefined;
+  /** BotService completes `bot_requests` after initial files and schedules commit in the same transaction. */
+  readonly deferRequestCompletion?: boolean | undefined;
   readonly botId?: string | undefined;
   readonly name: string;
   readonly templateId?: string | null | undefined;
@@ -194,6 +201,31 @@ export interface CreateBotInput {
   readonly defaultMachine?: string | null | undefined;
   readonly activeEpoch?: number | undefined;
   readonly mascot?: string | null | undefined;
+}
+
+export interface BotRequestRecord {
+  readonly callerNamespace: string;
+  readonly operation: string;
+  readonly clientRequestId: string;
+  readonly payloadDigest: string;
+  readonly status: "in_progress" | "completed" | "failed";
+  readonly resultKind: string | null;
+  readonly resultId: string | null;
+  readonly resultJson: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface GetBotRequestInput {
+  readonly callerNamespace: string;
+  readonly operation: string;
+  readonly clientRequestId: string;
+}
+
+export interface CompleteBotRequestInput extends GetBotRequestInput {
+  readonly payloadDigest: string;
+  readonly botId: string;
+  readonly homeChatId: string;
 }
 
 export interface UpdateBotPatch {
@@ -492,6 +524,16 @@ export class BotRepository extends Context.Service<
   BotRepository,
   {
     readonly createBot: (input: CreateBotInput) => Effect.Effect<BotRecord, BotRepositoryError>;
+    readonly transaction: <A, E, R>(
+      operation: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | BotRepositoryError, R>;
+    readonly getBotRequest: (
+      input: GetBotRequestInput,
+    ) => Effect.Effect<BotRequestRecord | null, BotRepositoryError>;
+    readonly completeBotRequest: (
+      input: CompleteBotRequestInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
     readonly getBot: (botId: string) => Effect.Effect<BotRecord, BotRepositoryError>;
     readonly listBots: () => Effect.Effect<ReadonlyArray<BotRecord>, BotRepositoryError>;
     readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotRecord, BotRepositoryError>;
@@ -640,6 +682,19 @@ const toAutomationStatus = (value: string): AutomationStatus =>
 const isItemTerminal = (status: ItemStatus): boolean => status === "done" || status === "canceled";
 const isWaitTerminal = (status: WaitStatus): boolean => status !== "active";
 
+interface BotRequestRow {
+  readonly caller_namespace: string;
+  readonly operation: string;
+  readonly client_request_id: string;
+  readonly payload_digest: string;
+  readonly status: string;
+  readonly result_kind: string | null;
+  readonly result_id: string | null;
+  readonly result_json: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 interface BotRow {
   readonly bot_id: string;
   readonly name: string;
@@ -654,6 +709,7 @@ interface BotRow {
   readonly default_machine: string | null;
   readonly project_bindings_json: string;
   readonly mascot: string | null;
+  readonly lifecycle_version?: number | null;
 }
 
 interface ChatRow {
@@ -901,6 +957,37 @@ const toCustomTemplateRecord = (row: CustomTemplateRow): CustomTemplateRecord =>
   updatedAt: row.updated_at,
 });
 
+const toBotRequestRecord = (row: BotRequestRow): BotRequestRecord => ({
+  callerNamespace: row.caller_namespace,
+  operation: row.operation,
+  clientRequestId: row.client_request_id,
+  payloadDigest: row.payload_digest,
+  status: row.status === "completed" || row.status === "failed" ? row.status : "in_progress",
+  resultKind: row.result_kind,
+  resultId: row.result_id,
+  resultJson: row.result_json,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const parseBotRequestResult = (row: BotRequestRow): Record<string, unknown> | null => {
+  if (row.result_json === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.result_json);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const botRequestResultBotId = (row: BotRequestRow): string | null => {
+  if (row.result_id !== null && row.result_id.length > 0) return row.result_id;
+  const parsed = parseBotRequestResult(row);
+  return typeof parsed?.botId === "string" && parsed.botId.length > 0 ? parsed.botId : null;
+};
+
 // Row loaders run inside the calling method's transaction span.
 const requireBotRow = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, botId: string) {
   const rows = yield* sql<BotRow>`
@@ -971,6 +1058,10 @@ const normalizeProjectBindings = Effect.fn("BotRepository.normalizeProjectBindin
   return normalized;
 });
 
+const isBotRepositoryStorageError = Schema.is(BotRepositoryStorageError);
+const isBotRepositoryError = (cause: unknown): cause is BotRepositoryError =>
+  isBotRepositoryDomainError(cause) || isBotRepositoryStorageError(cause);
+
 const runTransaction = Effect.fn("BotRepository.transaction")(function* <A, E>(
   database: BotPersistence.BotDatabase["Service"],
   operation: string,
@@ -980,15 +1071,121 @@ const runTransaction = Effect.fn("BotRepository.transaction")(function* <A, E>(
     .transaction(effect)
     .pipe(
       Effect.mapError((cause) =>
-        isBotRepositoryDomainError(cause)
-          ? cause
-          : new BotRepositoryStorageError({ operation, cause }),
+        isBotRepositoryError(cause) ? cause : new BotRepositoryStorageError({ operation, cause }),
       ),
     );
 });
 
+const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ${table} LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
+const appendBotChangeWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  change: {
+    readonly resourceKind: string;
+    readonly resourceId: string;
+    readonly botId: string;
+    readonly version: number;
+    readonly deleted: boolean;
+  },
+) {
+  if (!(yield* tableExistsWithSql(sql, "bot_changes"))) return;
+  const createdAt = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    INSERT INTO bot_changes (
+      resource_kind, resource_id, bot_id, version, deleted, created_at
+    ) VALUES (
+      ${change.resourceKind},
+      ${change.resourceId},
+      ${change.botId},
+      ${change.version},
+      ${change.deleted ? 1 : 0},
+      ${createdAt}
+    )
+  `;
+});
+
 const make = Effect.gen(function* () {
   const database = yield* BotPersistence.BotDatabase;
+
+  const transaction: BotRepository["Service"]["transaction"] = (operation, effect) =>
+    database
+      .transaction(effect)
+      .pipe(
+        Effect.mapError((cause) =>
+          isBotRepositoryError(cause) ? cause : new BotRepositoryStorageError({ operation, cause }),
+        ),
+      );
+
+  const getBotRequest: BotRepository["Service"]["getBotRequest"] = (input) =>
+    runTransaction(
+      database,
+      "getBotRequest",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotRequestRow>`
+          SELECT
+            caller_namespace, operation, client_request_id, payload_digest, status,
+            result_kind, result_id, result_json, created_at, updated_at
+          FROM bot_requests
+          WHERE caller_namespace = ${input.callerNamespace}
+            AND operation = ${input.operation}
+            AND client_request_id = ${input.clientRequestId}
+          LIMIT 1
+        `;
+        const row = rows[0];
+        return row === undefined ? null : toBotRequestRecord(row);
+      }),
+    );
+
+  const completeBotRequest: BotRepository["Service"]["completeBotRequest"] = (input) =>
+    runTransaction(
+      database,
+      "completeBotRequest",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const resultJson = serializeJson({ botId: input.botId, homeChatId: input.homeChatId });
+        if (resultJson === null) {
+          return yield* new BotValidationError({
+            field: "completeBotRequest",
+            reason: "result must be JSON-serializable",
+          });
+        }
+        const updated = yield* sql<{ readonly client_request_id: string }>`
+          UPDATE bot_requests
+          SET
+            status = 'completed',
+            result_kind = 'bot',
+            result_id = ${input.botId},
+            result_json = ${resultJson},
+            updated_at = ${nowIso}
+          WHERE caller_namespace = ${input.callerNamespace}
+            AND operation = ${input.operation}
+            AND client_request_id = ${input.clientRequestId}
+            AND payload_digest = ${input.payloadDigest}
+            AND status = 'in_progress'
+          RETURNING client_request_id
+        `;
+        if (updated.length === 0) {
+          return yield* new BotRepositoryStorageError({
+            operation: "completeBotRequest",
+            cause: new Error(
+              `No in-progress bot request ${input.clientRequestId} was reserved for this payload.`,
+            ),
+          });
+        }
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "bot",
+          resourceId: input.botId,
+          botId: input.botId,
+          version: 1,
+          deleted: false,
+        });
+      }),
+    );
 
   const createBot: BotRepository["Service"]["createBot"] = (input) =>
     runTransaction(
@@ -1031,21 +1228,92 @@ const make = Effect.gen(function* () {
             reason: "request must be JSON-serializable",
           });
         }
+        const callerNamespace = optionalTrimmed(input.callerNamespace) ?? "repository";
+        const operation = optionalTrimmed(input.operation) ?? "bots.create";
+        const payloadDigest =
+          optionalTrimmed(input.payloadDigest) ??
+          computeCanonicalPayloadDigest({
+            operation,
+            name,
+            templateId,
+            mascot,
+            defaultMachine,
+            activeEpoch,
+            projectBindings,
+            botId: explicitBotId,
+          });
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
 
         if (clientRequestId !== null) {
-          const existingRows = yield* sql<BotRow>`
-            SELECT *
-            FROM bots
-            WHERE client_request_id = ${clientRequestId}
+          const existingRows = yield* sql<BotRequestRow>`
+            SELECT
+              caller_namespace, operation, client_request_id, payload_digest, status,
+              result_kind, result_id, result_json, created_at, updated_at
+            FROM bot_requests
+            WHERE caller_namespace = ${callerNamespace}
+              AND operation = ${operation}
+              AND client_request_id = ${clientRequestId}
             LIMIT 1
           `;
           const existing = existingRows[0];
           if (existing !== undefined) {
-            if (existing.create_request_json === requestJson) return toBotRecord(existing);
-            return yield* new BotIdempotencyConflictError({
+            if (existing.payload_digest !== payloadDigest) {
+              return yield* new BotIdempotencyConflictError({
+                entity: "bot",
+                clientRequestId,
+                existingId: botRequestResultBotId(existing) ?? existing.result_json ?? "",
+              });
+            }
+            if (existing.status === "completed") {
+              const existingBotId = botRequestResultBotId(existing);
+              if (existingBotId === null) {
+                return yield* new BotRepositoryStorageError({
+                  operation: "createBot",
+                  cause: new Error(`Completed bot request ${clientRequestId} has no botId.`),
+                });
+              }
+              return toBotRecord(yield* requireBotRow(sql, existingBotId));
+            }
+            return yield* new BotConflictError({
               entity: "bot",
-              clientRequestId,
-              existingId: existing.bot_id,
+              id: existing.client_request_id,
+              reason: "create request is already in progress",
+            });
+          }
+          const reserved = yield* sql<{ readonly client_request_id: string }>`
+            INSERT INTO bot_requests (
+              caller_namespace, operation, client_request_id, payload_digest, status,
+              created_at, updated_at
+            ) VALUES (
+              ${callerNamespace}, ${operation}, ${clientRequestId}, ${payloadDigest},
+              'in_progress', ${nowIso}, ${nowIso}
+            )
+            ON CONFLICT (caller_namespace, operation, client_request_id) DO NOTHING
+            RETURNING client_request_id
+          `;
+          if (reserved.length === 0) {
+            const racedRows = yield* sql<BotRequestRow>`
+              SELECT
+                caller_namespace, operation, client_request_id, payload_digest, status,
+                result_kind, result_id, result_json, created_at, updated_at
+              FROM bot_requests
+              WHERE caller_namespace = ${callerNamespace}
+                AND operation = ${operation}
+                AND client_request_id = ${clientRequestId}
+              LIMIT 1
+            `;
+            const raced = racedRows[0];
+            if (raced !== undefined && raced.payload_digest !== payloadDigest) {
+              return yield* new BotIdempotencyConflictError({
+                entity: "bot",
+                clientRequestId,
+                existingId: botRequestResultBotId(raced) ?? raced.result_json ?? "",
+              });
+            }
+            return yield* new BotConflictError({
+              entity: "bot",
+              id: clientRequestId,
+              reason: "create request was reserved concurrently",
             });
           }
         }
@@ -1064,8 +1332,11 @@ const make = Effect.gen(function* () {
           }
         }
 
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
         const projectBindingsJson = serializeJson(projectBindings) ?? "[]";
+        // The legacy unique index on `bots.client_request_id` is not namespace scoped, so only
+        // the repository's legacy default namespace keeps populating it; `bot_requests` is the
+        // authoritative dedupe ledger for every caller namespace.
+        const storedClientRequestId = callerNamespace === "repository" ? clientRequestId : null;
         yield* sql`
           INSERT INTO bots (
             bot_id,
@@ -1087,8 +1358,8 @@ const make = Effect.gen(function* () {
             ${nowIso},
             ${nowIso},
             ${activeEpoch},
-            ${clientRequestId},
-            ${clientRequestId === null ? null : requestJson},
+            ${storedClientRequestId},
+            ${storedClientRequestId === null ? null : requestJson},
             ${templateId},
             'active',
             NULL,
@@ -1099,6 +1370,7 @@ const make = Effect.gen(function* () {
         `;
         const row = yield* requireBotRow(sql, botId);
 
+        const homeChatId = newId("chat");
         yield* sql`
           INSERT INTO chats (
             chat_id,
@@ -1114,7 +1386,7 @@ const make = Effect.gen(function* () {
             archived_at,
             closed_at
           ) VALUES (
-            ${newId("chat")},
+            ${homeChatId},
             ${botId},
             'home',
             'Home',
@@ -1128,6 +1400,38 @@ const make = Effect.gen(function* () {
             NULL
           )
         `;
+        if (clientRequestId !== null && input.deferRequestCompletion !== true) {
+          const resultJson = serializeJson({ botId, homeChatId });
+          if (resultJson === null) {
+            return yield* new BotRepositoryStorageError({
+              operation: "createBot",
+              cause: new Error("bot request result must be JSON-serializable"),
+            });
+          }
+          yield* sql`
+            UPDATE bot_requests
+            SET
+              status = 'completed',
+              result_kind = 'bot',
+              result_id = ${botId},
+              result_json = ${resultJson},
+              updated_at = ${nowIso}
+            WHERE caller_namespace = ${callerNamespace}
+              AND operation = ${operation}
+              AND client_request_id = ${clientRequestId}
+              AND payload_digest = ${payloadDigest}
+              AND status = 'in_progress'
+          `;
+        }
+        if (input.deferRequestCompletion !== true) {
+          yield* appendBotChangeWithSql(sql, {
+            resourceKind: "bot",
+            resourceId: botId,
+            botId,
+            version: Number(row.lifecycle_version ?? 1),
+            deleted: false,
+          });
+        }
         return toBotRecord(row);
       }),
     );
@@ -1215,6 +1519,13 @@ const make = Effect.gen(function* () {
         if (row === undefined) {
           return yield* new BotNotFoundError({ entity: "bot", id: input.botId });
         }
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "bot",
+          resourceId: input.botId,
+          botId: input.botId,
+          version: Number(row.lifecycle_version ?? current.lifecycle_version ?? 1),
+          deleted: false,
+        });
         return toBotRecord(row);
       }),
     );
@@ -1238,6 +1549,13 @@ const make = Effect.gen(function* () {
         if (row === undefined) {
           return yield* new BotNotFoundError({ entity: "bot", id: botId });
         }
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "bot",
+          resourceId: botId,
+          botId,
+          version: Number(row.lifecycle_version ?? current.lifecycle_version ?? 1),
+          deleted: false,
+        });
         return toBotRecord(row);
       }),
     );
@@ -1248,10 +1566,48 @@ const make = Effect.gen(function* () {
       "deleteBot",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const existingRows = yield* sql<BotRow>`
+          SELECT * FROM bots WHERE bot_id = ${botId} LIMIT 1
+        `;
+        const existing = existingRows[0];
+        if (existing === undefined) return false;
+        yield* releaseAllForBotWithSql(sql, botId);
+        if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+          yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_switch_log")) {
+          yield* sql`DELETE FROM bot_switch_log WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_switch_preflights")) {
+          yield* sql`DELETE FROM bot_switch_preflights WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_inflight_actions")) {
+          yield* sql`DELETE FROM bot_inflight_actions WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_dispatches")) {
+          yield* sql`DELETE FROM bot_dispatches WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_home_snapshot_state")) {
+          yield* sql`DELETE FROM bot_home_snapshot_state WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_home_snapshot_files")) {
+          yield* sql`DELETE FROM bot_home_snapshot_files WHERE bot_id = ${botId}`;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_home_conflicts")) {
+          yield* sql`DELETE FROM bot_home_conflicts WHERE bot_id = ${botId}`;
+        }
         const deleted = yield* sql<{ readonly bot_id: string }>`
           DELETE FROM bots WHERE bot_id = ${botId} RETURNING bot_id
         `;
-        return deleted.length > 0;
+        if (deleted.length === 0) return false;
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "bot",
+          resourceId: botId,
+          botId,
+          version: Number(existing.lifecycle_version ?? 1),
+          deleted: true,
+        });
+        return true;
       }),
     );
 
@@ -1668,6 +2024,13 @@ const make = Effect.gen(function* () {
             updated_at = excluded.updated_at,
             revision = excluded.revision
         `;
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "home_file",
+          resourceId: `${input.botId}:${input.path}`,
+          botId: input.botId,
+          version: revision,
+          deleted: false,
+        });
         return {
           botId: input.botId,
           path: input.path,
@@ -1840,6 +2203,13 @@ const make = Effect.gen(function* () {
             updated_at = excluded.updated_at,
             revision = excluded.revision
         `;
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "home_file",
+          resourceId: `${input.botId}:${target.path}`,
+          botId: input.botId,
+          version: revision,
+          deleted: false,
+        });
         return {
           botId: input.botId,
           path: target.path,
@@ -2709,6 +3079,9 @@ const make = Effect.gen(function* () {
 
   return BotRepository.of({
     createBot,
+    transaction,
+    getBotRequest,
+    completeBotRequest,
     getBot,
     listBots,
     updateBot,

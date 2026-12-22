@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
@@ -31,11 +32,14 @@ import {
   type ClosedSideChatHandoverResult,
   type ClosedSideChatReason,
 } from "../domain/mailRouting.ts";
+import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
 export interface CreateBotBlankInput {
   readonly name: string;
   readonly clientRequestId?: string | undefined;
+  readonly callerNamespace?: string | undefined;
   readonly botId?: string | undefined;
   readonly projectBindings?: ReadonlyArray<BotRepository.BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
@@ -58,6 +62,7 @@ export interface CreateBotFromTemplateInput {
   readonly templateId: string;
   readonly name?: string | undefined;
   readonly clientRequestId?: string | undefined;
+  readonly callerNamespace?: string | undefined;
   readonly botId?: string | undefined;
   readonly projectBindings?: ReadonlyArray<BotRepository.BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
@@ -92,6 +97,7 @@ export interface CreateBotFromCustomTemplateInput {
   readonly templateId: string;
   readonly name?: string | undefined;
   readonly clientRequestId?: string | undefined;
+  readonly callerNamespace?: string | undefined;
   readonly botId?: string | undefined;
   readonly projectBindings?: ReadonlyArray<BotRepository.BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
@@ -105,6 +111,7 @@ export interface CopyBotInput {
   readonly name: string;
   readonly includeMemory: boolean;
   readonly clientRequestId?: string | undefined;
+  readonly callerNamespace?: string | undefined;
   readonly botId?: string | undefined;
   readonly projectBindings?: ReadonlyArray<BotRepository.BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
@@ -154,27 +161,50 @@ interface ResolvedCustomTemplate {
 const DEFAULT_TIME_ZONE = "UTC";
 const BOT_SOUL_PATH = "SOUL.md";
 const BOT_MEMORY_PATH = "MEMORY.md";
+const BOT_CREATE_OPERATION = "bots.create";
+
+interface CreationIdentity {
+  readonly callerNamespace: string;
+  readonly operation: string;
+  readonly clientRequestId: string | undefined;
+  readonly digest: string;
+}
 
 const normalizeTimeZone = (timeZone: string | undefined): string => {
   const trimmed = timeZone?.trim();
   return trimmed === undefined || trimmed.length === 0 ? DEFAULT_TIME_ZONE : trimmed;
 };
 
+const trimOrNull = (value: string | null | undefined): string | null => {
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+};
+
+const normalizeProjectBindings = (
+  bindings: ReadonlyArray<BotRepository.BotProjectBinding> | undefined,
+): ReadonlyArray<BotRepository.BotProjectBinding> =>
+  (bindings ?? []).map((binding) => ({
+    projectId: binding.projectId.trim(),
+    workspaceRoot: trimOrNull(binding.workspaceRoot),
+    isPrimary: binding.isPrimary ?? false,
+  }));
+
+const createIdentity = (
+  callerNamespace: string | undefined,
+  clientRequestId: string | undefined,
+  payload: unknown,
+): CreationIdentity => ({
+  callerNamespace: trimOrNull(callerNamespace) ?? "service",
+  operation: BOT_CREATE_OPERATION,
+  clientRequestId: trimOrNull(clientRequestId) ?? undefined,
+  digest: computeCanonicalPayloadDigest(payload),
+});
+
 const skillPath = (name: string): string => `skills/${name}/SKILL.md`;
 
 const encodeJsonCodec = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = (value: unknown): string => encodeJsonCodec(value);
-
-const withRollback = <A, E>(
-  deleteBot: (botId: string) => Effect.Effect<boolean, BotRepository.BotRepositoryError>,
-  botId: string,
-  effect: Effect.Effect<A, E>,
-): Effect.Effect<A, E> =>
-  effect.pipe(
-    Effect.catchCause((cause) =>
-      deleteBot(botId).pipe(Effect.ignore, Effect.andThen(Effect.failCause(cause))),
-    ),
-  );
 
 const resolveCustomSkill = Effect.fn("BotService.resolveCustomSkill")(function* (
   entry: unknown,
@@ -284,13 +314,25 @@ const resolveCustomTemplate = Effect.fn("BotService.resolveCustomTemplate")(func
 const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
 
-  const findExistingByClientRequestId = Effect.fn("BotService.findExistingByClientRequestId")(
-    function* (clientRequestId: string | undefined) {
-      if (clientRequestId === undefined) return null;
-      const bots = yield* repository.listBots();
-      return bots.find((bot) => bot.clientRequestId === clientRequestId) ?? null;
-    },
-  );
+  const syncHomeFile = Effect.fn("BotService.syncHomeFile")(function* (
+    botId: string,
+    path: string,
+    content: string,
+  ) {
+    const snapshot = Option.getOrUndefined(
+      yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
+    );
+    if (snapshot === undefined) return;
+    yield* snapshot.syncFile(botId, path, content).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BotRepository.BotRepositoryStorageError({
+            operation: "syncHomeFile",
+            cause,
+          }),
+      ),
+    );
+  });
 
   const openOrGetHomeChat: BotService["Service"]["openOrGetHomeChat"] = Effect.fn(
     "BotService.openOrGetHomeChat",
@@ -301,14 +343,118 @@ const make = Effect.gen(function* () {
     return yield* repository.createChat({ botId, kind: "home", title: "Home" });
   });
 
-  const existingCreation = Effect.fn("BotService.existingCreation")(function* (
-    bot: BotRepository.BotRecord,
+  const parseCreationResultJson = (raw: string | null): Record<string, unknown> => {
+    if (raw === null) return {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const replayCreation = Effect.fn("BotService.replayCreation")(function* (
+    existing: BotRepository.BotRequestRecord,
     skills: ReadonlyArray<string>,
   ) {
-    const homeChat = yield* openOrGetHomeChat(bot.botId);
-    const automations = yield* repository.listAutomations(bot.botId);
+    const parsed = parseCreationResultJson(existing.resultJson);
+    const botId = existing.resultId ?? (typeof parsed.botId === "string" ? parsed.botId : null);
+    if (botId === null) {
+      return yield* new BotRepository.BotRepositoryStorageError({
+        operation: "replayCreation",
+        cause: new Error("Completed bot request has no result botId."),
+      });
+    }
+    const bot = yield* repository.getBot(botId);
+    const chats = yield* repository.listChats(botId);
+    const requestedHomeChatId = typeof parsed.homeChatId === "string" ? parsed.homeChatId : null;
+    const homeChat =
+      (requestedHomeChatId === null
+        ? undefined
+        : chats.find((chat) => chat.chatId === requestedHomeChatId)) ??
+      chats.find((chat) => chat.kind === "home" && chat.status === "open") ??
+      (yield* openOrGetHomeChat(botId));
+    const automations = yield* repository.listAutomations(botId);
     return { bot, homeChat, skills, automations } satisfies BotCreationResult;
   });
+
+  const lookupCreationReplay = Effect.fn("BotService.lookupCreationReplay")(function* (
+    identity: CreationIdentity,
+    skills: ReadonlyArray<string>,
+  ) {
+    if (identity.clientRequestId === undefined) return null;
+    const existing = yield* repository.getBotRequest({
+      callerNamespace: identity.callerNamespace,
+      operation: identity.operation,
+      clientRequestId: identity.clientRequestId,
+    });
+    if (existing === null) return null;
+    if (existing.payloadDigest !== identity.digest) {
+      return yield* new BotRepository.BotIdempotencyConflictError({
+        entity: "bot",
+        clientRequestId: identity.clientRequestId,
+        existingId: existing.resultId ?? existing.resultJson ?? identity.clientRequestId,
+      });
+    }
+    if (existing.status !== "completed") {
+      return yield* new BotRepository.BotConflictError({
+        entity: "bot",
+        id: existing.resultId ?? identity.clientRequestId,
+        reason: "create request is not completed",
+      });
+    }
+    return yield* replayCreation(existing, skills);
+  });
+
+  const completeCreationRequest = (
+    identity: CreationIdentity,
+    botId: string,
+    homeChatId: string,
+  ): Effect.Effect<void, BotRepository.BotRepositoryError> =>
+    identity.clientRequestId === undefined
+      ? Effect.void
+      : repository.completeBotRequest({
+          callerNamespace: identity.callerNamespace,
+          operation: identity.operation,
+          clientRequestId: identity.clientRequestId,
+          payloadDigest: identity.digest,
+          botId,
+          homeChatId,
+        });
+
+  const createRequestedBot = (
+    identity: CreationIdentity,
+    input: Omit<
+      BotRepository.CreateBotInput,
+      "clientRequestId" | "callerNamespace" | "operation" | "payloadDigest"
+    >,
+  ) =>
+    repository.createBot({
+      ...input,
+      clientRequestId: identity.clientRequestId,
+      callerNamespace: identity.callerNamespace,
+      operation: identity.operation,
+      payloadDigest: identity.digest,
+      deferRequestCompletion: identity.clientRequestId !== undefined,
+    });
+
+  const writeHomeFileWithSnapshot = Effect.fn("BotService.writeHomeFileWithSnapshot")(function* (
+    input: BotRepository.WriteHomeFileInput,
+  ) {
+    const result = yield* repository.writeHomeFile(input);
+    yield* syncHomeFile(result.botId, result.path, result.content);
+    return result;
+  });
+
+  const undoMemoryRevisionWithSnapshot = Effect.fn("BotService.undoMemoryRevisionWithSnapshot")(
+    function* (input: BotRepository.UndoMemoryRevisionInput) {
+      const result = yield* repository.undoMemoryRevision(input);
+      yield* syncHomeFile(result.botId, result.path, result.content);
+      return result;
+    },
+  );
 
   const seedSchedule = Effect.fn("BotService.seedSchedule")(function* (params: {
     readonly botId: string;
@@ -351,23 +497,40 @@ const make = Effect.gen(function* () {
   const createBotBlank: BotService["Service"]["createBotBlank"] = Effect.fn(
     "BotService.createBotBlank",
   )(function* (input) {
-    const existing = yield* findExistingByClientRequestId(input.clientRequestId);
-    if (existing !== null) return yield* existingCreation(existing, []);
-
-    const bot = yield* repository.createBot({
-      name: input.name,
-      clientRequestId: input.clientRequestId,
-      botId: input.botId,
-      projectBindings: input.projectBindings,
-      defaultMachine: input.defaultMachine,
-      mascot: input.mascot,
-      activeEpoch: input.activeEpoch,
+    const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
+      operation: BOT_CREATE_OPERATION,
+      kind: "blank",
+      name: input.name.trim(),
+      templateId: null,
+      customTemplateId: null,
+      mascot: trimOrNull(input.mascot),
+      description: null,
+      modelSelection: null,
+      projectBindings: normalizeProjectBindings(input.projectBindings),
+      defaultMachine: trimOrNull(input.defaultMachine),
+      activeEpoch: input.activeEpoch ?? 1,
+      timeZone: null,
+      seedSchedules: [],
+      soulContent: null,
+      memoryContent: null,
+      setup: null,
+      explicitBotId: trimOrNull(input.botId),
     });
-    return yield* withRollback(
-      (botId) => repository.deleteBot(botId),
-      bot.botId,
+    return yield* repository.transaction(
+      "createBotBlank",
       Effect.gen(function* () {
+        const replay = yield* lookupCreationReplay(identity, []);
+        if (replay !== null) return replay;
+        const bot = yield* createRequestedBot(identity, {
+          name: input.name,
+          botId: input.botId,
+          projectBindings: input.projectBindings,
+          defaultMachine: input.defaultMachine,
+          mascot: input.mascot,
+          activeEpoch: input.activeEpoch,
+        });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
+        yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
         return { bot, homeChat, skills: [], automations: [] } satisfies BotCreationResult;
       }),
     );
@@ -383,58 +546,76 @@ const make = Effect.gen(function* () {
         reason: `unknown template ${input.templateId}`,
       });
     }
-    const skillPaths = template.skills.map(skillPath);
-    const existing = yield* findExistingByClientRequestId(input.clientRequestId);
-    if (existing !== null) return yield* existingCreation(existing, skillPaths);
-
     const timeZone = normalizeTimeZone(input.timeZone);
-    const bot = yield* repository.createBot({
-      name: input.name ?? template.name,
+    const skillPaths = template.skills.map(skillPath);
+    const setup = {
       templateId: template.id,
-      clientRequestId: input.clientRequestId,
-      botId: input.botId,
-      projectBindings: input.projectBindings,
-      defaultMachine: input.defaultMachine,
-      mascot: input.mascot ?? template.mascot,
+      name: template.name,
+      line: template.line,
+      firstChat: template.firstChat,
+      watches: template.watches,
+      does: template.does,
+      reports: template.reports,
+      connectors: template.connectors,
+      needsSetup: template.needsSetup ?? null,
+      schedules: template.schedules,
+      events: template.events,
+      skills: template.skills,
+    };
+    const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
+      operation: BOT_CREATE_OPERATION,
+      kind: "template",
+      templateId: template.id,
+      customTemplateId: null,
+      name: (input.name ?? template.name).trim(),
+      mascot: trimOrNull(input.mascot ?? template.mascot),
+      description: null,
+      modelSelection: null,
+      projectBindings: normalizeProjectBindings(input.projectBindings),
+      defaultMachine: trimOrNull(input.defaultMachine),
+      timeZone,
+      seedSchedules: template.schedules,
+      skills: template.skills.map((skill) => ({
+        name: skill,
+        path: skillPath(skill),
+        content: BOT_TEMPLATE_SKILL_TEXT[skill],
+      })),
+      soulContent: null,
+      memoryContent: null,
+      setup,
+      explicitBotId: trimOrNull(input.botId),
     });
-    return yield* withRollback(
-      (botId) => repository.deleteBot(botId),
-      bot.botId,
+    const requestClientRequestId = (suffix: string): string | undefined =>
+      identity.clientRequestId === undefined ? undefined : `${identity.clientRequestId}:${suffix}`;
+    return yield* repository.transaction(
+      "createBotFromTemplate",
       Effect.gen(function* () {
+        const replay = yield* lookupCreationReplay(identity, skillPaths);
+        if (replay !== null) return replay;
+        const bot = yield* createRequestedBot(identity, {
+          name: input.name ?? template.name,
+          templateId: template.id,
+          botId: input.botId,
+          projectBindings: input.projectBindings,
+          defaultMachine: input.defaultMachine,
+          mascot: input.mascot ?? template.mascot,
+        });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
         const skills: string[] = [];
         for (const skill of template.skills) {
-          yield* repository.writeHomeFile({
+          yield* writeHomeFileWithSnapshot({
             botId: bot.botId,
             path: skillPath(skill),
             content: BOT_TEMPLATE_SKILL_TEXT[skill],
-            clientRequestId:
-              input.clientRequestId === undefined
-                ? undefined
-                : `${input.clientRequestId}:skill:${skill}`,
+            clientRequestId: requestClientRequestId(`skill:${skill}`),
           });
           skills.push(skillPath(skill));
         }
-        const setup = {
-          templateId: template.id,
-          name: template.name,
-          line: template.line,
-          firstChat: template.firstChat,
-          watches: template.watches,
-          does: template.does,
-          reports: template.reports,
-          connectors: template.connectors,
-          needsSetup: template.needsSetup ?? null,
-          schedules: template.schedules,
-          events: template.events,
-          skills: template.skills,
-        };
-        yield* repository.writeHomeFile({
+        yield* writeHomeFileWithSnapshot({
           botId: bot.botId,
           path: BOT_TEMPLATE_SETUP_FILE,
           content: encodeJson(setup),
-          clientRequestId:
-            input.clientRequestId === undefined ? undefined : `${input.clientRequestId}:setup`,
+          clientRequestId: requestClientRequestId("setup"),
         });
         const automations = yield* Effect.forEach(template.schedules, (schedule) =>
           seedSchedule({
@@ -443,10 +624,11 @@ const make = Effect.gen(function* () {
             schedule,
             timeZone,
             chatId: homeChat.chatId,
-            clientRequestId: input.clientRequestId,
+            clientRequestId: identity.clientRequestId,
             onSeedSchedule: input.onSeedSchedule,
           }),
         );
+        yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
         return { bot, homeChat, skills, automations } satisfies BotCreationResult;
       }),
     );
@@ -463,63 +645,81 @@ const make = Effect.gen(function* () {
         });
       }
       const definition = yield* resolveCustomTemplate(record);
-      const skillPaths = definition.skills.map((skill) => skillPath(skill.name));
-      const existing = yield* findExistingByClientRequestId(input.clientRequestId);
-      if (existing !== null) return yield* existingCreation(existing, skillPaths);
-
       const timeZone = normalizeTimeZone(input.timeZone);
-      const bot = yield* repository.createBot({
-        name: input.name ?? record.name,
+      const skillPaths = definition.skills.map((skill) => skillPath(skill.name));
+      const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
+        operation: BOT_CREATE_OPERATION,
+        kind: "custom-template",
         templateId: record.templateId,
-        clientRequestId: input.clientRequestId,
-        botId: input.botId,
-        projectBindings: input.projectBindings,
-        defaultMachine: input.defaultMachine,
-        mascot: input.mascot ?? record.mascot ?? undefined,
+        customTemplateId: record.templateId,
+        name: (input.name ?? record.name).trim(),
+        mascot: trimOrNull(input.mascot ?? record.mascot ?? undefined),
+        description: record.description,
+        modelSelection: null,
+        projectBindings: normalizeProjectBindings(input.projectBindings),
+        defaultMachine: trimOrNull(input.defaultMachine),
+        timeZone,
+        seedSchedules: definition.schedules,
+        skills: definition.skills.map((skill) => ({
+          name: skill.name,
+          path: skillPath(skill.name),
+          content: skill.content,
+        })),
+        soulContent: definition.soul ?? null,
+        memoryContent: definition.memory ?? null,
+        setup: definition.setup ?? null,
+        explicitBotId: trimOrNull(input.botId),
       });
-      return yield* withRollback(
-        (botId) => repository.deleteBot(botId),
-        bot.botId,
+      const requestClientRequestId = (suffix: string): string | undefined =>
+        identity.clientRequestId === undefined
+          ? undefined
+          : `${identity.clientRequestId}:${suffix}`;
+      return yield* repository.transaction(
+        "createBotFromCustomTemplate",
         Effect.gen(function* () {
+          const replay = yield* lookupCreationReplay(identity, skillPaths);
+          if (replay !== null) return replay;
+          const bot = yield* createRequestedBot(identity, {
+            name: input.name ?? record.name,
+            templateId: record.templateId,
+            botId: input.botId,
+            projectBindings: input.projectBindings,
+            defaultMachine: input.defaultMachine,
+            mascot: input.mascot ?? record.mascot ?? undefined,
+          });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
           const skills: string[] = [];
           for (const skill of definition.skills) {
-            yield* repository.writeHomeFile({
+            yield* writeHomeFileWithSnapshot({
               botId: bot.botId,
               path: skillPath(skill.name),
               content: skill.content,
-              clientRequestId:
-                input.clientRequestId === undefined
-                  ? undefined
-                  : `${input.clientRequestId}:skill:${skill.name}`,
+              clientRequestId: requestClientRequestId(`skill:${skill.name}`),
             });
             skills.push(skillPath(skill.name));
           }
           if (definition.soul !== undefined) {
-            yield* repository.writeHomeFile({
+            yield* writeHomeFileWithSnapshot({
               botId: bot.botId,
               path: BOT_SOUL_PATH,
               content: definition.soul,
-              clientRequestId:
-                input.clientRequestId === undefined ? undefined : `${input.clientRequestId}:soul`,
+              clientRequestId: requestClientRequestId("soul"),
             });
           }
           if (definition.memory !== undefined) {
-            yield* repository.writeHomeFile({
+            yield* writeHomeFileWithSnapshot({
               botId: bot.botId,
               path: BOT_MEMORY_PATH,
               content: definition.memory,
-              clientRequestId:
-                input.clientRequestId === undefined ? undefined : `${input.clientRequestId}:memory`,
+              clientRequestId: requestClientRequestId("memory"),
             });
           }
           if (definition.setup !== undefined) {
-            yield* repository.writeHomeFile({
+            yield* writeHomeFileWithSnapshot({
               botId: bot.botId,
               path: BOT_TEMPLATE_SETUP_FILE,
               content: encodeJson(definition.setup),
-              clientRequestId:
-                input.clientRequestId === undefined ? undefined : `${input.clientRequestId}:setup`,
+              clientRequestId: requestClientRequestId("setup"),
             });
           }
           const automations = yield* Effect.forEach(definition.schedules, (schedule) =>
@@ -529,10 +729,11 @@ const make = Effect.gen(function* () {
               schedule,
               timeZone,
               chatId: homeChat.chatId,
-              clientRequestId: input.clientRequestId,
+              clientRequestId: identity.clientRequestId,
               onSeedSchedule: input.onSeedSchedule,
             }),
           );
+          yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
           return { bot, homeChat, skills, automations } satisfies BotCreationResult;
         }),
       );
@@ -540,42 +741,56 @@ const make = Effect.gen(function* () {
 
   const copyBot: BotService["Service"]["copyBot"] = Effect.fn("BotService.copyBot")(
     function* (input) {
-      const source = yield* repository.getBot(input.sourceBotId);
-      const template = botTemplate(source.templateId ?? undefined);
-      const existing = yield* findExistingByClientRequestId(input.clientRequestId);
-      if (existing !== null) {
-        return yield* existingCreation(
-          existing,
-          template === null ? [] : template.skills.map(skillPath),
-        );
-      }
-
-      const bot = yield* repository.createBot({
-        name: input.name,
-        templateId: source.templateId,
-        clientRequestId: input.clientRequestId,
-        botId: input.botId,
-        projectBindings: input.projectBindings ?? source.projectBindings,
+      const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
+        operation: BOT_CREATE_OPERATION,
+        kind: "copy",
+        sourceBotId: input.sourceBotId.trim(),
+        name: input.name.trim(),
+        includeMemory: input.includeMemory,
+        projectBindings:
+          input.projectBindings === undefined
+            ? { kind: "inherit" }
+            : { kind: "set", value: normalizeProjectBindings(input.projectBindings) },
         defaultMachine:
-          input.defaultMachine === undefined ? source.defaultMachine : input.defaultMachine,
-        mascot: input.mascot === undefined ? source.mascot : input.mascot,
+          input.defaultMachine === undefined
+            ? { kind: "inherit" }
+            : { kind: "set", value: trimOrNull(input.defaultMachine) },
+        mascot:
+          input.mascot === undefined
+            ? { kind: "inherit" }
+            : { kind: "set", value: trimOrNull(input.mascot) },
+        explicitBotId: trimOrNull(input.botId),
       });
-      return yield* withRollback(
-        (botId) => repository.deleteBot(botId),
-        bot.botId,
+      const requestClientRequestId = (suffix: string): string | undefined =>
+        identity.clientRequestId === undefined
+          ? undefined
+          : `${identity.clientRequestId}:${suffix}`;
+      return yield* repository.transaction(
+        "copyBot",
         Effect.gen(function* () {
+          const source = yield* repository.getBot(input.sourceBotId);
+          const template = botTemplate(source.templateId ?? undefined);
+          const skillPaths = template === null ? [] : template.skills.map(skillPath);
+          const replay = yield* lookupCreationReplay(identity, skillPaths);
+          if (replay !== null) return replay;
+          const bot = yield* createRequestedBot(identity, {
+            name: input.name,
+            templateId: source.templateId,
+            botId: input.botId,
+            projectBindings: input.projectBindings ?? source.projectBindings,
+            defaultMachine:
+              input.defaultMachine === undefined ? source.defaultMachine : input.defaultMachine,
+            mascot: input.mascot === undefined ? source.mascot : input.mascot,
+          });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
           const skills: string[] = [];
           if (template !== null) {
             for (const skill of template.skills) {
-              yield* repository.writeHomeFile({
+              yield* writeHomeFileWithSnapshot({
                 botId: bot.botId,
                 path: skillPath(skill),
                 content: BOT_TEMPLATE_SKILL_TEXT[skill],
-                clientRequestId:
-                  input.clientRequestId === undefined
-                    ? undefined
-                    : `${input.clientRequestId}:skill:${skill}`,
+                clientRequestId: requestClientRequestId(`skill:${skill}`),
               });
               skills.push(skillPath(skill));
             }
@@ -583,24 +798,20 @@ const make = Effect.gen(function* () {
           if (input.includeMemory) {
             const soul = yield* repository.readHomeFile(source.botId, BOT_SOUL_PATH);
             if (soul.content !== null) {
-              yield* repository.writeHomeFile({
+              yield* writeHomeFileWithSnapshot({
                 botId: bot.botId,
                 path: BOT_SOUL_PATH,
                 content: soul.content,
-                clientRequestId:
-                  input.clientRequestId === undefined ? undefined : `${input.clientRequestId}:soul`,
+                clientRequestId: requestClientRequestId("soul"),
               });
             }
             const memory = yield* repository.readHomeFile(source.botId, BOT_MEMORY_PATH);
             if (memory.content !== null) {
-              yield* repository.writeHomeFile({
+              yield* writeHomeFileWithSnapshot({
                 botId: bot.botId,
                 path: BOT_MEMORY_PATH,
                 content: memory.content,
-                clientRequestId:
-                  input.clientRequestId === undefined
-                    ? undefined
-                    : `${input.clientRequestId}:memory`,
+                clientRequestId: requestClientRequestId("memory"),
               });
             }
           }
@@ -622,6 +833,7 @@ const make = Effect.gen(function* () {
               config: automation.config,
             }),
           );
+          yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
           return { bot, homeChat, skills, automations } satisfies BotCreationResult;
         }),
       );
@@ -690,13 +902,13 @@ const make = Effect.gen(function* () {
     repository.readHomeFile(botId, path);
 
   const writeHomeFile: BotService["Service"]["writeHomeFile"] = (input) =>
-    repository.writeHomeFile(input);
+    writeHomeFileWithSnapshot(input);
 
   const listMemoryRevisions: BotService["Service"]["listMemoryRevisions"] = (botId, options) =>
     repository.listMemoryRevisions(botId, options);
 
   const undoMemoryRevision: BotService["Service"]["undoMemoryRevision"] = (input) =>
-    repository.undoMemoryRevision(input);
+    undoMemoryRevisionWithSnapshot(input);
 
   const createItem: BotService["Service"]["createItem"] = (input) => repository.createItem(input);
 
