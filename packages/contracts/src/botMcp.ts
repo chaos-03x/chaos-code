@@ -153,6 +153,10 @@ export const BotMcpChatView = Schema.Struct({
   status: BotMcpChatStatus,
   parentChatId: Schema.NullOr(BotChatId),
   metadata: JsonObject,
+  environmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+  threadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  generation: Schema.optionalKey(Schema.Int),
+  locationState: Schema.optionalKey(Schema.Literals(["preparing", "ready", "failed", "closed"])),
   createdEpoch: PositiveInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -320,6 +324,8 @@ export const BotChatResetResult = Schema.Struct({
   epoch: PositiveInt,
   archivedChat: Schema.NullOr(BotMcpChatView),
   homeChat: BotMcpChatView,
+  previousChatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  chat: Schema.optionalKey(BotMcpChatView),
 });
 export type BotChatResetResult = typeof BotChatResetResult.Type;
 

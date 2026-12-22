@@ -69,6 +69,7 @@ import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
+import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
@@ -793,38 +794,33 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
       `This bot session binding is from epoch ${bindingEpoch}, but bot ${row.bot_id} is now at epoch ${authority.activeEpoch}. Rebind a fresh session before using bot tools.`,
     );
   }
-  if (isConversation && (yield* tableExistsWithSql(sql, "chat_bindings"))) {
-    const chatBindingMatch = /^chat:(.+):g([1-9]\d*)$/.exec(row.binding_id);
+  if (isConversation) {
+    const chatBindingMatch = /^chat:(.+):g(\d+)$/.exec(row.binding_id);
     const chatId = chatBindingMatch?.[1];
     const generation = chatBindingMatch === null ? undefined : Number(chatBindingMatch[2]);
-    const chatBindings =
-      chatId !== undefined && generation !== undefined && Number.isSafeInteger(generation)
-        ? yield* sql<{ readonly chat_id: string }>`
-            SELECT chat_id
-            FROM chat_bindings
-            WHERE bot_id = ${row.bot_id}
-              AND chat_id = ${chatId}
-              AND generation = ${generation}
-              AND environment_id = ${row.environment_id}
-              AND thread_id = ${row.thread_id}
-              AND is_current = 1
-              AND status = 'ready'
-            LIMIT 1
-          `
-        : yield* sql<{ readonly chat_id: string }>`
-            SELECT chat_id
-            FROM chat_bindings
-            WHERE bot_id = ${row.bot_id}
-              AND environment_id = ${row.environment_id}
-              AND thread_id = ${row.thread_id}
-              AND is_current = 1
-              AND status = 'ready'
-            LIMIT 1
-          `;
-    if (chatBindings.length === 0) {
+    if (chatId === undefined || generation === undefined || !Number.isSafeInteger(generation)) {
       return yield* bindingFailure(
-        "This conversation binding has no current ready chat binding on this machine.",
+        "This conversation binding has a malformed binding id; expected chat:<chatId>:g<generation>.",
       );
+    }
+    if (yield* tableExistsWithSql(sql, "chat_bindings")) {
+      const chatBindings = yield* sql<{ readonly chat_id: string }>`
+        SELECT chat_id
+        FROM chat_bindings
+        WHERE bot_id = ${row.bot_id}
+          AND chat_id = ${chatId}
+          AND generation = ${generation}
+          AND environment_id = ${row.environment_id}
+          AND thread_id = ${row.thread_id}
+          AND is_current = 1
+          AND status = 'ready'
+        LIMIT 1
+      `;
+      if (chatBindings.length === 0) {
+        return yield* bindingFailure(
+          "This conversation binding has no current ready chat binding on this machine.",
+        );
+      }
     }
   }
   const controlTableExists = yield* tableExistsWithSql(sql, "bot_thread_control");
@@ -975,6 +971,29 @@ const mapAutomationFailure = (
       });
   }
 };
+
+const mapConversationFailure = (
+  error:
+    | BotRepository.BotRepositoryError
+    | BotConversationService.BotConversationError
+    | OrchestratorMcpFailure,
+): OrchestratorMcpFailure => {
+  if (isOrchestratorMcpFailure(error)) return error;
+  if (error._tag === "BotConversationError") {
+    return new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: error.message,
+    });
+  }
+  return mapAutomationFailure(error);
+};
+
+const conversationServiceUnavailable = () =>
+  new OrchestratorMcpFailure({
+    code: "capability_unavailable",
+    message:
+      "BotConversationService is unavailable; cannot open or reset chats without native thread binding.",
+  });
 
 interface HomeFileRow {
   readonly content: string;
@@ -1132,6 +1151,33 @@ const toChatView = (row: ChatRow): BotMcpChatView => ({
   closedAt: row.closed_at,
 });
 
+const toMcpChatLocationView = (
+  view: BotConversationService.BotChatLocationView,
+): BotMcpChatView => ({
+  chatId: view.chat.chatId,
+  botId: view.chat.botId,
+  kind: toChatKind(view.chat.kind),
+  title: view.chat.title,
+  status: toChatStatus(view.chat.status),
+  parentChatId: view.chat.parentChatId,
+  metadata: {
+    ...view.chat.metadata,
+    ...(view.threadId === null ? {} : { threadId: String(view.threadId) }),
+    ...(view.environmentId === null ? {} : { environmentId: String(view.environmentId) }),
+    ...(view.generation === null ? {} : { generation: view.generation }),
+    ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
+  },
+  environmentId: view.environmentId,
+  threadId: view.threadId,
+  ...(view.generation === null ? {} : { generation: view.generation }),
+  ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
+  createdEpoch: view.chat.createdEpoch,
+  createdAt: view.chat.createdAt,
+  updatedAt: view.chat.updatedAt,
+  archivedAt: view.chat.archivedAt,
+  closedAt: view.chat.closedAt,
+});
+
 const toItemView = (row: ItemRow): BotMcpItemView => ({
   itemId: row.item_id,
   botId: row.bot_id,
@@ -1193,6 +1239,27 @@ const toAutomationView = (automation: BotRepository.AutomationRecord): BotMcpAut
   lastRunAt: automation.lastRunAt,
   createdAt: automation.createdAt,
   updatedAt: automation.updatedAt,
+});
+
+const readChatRowWithSql = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, chatId: string) {
+  const rows = yield* sql<ChatRow>`
+    SELECT * FROM chats WHERE chat_id = ${chatId} LIMIT 1
+  `;
+  return rows[0];
+});
+
+const readOpenHomeChatRowWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const rows = yield* sql<ChatRow>`
+    SELECT *
+    FROM chats
+    WHERE bot_id = ${botId} AND kind = 'home' AND status = 'open'
+    ORDER BY created_at DESC, chat_id DESC
+    LIMIT 1
+  `;
+  return rows[0];
 });
 
 const requireOwnedChatRow = Effect.fnUntraced(function* (
@@ -1452,6 +1519,26 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             "Bot database maintenance restore is in progress (maintenance_restore_in_progress); retry after restore completes.",
         }),
     );
+  });
+
+  const conversationServiceAtMake = yield* Effect.serviceOption(
+    BotConversationService.BotConversationService,
+  );
+  const resolveConversationService = Effect.fnUntraced(function* () {
+    const provided = Option.isSome(conversationServiceAtMake)
+      ? conversationServiceAtMake
+      : yield* Effect.serviceOption(BotConversationService.BotConversationService);
+    if (Option.isNone(provided)) {
+      return yield* conversationServiceUnavailable();
+    }
+    return provided.value;
+  });
+  const repositoryAtMake = yield* Effect.serviceOption(BotRepository.BotRepository);
+  const resolveRepository = Effect.fnUntraced(function* () {
+    const provided = Option.isSome(repositoryAtMake)
+      ? repositoryAtMake
+      : yield* Effect.serviceOption(BotRepository.BotRepository);
+    return Option.getOrUndefined(provided);
   });
 
   const resolveCallerBinding = Effect.fn("BotMcpService.resolveCallerBinding")(function* (
@@ -1888,299 +1975,184 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatOpenInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const kind = input.kind ?? "side";
-        const explicitChatId = optionalTrimmed(input.chatId);
-        if (input.chatId !== undefined && explicitChatId === null) {
-          return yield* invalidRequest("chatId must not be empty.");
-        }
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        if (kind === "home") {
-          const openHomeRows = yield* sql<ChatRow>`
-            SELECT *
-            FROM chats
-            WHERE bot_id = ${binding.botId} AND kind = 'home' AND status = 'open'
-            ORDER BY created_at DESC, chat_id DESC
-            LIMIT 1
-          `;
-          const openHome = openHomeRows[0];
-          if (openHome !== undefined) {
-            return {
-              botId: binding.botId,
-              epoch: binding.epoch,
-              chat: toChatView(openHome),
-              created: false,
-            };
-          }
-          if (explicitChatId !== null) {
-            const duplicateRows = yield* sql<{ readonly chat_id: string }>`
-              SELECT chat_id FROM chats WHERE chat_id = ${explicitChatId} LIMIT 1
-            `;
-            if (duplicateRows[0] !== undefined) {
-              return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
-            }
-          }
-          const chatId = explicitChatId ?? newId("chat");
-          const title = optionalTrimmed(input.title) ?? "Home";
-          const metadataJson = serializeJson(input.metadata ?? {});
-          yield* sql`
-            INSERT INTO chats (
-              chat_id,
-              bot_id,
-              kind,
-              title,
-              status,
-              parent_chat_id,
-              metadata_json,
-              created_epoch,
-              created_at,
-              updated_at,
-              archived_at,
-              closed_at
-            ) VALUES (
-              ${chatId},
-              ${binding.botId},
-              'home',
-              ${title},
-              'open',
-              NULL,
-              ${metadataJson},
-              ${binding.epoch},
-              ${nowIso},
-              ${nowIso},
-              NULL,
-              NULL
-            )
-          `;
-          const createdRows = yield* sql<ChatRow>`
-            SELECT * FROM chats WHERE chat_id = ${chatId} LIMIT 1
-          `;
-          const created = createdRows[0];
-          if (created === undefined) {
-            return yield* invalidRequest(`Bot chat "${chatId}" was not found after creating.`);
-          }
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            chat: toChatView(created),
-            created: true,
-          };
-        }
+    const binding = yield* authorizeBotAction(scope, input, "write");
+    const kind = input.kind ?? "side";
+    const explicitChatId = optionalTrimmed(input.chatId);
+    if (input.chatId !== undefined && explicitChatId === null) {
+      return yield* invalidRequest("chatId must not be empty.");
+    }
+    const conversation = yield* resolveConversationService();
+    const readOpenHome = () =>
+      database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            readOpenHomeChatRowWithSql(sql, binding.botId),
+          ),
+        )
+        .pipe(Effect.mapError(mapStorageFailure));
+    const readChat = (chatId: string) =>
+      database
+        .transaction(Effect.flatMap(SqlClient.SqlClient, (sql) => readChatRowWithSql(sql, chatId)))
+        .pipe(Effect.mapError(mapStorageFailure));
 
-        const homeRows = yield* sql<ChatRow>`
-          SELECT *
-          FROM chats
-          WHERE bot_id = ${binding.botId} AND kind = 'home' AND status = 'open'
-          ORDER BY created_at DESC, chat_id DESC
-          LIMIT 1
-        `;
-        let home = homeRows[0];
-        if (home === undefined) {
-          const homeChatId = newId("chat");
-          yield* sql`
-            INSERT INTO chats (
-              chat_id,
-              bot_id,
-              kind,
-              title,
-              status,
-              parent_chat_id,
-              metadata_json,
-              created_epoch,
-              created_at,
-              updated_at,
-              archived_at,
-              closed_at
-            ) VALUES (
-              ${homeChatId},
-              ${binding.botId},
-              'home',
-              'Home',
-              'open',
-              NULL,
-              '{}',
-              ${binding.epoch},
-              ${nowIso},
-              ${nowIso},
-              NULL,
-              NULL
-            )
-          `;
-          const insertedHome = yield* sql<ChatRow>`
-            SELECT * FROM chats WHERE chat_id = ${homeChatId} LIMIT 1
-          `;
-          home = insertedHome[0];
-          if (home === undefined) {
-            return yield* invalidRequest("The bound bot's home chat could not be opened.");
-          }
-        }
-        if (explicitChatId !== null) {
-          const existingRows = yield* sql<ChatRow>`
-            SELECT * FROM chats WHERE chat_id = ${explicitChatId} LIMIT 1
-          `;
-          const existing = existingRows[0];
-          if (existing !== undefined) {
-            if (
-              existing.bot_id === binding.botId &&
-              existing.kind === "side" &&
-              existing.parent_chat_id === home.chat_id
-            ) {
-              return {
-                botId: binding.botId,
-                epoch: binding.epoch,
-                chat: toChatView(existing),
-                created: false,
-              };
-            }
-            return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
-          }
-        }
-        const chatId = explicitChatId ?? newId("chat");
-        const title = optionalTrimmed(input.title) ?? "Side chat";
-        const metadataJson = serializeJson({
-          ...input.metadata,
-          parentChatId: home.chat_id,
-        });
-        yield* sql`
-          INSERT INTO chats (
-            chat_id,
-            bot_id,
-            kind,
-            title,
-            status,
-            parent_chat_id,
-            metadata_json,
-            created_epoch,
-            created_at,
-            updated_at,
-            archived_at,
-            closed_at
-          ) VALUES (
-            ${chatId},
-            ${binding.botId},
-            'side',
-            ${title},
-            'open',
-            ${home.chat_id},
-            ${metadataJson},
-            ${binding.epoch},
-            ${nowIso},
-            ${nowIso},
-            NULL,
-            NULL
-          )
-        `;
-        const createdRows = yield* sql<ChatRow>`
-          SELECT * FROM chats WHERE chat_id = ${chatId} LIMIT 1
-        `;
-        const created = createdRows[0];
-        if (created === undefined) {
-          return yield* invalidRequest(`Bot chat "${chatId}" was not found after creating.`);
-        }
+    if (kind === "home") {
+      const openHome = yield* readOpenHome();
+      if (openHome !== undefined) {
+        const view = yield* conversation
+          .openHomeChat(binding.botId)
+          .pipe(Effect.mapError(mapConversationFailure));
         return {
           botId: binding.botId,
           epoch: binding.epoch,
-          chat: toChatView(created),
+          chat: toMcpChatLocationView(view),
+          created: false,
+        } satisfies BotChatOpenResult;
+      }
+      if (explicitChatId !== null) {
+        const duplicate = yield* readChat(explicitChatId);
+        if (duplicate !== undefined) {
+          return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
+        }
+      }
+      const needsCustomHome =
+        explicitChatId !== null || input.title !== undefined || input.metadata !== undefined;
+      if (needsCustomHome) {
+        const repository = yield* resolveRepository();
+        if (repository !== undefined) {
+          const created = yield* repository
+            .createChat({
+              botId: binding.botId,
+              kind: "home",
+              ...(explicitChatId === null ? {} : { chatId: explicitChatId }),
+              title: optionalTrimmed(input.title) ?? "Home",
+              ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+            })
+            .pipe(Effect.mapError(mapConversationFailure));
+          const view = yield* conversation
+            .ensureChatReady(binding.botId, created.chatId)
+            .pipe(Effect.mapError(mapConversationFailure));
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            chat: toMcpChatLocationView(view),
+            created: true,
+          } satisfies BotChatOpenResult;
+        }
+      }
+      const view = yield* conversation
+        .openHomeChat(binding.botId)
+        .pipe(Effect.mapError(mapConversationFailure));
+      return {
+        botId: binding.botId,
+        epoch: binding.epoch,
+        chat: toMcpChatLocationView(view),
+        created: true,
+      } satisfies BotChatOpenResult;
+    }
+
+    const title = optionalTrimmed(input.title) ?? "Side chat";
+    if (explicitChatId !== null) {
+      const existing = yield* readChat(explicitChatId);
+      if (existing !== undefined) {
+        const openHome = yield* readOpenHome();
+        const homeChatId = openHome?.chat_id ?? null;
+        if (
+          existing.bot_id !== binding.botId ||
+          existing.kind !== "side" ||
+          existing.parent_chat_id !== homeChatId
+        ) {
+          return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
+        }
+        const view = yield* conversation
+          .ensureChatReady(binding.botId, existing.chat_id)
+          .pipe(Effect.mapError(mapConversationFailure));
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          chat: toMcpChatLocationView(view),
+          created: false,
+        } satisfies BotChatOpenResult;
+      }
+    }
+    if (explicitChatId !== null || input.metadata !== undefined) {
+      const repository = yield* resolveRepository();
+      if (repository !== undefined) {
+        const openHome = yield* readOpenHome();
+        const homeChatId =
+          openHome?.chat_id ??
+          (yield* conversation
+            .openHomeChat(binding.botId)
+            .pipe(Effect.mapError(mapConversationFailure))).chat.chatId;
+        const created = yield* repository
+          .createChat({
+            botId: binding.botId,
+            kind: "side",
+            ...(explicitChatId === null ? {} : { chatId: explicitChatId }),
+            title,
+            parentChatId: homeChatId,
+            metadata: { ...input.metadata, parentChatId: homeChatId },
+          })
+          .pipe(Effect.mapError(mapConversationFailure));
+        const view = yield* conversation
+          .ensureChatReady(binding.botId, created.chatId)
+          .pipe(Effect.mapError(mapConversationFailure));
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          chat: toMcpChatLocationView(view),
           created: true,
-        };
-      }),
-    );
+        } satisfies BotChatOpenResult;
+      }
+    }
+    const view = yield* conversation
+      .openSideChat({ botId: binding.botId, title })
+      .pipe(Effect.mapError(mapConversationFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      chat: toMcpChatLocationView(view),
+      created: true,
+    } satisfies BotChatOpenResult;
   });
 
   const resetChat = Effect.fn("BotMcpService.resetChat")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatResetInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const explicitChatId = optionalTrimmed(input.chatId);
-        if (input.chatId !== undefined && explicitChatId === null) {
-          return yield* invalidRequest("chatId must not be empty.");
-        }
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const currentRows = yield* sql<ChatRow>`
-          SELECT *
-          FROM chats
-          WHERE bot_id = ${binding.botId} AND kind = 'home' AND status = 'open'
-          ORDER BY created_at DESC, chat_id DESC
-          LIMIT 1
-        `;
-        const current = currentRows[0];
-        let archivedChat: BotMcpChatView | null = null;
-        if (current !== undefined) {
-          const archived = yield* sql<ChatRow>`
-            UPDATE chats
-            SET status = 'archived', archived_at = ${nowIso}, updated_at = ${nowIso}
-            WHERE chat_id = ${current.chat_id} AND bot_id = ${binding.botId}
-            RETURNING *
-          `;
-          const archivedRow = archived[0];
-          archivedChat =
-            archivedRow === undefined
-              ? toChatView({
-                  ...current,
-                  status: "archived",
-                  archived_at: nowIso,
-                  updated_at: nowIso,
-                })
-              : toChatView(archivedRow);
-        }
-        if (explicitChatId !== null) {
-          const duplicateRows = yield* sql<{ readonly chat_id: string }>`
-            SELECT chat_id FROM chats WHERE chat_id = ${explicitChatId} LIMIT 1
-          `;
-          if (duplicateRows[0] !== undefined) {
-            return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
-          }
-        }
-        const chatId = explicitChatId ?? newId("chat");
-        const title = input.title === undefined ? "Home" : optionalTrimmed(input.title);
-        const metadataJson = serializeJson(input.metadata ?? {});
-        yield* sql`
-          INSERT INTO chats (
-            chat_id,
-            bot_id,
-            kind,
-            title,
-            status,
-            parent_chat_id,
-            metadata_json,
-            created_epoch,
-            created_at,
-            updated_at,
-            archived_at,
-            closed_at
-          ) VALUES (
-            ${chatId},
-            ${binding.botId},
-            'home',
-            ${title},
-            'open',
-            NULL,
-            ${metadataJson},
-            ${binding.epoch},
-            ${nowIso},
-            ${nowIso},
-            NULL,
-            NULL
-          )
-        `;
-        const createdRows = yield* sql<ChatRow>`
-          SELECT * FROM chats WHERE chat_id = ${chatId} LIMIT 1
-        `;
-        const homeChat = createdRows[0];
-        if (homeChat === undefined) {
-          return yield* invalidRequest(`Bot chat "${chatId}" was not found after resetting.`);
-        }
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          archivedChat,
-          homeChat: toChatView(homeChat),
-        };
-      }),
-    );
+    const binding = yield* authorizeBotAction(scope, input, "write");
+    const explicitChatId = optionalTrimmed(input.chatId);
+    if (input.chatId !== undefined && explicitChatId === null) {
+      return yield* invalidRequest("chatId must not be empty.");
+    }
+    const conversation = yield* resolveConversationService();
+    const resetInput = {
+      botId: binding.botId,
+      ...(explicitChatId === null ? {} : { chatId: explicitChatId }),
+      ...(input.title === undefined || input.title === null ? {} : { title: input.title }),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+    };
+    const reset = yield* conversation
+      .resetHomeChat(resetInput)
+      .pipe(Effect.mapError(mapConversationFailure));
+    const archivedChat =
+      reset.archivedChat === null ? null : toMcpChatLocationView(reset.archivedChat);
+    const homeChatView = toMcpChatLocationView(reset.homeChat);
+    const previousChatId = reset.archivedChat?.chat.chatId;
+    const homeChat =
+      previousChatId === undefined
+        ? homeChatView
+        : {
+            ...homeChatView,
+            metadata: { ...homeChatView.metadata, previousChatId },
+          };
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      archivedChat,
+      homeChat,
+      previousChatId: previousChatId ?? null,
+      chat: homeChat,
+    } satisfies BotChatResetResult;
   });
 
   const createItem = Effect.fn("BotMcpService.createItem")(function* (

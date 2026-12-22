@@ -1,5 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,8 +17,13 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotService from "../runtime/BotService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
@@ -23,20 +36,106 @@ type HarnessServices =
   | ThreadControlStore.ThreadControlStore
   | BotPersistence.BotDatabase;
 
-const harnessLayer = (stateDir: string) => {
+interface HarnessOptions {
+  readonly conversation?: boolean | undefined;
+}
+
+const handoffProvider = Schema.decodeSync(ServerProvider)({
+  instanceId: ProviderInstanceId.make("codex"),
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  models: [
+    {
+      slug: "mock-model",
+      name: "Mock model",
+      isCustom: false,
+      isDefault: true,
+      capabilities: null,
+    },
+  ],
+  slashCommands: [],
+  skills: [],
+});
+
+const sourceEnvironment = EnvironmentId.make("env-source");
+const workerEnvironment = EnvironmentId.make("env-remote-worker");
+
+const conversationSupportLayer = Layer.mergeAll(
+  Layer.effect(
+    ThreadLaunchService.ThreadLaunchService,
+    Effect.sync(() => {
+      let launches = 0;
+      return ThreadLaunchService.ThreadLaunchService.of({
+        launch: () =>
+          Effect.sync(() => {
+            launches += 1;
+            return {
+              threadId: ThreadId.make(`thread:bot-handoff-native-${launches}`),
+              projection: {} as never,
+              resumed: false,
+            };
+          }),
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die("unused in the bot handoff harness"),
+        prepareRun: () => Effect.void,
+      });
+    }),
+  ),
+  Layer.succeed(
+    ManagedProjectFolders.ManagedProjectFolders,
+    ManagedProjectFolders.ManagedProjectFolders.of({
+      scratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
+      settledScratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
+      ensureScratchProject: Effect.succeed({
+        projectId: ProjectId.make("project:bot-handoff-native"),
+      }),
+      isScratchProject: () => Effect.succeed(true),
+      folderForThread: () => Effect.succeedNone,
+      namedProjectsRoot: "/tmp/bot-handoff-projects",
+      createNamedProject: () => Effect.die("unused in the bot handoff harness"),
+    }),
+  ),
+  Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(sourceEnvironment),
+      getDescriptor: Effect.succeed({ environmentId: sourceEnvironment } as never),
+    }),
+  ),
+  ProviderRegistryMock.layer([handoffProvider]),
+);
+
+const harnessLayer = (stateDir: string, options?: HarnessOptions) => {
   const database = BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
     Layer.provide(NodeServices.layer),
   );
   const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
   const botService = BotService.layer.pipe(Layer.provideMerge(repository));
   const threadControl = ThreadControlStore.layer.pipe(Layer.provideMerge(repository));
-  return BotHandoffService.layer.pipe(
-    Layer.provideMerge(Layer.mergeAll(botService, threadControl)),
+  const base = Layer.mergeAll(botService, threadControl);
+  if (options?.conversation !== true) {
+    return BotHandoffService.layer.pipe(Layer.provideMerge(base));
+  }
+  const conversation = BotConversationService.layer.pipe(
+    Layer.provideMerge(Layer.mergeAll(botService, repository, database)),
+    Layer.provideMerge(conversationSupportLayer),
   );
+  return BotHandoffService.layer.pipe(Layer.provideMerge(Layer.mergeAll(base, conversation)));
 };
 
-const withHandoff = <A, E>(stateDir: string, use: Effect.Effect<A, E, HarnessServices>) =>
-  use.pipe(Effect.provide(harnessLayer(stateDir)));
+const withHandoff = <A, E>(
+  stateDir: string,
+  use: Effect.Effect<A, E, HarnessServices>,
+  options?: HarnessOptions,
+) => use.pipe(Effect.provide(harnessLayer(stateDir, options)));
 
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, never>,
@@ -48,9 +147,6 @@ const withTempDir = <A, E>(
       Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
   }).pipe(Effect.provide(NodeServices.layer));
-
-const sourceEnvironment = EnvironmentId.make("env-source");
-const workerEnvironment = EnvironmentId.make("env-remote-worker");
 
 class SimulatedNotifyFailure extends Schema.TaggedError<SimulatedNotifyFailure>()(
   "SimulatedNotifyFailure",
@@ -158,6 +254,31 @@ const botKickoffSource = (botId: string) =>
       ),
     );
     return rows[0]?.kickoff_source ?? null;
+  });
+
+const chatBindingRow = (chatId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly status: string;
+            readonly is_current: number;
+            readonly thread_id: string;
+            readonly environment_id: string;
+            readonly generation: number;
+          }>`
+            SELECT status, is_current, thread_id, environment_id, generation
+            FROM chat_bindings
+            WHERE chat_id = ${chatId}
+            ORDER BY generation DESC
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0];
   });
 
 describe("BotHandoffService", () => {
@@ -966,6 +1087,78 @@ describe("BotHandoffService", () => {
           }),
         ),
       ),
+  );
+
+  it.effect("binds a new_blank bot's Home chat to a ready native thread before notify", () =>
+    withTempDir((stateDir) =>
+      withHandoff(
+        stateDir,
+        Effect.gen(function* () {
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const repository = yield* BotRepository.BotRepository;
+          const result = yield* handoff.handOffThread({
+            sourceEnvironmentId: sourceEnvironment,
+            sourceThreadId: ThreadId.make("thread-native-home"),
+            messagePosition: 1,
+            target: { kind: "new_blank", name: "Native Home Bot" },
+            goal: "Ship with a bound home",
+            clientRequestId: "handoff-native-home",
+            notifyBot: async () => "session-native-home",
+          });
+          assert.equal(result.replayed, false);
+          const home = yield* repository.getHomeChat(result.botId);
+          assert.equal(home.chatId, result.chatId);
+          const binding = yield* chatBindingRow(home.chatId);
+          assert.equal(binding?.status, "ready");
+          assert.equal(binding?.is_current, 1);
+          assert.equal(binding?.environment_id, String(sourceEnvironment));
+          assert.isAbove(binding?.thread_id.length ?? 0, 0);
+          assert.match(binding?.thread_id ?? "", /^thread:bot-handoff-native-/);
+
+          // A notify failure must not leave the newly created bot without a bound Home thread.
+          const failure = flowError(
+            yield* Effect.flip(
+              handoff.handOffThread({
+                sourceEnvironmentId: sourceEnvironment,
+                sourceThreadId: ThreadId.make("thread-native-home-notify-fail"),
+                messagePosition: 1,
+                target: { kind: "new_blank", name: "Notify Fail Native Bot" },
+                clientRequestId: "handoff-native-home-notify-fail",
+                notifyBot: async () => {
+                  throw new Error("notify unavailable");
+                },
+              }),
+            ),
+          );
+          assert.equal(failure.stage, "notify");
+          const database = yield* BotPersistence.BotDatabase;
+          const rows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly bot_id: string; readonly chat_id: string | null }>`
+                    SELECT bot_id, chat_id
+                    FROM bot_handoffs
+                    WHERE handoff_id = ${failure.handoffId}
+                    LIMIT 1
+                  `,
+            ),
+          );
+          const failedRow = rows[0];
+          assert.isDefined(failedRow);
+          if (failedRow === undefined || failedRow.chat_id === null) {
+            throw new Error("expected the failed handoff to resolve its Home chat");
+          }
+          const failedHome = yield* repository.getHomeChat(failedRow.bot_id);
+          assert.equal(failedHome.chatId, failedRow.chat_id);
+          const failedBinding = yield* chatBindingRow(failedHome.chatId);
+          assert.equal(failedBinding?.status, "ready");
+          assert.equal(failedBinding?.is_current, 1);
+          assert.isAbove(failedBinding?.thread_id.length ?? 0, 0);
+        }),
+        { conversation: true },
+      ),
+    ),
   );
 
   it.effect(

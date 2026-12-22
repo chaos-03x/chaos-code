@@ -269,7 +269,7 @@ const make = Effect.gen(function* () {
     );
     const changeNote = buildChangeNote(changedPaths, compacted);
     const parts = freshSession
-      ? [kickoffText, preamble]
+      ? [kickoffText, compacted ? changeNote : null, preamble]
       : [kickoffText, changeNote, changedHomeContent(changedPaths, soul, memory) || null];
     const text = parts
       .filter((part): part is string => part !== null && part.trim().length > 0)

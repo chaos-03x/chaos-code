@@ -1,22 +1,35 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
 import * as BotService from "../bots/runtime/BotService.ts";
 import * as BotSchema from "../bots/store/BotSchema.ts";
@@ -68,8 +81,92 @@ const boundScope = threadScope(boundThreadId, boundProviderSessionId);
 
 interface LayerHarnessOptions {
   readonly includeAutomation?: boolean | undefined;
+  readonly includeConversation?: boolean | undefined;
   readonly automationCalls?: Array<string> | undefined;
+  readonly launchControl?: { failNext: boolean } | undefined;
 }
+
+const mcpTestProvider = Schema.decodeSync(ServerProvider)({
+  instanceId: providerInstanceId,
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  models: [
+    {
+      slug: "mock-model",
+      name: "Mock model",
+      isCustom: false,
+      isDefault: true,
+      capabilities: null,
+    },
+  ],
+  slashCommands: [],
+  skills: [],
+});
+
+let launchCount = 0;
+
+const layerConversationTestSupport = (options?: {
+  readonly launchControl?: { failNext: boolean } | undefined;
+}) =>
+  Layer.mergeAll(
+    Layer.succeed(
+      ThreadLaunchService.ThreadLaunchService,
+      ThreadLaunchService.ThreadLaunchService.of({
+        launch: (input) => {
+          if (options?.launchControl?.failNext === true) {
+            options.launchControl.failNext = false;
+            return Effect.fail(
+              new ThreadLaunchService.ThreadLaunchError({
+                operation: "create-thread",
+                commandId: input.commandId,
+                projectId: input.projectId,
+                cause: new Error("simulated thread launch failure"),
+              }),
+            );
+          }
+          launchCount += 1;
+          return Effect.succeed({
+            threadId: ThreadId.make(`thread:bot-mcp-native-${launchCount}`),
+            projection: {} as never,
+            resumed: false,
+          });
+        },
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die("unused in the bot MCP harness"),
+        prepareRun: () => Effect.void,
+      }),
+    ),
+    Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-mcp-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-mcp-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-mcp-native"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-mcp-projects",
+        createNamedProject: () => Effect.die("unused in the bot MCP harness"),
+      }),
+    ),
+    Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({ environmentId } as never),
+      }),
+    ),
+    ProviderRegistryMock.layer([mcpTestProvider]),
+  );
 
 const layerHarness = (
   stateDir: string,
@@ -122,7 +219,16 @@ const layerHarness = (
       : automationCalls === undefined
         ? realAutomationLayer
         : spyAutomationLayer;
-  const base = McpHttpServer.layerBotToolkit.pipe(
+  const layerConversation =
+    options?.includeConversation === false
+      ? undefined
+      : BotConversationService.layer.pipe(
+          Layer.provideMerge(Layer.mergeAll(layerBotService, layerRepository, layerDatabase)),
+          Layer.provideMerge(
+            layerConversationTestSupport({ launchControl: options?.launchControl }),
+          ),
+        );
+  const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(layerHandoff),
     Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -130,6 +236,10 @@ const layerHarness = (
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(NodeCrypto.layer),
   );
+  const base =
+    layerConversation === undefined
+      ? baseWithoutConversation
+      : baseWithoutConversation.pipe(Layer.provideMerge(layerConversation));
   return layerAutomation === undefined ? base : base.pipe(Layer.provideMerge(layerAutomation));
 };
 
@@ -137,13 +247,14 @@ const layerHarness = (
  * The production wiring: the bot toolkit sits on the bot runtime, so MCP memory writes and the
  * snapshot store that remote hosts receive share one database.
  */
-const layerRuntimeHarness = (stateDir: string) =>
+const layerRuntimeHarness = (stateDir: string, options?: LayerHarnessOptions) =>
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(NodeCrypto.layer),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
+    Layer.provideMerge(layerConversationTestSupport({ launchControl: options?.launchControl })),
     Layer.orDie,
   );
 
@@ -225,6 +336,17 @@ const seedBot = (botId: string, activeEpoch = 1) =>
 
 const chatBindingFixtureBotId = "__bot_mcp_chat_binding_fixture__";
 
+const fixtureChatIdFor = (botId: string, threadId: ThreadId) =>
+  `fixture-chat-${botId}-${String(threadId).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+
+const parseChatBindingId = (bindingId: string) => {
+  const match = /^chat:(.+):g(\d+)$/.exec(bindingId);
+  const generation = match === null ? undefined : Number(match[2]);
+  return match?.[1] !== undefined && generation !== undefined && Number.isSafeInteger(generation)
+    ? { chatId: match[1], generation }
+    : undefined;
+};
+
 const seedChatBindingWithSql = (
   sql: SqlClient.SqlClient,
   input: {
@@ -241,9 +363,9 @@ const seedChatBindingWithSql = (
       LIMIT 1
     `;
     if (tableRows.length === 0) return;
-    const match = /^chat:(.+):g([1-9]\d*)$/.exec(input.bindingId);
-    const chatId = match?.[1] ?? `fixture-chat-${input.botId}-${String(input.threadId)}`;
-    const generation = match === null ? 1 : Number(match[2]);
+    const parsed = parseChatBindingId(input.bindingId);
+    const chatId = parsed?.chatId ?? fixtureChatIdFor(input.botId, input.threadId);
+    const generation = parsed?.generation ?? 1;
     const chatRows = yield* sql<{ readonly chat_id: string }>`
       SELECT chat_id FROM chats WHERE chat_id = ${chatId} LIMIT 1
     `;
@@ -348,7 +470,9 @@ const bindSession = (options: {
     const roleKind = options.roleKind ?? "conversation";
     const bindingId =
       options.bindingId ??
-      `binding-${options.botId}-${options.threadId}-${options.providerSessionId}`;
+      (roleKind === "conversation"
+        ? `chat:${fixtureChatIdFor(options.botId, options.threadId)}:g1`
+        : `binding-${options.botId}-${options.threadId}-${options.providerSessionId}`);
     yield* db.transaction(
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
         Effect.gen(function* () {
@@ -411,6 +535,31 @@ const countRevisions = (botId: string) =>
       ),
     );
     return rows[0]?.count ?? 0;
+  });
+
+const chatBindingRow = (chatId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly status: string;
+            readonly is_current: number;
+            readonly thread_id: string;
+            readonly environment_id: string;
+            readonly generation: number;
+          }>`
+            SELECT status, is_current, thread_id, environment_id, generation
+            FROM chat_bindings
+            WHERE chat_id = ${chatId}
+            ORDER BY generation DESC
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0];
   });
 
 const countItemComments = (itemId: string) =>
@@ -1688,7 +1837,7 @@ it.effect(
           botId: "bot-1",
           threadId: plainThreadId,
           providerSessionId: plainSessionId,
-          bindingId: "plain-binding",
+          bindingId: "chat:chat-plain-binding:g1",
         });
         const plainScope = threadScope(plainThreadId, plainSessionId);
         const plainAllowed = yield* callTool(
@@ -1718,6 +1867,78 @@ it.effect(
         });
       }).pipe(Effect.provide(layerHarness(stateDir))),
     ),
+);
+
+it.effect(
+  "fails closed for malformed conversation binding ids even when a ready chat binding exists",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        const legacyThreadId = ThreadId.make("thread-legacy-binding");
+        const legacySessionId = "session-legacy-binding";
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: legacyThreadId,
+          providerSessionId: legacySessionId,
+          bindingId: "legacy-binding",
+        });
+        expect(yield* chatBindingRow(fixtureChatIdFor("bot-1", legacyThreadId))).toMatchObject({
+          status: "ready",
+          is_current: 1,
+          thread_id: String(legacyThreadId),
+        });
+        const legacyScope = threadScope(legacyThreadId, legacySessionId);
+        const read = yield* callTool("bot_memory_read", { path: memoryPath }, legacyScope);
+        expect(read.isError).toBe(true);
+        expect(declaredFailure(read)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+          message: expect.stringContaining("malformed binding id"),
+        });
+        const write = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "legacy-write", path: memoryPath, content: "denied" },
+          legacyScope,
+        );
+        expect(write.isError).toBe(true);
+        expect(declaredFailure(write)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect("bot_chat_open fails cleanly through MCP when BotConversationService is absent", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+      expect(opened.isError).toBe(true);
+      expect(declaredFailure(opened)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_unavailable",
+        message:
+          "BotConversationService is unavailable; cannot open or reset chats without native thread binding.",
+      });
+      const reset = yield* callTool("bot_chat_reset", {}, boundScope);
+      expect(reset.isError).toBe(true);
+      expect(declaredFailure(reset)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_unavailable",
+      });
+    }).pipe(
+      Effect.provide(
+        layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { includeConversation: false }),
+      ),
+    ),
+  ),
 );
 
 it.effect("rejects a mismatched botId claim and keeps each bot's memory isolated", () =>
@@ -1896,15 +2117,38 @@ it.effect("opens, lists and resets chats on the bound bot", () =>
         botId: "bot-1",
         epoch: 1,
         created: true,
-        chat: { kind: "home", status: "open", title: "Home" },
+        chat: {
+          kind: "home",
+          status: "open",
+          title: "Home",
+          environmentId: String(environmentId),
+          locationState: "ready",
+          threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+          metadata: {
+            environmentId: String(environmentId),
+            locationState: "ready",
+            threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+          },
+        },
       });
-      const homeChatId = (openedHome.structuredContent as { chat: { chatId: string } }).chat.chatId;
+      const openedHomeContent = openedHome.structuredContent as {
+        chat: { chatId: string; metadata: { threadId: string } };
+      };
+      const homeChatId = openedHomeContent.chat.chatId;
+      const homeThreadId = openedHomeContent.chat.metadata.threadId;
+      const homeBinding = yield* chatBindingRow(homeChatId);
+      expect(homeBinding).toMatchObject({
+        status: "ready",
+        is_current: 1,
+        thread_id: homeThreadId,
+        environment_id: String(environmentId),
+      });
 
       const homeAgain = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
       expect(homeAgain.isError).toBe(false);
       expect(homeAgain.structuredContent).toMatchObject({
         created: false,
-        chat: { chatId: homeChatId },
+        chat: { chatId: homeChatId, metadata: { threadId: homeThreadId } },
       });
 
       const side = yield* callTool(
@@ -1920,8 +2164,22 @@ it.effect("opens, lists and resets chats on the bound bot", () =>
           kind: "side",
           title: "Side investigation",
           parentChatId: homeChatId,
-          metadata: { parentChatId: homeChatId },
+          metadata: {
+            parentChatId: homeChatId,
+            environmentId: String(environmentId),
+            locationState: "ready",
+            threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+          },
         },
+      });
+      const sideThreadId = (side.structuredContent as { chat: { metadata: { threadId: string } } })
+        .chat.metadata.threadId;
+      const sideBinding = yield* chatBindingRow("chat-side-1");
+      expect(sideBinding).toMatchObject({
+        status: "ready",
+        is_current: 1,
+        thread_id: sideThreadId,
+        environment_id: String(environmentId),
       });
 
       const sideAgain = yield* callTool(
@@ -1932,7 +2190,7 @@ it.effect("opens, lists and resets chats on the bound bot", () =>
       expect(sideAgain.isError).toBe(false);
       expect(sideAgain.structuredContent).toMatchObject({
         created: false,
-        chat: { chatId: "chat-side-1" },
+        chat: { chatId: "chat-side-1", metadata: { threadId: sideThreadId } },
       });
 
       const listed = yield* callTool("bot_chat_list", {}, boundScope);
@@ -1943,20 +2201,183 @@ it.effect("opens, lists and resets chats on the bound bot", () =>
         chats: [{ chatId: "chat-side-1" }],
       });
 
-      const reset = yield* callTool(
-        "bot_chat_reset",
-        { chatId: "chat-home-2", title: "Fresh home" },
-        boundScope,
-      );
+      const reset = yield* callTool("bot_chat_reset", { chatId: "chat-home-2" }, boundScope);
       expect(reset.isError).toBe(false);
       expect(reset.structuredContent).toMatchObject({
         botId: "bot-1",
         epoch: 1,
-        archivedChat: { chatId: homeChatId, status: "archived" },
-        homeChat: { chatId: "chat-home-2", kind: "home", status: "open", title: "Fresh home" },
+        previousChatId: homeChatId,
+        archivedChat: {
+          chatId: homeChatId,
+          status: "archived",
+          environmentId: String(environmentId),
+          locationState: "closed",
+          threadId: homeThreadId,
+          metadata: {
+            environmentId: String(environmentId),
+            locationState: "closed",
+            threadId: homeThreadId,
+          },
+        },
+        chat: {
+          chatId: "chat-home-2",
+          kind: "home",
+          status: "open",
+          environmentId: String(environmentId),
+          locationState: "ready",
+          threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+        },
+        homeChat: {
+          chatId: "chat-home-2",
+          kind: "home",
+          status: "open",
+          title: "Home",
+          environmentId: String(environmentId),
+          locationState: "ready",
+          threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+          metadata: {
+            previousChatId: homeChatId,
+            environmentId: String(environmentId),
+            locationState: "ready",
+            threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+          },
+        },
+      });
+      const resetThreadId = (
+        reset.structuredContent as { homeChat: { metadata: { threadId: string } } }
+      ).homeChat.metadata.threadId;
+      expect(resetThreadId).not.toBe(homeThreadId);
+      expect(yield* chatBindingRow(homeChatId)).toMatchObject({
+        status: "superseded",
+        is_current: 0,
+        thread_id: homeThreadId,
+      });
+      expect(yield* chatBindingRow("chat-home-2")).toMatchObject({
+        status: "ready",
+        is_current: 1,
+        thread_id: resetThreadId,
+        environment_id: String(environmentId),
       });
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
+);
+
+it.effect(
+  "bot_chat_reset from the current Home thread succeeds and a launch failure keeps the previous Home usable",
+  () =>
+    withTempDir((stateDir) => {
+      const launchControl = { failNext: false };
+      return Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const openedHome = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(openedHome.isError).toBe(false);
+        const home = openedHome.structuredContent as {
+          chat: { chatId: string; metadata: { threadId: string } };
+        };
+        const homeChatId = home.chat.chatId;
+        const homeThreadId = ThreadId.make(home.chat.metadata.threadId);
+
+        const db = yield* BotDatabase.BotDatabase;
+        const homeSessionId = "session-home-turn";
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMcpService.issueBotSessionBindingWithSql(sql, {
+              botId: "bot-1",
+              environmentId,
+              threadId: homeThreadId,
+              providerInstanceId,
+              providerSessionId: homeSessionId,
+              bindingId: `chat:${homeChatId}:g1`,
+              botEpoch: 1,
+              roleKind: "conversation",
+              controlVersion: 0,
+            }),
+          ),
+        );
+        const homeTurnScope = threadScope(homeThreadId, homeSessionId);
+        const resetFromHome = yield* callTool("bot_chat_reset", {}, homeTurnScope);
+        expect(resetFromHome.isError).toBe(false);
+        expect(resetFromHome.structuredContent).toMatchObject({
+          botId: "bot-1",
+          archivedChat: { chatId: homeChatId, status: "archived" },
+          homeChat: {
+            kind: "home",
+            status: "open",
+            metadata: {
+              previousChatId: homeChatId,
+              environmentId: String(environmentId),
+              locationState: "ready",
+              threadId: expect.stringMatching(/^thread:bot-mcp-native-/),
+            },
+          },
+        });
+        const sessionRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly status: string }>`
+                SELECT status
+                FROM bot_session_bindings
+                WHERE thread_id = ${String(homeThreadId)}
+                  AND provider_session_id = ${homeSessionId}
+                ORDER BY created_at DESC
+                LIMIT 1
+              `,
+          ),
+        );
+        expect(sessionRows[0]?.status).toBe("active");
+
+        // A failed replacement launch leaves the current Home chat and its ready binding intact.
+        yield* seedBot("bot-reset-fail");
+        yield* bindSession({
+          botId: "bot-reset-fail",
+          threadId: ThreadId.make("thread-reset-fail"),
+          providerSessionId: "session-reset-fail",
+        });
+        const resetFailScope = threadScope(
+          ThreadId.make("thread-reset-fail"),
+          "session-reset-fail",
+        );
+        const currentHome = yield* callTool("bot_chat_open", { kind: "home" }, resetFailScope);
+        expect(currentHome.isError).toBe(false);
+        const currentChatId = (currentHome.structuredContent as { chat: { chatId: string } }).chat
+          .chatId;
+        const currentBinding = yield* chatBindingRow(currentChatId);
+        expect(currentBinding).toMatchObject({ status: "ready", is_current: 1 });
+        launchControl.failNext = true;
+        const failedReset = yield* callTool("bot_chat_reset", {}, resetFailScope);
+        expect(failedReset.isError).toBe(true);
+        expect(declaredFailure(failedReset)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        const afterFailedReset = yield* callTool("bot_chat_open", { kind: "home" }, resetFailScope);
+        expect(afterFailedReset.isError).toBe(false);
+        expect(afterFailedReset.structuredContent).toMatchObject({
+          created: false,
+          chat: {
+            chatId: currentChatId,
+            status: "open",
+            metadata: {
+              locationState: "ready",
+              threadId: currentBinding?.thread_id,
+            },
+          },
+        });
+        expect(yield* chatBindingRow(currentChatId)).toMatchObject({
+          status: "ready",
+          is_current: 1,
+          thread_id: currentBinding?.thread_id,
+        });
+      }).pipe(
+        Effect.provide(layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { launchControl })),
+      );
+    }),
 );
 
 it.effect("creates, lists, updates and comments on bot items with conflict checks", () =>

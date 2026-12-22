@@ -21,6 +21,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
+import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
 import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -399,11 +400,33 @@ it.live(
           providerSessionId,
           providerThreadId: ProviderThreadId.make("provider-thread-first"),
         });
+        // Provider acceptance records the delta baseline, not first-run completion.
+        assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "pending");
+
+        const stillFirstRun = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-second"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-first"),
+          isFreshSession: false,
+        });
+        assert.isString(stillFirstRun);
+        if (stillFirstRun !== null) assert.include(stillFirstRun, BOT_CREATED_KICKOFF);
+        assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "pending");
+
+        yield* turnContext.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make("run-second"),
+          status: "completed",
+          hasAssistantReply: true,
+        });
         assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "delivered");
 
         const delta = yield* turnContext.resolveTurnContext({
           threadId: homeThreadId,
-          runId: RunId.make("run-second"),
+          runId: RunId.make("run-third"),
           providerInstanceId,
           providerSessionId,
           providerThreadId: ProviderThreadId.make("provider-thread-first"),
@@ -412,6 +435,231 @@ it.live(
         assert.isNull(delta);
       }),
     ),
+);
+
+it.live(
+  "compaction completion re-injects soul, memory and rules on the next turn without file changes",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const repository = yield* BotRepository.BotRepository;
+        const turnContext = yield* BotUpstreamHooks.BotTurnContextHook;
+
+        const created = yield* conversation.createBot({
+          name: "Compaction bot",
+          soulContent: "# Soul\nKeep the compaction invariant.",
+        });
+        const homeThreadId = created.homeChat.threadId;
+        if (homeThreadId === null) return;
+        const botId = created.bot.botId;
+        const providerSessionId = ProviderSessionId.make(`session-compaction-${botId}`);
+        const providerThreadId = ProviderThreadId.make("provider-thread-compaction");
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: "Remember the compacted fact.",
+        });
+
+        const first = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-first"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: true,
+        });
+        assert.isString(first);
+        if (first === null) return;
+        assert.include(first, "Keep the compaction invariant.");
+        assert.include(first, "Remember the compacted fact.");
+        yield* turnContext.onTurnContextDelivered({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-first"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+        });
+        yield* turnContext.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-first"),
+          status: "completed",
+          hasAssistantReply: true,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+
+        const unchanged = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-unchanged"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: false,
+        });
+        assert.isNull(unchanged);
+
+        yield* turnContext.onCompactionCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+        });
+
+        const afterCompaction = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-next"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: false,
+        });
+        assert.isString(afterCompaction);
+        if (afterCompaction === null) return;
+        assert.include(afterCompaction, "## SOUL.md");
+        assert.include(afterCompaction, "Keep the compaction invariant.");
+        assert.include(afterCompaction, "## MEMORY.md");
+        assert.include(afterCompaction, "Remember the compacted fact.");
+        assert.include(afterCompaction, "## Core rules");
+        assert.include(afterCompaction, "the conversation was compacted");
+        assert.notInclude(afterCompaction, BOT_FIRST_RUN_RULES);
+
+        yield* turnContext.onTurnContextDelivered({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-next"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+        });
+        const settled = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-compaction-settled"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: false,
+        });
+        assert.isNull(settled);
+      }),
+    ),
+);
+
+it.live("first run rides Home turns and ends only after a completed Home reply", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const turnContext = yield* BotUpstreamHooks.BotTurnContextHook;
+
+      const created = yield* conversation.createBot({
+        name: "First run bot",
+        soulContent: "# Soul\nGreet once, then help.",
+      });
+      const homeThreadId = created.homeChat.threadId;
+      if (homeThreadId === null) return;
+      const botId = created.bot.botId;
+      const providerSessionId = ProviderSessionId.make(`session-first-run-${botId}`);
+      const providerThreadId = ProviderThreadId.make("provider-thread-first-run");
+
+      const homeTurn = (runId: string, extra?: { readonly firstRunEligible?: boolean }) =>
+        turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make(runId),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: true,
+          ...extra,
+        });
+
+      const first = yield* homeTurn("run-home-first");
+      assert.isString(first);
+      if (first === null) return;
+      assert.include(first, BOT_FIRST_RUN_RULES);
+      assert.include(first, BOT_CREATED_KICKOFF);
+      assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+
+      yield* turnContext.onTurnContextDelivered({
+        threadId: homeThreadId,
+        runId: RunId.make("run-home-first"),
+        providerInstanceId,
+        providerSessionId,
+        providerThreadId,
+      });
+      assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+
+      for (const rejected of [
+        { runId: "run-home-failed", status: "failed", hasAssistantReply: true },
+        { runId: "run-home-interrupted", status: "interrupted", hasAssistantReply: false },
+        { runId: "run-home-no-reply", status: "completed", hasAssistantReply: false },
+      ] as const) {
+        yield* turnContext.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make(rejected.runId),
+          status: rejected.status,
+          hasAssistantReply: rejected.hasAssistantReply,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+      }
+
+      const automationTurn = yield* homeTurn("run-home-automation", {
+        firstRunEligible: false,
+      });
+      assert.isString(automationTurn);
+      if (automationTurn !== null) {
+        assert.notInclude(automationTurn, BOT_FIRST_RUN_RULES);
+        assert.notInclude(automationTurn, BOT_CREATED_KICKOFF);
+        assert.include(automationTurn, "## SOUL.md");
+        assert.include(automationTurn, "## MEMORY.md");
+      }
+      assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+
+      const sideChat = yield* conversation.openSideChat({ botId, title: "Side chat" });
+      const sideThreadId = sideChat.threadId;
+      assert.isNotNull(sideThreadId);
+      if (sideThreadId !== null) {
+        const side = yield* turnContext.resolveTurnContext({
+          threadId: sideThreadId,
+          runId: RunId.make("run-side"),
+          providerInstanceId,
+          providerSessionId: ProviderSessionId.make(`session-side-${botId}`),
+          providerThreadId: ProviderThreadId.make("provider-thread-side"),
+          isFreshSession: true,
+        });
+        assert.isString(side);
+        if (side !== null) {
+          assert.notInclude(side, BOT_FIRST_RUN_RULES);
+          assert.notInclude(side, BOT_CREATED_KICKOFF);
+          assert.include(side, "## SOUL.md");
+          assert.include(side, "## MEMORY.md");
+        }
+        yield* turnContext.onTurnCompleted!({
+          environmentId,
+          threadId: sideThreadId,
+          runId: RunId.make("run-side"),
+          status: "completed",
+          hasAssistantReply: true,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+      }
+
+      yield* turnContext.onTurnCompleted!({
+        environmentId,
+        threadId: homeThreadId,
+        runId: RunId.make("run-home-done"),
+        status: "completed",
+        hasAssistantReply: true,
+      });
+      assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+
+      const after = yield* homeTurn("run-home-after");
+      assert.isString(after);
+      if (after !== null) {
+        assert.notInclude(after, BOT_FIRST_RUN_RULES);
+        assert.notInclude(after, BOT_CREATED_KICKOFF);
+        assert.include(after, "## SOUL.md");
+        assert.include(after, "## MEMORY.md");
+      }
+    }),
+  ),
 );
 
 it.live("a user message on the Home conversation thread never takes over the thread", () =>

@@ -1,0 +1,88 @@
+// Source: stablyai/orca @ fd496e64a (MIT), Copyright (c) 2026 Lovecast Inc.
+// Permanent anti-drift gate for the bot preamble against the registered BotToolkit.
+
+// oxlint-disable effecttsgo/node-builtin-import -- reads botPreamble.ts source to catch ghost or undocumented tool identifiers.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import { describe, expect, it } from "@effect/vitest";
+
+import { BotToolkit } from "../../mcp/toolkits/bots/tools.ts";
+import { BOT_QUIET_MARKER, botRulesBlock, buildBotPreamble } from "./botPreamble.ts";
+
+const CONCRETE_TOOL_PATTERN = /\bbot_[a-z0-9]+(?:_[a-z0-9]+)*\b/g;
+const WILDCARD_FAMILY_PATTERN = /\bbot_[a-z0-9]+(?:_[a-z0-9]+)*_\*/g;
+const GHOST_PHRASES = [
+  /bot_chat_\*`?\s*\(`list`, `read`/i,
+  /\breact(?:ion|ions)?\b/i,
+  /bot_chat_\*`?\s+attachments/i,
+  /automation capability\/trigger list/i,
+] as const;
+
+describe("botPreamble tool anti-drift gate", () => {
+  const registeredToolNames = Object.values(BotToolkit.tools).map((tool) => tool.name);
+  const preambleSource = NodeFS.readFileSync(
+    NodePath.join(import.meta.dirname, "botPreamble.ts"),
+    "utf8",
+  );
+
+  it("mentions only concrete bot tools that are registered in BotToolkit", () => {
+    const input = {
+      name: "Gate Bot",
+      agent: "codex",
+      soul: "# Soul\n",
+      memory: "- fact",
+    };
+    const texts = [
+      preambleSource,
+      botRulesBlock(),
+      botRulesBlock("claude"),
+      buildBotPreamble(input),
+      buildBotPreamble({ ...input, firstRun: true }),
+    ];
+    for (const text of texts) {
+      for (const toolName of text.match(CONCRETE_TOOL_PATTERN) ?? []) {
+        expect(registeredToolNames, toolName).toContain(toolName);
+      }
+    }
+
+    const families = preambleSource.match(WILDCARD_FAMILY_PATTERN) ?? [];
+    expect(families.length).toBeGreaterThan(0);
+    for (const family of families) {
+      const prefix = family.slice(0, -1);
+      expect(
+        registeredToolNames.some((toolName) => toolName.startsWith(prefix)),
+        family,
+      ).toBe(true);
+    }
+  });
+
+  it("documents every registered BotToolkit tool in botRulesBlock", () => {
+    const rules = botRulesBlock();
+    const documented = new Set(rules.match(CONCRETE_TOOL_PATTERN) ?? []);
+    for (const toolName of registeredToolNames) {
+      expect(rules, toolName).toContain(toolName);
+    }
+    expect([...documented].toSorted()).toEqual([...registeredToolNames].toSorted());
+
+    for (const firstRun of [false, true]) {
+      const preamble = buildBotPreamble({
+        name: "Gate Bot",
+        agent: "codex",
+        soul: "# Soul\n",
+        memory: null,
+        firstRun,
+      });
+      expect(preamble).toContain(BOT_QUIET_MARKER);
+      for (const toolName of registeredToolNames) {
+        expect(preamble, toolName).toContain(toolName);
+      }
+    }
+  });
+
+  it("contains no ghost chat or automation subcommand claims", () => {
+    for (const phrase of GHOST_PHRASES) {
+      expect(preambleSource, String(phrase)).not.toMatch(phrase);
+    }
+  });
+});

@@ -1,5 +1,6 @@
 import type {
   CommandId,
+  EnvironmentId,
   MessageId,
   ProviderInstanceId,
   ProviderSessionId,
@@ -28,6 +29,8 @@ export interface BotTurnContextHookInput {
   readonly providerSessionId: ProviderSessionId;
   readonly providerThreadId: ProviderThreadId;
   readonly isFreshSession: boolean;
+  /** False for background automation or other non-owner sends that must not start first run. */
+  readonly firstRunEligible?: boolean | undefined;
 }
 
 export interface BotTurnContextDeliveredInput {
@@ -38,11 +41,26 @@ export interface BotTurnContextDeliveredInput {
   readonly providerThreadId: ProviderThreadId;
 }
 
+export interface BotTurnCompletedInput {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly status: string;
+  readonly hasAssistantReply: boolean;
+}
+
+export interface BotCompactionCompletedInput {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}
+
 export class BotTurnContextHook extends Context.Service<
   BotTurnContextHook,
   {
     readonly resolveTurnContext: (input: BotTurnContextHookInput) => Effect.Effect<string | null>;
     readonly onTurnContextDelivered: (input: BotTurnContextDeliveredInput) => Effect.Effect<void>;
+    readonly onTurnCompleted?: (input: BotTurnCompletedInput) => Effect.Effect<void>;
+    readonly onCompactionCompleted?: (input: BotCompactionCompletedInput) => Effect.Effect<void>;
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotTurnContextHook") {}
 
@@ -158,6 +176,8 @@ export const layerBotTurnContextHookNoop: Layer.Layer<BotTurnContextHook> = Laye
     onTurnContextDelivered: Effect.fn("BotTurnContextHook.onTurnContextDelivered")(
       () => Effect.void,
     ),
+    onTurnCompleted: Effect.fn("BotTurnContextHook.onTurnCompleted")(() => Effect.void),
+    onCompactionCompleted: Effect.fn("BotTurnContextHook.onCompactionCompleted")(() => Effect.void),
   }),
 );
 

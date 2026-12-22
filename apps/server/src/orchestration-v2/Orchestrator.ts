@@ -273,6 +273,7 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -20179,6 +20180,79 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
   });
+  const notifyBotRunTerminal = Effect.fn("Orchestrator.notifyBotRunTerminal")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+  ) {
+    const hook = yield* Effect.serviceOption(BotUpstreamHooks.BotTurnContextHook);
+    if (Option.isNone(hook)) return;
+    const onTurnCompleted = hook.value.onTurnCompleted;
+    const onCompactionCompleted = hook.value.onCompactionCompleted;
+    if (onTurnCompleted === undefined && onCompactionCompleted === undefined) return;
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    if (Option.isNone(environment)) return;
+    const environmentId = yield* environment.value.getEnvironmentId;
+    const records = yield* projectionStore.getThreadRecords(threadId, ["messages", "turnItems"], {
+      messageIds: [run.userMessageId],
+      turnItemRunIds: [run.id],
+      turnItemTypes: ["assistant_message", "compaction"],
+    });
+    const compactionCompleted = records.turnItems.some(
+      (item) =>
+        item.type === "compaction" && item.status === "completed" && item.providerTurnId !== null,
+    );
+    if (compactionCompleted && onCompactionCompleted !== undefined) {
+      yield* onCompactionCompleted({ environmentId, threadId }).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("Bot compaction hook failed", {
+              threadId,
+              runId: run.id,
+              cause,
+            }).pipe(Effect.asVoid),
+        ),
+      );
+    }
+    if (run.status !== "completed" || onTurnCompleted === undefined) return;
+    const userMessage = records.messages.find((message) => message.id === run.userMessageId);
+    const ownerTurn =
+      userMessage === undefined
+        ? true
+        : userMessage.createdBy === "user" &&
+          userMessage.scheduledTaskId === undefined &&
+          userMessage.notification === undefined &&
+          userMessage.delegatedCompletion === undefined &&
+          !userMessage.text.trimStart().startsWith("/");
+    if (!ownerTurn) return;
+    const hasAssistantReply = records.turnItems.some(
+      (item) =>
+        item.type === "assistant_message" &&
+        item.status === "completed" &&
+        !item.streaming &&
+        item.phase !== "commentary" &&
+        item.phase !== "partial_answer" &&
+        (item.text.trim().length > 0 || (item.attachments?.length ?? 0) > 0),
+    );
+    yield* onTurnCompleted({
+      environmentId,
+      threadId,
+      runId: run.id,
+      status: run.status,
+      hasAssistantReply,
+    }).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.logWarning("Bot turn completion hook failed", {
+            threadId,
+            runId: run.id,
+            cause,
+          }).pipe(Effect.asVoid),
+      ),
+    );
+  });
+
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent, afterCaptureFailure = false) {
       if (stored.event.type !== "run.updated") return;
@@ -20192,6 +20266,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
       if (awaitingCapture) yield* reactAfterFailedCapture(stored);
       if (terminal && !awaitingCapture) {
+        yield* notifyBotRunTerminal(threadId, run).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to notify bot hooks for a terminal run", {
+                  threadId,
+                  runId: run.id,
+                  cause,
+                }).pipe(Effect.asVoid),
+          ),
+        );
         if (run.restartContinuationOfRunId !== undefined) {
           // Before the parent hears of the failure: a pending continuation keeps the task open.
           const retries =

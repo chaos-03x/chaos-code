@@ -564,6 +564,7 @@ type UpstreamThreadRole =
       readonly botId: string;
       readonly chatId: string;
       readonly generation: number;
+      readonly chatKind: string;
     }
   | {
       readonly kind: "work";
@@ -583,13 +584,15 @@ const readUpstreamThreadRole = Effect.fnUntraced(function* (
       readonly chat_id: string;
       readonly bot_id: string;
       readonly generation: number;
+      readonly chat_kind: string;
     }>`
-      SELECT chat_id, bot_id, generation
-      FROM chat_bindings
-      WHERE environment_id = ${environmentId}
-        AND thread_id = ${threadId}
-        AND is_current = 1
-        AND status = 'ready'
+      SELECT cb.chat_id, cb.bot_id, cb.generation, c.kind AS chat_kind
+      FROM chat_bindings AS cb
+      JOIN chats AS c ON c.chat_id = cb.chat_id
+      WHERE cb.environment_id = ${environmentId}
+        AND cb.thread_id = ${threadId}
+        AND cb.is_current = 1
+        AND cb.status = 'ready'
       LIMIT 1
     `;
     const conversation = conversationRows[0];
@@ -599,6 +602,7 @@ const readUpstreamThreadRole = Effect.fnUntraced(function* (
         botId: conversation.bot_id,
         chatId: conversation.chat_id,
         generation: Number(conversation.generation),
+        chatKind: conversation.chat_kind,
       });
     }
   }
@@ -782,7 +786,6 @@ const fetchMaterializedBotHome = Effect.fnUntraced(function* (input: {
 });
 
 interface PendingTurnContext {
-  readonly deliversKickoff: boolean;
   readonly tracker: BotTurnContextService.BotTurnContextTracker;
 }
 
@@ -798,14 +801,23 @@ export const layerBotTurnContextHook: Layer.Layer<
     const database = yield* BotPersistence.BotDatabase;
     const repository = yield* BotRepository.BotRepository;
     const turnContext = yield* BotTurnContextService.BotTurnContextService;
+    const conversation = yield* BotConversationService.BotConversationService;
     const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const environmentId = yield* environment.getEnvironmentId;
-    // Resolving a turn must not commit anything. The baseline and the kickoff flag travel here
-    // until the provider accepts the turn, then `onTurnContextDelivered` commits both.
+    // Resolving a turn must not commit anything. The baseline travels here until the provider
+    // accepts the turn, then `onTurnContextDelivered` commits it. First run ends separately,
+    // only after a real Home chat turn completes.
     const pendingTurnContexts = yield* Ref.make<ReadonlyMap<string, PendingTurnContext>>(new Map());
+    const threadSessions = new Map<string, Set<string>>();
+    const rememberThreadSession = (threadId: ThreadId, sessionId: string) => {
+      const key = String(threadId);
+      const sessions = threadSessions.get(key) ?? new Set<string>();
+      sessions.add(sessionId);
+      threadSessions.set(key, sessions);
+    };
 
     const rememberPendingTurnContext = (runId: string, pending: PendingTurnContext) =>
       Ref.update(pendingTurnContexts, (current) => {
@@ -834,6 +846,7 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (Option.isNone(role)) return null;
       const threadRole = role.value;
       if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
+      rememberThreadSession(input.threadId, String(input.providerSessionId));
 
       const bot = yield* repository.getBot(threadRole.botId);
       const kickoff = yield* database
@@ -879,7 +892,10 @@ export const layerBotTurnContextHook: Layer.Layer<
       const metadata = parsePayloadObject(kickoffRow?.metadata_json ?? "{}") ?? {};
       const goal = typeof metadata.goal === "string" ? metadata.goal : null;
       const kickoffPending =
-        threadRole.kind === "conversation" && kickoffRow?.kickoff_status === "pending";
+        threadRole.kind === "conversation" &&
+        threadRole.chatKind === "home" &&
+        kickoffRow?.kickoff_status === "pending" &&
+        (input.firstRunEligible ?? true);
       const homeDirPath = yield* fetchMaterializedBotHome({
         botId: bot.botId,
         database,
@@ -899,15 +915,13 @@ export const layerBotTurnContextHook: Layer.Layer<
           goal,
         },
       });
-      yield* rememberPendingTurnContext(String(input.runId), {
-        deliversKickoff: kickoffPending && built.text !== null,
-        tracker: built.tracker,
-      });
+      yield* rememberPendingTurnContext(String(input.runId), { tracker: built.tracker });
       return built.text;
     });
 
     const onTurnContextDelivered = Effect.fn("BotRuntimeLayer.onBotTurnContextDelivered")(
       function* (input: BotUpstreamHooks.BotTurnContextDeliveredInput) {
+        rememberThreadSession(input.threadId, String(input.providerSessionId));
         const key = String(input.runId);
         const pending = (yield* Ref.get(pendingTurnContexts)).get(key);
         if (pending === undefined) return;
@@ -918,23 +932,55 @@ export const layerBotTurnContextHook: Layer.Layer<
           return next;
         });
         yield* turnContext.commitTurnContext(pending.tracker);
-        if (!pending.deliversKickoff) return;
-        const deliveredAt = DateTime.formatIso(yield* DateTime.now);
-        yield* database
-          .transaction(
-            Effect.flatMap(
-              SqlClient.SqlClient,
-              (sql) =>
-                sql`
-                  UPDATE bots
-                  SET kickoff_status = 'delivered', updated_at = ${deliveredAt}
-                  WHERE bot_id = ${pending.tracker.botId} AND kickoff_status = 'pending'
-                `,
-            ),
-          )
-          .pipe(Effect.ignore);
       },
     );
+
+    const onTurnCompleted = Effect.fn("BotRuntimeLayer.onBotTurnCompleted")(function* (
+      input: BotUpstreamHooks.BotTurnCompletedInput,
+    ) {
+      if (input.status !== "completed" || !input.hasAssistantReply) return;
+      yield* conversation.markKickoffDeliveredForHomeThread(input.environmentId, input.threadId);
+    });
+
+    const onCompactionCompleted = Effect.fn("BotRuntimeLayer.onBotCompactionCompleted")(function* (
+      input: BotUpstreamHooks.BotCompactionCompletedInput,
+    ) {
+      const resolved = yield* Effect.result(
+        conversation.resolveThreadRole(input.environmentId, input.threadId),
+      );
+      if (resolved._tag === "Failure") return;
+      const role = resolved.success;
+      if (
+        role.kind !== "conversation" &&
+        !(role.kind === "work" && role.control.state === "bot_managed")
+      ) {
+        return;
+      }
+      const sessions = new Set<string>(threadSessions.get(String(input.threadId)) ?? []);
+      if (role.kind === "conversation") sessions.add(String(role.chatId));
+      const bindings = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly provider_session_id: string }>`
+              SELECT DISTINCT provider_session_id
+              FROM bot_session_bindings
+              WHERE environment_id = ${input.environmentId}
+                AND thread_id = ${input.threadId}
+                AND status = 'active'
+                AND revoked_at IS NULL
+            `,
+          ),
+        )
+        .pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly provider_session_id: string }>),
+        );
+      for (const binding of bindings) sessions.add(binding.provider_session_id);
+      yield* Effect.forEach(sessions, (sessionId) => turnContext.markCompacted(sessionId), {
+        discard: true,
+      });
+    });
 
     return BotUpstreamHooks.BotTurnContextHook.of({
       resolveTurnContext: Effect.fn("BotUpstreamHooks.BotTurnContextHook.resolveTurnContext")(
@@ -945,6 +991,14 @@ export const layerBotTurnContextHook: Layer.Layer<
         "BotUpstreamHooks.BotTurnContextHook.onTurnContextDelivered",
       )((input: BotUpstreamHooks.BotTurnContextDeliveredInput) =>
         onTurnContextDelivered(input).pipe(Effect.ignore),
+      ),
+      onTurnCompleted: Effect.fn("BotUpstreamHooks.BotTurnContextHook.onTurnCompleted")(
+        (input: BotUpstreamHooks.BotTurnCompletedInput) =>
+          onTurnCompleted(input).pipe(Effect.ignore),
+      ),
+      onCompactionCompleted: Effect.fn("BotUpstreamHooks.BotTurnContextHook.onCompactionCompleted")(
+        (input: BotUpstreamHooks.BotCompactionCompletedInput) =>
+          onCompactionCompleted(input).pipe(Effect.ignore),
       ),
     });
   }),
@@ -2716,18 +2770,22 @@ export const layerServerIntegrations: Layer.Layer<
         );
       }
       const sessionId = chatSessionIdOf(chat);
-      const turn = yield* turnContext.prepareTurnContext(bot.botId, sessionId).pipe(
-        Effect.provideService(BotRepository.BotRepository, repository),
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Bot connector dispatch could not build the turn context", {
-                botId: bot.botId,
-                chatId: chat.chatId,
-                cause,
-              }).pipe(Effect.as(null)),
-        ),
-      );
+      const turn = yield* turnContext
+        .prepareTurnContext(bot.botId, sessionId, {
+          firstRun: false,
+        })
+        .pipe(
+          Effect.provideService(BotRepository.BotRepository, repository),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot connector dispatch could not build the turn context", {
+                  botId: bot.botId,
+                  chatId: chat.chatId,
+                  cause,
+                }).pipe(Effect.as(null)),
+          ),
+        );
       if (turn === null) {
         return refuse("The bot turn context could not be built.");
       }
@@ -2760,7 +2818,6 @@ export const layerServerIntegrations: Layer.Layer<
       if (sent === null) {
         return refuse(`Thread ${bound.value.threadId} refused the connector turn.`);
       }
-      yield* turnContext.markFirstRunCompleted(sessionId).pipe(Effect.ignore);
       return { dispatched: true };
     });
 
@@ -2810,10 +2867,14 @@ export const layerServerIntegrations: Layer.Layer<
             );
           }
           const sessionId = chatSessionIdOf(chat);
-          const turn = yield* turnContext.prepareTurnContext(bot.botId, sessionId).pipe(
-            Effect.provideService(BotRepository.BotRepository, repository),
-            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-          );
+          const turn = yield* turnContext
+            .prepareTurnContext(bot.botId, sessionId, {
+              firstRun: false,
+            })
+            .pipe(
+              Effect.provideService(BotRepository.BotRepository, repository),
+              Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+            );
           const prompt =
             typeof input.automation.config.prompt === "string" &&
             input.automation.config.prompt.trim().length > 0
@@ -2836,7 +2897,6 @@ export const layerServerIntegrations: Layer.Layer<
               allowInitialBind: true,
             },
           );
-          yield* turnContext.markFirstRunCompleted(sessionId).pipe(Effect.ignore);
         },
         Effect.asVoid,
         Effect.mapError((cause) =>

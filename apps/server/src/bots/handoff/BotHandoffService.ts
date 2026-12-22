@@ -8,6 +8,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -28,6 +29,7 @@ import {
 import { upsertBotSessionBindingWithSql } from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotService from "../runtime/BotService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 
@@ -1043,6 +1045,15 @@ const make = Effect.gen(function* () {
   const bots = yield* BotService.BotService;
   const controlStore = yield* ThreadControlStore.ThreadControlStore;
   const database = yield* BotPersistence.BotDatabase;
+  const conversationServiceAtMake = yield* Effect.serviceOption(
+    BotConversationService.BotConversationService,
+  );
+  const resolveConversationService = Effect.fnUntraced(function* () {
+    const provided = Option.isSome(conversationServiceAtMake)
+      ? conversationServiceAtMake
+      : yield* Effect.serviceOption(BotConversationService.BotConversationService);
+    return Option.getOrUndefined(provided);
+  });
 
   yield* database
     .transaction(
@@ -1398,6 +1409,12 @@ const make = Effect.gen(function* () {
           field: "targetChatId",
           reason: "the source work thread can never serve as the receiving business chat",
         });
+      }
+      if (target.kind === "new_blank" || target.kind === "new_template") {
+        const conversationService = yield* resolveConversationService();
+        if (conversationService !== undefined) {
+          yield* conversationService.ensureChatReady(botId, chatId);
+        }
       }
       if (row.chat_id !== chatId) {
         yield* database.transaction(

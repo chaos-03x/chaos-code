@@ -47,6 +47,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -508,6 +509,26 @@ export const layer: Layer.Layer<
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
 
+    const notifyBotCompactionCompleted = Effect.fn(
+      "orchestrationV2.providerTurnStart.notifyBotCompactionCompleted",
+    )(function* (threadId: ThreadId) {
+      const hook = yield* Effect.serviceOption(BotUpstreamHooks.BotTurnContextHook);
+      if (Option.isNone(hook) || hook.value.onCompactionCompleted === undefined) return;
+      const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      if (Option.isNone(environment)) return;
+      const environmentId = yield* environment.value.getEnvironmentId;
+      yield* hook.value.onCompactionCompleted({ environmentId, threadId }).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("Bot compaction completion hook failed", {
+              threadId,
+              cause,
+            }).pipe(Effect.asVoid),
+        ),
+      );
+    });
+
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
       readonly threadId: ThreadId;
@@ -943,7 +964,7 @@ export const layer: Layer.Layer<
           ),
         );
       });
-      return yield* Effect.acquireUseRelease(
+      const outcome = yield* Effect.acquireUseRelease(
         backgroundCompactions.take(compaction),
         (taken) => (taken ? applyTaken : Effect.succeed("unused" as const)),
         (taken) =>
@@ -953,6 +974,10 @@ export const layer: Layer.Layer<
                 .release(compaction)
                 .pipe(Effect.andThen(input.discard?.(compaction.prepared) ?? Effect.void)),
       );
+      if (outcome === "switched" || outcome === "settled") {
+        yield* notifyBotCompactionCompleted(run.threadId);
+      }
+      return outcome;
     });
 
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
@@ -2957,6 +2982,13 @@ export const layer: Layer.Layer<
       const { sameNativeThread, handoffUsage, deliveredItemIds, acceptedAttempts, budget } =
         handoffContext;
       // Bot chats get their identity from the bot runtime; an ordinary thread has no hook or a null answer.
+      const firstRunEligible =
+        message === undefined ||
+        (message.createdBy === "user" &&
+          message.scheduledTaskId === undefined &&
+          message.notification === undefined &&
+          message.delegatedCompletion === undefined &&
+          !message.text.trimStart().startsWith("/"));
       const botTurnContext = Option.isSome(botTurnContextHook)
         ? yield* botTurnContextHook.value
             .resolveTurnContext({
@@ -2966,6 +2998,7 @@ export const layer: Layer.Layer<
               providerSessionId,
               providerThreadId: loadedProviderThread.id,
               isFreshSession: !sameNativeThread,
+              firstRunEligible,
             })
             .pipe(Effect.orElseSucceed(() => null))
         : null;
@@ -3452,7 +3485,7 @@ export const layer: Layer.Layer<
                   ),
                 { discard: true },
               );
-              // The bot preamble only counts as delivered once the provider accepted the turn.
+              // Record the bot turn-context baseline once the provider accepted the turn.
               if (
                 Option.isSome(botTurnContextHook) &&
                 !slashCommand &&

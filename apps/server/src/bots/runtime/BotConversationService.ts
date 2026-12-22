@@ -148,6 +148,15 @@ export class BotConversationService extends Context.Service<
       environmentId: EnvironmentId,
       threadId: ThreadId,
     ) => Effect.Effect<ThreadRole, BotRepository.BotRepositoryError>;
+    /**
+     * Ends a bot's first run only when a real Home chat turn completed: the current ready
+     * binding must still point at an open Home chat whose bot is still pending. Returns whether
+     * this call consumed the pending kickoff.
+     */
+    readonly markKickoffDeliveredForHomeThread: (
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, BotRepository.BotRepositoryError>;
   }
 >()("t3/bots/runtime/BotConversationService") {}
 
@@ -1229,6 +1238,41 @@ const make = Effect.gen(function* () {
     return { kind: "ordinary" } satisfies ThreadRole;
   });
 
+  const markKickoffDeliveredForHomeThread: BotConversationService["Service"]["markKickoffDeliveredForHomeThread"] =
+    Effect.fn("BotConversationService.markKickoffDeliveredForHomeThread")(
+      function* (environmentId, threadId) {
+        return yield* run(
+          "markKickoffDeliveredForHomeThread",
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const rows = yield* sql<{ readonly bot_id: string }>`
+                SELECT b.bot_id
+                FROM chat_bindings AS cb
+                JOIN chats AS c ON c.chat_id = cb.chat_id
+                JOIN bots AS b ON b.bot_id = cb.bot_id
+                WHERE cb.environment_id = ${environmentId}
+                  AND cb.thread_id = ${threadId}
+                  AND cb.is_current = 1
+                  AND cb.status = 'ready'
+                  AND c.kind = 'home'
+                  AND b.kickoff_status = 'pending'
+                LIMIT 1
+              `;
+              const row = rows[0];
+              if (row === undefined) return false;
+              const deliveredAt = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                UPDATE bots
+                SET kickoff_status = 'delivered', updated_at = ${deliveredAt}
+                WHERE bot_id = ${row.bot_id} AND kickoff_status = 'pending'
+              `;
+              return true;
+            }),
+          ),
+        );
+      },
+    );
+
   return BotConversationService.of({
     createBot,
     openHomeChat,
@@ -1240,6 +1284,7 @@ const make = Effect.gen(function* () {
     getChatLocation,
     listChatsWithLocations,
     resolveThreadRole,
+    markKickoffDeliveredForHomeThread,
   });
 });
 

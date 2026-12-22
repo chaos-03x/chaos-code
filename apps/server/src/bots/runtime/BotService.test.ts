@@ -717,9 +717,36 @@ it.effect(
           yield* context.markCompacted("session-1");
           const compacted = yield* context.prepareTurnContext(botId, "session-1");
           assert.equal(compacted.compactionGen, 1);
+          assert.deepStrictEqual(compacted.changedPaths, ["SOUL.md", "MEMORY.md"]);
           assert.include(compacted.changeNote ?? "", "compacted");
+          assert.include(compacted.preamble, "## SOUL.md");
           assert.include(compacted.preamble, "Remember the launch date.");
           assert.include(compacted.preamble, "I ship careful bots.");
+          assert.include(compacted.preamble, "## Core rules");
+
+          const automation = yield* context.prepareTurnContext(botId, "session-automation", {
+            firstRun: false,
+          });
+          assert.isFalse(automation.firstRunActive);
+          assert.notInclude(automation.preamble, "[Chaos Code: you are in your first run");
+          assert.include(automation.preamble, "## SOUL.md");
+          assert.include(automation.preamble, "## MEMORY.md");
+
+          // A cold in-memory tracker (for example after a process restart) gets the full
+          // durable identity again instead of a bare delta turn.
+          const cold = yield* context.buildTurnContext({
+            botId,
+            sessionId: "session-cold-after-restart",
+            isFreshSession: false,
+            kickoff: { pending: false, source: null },
+          });
+          assert.isTrue(cold.freshSession);
+          assert.isFalse(cold.compacted);
+          assert.include(cold.text ?? "", "## SOUL.md");
+          assert.include(cold.text ?? "", "I ship careful bots.");
+          assert.include(cold.text ?? "", "## MEMORY.md");
+          assert.include(cold.text ?? "", "Remember the launch date.");
+          assert.include(cold.text ?? "", "## Core rules");
 
           const baselineA = yield* context.prepareTurnContext(botId, "session-a", {
             firstRun: false,

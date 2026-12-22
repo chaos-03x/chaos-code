@@ -96,6 +96,7 @@ import * as BotAutomationService from "../bots/automations/BotAutomationService.
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotMaintenanceGate from "../bots/core/BotMaintenanceGate.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
@@ -1692,6 +1693,8 @@ export const layerBotToolkit = Layer.unwrap(
     // Automation tools share the server's single BotAutomationService (and scheduler), never a
     // second copy; standalone harnesses without it fall back inside BotMcpService.
     const automations = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
+    // Bot chat open/reset must launch real native threads through the live conversation service.
+    const conversation = yield* Effect.serviceOption(BotConversationService.BotConversationService);
     // Bot MCP writes fail fast while a maintenance restore holds the gate, so the toolkit must
     // carry the server's single gate into every tool call's context.
     const maintenanceGate = yield* Effect.serviceOption(BotMaintenanceGate.BotMaintenanceGate);
@@ -1705,13 +1708,20 @@ export const layerBotToolkit = Layer.unwrap(
           ),
         )
       : registration;
-    const withGate = Option.isSome(maintenanceGate)
+    const withConversation = Option.isSome(conversation)
       ? withAutomations.pipe(
+          Layer.provideMerge(
+            Layer.succeed(BotConversationService.BotConversationService, conversation.value),
+          ),
+        )
+      : withAutomations;
+    const withGate = Option.isSome(maintenanceGate)
+      ? withConversation.pipe(
           Layer.provideMerge(
             Layer.succeed(BotMaintenanceGate.BotMaintenanceGate, maintenanceGate.value),
           ),
         )
-      : withAutomations;
+      : withConversation;
     return Option.isSome(handoffs)
       ? withGate.pipe(
           Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),

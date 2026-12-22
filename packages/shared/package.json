@@ -813,7 +813,8 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
-    }
+    },
+    "./botQuietResult": "./src/botQuietResult.ts"
   },
   "scripts": {
     "test": "vp test run --config ../../vite.config.ts --dir ."
