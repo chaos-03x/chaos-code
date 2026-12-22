@@ -1848,6 +1848,65 @@ it.effect(
 );
 
 it.effect(
+  "reconfirmCoordinator requires a verified unexpired preflight for restore-pending rows",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-restore-pending", "env-A");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET active_machine_id = 'restore-pending',
+                status = 'recovering',
+                active_epoch = 1,
+                pending_switch_id = NULL
+              WHERE bot_id = 'bot-restore-pending'
+            `;
+          }),
+        );
+
+        const missing = tagged(
+          yield* coordinator
+            .reconfirmCoordinator({
+              botId: "bot-restore-pending",
+              machineId: "env-A",
+              expectedEpoch: 1,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(missing.failures.includes("preflight_missing"));
+        const stillRecovering = Option.getOrThrow(
+          yield* coordinator.getCoordinatorState("bot-restore-pending"),
+        );
+        assert.equal(stillRecovering.status, "recovering");
+        assert.equal(stillRecovering.activeMachineId, "restore-pending");
+        assert.equal(stillRecovering.activeEpoch, 1);
+
+        const report = yield* coordinator.preflight(
+          "bot-restore-pending",
+          "env-A",
+          preflightProbe(),
+        );
+        assert.isTrue(report.ok);
+        const recovered = yield* coordinator.reconfirmCoordinator({
+          botId: "bot-restore-pending",
+          machineId: "env-A",
+          expectedEpoch: 1,
+        });
+        assert.equal(recovered.status, "active");
+        assert.equal(recovered.activeMachineId, "env-A");
+        assert.equal(recovered.activeEpoch, 2);
+        assert.isNull(recovered.pendingSwitchId);
+      }),
+    ),
+);
+
+it.effect(
   "reconfirmCoordinator rejects sentinel targets and requires a fresh preflight for revoked-superseded hosts",
   () =>
     withSwitch((env) =>

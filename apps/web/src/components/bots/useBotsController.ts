@@ -1259,6 +1259,7 @@ export type BotsControllerAction =
       readonly botId: BotId;
       readonly report: BotPreflightReportView;
     }
+  | { readonly type: "switch-preflight-cleared"; readonly botId: BotId }
   | { readonly type: "backup-created"; readonly manifest: BotBackupManifestView }
   | { readonly type: "backup-verified"; readonly verification: BotBackupVerificationView }
   | { readonly type: "backup-restored"; readonly result: BotBackupRestoreView }
@@ -1836,6 +1837,9 @@ export function reduceBotsControllerState(
     case "switch-preflight-loaded":
       if (state.selectedBotId !== action.botId) return state;
       return { ...state, switchPreflight: action.report };
+    case "switch-preflight-cleared":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, switchPreflight: null };
     case "backup-created":
       return {
         ...state,
@@ -3895,11 +3899,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       // Settled move: a later identical move is a new intent, not a replay.
       idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
       set((state) => {
-        const controller = reduceBotsControllerState(state.controller, {
-          type: "coordinator-state-loaded",
-          botId: result.value.state.botId,
-          state: result.value.state,
-        });
+        const controller = reduceBotsControllerState(
+          reduceBotsControllerState(state.controller, {
+            type: "coordinator-state-loaded",
+            botId: result.value.state.botId,
+            state: result.value.state,
+          }),
+          { type: "switch-preflight-cleared", botId: result.value.state.botId },
+        );
         return {
           controller:
             result.value.revokedSource === false

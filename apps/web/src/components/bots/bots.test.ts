@@ -1594,6 +1594,7 @@ describe("bots live Stage 2-5 controller actions", () => {
       String(TARGET_ENVIRONMENT_ID),
     );
     expect(controllerAfterMove.coordinatorState?.activeEpoch).toBe(2);
+    expect(controllerAfterMove.switchPreflight).toBeNull();
 
     const paused = coordinatorStateFixture({
       status: "paused_switching",
@@ -1683,8 +1684,20 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(moveInputs).toHaveLength(2);
     expect(moveInputs[0]?.clientRequestId).toBeTruthy();
     expect(moveInputs[1]?.clientRequestId).toBe(moveInputs[0]?.clientRequestId);
+    expect(useBotsStore.getState().controller.switchPreflight).toBeNull();
 
-    // The settled move is acknowledged, so the next identical intent gets a fresh key.
+    // The settled move is acknowledged and its stale preflight is cleared, so the next identical
+    // intent must preflight again before it gets a fresh key.
+    const unverifiedNext = await useBotsStore.getState().moveBot(BOT_ID, {
+      ...intent,
+      expectedEpoch: 2,
+    });
+    expect(unverifiedNext.ok).toBe(false);
+    expect(moveInputs).toHaveLength(2);
+    await useBotsStore.getState().runSwitchPreflight({
+      botId: BOT_ID,
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+    });
     const next = await useBotsStore.getState().moveBot(BOT_ID, {
       ...intent,
       expectedEpoch: 2,
@@ -1912,6 +1925,13 @@ describe("desktop Machine controls unified switch flow", () => {
   ];
   const renderMachine = (controller: BotsControllerState): string =>
     renderToStaticMarkup(createElement(MachinePanel, { controller, botId: BOT_ID, machines }));
+  const buttonTag = (html: string, testId: string): string => {
+    const match = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html);
+    expect(match).not.toBeNull();
+    return match?.[0] ?? "";
+  };
+  const buttonDisabled = (html: string, testId: string): boolean =>
+    /\sdisabled(?:=""|="true"|(?=[\s>]))/.test(buttonTag(html, testId));
 
   it("uses move, cancel and reconfirm RPCs and never renders legacy initiate/commit bypasses", () => {
     const controllerSource = readSource("useBotsController.ts");
@@ -1964,10 +1984,59 @@ describe("desktop Machine controls unified switch flow", () => {
     );
     expect(activeHtml).toContain('data-testid="bot-machine-panel"');
     expect(activeHtml).toContain("Move Bot");
+    expect(buttonDisabled(activeHtml, "bot-switch-move")).toBe(false);
     expect(activeHtml).not.toContain("Cancel switch");
     expect(activeHtml).not.toContain("Reconfirm coordinator");
     expect(activeHtml).not.toContain("Initiate switch");
     expect(activeHtml).not.toContain("Commit switch");
+
+    const sameTargetHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          activeMachineId: String(TARGET_ENVIRONMENT_ID),
+          status: "active",
+          activeEpoch: 1,
+        }),
+        switchPreflight: preflight,
+      }),
+    );
+    expect(buttonDisabled(sameTargetHtml, "bot-switch-move")).toBe(true);
+
+    const pausedWithPreflightHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "paused_switching",
+          activeMachineId: "machine-a",
+          pendingSwitchId: "switch-1",
+        }),
+        switchPreflight: preflight,
+      }),
+    );
+    expect(buttonDisabled(pausedWithPreflightHtml, "bot-switch-move")).toBe(true);
+
+    const restoringUnverifiedHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "recovering",
+          activeMachineId: "restore-pending",
+          pendingSwitchId: null,
+        }),
+      }),
+    );
+    expect(restoringUnverifiedHtml).toContain("Reconfirm coordinator");
+    expect(buttonDisabled(restoringUnverifiedHtml, "bot-switch-reconfirm")).toBe(true);
+
+    const restoringVerifiedHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "recovering",
+          activeMachineId: "revoked-superseded",
+          pendingSwitchId: null,
+        }),
+        switchPreflight: preflight,
+      }),
+    );
+    expect(buttonDisabled(restoringVerifiedHtml, "bot-switch-reconfirm")).toBe(false);
 
     const waitingHtml = renderMachine(controllerFixture());
     expect(waitingHtml).toContain('data-testid="bot-switch-move"');
@@ -2035,13 +2104,27 @@ describe("desktop Machine controls unified switch flow", () => {
     expect(html).toContain("old writes are fenced by H");
   });
 
-  it("resolves sentinel reconfirm targets to the real local environment", () => {
+  it("resolves sentinel reconfirm targets to the selected real machine or local environment", () => {
     for (const activeMachineId of ["restore-pending", "revoked-superseded"]) {
       expect(
         resolveReconfirmTargetMachineId({
           activeMachineId,
           localEnvironmentId: ENVIRONMENT_ID,
           selectedTargetEnvironmentId: String(TARGET_ENVIRONMENT_ID),
+        }),
+      ).toBe(TARGET_ENVIRONMENT_ID);
+      expect(
+        resolveReconfirmTargetMachineId({
+          activeMachineId,
+          localEnvironmentId: ENVIRONMENT_ID,
+          selectedTargetEnvironmentId: "",
+        }),
+      ).toBe(ENVIRONMENT_ID);
+      expect(
+        resolveReconfirmTargetMachineId({
+          activeMachineId,
+          localEnvironmentId: ENVIRONMENT_ID,
+          selectedTargetEnvironmentId: "revoked-superseded",
         }),
       ).toBe(ENVIRONMENT_ID);
     }

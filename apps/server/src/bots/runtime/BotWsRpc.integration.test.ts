@@ -4255,6 +4255,93 @@ it.effect(
     ),
 );
 
+it.effect(
+  "makePeerLinksBotSwitchTransport revokes this machine's conversation bindings locally and keeps work bindings",
+  () =>
+    withBotRuntimeHarness(() =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const database = yield* BotDatabase.BotDatabase;
+        const peerLinks = yield* PeerLinks.PeerLinks;
+        const { bot } = yield* bots.createBotBlank({ name: "Self Revoke Bot" });
+        const seedBinding = (input: {
+          readonly threadId: string;
+          readonly sessionId: string;
+          readonly roleKind: "conversation" | "work";
+          readonly epoch: number;
+        }) =>
+          database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId: bot.botId,
+                environmentId: String(environmentId),
+                threadId: input.threadId,
+                providerInstanceId: "codex",
+                providerSessionId: input.sessionId,
+                bindingId: input.threadId,
+                botEpoch: input.epoch,
+                roleKind: input.roleKind,
+                controlVersion: 0,
+              }),
+            ),
+          );
+        yield* seedBinding({
+          threadId: "thread:self-revoke-conversation",
+          sessionId: "session-self-revoke-conversation",
+          roleKind: "conversation",
+          epoch: 1,
+        });
+        yield* seedBinding({
+          threadId: "thread:self-revoke-future",
+          sessionId: "session-self-revoke-future",
+          roleKind: "conversation",
+          epoch: 2,
+        });
+        yield* seedBinding({
+          threadId: "thread:self-revoke-work",
+          sessionId: "session-self-revoke-work",
+          roleKind: "work",
+          epoch: 1,
+        });
+        const transport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
+          peerLinks,
+          environmentId,
+        });
+        assert.isDefined(transport.revokeOldCoordinator);
+        if (transport.revokeOldCoordinator !== undefined) {
+          yield* transport.revokeOldCoordinator({
+            machineId: String(environmentId),
+            botId: bot.botId,
+            supersededByEpoch: 2,
+          });
+        }
+        const rows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly thread_id: string;
+                readonly status: string;
+                readonly revoked_at: string | null;
+              }>`
+              SELECT thread_id, status, revoked_at
+              FROM bot_session_bindings
+              WHERE bot_id = ${bot.botId}
+              ORDER BY thread_id ASC
+            `,
+          ),
+        );
+        const byThread = new Map(rows.map((row) => [row.thread_id, row]));
+        assert.equal(byThread.get("thread:self-revoke-conversation")?.status, "revoked");
+        assert.isNotNull(byThread.get("thread:self-revoke-conversation")?.revoked_at);
+        assert.equal(byThread.get("thread:self-revoke-future")?.status, "active");
+        assert.isNull(byThread.get("thread:self-revoke-future")?.revoked_at ?? null);
+        assert.equal(byThread.get("thread:self-revoke-work")?.status, "active");
+        assert.isNull(byThread.get("thread:self-revoke-work")?.revoked_at ?? null);
+      }),
+    ),
+);
+
 it.effect("FINAL-CHECK old host must not grant a new writable MCP session after moveBot", () =>
   withBotWsClient(
     stage2Scopes,
@@ -4486,16 +4573,41 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
         const bThreadId = ThreadId.make("thread:conversation-on-verified-b");
         yield* database.transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            BotMcpService.issueBotSessionBindingWithSql(sql, {
-              botId,
-              environmentId: String(verifiedB),
-              threadId: String(bThreadId),
-              providerInstanceId: "codex",
-              providerSessionId: "session-on-verified-b",
-              bindingId: `chat:${homeChat.chatId}:g2`,
-              botEpoch: 2,
-              roleKind: "conversation",
-              controlVersion: 0,
+            Effect.gen(function* () {
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId: String(verifiedB),
+                threadId: String(bThreadId),
+                providerInstanceId: "codex",
+                providerSessionId: "session-on-verified-b",
+                bindingId: `chat:${homeChat.chatId}:g2`,
+                botEpoch: 2,
+                roleKind: "conversation",
+                controlVersion: 0,
+              });
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                UPDATE chat_bindings
+                SET is_current = 0
+                WHERE chat_id = ${homeChat.chatId} AND is_current = 1
+              `;
+              yield* sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id, status,
+                  operation_id, is_current, failure_json, created_at, updated_at
+                ) VALUES (
+                  ${homeChat.chatId}, 2, ${botId}, ${String(verifiedB)}, ${String(bThreadId)},
+                  'ready', NULL, 1, NULL, ${nowIso}, ${nowIso}
+                )
+                ON CONFLICT (chat_id, generation) DO UPDATE SET
+                  bot_id = excluded.bot_id,
+                  environment_id = excluded.environment_id,
+                  thread_id = excluded.thread_id,
+                  status = 'ready',
+                  is_current = 1,
+                  failure_json = NULL,
+                  updated_at = excluded.updated_at
+              `;
             }),
           ),
         );

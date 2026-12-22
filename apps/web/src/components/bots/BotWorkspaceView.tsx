@@ -3129,11 +3129,14 @@ export const resolveReconfirmTargetMachineId = (input: {
   if (!RECONFIRM_SENTINEL_MACHINE_IDS.has(active)) {
     return active.length === 0 ? null : (active as EnvironmentId);
   }
+  const selected = input.selectedTargetEnvironmentId.trim();
+  if (selected.length > 0 && !RECONFIRM_SENTINEL_MACHINE_IDS.has(selected)) {
+    return selected as EnvironmentId;
+  }
   if (input.localEnvironmentId !== null && String(input.localEnvironmentId).trim().length > 0) {
     return input.localEnvironmentId;
   }
-  const selected = input.selectedTargetEnvironmentId.trim();
-  return selected.length === 0 ? null : (selected as EnvironmentId);
+  return null;
 };
 
 export function MachinePanel({
@@ -3215,6 +3218,16 @@ export function MachinePanel({
       setError(mSource(msg("Select the real machine to reconfirm this Bot.")));
       return;
     }
+    if (
+      RECONFIRM_SENTINEL_MACHINE_IDS.has(coordinatorState.activeMachineId) &&
+      !switchPreflightSatisfied(
+        useBotsStore.getState().controller.switchPreflight,
+        String(reconfirmTarget),
+        botId,
+      )
+    ) {
+      return;
+    }
     run("reconfirm", async () => {
       const result = await useBotsStore.getState().reconfirmCoordinator(botId, {
         targetEnvironmentId: reconfirmTarget,
@@ -3236,9 +3249,21 @@ export function MachinePanel({
   const pendingSwitchId =
     coordinatorState?.status === "paused_switching" ? coordinatorState.pendingSwitchId : null;
   const canCancel = coordinatorState?.status === "paused_switching" && pendingSwitchId !== null;
-  const canReconfirm = coordinatorState?.status === "recovering";
+  const isRecovering = coordinatorState?.status === "recovering";
+  const canReconfirm =
+    coordinatorState !== null &&
+    coordinatorState.status === "recovering" &&
+    reconfirmTargetMachineId !== null &&
+    (!RECONFIRM_SENTINEL_MACHINE_IDS.has(coordinatorState.activeMachineId) ||
+      switchPreflightSatisfied(
+        controller.switchPreflight,
+        String(reconfirmTargetMachineId),
+        botId,
+      ));
   const canMove =
+    coordinatorState?.status === "active" &&
     targetEnvironmentId.length > 0 &&
+    targetEnvironmentId !== coordinatorState.activeMachineId &&
     switchPreflightSatisfied(controller.switchPreflight, targetEnvironmentId, botId);
 
   const createBackup = () => {
@@ -3438,7 +3463,7 @@ export function MachinePanel({
               size="sm"
               variant="outline"
               data-testid="bot-switch-reconfirm"
-              disabled={busy !== null || reconfirmTargetMachineId === null}
+              disabled={busy !== null || !canReconfirm}
               onClick={reconfirm}
             >
               {busy === "reconfirm" ? <Spinner size="xs" /> : null}
@@ -3459,7 +3484,7 @@ export function MachinePanel({
           </p>
         ) : null}
 
-        {canReconfirm ? (
+        {isRecovering ? (
           <p className="text-muted-foreground text-2xs" data-testid="bot-switch-recovering">
             {gt`Delivery stays paused until the target machine reconfirms this Bot.`}
           </p>

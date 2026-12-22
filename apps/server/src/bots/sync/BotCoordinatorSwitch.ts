@@ -2267,7 +2267,6 @@ const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoor
             }
           }
         } else if (
-          state.activeMachineId !== RESTORE_PENDING_MACHINE_ID &&
           state.activeMachineId !== REVOKED_SUPERSEDED_MACHINE_ID &&
           input.machineId !== state.activeMachineId
         ) {

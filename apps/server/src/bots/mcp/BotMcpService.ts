@@ -752,6 +752,11 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
   }
   const isConversation = row.role_kind === "conversation";
   const isWork = row.role_kind === "work";
+  if (isWork && access === "coordinator") {
+    return yield* bindingFailure(
+      "Work session bindings may only call worker bot tools, never coordinator-only bot tools.",
+    );
+  }
   const bindingEpoch = Number(row.epoch);
   const authority = yield* readBotAuthorityWithSql(sql, row.bot_id);
   if (mode === "write" && authority.botStatus !== undefined && authority.botStatus !== "active") {
@@ -789,23 +794,36 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     );
   }
   if (isConversation && (yield* tableExistsWithSql(sql, "chat_bindings"))) {
-    const chatBindings = yield* sql<{
-      readonly is_current: number;
-      readonly environment_id: string;
-    }>`
-      SELECT is_current, environment_id
-      FROM chat_bindings
-      WHERE thread_id = ${row.thread_id}
-      ORDER BY is_current DESC
-      LIMIT 1
-    `;
-    const chatBinding = chatBindings[0];
-    if (
-      chatBinding !== undefined &&
-      (Number(chatBinding.is_current) !== 1 || chatBinding.environment_id !== row.environment_id)
-    ) {
+    const chatBindingMatch = /^chat:(.+):g([1-9]\d*)$/.exec(row.binding_id);
+    const chatId = chatBindingMatch?.[1];
+    const generation = chatBindingMatch === null ? undefined : Number(chatBindingMatch[2]);
+    const chatBindings =
+      chatId !== undefined && generation !== undefined && Number.isSafeInteger(generation)
+        ? yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id
+            FROM chat_bindings
+            WHERE bot_id = ${row.bot_id}
+              AND chat_id = ${chatId}
+              AND generation = ${generation}
+              AND environment_id = ${row.environment_id}
+              AND thread_id = ${row.thread_id}
+              AND is_current = 1
+              AND status = 'ready'
+            LIMIT 1
+          `
+        : yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id
+            FROM chat_bindings
+            WHERE bot_id = ${row.bot_id}
+              AND environment_id = ${row.environment_id}
+              AND thread_id = ${row.thread_id}
+              AND is_current = 1
+              AND status = 'ready'
+            LIMIT 1
+          `;
+    if (chatBindings.length === 0) {
       return yield* bindingFailure(
-        "This conversation binding is no longer current on this machine.",
+        "This conversation binding has no current ready chat binding on this machine.",
       );
     }
   }
@@ -1841,11 +1859,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatListInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const kind = input.kind ?? null;
-        const status = input.status ?? null;
-        const rows = yield* sql<ChatRow>`
+    return yield* withBot(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const kind = input.kind ?? null;
+          const status = input.status ?? null;
+          const rows = yield* sql<ChatRow>`
           SELECT *
           FROM chats
           WHERE bot_id = ${binding.botId}
@@ -1853,12 +1874,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             AND (${status} IS NULL OR status = ${status})
           ORDER BY created_at ASC, chat_id ASC
         `;
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          chats: rows.map(toChatView),
-        };
-      }),
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            chats: rows.map(toChatView),
+          };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2524,7 +2546,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAutomationListInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "read");
+    const binding = yield* authorizeBotAction(scope, input, "read", "worker");
     const automationService = yield* resolveAutomationService();
     const automations = yield* automationService
       .listAutomations(binding.botId)
@@ -2824,7 +2846,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWorkerListInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "read");
+    const binding = yield* authorizeBotAction(scope, input, "read", "worker");
     const handoff = yield* resolveHandoffService();
     const workers = yield* handoff
       .listWorkers({ botId: binding.botId, itemId: input.itemId })

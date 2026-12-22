@@ -2895,7 +2895,8 @@ export const makePeerLinksBotSwitchTransport = (input: {
   readonly peerLinks: PeerLinks.PeerLinks["Service"];
   readonly environmentId: EnvironmentId;
 }): BotCoordinatorSwitch.BotSwitchPeerTransport => {
-  const supportsMachine = (machineId: string) => machineId !== String(input.environmentId);
+  const currentEnvironmentId = input.environmentId;
+  const supportsMachine = (machineId: string) => machineId !== String(currentEnvironmentId);
   const transportFor = (
     machineId: string,
     operation: string,
@@ -2943,11 +2944,54 @@ export const makePeerLinksBotSwitchTransport = (input: {
       ),
     ),
     revokeOldCoordinator: Effect.fn("BotSwitchPeerTransport.revokeOldCoordinator")((request) =>
-      overPeer(request.machineId, "revokeOldCoordinator", (transport) =>
-        transport.revokeOldCoordinator === undefined
-          ? Effect.void
-          : transport.revokeOldCoordinator(request),
-      ),
+      request.machineId === String(currentEnvironmentId)
+        ? Effect.gen(function* () {
+            const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
+            if (Option.isNone(database) || !database.value.enabled) {
+              return yield* new BotCoordinatorSwitch.BotSwitchPeerError({
+                machineId: request.machineId,
+                operation: "revokeOldCoordinator",
+                reason: "The local bot database is unavailable; cannot enforce local revocation.",
+              });
+            }
+            yield* database.value
+              .transaction(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  const nowIso = DateTime.formatIso(yield* DateTime.now);
+                  yield* sql`
+                    UPDATE bot_session_bindings
+                    SET status = 'revoked',
+                      revoked_at = ${nowIso},
+                      updated_at = ${nowIso}
+                    WHERE bot_id = ${request.botId}
+                      AND environment_id = ${request.machineId}
+                      AND role_kind = 'conversation'
+                      AND status = 'active'
+                      AND bot_epoch < ${request.supersededByEpoch}
+                  `;
+                }),
+              )
+              .pipe(
+                Effect.asVoid,
+                Effect.mapError(
+                  (cause) =>
+                    new BotCoordinatorSwitch.BotSwitchPeerError({
+                      machineId: request.machineId,
+                      operation: "revokeOldCoordinator",
+                      reason:
+                        cause instanceof Error && cause.message.length > 0
+                          ? cause.message
+                          : String(cause),
+                    }),
+                ),
+              );
+          })
+        : overPeer(request.machineId, "revokeOldCoordinator", (transport) =>
+            transport.revokeOldCoordinator === undefined
+              ? Effect.void
+              : transport.revokeOldCoordinator(request),
+          ),
     ),
   };
 };

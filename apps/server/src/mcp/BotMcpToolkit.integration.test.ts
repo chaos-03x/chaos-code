@@ -223,6 +223,114 @@ const seedBot = (botId: string, activeEpoch = 1) =>
     );
   });
 
+const chatBindingFixtureBotId = "__bot_mcp_chat_binding_fixture__";
+
+const seedChatBindingWithSql = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly bindingId: string;
+  },
+) =>
+  Effect.gen(function* () {
+    const tableRows = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master
+      WHERE type = 'table' AND name = 'chat_bindings'
+      LIMIT 1
+    `;
+    if (tableRows.length === 0) return;
+    const match = /^chat:(.+):g([1-9]\d*)$/.exec(input.bindingId);
+    const chatId = match?.[1] ?? `fixture-chat-${input.botId}-${String(input.threadId)}`;
+    const generation = match === null ? 1 : Number(match[2]);
+    const chatRows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id FROM chats WHERE chat_id = ${chatId} LIMIT 1
+    `;
+    if (chatRows.length === 0) {
+      yield* sql`
+        INSERT OR IGNORE INTO bots (bot_id, name, created_at, updated_at, active_epoch)
+        VALUES (
+          ${chatBindingFixtureBotId},
+          ${chatBindingFixtureBotId},
+          ${seededAt},
+          ${seededAt},
+          1
+        )
+      `;
+      yield* sql`
+        INSERT INTO chats (
+          chat_id,
+          bot_id,
+          kind,
+          title,
+          status,
+          metadata_json,
+          created_epoch,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${chatId},
+          ${chatBindingFixtureBotId},
+          'side',
+          NULL,
+          'open',
+          '{}',
+          1,
+          ${seededAt},
+          ${seededAt}
+        )
+      `;
+    }
+    const environment = String(input.environmentId);
+    const threadId = String(input.threadId);
+    yield* sql`
+      UPDATE chat_bindings
+      SET is_current = 0
+      WHERE is_current = 1
+        AND (
+          chat_id = ${chatId}
+          OR (environment_id = ${environment} AND thread_id = ${threadId})
+        )
+    `;
+    yield* sql`
+      INSERT INTO chat_bindings (
+        chat_id,
+        generation,
+        bot_id,
+        environment_id,
+        thread_id,
+        status,
+        operation_id,
+        is_current,
+        failure_json,
+        created_at,
+        updated_at
+      ) VALUES (
+        ${chatId},
+        ${generation},
+        ${input.botId},
+        ${environment},
+        ${threadId},
+        'ready',
+        NULL,
+        1,
+        NULL,
+        ${seededAt},
+        ${seededAt}
+      )
+      ON CONFLICT (chat_id, generation) DO UPDATE SET
+        bot_id = excluded.bot_id,
+        environment_id = excluded.environment_id,
+        thread_id = excluded.thread_id,
+        status = 'ready',
+        operation_id = NULL,
+        is_current = 1,
+        failure_json = NULL,
+        updated_at = excluded.updated_at
+    `;
+  });
+
 const bindSession = (options: {
   readonly botId: string;
   readonly threadId: ThreadId;
@@ -237,20 +345,32 @@ const bindSession = (options: {
     const db = yield* BotDatabase.BotDatabase;
     const instanceId = options.instanceId ?? providerInstanceId;
     const epoch = options.epoch ?? 1;
+    const roleKind = options.roleKind ?? "conversation";
+    const bindingId =
+      options.bindingId ??
+      `binding-${options.botId}-${options.threadId}-${options.providerSessionId}`;
     yield* db.transaction(
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
-        BotMcpService.issueBotSessionBindingWithSql(sql, {
-          botId: options.botId,
-          environmentId,
-          threadId: options.threadId,
-          providerInstanceId: instanceId,
-          providerSessionId: options.providerSessionId,
-          bindingId:
-            options.bindingId ??
-            `binding-${options.botId}-${options.threadId}-${options.providerSessionId}`,
-          botEpoch: epoch,
-          roleKind: options.roleKind ?? "conversation",
-          controlVersion: options.controlVersion ?? 0,
+        Effect.gen(function* () {
+          yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+            botId: options.botId,
+            environmentId,
+            threadId: options.threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: options.providerSessionId,
+            bindingId,
+            botEpoch: epoch,
+            roleKind,
+            controlVersion: options.controlVersion ?? 0,
+          });
+          if (roleKind === "conversation") {
+            yield* seedChatBindingWithSql(sql, {
+              botId: options.botId,
+              environmentId,
+              threadId: options.threadId,
+              bindingId,
+            });
+          }
         }),
       ),
     );
@@ -912,18 +1032,22 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
       });
       const beforeScope = threadScope(threadId, beforeSession);
       const first = yield* callTool(
-        "bot_memory_write",
-        { clientRequestId: "takeover-1", path: memoryPath, content: "before" },
+        "bot_ask_owner",
+        { clientRequestId: "takeover-1", title: "Before takeover" },
         beforeScope,
       );
       expect(first.isError).toBe(false);
+      expect(first.structuredContent).toMatchObject({
+        botId: "bot-1",
+        item: { title: "Before takeover", status: "needs_you" },
+      });
 
       const taken = yield* store.takeOverByUser(environmentId, threadId);
       expect(taken.state).toBe("user_taken_over");
       expect(taken.controlVersion).toBe(2);
       const afterTakeover = yield* callTool(
-        "bot_memory_write",
-        { clientRequestId: "takeover-2", path: memoryPath, content: "after takeover" },
+        "bot_ask_owner",
+        { clientRequestId: "takeover-2", title: "After takeover" },
         beforeScope,
       );
       expect(afterTakeover.isError).toBe(true);
@@ -931,14 +1055,14 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
         _tag: "OrchestratorMcpFailure",
         code: "capability_denied",
       });
-      expect(yield* countRevisions("bot-1")).toBe(1);
+      expect(yield* countItems("bot-1")).toBe(1);
 
       const handedBack = yield* store.handBackToBot(environmentId, threadId, "bot-1", "b1", 2);
       expect(handedBack.state).toBe("bot_managed");
       expect(handedBack.controlVersion).toBe(3);
       const afterHandbackOld = yield* callTool(
-        "bot_memory_write",
-        { clientRequestId: "takeover-3", path: memoryPath, content: "old after handback" },
+        "bot_ask_owner",
+        { clientRequestId: "takeover-3", title: "Old after handback" },
         beforeScope,
       );
       expect(afterHandbackOld.isError).toBe(true);
@@ -951,7 +1075,11 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
       expect(transferred.state).toBe("bot_managed");
       expect(transferred.bindingId).toBe("b2");
       expect(transferred.controlVersion).toBe(4);
-      const oldStillRefused = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
+      const oldStillRefused = yield* callTool(
+        "bot_ask_owner",
+        { clientRequestId: "takeover-3b", title: "Old after transfer" },
+        beforeScope,
+      );
       expect(oldStillRefused.isError).toBe(true);
       expect(declaredFailure(oldStillRefused)).toMatchObject({
         _tag: "OrchestratorMcpFailure",
@@ -969,28 +1097,27 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
         controlVersion: 4,
       });
       const afterScope = threadScope(threadId, afterSession);
-      const freshWrite = yield* callTool(
-        "bot_memory_write",
-        {
-          clientRequestId: "takeover-4",
-          path: memoryPath,
-          content: "fresh binding",
-          baseVersion: 1,
-        },
+      const freshAsk = yield* callTool(
+        "bot_ask_owner",
+        { clientRequestId: "takeover-4", title: "Fresh binding" },
         afterScope,
       );
-      expect(freshWrite.isError).toBe(false);
-      expect(freshWrite.structuredContent).toMatchObject({
+      expect(freshAsk.isError).toBe(false);
+      expect(freshAsk.structuredContent).toMatchObject({
         botId: "bot-1",
-        revision: 2,
-        content: "fresh binding",
+        item: { title: "Fresh binding", status: "needs_you" },
       });
-      const oldAfterFresh = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
+      const oldAfterFresh = yield* callTool(
+        "bot_ask_owner",
+        { clientRequestId: "takeover-5", title: "Old after fresh" },
+        beforeScope,
+      );
       expect(oldAfterFresh.isError).toBe(true);
       expect(declaredFailure(oldAfterFresh)).toMatchObject({
         _tag: "OrchestratorMcpFailure",
         code: "capability_denied",
       });
+      expect(yield* countItems("bot-1")).toBe(2);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
@@ -1175,16 +1302,24 @@ it.effect(
         const bThreadId = ThreadId.make("thread-conversation-on-b");
         yield* db.transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            BotMcpService.issueBotSessionBindingWithSql(sql, {
-              botId,
-              environmentId: "machine-B",
-              threadId: String(bThreadId),
-              providerInstanceId,
-              providerSessionId: "session-conversation-on-b",
-              bindingId: "chat:b:g1",
-              botEpoch: 2,
-              roleKind: "conversation",
-              controlVersion: 0,
+            Effect.gen(function* () {
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId: "machine-B",
+                threadId: String(bThreadId),
+                providerInstanceId,
+                providerSessionId: "session-conversation-on-b",
+                bindingId: "chat:b:g1",
+                botEpoch: 2,
+                roleKind: "conversation",
+                controlVersion: 0,
+              });
+              yield* seedChatBindingWithSql(sql, {
+                botId,
+                environmentId: EnvironmentId.make("machine-B"),
+                threadId: bThreadId,
+                bindingId: "chat:b:g1",
+              });
             }),
           ),
         );
@@ -1286,6 +1421,301 @@ it.effect(
         expect(afterWorkerRead.structuredContent).toMatchObject({ content: "from B" });
         expect(yield* countRevisions(botId)).toBe(2);
         expect(yield* countItemComments(itemId)).toBe(2);
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect(
+  "rejects coordinator-only MCP tools on a work binding even on the active coordinator machine while worker tools succeed",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botId = "bot-work-escalation";
+        yield* seedBot(botId);
+        const db = yield* BotDatabase.BotDatabase;
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+                ) VALUES (
+                  ${botId}, ${String(environmentId)}, 1, 'active', NULL, ${seededAt}
+                )
+              `;
+              yield* sql`
+                INSERT INTO chats (
+                  chat_id, bot_id, kind, title, status, metadata_json, created_epoch,
+                  created_at, updated_at
+                ) VALUES (
+                  'chat-work-escalation', ${botId}, 'side', 'Worker chat', 'open', '{}', 1,
+                  ${seededAt}, ${seededAt}
+                )
+              `;
+              yield* sql`
+                INSERT INTO items (
+                  item_id, bot_id, chat_id, number, client_request_id, create_request_json,
+                  title, description, done_means, status, version, snoozed_until, close_note,
+                  last_activity_at, created_at, updated_at, closed_at
+                ) VALUES (
+                  'item-work-escalation', ${botId}, 'chat-work-escalation', 1, NULL, NULL,
+                  'Work item', NULL, NULL, 'working', 1, NULL, NULL,
+                  ${seededAt}, ${seededAt}, ${seededAt}, NULL
+                )
+              `;
+            }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-work-escalation");
+        const providerSessionId = "session-work-escalation";
+        const bindingId = "binding-work-escalation";
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const control = yield* store.bindToBot(environmentId, threadId, botId, bindingId, 0);
+        expect(control.state).toBe("bot_managed");
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId,
+                threadId,
+                providerInstanceId,
+                providerSessionId,
+                bindingId,
+                botEpoch: 1,
+                roleKind: "work",
+                controlVersion: control.controlVersion,
+              });
+              yield* sql`
+                INSERT INTO bot_workers (
+                  worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                  worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                  project_id, workspace_root, command_id, command_type, binding_id,
+                  outbox_action_id, bot_epoch, control_version, dispatch_status,
+                  created_at, updated_at, payload_json
+                ) VALUES (
+                  'worker-work-escalation', 'work-escalation-idem', ${botId},
+                  'item-work-escalation', 'chat-work-escalation', 'chat-work-escalation',
+                  ${String(environmentId)}, ${String(threadId)}, ${String(environmentId)},
+                  'dispatch-work-escalation', NULL, NULL,
+                  'command:dispatch-work-escalation', 'worker.dispatch', ${bindingId},
+                  'outbox-work-escalation', 1, ${control.controlVersion}, 'running',
+                  ${seededAt}, ${seededAt}, '{}'
+                )
+              `;
+            }),
+          ),
+        );
+        const scope = threadScope(threadId, providerSessionId);
+
+        const coordinatorOnlyCalls = [
+          [
+            "bot_memory_write",
+            { clientRequestId: "work-memory", path: memoryPath, content: "nope" },
+          ],
+          ["bot_chat_reset", { chatId: "chat-work-reset", title: "Reset by worker" }],
+          [
+            "bot_automation_upsert",
+            {
+              automationId: "work-auto",
+              name: "Worker automation",
+              schedule: "FREQ=DAILY;BYHOUR=9",
+              timeZone: "UTC",
+              config: { prompt: "Nope" },
+            },
+          ],
+          [
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "work-dispatch",
+              itemId: "item-work-escalation",
+              chatId: "chat-work-escalation",
+              targetEnvironmentId: environmentId,
+              workerThreadId: "thread-work-escalation-target",
+              payload: { prompt: "Nope" },
+            },
+          ],
+        ] as const;
+        for (const [name, args] of coordinatorOnlyCalls) {
+          const denied = yield* callTool(name, args, scope);
+          expect(denied.isError, name).toBe(true);
+          expect(declaredFailure(denied), name).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "capability_denied",
+          });
+        }
+        expect(yield* countRevisions(botId)).toBe(0);
+
+        const report = yield* callTool(
+          "bot_worker_report",
+          {
+            workerId: "worker-work-escalation",
+            clientRequestId: "work-escalation-report",
+            body: "Finished on the coordinator machine",
+          },
+          scope,
+        );
+        expect(report.isError).toBe(false);
+        expect(report.structuredContent).toMatchObject({
+          botId,
+          workerId: "worker-work-escalation",
+          itemId: "item-work-escalation",
+          delivered: true,
+        });
+        const comment = yield* callTool(
+          "bot_item_comment",
+          {
+            clientRequestId: "work-escalation-comment",
+            itemId: "item-work-escalation",
+            body: "Comment from work binding",
+          },
+          scope,
+        );
+        expect(comment.isError).toBe(false);
+        expect(comment.structuredContent).toMatchObject({
+          botId,
+          comment: { itemId: "item-work-escalation", body: "Comment from work binding" },
+        });
+        for (const [name, args] of [
+          ["bot_memory_read", { path: memoryPath }],
+          ["bot_chat_list", {}],
+          ["bot_automation_list", {}],
+          ["bot_worker_list", { itemId: "item-work-escalation" }],
+        ] as const) {
+          const allowed = yield* callTool(name, args, scope);
+          expect(allowed.isError, name).toBe(false);
+        }
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect(
+  "fails closed without a matching current ready chat binding for conversation bindings",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* seedBot("bot-2");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          bindingId: "chat:chat-fixture-1:g2",
+        });
+        const db = yield* BotDatabase.BotDatabase;
+        const denied = (clientRequestId: string) =>
+          Effect.gen(function* () {
+            const result = yield* callTool(
+              "bot_memory_write",
+              { clientRequestId, path: memoryPath, content: "denied" },
+              boundScope,
+            );
+            expect(result.isError, clientRequestId).toBe(true);
+            expect(declaredFailure(result), clientRequestId).toMatchObject({
+              _tag: "OrchestratorMcpFailure",
+              code: "capability_denied",
+            });
+          });
+        const allowed = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "chat-binding-allowed", path: memoryPath, content: "allowed" },
+          boundScope,
+        );
+        expect(allowed.isError).toBe(false);
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE chat_bindings
+              SET bot_id = 'bot-2'
+              WHERE chat_id = 'chat-fixture-1' AND generation = 2
+            `,
+          ),
+        );
+        yield* denied("chat-binding-wrong-bot");
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE chat_bindings
+              SET bot_id = 'bot-1', generation = 1
+              WHERE chat_id = 'chat-fixture-1' AND generation = 2
+            `,
+          ),
+        );
+        yield* denied("chat-binding-wrong-generation");
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE chat_bindings
+              SET generation = 2, status = 'superseded'
+              WHERE chat_id = 'chat-fixture-1' AND generation = 1
+            `,
+          ),
+        );
+        yield* denied("chat-binding-not-ready");
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE chat_bindings
+              SET status = 'ready', is_current = 0
+              WHERE chat_id = 'chat-fixture-1' AND generation = 2
+            `,
+          ),
+        );
+        yield* denied("chat-binding-not-current");
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              DELETE FROM chat_bindings
+              WHERE chat_id = 'chat-fixture-1' AND generation = 2
+            `,
+          ),
+        );
+        yield* denied("chat-binding-missing");
+
+        const plainThreadId = ThreadId.make("thread-plain-binding");
+        const plainSessionId = "session-plain-binding";
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: plainThreadId,
+          providerSessionId: plainSessionId,
+          bindingId: "plain-binding",
+        });
+        const plainScope = threadScope(plainThreadId, plainSessionId);
+        const plainAllowed = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "plain-binding-allowed", path: memoryPath, content: "allowed" },
+          plainScope,
+        );
+        expect(plainAllowed.isError).toBe(false);
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              DELETE FROM chat_bindings
+              WHERE thread_id = ${String(plainThreadId)}
+            `,
+          ),
+        );
+        const plainDenied = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "plain-binding-missing", path: memoryPath, content: "denied" },
+          plainScope,
+        );
+        expect(plainDenied.isError).toBe(true);
+        expect(declaredFailure(plainDenied)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
       }).pipe(Effect.provide(layerHarness(stateDir))),
     ),
 );
@@ -2309,19 +2739,27 @@ it.effect(
           ),
         );
 
-        const written = yield* callTool(
+        const deniedWrite = yield* callTool(
           "bot_memory_write",
           { clientRequestId: "handoff-write", path: memoryPath, content: "from handoff" },
           handoffScope,
         );
-        expect(written.isError).toBe(false);
-        expect(written.structuredContent).toMatchObject({
+        expect(deniedWrite.isError).toBe(true);
+        expect(declaredFailure(deniedWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        const acceptedAsk = yield* callTool(
+          "bot_ask_owner",
+          { clientRequestId: "handoff-ask", title: "Confirm the handoff" },
+          handoffScope,
+        );
+        expect(acceptedAsk.isError).toBe(false);
+        expect(acceptedAsk.structuredContent).toMatchObject({
           botId,
-          path: memoryPath,
-          revision: 1,
-          content: "from handoff",
           epoch: 1,
-          replayed: false,
+          item: { botId, title: "Confirm the handoff", status: "needs_you" },
         });
 
         const spoofedScope = threadScope(handoffThreadId, "session-someone-else");
@@ -2340,8 +2778,8 @@ it.effect(
         expect(pinnedRead.isError).toBe(false);
         expect(pinnedRead.structuredContent).toMatchObject({
           botId,
-          revision: 1,
-          content: "from handoff",
+          revision: 0,
+          content: null,
         });
 
         yield* setActiveEpoch(botId, 2);
