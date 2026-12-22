@@ -7,6 +7,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   BotWsRpcGroup,
+  CommandId,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -419,7 +420,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 53);
+    assert.equal(tags.length, 57);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1077,6 +1078,13 @@ interface BotTestHarnessOptions {
   readonly wiredAutomation?: boolean | undefined;
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
   readonly nativeConversation?: boolean | undefined;
+  /**
+   * Scripted native projection state per thread, so a worker can prove its `runStatus` comes
+   * from the thread's real run rather than from its control state.
+   */
+  readonly nativeRuns?:
+    | Readonly<Record<string, { readonly status: string; readonly latestRunId: string | null }>>
+    | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -1169,8 +1177,16 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
             hasMore: false,
             hasEarlier: false,
           }),
-        getThreadShell: (threadId: ThreadId) =>
-          Effect.succeed({ id: threadId, projectId: ProjectId.make("project:bots-ws-test") }),
+        getThreadShell: (threadId: ThreadId) => {
+          const scripted = options.nativeRuns?.[String(threadId)];
+          return Effect.succeed({
+            id: threadId,
+            projectId: ProjectId.make("project:bots-ws-test"),
+            ...(scripted === undefined
+              ? {}
+              : { status: scripted.status, latestRunId: scripted.latestRunId }),
+          });
+        },
         sendToThread: (input: { readonly commandId: string; readonly threadId: ThreadId }) =>
           Effect.gen(function* () {
             sendCalls.push(input as unknown as Record<string, unknown>);
@@ -1756,6 +1772,8 @@ it.effect(
           goal: "Finish the exercise",
         });
         assert.equal(result.replayed, false);
+        // Queued is not delivered: the response says so instead of pretending the bot saw it.
+        assert.equal(result.deliveryStatus, "pending_delivery");
         const actionId = `handoff-notify:${result.handoffId}`;
         const queued = yield* outbox.get(actionId);
         const action = Option.getOrUndefined(queued);
@@ -2230,4 +2248,548 @@ it.effect("family 2 adversarial P2-1: bots.get and bots.now.get never open a Hom
       assert.equal(yield* chatCount, before);
     }),
   ),
+);
+
+const stage2Scopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] as const;
+
+it.effect("bots.waits.answer applies once, replays, and refuses a passive event wait", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Answer Bot",
+          clientRequestId: "answer-create",
+        });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        assert.equal(created.homeChat.locationState, "ready");
+        const database = yield* BotDatabase.BotDatabase;
+        const countOutboxActions = () =>
+          database
+            .transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count FROM bot_outbox_actions WHERE bot_id = ${botId}
+                `,
+              ),
+            )
+            .pipe(Effect.map((rows) => Number(rows[0]?.count ?? 0)));
+
+        const asked = yield* client[WS_METHODS.botWaitUpsert]({
+          botId,
+          chatId,
+          kind: "decision",
+          reason: "Rotate the signing key now?",
+        });
+        const waitId = asked.wait.waitId;
+
+        const first = yield* client[WS_METHODS.botWaitsAnswer]({
+          botId,
+          waitId,
+          clientRequestId: "answer-first",
+          decision: { kind: "approve" },
+        });
+        decodeWire(WS_METHODS.botWaitsAnswer, first);
+        assert.equal(first.outcome, "applied");
+        assert.equal(first.wait.status, "resolved");
+        assert.equal(first.wait.version, 2);
+        assert.equal(first.wait.decision?.kind, "approve");
+        assert.equal(first.deliveryActionId, `answer:${waitId}:deliver`);
+        assert.isNull(first.deliveryDeferredReason);
+        assert.equal(yield* countOutboxActions(), 1);
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const delivery = Option.getOrThrow(yield* outbox.get(`answer:${waitId}:deliver`));
+        assert.equal(delivery.commandType, "chat.turn");
+        assert.equal(delivery.operationId, `answer:${waitId}`);
+        assert.equal(delivery.stepKey, "deliver");
+        assert.equal(delivery.targetThreadId, "thread:bot-ws-native");
+
+        // The second device learns the wait is resolved and adds no second delivery.
+        const second = yield* client[WS_METHODS.botWaitsAnswer]({
+          botId,
+          waitId,
+          clientRequestId: "answer-second",
+          decision: { kind: "reject" },
+        });
+        assert.equal(second.outcome, "already_resolved");
+        assert.isNull(second.deliveryActionId);
+        assert.equal(second.wait.resolution, "approve");
+        assert.equal(yield* countOutboxActions(), 1);
+
+        // A retry of the first request returns the stored answer instead of deciding again.
+        const replay = yield* client[WS_METHODS.botWaitsAnswer]({
+          botId,
+          waitId,
+          clientRequestId: "answer-first",
+          decision: { kind: "approve" },
+        });
+        assert.equal(replay.outcome, "replayed");
+        assert.equal(replay.deliveryActionId, first.deliveryActionId);
+        assert.equal(yield* countOutboxActions(), 1);
+
+        // Reusing the key with different content is a conflict, never a second decision.
+        const conflict = yield* Effect.exit(
+          client[WS_METHODS.botWaitsAnswer]({
+            botId,
+            waitId,
+            clientRequestId: "answer-first",
+            decision: { kind: "reject" },
+          }),
+        );
+        expectFailureTag(conflict, "BotConflictError");
+
+        const newerAsk = yield* client[WS_METHODS.botWaitUpsert]({
+          botId,
+          chatId,
+          kind: "decision",
+          reason: "Land the migration tonight?",
+        });
+        const versionConflict = yield* Effect.exit(
+          client[WS_METHODS.botWaitsAnswer]({
+            botId,
+            waitId: newerAsk.wait.waitId,
+            clientRequestId: "answer-stale-version",
+            expectedVersion: 7,
+            decision: { kind: "approve" },
+          }),
+        );
+        expectFailureTag(versionConflict, "BotConflictError");
+
+        const eventWait = yield* client[WS_METHODS.botWaitUpsert]({
+          botId,
+          chatId,
+          kind: "event",
+          reason: "Wait for the CI run",
+        });
+        const eventAnswer = yield* Effect.exit(
+          client[WS_METHODS.botWaitsAnswer]({
+            botId,
+            waitId: eventWait.wait.waitId,
+            clientRequestId: "answer-event",
+            decision: { kind: "answer", text: "done" },
+          }),
+        );
+        expectFailureTag(eventAnswer, "BotValidationError", "waitId");
+        const stillOpen = yield* client[WS_METHODS.botWaitsList]({ botId });
+        assert.isTrue(stillOpen.waits.some((wait) => wait.waitId === eventWait.wait.waitId));
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect("bots.waits.answer requires orchestration operate scope", () =>
+  withBotWsClient([AuthOrchestrationReadScope], ({ client }) =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        client[WS_METHODS.botWaitsAnswer]({
+          botId: "bot-answer-read-only",
+          waitId: "wait-answer-read-only",
+          clientRequestId: "answer-read-only",
+          decision: { kind: "approve" },
+        }),
+      );
+      expectFailureTag(exit, "EnvironmentAuthorizationError");
+    }),
+  ),
+);
+
+it.effect(
+  "bots.actions.list traces an operation to its run and recheck resolves a frozen action from a real receipt",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Trace Bot",
+            clientRequestId: "trace-create",
+          });
+          const botId = created.bot.botId;
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(
+            {
+              actionId: "trace-delivered",
+              idempotencyKey: "idem-trace-delivered",
+              operationId: "operation:trace",
+              stepKey: "deliver",
+              commandId: "command:trace-delivered",
+              targetEnvironmentId: environmentId,
+              targetThreadId: "thread:trace-delivered",
+              commandType: "thread.send",
+              payload: { text: "Trace me" },
+              botId,
+              botEpoch: created.bot.activeEpoch,
+            },
+            Effect.void,
+          );
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.isAtLeast(tick.actionsCompleted, 1);
+
+          yield* outbox.enqueueWithBusinessEffect(
+            {
+              actionId: "trace-frozen",
+              idempotencyKey: "idem-trace-frozen",
+              operationId: "operation:frozen",
+              stepKey: "deliver",
+              commandId: "command:trace-frozen",
+              targetEnvironmentId: environmentId,
+              targetThreadId: "thread:trace-frozen",
+              commandType: "thread.send",
+              payload: { text: "Freeze me" },
+              botId,
+              botEpoch: created.bot.activeEpoch,
+            },
+            Effect.void,
+          );
+          const claimed = yield* outbox.claimPending("trace-frozen", created.bot.activeEpoch, {
+            leaseId: "lease-trace-frozen",
+          });
+          assert.lengthOf(claimed, 1);
+          yield* outbox.markDispatchedUnknown("trace-frozen", {
+            leaseId: "lease-trace-frozen",
+            commandId: "command:trace-frozen",
+            targetThreadId: "thread:trace-frozen",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+
+          const listed = yield* client[WS_METHODS.botActionsList]({ botId });
+          decodeWire(WS_METHODS.botActionsList, listed);
+          const delivered = listed.actions.find((action) => action.actionId === "trace-delivered");
+          assert.isDefined(delivered);
+          assert.equal(delivered?.operationId, "operation:trace");
+          assert.equal(delivered?.stepKey, "deliver");
+          assert.equal(delivered?.commandType, "thread.send");
+          assert.equal(delivered?.commandId, "command:trace-delivered");
+          assert.equal(delivered?.runId, "run:bots-ws-test");
+          assert.equal(delivered?.targetEnvironmentId, String(environmentId));
+          assert.equal(delivered?.targetThreadId, "thread:trace-delivered");
+          assert.equal(delivered?.status, "accepted");
+          assert.isAtLeast(delivered?.attemptNumber ?? 0, 1);
+
+          const frozenOnly = yield* client[WS_METHODS.botActionsList]({
+            botId,
+            status: "frozen_unknown",
+          });
+          assert.deepEqual(
+            frozenOnly.actions.map((action) => action.actionId),
+            ["trace-frozen"],
+          );
+          const frozen = frozenOnly.actions[0]!;
+          assert.isNull(frozen.runId);
+          assert.equal(frozen.operationId, "operation:frozen");
+          assert.match(frozen.lastError ?? "", /no receipt|inconclusive/i);
+
+          // Recheck is refuted by an absent receipt and proven by a real one.
+          const unresolved = yield* client[WS_METHODS.botActionsRecheck]({
+            botId,
+            actionId: "trace-frozen",
+          });
+          assert.isFalse(unresolved.resolved);
+          assert.equal(unresolved.action.status, "frozen_unknown");
+
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          yield* receipts.insertIfAbsent({
+            commandId: CommandId.make("command:trace-frozen"),
+            threadId: ThreadId.make("thread:trace-frozen"),
+            commandType: "message.dispatch",
+            acceptedAt: yield* DateTime.now,
+            resultSequence: 41,
+            status: "accepted",
+            error: null,
+          });
+          const rechecked = yield* client[WS_METHODS.botActionsRecheck]({
+            botId,
+            actionId: "trace-frozen",
+          });
+          decodeWire(WS_METHODS.botActionsRecheck, rechecked);
+          assert.isTrue(rechecked.resolved);
+          assert.equal(rechecked.action.status, "accepted");
+          assert.equal(rechecked.action.commandId, "command:trace-frozen");
+          assert.equal(rechecked.action.targetThreadId, "thread:trace-frozen");
+
+          // A second recheck is a read of the accepted row, not a new attempt.
+          const stable = yield* client[WS_METHODS.botActionsRecheck]({
+            botId,
+            actionId: "trace-frozen",
+          });
+          assert.isTrue(stable.resolved);
+          assert.equal(stable.action.status, "accepted");
+
+          const other = yield* client[WS_METHODS.botCreate]({
+            name: "Other Trace Bot",
+            clientRequestId: "trace-create-other",
+          });
+          const crossBot = yield* Effect.exit(
+            client[WS_METHODS.botActionsRecheck]({
+              botId: other.bot.botId,
+              actionId: "trace-frozen",
+            }),
+          );
+          expectFailureTag(crossBot, "BotNotFoundError");
+
+          const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+          assert.isAtLeast(snapshot.actions?.length ?? 0, 2);
+          const snapshotTrace = snapshot.actions?.find(
+            (action) => action.actionId === "trace-delivered",
+          );
+          assert.equal(snapshotTrace?.operationId, "operation:trace");
+          assert.equal(snapshotTrace?.runId, "run:bots-ws-test");
+        }),
+      { wiredAutomation: false },
+    ),
+);
+
+it.effect("bots.chats.ensureReady relaunches a failed side chat onto a ready thread", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Ready Bot",
+          clientRequestId: "ready-create",
+        });
+        const botId = created.bot.botId;
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const side = yield* repository.createChat({
+          botId,
+          kind: "side",
+          title: "Relaunch me",
+        });
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        // The persisted state a failed launch leaves behind: no thread, binding not current.
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO chat_bindings (
+                chat_id,
+                generation,
+                bot_id,
+                environment_id,
+                thread_id,
+                status,
+                operation_id,
+                is_current,
+                failure_json,
+                created_at,
+                updated_at
+              ) VALUES (
+                ${side.chatId},
+                1,
+                ${botId},
+                ${String(environmentId)},
+                '',
+                'failed',
+                ${`binding:${side.chatId}:1`},
+                0,
+                ${JSON.stringify({ kind: "launch_failed" })},
+                ${nowIso},
+                ${nowIso}
+              )
+            `,
+          ),
+        );
+
+        const relaunched = yield* client[WS_METHODS.botChatsEnsureReady]({
+          botId,
+          chatId: side.chatId,
+        });
+        decodeWire(WS_METHODS.botChatsEnsureReady, relaunched);
+        assert.equal(relaunched.chat.status, "open");
+        assert.equal(relaunched.chat.locationState, "ready");
+        assert.equal(String(relaunched.chat.threadId), "thread:bot-ws-native");
+        const rows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly status: string;
+                readonly is_current: number;
+                readonly thread_id: string;
+              }>`
+                SELECT status, is_current, thread_id
+                FROM chat_bindings
+                WHERE chat_id = ${side.chatId}
+                ORDER BY generation DESC
+                LIMIT 1
+              `,
+          ),
+        );
+        assert.equal(rows[0]?.status, "ready");
+        assert.equal(rows[0]?.is_current, 1);
+        assert.equal(rows[0]?.thread_id, "thread:bot-ws-native");
+
+        // A second call reads the ready binding instead of launching another thread.
+        const again = yield* client[WS_METHODS.botChatsEnsureReady]({
+          botId,
+          chatId: side.chatId,
+        });
+        assert.equal(String(again.chat.threadId), "thread:bot-ws-native");
+        assert.equal(again.chat.generation, relaunched.chat.generation);
+
+        const missing = yield* Effect.exit(
+          client[WS_METHODS.botChatsEnsureReady]({ botId, chatId: "chat-missing" }),
+        );
+        expectFailureTag(missing, "BotNotFoundError");
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect("bots.workers.list reports the native run state instead of the control state", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Run State Bot",
+          clientRequestId: "run-state-create",
+        });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Run the checks",
+        });
+        const itemId = item.item.itemId;
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const localThreadId = ThreadId.make("thread:worker-run-local");
+        yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId,
+          chatId,
+          workerEnvironmentId: environmentId,
+          workerThreadId: localThreadId,
+          commandId: "command:worker-run-local",
+          payload: { prompt: "Run the local checks" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-run-local",
+        });
+        const control = yield* ThreadControlStore.ThreadControlStore;
+        const takenOver = yield* control.takeOverByUser(environmentId, localThreadId);
+        assert.equal(takenOver.state, "user_taken_over");
+
+        const remoteThreadId = ThreadId.make("thread:worker-run-remote");
+        yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId,
+          chatId,
+          workerEnvironmentId: EnvironmentId.make("env-worker-run-remote"),
+          workerThreadId: remoteThreadId,
+          commandId: "command:worker-run-remote",
+          payload: { prompt: "Run the remote checks" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-run-remote",
+        });
+
+        const listed = yield* client[WS_METHODS.botWorkersList]({ botId });
+        decodeWire(WS_METHODS.botWorkersList, listed);
+        assert.lengthOf(listed.workers, 2);
+        const local = listed.workers.find(
+          (worker) => String(worker.workerThreadId) === String(localThreadId),
+        );
+        // Its control state is the user's, yet its run is still executing here.
+        assert.equal(local?.control.state, "user_taken_over");
+        assert.equal(local?.runStatus, "running");
+        assert.equal(local?.latestRunId, "run:worker-run-local");
+        const remote = listed.workers.find(
+          (worker) => String(worker.workerThreadId) === String(remoteThreadId),
+        );
+        assert.equal(remote?.runStatus, "unknown");
+        assert.isNull(remote?.latestRunId);
+
+        const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        const snapshotLocal = snapshot.workers.find(
+          (worker) => String(worker.workerThreadId) === String(localThreadId),
+        );
+        assert.equal(snapshotLocal?.runStatus, "running");
+        assert.equal(snapshotLocal?.latestRunId, "run:worker-run-local");
+      }),
+    {
+      nativeRuns: {
+        "thread:worker-run-local": { status: "running", latestRunId: "run:worker-run-local" },
+      },
+    },
+  ),
+);
+
+it.effect(
+  "a queued handoff notification promotes pending_delivery only after its real receipt",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Delivery Bot",
+            clientRequestId: "delivery-create",
+          });
+          const botId = created.bot.botId;
+          const repository = yield* BotRepository.BotRepository;
+          // An unbound target chat forces the notify into the outbox instead of a synchronous send.
+          const side = yield* repository.createChat({
+            botId,
+            kind: "side",
+            title: "Notify here",
+          });
+          const database = yield* BotDatabase.BotDatabase;
+          const handoffRow = (handoffId: string) =>
+            database
+              .transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{ readonly status: string; readonly delivery_status: string }>`
+                      SELECT status, delivery_status
+                      FROM bot_handoffs
+                      WHERE handoff_id = ${handoffId}
+                      LIMIT 1
+                    `,
+                ),
+              )
+              .pipe(Effect.map((rows) => rows[0]));
+
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "handoff-pending-delivery",
+            botId,
+            environmentId,
+            threadId: ThreadId.make("thread:handoff-source-delivery"),
+            targetChatId: side.chatId,
+            goal: "Deliver the handoff",
+          });
+          assert.equal(result.deliveryStatus, "pending_delivery");
+          const before = yield* handoffRow(result.handoffId);
+          assert.equal(before?.delivery_status, "pending_delivery");
+          assert.notEqual(before?.status, "completed");
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const queued = Option.getOrThrow(yield* outbox.get(`handoff-notify:${result.handoffId}`));
+          assert.equal(queued.status, "pending");
+          assert.equal(queued.commandType, "handoff.notify");
+
+          // The handoff's own chat only becomes addressable once its native thread exists.
+          const ready = yield* client[WS_METHODS.botChatsEnsureReady]({
+            botId,
+            chatId: result.chatId,
+          });
+          assert.equal(ready.chat.locationState, "ready");
+
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.isAtLeast(tick.actionsCompleted, 1);
+          const delivered = Option.getOrThrow(
+            yield* outbox.get(`handoff-notify:${result.handoffId}`),
+          );
+          assert.equal(delivered.status, "completed");
+          assert.isAtLeast(delivered.receiptSequence ?? 0, 1);
+          const after = yield* handoffRow(result.handoffId);
+          assert.equal(after?.status, "completed");
+          assert.equal(after?.delivery_status, "delivered");
+        }),
+      { nativeConversation: true, wiredAutomation: false },
+    ),
 );

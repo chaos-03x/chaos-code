@@ -94,6 +94,7 @@ import { BotToolkit } from "./toolkits/bots/tools.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
@@ -1682,7 +1683,18 @@ export const layerBotToolkit = Layer.unwrap(
             BotMcpService.layerFromDatabase(database.value, Option.getOrUndefined(snapshot)),
           ),
         );
-    return servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(Layer.provide(mcpService));
+    // Worker tools reach the handoff ledger through `BotMcpService`'s optional lookup, which asks
+    // the calling fiber's context. Binding it to the toolkit's own registration keeps that context
+    // complete however the transport is mounted, instead of relying on the server graph above.
+    const handoffs = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
+    const registration = servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
+      Layer.provide(mcpService),
+    );
+    return Option.isSome(handoffs)
+      ? registration.pipe(
+          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+        )
+      : registration;
   }),
 );
 

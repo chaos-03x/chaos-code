@@ -90,6 +90,7 @@ import {
   OrchestrationSearchThreadsError,
   OrchestrationV2SearchThreadError,
   type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadProjection,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
@@ -172,6 +173,8 @@ import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as BotConversationService from "./bots/runtime/BotConversationService.ts";
+import * as BotAnswerService from "./bots/runtime/BotAnswerService.ts";
+import * as BotExecutionService from "./bots/execution/BotExecutionService.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
 import {
   botNow,
@@ -194,6 +197,7 @@ import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as CommandReceiptStore from "./orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -3398,6 +3402,8 @@ const botErrorMessage = (cause: unknown): string => {
 
 /** Comments per item kept in a workspace snapshot; enough for the first screen of every item. */
 const BOT_WORKSPACE_ITEM_COMMENT_LIMIT = 20;
+/** Recent action trace rows shipped with the snapshot, frozen ones included. */
+const BOT_WORKSPACE_ACTION_LIMIT = 20;
 /** `bot_changes` reads stay bounded; a client keeps paging with the seq it last saw. */
 const BOT_CHANGES_DEFAULT_LIMIT = 200;
 const BOT_CHANGES_MAX_LIMIT = 500;
@@ -3445,8 +3451,41 @@ const toBotNowView = (now: BotNowLike) => ({
 });
 
 /**
- * The `getBotNow` aggregation over rows a caller already read. `BotService.getBotNow` opens a
- * Home chat when none exists, so a read-only snapshot cannot call it.
+ * Native run state of a worker thread. It is never inferred from the thread's control state:
+ * a `user_taken_over` thread can still be idle, and a `bot_managed` one can be waiting.
+ */
+type BotWorkerRunStatus = "running" | "waiting" | "idle" | "completed" | "failed" | "unknown";
+
+const botWorkerRunFields = (
+  shell: OrchestrationV2ThreadShell | null,
+): { readonly runStatus: BotWorkerRunStatus; readonly latestRunId: string | null } => {
+  if (shell === null) return { runStatus: "unknown", latestRunId: null };
+  const latestRunId = shell.latestRunId === null ? null : String(shell.latestRunId);
+  switch (shell.status) {
+    case "preparing":
+    case "queued":
+    case "starting":
+    case "running":
+      return { runStatus: "running", latestRunId };
+    case "waiting":
+      return { runStatus: "waiting", latestRunId };
+    case "completed":
+      return { runStatus: "completed", latestRunId };
+    case "failed":
+      return { runStatus: "failed", latestRunId };
+    case "idle":
+    case "interrupted":
+    case "cancelled":
+    case "rolled_back":
+      return { runStatus: "idle", latestRunId };
+    default:
+      return { runStatus: "unknown", latestRunId };
+  }
+};
+
+/**
+ * The `getBotNow` aggregation over rows the snapshot already read in one transaction: calling
+ * `BotService.getBotNow` there would read the same rows again outside that view.
  */
 const buildReadOnlyBotNow = (
   items: ReadonlyArray<BotRepository.ItemRecord>,
@@ -3536,6 +3575,31 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const peerLinks = yield* PeerLinks.PeerLinks;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const config = yield* ServerConfig.ServerConfig;
+      const botAnswer = yield* BotAnswerService.BotAnswerService;
+      const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
+      // The RPC surface only rechecks and traces actions; claiming and dispatching stay in the
+      // background tick, which owns the target transport adapters.
+      const botExecution = BotExecutionService.makeBotExecutionService({
+        environmentId: currentEnvironmentId,
+        outbox: botOutbox,
+        receipts: Option.getOrUndefined(
+          yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+        ),
+        readControl: (threadId) =>
+          threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),
+        listActiveBots: () => Effect.succeed([]),
+        resolveTarget: () =>
+          Effect.succeed({
+            kind: "rejected" as const,
+            reason: "A bot RPC never dispatches outbox actions.",
+          }),
+        dispatch: () =>
+          Effect.fail(
+            new BotExecutionService.BotExecutionDispatchError({
+              reason: "A bot RPC never dispatches outbox actions.",
+            }),
+          ),
+      });
 
       const botRead = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
@@ -3604,6 +3668,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         ...(view.generation === null ? {} : { generation: view.generation }),
         ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
       });
+
+      /**
+       * Adds the honest native run state to each worker. A remote worker's run is unreadable
+       * here, so it reports `unknown` instead of borrowing its local control state.
+       */
+      const botWorkerViews = (workers: ReadonlyArray<BotHandoffService.WorkerWithControl>) =>
+        Effect.forEach(
+          workers,
+          (worker) =>
+            (String(worker.workerEnvironmentId) === String(currentEnvironmentId)
+              ? threadManagement
+                  .getThreadShell(ThreadId.make(worker.workerThreadId))
+                  .pipe(Effect.orElseSucceed(() => null))
+              : Effect.succeed(null)
+            ).pipe(Effect.map((shell) => ({ ...worker, ...botWorkerRunFields(shell) }))),
+          { concurrency: "unbounded" },
+        );
 
       /** Change-index watermark of the ambient read view. */
       const readBotChangeSeq = (sql: SqlClient.SqlClient) =>
@@ -3689,11 +3770,16 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 commentLimit === 0 ? [] : comments.slice(-commentLimit);
             }
             const waits = yield* botRepository.listActiveWaits({ botId: input.botId });
-            const workers = yield* botHandoff.listWorkers({ botId: input.botId });
+            const workers = yield* botWorkerViews(
+              yield* botHandoff.listWorkers({ botId: input.botId }),
+            );
             const automations = yield* botRepository.listAutomations(input.botId);
             const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
             const groups = yield* botGroups.listGroups();
             const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
+            const actions = yield* botExecution.listActionsForBot(input.botId, {
+              limit: BOT_WORKSPACE_ACTION_LIMIT,
+            });
             return {
               bot,
               homeChat: toBotChatView(homeChat),
@@ -3711,6 +3797,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               connectors,
               groups,
               switchStatus: Option.isSome(coordinator) ? coordinator.value : null,
+              actions,
               changeSeq,
             };
           }),
@@ -4017,22 +4104,94 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botRead(
             botHandoff.listWorkers(input.botId === undefined ? {} : { botId: input.botId }),
           ).pipe(
-            Effect.map((workers) => ({
-              workers: workers.filter((worker) => {
-                if (
-                  input.targetEnvironmentId !== undefined &&
-                  worker.workerEnvironmentId !== input.targetEnvironmentId
-                ) {
-                  return false;
-                }
-                if (input.status === undefined) return true;
-                return (
-                  worker.control.state === input.status ||
-                  (input.status === "running" && worker.control.state === "bot_managed") ||
-                  (input.status === "waiting" && worker.control.state === "user_taken_over")
-                );
+            Effect.flatMap((workers) =>
+              botWorkerViews(
+                workers.filter((worker) => {
+                  if (
+                    input.targetEnvironmentId !== undefined &&
+                    worker.workerEnvironmentId !== input.targetEnvironmentId
+                  ) {
+                    return false;
+                  }
+                  if (input.status === undefined) return true;
+                  // The input keeps filtering on control state; the response reports the
+                  // real native run state separately.
+                  return (
+                    worker.control.state === input.status ||
+                    (input.status === "running" && worker.control.state === "bot_managed") ||
+                    (input.status === "waiting" && worker.control.state === "user_taken_over")
+                  );
+                }),
+              ),
+            ),
+            Effect.map((workers) => ({ workers })),
+          ),
+        [WS_METHODS.botWaitsAnswer]: (input) =>
+          botWrite(
+            botAnswer
+              .answerPending({
+                callerNamespace: botCallerNamespace,
+                botId: input.botId,
+                waitId: input.waitId,
+                clientRequestId: input.clientRequestId,
+                ...(input.expectedVersion === undefined
+                  ? {}
+                  : { expectedVersion: input.expectedVersion }),
+                decision: input.decision,
+              })
+              .pipe(
+                Effect.map((result) => ({
+                  outcome: result.replayed
+                    ? ("replayed" as const)
+                    : result.outcome === "already_resolved"
+                      ? ("already_resolved" as const)
+                      : ("applied" as const),
+                  wait: result.wait,
+                  deliveryActionId: result.deliveryActionId,
+                  deliveryDeferredReason: result.deliveryDeferredReason,
+                  notice: result.notice,
+                  staleOriginalRequest: result.staleOriginalRequest,
+                })),
+              ),
+          ),
+        [WS_METHODS.botActionsList]: (input) =>
+          botRead(
+            botDatabase.transaction(
+              botExecution.listActionsForBot(input.botId, {
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.limit === undefined ? {} : { limit: input.limit }),
               }),
-            })),
+            ),
+          ).pipe(Effect.map((actions) => ({ actions }))),
+        [WS_METHODS.botActionsRecheck]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const existing = yield* botOutbox.get(input.actionId);
+              // An action of another bot is reported as missing, not as a cross-bot read.
+              if (Option.isNone(existing) || existing.value.botId !== input.botId) {
+                return yield* new BotNotFoundError({
+                  message: `Action ${input.actionId} was not found for bot ${input.botId}.`,
+                  botId: input.botId,
+                  resourceId: input.actionId,
+                });
+              }
+              const rechecked = yield* botExecution.recheckFrozenAction(input.actionId);
+              if (Option.isNone(rechecked)) {
+                return yield* new BotNotFoundError({
+                  message: `Action ${input.actionId} was not found for bot ${input.botId}.`,
+                  botId: input.botId,
+                  resourceId: input.actionId,
+                });
+              }
+              return {
+                action: rechecked.value,
+                resolved: rechecked.value.status !== "frozen_unknown",
+              };
+            }),
+          ),
+        [WS_METHODS.botChatsEnsureReady]: (input) =>
+          botWrite(botConversation.ensureChatReady(input.botId, input.chatId)).pipe(
+            Effect.map((view) => ({ chat: toBotChatView(view) })),
           ),
         [WS_METHODS.botHandoffThread]: (input) =>
           botWrite(
@@ -4118,7 +4277,15 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   },
                   Effect.void,
                 );
-                return enqueued.actionId;
+                // The enqueue is not delivery evidence: report the queued action, so the handoff
+                // stays `pending_delivery` until its real target receipt arrives.
+                return {
+                  delivered: false,
+                  queued: true,
+                  status: "pending_delivery" as const,
+                  actionId: enqueued.actionId,
+                  sessionId: null,
+                };
               });
               return yield* botHandoff.handOffThread({
                 sourceEnvironmentId: input.environmentId,

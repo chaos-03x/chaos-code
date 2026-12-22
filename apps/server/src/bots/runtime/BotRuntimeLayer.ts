@@ -55,6 +55,7 @@ import * as ThreadObserverService from "../observation/ThreadObserverService.ts"
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotConversationService from "./BotConversationService.ts";
+import * as BotAnswerService from "./BotAnswerService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
@@ -71,6 +72,7 @@ export type BotRuntimeServices =
   | BotTurnContextService.BotTurnContextService
   | BotService.BotService
   | BotConversationService.BotConversationService
+  | BotAnswerService.BotAnswerService
   | BotCoordinatorSwitch.BotCoordinatorSwitch
   | BotActionOutbox.BotActionOutbox
   | BotHomeSnapshot.BotHomeSnapshot
@@ -287,6 +289,19 @@ export const toBotRpcError = (error: {
         code: "version_conflict",
         ...(expectedVersion === undefined ? {} : { expectedVersion }),
         ...(actualVersion === undefined ? {} : { actualVersion }),
+      });
+    case "BotAnswerConflictError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        ...(typeof record.reason === "string" ? { code: record.reason } : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
+      });
+    case "BotAnswerValidationError":
+      return new BotValidationError({
+        message,
+        ...(typeof record.field === "string" ? { field: record.field } : {}),
       });
     case "ThreadControlVersionConflictError":
       return new BotConflictError({
@@ -1219,6 +1234,17 @@ const disabledBotConversationService = Layer.succeed(
   ),
 );
 
+/**
+ * Pending decisions stay unavailable with bot persistence off: the service fails on use instead
+ * of recording a decision no database keeps.
+ */
+const disabledBotAnswerService = Layer.succeed(
+  BotAnswerService.BotAnswerService,
+  BotAnswerService.BotAnswerService.of(
+    unavailableServiceShape<Parameters<typeof BotAnswerService.BotAnswerService.of>[0]>(),
+  ),
+);
+
 const disabledBotHandoffService = Layer.succeed(
   BotHandoffService.BotHandoffService,
   BotHandoffService.BotHandoffService.of(
@@ -1322,6 +1348,7 @@ const layerEnabledRuntime = (
       const layerServices = Layer.mergeAll(
         BotTurnContextService.layer,
         BotService.layer,
+        BotAnswerService.layer,
         layerConversationService,
         ThreadControlStore.layer,
         layerOutboxSchema,
@@ -1360,6 +1387,7 @@ const layerDisabledRuntime = (): Layer.Layer<
   return Layer.mergeAll(
     BotTurnContextService.layer,
     BotService.layer,
+    disabledBotAnswerService,
     disabledBotConversationService,
     disabledThreadControlStore,
     layerOutboxSchema,
@@ -1753,6 +1781,9 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
           outbox,
           receipts: Option.getOrUndefined(
             yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+          ),
+          handoffs: Option.getOrUndefined(
+            yield* Effect.serviceOption(BotHandoffService.BotHandoffService),
           ),
           readControl: (threadId) =>
             threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),

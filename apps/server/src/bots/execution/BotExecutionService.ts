@@ -3,9 +3,12 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { isSqlError, type SqlError } from "effect/sql/SqlError";
 
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import type * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import type * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 
 export class BotExecutionDispatchError extends Schema.TaggedError<BotExecutionDispatchError>()(
@@ -60,6 +63,41 @@ export interface BotExecutionReconcileResult {
   readonly frozen: number;
 }
 
+/** One row of the `operationId -> actionId -> commandId -> runId` trace a client can show. */
+export interface BotActionTrace {
+  readonly actionId: string;
+  readonly operationId: string | null;
+  readonly stepKey: string | null;
+  readonly commandType: string;
+  readonly commandId: string | null;
+  readonly runId: string | null;
+  readonly targetEnvironmentId: string;
+  readonly targetThreadId: string | null;
+  readonly status: BotActionOutbox.BotOutboxActionStatus;
+  readonly attemptNumber: number;
+  readonly lastError: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface BotActionTraceQuery {
+  readonly status?: BotActionOutbox.BotOutboxActionStatus | undefined;
+  readonly limit?: number | undefined;
+}
+
+export const BOT_ACTION_TRACE_DEFAULT_LIMIT = 50;
+export const BOT_ACTION_TRACE_MAX_LIMIT = 200;
+
+/** Delivery evidence a reconciled `handoff.notify` action hands to the handoff ledger. */
+export interface BotExecutionHandoffDelivery {
+  readonly markHandoffDelivered: (
+    handoffId: string,
+  ) => Effect.Effect<
+    BotHandoffService.MarkHandoffDeliveredResult,
+    BotHandoffService.BotHandoffServiceError
+  >;
+}
+
 export interface BotExecutionServiceOptions {
   /** The environment this service runs in. Any other target is remote and unreadable here. */
   readonly environmentId: EnvironmentId;
@@ -83,6 +121,11 @@ export interface BotExecutionServiceOptions {
   readonly dispatch: (
     input: BotExecutionDispatchInput,
   ) => Effect.Effect<BotExecutionDispatchResult, BotExecutionDispatchError>;
+  /**
+   * Delivery evidence for a `handoff.notify` action that reached its target: only a real receipt
+   * promotes the handoff from `pending_delivery`, never the enqueue that created the action.
+   */
+  readonly handoffs?: BotExecutionHandoffDelivery | undefined;
   readonly listUnknownLimit?: number | undefined;
 }
 
@@ -103,6 +146,15 @@ export interface BotExecutionServiceShape {
   ) => Effect.Effect<
     Option.Option<BotActionOutbox.BotOutboxAction>,
     BotActionOutbox.BotOutboxError
+  >;
+  /** Order: newest first, so a UI shows the most recent effects of one operation together. */
+  readonly listActionsForBot: (
+    botId: string,
+    options?: BotActionTraceQuery | undefined,
+  ) => Effect.Effect<
+    ReadonlyArray<BotActionTrace>,
+    BotActionOutbox.BotOutboxStorageError,
+    SqlClient.SqlClient
   >;
   readonly drainLocalOutbox: (nowIso: string) => Effect.Effect<BotExecutionDrainResult>;
 }
@@ -139,6 +191,66 @@ const receiptJsonOf = (receipt: CommandReceiptStore.CommandReceiptV2): string =>
     status: receipt.status,
     error: receipt.error,
   });
+
+const parsePayloadRecord = (payloadJson: string): Record<string, unknown> | null => {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The handoff a queued `handoff.notify` action belongs to, however the enqueue nested it. */
+const handoffIdOf = (payloadJson: string): string | null => {
+  const payload = parsePayloadRecord(payloadJson);
+  if (payload === null) return null;
+  if (typeof payload.handoffId === "string" && payload.handoffId.length > 0) {
+    return payload.handoffId;
+  }
+  const nested = payload.notification;
+  if (typeof nested !== "object" || nested === null || Array.isArray(nested)) return null;
+  const handoffId = (nested as Record<string, unknown>).handoffId;
+  return typeof handoffId === "string" && handoffId.length > 0 ? handoffId : null;
+};
+
+interface ActionTraceRow {
+  readonly action_id: string;
+  readonly operation_id: string | null;
+  readonly step_key: string | null;
+  readonly command_type: string;
+  readonly command_id: string | null;
+  readonly run_id: string | null;
+  readonly target_environment_id: string;
+  readonly target_thread_id: string | null;
+  readonly status: string;
+  readonly attempt_number: number;
+  readonly last_error: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const toActionTraceRow = (row: ActionTraceRow): BotActionTrace => ({
+  actionId: row.action_id,
+  operationId: row.operation_id,
+  stepKey: row.step_key,
+  commandType: row.command_type,
+  commandId: row.command_id,
+  runId: row.run_id,
+  targetEnvironmentId: row.target_environment_id,
+  targetThreadId: row.target_thread_id,
+  status: BotActionOutbox.BOT_OUTBOX_STATUSES.includes(
+    row.status as BotActionOutbox.BotOutboxActionStatus,
+  )
+    ? (row.status as BotActionOutbox.BotOutboxActionStatus)
+    : "pending",
+  attemptNumber: Number(row.attempt_number),
+  lastError: row.last_error,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
 
 export const makeBotExecutionService = (
   options: BotExecutionServiceOptions,
@@ -252,11 +364,30 @@ export const makeBotExecutionService = (
     const result = reconciled.value;
     // A target accepted a delivery means the notification reached it; the action's own
     // completion evidence is that accepted receipt.
-    return result.commandType === "handoff.notify" && result.status === "accepted"
-      ? Option.some(
-          yield* options.outbox.complete(result.actionId).pipe(Effect.orElseSucceed(() => result)),
-        )
-      : Option.some(result);
+    if (result.commandType !== "handoff.notify" || !isAcceptedStatus(result.status)) {
+      return Option.some(result);
+    }
+    const completed = yield* options.outbox
+      .complete(result.actionId)
+      .pipe(Effect.orElseSucceed(() => result));
+    // The handoff ledger only leaves `pending_delivery` on this real receipt, never on enqueue.
+    const handoffId = handoffIdOf(completed.payloadJson);
+    if (handoffId !== null && options.handoffs !== undefined) {
+      const promotion = yield* options.handoffs.markHandoffDelivered(handoffId).pipe(
+        Effect.map((marked) => ({ ok: marked.delivered, reason: marked.reason })),
+        Effect.catch((cause) =>
+          Effect.succeed({ ok: false, reason: describeCause(cause) } as const),
+        ),
+      );
+      if (!promotion.ok) {
+        yield* Effect.logWarning("Bot execution could not mark a delivered handoff", {
+          actionId: completed.actionId,
+          handoffId,
+          reason: promotion.reason,
+        });
+      }
+    }
+    return Option.some(completed);
   });
 
   const dispatchAction: BotExecutionServiceShape["dispatchAction"] = Effect.fn(
@@ -398,11 +529,79 @@ export const makeBotExecutionService = (
     };
   });
 
+  const listActionsForBot: BotExecutionServiceShape["listActionsForBot"] = Effect.fn(
+    "BotExecutionService.listActionsForBot",
+  )(function* (botId: string, query?: BotActionTraceQuery | undefined) {
+    const limit = Math.min(
+      Math.max(Math.trunc(query?.limit ?? BOT_ACTION_TRACE_DEFAULT_LIMIT), 1),
+      BOT_ACTION_TRACE_MAX_LIMIT,
+    );
+    const sql = yield* SqlClient.SqlClient;
+    const selectTrace = (effect: Effect.Effect<ReadonlyArray<ActionTraceRow>, SqlError>) =>
+      effect.pipe(
+        Effect.catchIf(
+          (error): error is SqlError => isSqlError(error),
+          (cause) =>
+            Effect.fail(
+              new BotActionOutbox.BotOutboxStorageError({
+                operation: "listActionsForBot",
+                cause,
+              }),
+            ),
+        ),
+      );
+    const rows = yield* selectTrace(
+      query?.status === undefined
+        ? sql<ActionTraceRow>`
+            SELECT
+              action_id,
+              operation_id,
+              step_key,
+              command_type,
+              command_id,
+              run_id,
+              target_environment_id,
+              target_thread_id,
+              status,
+              attempt_number,
+              last_error,
+              created_at,
+              updated_at
+            FROM bot_outbox_actions
+            WHERE bot_id = ${botId}
+            ORDER BY created_at DESC, action_id DESC
+            LIMIT ${limit}
+          `
+        : sql<ActionTraceRow>`
+            SELECT
+              action_id,
+              operation_id,
+              step_key,
+              command_type,
+              command_id,
+              run_id,
+              target_environment_id,
+              target_thread_id,
+              status,
+              attempt_number,
+              last_error,
+              created_at,
+              updated_at
+            FROM bot_outbox_actions
+            WHERE bot_id = ${botId} AND status = ${query.status}
+            ORDER BY created_at DESC, action_id DESC
+            LIMIT ${limit}
+          `,
+    );
+    return rows.map(toActionTraceRow);
+  });
+
   return {
     lookupTargetReceipt,
     dispatchAction,
     reconcileUnknownActions,
     recheckFrozenAction,
+    listActionsForBot,
     drainLocalOutbox,
   };
 };

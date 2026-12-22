@@ -751,6 +751,10 @@ export const WS_METHODS = {
   botItemCommentAdd: "bots.items.comment.add",
   botWaitUpsert: "bots.waits.upsert",
   botWaitResolve: "bots.waits.resolve",
+  botWaitsAnswer: "bots.waits.answer",
+  botActionsList: "bots.actions.list",
+  botActionsRecheck: "bots.actions.recheck",
+  botChatsEnsureReady: "bots.chats.ensureReady",
   botNowGet: "bots.now.get",
   botWorkspaceGet: "bots.workspace.get",
   botChangesList: "bots.changes.list",
@@ -3286,6 +3290,46 @@ const WsBotThreadControlHandBackRpc = Rpc.make(WS_METHODS.botThreadControlHandBa
   error: BotRpcFailure,
 });
 
+/** Honest native run state of a worker thread; never derived from the thread's control state. */
+const BotWorkerRunStatusView = Schema.Literals([
+  "running",
+  "waiting",
+  "idle",
+  "completed",
+  "failed",
+  "unknown",
+]);
+
+/**
+ * One retryable side effect: the user's operation, the action, the command its target saw and
+ * the run that executed it. `frozen_unknown` rows are the ones a human has to recheck.
+ */
+const BotActionTraceView = Schema.Struct({
+  actionId: TrimmedNonEmptyString,
+  operationId: Schema.NullOr(Schema.String),
+  stepKey: Schema.NullOr(Schema.String),
+  commandType: TrimmedNonEmptyString,
+  commandId: Schema.NullOr(Schema.String),
+  runId: Schema.NullOr(Schema.String),
+  targetEnvironmentId: Schema.String,
+  targetThreadId: Schema.NullOr(Schema.String),
+  status: Schema.Literals([
+    "pending",
+    "claimed",
+    "dispatched_unknown",
+    "accepted",
+    "frozen_unknown",
+    "completed",
+    "cancelled",
+    "rejected",
+  ]),
+  attemptNumber: NonNegativeInt,
+  lastError: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotActionTraceView = typeof BotActionTraceView.Type;
+
 const BotWorkerView = Schema.Struct({
   workerId: TrimmedNonEmptyString,
   idempotencyKey: TrimmedNonEmptyString,
@@ -3304,6 +3348,9 @@ const BotWorkerView = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   control: BotThreadControlView,
+  /** Optional so pre-Stage-2 clients keep decoding; `unknown` when the run cannot be read here. */
+  runStatus: Schema.optionalKey(BotWorkerRunStatusView),
+  latestRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 const BotHandoffResultView = Schema.Struct({
@@ -3313,6 +3360,13 @@ const BotHandoffResultView = Schema.Struct({
   itemId: Schema.NullOr(TrimmedNonEmptyString),
   bindingId: TrimmedNonEmptyString,
   replayed: Schema.Boolean,
+  /** `pending_delivery` means the notification sits in the outbox, not that the bot saw it. */
+  deliveryStatus: Schema.optionalKey(Schema.Literals(["delivered", "pending_delivery"])),
+  sessionId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  observedExistingRun: Schema.optionalKey(Schema.Boolean),
+  kickoff: Schema.optionalKey(
+    Schema.Literals(["observed_existing_run", "handoff_goal", "handoff_no_goal"]),
+  ),
 });
 
 const BotAutomationStatusView = Schema.Literals(["active", "paused", "archived"]);
@@ -3510,6 +3564,8 @@ export const BotWorkspaceSnapshotView = Schema.Struct({
   connectors: Schema.Array(BotConnectorAccountView),
   groups: Schema.Array(BotGroupView),
   switchStatus: Schema.NullOr(BotCoordinatorStateView),
+  /** Recent actions including `frozen_unknown`, so the trace needs no second round trip. */
+  actions: Schema.optionalKey(Schema.Array(BotActionTraceView)),
   /** `bot_changes` watermark of this view; poll `bots.changes.list` after it. */
   changeSeq: NonNegativeInt,
 });
@@ -3691,6 +3747,73 @@ const BotWorkersListInput = Schema.Struct({
   targetEnvironmentId: Schema.optionalKey(EnvironmentId),
 });
 
+const BotActionsListInput = Schema.Struct({
+  botId: BotId,
+  status: Schema.optionalKey(
+    Schema.Literals([
+      "pending",
+      "claimed",
+      "dispatched_unknown",
+      "accepted",
+      "frozen_unknown",
+      "completed",
+      "cancelled",
+      "rejected",
+    ]),
+  ),
+  limit: Schema.optionalKey(PositiveInt),
+});
+
+const BotActionsRecheckInput = Schema.Struct({
+  botId: BotId,
+  actionId: TrimmedNonEmptyString,
+});
+
+const BotActionsRecheckResult = Schema.Struct({
+  action: BotActionTraceView,
+  /** False while the target still cannot prove what happened to the command. */
+  resolved: Schema.Boolean,
+});
+
+const BotChatsEnsureReadyInput = Schema.Struct({
+  botId: BotId,
+  chatId: TrimmedNonEmptyString,
+});
+
+const BotWaitDecisionView = Schema.Struct({
+  kind: Schema.Literals(["approve", "reject", "answer"]),
+  text: Schema.optionalKey(Schema.String),
+});
+
+const BotWaitsAnswerInput = Schema.Struct({
+  botId: BotId,
+  waitId: TrimmedNonEmptyString,
+  clientRequestId: TrimmedNonEmptyString,
+  expectedVersion: Schema.optionalKey(NonNegativeInt),
+  decision: BotWaitDecisionView,
+});
+
+const BotWaitStateView = Schema.Struct({
+  waitId: TrimmedNonEmptyString,
+  botId: BotId,
+  kind: TrimmedNonEmptyString,
+  status: Schema.Literals(["active", "resolved", "cancelled", "expired"]),
+  version: NonNegativeInt,
+  resolution: Schema.NullOr(Schema.String),
+  resolvedAt: Schema.NullOr(IsoDateTime),
+  decision: Schema.NullOr(BotWaitDecisionView),
+});
+
+const BotWaitsAnswerResult = Schema.Struct({
+  outcome: Schema.Literals(["applied", "replayed", "already_resolved"]),
+  wait: BotWaitStateView,
+  deliveryActionId: Schema.NullOr(Schema.String),
+  deliveryDeferredReason: Schema.NullOr(Schema.String),
+  /** Set when the decision was saved but no longer matches the request it was made for. */
+  notice: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  staleOriginalRequest: Schema.optionalKey(Schema.Boolean),
+});
+
 const BotHandoffThreadInput = Schema.Struct({
   clientRequestId: TrimmedNonEmptyString,
   botId: BotId,
@@ -3836,6 +3959,30 @@ const WsBotChangesListRpc = Rpc.make(WS_METHODS.botChangesList, {
 const WsBotHandoffThreadRpc = Rpc.make(WS_METHODS.botHandoffThread, {
   payload: BotHandoffThreadInput,
   success: BotHandoffResultView,
+  error: BotRpcFailure,
+});
+
+const WsBotWaitsAnswerRpc = Rpc.make(WS_METHODS.botWaitsAnswer, {
+  payload: BotWaitsAnswerInput,
+  success: BotWaitsAnswerResult,
+  error: BotRpcFailure,
+});
+
+const WsBotActionsListRpc = Rpc.make(WS_METHODS.botActionsList, {
+  payload: BotActionsListInput,
+  success: Schema.Struct({ actions: Schema.Array(BotActionTraceView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotActionsRecheckRpc = Rpc.make(WS_METHODS.botActionsRecheck, {
+  payload: BotActionsRecheckInput,
+  success: BotActionsRecheckResult,
+  error: BotRpcFailure,
+});
+
+const WsBotChatsEnsureReadyRpc = Rpc.make(WS_METHODS.botChatsEnsureReady, {
+  payload: BotChatsEnsureReadyInput,
+  success: Schema.Struct({ chat: BotChatView }),
   error: BotRpcFailure,
 });
 
@@ -4003,6 +4150,10 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotWorkspaceGetRpc,
   WsBotChangesListRpc,
   WsBotHandoffThreadRpc,
+  WsBotWaitsAnswerRpc,
+  WsBotActionsListRpc,
+  WsBotActionsRecheckRpc,
+  WsBotChatsEnsureReadyRpc,
   WsBotAutomationsListRpc,
   WsBotAutomationsUpsertRpc,
   WsBotAutomationsPauseRpc,
