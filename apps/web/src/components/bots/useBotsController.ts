@@ -1,6 +1,9 @@
 import {
+  BOT_GROUP_MESSAGE_SEND_OPERATION,
   BOT_WS_METHODS,
   applyBotSnapshotUpdate,
+  botGroupMessageIntentKey,
+  botGroupMessageSendPayload,
   botQueryKeys,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
@@ -358,6 +361,8 @@ export interface BotGroupsMessageSendRpcInput {
   readonly groupId: string;
   readonly threadId: string;
   readonly text: string;
+  /** Stable per-intent replay key, minted by the store so a double click sends one message. */
+  readonly clientRequestId?: string;
 }
 
 export type BotRpcResult<A> =
@@ -2540,14 +2545,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
       ),
     groupsMessageSend: (input) =>
       wrapBotRpc(environmentId, (client) =>
-        client[BOT_WS_METHODS.groupsMessageSend]({
-          groupId: input.groupId,
-          threadId: input.threadId,
-          // The server accepts owner messages only and resolves the owner from the session.
-          senderKind: "user",
-          senderId: "user",
-          text: input.text,
-        }),
+        client[BOT_WS_METHODS.groupsMessageSend](botGroupMessageSendPayload(input)),
       ),
     groupsRunStop: (input) =>
       wrapBotRpc(environmentId, (client) =>
@@ -3737,23 +3735,27 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
       // Group messages are always sent as the owner; the server resolves who the owner is.
-      const intentKey = `${input.groupId}|${input.threadId}|${input.text}`;
-      const clientRequestId = idempotency.clientRequestIdFor("bots.groups.message.send", intentKey);
+      const intentKey = botGroupMessageIntentKey(input);
+      const clientRequestId = idempotency.clientRequestIdFor(
+        BOT_GROUP_MESSAGE_SEND_OPERATION,
+        intentKey,
+      );
       const inFlight = groupSends.get(clientRequestId);
       if (inFlight !== undefined) return inFlight;
       const send = (async (): Promise<BotRpcResult<BotGroupRouteView>> => {
-        // `bots.groups.message.send` mints its own replay key server-side; this one collapses
-        // duplicate client retries of one message so a double click never queues two sends.
+        // The same replay key travels to the server, so a retry that outlived this store
+        // returns the first message instead of queueing a second one.
         const result = await defaultInvokerFor(environmentId).groupsMessageSend({
           groupId: input.groupId,
           threadId: input.threadId,
           text: input.text,
+          clientRequestId,
         });
         if (!result.ok) {
           reportActionFailure(result.error);
           return result;
         }
-        idempotency.acknowledge("bots.groups.message.send", intentKey);
+        idempotency.acknowledge(BOT_GROUP_MESSAGE_SEND_OPERATION, intentKey);
         set((state) => ({
           controller: reduceBotsControllerState(state.controller, {
             type: "group-route-recorded",

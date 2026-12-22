@@ -11,6 +11,8 @@ import {
 } from "@t3tools/contracts";
 import {
   buildBotCreateDraft,
+  botGroupMessageIntentKey,
+  botGroupMessageSendPayload,
   computeGlobalNeedsYouBadge,
   filterBotsByQuery,
   filterTemplatesByCategoryAndQuery,
@@ -1378,17 +1380,84 @@ describe("bots live Stage 2-5 controller actions", () => {
       threadId: "group-thread-1",
       text: "Check the build",
     });
-    expect(messageInput).toEqual({
+    expect(messageInput).toMatchObject({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Check the build",
+      clientRequestId: expect.any(String),
+    });
+    const firstRequestId = (messageInput as { readonly clientRequestId: string }).clientRequestId;
+    expect(firstRequestId.length).toBeGreaterThan(0);
+    // A settled send is a new intent: the next identical text gets a fresh replay key.
+    await useBotsStore.getState().sendGroupMessage({
       groupId: "group-1",
       threadId: "group-thread-1",
       text: "Check the build",
     });
+    expect((messageInput as { readonly clientRequestId: string }).clientRequestId).not.toBe(
+      firstRequestId,
+    );
     await useBotsStore.getState().stopGroupRun({ groupId: "group-1", threadId: "group-thread-1" });
     expect(stopInput).toEqual({ groupId: "group-1", threadId: "group-thread-1" });
     const controller = useBotsStore.getState().controller;
     expect(controller.groupThreads[0]?.id).toBe("group-thread-1");
     expect(controller.groupRoutes[0]?.message.id).toBe("group-message-1");
     expect(controller.groupRunStop?.cancelledTurns).toBe(2);
+  });
+
+  it("collapses concurrent duplicate group sends onto one keyed request", async () => {
+    let calls = 0;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMessageSend: async () => {
+          calls += 1;
+          await gate;
+          return { ok: true, value: groupRouteFixture() };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const first = useBotsStore
+      .getState()
+      .sendGroupMessage({ groupId: "group-1", threadId: "group-thread-1", text: "Race" });
+    const second = useBotsStore
+      .getState()
+      .sendGroupMessage({ groupId: "group-1", threadId: "group-thread-1", text: "Race" });
+    release();
+    const results = await Promise.all([first, second]);
+    expect(calls).toBe(1);
+    expect(results[0]).toBe(results[1]);
+    expect(results[0]?.ok).toBe(true);
+  });
+
+  it("maps a group message draft onto the owner-authored wire payload with its replay key", () => {
+    expect(
+      botGroupMessageSendPayload({
+        groupId: "group-1",
+        threadId: "group-thread-1",
+        text: "Check the build",
+        clientRequestId: " req-1 ",
+      }),
+    ).toEqual({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      senderKind: "user",
+      senderId: "user",
+      text: "Check the build",
+      clientRequestId: "req-1",
+    });
+    expect(
+      botGroupMessageSendPayload({
+        groupId: "group-1",
+        threadId: "group-thread-1",
+        text: "Check the build",
+      }),
+    ).not.toHaveProperty("clientRequestId");
+    expect(botGroupMessageIntentKey({ groupId: "g", threadId: "t", text: "a" })).toBe("g|t|a");
   });
 
   it("wires coordinator switch status, preflight, initiate and commit actions", async () => {
@@ -1670,7 +1739,13 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
 
     const controller = readBotSource("useBotsController.ts");
     expect(controller).not.toContain("senderKind: input.senderKind");
-    expect(controller).toContain('senderKind: "user"');
+    // The owner author is pinned by the shared payload builder, so no surface can pick it.
+    expect(controller).toContain("botGroupMessageSendPayload(input)");
+    const payload = NodeFS.readFileSync(
+      new URL("../../../../../packages/client-runtime/src/bots/botGroups.ts", import.meta.url),
+      "utf8",
+    );
+    expect(payload).toContain('senderKind: "user"');
   });
 
   it("reads a selected Bot in exactly one bots.workspace.get, comments included", async () => {

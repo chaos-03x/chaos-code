@@ -18,6 +18,7 @@ import {
 import * as NodeFS from "node:fs";
 import {
   applyBotSnapshotUpdate,
+  botGroupMessageSendPayload,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
   filterTemplatesByCategoryAndQuery,
@@ -1507,6 +1508,38 @@ describe("bot recovery RPC wiring", () => {
     expect(screen).toContain("Pauses background ticks, saves a rollback copy");
     expect(screen).toContain("Confirm maintenance restore");
     expect(screen).toContain("onRestore={home.restoreBackup}");
+  });
+
+  it("sends a group message with a stable replay key from the shared registry", () => {
+    expect(source).toContain("const botGroupMessages = createBotIdempotencyRegistry();");
+    const send = hookFunction("const sendGroupMessage = async");
+    expect(send).toContain("botGroupMessages.clientRequestIdFor(");
+    expect(send).toContain("BOT_GROUP_MESSAGE_OPERATION");
+    expect(send).toContain("client[BOT_WS_METHODS.groupsMessageSend](");
+    expect(send).toContain("buildBotGroupMessagePayload(");
+    // Stage 4c's wire contract: the replay key travels with the message, not just in memory.
+    expect(send).toContain("clientRequestId: payload.value.clientRequestId");
+    expect(send).toContain("botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey)");
+  });
+});
+
+describe("group message send payload", () => {
+  it("pins the owner author and forwards the replay key", () => {
+    expect(
+      botGroupMessageSendPayload({
+        groupId: "group-1",
+        threadId: "group-thread-1",
+        text: "Check the build",
+        clientRequestId: "req-1",
+      }),
+    ).toEqual({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      senderKind: "user",
+      senderId: "user",
+      text: "Check the build",
+      clientRequestId: "req-1",
+    });
   });
 });
 

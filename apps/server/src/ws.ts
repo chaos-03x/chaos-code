@@ -4515,7 +4515,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   message: "Client group messages must use senderKind 'user'.",
                 });
               }
-              const clientRequestId = yield* random.uuidV4().pipe(Effect.orDie);
+              // A caller-supplied key replays an owner retry instead of posting the message twice.
+              const clientRequestId =
+                input.clientRequestId === undefined || input.clientRequestId.length === 0
+                  ? yield* random.uuidV4().pipe(Effect.orDie)
+                  : input.clientRequestId;
               return yield* botGroups.sendMessage({
                 groupId: input.groupId,
                 threadId: input.threadId,

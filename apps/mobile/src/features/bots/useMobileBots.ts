@@ -529,8 +529,8 @@ const botHomeGuard = createBotEnvironmentController();
 const botCreateRequests = createBotIdempotencyRegistry();
 // One answer per wait intent: a retried tap replays the first decision instead of answering twice.
 const botWaitAnswers = createBotIdempotencyRegistry();
-// One request id per group message intent: a retried send replays instead of posting twice.
-// The wire schema has no `clientRequestId` yet, so the id guards the retry locally.
+// One request id per group message intent: the wire carries it, so a retried send replays
+// server-side instead of posting the same text twice.
 const botGroupMessages = createBotIdempotencyRegistry();
 
 /** Starts a bot-list read and returns the token its result must present before applying. */
@@ -1434,6 +1434,8 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
         senderKind: "user",
         senderId: payload.value.senderId,
         text: payload.value.text,
+        // The server replays this id instead of posting the retried text twice.
+        clientRequestId: payload.value.clientRequestId,
       }),
     );
     if (result.ok) {
@@ -1441,6 +1443,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
       setGroupRoute(result.value);
       setGroupRunStop(null);
+      refresh();
     }
     return result;
   };

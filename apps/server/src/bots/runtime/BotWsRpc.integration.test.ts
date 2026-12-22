@@ -1909,6 +1909,45 @@ it.effect("rejects forged item comment and group message authorship over ws.ts",
   ),
 );
 
+it.effect("replays an explicitly keyed group message instead of posting it twice over ws.ts", () =>
+  withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({ name: "Idempotent Room Bot" });
+      const group = yield* client[WS_METHODS.botGroupsCreate]({
+        name: "Idempotent Room",
+        memberBotIds: [created.bot.botId],
+      });
+      const thread = yield* client[WS_METHODS.botGroupsThreadNew]({
+        groupId: group.group.id,
+        title: "Topic",
+      });
+      const payload = {
+        groupId: group.group.id,
+        threadId: thread.thread.id,
+        senderKind: "user" as const,
+        senderId: "owner-1",
+        text: "Only once",
+        clientRequestId: "owner-retry-1",
+      };
+      const first = yield* client[WS_METHODS.botGroupsMessageSend](payload);
+      assert.isFalse(first.replayed);
+      const replay = yield* client[WS_METHODS.botGroupsMessageSend]({
+        ...payload,
+        text: "Only once, retried",
+      });
+      assert.isTrue(replay.replayed);
+      assert.equal(replay.message.id, first.message.id);
+      decodeWire(WS_METHODS.botGroupsMessageSend, replay);
+
+      const groups = yield* BotGroupService.BotGroupService;
+      const messages = yield* groups.listMessages(group.group.id, thread.thread.id);
+      assert.lengthOf(messages, 1);
+      assert.equal(messages[0]?.id, first.message.id);
+      assert.equal(messages[0]?.text, "Only once");
+    }),
+  ),
+);
+
 it.effect("returns ok false from bots.switch.preflight for an unknown target environment", () =>
   withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
     Effect.gen(function* () {

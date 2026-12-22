@@ -1590,6 +1590,7 @@ export interface BotBackgroundTickResult {
   readonly connectorsPolled: number;
   readonly connectorsFailed: number;
   readonly connectorEventsDispatched: number;
+  readonly groupTurns: BotGroupService.DriveGroupTurnsResult;
 }
 
 interface CommittedSwitchRow {
@@ -1683,6 +1684,104 @@ const chatCloseSummaryText = (payload: Record<string, unknown>): string | null =
     .join("\n");
 };
 
+interface BotGroupTurnExecutorServices {
+  readonly environmentId: EnvironmentId;
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly conversation: BotConversationService.BotConversationService["Service"];
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly coordinator: BotCoordinatorSwitch.BotCoordinatorSwitch["Service"];
+}
+
+/** The room turn as its bot reads it: who is here, what was said and who may act next. */
+function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string {
+  const handleOf = (botId: string | null): string => {
+    const handle = turn.members.find((member) => member.botId === botId)?.handle;
+    return handle === undefined || handle.length === 0 ? "bot" : handle;
+  };
+  const history = turn.messages.map((message) => {
+    const speaker = message.senderKind === "user" ? "owner" : `@${handleOf(message.senderBotId)}`;
+    return `${speaker}: ${message.text}`;
+  });
+  return [
+    `Bot group room "${turn.group.name}" (scope: ${BotGroupService.BOT_GROUP_MESSAGE_SCOPE}).`,
+    `You are @${turn.turn.handle}. Members: ${turn.members.map((member) => `@${member.handle}`).join(", ")}.`,
+    history.length === 0
+      ? "No messages yet."
+      : `Room messages, oldest first:\n${history.join("\n")}`,
+    `Reply once as @${turn.turn.handle}. Mention another member by name only when they should act next; mention no one when the work is done.`,
+    `Bot hop ${turn.turn.hopDepth} of ${turn.maxBotHopDepth}.`,
+  ].join("\n\n");
+}
+
+/**
+ * The production group-turn driver: it wakes a bot's own chat thread only when that bot is
+ * active and coordinated here, so a paused, recovering or remote bot never gets a local run.
+ */
+const makeBotGroupTurnExecutor = (
+  services: BotGroupTurnExecutorServices,
+): BotGroupService.BotGroupTurnExecutor =>
+  Effect.fnUntraced(function* (turn) {
+    const failed = (reason: string) => new BotGroupService.BotGroupTurnExecutorError({ reason });
+    const bot = yield* services.repository
+      .getBot(turn.turn.botId)
+      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    if (bot.status !== "active") {
+      return yield* failed(`bot ${bot.botId} is ${bot.status}; the group turn does not wake it.`);
+    }
+    const coordinator = yield* services.coordinator
+      .getCoordinatorState(bot.botId)
+      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    if (Option.isSome(coordinator)) {
+      if (coordinator.value.status !== "active") {
+        return yield* failed(
+          `bot ${bot.botId} coordinator is ${coordinator.value.status}; nothing was dispatched.`,
+        );
+      }
+      if (coordinator.value.activeMachineId !== String(services.environmentId)) {
+        return yield* failed(
+          `bot ${bot.botId} is coordinated by ${coordinator.value.activeMachineId}, not ${services.environmentId}.`,
+        );
+      }
+    }
+    const chats = yield* services.repository
+      .listChats(bot.botId)
+      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    const home = chats.find((chat) => chat.kind === "home" && chat.status === "open");
+    if (home === undefined) {
+      return yield* failed(`bot ${bot.botId} has no open home chat to answer in.`);
+    }
+    const chat = yield* services.conversation
+      .ensureChatReady(bot.botId, home.chatId)
+      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    const threadId = chat.threadId;
+    if (
+      threadId === null ||
+      (chat.environmentId !== null && String(chat.environmentId) !== String(services.environmentId))
+    ) {
+      return yield* failed(`chat ${home.chatId} has no thread on this environment.`);
+    }
+    yield* sendBotThreadTurn(
+      {
+        threadManagement: services.threadManagement,
+        threadControl: services.threadControl,
+        conversation: services.conversation,
+      },
+      {
+        environmentId: services.environmentId,
+        botId: bot.botId,
+        threadId: String(threadId),
+        text: botGroupTurnPrompt(turn),
+        commandId: `bot-group-turn:${turn.turn.turnId}`,
+        messageId: `bot-group-turn-message:${turn.turn.turnId}`,
+        mode: "auto",
+        createdBy: "agent",
+        allowInitialBind: true,
+      },
+    ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    return { status: "dispatched_async" as const };
+  });
+
 /**
  * One background tick: completes coordinator switches this machine committed, then claims and
  * drains local outbox actions for the active bots it coordinates. Skipped while a maintenance
@@ -1701,6 +1800,7 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
       connectorsPolled: 0,
       connectorsFailed: 0,
       connectorEventsDispatched: 0,
+      groupTurns: BotGroupService.emptyDriveGroupTurnsResult,
     }
   );
 });
@@ -2214,6 +2314,38 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
     }
   }
 
+  // Group rooms keep their own turn state; this tick is the only driver, so a turn left active
+  // by a stopped or failed run is settled here instead of waking a bot forever.
+  const botGroups = yield* BotGroupService.BotGroupService;
+  const groupConversation = yield* BotConversationService.BotConversationService;
+  const groupExecutor =
+    threadManagement === undefined
+      ? undefined
+      : makeBotGroupTurnExecutor({
+          environmentId: currentEnvironmentId,
+          repository,
+          conversation: groupConversation,
+          threadManagement,
+          threadControl,
+          coordinator,
+        });
+  const groupTurns = database.enabled
+    ? yield* botGroups
+        .drivePendingGroupTurns({
+          executor: groupExecutor,
+          localMachineId: BotGroupService.BOT_GROUP_LOCAL_MACHINE_ID,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot background driver could not drive group turns", {
+                  cause,
+                }).pipe(Effect.as(BotGroupService.emptyDriveGroupTurnsResult)),
+          ),
+        )
+    : BotGroupService.emptyDriveGroupTurnsResult;
+
   return {
     switchesCompleted,
     actionsCompleted,
@@ -2221,6 +2353,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
     connectorsPolled,
     connectorsFailed,
     connectorEventsDispatched,
+    groupTurns,
   };
 });
 

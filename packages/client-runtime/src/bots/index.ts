@@ -10,6 +10,7 @@ export * from "./botState.ts";
 export * from "./botRpcPool.ts";
 export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
+export * from "./botGroups.ts";
 
 /**
  * Batched bot reads, re-exported under their contract names. `bots.workspace.get` replaces the

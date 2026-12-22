@@ -3891,6 +3891,8 @@ const BotGroupsMessageSendInput = Schema.Struct({
   senderKind: Schema.Literals(["user", "bot"]),
   senderId: TrimmedNonEmptyString,
   text: Schema.String,
+  /** Stable per-intent replay key; omitted, the server mints one per call. */
+  clientRequestId: Schema.optionalKey(Schema.String),
 });
 
 const BotGroupsRunStopInput = Schema.Struct({
