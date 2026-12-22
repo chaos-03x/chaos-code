@@ -1,3 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- v3 reconciliation compares authoritative Home content against the snapshot digest with a synchronous SHA-256 helper.
+import * as NodeCrypto from "node:crypto";
+
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -12,6 +16,33 @@ const addColumnIfMissing = Effect.fn("BotSchema.addColumnIfMissing")(function* (
   const rows = yield* sql<{ readonly name: string }>`SELECT name FROM pragma_table_info(${table})`;
   if (rows.some((row) => row.name === column)) return;
   yield* sql.unsafe(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+});
+
+const tableColumns = Effect.fn("BotSchema.tableColumns")(function* (
+  sql: SqlClient.SqlClient,
+  table: string,
+) {
+  const rows = yield* sql<{ readonly name: string }>`SELECT name FROM pragma_table_info(${table})`;
+  return new Set(rows.map((row) => row.name));
+});
+
+const tableExists = Effect.fn("BotSchema.tableExists")(function* (
+  sql: SqlClient.SqlClient,
+  table: string,
+) {
+  const rows = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ${table} LIMIT 1
+  `;
+  return rows.length > 0;
+});
+
+const applyStatements = Effect.fn("BotSchema.applyStatements")(function* (
+  sql: SqlClient.SqlClient,
+  statements: ReadonlyArray<string>,
+) {
+  for (const statement of statements) {
+    yield* sql.unsafe(statement);
+  }
 });
 
 /**
@@ -327,7 +358,871 @@ export const BOT_V2_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V2,
 ];
 
+/**
+ * Runtime DDL owned by the Bot core modules, restated here so a v3 database is complete even when
+ * a module's lazy `init*Schema` never ran. Each statement matches the owning module byte for byte;
+ * those modules keep their idempotent `CREATE TABLE IF NOT EXISTS` as a fallback for older
+ * databases, but v3 is the single place a fresh database gets its shape from.
+ */
+const CORE_V2_RUNTIME_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS bot_thread_control (
+    environment_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('user_owned', 'bot_managed', 'user_taken_over')),
+    bot_id TEXT,
+    binding_id TEXT,
+    control_version INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (environment_id, thread_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_queued_command_guards (
+    command_id TEXT PRIMARY KEY,
+    environment_id TEXT NOT NULL DEFAULT '',
+    thread_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    expected_control_version INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'quarantined', 'dispatched')),
+    message_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_thread_observer_cursor (
+    observer_bot_id TEXT NOT NULL,
+    environment_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    last_position INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (observer_bot_id, environment_id, thread_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_outbox_actions (
+    action_id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE,
+    target_environment_id TEXT NOT NULL,
+    target_thread_id TEXT,
+    command_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    item_id TEXT,
+    bot_id TEXT NOT NULL,
+    bot_epoch INTEGER NOT NULL,
+    control_version INTEGER,
+    status TEXT NOT NULL CHECK (
+      status IN (
+        'pending',
+        'claimed',
+        'dispatched_unknown',
+        'accepted',
+        'frozen_unknown',
+        'completed',
+        'cancelled',
+        'rejected'
+      )
+    ),
+    receipt_sequence INTEGER,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_outbox_actions_bot_status
+    ON bot_outbox_actions (bot_id, status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS bot_outbox_actions_target_environment
+    ON bot_outbox_actions (target_environment_id, status)`,
+  `CREATE TABLE IF NOT EXISTS bot_coordinator_state (
+    bot_id TEXT PRIMARY KEY,
+    active_machine_id TEXT NOT NULL,
+    active_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'paused_switching', 'recovering')),
+    pending_switch_id TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_switch_log (
+    switch_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    from_machine_id TEXT NOT NULL,
+    to_machine_id TEXT NOT NULL,
+    expected_epoch INTEGER NOT NULL,
+    new_epoch INTEGER,
+    source_offline INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('initiated', 'committed', 'ready', 'failed')),
+    in_flight_json TEXT NOT NULL,
+    snapshot_digest TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_approvals (
+    approval_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_inflight_actions (
+    action_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_home_snapshot_state (
+    bot_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_home_snapshot_files (
+    bot_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, path)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    client_request_id TEXT NOT NULL UNIQUE,
+    request_json TEXT NOT NULL,
+    source_environment_id TEXT NOT NULL,
+    source_thread_id TEXT NOT NULL,
+    message_position INTEGER NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('existing', 'new_blank', 'new_template')),
+    goal TEXT,
+    bot_id TEXT NOT NULL,
+    chat_id TEXT,
+    item_id TEXT,
+    binding_id TEXT NOT NULL,
+    session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed', 'completed')),
+    failure_stage TEXT,
+    failure_placement TEXT,
+    failure_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_handoffs_source_idx
+    ON bot_handoffs (source_environment_id, source_thread_id)`,
+  `CREATE TABLE IF NOT EXISTS bot_workers (
+    worker_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    bot_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    worker_environment_id TEXT NOT NULL,
+    worker_thread_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    command_type TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    outbox_action_id TEXT NOT NULL,
+    bot_epoch INTEGER NOT NULL,
+    control_version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_workers_bot_idx
+    ON bot_workers (bot_id, created_at, worker_id)`,
+  `CREATE INDEX IF NOT EXISTS bot_workers_item_idx
+    ON bot_workers (item_id, created_at, worker_id)`,
+  `CREATE INDEX IF NOT EXISTS bot_workers_thread_idx
+    ON bot_workers (worker_environment_id, worker_thread_id)`,
+  `CREATE TABLE IF NOT EXISTS bot_automation_runs (
+    run_id TEXT PRIMARY KEY,
+    automation_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scheduled_for TEXT,
+    execution_chat_id TEXT,
+    delivery_chat_id TEXT,
+    target_destination TEXT,
+    wake_bot INTEGER NOT NULL DEFAULT 1,
+    model_woken INTEGER NOT NULL DEFAULT 0,
+    delivery_status TEXT NOT NULL DEFAULT 'not_applicable',
+    item_id TEXT,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    event_source TEXT,
+    event_id TEXT,
+    pr_key TEXT,
+    head_sha TEXT,
+    event_kind TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    result_note TEXT,
+    epoch INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    dispatched_at TEXT,
+    finished_at TEXT,
+    UNIQUE (automation_id, dedupe_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_automation_runs_bot_status_idx
+    ON bot_automation_runs (bot_id, status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS bot_automation_runs_automation_idx
+    ON bot_automation_runs (automation_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS bot_automation_suggestions (
+    suggestion_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    run_id TEXT,
+    title TEXT NOT NULL,
+    why TEXT NOT NULL,
+    ask TEXT NOT NULL,
+    link TEXT,
+    source TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_automation_suggestions_bot_status_idx
+    ON bot_automation_suggestions (bot_id, status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS bot_pr_watch_events (
+    pr_key TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    automation_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (pr_key, head_sha, event_kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_look_around_state (
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('look-around', 'tidy-up')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    suppressed INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    disabled_reason TEXT,
+    last_outcome TEXT,
+    last_error TEXT,
+    last_run_id TEXT,
+    last_looked_at TEXT,
+    next_due_at TEXT,
+    usage_limited_until TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_groups (
+    group_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    reply_mode_json TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'group_room' CHECK (scope = 'group_room'),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_group_members (
+    group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+    machine_id TEXT NOT NULL DEFAULT 'local',
+    bot_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    session_id TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    joined_at TEXT NOT NULL,
+    left_at TEXT,
+    PRIMARY KEY (group_id, machine_id, bot_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_group_members_active_idx
+    ON bot_group_members (group_id, active, joined_at)`,
+  `CREATE TABLE IF NOT EXISTS bot_group_threads (
+    group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, thread_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_group_messages (
+    message_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL DEFAULT '',
+    sequence INTEGER NOT NULL,
+    sender_kind TEXT NOT NULL CHECK (sender_kind IN ('user', 'bot')),
+    sender_bot_id TEXT,
+    text TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'group_room' CHECK (scope = 'group_room'),
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    mentioned_all INTEGER NOT NULL DEFAULT 0,
+    targets_json TEXT NOT NULL DEFAULT '[]',
+    loop_stopped INTEGER NOT NULL DEFAULT 0,
+    hop_depth INTEGER NOT NULL DEFAULT 0,
+    next_hop_depth INTEGER NOT NULL DEFAULT 0,
+    turn_generation INTEGER NOT NULL DEFAULT 0,
+    client_request_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (group_id, client_request_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_group_messages_thread_sequence_idx
+    ON bot_group_messages (group_id, thread_id, sequence)`,
+  `CREATE TABLE IF NOT EXISTS bot_group_turn_state (
+    group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL DEFAULT '',
+    turn_generation INTEGER NOT NULL DEFAULT 0,
+    active_turns_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, thread_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_connector_inbound_events (
+    platform TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    message_json TEXT NOT NULL,
+    route_json TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (platform, account_id, event_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_connector_inbound_events_account_idx
+    ON bot_connector_inbound_events (account_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS bot_connector_outbound_intents (
+    intent_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    inbound_event_id TEXT NOT NULL,
+    origin_json TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'frozen_unknown', 'failed')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    acked_at TEXT,
+    frozen_at TEXT,
+    requires_owner_approval_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_connector_outbound_intents_inbound_idx
+    ON bot_connector_outbound_intents (platform, account_id, inbound_event_id)`,
+  `CREATE TABLE IF NOT EXISTS bot_connector_cursors (
+    platform TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    cursor_key TEXT NOT NULL,
+    cursor_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (platform, account_id, cursor_key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS bot_pr_watches (
+    watch_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES items(item_id) ON DELETE CASCADE,
+    pr_key TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (
+      status IN ('active', 'merged', 'closed', 'expired', 'cancelled')
+    ),
+    wait_id TEXT NOT NULL,
+    deadline_at TEXT,
+    end_reason TEXT,
+    ended_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_pr_watches_active_idx
+    ON bot_pr_watches (bot_id, pr_key, status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS bot_pr_watches_deadline_idx
+    ON bot_pr_watches (status, deadline_at)`,
+  `CREATE INDEX IF NOT EXISTS bot_pr_watches_item_idx
+    ON bot_pr_watches (item_id, status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS bot_pr_watch_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+    watch_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    pr_key TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    detail_json TEXT,
+    outcome TEXT NOT NULL,
+    needs_owner_action INTEGER NOT NULL DEFAULT 0,
+    wake_bot INTEGER NOT NULL DEFAULT 0,
+    wait_id TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (bot_id, pr_key, head_sha, event_kind)
+  )`,
+  `CREATE INDEX IF NOT EXISTS bot_pr_watch_deliveries_bot_idx
+    ON bot_pr_watch_deliveries (bot_id, created_at, delivery_id)`,
+  `CREATE INDEX IF NOT EXISTS bot_pr_watch_deliveries_watch_idx
+    ON bot_pr_watch_deliveries (watch_id, created_at)`,
+] as const;
+
+/** `connector_accounts.status` values the runtime needs; v2 only allowed paired/revoked/error. */
+const CONNECTOR_ACCOUNT_STATUSES_V3 = ["paired", "revoked", "error", "configured", "disconnected"];
+
+const sha256Hex = (value: string): string =>
+  NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+
+const rebuildConnectorAccounts = Effect.fn("BotSchema.rebuildConnectorAccounts")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  const rows = yield* sql<{ readonly sql: string | null }>`
+    SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'connector_accounts' LIMIT 1
+  `;
+  const current = rows[0]?.sql ?? null;
+  if (
+    current !== null &&
+    CONNECTOR_ACCOUNT_STATUSES_V3.every((status) => current.includes(status))
+  ) {
+    return;
+  }
+  yield* sql`DROP TABLE IF EXISTS connector_accounts_v3`;
+  yield* sql`
+    CREATE TABLE connector_accounts_v3 (
+      account_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+      platform TEXT NOT NULL,
+      external_account_id TEXT NOT NULL,
+      display_name TEXT,
+      status TEXT NOT NULL DEFAULT 'paired' CHECK (
+        status IN ('paired', 'revoked', 'error', 'configured', 'disconnected')
+      ),
+      config_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      revoked_at TEXT,
+      UNIQUE (bot_id, platform, external_account_id)
+    )
+  `;
+  if (current !== null) {
+    yield* sql`
+      INSERT INTO connector_accounts_v3 (
+        account_id,
+        bot_id,
+        platform,
+        external_account_id,
+        display_name,
+        status,
+        config_json,
+        created_at,
+        updated_at,
+        revoked_at
+      )
+      SELECT
+        account_id,
+        bot_id,
+        platform,
+        external_account_id,
+        display_name,
+        status,
+        config_json,
+        created_at,
+        updated_at,
+        revoked_at
+      FROM connector_accounts
+    `;
+    yield* sql`DROP TABLE connector_accounts`;
+  }
+  yield* sql`ALTER TABLE connector_accounts_v3 RENAME TO connector_accounts`;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS connector_accounts_bot_idx
+    ON connector_accounts (bot_id, platform)
+  `;
+});
+
+/** Moves legacy `automation_runs` history into `bot_automation_runs`, then drops the old table. */
+const consolidateAutomationRuns = Effect.fn("BotSchema.consolidateAutomationRuns")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  if (!(yield* tableExists(sql, "automation_runs"))) return;
+  const legacyColumns = yield* tableColumns(sql, "automation_runs");
+  const chatColumn = legacyColumns.has("chat_id") ? "chat_id" : "NULL";
+  const epochColumn = legacyColumns.has("bot_epoch") ? "bot_epoch" : "1";
+  yield* sql.unsafe(`
+    INSERT OR IGNORE INTO bot_automation_runs (
+      run_id,
+      automation_id,
+      bot_id,
+      trigger,
+      dedupe_key,
+      status,
+      scheduled_for,
+      execution_chat_id,
+      delivery_chat_id,
+      target_destination,
+      wake_bot,
+      model_woken,
+      delivery_status,
+      context_json,
+      epoch,
+      created_at,
+      updated_at,
+      started_at,
+      finished_at
+    )
+    SELECT
+      run_id,
+      automation_id,
+      bot_id,
+      'scheduled',
+      'legacy:' || run_id,
+      CASE status
+        WHEN 'scheduled' THEN 'pending'
+        WHEN 'claimed' THEN 'dispatching'
+        WHEN 'running' THEN 'dispatched'
+        WHEN 'skipped' THEN 'skipped_precheck'
+        ELSE status
+      END,
+      scheduled_for,
+      ${chatColumn},
+      ${chatColumn},
+      'chat',
+      1,
+      0,
+      'not_applicable',
+      '{}',
+      ${epochColumn},
+      created_at,
+      updated_at,
+      started_at,
+      finished_at
+    FROM automation_runs
+  `);
+  yield* sql`DROP TABLE automation_runs`;
+});
+
+/**
+ * storage §5.4: a snapshot digest that disagrees with the authoritative content is a conflict, not
+ * a newer truth. Record both sides and refuse to treat the version as switchable until resolved.
+ */
+const recordHomeContentConflicts = Effect.fn("BotSchema.recordHomeContentConflicts")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  if (!(yield* tableExists(sql, "bot_home_files"))) return;
+  if (!(yield* tableExists(sql, "bot_home_snapshot_files"))) return;
+  const detectedAt = DateTime.formatIso(yield* DateTime.now);
+  const rows = yield* sql<{
+    readonly bot_id: string;
+    readonly path: string;
+    readonly content: string;
+    readonly file_revision: number;
+    readonly snapshot_revision: number;
+    readonly snapshot_sha256: string;
+    readonly snapshot_bytes: number;
+  }>`
+    SELECT
+      files.bot_id AS bot_id,
+      files.path AS path,
+      files.content AS content,
+      files.revision AS file_revision,
+      snapshot.revision AS snapshot_revision,
+      snapshot.sha256 AS snapshot_sha256,
+      snapshot.bytes AS snapshot_bytes
+    FROM bot_home_files AS files
+    JOIN bot_home_snapshot_files AS snapshot
+      ON snapshot.bot_id = files.bot_id AND snapshot.path = files.path
+    JOIN bots AS bot ON bot.bot_id = files.bot_id
+  `;
+  for (const row of rows) {
+    const contentDigest = sha256Hex(row.content);
+    if (contentDigest === row.snapshot_sha256) continue;
+    yield* sql`
+      INSERT INTO bot_home_conflicts (
+        conflict_id,
+        bot_id,
+        path,
+        authoritative_revision,
+        authoritative_sha256,
+        authoritative_bytes,
+        authoritative_source,
+        snapshot_revision,
+        snapshot_sha256,
+        snapshot_bytes,
+        snapshot_source,
+        detected_at,
+        resolved
+      ) VALUES (
+        ${`home-conflict:${row.bot_id}:${row.path}`},
+        ${row.bot_id},
+        ${row.path},
+        ${Number(row.file_revision)},
+        ${contentDigest},
+        ${new TextEncoder().encode(row.content).byteLength},
+        'bot_home_files',
+        ${Number(row.snapshot_revision)},
+        ${row.snapshot_sha256},
+        ${Number(row.snapshot_bytes)},
+        'bot_home_snapshot_files',
+        ${detectedAt},
+        0
+      )
+      ON CONFLICT (bot_id, path) DO NOTHING
+    `;
+  }
+});
+
+/**
+ * Core v2 authoritative schema. Repairs must never fabricate evidence: a binding with a missing,
+ * blank or `pending` provider identity becomes `needs_rebuild` instead of a real session (§5.3).
+ */
+export const BOT_SCHEMA_MIGRATIONS_V3: BotPersistence.BotMigration = {
+  version: 3,
+  name: "CoreV2AuthoritativeSchema",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* addColumnIfMissing(sql, "bots", "lifecycle_version", "INTEGER NOT NULL DEFAULT 1");
+    yield* addColumnIfMissing(sql, "bots", "default_time_zone", "TEXT");
+    yield* addColumnIfMissing(sql, "bots", "kickoff_source", "TEXT");
+    yield* addColumnIfMissing(sql, "bots", "kickoff_status", "TEXT NOT NULL DEFAULT 'pending'");
+    yield* addColumnIfMissing(sql, "bots", "home_version", "INTEGER NOT NULL DEFAULT 0");
+    yield* addColumnIfMissing(sql, "bots", "active_epoch", "INTEGER NOT NULL DEFAULT 1");
+
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "binding_id",
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "environment_id",
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    yield* addColumnIfMissing(sql, "bot_session_bindings", "thread_id", "TEXT NOT NULL DEFAULT ''");
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "provider_instance_id",
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "provider_session_id",
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "bot_epoch",
+      "INTEGER NOT NULL DEFAULT 1",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "role_kind",
+      "TEXT NOT NULL DEFAULT 'conversation' CHECK (role_kind IN ('conversation', 'work'))",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "control_version",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "status",
+      "TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'needs_rebuild'))",
+    );
+    yield* addColumnIfMissing(sql, "bot_session_bindings", "revoked_at", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_session_bindings", "updated_at", "TEXT");
+
+    yield* addColumnIfMissing(sql, "bot_home_files", "revision", "INTEGER NOT NULL DEFAULT 1");
+    yield* addColumnIfMissing(sql, "bot_home_files", "sha256", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_home_files", "bytes", "INTEGER");
+    yield* addColumnIfMissing(sql, "bot_home_files", "source", "TEXT");
+
+    yield* addColumnIfMissing(sql, "bot_memory_revisions", "path", "TEXT NOT NULL DEFAULT ''");
+    yield* addColumnIfMissing(sql, "bot_memory_revisions", "digest", "TEXT NOT NULL DEFAULT ''");
+    yield* addColumnIfMissing(sql, "bot_memory_revisions", "client_request_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_memory_revisions", "source", "TEXT");
+
+    yield* applyStatements(sql, CORE_V2_RUNTIME_SCHEMA);
+
+    // A guard row written before `environment_id` existed predates its indexes too.
+    yield* addColumnIfMissing(
+      sql,
+      "bot_queued_command_guards",
+      "environment_id",
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    yield* sql`DROP INDEX IF EXISTS bot_queued_command_guards_thread_status`;
+    yield* sql`DROP INDEX IF EXISTS bot_queued_command_guards_message`;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_queued_command_guards_env_thread_status
+      ON bot_queued_command_guards (environment_id, thread_id, status)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_queued_command_guards_env_thread_message
+      ON bot_queued_command_guards (environment_id, thread_id, message_id)
+    `;
+
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "operation_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "step_key", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "lease_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "lease_expires_at", "TEXT");
+    yield* addColumnIfMissing(
+      sql,
+      "bot_outbox_actions",
+      "attempt_number",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "command_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "run_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "receipt_json", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "source_lifecycle_version", "INTEGER");
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_requests (
+        caller_namespace TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        client_request_id TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'in_progress' CHECK (
+          status IN ('in_progress', 'completed', 'failed')
+        ),
+        result_kind TEXT,
+        result_id TEXT,
+        result_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (caller_namespace, operation, client_request_id)
+      )
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS chat_bindings (
+        chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('preparing', 'ready', 'superseded', 'failed', 'closed')
+        ),
+        operation_id TEXT,
+        is_current INTEGER NOT NULL DEFAULT 0 CHECK (is_current IN (0, 1)),
+        failure_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, generation)
+      )
+    `;
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS chat_bindings_current_chat_uidx
+      ON chat_bindings (chat_id)
+      WHERE is_current = 1
+    `;
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS chat_bindings_current_thread_uidx
+      ON chat_bindings (environment_id, thread_id)
+      WHERE is_current = 1
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_changes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        resource_kind TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        bot_id TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+        created_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_changes_bot_seq_idx ON bot_changes (bot_id, seq)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_changes_resource_seq_idx ON bot_changes (resource_kind, seq)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_home_conflicts (
+        conflict_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        authoritative_revision INTEGER NOT NULL,
+        authoritative_sha256 TEXT NOT NULL,
+        authoritative_bytes INTEGER NOT NULL,
+        authoritative_source TEXT NOT NULL DEFAULT 'bot_home_files',
+        snapshot_revision INTEGER NOT NULL,
+        snapshot_sha256 TEXT NOT NULL,
+        snapshot_bytes INTEGER NOT NULL,
+        snapshot_source TEXT NOT NULL DEFAULT 'bot_home_snapshot_files',
+        detected_at TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0 CHECK (resolved IN (0, 1)),
+        resolved_at TEXT,
+        resolution TEXT,
+        UNIQUE (bot_id, path)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_home_conflicts_unresolved_idx
+      ON bot_home_conflicts (bot_id, resolved)
+    `;
+
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_outbox_actions_operation_step_uidx
+      ON bot_outbox_actions (operation_id, step_key)
+      WHERE operation_id IS NOT NULL AND step_key IS NOT NULL
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_session_bindings_status_idx
+      ON bot_session_bindings (bot_id, status)
+    `;
+
+    yield* rebuildConnectorAccounts(sql);
+    yield* consolidateAutomationRuns(sql);
+
+    // storage §5.3: a binding without a real provider identity is pending work, not evidence.
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET
+        status = 'needs_rebuild',
+        updated_at = COALESCE(updated_at, ${nowIso})
+      WHERE status <> 'needs_rebuild'
+        AND (
+          trim(COALESCE(environment_id, '')) = ''
+          OR trim(COALESCE(provider_session_id, '')) = ''
+          OR trim(provider_session_id) = 'pending'
+          OR provider_session_id LIKE '%:pending'
+          OR session_id LIKE 'pending:%'
+          OR session_id LIKE '%:pending'
+          OR trim(COALESCE(binding_id, '')) = ''
+        )
+    `;
+    if ((yield* tableColumns(sql, "bot_session_bindings")).has("epoch")) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET bot_epoch = epoch
+        WHERE epoch IS NOT NULL AND bot_epoch <> epoch
+      `;
+    }
+    // v2 copied `session_id` into `provider_session_id`; a placeholder copied that way is not an
+    // identity, so it is cleared rather than kept as a session the runtime might trust.
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET provider_session_id = ''
+      WHERE trim(provider_session_id) = 'pending'
+        OR provider_session_id LIKE 'pending:%'
+        OR provider_session_id LIKE '%:pending'
+    `;
+
+    yield* recordHomeContentConflicts(sql);
+  }),
+};
+
+export const BOT_V3_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V3,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
+  ...BOT_V3_MIGRATIONS,
 ];

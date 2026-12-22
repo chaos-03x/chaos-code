@@ -94,12 +94,13 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 2);
-      assert.equal(first.health.latestMigrationVersion, 2);
+      assert.equal(first.health.schemaVersion, 3);
+      assert.equal(first.health.latestMigrationVersion, 3);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
         { version: 2, name: "UnifiedBotTables" },
+        { version: 3, name: "CoreV2AuthoritativeSchema" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -114,12 +115,13 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         "item_links",
         "waits",
         "automations",
-        "automation_runs",
+        "bot_automation_runs",
         "custom_templates",
         "connector_accounts",
       ]) {
         assert.include(tableNames, table);
       }
+      assert.notInclude(tableNames, "automation_runs");
       const indexNames = first.indexes.map((row) => row.name);
       for (const index of [
         "bots_client_request_idx",

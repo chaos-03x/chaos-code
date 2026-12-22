@@ -1,0 +1,745 @@
+// oxlint-disable effecttsgo/node-builtin-import -- fixtures compare authoritative content against a stored snapshot SHA-256 digest.
+import * as NodeCrypto from "node:crypto";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "./BotSchema.ts";
+
+/**
+ * Real-SQLite fixtures for the v3 migration. Every database lives in a temp directory; nothing
+ * here touches `~/.t3/userdata` or an existing install.
+ */
+
+const LEGACY_V2_MIGRATIONS = [
+  ...BotPersistence.CORE_BOT_MIGRATIONS,
+  ...BotSchema.BOT_V2_MIGRATIONS,
+];
+
+const withTempDir = <A, E>(
+  use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-migration-" });
+    return yield* use(stateDir).pipe(
+      Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
+    );
+  }).pipe(Effect.provide(NodeServices.layer));
+
+const openWith = <A, E>(
+  stateDir: string,
+  migrations: ReadonlyArray<BotPersistence.BotMigration>,
+  use: Effect.Effect<A, E, BotPersistence.BotDatabase>,
+) =>
+  use.pipe(
+    Effect.provide(
+      BotPersistence.layerBotDatabase(stateDir, migrations).pipe(Layer.provide(NodeServices.layer)),
+    ),
+  );
+
+const sqlRows = <Row extends object>(
+  strings: TemplateStringsArray,
+  ...values: ReadonlyArray<unknown>
+) => Effect.flatMap(SqlClient.SqlClient, (sql) => sql<Row>(strings, ...values));
+
+const integrityCheck = Effect.gen(function* () {
+  const integrity = yield* sqlRows<{ readonly integrity_check: string }>`PRAGMA integrity_check`;
+  const foreignKeys = yield* sqlRows<{
+    readonly table: string;
+    readonly rowid: number;
+    readonly parent: string;
+  }>`PRAGMA foreign_key_check`;
+  return { integrity: integrity.map((row) => row.integrity_check), foreignKeys };
+});
+
+const tableNames = Effect.gen(function* () {
+  const rows = yield* sqlRows<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name
+  `;
+  return rows.map((row) => row.name);
+});
+
+const columnNames = (table: string) =>
+  sqlRows<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table}) ORDER BY name
+  `.pipe(Effect.map((rows) => rows.map((row) => row.name)));
+
+const sha256Hex = (value: string): string =>
+  NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+
+const seedLegacyBot = (botId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO bots (bot_id, name, created_at, updated_at)
+      VALUES (${botId}, 'Legacy Bot', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+    `;
+    yield* sql`
+      INSERT INTO chats (chat_id, bot_id, kind, title, created_at, updated_at)
+      VALUES (
+        ${`${botId}-home`},
+        ${botId},
+        'home',
+        'Home',
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z'
+      )
+    `;
+  });
+
+it.effect("upgrades a fresh database to v3 and reopens idempotently", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      const first = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return {
+            health: yield* db.health,
+            migrations: yield* db.transaction(
+              sqlRows<{ readonly version: number; readonly name: string }>`
+                SELECT version, name FROM bot_schema_migrations ORDER BY version
+              `,
+            ),
+            tables: yield* db.transaction(tableNames),
+            checks: yield* db.transaction(integrityCheck),
+            reapplied: yield* db.migrate,
+          };
+        }),
+      );
+
+      assert.isTrue(first.health.ok);
+      assert.equal(first.health.schemaVersion, 3);
+      assert.equal(first.health.latestMigrationVersion, 3);
+      assert.deepStrictEqual(first.reapplied, []);
+      assert.deepStrictEqual(first.migrations, [
+        { version: 1, name: "CoreBotTables" },
+        { version: 2, name: "UnifiedBotTables" },
+        { version: 3, name: "CoreV2AuthoritativeSchema" },
+      ]);
+      assert.deepStrictEqual(first.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(first.checks.foreignKeys, []);
+
+      for (const table of [
+        "bot_requests",
+        "chat_bindings",
+        "bot_changes",
+        "bot_home_conflicts",
+        "bot_thread_control",
+        "bot_queued_command_guards",
+        "bot_thread_observer_cursor",
+        "bot_outbox_actions",
+        "bot_coordinator_state",
+        "bot_switch_log",
+        "bot_approvals",
+        "bot_inflight_actions",
+        "bot_dispatches",
+        "bot_home_snapshot_state",
+        "bot_home_snapshot_files",
+        "bot_handoffs",
+        "bot_workers",
+        "bot_automation_runs",
+        "bot_automation_suggestions",
+        "bot_pr_watch_events",
+        "bot_look_around_state",
+        "bot_groups",
+        "bot_group_members",
+        "bot_group_threads",
+        "bot_group_messages",
+        "bot_group_turn_state",
+        "bot_connector_inbound_events",
+        "bot_connector_outbound_intents",
+        "bot_connector_cursors",
+        "bot_pr_watches",
+        "bot_pr_watch_deliveries",
+      ]) {
+        assert.include(first.tables, table);
+      }
+      assert.notInclude(first.tables, "automation_runs");
+
+      const second = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return {
+            health: yield* db.health,
+            reapplied: yield* db.migrate,
+            checks: yield* db.transaction(integrityCheck),
+          };
+        }),
+      );
+      assert.deepStrictEqual(second.reapplied, []);
+      assert.isTrue(second.health.ok);
+      assert.deepStrictEqual(second.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(second.checks.foreignKeys, []);
+    }),
+  ),
+);
+
+it.effect("upgrades a v2 database and folds legacy automation_runs into bot_automation_runs", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* openWith(
+        stateDir,
+        LEGACY_V2_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const health = yield* db.health;
+          assert.equal(health.schemaVersion, 2);
+          yield* db.transaction(seedLegacyBot("bot-legacy"));
+          yield* db.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`
+                INSERT INTO automations (
+                  automation_id, bot_id, chat_id, name, schedule, time_zone, created_at, updated_at
+                ) VALUES (
+                  'automation-legacy', 'bot-legacy', 'bot-legacy-home', 'Morning',
+                  '0 9 * * *', 'UTC', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                )
+              `;
+              yield* sql`
+                INSERT INTO automation_runs (
+                  run_id, automation_id, bot_id, chat_id, bot_epoch, status,
+                  scheduled_for, created_at, updated_at
+                ) VALUES (
+                  'run-legacy', 'automation-legacy', 'bot-legacy', 'bot-legacy-home', 4,
+                  'completed', '2026-01-02T09:00:00.000Z',
+                  '2026-01-02T09:00:00.000Z', '2026-01-02T09:05:00.000Z'
+                )
+              `;
+              yield* sql`
+                INSERT INTO connector_accounts (
+                  account_id, bot_id, platform, external_account_id, display_name,
+                  status, config_json, created_at, updated_at
+                ) VALUES (
+                  'account-legacy', 'bot-legacy', 'telegram', 'tg-1', 'Legacy Telegram',
+                  'paired', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                )
+              `;
+            }),
+          );
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const runs = yield* db.transaction(
+            sqlRows<{
+              readonly run_id: string;
+              readonly bot_id: string;
+              readonly status: string;
+              readonly scheduled_for: string;
+              readonly execution_chat_id: string | null;
+              readonly epoch: number;
+            }>`
+              SELECT run_id, bot_id, status, scheduled_for, execution_chat_id, epoch
+              FROM bot_automation_runs
+            `,
+          );
+          const tables = yield* db.transaction(tableNames);
+          const checks = yield* db.transaction(integrityCheck);
+          const accountStatuses = yield* db.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`
+                UPDATE connector_accounts SET status = 'configured' WHERE account_id = 'account-legacy'
+              `;
+              yield* sql`
+                UPDATE connector_accounts SET status = 'disconnected' WHERE account_id = 'account-legacy'
+              `;
+              return yield* sql<{ readonly account_id: string; readonly status: string }>`
+                SELECT account_id, status FROM connector_accounts ORDER BY account_id
+              `;
+            }),
+          );
+          const columns = yield* db.transaction(columnNames("connector_accounts"));
+          return { runs, tables, checks, accountStatuses, columns, health: yield* db.health };
+        }),
+      );
+
+      assert.isTrue(upgraded.health.ok);
+      assert.equal(upgraded.health.schemaVersion, 3);
+      assert.notInclude(upgraded.tables, "automation_runs");
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+      assert.deepStrictEqual(upgraded.runs, [
+        {
+          run_id: "run-legacy",
+          bot_id: "bot-legacy",
+          status: "completed",
+          scheduled_for: "2026-01-02T09:00:00.000Z",
+          execution_chat_id: "bot-legacy-home",
+          epoch: 4,
+        },
+      ]);
+      assert.deepStrictEqual(upgraded.accountStatuses, [
+        { account_id: "account-legacy", status: "disconnected" },
+      ]);
+      assert.include(upgraded.columns, "bot_id");
+      assert.include(upgraded.columns, "revoked_at");
+    }),
+  ),
+);
+
+it.effect("marks placeholder session bindings needs_rebuild instead of promoting them", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* openWith(
+        stateDir,
+        LEGACY_V2_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          yield* db.transaction(seedLegacyBot("bot-bindings"));
+          yield* db.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const createdAt = "2026-01-01T00:00:00.000Z";
+              yield* sql`
+                INSERT INTO bot_session_bindings (
+                  bot_id, session_id, created_at, environment_id, thread_id,
+                  provider_instance_id, provider_session_id, epoch
+                ) VALUES
+                  ('bot-bindings', 'pending:abc', ${createdAt}, 'env-1', 'thread-pending', '', '', 1),
+                  ('bot-bindings', 'session-blank', ${createdAt}, 'env-1', 'thread-blank', 'codex', '', 1),
+                  ('bot-bindings', 'session-pending-word', ${createdAt}, 'env-1', 'thread-word', 'codex', 'pending', 1),
+                  ('bot-bindings', 'session-no-env', ${createdAt}, '', 'thread-no-env', 'codex', 'provider-session-9', 1),
+                  ('bot-bindings', 'session-good', ${createdAt}, 'env-1', 'thread-good', 'codex', 'provider-session-1', 1)
+              `;
+            }),
+          );
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const rows = yield* db.transaction(
+            sqlRows<{
+              readonly thread_id: string;
+              readonly provider_session_id: string;
+              readonly status: string;
+              readonly binding_id: string;
+              readonly role_kind: string;
+              readonly updated_at: string | null;
+            }>`
+              SELECT thread_id, provider_session_id, status, binding_id, role_kind, updated_at
+              FROM bot_session_bindings
+              ORDER BY thread_id
+            `,
+          );
+          return { rows, checks: yield* db.transaction(integrityCheck) };
+        }),
+      );
+
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+      const statuses = new Map(upgraded.rows.map((row) => [row.thread_id, row.status]));
+      for (const threadId of [
+        "thread-pending",
+        "thread-blank",
+        "thread-word",
+        "thread-no-env",
+        "thread-good",
+      ]) {
+        assert.equal(statuses.get(threadId), "needs_rebuild");
+      }
+      // No placeholder became a session: blank identities stay blank rather than being copied
+      // from `session_id`, and the literal `pending` marker is left as the evidence it is.
+      const byThread = new Map(upgraded.rows.map((row) => [row.thread_id, row]));
+      assert.equal(byThread.get("thread-pending")?.provider_session_id, "");
+      assert.equal(byThread.get("thread-blank")?.provider_session_id, "");
+      assert.equal(byThread.get("thread-good")?.provider_session_id, "provider-session-1");
+      assert.isNotNull(upgraded.rows[0]?.updated_at);
+      assert.equal(upgraded.rows[0]?.role_kind, "conversation");
+    }),
+  ),
+);
+
+it.effect(
+  "keeps a fully identified binding active and records divergent Home content as a conflict",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* openWith(
+          stateDir,
+          LEGACY_V2_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            yield* db.transaction(seedLegacyBot("bot-home"));
+            yield* db.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const createdAt = "2026-01-01T00:00:00.000Z";
+                // A partially migrated install already carries the binding id column; the row below
+                // is complete evidence, so v3 must leave it active instead of demanding a rebuild.
+                yield* sql`
+                ALTER TABLE bot_session_bindings ADD COLUMN binding_id TEXT NOT NULL DEFAULT ''
+              `;
+                yield* sql`
+                INSERT INTO bot_session_bindings (
+                  bot_id, session_id, created_at, environment_id, thread_id,
+                  provider_instance_id, provider_session_id, epoch, binding_id
+                ) VALUES (
+                  'bot-home', 'session-ready', ${createdAt}, 'env-1', 'thread-ready',
+                  'codex', 'provider-session-7', 1, 'binding-ready'
+                )
+              `;
+                yield* sql`
+                INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+                VALUES
+                  ('bot-home', 'SOUL.md', 'authoritative soul', ${createdAt}, 3),
+                  ('bot-home', 'MEMORY.md', 'same on both sides', ${createdAt}, 2)
+              `;
+                yield* sql`
+                CREATE TABLE IF NOT EXISTS bot_home_snapshot_files (
+                  bot_id TEXT NOT NULL,
+                  path TEXT NOT NULL,
+                  revision INTEGER NOT NULL,
+                  sha256 TEXT NOT NULL,
+                  bytes INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (bot_id, path)
+                )
+              `;
+                yield* sql`
+                INSERT INTO bot_home_snapshot_files (bot_id, path, revision, sha256, bytes, updated_at)
+                VALUES
+                  ('bot-home', 'SOUL.md', 4, ${sha256Hex("snapshot soul")}, 13, ${createdAt}),
+                  ('bot-home', 'MEMORY.md', 2, ${sha256Hex("same on both sides")}, 19, ${createdAt})
+              `;
+              }),
+            );
+          }),
+        );
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            const conflicts = yield* db.transaction(
+              sqlRows<{
+                readonly bot_id: string;
+                readonly path: string;
+                readonly authoritative_revision: number;
+                readonly authoritative_sha256: string;
+                readonly authoritative_source: string;
+                readonly snapshot_revision: number;
+                readonly snapshot_sha256: string;
+                readonly snapshot_source: string;
+                readonly resolved: number;
+              }>`
+              SELECT
+                bot_id, path, authoritative_revision, authoritative_sha256, authoritative_source,
+                snapshot_revision, snapshot_sha256, snapshot_source, resolved
+              FROM bot_home_conflicts
+              ORDER BY path
+            `,
+            );
+            const homeFiles = yield* db.transaction(
+              sqlRows<{
+                readonly path: string;
+                readonly content: string;
+                readonly revision: number;
+              }>`
+              SELECT path, content, revision FROM bot_home_files ORDER BY path
+            `,
+            );
+            const bindings = yield* db.transaction(
+              sqlRows<{ readonly status: string; readonly binding_id: string }>`
+              SELECT status, binding_id FROM bot_session_bindings
+            `,
+            );
+            return {
+              conflicts,
+              homeFiles,
+              bindings,
+              checks: yield* db.transaction(integrityCheck),
+            };
+          }),
+        );
+
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        assert.deepStrictEqual(upgraded.conflicts, [
+          {
+            bot_id: "bot-home",
+            path: "SOUL.md",
+            authoritative_revision: 3,
+            authoritative_sha256: sha256Hex("authoritative soul"),
+            authoritative_source: "bot_home_files",
+            snapshot_revision: 4,
+            snapshot_sha256: sha256Hex("snapshot soul"),
+            snapshot_source: "bot_home_snapshot_files",
+            resolved: 0,
+          },
+        ]);
+        // Neither side is clobbered: the authoritative row keeps its content and revision.
+        assert.deepStrictEqual(upgraded.homeFiles, [
+          { path: "MEMORY.md", content: "same on both sides", revision: 2 },
+          { path: "SOUL.md", content: "authoritative soul", revision: 3 },
+        ]);
+        assert.deepStrictEqual(upgraded.bindings, [
+          { status: "active", binding_id: "binding-ready" },
+        ]);
+      }),
+    ),
+);
+
+it.effect("enforces request, chat binding and change feed uniqueness", () =>
+  withTempDir((stateDir) =>
+    openWith(
+      stateDir,
+      BotSchema.BOT_FULL_MIGRATIONS,
+      Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        const result = yield* db.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const now = "2026-01-01T00:00:00.000Z";
+            yield* sql`
+              INSERT INTO bots (bot_id, name, created_at, updated_at)
+              VALUES ('bot-u', 'Unique Bot', ${now}, ${now})
+            `;
+            yield* sql`
+              INSERT INTO chats (chat_id, bot_id, kind, created_at, updated_at)
+              VALUES
+                ('chat-1', 'bot-u', 'home', ${now}, ${now}),
+                ('chat-2', 'bot-u', 'side', ${now}, ${now})
+            `;
+            yield* sql`
+              INSERT INTO bot_requests (
+                caller_namespace, operation, client_request_id, payload_digest,
+                created_at, updated_at
+              ) VALUES ('desktop', 'bots.create', 'req-1', 'digest-1', ${now}, ${now})
+            `;
+            const duplicateRequest = yield* Effect.flip(
+              sql`
+                INSERT INTO bot_requests (
+                  caller_namespace, operation, client_request_id, payload_digest,
+                  created_at, updated_at
+                ) VALUES ('desktop', 'bots.create', 'req-1', 'digest-2', ${now}, ${now})
+              `.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            );
+            yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                is_current, created_at, updated_at
+              ) VALUES ('chat-1', 1, 'bot-u', 'env-1', 'thread-a', 'ready', 1, ${now}, ${now})
+            `;
+            const secondCurrentForChat = yield* Effect.flip(
+              sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id, status,
+                  is_current, created_at, updated_at
+                ) VALUES ('chat-1', 2, 'bot-u', 'env-1', 'thread-b', 'ready', 1, ${now}, ${now})
+              `.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            );
+            const secondCurrentForThread = yield* Effect.flip(
+              sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id, status,
+                  is_current, created_at, updated_at
+                ) VALUES ('chat-2', 1, 'bot-u', 'env-1', 'thread-a', 'ready', 1, ${now}, ${now})
+              `.pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+            );
+            // A superseded generation may share the thread, and non-current rows are unconstrained.
+            yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                is_current, created_at, updated_at
+              ) VALUES
+                ('chat-1', 2, 'bot-u', 'env-1', 'thread-b', 'preparing', 0, ${now}, ${now}),
+                ('chat-2', 1, 'bot-u', 'env-1', 'thread-a', 'preparing', 0, ${now}, ${now})
+            `;
+            yield* sql`
+              INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, created_at)
+              VALUES ('bot', 'bot-u', 'bot-u', 1, ${now}), ('bot', 'bot-u', 'bot-u', 2, ${now})
+            `;
+            const sequences = yield* sql<{ readonly seq: number }>`
+              SELECT seq FROM bot_changes ORDER BY seq
+            `;
+            return { duplicateRequest, secondCurrentForChat, secondCurrentForThread, sequences };
+          }),
+        );
+
+        assert.equal(result.duplicateRequest._tag, "SqlError");
+        assert.equal(result.secondCurrentForChat._tag, "SqlError");
+        assert.equal(result.secondCurrentForThread._tag, "SqlError");
+        assert.deepStrictEqual(
+          result.sequences.map((row) => Number(row.seq)),
+          [1, 2],
+        );
+        const checks = yield* db.transaction(integrityCheck);
+        assert.deepStrictEqual(checks.integrity, ["ok"]);
+        assert.deepStrictEqual(checks.foreignKeys, []);
+      }),
+    ),
+  ),
+);
+
+it.effect(
+  "completes a database whose module schemas ran before the v3 migration was recorded",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        // Older builds created runtime tables lazily from each module and left some of them out of
+        // `bot_schema_migrations`. A guard table without `environment_id` reproduces the shape the
+        // pre-v3 ThreadControlStore could leave behind.
+        yield* openWith(
+          stateDir,
+          LEGACY_V2_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            yield* db.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`
+                CREATE TABLE IF NOT EXISTS bot_queued_command_guards (
+                  command_id TEXT PRIMARY KEY,
+                  thread_id TEXT NOT NULL,
+                  bot_id TEXT NOT NULL,
+                  binding_id TEXT NOT NULL,
+                  expected_control_version INTEGER NOT NULL,
+                  status TEXT NOT NULL CHECK (status IN ('active', 'quarantined', 'dispatched')),
+                  message_id TEXT
+                )
+              `;
+                yield* sql`
+                INSERT INTO bot_queued_command_guards (
+                  command_id, thread_id, bot_id, binding_id, expected_control_version, status
+                ) VALUES ('command-1', 'thread-legacy', 'bot-legacy', 'binding-1', 2, 'active')
+              `;
+                yield* sql`
+                CREATE TABLE IF NOT EXISTS bot_thread_observer_cursor (
+                  observer_bot_id TEXT NOT NULL,
+                  environment_id TEXT NOT NULL,
+                  thread_id TEXT NOT NULL,
+                  last_position INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (observer_bot_id, environment_id, thread_id)
+                )
+              `;
+              }),
+            );
+          }),
+        );
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            const guards = yield* db.transaction(
+              sqlRows<{ readonly command_id: string; readonly environment_id: string }>`
+              SELECT command_id, environment_id FROM bot_queued_command_guards
+            `,
+            );
+            const indexes = yield* db.transaction(
+              sqlRows<{ readonly name: string }>`
+              SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name
+            `,
+            );
+            return {
+              guards,
+              indexes: indexes.map((row) => row.name),
+              tables: yield* db.transaction(tableNames),
+              checks: yield* db.transaction(integrityCheck),
+              health: yield* db.health,
+            };
+          }),
+        );
+
+        assert.isTrue(upgraded.health.ok);
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+        assert.deepStrictEqual(upgraded.guards, [{ command_id: "command-1", environment_id: "" }]);
+        for (const index of [
+          "bot_queued_command_guards_env_thread_status",
+          "bot_queued_command_guards_env_thread_message",
+          "bot_outbox_actions_operation_step_uidx",
+          "chat_bindings_current_chat_uidx",
+          "chat_bindings_current_thread_uidx",
+          "bot_changes_bot_seq_idx",
+        ]) {
+          assert.include(upgraded.indexes, index);
+        }
+        assert.include(upgraded.tables, "bot_outbox_actions");
+        assert.include(upgraded.tables, "bot_requests");
+      }),
+    ),
+);
+
+it.effect("upgrades a v1 database through v2 to v3 without trusting pending placeholders", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* openWith(
+        stateDir,
+        BotPersistence.CORE_BOT_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          yield* db.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`
+              INSERT INTO bots (bot_id, name, created_at, updated_at)
+              VALUES ('bot-v1', 'V1 Bot', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+            `;
+              yield* sql`
+              INSERT INTO bot_session_bindings (bot_id, session_id, created_at)
+              VALUES ('bot-v1', 'pending:placeholder', '2026-01-01T00:00:00.000Z')
+            `;
+            }),
+          );
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const bindings = yield* db.transaction(
+            sqlRows<{
+              readonly session_id: string;
+              readonly provider_session_id: string;
+              readonly status: string;
+              readonly bot_epoch: number;
+            }>`
+              SELECT session_id, provider_session_id, status, bot_epoch
+              FROM bot_session_bindings
+            `,
+          );
+          return {
+            bindings,
+            checks: yield* db.transaction(integrityCheck),
+            health: yield* db.health,
+          };
+        }),
+      );
+
+      assert.isTrue(upgraded.health.ok);
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+      assert.lengthOf(upgraded.bindings, 1);
+      const binding = upgraded.bindings[0];
+      assert.equal(binding?.status, "needs_rebuild");
+      assert.equal(binding?.session_id, "pending:placeholder");
+      assert.equal(binding?.provider_session_id, "");
+    }),
+  ),
+);
