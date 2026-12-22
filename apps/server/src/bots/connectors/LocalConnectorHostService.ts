@@ -36,6 +36,10 @@ import {
   type ConnectorOutboundRecord,
   type ConnectorOutboundStatus,
   type ConnectorPlatform,
+  type ConnectorNativeRun,
+  type ConnectorRunOutcomeReplyInput,
+  type ConnectorRunOutcomeReplyResult,
+  type ConnectorRunOutcomeReplyStatus,
 } from "./LocalConnectorContracts.ts";
 import {
   normalizeLarkEvent,
@@ -108,6 +112,8 @@ export interface ConnectorDispatchOutcome {
   readonly retryable?: boolean | undefined;
   /** Answer text the connector host sends back to the origin topic, when there is one. */
   readonly replyText?: string | undefined;
+  /** The native run an async dispatcher started; reply settlement arrives later. */
+  readonly nativeRun?: ConnectorNativeRun | undefined;
 }
 
 export interface ConnectorBackgroundTickResult {
@@ -625,10 +631,31 @@ const buildExternalMessage = (
 };
 
 /** Per-inbound-row delivery state. Absent means the row predates deferred dispatch. */
-type DispatchStatus = "dispatched" | "declined" | "deferred";
+type DispatchStatus =
+  | "dispatched"
+  | "declined"
+  | "deferred"
+  | "replied"
+  | "reply_pending"
+  | "reply_unknown"
+  | "reply_failed"
+  | "completed_quiet"
+  | "run_failed";
+
+const DISPATCH_STATUSES: ReadonlySet<string> = new Set([
+  "dispatched",
+  "declined",
+  "deferred",
+  "replied",
+  "reply_pending",
+  "reply_unknown",
+  "reply_failed",
+  "completed_quiet",
+  "run_failed",
+]);
 
 const parseDispatchStatus = (value: string | null): DispatchStatus | undefined =>
-  value === "dispatched" || value === "declined" || value === "deferred" ? value : undefined;
+  value !== null && DISPATCH_STATUSES.has(value) ? (value as DispatchStatus) : undefined;
 
 interface IngestOutcome {
   readonly result: ConnectorIngestResult;
@@ -761,6 +788,10 @@ export interface LocalConnectorHostShape {
   readonly sendReply: (
     input: SendConnectorReplyInput,
   ) => Effect.Effect<ConnectorOutboundAttemptResult, LocalConnectorHostError>;
+  /** Delivers or settles a bot run's async reply for one inbound event, updating its status. */
+  readonly handleBotRunOutcomeReply: (
+    input: ConnectorRunOutcomeReplyInput,
+  ) => Effect.Effect<ConnectorRunOutcomeReplyResult, LocalConnectorHostError>;
   readonly getOutboundRecord: (
     intentId: string,
   ) => Effect.Effect<ConnectorOutboundRecord | undefined, LocalConnectorHostError>;
@@ -1834,6 +1865,98 @@ const makeService = (
   const sendReply: LocalConnectorHostShape["sendReply"] = (input) =>
     withMaintenanceWrite(sendReplyUnlocked(input));
 
+  const updateInboundDispatchStatus = (
+    platform: ConnectorPlatform,
+    accountId: string,
+    inboundEventId: string,
+    status: DispatchStatus,
+  ): Effect.Effect<void, LocalConnectorHostError> =>
+    runTransaction(
+      database,
+      "handleBotRunOutcomeReply.status",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          UPDATE bot_connector_inbound_events
+          SET dispatch_status = ${status}
+          WHERE platform = ${platform}
+            AND account_id = ${accountId}
+            AND event_id = ${inboundEventId}
+        `;
+      }),
+    );
+
+  const replyStatusFor = (
+    result: ConnectorOutboundAttemptResult,
+  ): ConnectorRunOutcomeReplyStatus => {
+    if (result.dispatched) return "replied";
+    if (result.reason === "already_sent") return "replied";
+    if (result.reason === "frozen_unknown") return "reply_unknown";
+    if (result.reason === "failed_terminal") return "reply_failed";
+    if (result.intent.status === "sent") return "replied";
+    if (result.intent.status === "pending") return "reply_pending";
+    if (result.intent.status === "frozen_unknown") return "reply_unknown";
+    return "reply_failed";
+  };
+
+  const handleBotRunOutcomeReplyUnlocked = Effect.fn(
+    "LocalConnectorHostService.handleBotRunOutcomeReply",
+  )(function* (input: ConnectorRunOutcomeReplyInput) {
+    if (input.failed === true) {
+      yield* updateInboundDispatchStatus(
+        input.platform,
+        input.accountId,
+        input.inboundEventId,
+        "run_failed",
+      );
+      if (input.errorCode !== null && input.errorCode !== undefined) {
+        yield* Effect.logWarning("Connector bot run failed before replying", {
+          platform: input.platform,
+          accountId: input.accountId,
+          inboundEventId: input.inboundEventId,
+          errorCode: input.errorCode,
+        });
+      }
+      return {
+        delivered: false,
+        status: "run_failed",
+      } satisfies ConnectorRunOutcomeReplyResult;
+    }
+    const finalText = input.finalText.trim();
+    if (input.quiet || finalText.length === 0) {
+      yield* updateInboundDispatchStatus(
+        input.platform,
+        input.accountId,
+        input.inboundEventId,
+        "completed_quiet",
+      );
+      return {
+        delivered: false,
+        status: "completed_quiet",
+      } satisfies ConnectorRunOutcomeReplyResult;
+    }
+    const reply = yield* sendReply({
+      platform: input.platform,
+      accountId: input.accountId,
+      inboundEventId: input.inboundEventId,
+      body: finalText,
+    });
+    const status = replyStatusFor(reply);
+    yield* updateInboundDispatchStatus(
+      input.platform,
+      input.accountId,
+      input.inboundEventId,
+      status,
+    );
+    return {
+      delivered: status === "replied",
+      status,
+    } satisfies ConnectorRunOutcomeReplyResult;
+  });
+
+  const handleBotRunOutcomeReply: LocalConnectorHostShape["handleBotRunOutcomeReply"] = (input) =>
+    withMaintenanceWrite(handleBotRunOutcomeReplyUnlocked(input));
+
   const getOutboundRecord: LocalConnectorHostShape["getOutboundRecord"] = (intentId) =>
     runTransaction(
       database,
@@ -1904,6 +2027,7 @@ const makeService = (
     handleLarkEvent,
     ingestLarkWebhook,
     sendReply,
+    handleBotRunOutcomeReply,
     getOutboundRecord,
     listInboundEvents,
     getCursor,

@@ -100,6 +100,7 @@ interface HarnessOptions {
   readonly receiptSequence?: number;
   readonly botId?: string;
   readonly activeEpoch?: number;
+  readonly dispatchError?: BotExecutionService.BotExecutionDispatchError;
 }
 
 const makeHarness = (options: HarnessOptions = {}) =>
@@ -143,6 +144,9 @@ const makeHarness = (options: HarnessOptions = {}) =>
                 error: null,
               })
               .pipe(Effect.orDie);
+          }
+          if (options.dispatchError !== undefined) {
+            return yield* options.dispatchError;
           }
           return { runId: "run:dispatched" };
         }),
@@ -585,6 +589,150 @@ it.effect("a Bot conversation thread receives a chat turn without work-control m
       assert.equal(seen.length, 1);
       assert.isTrue(seen[0]?.conversationThread);
       assert.isUndefined(seen[0]?.botControl);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);
+
+const withDispatchFailure = <A, E>(
+  failure: BotExecutionService.BotExecutionDispatchError,
+  actionId: string,
+  use: (context: {
+    readonly outbox: BotActionOutbox.BotActionOutboxShape;
+    readonly outcome: BotActionOutbox.BotOutboxAction;
+  }) => Effect.Effect<A, E>,
+) =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const { outbox, service } = yield* makeHarness({
+        dispatchReceipt: false,
+        dispatchError: failure,
+      });
+      const action = makeAction({ actionId, idempotencyKey: `idem-${actionId}` });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const claimed = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: `lease-${actionId}`,
+      });
+      assert.equal(claimed.length, 1);
+      const outcome = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+      return yield* use({ outbox, outcome });
+    }).pipe(Effect.provide(outboxLayer(files))),
+  );
+
+it.effect("a non-retryable pre-send failure rejects the action instead of freezing it", () =>
+  withDispatchFailure(
+    new BotExecutionService.BotExecutionDispatchError({
+      reason: "Connection refused before the command was written",
+      disposition: "pre_send_failed",
+      retryable: false,
+    }),
+    "action-pre-send-fatal",
+    ({ outbox, outcome }) =>
+      Effect.gen(function* () {
+        assert.equal(outcome.status, "rejected");
+        assert.match(outcome.lastError ?? "", /Connection refused/);
+        assert.deepEqual(yield* outbox.listByStatus("frozen_unknown"), []);
+        assert.deepEqual(yield* outbox.listByStatus("dispatched_unknown"), []);
+      }),
+  ),
+);
+
+it.effect("a retryable pre-send failure returns the action to pending with no lease", () =>
+  withDispatchFailure(
+    new BotExecutionService.BotExecutionDispatchError({
+      reason: "Target transport closed before the send",
+      disposition: "pre_send_failed",
+      retryable: true,
+    }),
+    "action-pre-send-retry",
+    ({ outbox, outcome }) =>
+      Effect.gen(function* () {
+        assert.equal(outcome.status, "pending");
+        assert.isNull(outcome.leaseId);
+        assert.isNull(outcome.leaseExpiresAt);
+        assert.match(outcome.lastError ?? "", /transport closed/);
+        // The recorded command id survives, so a resend is idempotent at the target.
+        assert.equal(outcome.commandId, "command:bot:outbox:action-pre-send-retry");
+        // Only a dispatched_unknown row under its own live lease may be released.
+        const wrongLease = yield* Effect.exit(
+          outbox.releasePreSendFailure({
+            actionId: "action-pre-send-retry",
+            leaseId: "lease-not-the-holder",
+            errorMessage: "should not apply",
+          }),
+        );
+        assert.equal(wrongLease._tag, "Failure");
+        assert.equal(
+          Option.getOrThrow(yield* outbox.get("action-pre-send-retry")).status,
+          "pending",
+        );
+      }),
+  ),
+);
+
+it.effect("a target rejection rejects the action and never freezes or resends it", () =>
+  withDispatchFailure(
+    new BotExecutionService.BotExecutionDispatchError({
+      reason: "Target refused: thread is user_owned",
+      disposition: "target_rejected",
+    }),
+    "action-target-rejected",
+    ({ outbox, outcome }) =>
+      Effect.gen(function* () {
+        assert.equal(outcome.status, "rejected");
+        assert.match(outcome.lastError ?? "", /thread is user_owned/);
+        assert.deepEqual(yield* outbox.listByStatus("frozen_unknown"), []);
+        assert.deepEqual(yield* outbox.listByStatus("dispatched_unknown"), []);
+        assert.deepEqual(yield* outbox.listByStatus("pending"), []);
+      }),
+  ),
+);
+
+it.effect("an unclassified dispatch failure still freezes without a verifiable receipt", () =>
+  withDispatchFailure(
+    new BotExecutionService.BotExecutionDispatchError({ reason: "Socket hang up" }),
+    "action-ambiguous",
+    ({ outbox, outcome }) =>
+      Effect.gen(function* () {
+        assert.equal(outcome.status, "frozen_unknown");
+        assert.match(outcome.lastError ?? "", /Socket hang up/);
+        assert.deepEqual(yield* outbox.listByStatus("dispatched_unknown"), []);
+      }),
+  ),
+);
+
+it.effect("an ambiguous dispatch resolved by the target receipt is accepted, never resent", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const { outbox, receipts, service, dispatchCount } = yield* makeHarness({
+        dispatchReceipt: false,
+        dispatchError: new BotExecutionService.BotExecutionDispatchError({
+          reason: "Timeout awaiting the target",
+          disposition: "ambiguous_transport",
+        }),
+      });
+      const action = makeAction({
+        actionId: "action-ambiguous-receipt",
+        idempotencyKey: "idem-ambiguous-receipt",
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const claimed = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: "lease-ambiguous-receipt",
+      });
+      // The target recorded the command even though our send call failed.
+      yield* receipts.insertIfAbsent({
+        commandId: CommandId.make(`command:bot:outbox:${action.actionId}`),
+        threadId: ThreadId.make(targetThreadId),
+        commandType: "message.dispatch",
+        acceptedAt: yield* DateTime.now,
+        resultSequence: 11,
+        status: "accepted",
+        error: null,
+      });
+      const outcome = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+      assert.equal(outcome.status, "accepted");
+      assert.equal(outcome.receiptSequence, 11);
+      assert.equal(dispatchCount.count, 1);
+      assert.deepEqual(yield* outbox.listByStatus("frozen_unknown"), []);
     }).pipe(Effect.provide(outboxLayer(files))),
   ),
 );

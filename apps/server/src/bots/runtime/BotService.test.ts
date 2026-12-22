@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { EnvironmentId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -13,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -856,6 +858,14 @@ it.effect("closeSideChat hands active runs, waits and system waits to Home Chat"
         assert.isTrue(emptyClose.handover.ok);
         if (!emptyClose.handover.ok) return;
         assert.isFalse(emptyClose.handover.handedOver);
+        assert.deepStrictEqual(emptyClose.handover.runs, []);
+        assert.deepStrictEqual(emptyClose.handover.waits, []);
+        assert.deepStrictEqual(emptyClose.handover.systemWaits, []);
+        assert.isTrue(emptyClose.migration.clean);
+        assert.deepStrictEqual(emptyClose.migration.migratedItemIds, []);
+        assert.deepStrictEqual(emptyClose.migration.cancelledOutboxActionIds, []);
+        assert.deepStrictEqual(emptyClose.migration.unresolvedOutboxActionIds, []);
+        assert.deepStrictEqual(emptyClose.migration.migratedAutomationRunIds, []);
 
         const openChats = yield* repository.listChats(botId, { status: "open" });
         assert.equal(openChats.length, 1);
@@ -863,6 +873,308 @@ it.effect("closeSideChat hands active runs, waits and system waits to Home Chat"
       }),
     ),
   ),
+);
+
+const sideCloseEnvironmentId = EnvironmentId.make("environment:side-close-test");
+const sideCloseNow = "2026-01-01T00:00:00.000Z";
+
+it.effect("closeSideChat hands over the work the database still holds for a side chat", () =>
+  withTempDir((stateDir) =>
+    withBotRuntime(
+      stateDir,
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const created = yield* bots.createBotBlank({ name: "Database Close Bot" });
+        const botId = created.bot.botId;
+        const homeChatId = created.homeChat.chatId;
+        const side = yield* bots.openSideChat(botId, "Investigation");
+        const sideThreadId = "thread:side-close:1";
+
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                operation_id, is_current, failure_json, created_at, updated_at
+              ) VALUES (
+                ${side.chatId}, 1, ${botId}, ${String(sideCloseEnvironmentId)}, ${sideThreadId},
+                'ready', NULL, 1, NULL, ${sideCloseNow}, ${sideCloseNow}
+              )
+            `,
+          ),
+        );
+        const item = yield* bots.createItem({
+          botId,
+          chatId: side.chatId,
+          title: "Investigation item",
+          status: "working",
+        });
+        const ownerWait = yield* bots.upsertWait({
+          botId,
+          chatId: side.chatId,
+          itemId: item.itemId,
+          kind: "decision",
+          reason: "Which branch ships?",
+        });
+        const systemWait = yield* bots.upsertWait({
+          botId,
+          chatId: side.chatId,
+          kind: "external",
+          reason: "Waiting for CI",
+        });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_workers (
+                worker_id, idempotency_key, bot_id, item_id, chat_id, worker_environment_id,
+                worker_thread_id, command_id, command_type, binding_id, outbox_action_id,
+                bot_epoch, control_version, payload_json, created_at, updated_at
+              ) VALUES (
+                'worker-side-1', 'worker-side-1', ${botId}, ${item.itemId}, ${side.chatId},
+                ${String(sideCloseEnvironmentId)}, 'thread:side-worker:1', 'command-side-worker-1',
+                'bot.worker.dispatch', 'binding-side-1', 'outbox-side-worker-1', 1, 1, '{}',
+                ${sideCloseNow}, ${sideCloseNow}
+              )
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO chat_runs (
+                run_id, bot_id, chat_id, epoch, status, environment_id, thread_id,
+                provider_instance_id, provider_session_id, created_at, started_at, finished_at,
+                updated_at
+              ) VALUES (
+                'run-side-1', ${botId}, ${side.chatId}, 1, 'running',
+                ${String(sideCloseEnvironmentId)}, ${sideThreadId}, NULL, NULL,
+                ${sideCloseNow}, ${sideCloseNow}, NULL, ${sideCloseNow}
+              )
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_automation_runs (
+                run_id, automation_id, bot_id, trigger, dedupe_key, status,
+                execution_chat_id, delivery_chat_id, created_at, updated_at
+              ) VALUES (
+                'automation-run-side-1', 'automation-1', ${botId}, 'schedule', 'dedupe-side-1',
+                'dispatched', ${side.chatId}, ${side.chatId}, ${sideCloseNow}, ${sideCloseNow}
+              )
+            `,
+          ),
+        );
+        const outboxAction = (
+          actionId: string,
+          targetThreadId: string,
+        ): BotActionOutbox.BotOutboxActionInput => ({
+          actionId,
+          idempotencyKey: actionId,
+          targetEnvironmentId: sideCloseEnvironmentId,
+          targetThreadId,
+          commandType: "bot.worker.followup",
+          payload: { prompt: "Continue" },
+          itemId: item.itemId,
+          botId,
+          botEpoch: created.bot.activeEpoch,
+        });
+        for (const action of [
+          outboxAction("outbox-side-closing-thread", sideThreadId),
+          outboxAction("outbox-side-worker-thread", "thread:side-worker:1"),
+        ]) {
+          yield* database.transaction(
+            BotActionOutbox.enqueueWithBusinessEffect(action, Effect.void),
+          );
+        }
+
+        // No caller-supplied runs, waits or system waits: the database decides.
+        const closed = yield* bots.closeSideChat({ botId, chatId: side.chatId });
+
+        assert.isTrue(closed.handover.ok);
+        if (!closed.handover.ok) return;
+        assert.isTrue(closed.handover.handedOver);
+        assert.include(closed.handover.runs, "run-side-1");
+        assert.include(closed.handover.runs, "automation-run-side-1");
+        assert.deepStrictEqual(closed.handover.waits, [ownerWait.waitId]);
+        assert.deepStrictEqual(closed.handover.systemWaits, [systemWait.waitId]);
+
+        assert.deepStrictEqual(closed.migration.migratedItemIds, [item.itemId]);
+        assert.deepStrictEqual(closed.migration.migratedWorkerIds, ["worker-side-1"]);
+        assert.deepStrictEqual(
+          [...(closed.migration.migratedWaitIds ?? [])].toSorted(),
+          [ownerWait.waitId, systemWait.waitId].toSorted(),
+        );
+        assert.deepStrictEqual(closed.migration.migratedAutomationRunIds, [
+          "automation-run-side-1",
+        ]);
+        assert.deepStrictEqual(closed.migration.cancelledOutboxActionIds, [
+          "outbox-side-closing-thread",
+        ]);
+        assert.deepStrictEqual(closed.migration.pendingOutboxActionIds, [
+          "outbox-side-worker-thread",
+        ]);
+        assert.deepStrictEqual(closed.migration.unresolvedOutboxActionIds, []);
+        assert.isFalse(closed.migration.clean);
+
+        const outboxRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly action_id: string;
+                readonly status: string;
+                readonly lease_id: string | null;
+                readonly last_error: string | null;
+              }>`
+                SELECT action_id, status, lease_id, last_error
+                FROM bot_outbox_actions
+                WHERE bot_id = ${botId}
+              `,
+          ),
+        );
+        const byActionId = new Map(outboxRows.map((row) => [row.action_id, row]));
+        const cancelled = byActionId.get("outbox-side-closing-thread");
+        assert.equal(cancelled?.status, "cancelled");
+        assert.isNull(cancelled?.lease_id);
+        assert.equal(
+          cancelled?.last_error,
+          `Cancelled: side chat ${side.chatId} closed; handed over to ${homeChatId}`,
+        );
+        assert.equal(byActionId.get("outbox-side-worker-thread")?.status, "pending");
+
+        assert.equal((yield* repository.getItem(item.itemId)).chatId, homeChatId);
+        const movedWaits = yield* repository.listActiveWaits({ botId });
+        assert.lengthOf(movedWaits, 2);
+        assert.isTrue(movedWaits.every((wait) => wait.chatId === homeChatId));
+        const workerRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly chat_id: string }>`
+                SELECT chat_id FROM bot_workers WHERE worker_id = 'worker-side-1'
+              `,
+          ),
+        );
+        assert.equal(workerRows[0]?.chat_id, homeChatId);
+        const automationRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly delivery_chat_id: string | null;
+              }>`
+                SELECT delivery_chat_id
+                FROM bot_automation_runs
+                WHERE run_id = 'automation-run-side-1'
+              `,
+          ),
+        );
+        assert.equal(automationRows[0]?.delivery_chat_id, homeChatId);
+      }),
+    ),
+  ),
+);
+
+it.effect(
+  "closeSideChat never guesses about an action already dispatched into the closing thread",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const database = yield* BotPersistence.BotDatabase;
+          const created = yield* bots.createBotBlank({ name: "Ambiguous Close Bot" });
+          const botId = created.bot.botId;
+          const side = yield* bots.openSideChat(botId, "Ambiguous investigation");
+          const sideThreadId = "thread:side-close:2";
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                operation_id, is_current, failure_json, created_at, updated_at
+              ) VALUES (
+                ${side.chatId}, 1, ${botId}, ${String(sideCloseEnvironmentId)}, ${sideThreadId},
+                'ready', NULL, 1, NULL, ${sideCloseNow}, ${sideCloseNow}
+              )
+            `,
+            ),
+          );
+          const actionId = "outbox-side-dispatched-unknown";
+          const commandId = `command:bot:outbox:${actionId}`;
+          yield* database.transaction(
+            BotActionOutbox.enqueueWithBusinessEffect(
+              {
+                actionId,
+                idempotencyKey: actionId,
+                targetEnvironmentId: sideCloseEnvironmentId,
+                targetThreadId: sideThreadId,
+                commandType: "bot.worker.followup",
+                payload: { prompt: "Continue" },
+                botId,
+                botEpoch: created.bot.activeEpoch,
+              },
+              Effect.void,
+            ),
+          );
+          yield* database.transaction(
+            BotActionOutbox.claimPending(actionId, created.bot.activeEpoch, {
+              leaseId: "lease-side-unknown",
+            }),
+          );
+          yield* database.transaction(
+            BotActionOutbox.markDispatchedUnknown(actionId, {
+              leaseId: "lease-side-unknown",
+              commandId,
+              targetThreadId: sideThreadId,
+            }),
+          );
+
+          const closed = yield* bots.closeSideChat({ botId, chatId: side.chatId });
+
+          assert.deepStrictEqual(closed.migration.unresolvedOutboxActionIds, [actionId]);
+          assert.deepStrictEqual(closed.migration.cancelledOutboxActionIds, []);
+          assert.isTrue(closed.handover.ok);
+          if (!closed.handover.ok) return;
+          // Uncertain work is surfaced, not handed over: nothing was migrated.
+          assert.isFalse(closed.handover.handedOver);
+
+          const rows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly status: string;
+                  readonly lease_id: string | null;
+                  readonly command_id: string | null;
+                  readonly target_thread_id: string | null;
+                  readonly last_error: string | null;
+                }>`
+                SELECT status, lease_id, command_id, target_thread_id, last_error
+                FROM bot_outbox_actions
+                WHERE action_id = ${actionId}
+              `,
+            ),
+          );
+          const row = rows[0];
+          assert.equal(row?.status, "dispatched_unknown");
+          assert.equal(row?.lease_id, "lease-side-unknown");
+          assert.equal(row?.command_id, commandId);
+          assert.equal(row?.target_thread_id, sideThreadId);
+          assert.isNull(row?.last_error);
+        }),
+      ),
+    ),
 );
 
 it.effect("getBotNow excludes passive external waits from Needs-you count", () =>

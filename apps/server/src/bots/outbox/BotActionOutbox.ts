@@ -1392,6 +1392,69 @@ export const reject = (
     }),
   );
 
+export interface ReleasePreSendFailureInput {
+  readonly actionId: string;
+  readonly leaseId?: string | null | undefined;
+  readonly errorMessage?: string | null | undefined;
+}
+
+/**
+ * Returns an action to `pending` when the caller can prove nothing reached the wire. This is the
+ * one deliberate exit from `dispatched_unknown`, so it only accepts that status under the live
+ * lease and never touches an accepted, completed or frozen row.
+ */
+export const releasePreSendFailure = (
+  input: ReleasePreSendFailureInput,
+): Effect.Effect<BotOutboxAction, BotOutboxError, SqlClient.SqlClient> =>
+  catchStorageErrors(
+    "releasePreSendFailure",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const row = yield* requireRow(sql, input.actionId);
+          const status = asStatus(row.status);
+          if (status !== "dispatched_unknown") {
+            return yield* illegalTransition(row.action_id, status, "releasePreSendFailure");
+          }
+          const leaseId = input.leaseId ?? null;
+          if (row.lease_id !== null && leaseId !== row.lease_id) {
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${leaseId ?? "<none>"} does not hold the dispatched action (current lease ${row.lease_id})`,
+            });
+          }
+          const updatedRows = yield* sql<OutboxRow>`
+            UPDATE bot_outbox_actions
+            SET
+              status = 'pending',
+              lease_id = NULL,
+              lease_expires_at = NULL,
+              attempt_number = attempt_number + 1,
+              last_error = ${input.errorMessage ?? null},
+              updated_at = ${nowIso}
+            WHERE action_id = ${input.actionId}
+              AND status = 'dispatched_unknown'
+              ${leaseId === null ? sql`` : sql`AND lease_id = ${leaseId}`}
+            RETURNING *
+          `;
+          const updated = updatedRows[0];
+          if (updated === undefined) {
+            const current = rowToAction(yield* requireRow(sql, input.actionId));
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: current.idempotencyKey,
+              reason: `status changed concurrently from dispatched_unknown to ${current.status}`,
+            });
+          }
+          return rowToAction(updated);
+        }),
+      );
+    }),
+  );
+
 export interface BotActionOutboxShape {
   readonly initSchema: () => Effect.Effect<void, BotOutboxStorageError>;
   readonly get: (actionId: string) => Effect.Effect<Option.Option<BotOutboxAction>, BotOutboxError>;
@@ -1432,6 +1495,9 @@ export interface BotActionOutboxShape {
     actionId: string,
     reason?: string | null,
     options?: { readonly leaseId?: string | null | undefined },
+  ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
+  readonly releasePreSendFailure: (
+    input: ReleasePreSendFailureInput,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
 }
 
@@ -1502,6 +1568,9 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
         options?: { readonly leaseId?: string | null | undefined },
       ) {
         return yield* run(reject(actionId, reason, options));
+      }),
+      releasePreSendFailure: Effect.fnUntraced(function* (input: ReleasePreSendFailureInput) {
+        return yield* run(releasePreSendFailure(input));
       }),
     });
   }),

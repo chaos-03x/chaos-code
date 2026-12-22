@@ -103,6 +103,16 @@ export interface BotSideChatOpenInput {
   readonly title: string;
 }
 
+export interface BotGroupChatLookupInput {
+  readonly botId: string;
+  readonly groupId: string;
+  readonly groupThreadId: string;
+}
+
+export interface BotGroupChatReadyInput extends BotGroupChatLookupInput {
+  readonly title?: string | null | undefined;
+}
+
 export interface BotSideChatCloseResult {
   readonly chat: BotChatLocationView;
   readonly handover: BotService.CloseSideChatResult["handover"];
@@ -140,6 +150,13 @@ export class BotConversationService extends Context.Service<
     readonly getChatView: (
       chatId: string,
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    /** Each (group, thread, bot) gets its own `group` chat and native thread, never Home. */
+    readonly ensureGroupChatReady: (
+      input: BotGroupChatReadyInput,
+    ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    readonly getGroupChatView: (
+      input: BotGroupChatLookupInput,
+    ) => Effect.Effect<BotChatLocationView | null, BotRepository.BotRepositoryError>;
     readonly getChatLocation: (
       chatId: string,
     ) => Effect.Effect<Option.Option<ChatLocation>, BotRepository.BotRepositoryError>;
@@ -1208,6 +1225,129 @@ const make = Effect.gen(function* () {
     return viewFor(toChatRecord(chat), row);
   });
 
+  const ensureGroupChatReady: BotConversationService["Service"]["ensureGroupChatReady"] = Effect.fn(
+    "BotConversationService.ensureGroupChatReady",
+  )(function* (input) {
+    const bot = yield* repository.getBot(input.botId);
+    const title = trimOrNull(input.title) ?? `Group ${input.groupId}`;
+    const resolvedChatId = yield* run(
+      "ensureGroupChatReady",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const existing = yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id
+            FROM bot_group_member_chats
+            WHERE group_id = ${input.groupId}
+              AND group_thread_id = ${input.groupThreadId}
+              AND bot_id = ${input.botId}
+            LIMIT 1
+          `;
+        const mapped = existing[0];
+        if (mapped !== undefined) return mapped.chat_id;
+
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const candidateChatId = `chat-${NodeCrypto.randomUUID()}`;
+        const metadata = {
+          kind: "group",
+          groupId: input.groupId,
+          groupThreadId: input.groupThreadId,
+          memberActive: true,
+        };
+        yield* sql`
+            INSERT INTO chats (
+              chat_id,
+              bot_id,
+              kind,
+              title,
+              status,
+              parent_chat_id,
+              metadata_json,
+              created_epoch,
+              created_at,
+              updated_at,
+              archived_at,
+              closed_at
+            ) VALUES (
+              ${candidateChatId},
+              ${input.botId},
+              'group',
+              ${title},
+              'open',
+              NULL,
+              ${encodeJson(metadata)},
+              ${bot.activeEpoch},
+              ${nowIso},
+              ${nowIso},
+              NULL,
+              NULL
+            )
+          `;
+        // Two concurrent callers can both mint a chat row; the mapping's primary key picks
+        // one winner and the loser drops its unlinked row instead of leaking an orphan chat.
+        yield* sql`
+            INSERT OR IGNORE INTO bot_group_member_chats (
+              group_id,
+              group_thread_id,
+              bot_id,
+              chat_id,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${input.groupId},
+              ${input.groupThreadId},
+              ${input.botId},
+              ${candidateChatId},
+              ${nowIso},
+              ${nowIso}
+            )
+          `;
+        const bound = yield* sql<{ readonly chat_id: string }>`
+            SELECT chat_id
+            FROM bot_group_member_chats
+            WHERE group_id = ${input.groupId}
+              AND group_thread_id = ${input.groupThreadId}
+              AND bot_id = ${input.botId}
+            LIMIT 1
+          `;
+        const winner = bound[0]?.chat_id;
+        if (winner === undefined) {
+          return yield* new BotRepository.BotRepositoryStorageError({
+            operation: "ensureGroupChatReady",
+            cause: new Error("group member chat mapping was not persisted"),
+          });
+        }
+        if (winner !== candidateChatId) {
+          yield* sql`DELETE FROM chats WHERE chat_id = ${candidateChatId}`;
+        }
+        return winner;
+      }),
+    );
+    return yield* ensureChatReady(input.botId, resolvedChatId);
+  });
+
+  const getGroupChatView: BotConversationService["Service"]["getGroupChatView"] = Effect.fn(
+    "BotConversationService.getGroupChatView",
+  )(function* (input) {
+    const rows = yield* run(
+      "getGroupChatView",
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly chat_id: string }>`
+          SELECT chat_id
+          FROM bot_group_member_chats
+          WHERE group_id = ${input.groupId}
+            AND group_thread_id = ${input.groupThreadId}
+            AND bot_id = ${input.botId}
+          LIMIT 1
+        `,
+      ),
+    );
+    const chatId = rows[0]?.chat_id;
+    if (chatId === undefined) return null;
+    return yield* getChatView(chatId);
+  });
+
   const getChatLocation: BotConversationService["Service"]["getChatLocation"] = Effect.fn(
     "BotConversationService.getChatLocation",
   )(function* (chatId) {
@@ -1334,9 +1474,11 @@ const make = Effect.gen(function* () {
     openHomeChat,
     openSideChat,
     ensureChatReady,
+    ensureGroupChatReady,
     resetHomeChat,
     closeSideChat,
     getChatView,
+    getGroupChatView,
     getChatLocation,
     listChatsWithLocations,
     resolveThreadRole,

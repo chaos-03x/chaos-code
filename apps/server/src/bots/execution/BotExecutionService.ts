@@ -1,4 +1,5 @@
 import { CommandId, type EnvironmentId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -11,9 +12,27 @@ import type * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import type * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 
+export const BOT_EXECUTION_DISPATCH_DISPOSITIONS = [
+  "pre_send_failed",
+  "target_rejected",
+  "ambiguous_transport",
+] as const;
+
+/**
+ * A dispatch failure the sender classified. The disposition states how far the command got:
+ * the target refused it, it provably never reached the wire, or its fate is unknown.
+ */
+export type BotExecutionDispatchDisposition = (typeof BOT_EXECUTION_DISPATCH_DISPOSITIONS)[number];
+
 export class BotExecutionDispatchError extends Schema.TaggedError<BotExecutionDispatchError>()(
   "BotExecutionDispatchError",
-  { reason: Schema.String },
+  {
+    reason: Schema.String,
+    /** Absent means ambiguous: an unclassified failure may still have reached the target. */
+    disposition: Schema.optional(Schema.Literals(BOT_EXECUTION_DISPATCH_DISPOSITIONS)),
+    /** Only meaningful for `pre_send_failed`; a retry needs a provably unsent command. */
+    retryable: Schema.optional(Schema.Boolean),
+  },
 ) {
   override get message(): string {
     return `Bot action dispatch failed: ${this.reason}`;
@@ -497,12 +516,44 @@ export const makeBotExecutionService = (
           })
         : target.dispatch(commandId);
     const sent = yield* send.pipe(Effect.exit);
-    const failureReason =
-      sent._tag === "Failure"
-        ? `Dispatch to ${target.threadId} failed: ${describeCause(sent.cause)}`
-        : undefined;
-    const dispatchRunId = sent._tag === "Success" ? sent.value.runId : undefined;
-    return yield* reconcileAction(action.actionId, failureReason, dispatchRunId);
+    if (sent._tag === "Success") {
+      return yield* reconcileAction(action.actionId, undefined, sent.value.runId);
+    }
+    // The sender's own classification decides what a failure means; an unclassified error stays
+    // ambiguous and is only ever resolved by the target's receipt, never by a blind resend.
+    const dispatchFailure = Option.getOrUndefined(Cause.findErrorOption(sent.cause));
+    const disposition: BotExecutionDispatchDisposition =
+      dispatchFailure?.disposition ?? "ambiguous_transport";
+    const failureReason = `Dispatch to ${target.threadId} failed: ${
+      dispatchFailure?.reason ?? describeCause(sent.cause)
+    }`;
+    if (disposition === "target_rejected") {
+      // The target deterministically refused the command: nothing was executed, so the action is
+      // rejected under the same lease guards instead of freezing as an unknown outcome.
+      const rejected = yield* options.outbox
+        .reject(action.actionId, dispatchFailure?.reason ?? failureReason, { leaseId })
+        .pipe(Effect.exit);
+      if (rejected._tag === "Success") return Option.some(rejected.value);
+    }
+    if (disposition === "pre_send_failed") {
+      if (dispatchFailure?.retryable === true) {
+        const released = yield* options.outbox
+          .releasePreSendFailure({
+            actionId: action.actionId,
+            leaseId,
+            errorMessage: failureReason,
+          })
+          .pipe(Effect.exit);
+        if (released._tag === "Success") return Option.some(released.value);
+      } else {
+        const rejected = yield* options.outbox
+          .reject(action.actionId, dispatchFailure?.reason ?? failureReason, { leaseId })
+          .pipe(Effect.exit);
+        if (rejected._tag === "Success") return Option.some(rejected.value);
+      }
+    }
+    // A refused transition or an unverifiable send stays visible: reconcile, never guess.
+    return yield* reconcileAction(action.actionId, failureReason);
   });
 
   const reconcileUnknownActions: BotExecutionServiceShape["reconcileUnknownActions"] = Effect.fn(

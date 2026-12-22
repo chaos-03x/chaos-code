@@ -1,0 +1,771 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "../store/BotSchema.ts";
+import * as BotRunOutcomeService from "./BotRunOutcomeService.ts";
+
+const ENV = "env-1";
+const THREAD = "thread-1";
+
+class TestOutcomeFailure extends Schema.TaggedError<TestOutcomeFailure>()("TestOutcomeFailure", {
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const projection = (
+  overrides: Partial<BotRunOutcomeService.BotNativeThreadProjection> = {},
+): BotRunOutcomeService.BotNativeThreadProjection => ({
+  runs: [],
+  messages: [],
+  ...overrides,
+});
+
+describe("extractSettledRunOutcome", () => {
+  it("reads a null projection as pending instead of fabricating a failure", () => {
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(null, { runId: "run-1" }),
+      { kind: "pending" },
+    );
+  });
+
+  it("matches strictly by run id or user message id with no positional fallback", () => {
+    const terminal = projection({
+      runs: [
+        { id: "run-other", status: "failed" },
+        { id: "run-by-message", status: "completed", userMessageId: "um-2" },
+      ],
+      messages: [{ id: "m-1", role: "assistant", runId: "run-by-message", text: "Answer" }],
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(terminal, { runId: "run-missing" }),
+      { kind: "missing_run" },
+    );
+    assert.deepStrictEqual(BotRunOutcomeService.extractSettledRunOutcome(terminal, {}), {
+      kind: "missing_run",
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(terminal, { userMessageId: "um-other" }),
+      { kind: "missing_run" },
+    );
+    const byMessage = BotRunOutcomeService.extractSettledRunOutcome(terminal, {
+      userMessageId: "um-2",
+    });
+    assert.equal(byMessage.kind, "settled");
+    if (byMessage.kind === "settled") {
+      assert.equal(byMessage.runId, "run-by-message");
+      assert.equal(byMessage.finalText, "Answer");
+      assert.isFalse(byMessage.quiet);
+    }
+  });
+
+  it("leaves non-terminal runs pending and reports terminal failures", () => {
+    const running = projection({ runs: [{ id: "run-1", status: "running" }] });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(running, { runId: "run-1" }),
+      { kind: "pending" },
+    );
+    for (const status of ["failed", "cancelled", "canceled", "interrupted", "aborted", "error"]) {
+      const failed = projection({ runs: [{ id: "run-1", status }] });
+      assert.deepStrictEqual(
+        BotRunOutcomeService.extractSettledRunOutcome(failed, { runId: "run-1" }),
+        { kind: "run_failed", runId: "run-1", runStatus: status },
+      );
+    }
+  });
+
+  it("requires a non-streaming assistant reply from the matched run only", () => {
+    const completed = projection({ runs: [{ id: "run-1", status: "completed" }] });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(completed, { runId: "run-1" }),
+      { kind: "missing_reply", runId: "run-1" },
+    );
+    const wrongMessages = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [
+        { id: "u-1", role: "user", runId: "run-1", text: "Question" },
+        { id: "t-1", role: "tool", runId: "run-1", text: "Tool output" },
+        { id: "o-1", role: "assistant", runId: "run-other", text: "Other run" },
+        { id: "s-1", role: "assistant", runId: "run-1", text: "Still streaming", streaming: true },
+      ],
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(wrongMessages, { runId: "run-1" }),
+      { kind: "missing_reply", runId: "run-1" },
+    );
+  });
+
+  it("joins settled assistant replies from the matched run and strips quiet markers", () => {
+    const multi = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [
+        { id: "a-1", role: "assistant", runId: "run-1", text: "First part" },
+        { id: "a-2", role: "assistant", runId: "run-1", text: "   " },
+        { id: "a-3", role: "assistant", runId: "run-1", text: "Second part" },
+        { id: "a-4", role: "assistant", runId: "run-other", text: "Not this run" },
+      ],
+    });
+    const multiResult = BotRunOutcomeService.extractSettledRunOutcome(multi, { runId: "run-1" });
+    assert.equal(multiResult.kind, "settled");
+    if (multiResult.kind === "settled") {
+      assert.equal(multiResult.rawText, "First part\n\nSecond part");
+      assert.equal(multiResult.finalText, "First part\n\nSecond part");
+      assert.isFalse(multiResult.quiet);
+    }
+
+    const quiet = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [{ id: "a-1", role: "assistant", runId: "run-1", text: "NO_REPLY" }],
+    });
+    const quietResult = BotRunOutcomeService.extractSettledRunOutcome(quiet, { runId: "run-1" });
+    assert.equal(quietResult.kind, "settled");
+    if (quietResult.kind === "settled") {
+      assert.isTrue(quietResult.quiet);
+      assert.equal(quietResult.rawText, "NO_REPLY");
+      assert.equal(quietResult.finalText, "");
+    }
+
+    const trailingMarker = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [{ id: "a-1", role: "assistant", runId: "run-1", text: "Done.\n\nNO_REPLY" }],
+    });
+    const trailingResult = BotRunOutcomeService.extractSettledRunOutcome(trailingMarker, {
+      runId: "run-1",
+    });
+    assert.equal(trailingResult.kind, "settled");
+    if (trailingResult.kind === "settled") {
+      assert.isFalse(trailingResult.quiet);
+      assert.equal(trailingResult.finalText, "Done.");
+    }
+  });
+});
+
+type OutcomeServices =
+  | BotRunOutcomeService.BotRunOutcomeService
+  | BotPersistence.BotDatabase
+  | SqlClient.SqlClient;
+
+const withOutcomeEnv = <A, E>(
+  use: (stateDir: string) => Effect.Effect<A, E, OutcomeServices>,
+): Effect.Effect<
+  A,
+  | E
+  | PlatformError.PlatformError
+  | BotPersistence.BotDatabaseError
+  | BotPersistence.BotDatabaseDisabledError
+  | BotPersistence.BotMigrationError
+  | SqlError.SqlError,
+  never
+> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-outcomes-" });
+    const dbPath = path.join(stateDir, "bots.sqlite");
+    const sqlite = NodeSqliteClient.layer({ filename: dbPath });
+    const database = BotPersistence.layerBotDatabaseFromSqlClient({
+      stateDir,
+      dbPath,
+      migrations: BotSchema.BOT_FULL_MIGRATIONS,
+    });
+    const outcomes = BotRunOutcomeService.layer.pipe(Layer.provide(database));
+    const layer = Layer.mergeAll(outcomes, database).pipe(
+      Layer.provideMerge(sqlite),
+      Layer.provide(NodeServices.layer),
+    );
+    return yield* use(stateDir).pipe(
+      Effect.provide(layer),
+      Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const registerOutcome = (
+  service: BotRunOutcomeService.BotRunOutcomeService["Service"],
+  input: {
+    readonly commandId: string;
+    readonly botId?: string;
+    readonly environmentId?: string;
+    readonly threadId?: string;
+    readonly consumerKind?: BotRunOutcomeService.BotRunOutcomeConsumerKind;
+    readonly runId?: string | null;
+    readonly userMessageId?: string | null;
+  },
+) =>
+  service.registerPending({
+    botId: input.botId ?? "bot-1",
+    environmentId: input.environmentId ?? ENV,
+    threadId: input.threadId ?? THREAD,
+    commandId: input.commandId,
+    consumerKind: input.consumerKind ?? "group",
+    consumerRef: { commandId: input.commandId },
+    runId: input.runId ?? null,
+    userMessageId: input.userMessageId ?? null,
+  });
+
+describe("BotRunOutcomeService", () => {
+  it.effect("registers pending outcomes idempotently and enriches only pending rows", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const first = yield* registerOutcome(service, {
+          commandId: "cmd-1",
+          runId: "run-1",
+          consumerKind: "automation",
+        });
+        assert.equal(first.status, "pending");
+        assert.equal(first.runId, "run-1");
+        assert.equal(first.consumerKind, "automation");
+        assert.equal(first.consumerRef.commandId, "cmd-1");
+
+        const enriched = yield* registerOutcome(service, {
+          commandId: "cmd-1",
+          userMessageId: "um-1",
+          runId: "run-other",
+          consumerKind: "automation",
+        });
+        assert.equal(enriched.outcomeId, first.outcomeId);
+        assert.equal(enriched.runId, "run-1");
+        assert.equal(enriched.userMessageId, "um-1");
+
+        const otherConsumer = yield* registerOutcome(service, {
+          commandId: "cmd-1",
+          runId: "run-2",
+          consumerKind: "connector",
+        });
+        assert.notEqual(otherConsumer.outcomeId, first.outcomeId);
+
+        const byCommand = yield* service.getByCommand("cmd-1", "automation");
+        assert.equal(byCommand?.outcomeId, first.outcomeId);
+        const byId = yield* service.getOutcome(first.outcomeId);
+        assert.equal(byId?.runId, "run-1");
+        assert.isNull(yield* service.getOutcome("outcome-missing"));
+
+        const settled = yield* registerOutcome(service, {
+          commandId: "cmd-2",
+          runId: "run-3",
+        });
+        yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          readProjection: () =>
+            Effect.succeed(
+              projection({
+                runs: [{ id: "run-3", status: "completed" }],
+                messages: [{ id: "a-1", role: "assistant", runId: "run-3", text: "Settled" }],
+              }),
+            ),
+        });
+        const untouched = yield* registerOutcome(service, {
+          commandId: "cmd-2",
+          userMessageId: "um-late",
+          runId: "run-late",
+        });
+        assert.equal(untouched.outcomeId, settled.outcomeId);
+        assert.equal(untouched.status, "settled");
+        assert.equal(untouched.finalText, "Settled");
+        assert.isNull(untouched.userMessageId);
+        assert.equal(untouched.runId, "run-3");
+      }),
+    ),
+  );
+
+  it.effect(
+    "lists pending or settled outcomes with filters and cancels a bot's open outcomes",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const pendingA = yield* registerOutcome(service, {
+            commandId: "cmd-a-pending",
+            botId: "bot-a",
+            runId: "run-running",
+          });
+          const pendingB = yield* registerOutcome(service, {
+            commandId: "cmd-b-pending",
+            botId: "bot-b",
+            environmentId: "env-2",
+            threadId: "thread-2",
+            consumerKind: "first_run",
+          });
+          const settledA = yield* registerOutcome(service, {
+            commandId: "cmd-a-settled",
+            botId: "bot-a",
+            consumerKind: "automation",
+            runId: "run-a",
+          });
+          const deliveredA = yield* registerOutcome(service, {
+            commandId: "cmd-a-delivered",
+            botId: "bot-a",
+            runId: "run-b",
+          });
+          const failedA = yield* registerOutcome(service, {
+            commandId: "cmd-a-failed",
+            botId: "bot-a",
+            runId: "run-missing",
+          });
+
+          const readProjection = () =>
+            Effect.succeed(
+              projection({
+                runs: [
+                  { id: "run-running", status: "running" },
+                  { id: "run-a", status: "completed" },
+                  { id: "run-b", status: "completed" },
+                ],
+                messages: [
+                  { id: "a-1", role: "assistant", runId: "run-a", text: "Reply A" },
+                  { id: "a-2", role: "assistant", runId: "run-b", text: "Reply B" },
+                ],
+              }),
+            );
+          yield* service.reconcileOutcomes({ environmentId: ENV, readProjection });
+          yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            readProjection,
+            deliverers: { group: () => Effect.succeed({ status: "delivered" }) },
+          });
+
+          const open = yield* service.listPendingOrSettled();
+          assert.deepStrictEqual(
+            open.map((row) => row.outcomeId).sort(),
+            [pendingA.outcomeId, pendingB.outcomeId, settledA.outcomeId].sort(),
+          );
+          const envFiltered = yield* service.listPendingOrSettled({ environmentId: ENV });
+          assert.isFalse(envFiltered.some((row) => row.outcomeId === pendingB.outcomeId));
+          const kindFiltered = yield* service.listPendingOrSettled({
+            consumerKind: "first_run",
+          });
+          assert.deepStrictEqual(
+            kindFiltered.map((row) => row.outcomeId),
+            [pendingB.outcomeId],
+          );
+          const limited = yield* service.listPendingOrSettled({ environmentId: ENV, limit: 1 });
+          assert.lengthOf(limited, 1);
+
+          const cancelled = yield* service.markCancelledForBot("bot-a", "The bot was paused.");
+          assert.equal(cancelled, 2);
+          assert.equal((yield* service.getOutcome(pendingA.outcomeId))?.status, "cancelled");
+          const cancelledSettled = yield* service.getOutcome(settledA.outcomeId);
+          assert.equal(cancelledSettled?.status, "cancelled");
+          assert.equal(cancelledSettled?.errorCode, "cancelled");
+          assert.equal(cancelledSettled?.errorMessage, "The bot was paused.");
+          assert.equal((yield* service.getOutcome(deliveredA.outcomeId))?.status, "delivered");
+          assert.equal((yield* service.getOutcome(failedA.outcomeId))?.status, "failed");
+          assert.equal((yield* service.getOutcome(pendingB.outcomeId))?.status, "pending");
+        }),
+      ),
+  );
+
+  it.effect(
+    "reconcileOutcomes settles, fails, and leaves pending runs from a cached projection read",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const settledText = yield* registerOutcome(service, {
+            commandId: "cmd-settled",
+            runId: "run-1",
+          });
+          const settledQuiet = yield* registerOutcome(service, {
+            commandId: "cmd-quiet",
+            userMessageId: "um-2",
+          });
+          const runFailed = yield* registerOutcome(service, {
+            commandId: "cmd-run-failed",
+            runId: "run-3",
+          });
+          const missingRun = yield* registerOutcome(service, {
+            commandId: "cmd-missing-run",
+            runId: "run-404",
+          });
+          const missingReply = yield* registerOutcome(service, {
+            commandId: "cmd-missing-reply",
+            runId: "run-4",
+          });
+          const stillPending = yield* registerOutcome(service, {
+            commandId: "cmd-pending",
+            runId: "run-5",
+          });
+
+          const threadReads: Array<string> = [];
+          const result = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            readProjection: (environmentId, threadId) => {
+              threadReads.push(`${environmentId}/${threadId}`);
+              return Effect.succeed(
+                projection({
+                  runs: [
+                    { id: "run-1", status: "completed" },
+                    { id: "run-2", status: "completed", userMessageId: "um-2" },
+                    { id: "run-3", status: "failed" },
+                    { id: "run-4", status: "completed" },
+                    { id: "run-5", status: "running" },
+                  ],
+                  messages: [
+                    { id: "a-1", role: "assistant", runId: "run-1", text: "Hello there" },
+                    { id: "a-2", role: "assistant", runId: "run-2", text: "NO_REPLY" },
+                    { id: "u-4", role: "user", runId: "run-4", text: "Question only" },
+                  ],
+                }),
+              );
+            },
+          });
+          assert.deepStrictEqual(threadReads, [`${ENV}/${THREAD}`]);
+          assert.deepStrictEqual(result, {
+            scanned: 6,
+            settled: 2,
+            delivered: 0,
+            failed: 3,
+            pending: 1,
+            retried: 0,
+          });
+
+          const settledRecord = yield* service.getOutcome(settledText.outcomeId);
+          assert.equal(settledRecord?.status, "settled");
+          assert.equal(settledRecord?.finalText, "Hello there");
+          assert.isFalse(settledRecord?.quiet);
+          assert.equal(settledRecord?.runId, "run-1");
+          assert.isNotNull(settledRecord?.settledAt);
+
+          const quietRecord = yield* service.getOutcome(settledQuiet.outcomeId);
+          assert.equal(quietRecord?.status, "settled");
+          assert.equal(quietRecord?.runId, "run-2");
+          assert.equal(quietRecord?.finalText, "");
+          assert.isTrue(quietRecord?.quiet);
+
+          const runFailedRecord = yield* service.getOutcome(runFailed.outcomeId);
+          assert.equal(runFailedRecord?.status, "failed");
+          assert.equal(runFailedRecord?.errorCode, "run_failed");
+          assert.equal(runFailedRecord?.runId, "run-3");
+          assert.isNotNull(runFailedRecord?.settledAt);
+          assert.isNull(runFailedRecord?.deliveredAt);
+
+          const missingRunRecord = yield* service.getOutcome(missingRun.outcomeId);
+          assert.equal(missingRunRecord?.status, "failed");
+          assert.equal(missingRunRecord?.errorCode, "run_not_found");
+          assert.equal(missingRunRecord?.runId, "run-404");
+
+          const missingReplyRecord = yield* service.getOutcome(missingReply.outcomeId);
+          assert.equal(missingReplyRecord?.status, "failed");
+          assert.equal(missingReplyRecord?.errorCode, "missing_run_assistant_reply");
+          assert.equal(missingReplyRecord?.runId, "run-4");
+
+          const pendingRecord = yield* service.getOutcome(stillPending.outcomeId);
+          assert.equal(pendingRecord?.status, "pending");
+          assert.isNull(pendingRecord?.settledAt);
+        }),
+      ),
+  );
+
+  it.effect(
+    "reconcileOutcomes scopes by thread and reads an unreachable projection as pending",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const threadOne = yield* registerOutcome(service, {
+            commandId: "cmd-t1",
+            threadId: "thread-1",
+            runId: "run-1",
+          });
+          const threadTwo = yield* registerOutcome(service, {
+            commandId: "cmd-t2",
+            threadId: "thread-2",
+            runId: "run-2",
+          });
+          const result = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            threadId: "thread-2",
+            readProjection: () =>
+              Effect.fail(new TestOutcomeFailure({ detail: "projection unreachable" })),
+          });
+          assert.deepStrictEqual(result, {
+            scanned: 1,
+            settled: 0,
+            delivered: 0,
+            failed: 0,
+            pending: 1,
+            retried: 0,
+          });
+          assert.equal((yield* service.getOutcome(threadOne.outcomeId))?.status, "pending");
+          assert.equal((yield* service.getOutcome(threadTwo.outcomeId))?.status, "pending");
+        }),
+      ),
+  );
+
+  it.effect(
+    "reconcileOutcomes delivers, retries, and permanently fails through consumer deliverers",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const deliveredRow = yield* registerOutcome(service, {
+            commandId: "cmd-delivered",
+            consumerKind: "group",
+            runId: "run-1",
+          });
+          const retriedRow = yield* registerOutcome(service, {
+            commandId: "cmd-retried",
+            consumerKind: "automation",
+            runId: "run-2",
+          });
+          const permanentRow = yield* registerOutcome(service, {
+            commandId: "cmd-permanent",
+            consumerKind: "connector",
+            runId: "run-3",
+          });
+          const failedEffectRow = yield* registerOutcome(service, {
+            commandId: "cmd-effect-fail",
+            consumerKind: "sidechat_close",
+            runId: "run-4",
+          });
+          const thrownRow = yield* registerOutcome(service, {
+            commandId: "cmd-thrown",
+            consumerKind: "first_run",
+            runId: "run-5",
+          });
+          const failedDeliveryRow = yield* registerOutcome(service, {
+            commandId: "cmd-failed-delivery",
+            consumerKind: "look_around",
+            runId: "run-missing",
+          });
+          const noDelivererRow = yield* registerOutcome(service, {
+            commandId: "cmd-no-deliverer",
+            consumerKind: "tidy_up",
+            runId: "run-6",
+          });
+
+          const replyProjection = projection({
+            runs: [
+              { id: "run-1", status: "completed" },
+              { id: "run-2", status: "completed" },
+              { id: "run-3", status: "completed" },
+              { id: "run-4", status: "completed" },
+              { id: "run-5", status: "completed" },
+              { id: "run-6", status: "completed" },
+            ],
+            messages: [
+              { id: "a-1", role: "assistant", runId: "run-1", text: "Group reply" },
+              { id: "a-2", role: "assistant", runId: "run-2", text: "NO_REPLY" },
+              { id: "a-3", role: "assistant", runId: "run-3", text: "Connector reply" },
+              { id: "a-4", role: "assistant", runId: "run-4", text: "Sidechat reply" },
+              { id: "a-5", role: "assistant", runId: "run-5", text: "First run reply" },
+              { id: "a-6", role: "assistant", runId: "run-6", text: "Tidy reply" },
+            ],
+          });
+          const settling = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            readProjection: () => Effect.succeed(replyProjection),
+          });
+          assert.equal(settling.settled, 6);
+          assert.equal(settling.failed, 1);
+          assert.equal(settling.delivered, 0);
+
+          const calls: Array<string> = [];
+          const delivered = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            readProjection: () => Effect.succeed(replyProjection),
+            deliverers: {
+              group: (outcome) => {
+                calls.push(`group:${outcome.outcomeId}`);
+                return Effect.succeed({ status: "delivered" });
+              },
+              automation: (outcome) => {
+                calls.push(`automation:${outcome.outcomeId}`);
+                return Effect.succeed({
+                  status: "retry",
+                  errorCode: "deliver_retry",
+                  errorMessage: "Try again later.",
+                });
+              },
+              connector: (outcome) => {
+                calls.push(`connector:${outcome.outcomeId}`);
+                return Effect.succeed({
+                  status: "permanent_failure",
+                  errorCode: "chat_gone",
+                  errorMessage: "The chat no longer exists.",
+                });
+              },
+              sidechat_close: (outcome) => {
+                calls.push(`sidechat_close:${outcome.outcomeId}`);
+                return Effect.fail(new TestOutcomeFailure({ detail: "boom" }));
+              },
+              first_run: (outcome) => {
+                calls.push(`first_run:${outcome.outcomeId}`);
+                throw new Error("thrown synchronously");
+              },
+              look_around: (outcome) => {
+                calls.push(`look_around:${outcome.outcomeId}`);
+                return Effect.succeed({ status: "delivered" });
+              },
+            },
+          });
+          assert.deepStrictEqual(delivered, {
+            scanned: 7,
+            settled: 0,
+            delivered: 2,
+            failed: 1,
+            pending: 0,
+            retried: 3,
+          });
+          assert.lengthOf(calls, 6);
+
+          const deliveredRecord = yield* service.getOutcome(deliveredRow.outcomeId);
+          assert.equal(deliveredRecord?.status, "delivered");
+          assert.isNotNull(deliveredRecord?.deliveredAt);
+          assert.equal(deliveredRecord?.finalText, "Group reply");
+          assert.isNull(deliveredRecord?.errorCode);
+
+          const retriedRecord = yield* service.getOutcome(retriedRow.outcomeId);
+          assert.equal(retriedRecord?.status, "settled");
+          assert.isTrue(retriedRecord?.quiet);
+          assert.equal(retriedRecord?.finalText, "");
+          assert.equal(retriedRecord?.errorCode, "deliver_retry");
+          assert.equal(retriedRecord?.errorMessage, "Try again later.");
+          assert.isNull(retriedRecord?.deliveredAt);
+
+          const permanentRecord = yield* service.getOutcome(permanentRow.outcomeId);
+          assert.equal(permanentRecord?.status, "failed");
+          assert.equal(permanentRecord?.errorCode, "chat_gone");
+          assert.equal(permanentRecord?.errorMessage, "The chat no longer exists.");
+          assert.isNotNull(permanentRecord?.deliveredAt);
+          assert.equal(permanentRecord?.finalText, "Connector reply");
+
+          const effectFailRecord = yield* service.getOutcome(failedEffectRow.outcomeId);
+          assert.equal(effectFailRecord?.status, "settled");
+          assert.equal(effectFailRecord?.errorCode, "deliverer_error");
+          assert.equal(effectFailRecord?.errorMessage, "boom");
+          assert.equal(effectFailRecord?.finalText, "Sidechat reply");
+
+          const thrownRecord = yield* service.getOutcome(thrownRow.outcomeId);
+          assert.equal(thrownRecord?.status, "settled");
+          assert.equal(thrownRecord?.errorCode, "deliverer_error");
+          assert.include(thrownRecord?.errorMessage ?? "", "thrown synchronously");
+
+          const failedDeliveryRecord = yield* service.getOutcome(failedDeliveryRow.outcomeId);
+          assert.equal(failedDeliveryRecord?.status, "failed");
+          assert.equal(failedDeliveryRecord?.errorCode, "run_not_found");
+          assert.isNotNull(failedDeliveryRecord?.deliveredAt);
+
+          const noDelivererRecord = yield* service.getOutcome(noDelivererRow.outcomeId);
+          assert.equal(noDelivererRecord?.status, "settled");
+          assert.isNull(noDelivererRecord?.deliveredAt);
+
+          const secondPass = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            readProjection: () => Effect.succeed(replyProjection),
+            deliverers: {
+              automation: () => Effect.succeed({ status: "delivered" }),
+              group: () => Effect.succeed({ status: "delivered" }),
+            },
+          });
+          assert.equal(secondPass.scanned, 4);
+          assert.equal(secondPass.delivered, 1);
+          assert.equal((yield* service.getOutcome(retriedRow.outcomeId))?.status, "delivered");
+          assert.isNull((yield* service.getOutcome(noDelivererRow.outcomeId))?.deliveredAt);
+        }),
+      ),
+  );
+
+  it.effect(
+    "V5 schema adds the outcome tables and native automation columns and repairs a v5 rerun",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const database = yield* BotPersistence.BotDatabase;
+          const sql = yield* SqlClient.SqlClient;
+          const columnsOf = (table: string) =>
+            sql<{ readonly name: string }>`SELECT name FROM pragma_table_info(${table})`.pipe(
+              Effect.map((rows) => rows.map((row) => row.name)),
+            );
+          const indexesOf = (table: string) =>
+            sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema
+            WHERE type = 'index' AND tbl_name = ${table} AND name NOT LIKE 'sqlite_autoindex%'
+          `.pipe(Effect.map((rows) => rows.map((row) => row.name).sort()));
+          const automationColumns = [
+            "native_environment_id",
+            "native_thread_id",
+            "native_run_id",
+            "native_command_id",
+            "native_user_message_id",
+            "execution_status",
+          ] as const;
+          const outcomeColumns = yield* columnsOf("bot_run_outcomes");
+          for (const column of [
+            "outcome_id",
+            "bot_id",
+            "environment_id",
+            "thread_id",
+            "command_id",
+            "user_message_id",
+            "run_id",
+            "consumer_kind",
+            "consumer_ref_json",
+            "status",
+            "final_text",
+            "quiet",
+            "error_code",
+            "error_message",
+            "created_at",
+            "updated_at",
+            "settled_at",
+            "delivered_at",
+          ]) {
+            assert.include(outcomeColumns, column);
+          }
+          assert.deepStrictEqual(yield* indexesOf("bot_run_outcomes"), [
+            "bot_run_outcomes_command_consumer_uidx",
+            "bot_run_outcomes_pending_idx",
+            "bot_run_outcomes_thread_run_idx",
+          ]);
+          assert.deepStrictEqual(yield* columnsOf("bot_group_member_chats"), [
+            "group_id",
+            "group_thread_id",
+            "bot_id",
+            "chat_id",
+            "created_at",
+            "updated_at",
+          ]);
+          assert.deepStrictEqual(yield* indexesOf("bot_group_member_chats"), [
+            "bot_group_member_chats_chat_uidx",
+          ]);
+          const automationColumnsAfterMigration = yield* columnsOf("bot_automation_runs");
+          for (const column of automationColumns) {
+            assert.include(automationColumnsAfterMigration, column);
+          }
+          const versions = yield* sql<{ readonly version: number; readonly name: string }>`
+          SELECT version, name FROM bot_schema_migrations WHERE version = 5
+        `;
+          assert.deepStrictEqual(versions, [
+            { version: 5, name: "BotRunOutcomesAndGroupMemberChats" },
+          ]);
+
+          yield* sql`ALTER TABLE bot_automation_runs DROP COLUMN execution_status`;
+          for (const column of automationColumns.slice(0, 5)) {
+            yield* sql.unsafe(`ALTER TABLE bot_automation_runs DROP COLUMN ${column}`);
+          }
+          yield* sql`DELETE FROM bot_schema_migrations WHERE version = 5`;
+          yield* sql`DROP TABLE bot_run_outcomes`;
+          const reapplied = yield* database.migrate;
+          assert.deepStrictEqual([...reapplied], [5]);
+          const repairedColumns = yield* columnsOf("bot_automation_runs");
+          for (const column of automationColumns) {
+            assert.include(repairedColumns, column);
+          }
+          assert.include(yield* columnsOf("bot_run_outcomes"), "outcome_id");
+        }),
+      ),
+  );
+});

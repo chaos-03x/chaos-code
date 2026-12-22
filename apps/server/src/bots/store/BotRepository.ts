@@ -1081,6 +1081,11 @@ const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
     SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ${table} LIMIT 1
   `.pipe(Effect.map((rows) => rows.length > 0));
 
+const tableHasColumnWithSql = (sql: SqlClient.SqlClient, table: string, column: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table}) WHERE name = ${column} LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
 const appendBotChangeWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   change: {
@@ -1571,6 +1576,107 @@ const make = Effect.gen(function* () {
         `;
         const existing = existingRows[0];
         if (existing === undefined) return false;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        // Deleting a Bot retires work that could still run, but never its audit history: only
+        // rows in a non-terminal state are moved to a terminal one, so completed runs, sent
+        // connector intents and finished handoffs keep their original evidence.
+        if (yield* tableExistsWithSql(sql, "bot_group_members")) {
+          yield* sql`
+            UPDATE bot_group_members
+            SET active = 0, left_at = COALESCE(left_at, ${nowIso})
+            WHERE bot_id = ${botId} AND active = 1
+          `;
+        }
+        // Retired before the release below so a retired action also drops its claim lease and
+        // records why it will never be dispatched.
+        if (yield* tableExistsWithSql(sql, "bot_outbox_actions")) {
+          yield* sql`
+            UPDATE bot_outbox_actions
+            SET
+              status = 'cancelled',
+              lease_id = NULL,
+              lease_expires_at = NULL,
+              last_error = COALESCE(last_error, 'bot_deleted'),
+              updated_at = ${nowIso}
+            WHERE bot_id = ${botId} AND status IN ('pending', 'claimed')
+          `;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_handoffs")) {
+          if (yield* tableHasColumnWithSql(sql, "bot_handoffs", "error_message")) {
+            yield* sql`
+              UPDATE bot_handoffs
+              SET
+                status = 'failed',
+                error_message = COALESCE(error_message, 'bot_deleted'),
+                updated_at = ${nowIso}
+              WHERE bot_id = ${botId} AND status IN ('pending', 'pending_delivery')
+            `;
+          } else {
+            yield* sql`
+              UPDATE bot_handoffs
+              SET
+                status = 'failed',
+                failure_reason = COALESCE(failure_reason, 'bot_deleted'),
+                updated_at = ${nowIso}
+              WHERE bot_id = ${botId} AND status IN ('pending', 'pending_delivery')
+            `;
+          }
+        }
+        if (yield* tableExistsWithSql(sql, "bot_automation_runs")) {
+          yield* sql`
+            UPDATE bot_automation_runs
+            SET
+              status = 'cancelled',
+              error_code = COALESCE(error_code, 'bot_deleted'),
+              error_message = COALESCE(error_message, 'Bot deleted'),
+              finished_at = COALESCE(finished_at, ${nowIso}),
+              updated_at = ${nowIso}
+            WHERE bot_id = ${botId} AND status IN ('pending', 'dispatching', 'dispatched')
+          `;
+        }
+        if (yield* tableExistsWithSql(sql, "bot_run_outcomes")) {
+          if (yield* tableHasColumnWithSql(sql, "bot_run_outcomes", "error_code")) {
+            yield* sql`
+              UPDATE bot_run_outcomes
+              SET
+                status = 'cancelled',
+                error_code = COALESCE(error_code, 'bot_deleted'),
+                updated_at = ${nowIso}
+              WHERE bot_id = ${botId} AND status IN ('pending', 'settled')
+            `;
+          } else {
+            yield* sql`
+              UPDATE bot_run_outcomes
+              SET status = 'cancelled', updated_at = ${nowIso}
+              WHERE bot_id = ${botId} AND status IN ('pending', 'settled')
+            `;
+          }
+        }
+        // Connector accounts cascade with the bot, so their unsent intents are failed while the
+        // accounts still exist to name them.
+        if (
+          (yield* tableExistsWithSql(sql, "bot_connector_outbound_intents")) &&
+          (yield* tableExistsWithSql(sql, "connector_accounts"))
+        ) {
+          if (yield* tableHasColumnWithSql(sql, "bot_connector_outbound_intents", "last_error")) {
+            yield* sql`
+              UPDATE bot_connector_outbound_intents
+              SET
+                status = 'failed',
+                last_error = COALESCE(last_error, 'bot_deleted'),
+                updated_at = ${nowIso}
+              WHERE status = 'pending'
+                AND account_id IN (SELECT account_id FROM connector_accounts WHERE bot_id = ${botId})
+            `;
+          } else {
+            yield* sql`
+              UPDATE bot_connector_outbound_intents
+              SET status = 'failed', updated_at = ${nowIso}
+              WHERE status = 'pending'
+                AND account_id IN (SELECT account_id FROM connector_accounts WHERE bot_id = ${botId})
+            `;
+          }
+        }
         yield* releaseAllForBotWithSql(sql, botId);
         if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
           yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;

@@ -53,6 +53,15 @@ export interface ClosedSideChatMigrationSummary {
   readonly migratedItemIds: ReadonlyArray<string>;
   readonly migratedWaitIds: ReadonlyArray<string>;
   readonly pendingOutboxActionIds: ReadonlyArray<string>;
+  /** Pending actions cancelled because they could only reach the closing side chat's thread. */
+  readonly cancelledOutboxActionIds?: ReadonlyArray<string>;
+  /**
+   * Actions already claimed or dispatched into the closing thread. Their outcome is unknown, so
+   * they are never mutated here and stay visible for receipt reconciliation.
+   */
+  readonly unresolvedOutboxActionIds?: ReadonlyArray<string>;
+  /** In-flight automation runs whose delivery and execution routes moved to Home. */
+  readonly migratedAutomationRunIds?: ReadonlyArray<string>;
   readonly summaryActionId: string;
   readonly clean: boolean;
 }
@@ -200,6 +209,14 @@ const BOT_SOUL_PATH = "SOUL.md";
 const BOT_MEMORY_PATH = "MEMORY.md";
 const BOT_CREATE_OPERATION = "bots.create";
 const BOT_COPY_OPERATION = "bots.copy";
+/** Wait kinds that a system or external event resolves, so closing a chat never loses them. */
+const SYSTEM_WAIT_KINDS: ReadonlySet<string> = new Set([
+  "event",
+  "external",
+  "external_ci",
+  "ci",
+  "timer",
+]);
 
 interface CreationIdentity {
   readonly callerNamespace: string;
@@ -212,6 +229,10 @@ const normalizeTimeZone = (timeZone: string | undefined): string => {
   const trimmed = timeZone?.trim();
   return trimmed === undefined || trimmed.length === 0 ? DEFAULT_TIME_ZONE : trimmed;
 };
+
+const uniqueStrings = (values: ReadonlyArray<string>): ReadonlyArray<string> => [
+  ...new Set(values),
+];
 
 const trimOrNull = (value: string | null | undefined): string | null => {
   if (value === undefined || value === null) return null;
@@ -1339,14 +1360,6 @@ const make = Effect.gen(function* () {
       title: home.title,
     };
     const reason = input.reason ?? "closed";
-    const handover = handOverClosedSideChat({
-      sideChatId: input.chatId,
-      reason,
-      home: homeTarget,
-      pendingRuns: input.pendingRuns,
-      pendingWaits: input.pendingWaits,
-      systemWaits: input.pendingSystemWaits,
-    });
     // One transaction migrates every active worker, item, wait and outbox route to Home, closes
     // the side chat and its bindings, and records a summary action addressed to Home.
     const closed = yield* runInBotDatabase(
@@ -1355,6 +1368,101 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           yield* BotActionOutbox.initOutboxSchema;
+          // The database, not the caller, is authoritative about what this side chat still owns:
+          // a close must hand over the work that really exists.
+          const bindingRows = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id
+            FROM chat_bindings
+            WHERE chat_id = ${input.chatId}
+            ORDER BY generation ASC
+          `;
+          const bindingThreadIds = [
+            ...new Set(
+              bindingRows
+                .map((row) => row.thread_id)
+                .filter((threadId) => threadId.trim().length > 0),
+            ),
+          ];
+          const chatRunRows = yield* sql<{ readonly run_id: string }>`
+            SELECT run_id
+            FROM chat_runs
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status NOT IN ('completed', 'failed', 'cancelled')
+            ORDER BY created_at ASC, run_id ASC
+          `;
+          const automationRunRows = yield* sql<{ readonly run_id: string }>`
+            SELECT run_id
+            FROM bot_automation_runs
+            WHERE bot_id = ${input.botId}
+              AND (execution_chat_id = ${input.chatId} OR delivery_chat_id = ${input.chatId})
+              AND status IN ('pending', 'dispatching', 'dispatched')
+            ORDER BY created_at ASC, run_id ASC
+          `;
+          const activeWaitRows = yield* sql<{
+            readonly wait_id: string;
+            readonly kind: string;
+          }>`
+            SELECT wait_id, kind
+            FROM waits
+            WHERE bot_id = ${input.botId}
+              AND chat_id = ${input.chatId}
+              AND status = 'active'
+            ORDER BY created_at ASC, wait_id ASC
+          `;
+          const activeSystemWaitIds = activeWaitRows
+            .filter((row) => SYSTEM_WAIT_KINDS.has(row.kind))
+            .map((row) => row.wait_id);
+          const activeOwnerWaitIds = activeWaitRows
+            .filter((row) => !SYSTEM_WAIT_KINDS.has(row.kind))
+            .map((row) => row.wait_id);
+
+          // A message that can only be sent into the closing side chat's own thread would
+          // otherwise dispatch against a thread nothing is bound to any more. A pending one is
+          // cancelled with provenance; a claimed or already-dispatched one is never guessed at.
+          const closingOutboxRows = yield* sql<{
+            readonly action_id: string;
+            readonly status: string;
+            readonly target_thread_id: string | null;
+          }>`
+            SELECT action_id, status, target_thread_id
+            FROM bot_outbox_actions
+            WHERE bot_id = ${input.botId}
+              AND status IN ('pending', 'claimed', 'dispatched_unknown')
+              AND (
+                item_id IN (
+                  SELECT item_id FROM items
+                  WHERE bot_id = ${input.botId} AND chat_id = ${input.chatId}
+                )
+                OR ${sql.in("target_thread_id", bindingThreadIds)}
+              )
+            ORDER BY created_at ASC, action_id ASC
+          `;
+          const targetsClosingThread = (row: {
+            readonly target_thread_id: string | null;
+          }): boolean =>
+            row.target_thread_id !== null && bindingThreadIds.includes(row.target_thread_id);
+          const cancelledOutboxActionIds = closingOutboxRows
+            .filter((row) => row.status === "pending" && targetsClosingThread(row))
+            .map((row) => row.action_id);
+          const unresolvedOutboxActionIds = closingOutboxRows
+            .filter((row) => row.status !== "pending" && targetsClosingThread(row))
+            .map((row) => row.action_id);
+          if (cancelledOutboxActionIds.length > 0) {
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET
+                status = 'cancelled',
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                last_error = ${`Cancelled: side chat ${input.chatId} closed; handed over to ${home.chatId}`},
+                updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId}
+                AND status = 'pending'
+                AND ${sql.in("action_id", cancelledOutboxActionIds)}
+            `;
+          }
+
           const workerRows = yield* sql<{
             readonly worker_id: string;
             readonly item_id: string;
@@ -1402,15 +1510,7 @@ const make = Effect.gen(function* () {
               AND status NOT IN ('done', 'canceled')
           `;
 
-          const waitRows = yield* sql<{ readonly wait_id: string }>`
-            SELECT wait_id
-            FROM waits
-            WHERE bot_id = ${input.botId}
-              AND chat_id = ${input.chatId}
-              AND status = 'active'
-            ORDER BY created_at ASC, wait_id ASC
-          `;
-          const migratedWaitIds = waitRows.map((row) => row.wait_id);
+          const migratedWaitIds = activeWaitRows.map((row) => row.wait_id);
           yield* sql`
             UPDATE waits
             SET chat_id = ${home.chatId}, updated_at = ${nowIso}
@@ -1418,6 +1518,26 @@ const make = Effect.gen(function* () {
               AND chat_id = ${input.chatId}
               AND status = 'active'
           `;
+
+          // An in-flight automation run keeps executing, so its delivery (and, while it is still
+          // pending, its execution) route follows the work to Home instead of a closed chat.
+          const migratedAutomationRunIds = automationRunRows.map((row) => row.run_id);
+          if (migratedAutomationRunIds.length > 0) {
+            yield* sql`
+              UPDATE bot_automation_runs
+              SET delivery_chat_id = ${home.chatId}, updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId}
+                AND delivery_chat_id = ${input.chatId}
+                AND status IN ('pending', 'dispatching', 'dispatched')
+            `;
+            yield* sql`
+              UPDATE bot_automation_runs
+              SET execution_chat_id = ${home.chatId}, updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId}
+                AND execution_chat_id = ${input.chatId}
+                AND status = 'pending'
+            `;
+          }
 
           const pendingOutboxActionIds: Array<string> = [];
           for (const itemId of migratedItemIds) {
@@ -1481,7 +1601,39 @@ const make = Effect.gen(function* () {
             migratedWorkerIds.length === 0 &&
             migratedItemIds.length === 0 &&
             migratedWaitIds.length === 0 &&
-            pendingOutboxActionIds.length === 0;
+            pendingOutboxActionIds.length === 0 &&
+            cancelledOutboxActionIds.length === 0 &&
+            unresolvedOutboxActionIds.length === 0 &&
+            migratedAutomationRunIds.length === 0;
+          // Handing over anything real means the handover happened, even when no run or wait
+          // numbers exist: a migrated item, worker, automation run or retired outbox action is
+          // work that moved. An empty side chat hands over nothing.
+          const handover = handOverClosedSideChat({
+            sideChatId: input.chatId,
+            reason,
+            home: homeTarget,
+            pendingRuns: uniqueStrings([
+              ...(input.pendingRuns ?? []),
+              ...chatRunRows.map((row) => row.run_id),
+              ...migratedAutomationRunIds,
+            ]),
+            pendingWaits: uniqueStrings([...(input.pendingWaits ?? []), ...activeOwnerWaitIds]),
+            systemWaits: uniqueStrings([
+              ...(input.pendingSystemWaits ?? []),
+              ...activeSystemWaitIds,
+            ]),
+          });
+          const resolvedHandover: ClosedSideChatHandoverResult = handover.ok
+            ? {
+                ...handover,
+                handedOver:
+                  handover.handedOver ||
+                  migratedWorkerIds.length > 0 ||
+                  migratedItemIds.length > 0 ||
+                  migratedAutomationRunIds.length > 0 ||
+                  cancelledOutboxActionIds.length > 0,
+              }
+            : handover;
           const summaryActionId = `chat-close-summary:${input.chatId}`;
           const summaryPayload = {
             kind: "side_chat_closed",
@@ -1492,8 +1644,20 @@ const make = Effect.gen(function* () {
             migratedItemIds,
             migratedWaitIds,
             pendingOutboxActionIds,
+            cancelledOutboxActionIds,
+            unresolvedOutboxActionIds,
+            migratedAutomationRunIds,
+            counts: {
+              workers: migratedWorkerIds.length,
+              items: migratedItemIds.length,
+              waits: migratedWaitIds.length,
+              pendingOutboxActions: pendingOutboxActionIds.length,
+              cancelledOutboxActions: cancelledOutboxActionIds.length,
+              unresolvedOutboxActions: unresolvedOutboxActionIds.length,
+              automationRuns: migratedAutomationRunIds.length,
+            },
             clean,
-            handedOver: handover.ok ? handover.handedOver : false,
+            handedOver: resolvedHandover.ok ? resolvedHandover.handedOver : false,
           };
           let enqueuedActionId = "";
           if (targetEnvironmentId === null) {
@@ -1522,6 +1686,7 @@ const make = Effect.gen(function* () {
           }
           return {
             chat: closedChat,
+            handover: resolvedHandover,
             migration: {
               fromChatId: input.chatId,
               toChatId: home.chatId,
@@ -1530,6 +1695,9 @@ const make = Effect.gen(function* () {
               migratedItemIds,
               migratedWaitIds,
               pendingOutboxActionIds,
+              cancelledOutboxActionIds,
+              unresolvedOutboxActionIds,
+              migratedAutomationRunIds,
               summaryActionId: enqueuedActionId,
               clean,
             } satisfies ClosedSideChatMigrationSummary,
@@ -1539,7 +1707,7 @@ const make = Effect.gen(function* () {
     );
     return {
       chat: closed.chat,
-      handover,
+      handover: closed.handover,
       migration: closed.migration,
     } satisfies CloseSideChatResult;
   });

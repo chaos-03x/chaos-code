@@ -3040,4 +3040,256 @@ describe("BotAutomationService", () => {
         ),
       ),
   );
+
+  it.effect(
+    "V5-B7: a dispatch receipt persists the native run identity on the dispatched run",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {
+            dispatch: () =>
+              Effect.succeed({
+                environmentId: "env-1",
+                threadId: "thread-1",
+                runId: "native-run-1",
+                commandId: "command-1",
+                userMessageId: "message-1",
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Receipt Bot" });
+            yield* createAutomation(service, {
+              automationId: "receipt",
+              botId: bot.botId,
+              name: "Receipt",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Go" },
+            });
+            const run = yield* service.runNow("receipt", { nowMillis: BASE });
+            assert.equal(run.status, "dispatched");
+            assert.equal(run.nativeEnvironmentId, "env-1");
+            assert.equal(run.nativeThreadId, "thread-1");
+            assert.equal(run.nativeRunId, "native-run-1");
+            assert.equal(run.nativeCommandId, "command-1");
+            assert.equal(run.nativeUserMessageId, "message-1");
+            assert.isNull(run.executionStatus);
+
+            const [listed] = yield* service.listRuns("receipt");
+            assert.equal(listed?.nativeRunId, "native-run-1");
+            assert.equal(listed?.nativeUserMessageId, "message-1");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "V5-B7: completeRun keeps quiet execution separate from delivery and preserves the wire literals",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Completion Bot" });
+            for (const automationId of ["quiet-run", "substantive-run", "undelivered-run"]) {
+              yield* createAutomation(service, {
+                automationId,
+                botId: bot.botId,
+                name: automationId,
+                timeZone: "UTC",
+                config: { wakeBot: true, prompt: "Go" },
+              });
+            }
+            yield* createAutomation(service, {
+              automationId: "noted-run",
+              botId: bot.botId,
+              name: "Noted run",
+              timeZone: "UTC",
+              config: { wakeBot: false, prompt: "Just note it" },
+            });
+
+            const quiet = yield* service.runNow("quiet-run", { nowMillis: BASE });
+            const quietCompleted = yield* service.completeRun(quiet.runId, {
+              quiet: true,
+              resultNote: "NO_REPLY",
+            });
+            assert.equal(quietCompleted.status, "completed");
+            assert.equal(quietCompleted.executionStatus, "quiet");
+            assert.equal(quietCompleted.deliveryStatus, "noted");
+            assert.equal(quietCompleted.resultNote, "NO_REPLY");
+            assert.isNotNull(quietCompleted.finishedAt);
+
+            const replay = yield* service.completeRun(quiet.runId, {
+              executionStatus: "completed",
+            });
+            assert.equal(replay.executionStatus, "quiet");
+            assert.equal(replay.deliveryStatus, "noted");
+
+            const substantive = yield* service.runNow("substantive-run", { nowMillis: BASE });
+            const substantiveCompleted = yield* service.completeRun(substantive.runId, {
+              resultNote: "Done",
+            });
+            assert.equal(substantiveCompleted.status, "completed");
+            assert.equal(substantiveCompleted.executionStatus, "completed");
+            assert.equal(substantiveCompleted.deliveryStatus, "delivered");
+            assert.equal(substantiveCompleted.resultNote, "Done");
+
+            const undelivered = yield* service.runNow("undelivered-run", { nowMillis: BASE });
+            const undeliveredCompleted = yield* service.completeRun(undelivered.runId, {
+              delivered: false,
+            });
+            assert.equal(undeliveredCompleted.executionStatus, "completed");
+            assert.equal(undeliveredCompleted.deliveryStatus, "noted");
+
+            const noted = yield* service.runNow("noted-run", { nowMillis: BASE });
+            assert.equal(noted.status, "completed");
+            assert.equal(noted.deliveryStatus, "noted");
+            assert.isNull(noted.executionStatus);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "V5-B7: failDispatchedRun settles dispatched runs, is idempotent, and never touches pending runs",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: (input) => Effect.succeed({ runId: `native-${input.run.runId}` }) },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Failure Bot" });
+            for (const automationId of ["failing", "cancelling"]) {
+              yield* createAutomation(service, {
+                automationId,
+                botId: bot.botId,
+                name: automationId,
+                timeZone: "UTC",
+                config: { wakeBot: true, prompt: "Go" },
+              });
+            }
+            yield* createAutomation(service, {
+              automationId: "pending-only",
+              botId: bot.botId,
+              name: "Pending only",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: {
+                wakeBot: true,
+                prompt: "Later",
+                dtstart: BASE - HOUR,
+                catchUpWindowMs: DAY,
+              },
+            });
+
+            const failing = yield* service.runNow("failing", { nowMillis: BASE });
+            assert.equal(failing.status, "dispatched");
+            assert.equal(failing.nativeRunId, `native-${failing.runId}`);
+            const failed = yield* service.failDispatchedRun(failing.runId, {
+              errorCode: "run_failed",
+              errorMessage: "The run ended in failure.",
+            });
+            assert.equal(failed.status, "failed");
+            assert.equal(failed.executionStatus, "failed");
+            assert.equal(failed.errorCode, "run_failed");
+            assert.equal(failed.errorMessage, "The run ended in failure.");
+            assert.equal(failed.deliveryStatus, "pending");
+            assert.equal(failed.nativeRunId, `native-${failing.runId}`);
+            assert.isNotNull(failed.finishedAt);
+
+            const again = yield* service.failDispatchedRun(failing.runId, {
+              errorCode: "other",
+              errorMessage: "Should not overwrite.",
+            });
+            assert.equal(again.status, "failed");
+            assert.equal(again.errorCode, "run_failed");
+            assert.equal(again.executionStatus, "failed");
+            const lateComplete = yield* service.completeRun(failing.runId);
+            assert.equal(lateComplete.status, "failed");
+            assert.equal(lateComplete.executionStatus, "failed");
+
+            const cancelling = yield* service.runNow("cancelling", { nowMillis: BASE });
+            const cancelled = yield* service.failDispatchedRun(cancelling.runId, {
+              errorCode: "run_cancelled",
+              errorMessage: "The run was cancelled.",
+              executionStatus: "cancelled",
+            });
+            assert.equal(cancelled.status, "cancelled");
+            assert.equal(cancelled.executionStatus, "cancelled");
+            assert.equal(cancelled.errorCode, "run_cancelled");
+            assert.isNotNull(cancelled.finishedAt);
+
+            yield* service.tick(BASE, { dispatch: false });
+            const [pending] = yield* service.listRuns("pending-only");
+            assert.equal(pending?.status, "pending");
+            const untouched = yield* service.failDispatchedRun(pending!.runId, {
+              errorCode: "run_failed",
+              errorMessage: "Should not touch pending runs.",
+            });
+            assert.equal(untouched.status, "pending");
+            assert.isNull(untouched.executionStatus);
+
+            const missing = yield* service
+              .failDispatchedRun("run-does-not-exist", {
+                errorCode: "run_failed",
+                errorMessage: "Missing.",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missing._tag, "BotNotFoundError");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "V5-B7: the hang freeze only catches runs still dispatched; settled, failed, and cancelled runs stay put",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Hang Scope Bot" });
+            for (const automationId of ["quiet-finished", "failed-finish", "still-hung"]) {
+              yield* createAutomation(service, {
+                automationId,
+                botId: bot.botId,
+                name: automationId,
+                timeZone: "UTC",
+                config: { wakeBot: true, prompt: "Go", hangTimeoutMs: 1_000 },
+              });
+            }
+            const quiet = yield* service.runNow("quiet-finished", { nowMillis: BASE });
+            yield* service.completeRun(quiet.runId, { quiet: true });
+            const failing = yield* service.runNow("failed-finish", { nowMillis: BASE });
+            yield* service.failDispatchedRun(failing.runId, {
+              errorCode: "run_failed",
+              errorMessage: "The run ended in failure.",
+            });
+            yield* service.runNow("still-hung", { nowMillis: BASE });
+
+            const frozen = yield* service.tick(BASE + 2_000);
+            assert.lengthOf(frozen, 1);
+            assert.equal(frozen[0]?.status, "frozen_unknown");
+            const runs = yield* service.listRuns();
+            const byId = new Map(runs.map((run) => [run.runId, run] as const));
+            assert.equal(byId.get(quiet.runId)?.status, "completed");
+            assert.equal(byId.get(quiet.runId)?.executionStatus, "quiet");
+            assert.equal(byId.get(failing.runId)?.status, "failed");
+            assert.equal(byId.get(failing.runId)?.executionStatus, "failed");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
 });

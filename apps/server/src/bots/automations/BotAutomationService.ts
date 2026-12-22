@@ -171,6 +171,12 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
         started_at TEXT,
         dispatched_at TEXT,
         finished_at TEXT,
+        native_environment_id TEXT,
+        native_thread_id TEXT,
+        native_run_id TEXT,
+        native_command_id TEXT,
+        native_user_message_id TEXT,
+        execution_status TEXT,
         UNIQUE (automation_id, dedupe_key)
       )
     `;
@@ -385,6 +391,12 @@ export interface BotAutomationRunRecord {
   readonly startedAt: string | null;
   readonly dispatchedAt: string | null;
   readonly finishedAt: string | null;
+  readonly nativeEnvironmentId: string | null;
+  readonly nativeThreadId: string | null;
+  readonly nativeRunId: string | null;
+  readonly nativeCommandId: string | null;
+  readonly nativeUserMessageId: string | null;
+  readonly executionStatus: BotAutomationExecutionStatus | null;
 }
 
 export interface BotAutomationSuggestionRecord {
@@ -608,6 +620,17 @@ export type LookAroundToolDecision =
   | { readonly decision: "allow" }
   | { readonly decision: "deny"; readonly reason: string };
 
+/** The native T3 run a dispatcher started; stored on the run so its terminal state is observable. */
+export interface BotAutomationDispatchReceipt {
+  readonly environmentId?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly commandId?: string | null | undefined;
+  readonly userMessageId?: string | null | undefined;
+}
+
+export type BotAutomationExecutionStatus = "completed" | "failed" | "cancelled" | "quiet";
+
 export interface BotAutomationServiceOptions {
   readonly botTimeoutMs?: number | undefined;
   readonly catchUpWindowMs?: number | undefined;
@@ -622,7 +645,7 @@ export interface BotAutomationServiceOptions {
         readonly deliveryChatId: string | null;
         readonly wakeBot: boolean;
         readonly targetDestination: "chat" | "home";
-      }) => Effect.Effect<void, BotAutomationDispatchError>)
+      }) => Effect.Effect<void | BotAutomationDispatchReceipt, BotAutomationDispatchError>)
     | undefined;
 }
 
@@ -814,6 +837,12 @@ interface RunRow {
   readonly started_at: string | null;
   readonly dispatched_at: string | null;
   readonly finished_at: string | null;
+  readonly native_environment_id: string | null;
+  readonly native_thread_id: string | null;
+  readonly native_run_id: string | null;
+  readonly native_command_id: string | null;
+  readonly native_user_message_id: string | null;
+  readonly execution_status: string | null;
 }
 
 interface AutomationRow {
@@ -915,6 +944,18 @@ const proactiveErrorMessage = (cause: Cause.Cause<unknown>): string => {
 const readConfig = (config: Readonly<Record<string, unknown>>): BotAutomationConfig =>
   config as BotAutomationConfig;
 
+const normalizeExecutionStatus = (value: string): BotAutomationExecutionStatus | null => {
+  switch (value) {
+    case "completed":
+    case "failed":
+    case "cancelled":
+    case "quiet":
+      return value;
+    default:
+      return null;
+  }
+};
+
 const rowToRun = (row: RunRow): BotAutomationRunRecord => ({
   runId: row.run_id,
   automationId: row.automation_id,
@@ -948,6 +989,15 @@ const rowToRun = (row: RunRow): BotAutomationRunRecord => ({
   startedAt: row.started_at,
   dispatchedAt: row.dispatched_at,
   finishedAt: row.finished_at,
+  nativeEnvironmentId: row.native_environment_id,
+  nativeThreadId: row.native_thread_id,
+  nativeRunId: row.native_run_id,
+  nativeCommandId: row.native_command_id,
+  nativeUserMessageId: row.native_user_message_id,
+  executionStatus:
+    row.execution_status === null || row.execution_status === undefined
+      ? null
+      : normalizeExecutionStatus(row.execution_status),
 });
 
 const rowToAutomation = (row: AutomationRow): BotRepository.AutomationRecord => ({
@@ -1200,6 +1250,11 @@ const markRunDispatched = Effect.fn("BotAutomationService.markRunDispatched")(fu
     readonly executionChatId: string;
     readonly deliveryChatId: string | null;
     readonly targetDestination: "chat" | "home";
+    readonly nativeEnvironmentId?: string | null | undefined;
+    readonly nativeThreadId?: string | null | undefined;
+    readonly nativeRunId?: string | null | undefined;
+    readonly nativeCommandId?: string | null | undefined;
+    readonly nativeUserMessageId?: string | null | undefined;
   },
   nowIso: string,
 ) {
@@ -1213,6 +1268,11 @@ const markRunDispatched = Effect.fn("BotAutomationService.markRunDispatched")(fu
       execution_chat_id = ${data.executionChatId},
       delivery_chat_id = ${data.deliveryChatId},
       target_destination = ${data.targetDestination},
+      native_environment_id = COALESCE(${data.nativeEnvironmentId ?? null}, native_environment_id),
+      native_thread_id = COALESCE(${data.nativeThreadId ?? null}, native_thread_id),
+      native_run_id = COALESCE(${data.nativeRunId ?? null}, native_run_id),
+      native_command_id = COALESCE(${data.nativeCommandId ?? null}, native_command_id),
+      native_user_message_id = COALESCE(${data.nativeUserMessageId ?? null}, native_user_message_id),
       dispatched_at = ${nowIso},
       updated_at = ${nowIso},
       error_code = NULL,
@@ -2136,8 +2196,18 @@ export class BotAutomationService extends Context.Service<
     readonly completeRun: (
       runId: string,
       input?: {
-        readonly resultNote?: string | undefined;
+        readonly resultNote?: string | null | undefined;
         readonly delivered?: boolean | undefined;
+        readonly quiet?: boolean | undefined;
+        readonly executionStatus?: "completed" | "quiet" | undefined;
+      },
+    ) => Effect.Effect<BotAutomationRunRecord, BotAutomationServiceError>;
+    readonly failDispatchedRun: (
+      runId: string,
+      input: {
+        readonly errorCode: string;
+        readonly errorMessage: string;
+        readonly executionStatus?: "failed" | "cancelled" | undefined;
       },
     ) => Effect.Effect<BotAutomationRunRecord, BotAutomationServiceError>;
     readonly cancelRun: (
@@ -2657,6 +2727,7 @@ export const layerWithOptions = (
           }
           return failed ?? run;
         }
+        let dispatchReceipt: BotAutomationDispatchReceipt | undefined;
         if (wakeBot && dispatch !== undefined) {
           const beforeDispatch = yield* recheckDispatchEligibility(run.epoch, nowIso);
           if (!beforeDispatch.ok) {
@@ -2712,6 +2783,12 @@ export const layerWithOptions = (
             }
             return failed ?? run;
           }
+          if (!Option.isNone(hookAttempt) && Exit.isSuccess(hookAttempt.value)) {
+            const hookValue = hookAttempt.value.value;
+            if (typeof hookValue === "object" && hookValue !== null) {
+              dispatchReceipt = hookValue;
+            }
+          }
         }
         if (wakeBot) {
           const dispatched = yield* withSql(
@@ -2723,6 +2800,11 @@ export const layerWithOptions = (
                   executionChatId: routed.chatId,
                   deliveryChatId,
                   targetDestination: routed.destination,
+                  nativeEnvironmentId: dispatchReceipt?.environmentId ?? null,
+                  nativeThreadId: dispatchReceipt?.threadId ?? null,
+                  nativeRunId: dispatchReceipt?.runId ?? null,
+                  nativeCommandId: dispatchReceipt?.commandId ?? null,
+                  nativeUserMessageId: dispatchReceipt?.userMessageId ?? null,
                 },
                 nowIso,
               ),
@@ -4505,8 +4587,10 @@ export const layerWithOptions = (
         function* (
           runId: string,
           input?: {
-            readonly resultNote?: string | undefined;
+            readonly resultNote?: string | null | undefined;
             readonly delivered?: boolean | undefined;
+            readonly quiet?: boolean | undefined;
+            readonly executionStatus?: "completed" | "quiet" | undefined;
           },
         ) {
           const nowIso = isoFromMillis(yield* nowMillisEffect);
@@ -4528,11 +4612,21 @@ export const layerWithOptions = (
               if (run.status !== "dispatched" && run.status !== "dispatching") {
                 return run;
               }
+              const quiet = input?.quiet === true;
+              const executionStatus = quiet ? "quiet" : (input?.executionStatus ?? "completed");
+              const deliveryStatus = quiet
+                ? "noted"
+                : input?.delivered === false
+                  ? "noted"
+                  : run.wakeBot
+                    ? "delivered"
+                    : "noted";
               const updated = yield* sql<RunRow>`
                 UPDATE bot_automation_runs
                 SET
                   status = 'completed',
-                  delivery_status = ${input?.delivered === false ? "noted" : run.wakeBot ? "delivered" : "noted"},
+                  delivery_status = ${deliveryStatus},
+                  execution_status = ${executionStatus},
                   result_note = COALESCE(${input?.resultNote ?? null}, result_note),
                   finished_at = ${nowIso},
                   updated_at = ${nowIso}
@@ -4544,6 +4638,51 @@ export const layerWithOptions = (
           );
         },
       );
+
+      const failDispatchedRun: BotAutomationService["Service"]["failDispatchedRun"] =
+        Effect.fnUntraced(function* (
+          runId: string,
+          input: {
+            readonly errorCode: string;
+            readonly errorMessage: string;
+            readonly executionStatus?: "failed" | "cancelled" | undefined;
+          },
+        ) {
+          const nowIso = isoFromMillis(yield* nowMillisEffect);
+          return yield* withSql(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* getRunRow(sql, runId);
+              const current = rows[0];
+              if (current === undefined) {
+                return yield* new BotRepository.BotNotFoundError({
+                  entity: "automation",
+                  id: runId,
+                });
+              }
+              const run = rowToRun(current);
+              if (run.status !== "dispatched" && run.status !== "dispatching") {
+                return run;
+              }
+              const cancelled = input.executionStatus === "cancelled";
+              const nextStatus = cancelled ? "cancelled" : "failed";
+              const executionStatus = cancelled ? "cancelled" : "failed";
+              const updated = yield* sql<RunRow>`
+                UPDATE bot_automation_runs
+                SET
+                  status = ${nextStatus},
+                  execution_status = ${executionStatus},
+                  error_code = ${input.errorCode},
+                  error_message = ${input.errorMessage},
+                  finished_at = COALESCE(finished_at, ${nowIso}),
+                  updated_at = ${nowIso}
+                WHERE run_id = ${runId} AND status IN ('dispatched', 'dispatching')
+                RETURNING *
+              `;
+              return updated[0] === undefined ? run : rowToRun(updated[0]);
+            }),
+          );
+        });
 
       const cancelRun: BotAutomationService["Service"]["cancelRun"] = Effect.fnUntraced(function* (
         runId: string,
@@ -5513,6 +5652,7 @@ export const layerWithOptions = (
         resumeAutomation,
         runNow,
         completeRun,
+        failDispatchedRun,
         cancelRun,
         listRuns,
         recordExternalEvent,

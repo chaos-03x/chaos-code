@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- loopback HTTP and SQLite fixtures verify the real connector transport and bot database.
+import * as NodeHttp from "node:http";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -44,6 +46,7 @@ import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -72,6 +75,7 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
 import * as Ws from "../../ws.ts";
 import * as BotService from "./BotService.ts";
+import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as McpSessionRegistryTestkit from "../../mcp/McpSessionRegistry.testkit.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
@@ -101,6 +105,11 @@ const decodeWire = (method: string, value: unknown): void => {
   if (decode === undefined) throw new Error(`${method} is not in BotWsRpcGroup`);
   decode(value);
 };
+
+const layerTestScheduler = Layer.succeed(
+  Scheduler.Scheduler,
+  Scheduler.Scheduler.of({ register: () => Effect.void }),
+);
 
 const withRuntime = <A, E>(
   use: (
@@ -541,7 +550,7 @@ const withAutomationRuntime = <A, E>(
     );
     const layer = BotAutomationService.layerWithOptions({
       dispatch: () => Effect.void,
-    }).pipe(Layer.provideMerge(Scheduler.layer), Layer.provideMerge(runtime));
+    }).pipe(Layer.provide(layerTestScheduler), Layer.provideMerge(runtime));
     return yield* use(stateDir).pipe(
       Effect.provide(layer),
       Effect.ensuring(
@@ -1393,40 +1402,59 @@ const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
   skills: [],
 });
 
-const layerNativeConversation = Layer.mergeAll(
-  ProviderRegistryMock.layer([nativeConversationProvider]),
-  Layer.succeed(
-    ThreadLaunchService.ThreadLaunchService,
-    ThreadLaunchService.ThreadLaunchService.of({
-      launch: () =>
-        Effect.succeed({
-          threadId: ThreadId.make("thread:bot-ws-native"),
-          projection: {} as never,
-          resumed: false,
-        }),
-      checkWorktreeBase: () => Effect.void,
-      isNonGitProject: () => Effect.succeed(false),
-      childWorktreeRepositories: () => Effect.undefined,
-      resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
-      retryPreparation: () => Effect.die("unused in the bot WS harness"),
-      prepareRun: () => Effect.void,
-    }),
-  ),
-  Layer.succeed(
-    ManagedProjectFolders.ManagedProjectFolders,
-    ManagedProjectFolders.ManagedProjectFolders.of({
-      scratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
-      settledScratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
-      ensureScratchProject: Effect.succeed({
-        projectId: ProjectId.make("project:bot-ws-native"),
+const makeLayerNativeConversation = () => {
+  const launchedByCommand = new Map<string, ThreadId>();
+  let launchCount = 0;
+  return Layer.mergeAll(
+    ProviderRegistryMock.layer([nativeConversationProvider]),
+    Layer.succeed(
+      ThreadLaunchService.ThreadLaunchService,
+      ThreadLaunchService.ThreadLaunchService.of({
+        launch: (input) => {
+          const key = String(input.commandId);
+          const existing = launchedByCommand.get(key);
+          if (existing !== undefined) {
+            return Effect.succeed({
+              threadId: existing,
+              projection: {} as never,
+              resumed: false,
+            });
+          }
+          launchCount += 1;
+          const threadId = ThreadId.make(
+            launchCount === 1 ? "thread:bot-ws-native" : `thread:bot-ws-native-${launchCount}`,
+          );
+          launchedByCommand.set(key, threadId);
+          return Effect.succeed({
+            threadId,
+            projection: {} as never,
+            resumed: false,
+          });
+        },
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die("unused in the bot WS harness"),
+        prepareRun: () => Effect.void,
       }),
-      isScratchProject: () => Effect.succeed(true),
-      folderForThread: () => Effect.succeedNone,
-      namedProjectsRoot: "/tmp/bot-ws-projects",
-      createNamedProject: () => Effect.die("unused in the bot WS harness"),
-    }),
-  ),
-);
+    ),
+    Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-ws-native"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-ws-projects",
+        createNamedProject: () => Effect.die("unused in the bot WS harness"),
+      }),
+    ),
+  );
+};
 
 const expectFailureTag = (exit: Exit.Exit<unknown, unknown>, tag: string, field?: string): void => {
   assert.isTrue(Exit.isFailure(exit));
@@ -1575,17 +1603,20 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
     Layer.orDie,
   );
+  const nativeConversationLayer = makeLayerNativeConversation();
   const automationLayer =
     options.wiredAutomation === false
       ? BotAutomationService.layerWithOptions().pipe(
-          Layer.provideMerge(Scheduler.layer),
+          Layer.provide(layerTestScheduler),
           Layer.provideMerge(runtimeLayer),
+          Layer.provideMerge(nativeConversationLayer),
         )
       : BotRuntimeLayer.layerServerIntegrations.pipe(
-          Layer.provide(Scheduler.layer),
+          Layer.provide(layerTestScheduler),
           Layer.provideMerge(serverEnvironmentLayer),
           Layer.provideMerge(threadManagementLayer),
           Layer.provideMerge(runtimeLayer),
+          Layer.provideMerge(nativeConversationLayer),
         );
   return Layer.mergeAll(
     automationLayer,
@@ -1599,7 +1630,6 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     NodeCrypto.layerSecureRandom,
     ThreadCommandExecutor.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
-    ...(options.nativeConversation === true ? [layerNativeConversation] : []),
   );
 };
 
@@ -3189,7 +3219,7 @@ it.effect("bots.chats.ensureReady relaunches a failed side chat onto a ready thr
         decodeWire(WS_METHODS.botChatsEnsureReady, relaunched);
         assert.equal(relaunched.chat.status, "open");
         assert.equal(relaunched.chat.locationState, "ready");
-        assert.equal(String(relaunched.chat.threadId), "thread:bot-ws-native");
+        assert.equal(String(relaunched.chat.threadId), "thread:bot-ws-native-2");
         const rows = yield* database.transaction(
           Effect.flatMap(
             SqlClient.SqlClient,
@@ -3209,14 +3239,14 @@ it.effect("bots.chats.ensureReady relaunches a failed side chat onto a ready thr
         );
         assert.equal(rows[0]?.status, "ready");
         assert.equal(rows[0]?.is_current, 1);
-        assert.equal(rows[0]?.thread_id, "thread:bot-ws-native");
+        assert.equal(rows[0]?.thread_id, "thread:bot-ws-native-2");
 
         // A second call reads the ready binding instead of launching another thread.
         const again = yield* client[WS_METHODS.botChatsEnsureReady]({
           botId,
           chatId: side.chatId,
         });
-        assert.equal(String(again.chat.threadId), "thread:bot-ws-native");
+        assert.equal(String(again.chat.threadId), "thread:bot-ws-native-2");
         assert.equal(again.chat.generation, relaunched.chat.generation);
 
         const missing = yield* Effect.exit(
@@ -4044,29 +4074,25 @@ it.effect(
 );
 
 it.effect(
-  "stage 4 adversarial P0-2: the real tick reconciles a dispatched group turn into the room",
+  "stage 4 adversarial P0-2: group turns dispatch on their own group-room thread and reconcile into the room",
   () => {
-    const threadId = "thread:group-reconcile-home";
+    const homeThreadId = "thread:group-reconcile-home";
     const projections: Record<
       string,
       { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
-    > = {
-      [threadId]: {
-        runs: [{ id: "run:bots-ws-test", status: "running" }],
-        messages: [],
-      },
-    };
+    > = {};
     return withBotWsClient(
       stage2Scopes,
-      ({ client }) =>
+      ({ client, sendCalls }) =>
         Effect.gen(function* () {
           const created = yield* client[WS_METHODS.botCreate]({ name: "Group Reconcile Bot" });
           const botId = created.bot.botId;
           yield* seedConversationBinding({
             botId,
             chatId: created.homeChat.chatId,
-            threadId,
+            threadId: homeThreadId,
           });
+          const repository = yield* BotRepository.BotRepository;
           const groups = yield* BotGroupService.BotGroupService;
           const group = yield* groups.createGroup({
             name: "Reconcile Room",
@@ -4081,10 +4107,37 @@ it.effect(
 
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const dispatched = (yield* groups.getTurnState(group.id)).turns[0];
+          const groupThreadId = dispatched?.dispatchedThreadId ?? "";
           assert.equal(dispatched?.status, "dispatched");
-          assert.equal(dispatched?.dispatchedThreadId, threadId);
+          assert.notEqual(groupThreadId, homeThreadId);
+          assert.isTrue(groupThreadId.length > 0);
           assert.equal(dispatched?.dispatchedRunId, "run:bots-ws-test");
           assert.equal(dispatched?.dispatchedEnvironmentId, String(environmentId));
+          const groupChat = (yield* repository.listChats(botId)).find(
+            (chat) => chat.kind === "group",
+          );
+          assert.isDefined(groupChat);
+          assert.equal(groupChat?.metadata.groupId, group.id);
+          const groupSend = sendCalls.find((call) => call["threadId"] === groupThreadId);
+          assert.isDefined(groupSend);
+          assert.equal(groupSend?.["commandId"], `bot-group-turn:${dispatched?.turnId ?? ""}`);
+          assert.isUndefined(
+            sendCalls.find((call) => call["threadId"] === homeThreadId),
+            "a group turn must not dispatch into the private Home thread",
+          );
+          assert.deepEqual(yield* botThreadControlRows(groupThreadId), []);
+
+          const promptMessageId = `bot-group-turn-message:${dispatched?.turnId ?? ""}`;
+          projections[groupThreadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "running",
+                userMessageId: promptMessageId,
+              },
+            ],
+            messages: [],
+          };
 
           // The run is still working: the turn stays dispatched and the room gets no reply.
           const pending = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
@@ -4094,8 +4147,7 @@ it.effect(
 
           // The run's own answer is the room reply, and the turn settles on it. A private run
           // that finishes after it in the same projection must never leak into the group room.
-          const promptMessageId = `bot-group-turn-message:${dispatched?.turnId ?? ""}`;
-          projections[threadId] = {
+          projections[groupThreadId] = {
             runs: [
               {
                 id: "run:other",
@@ -4159,7 +4211,7 @@ it.effect(
             clientRequestId: "group-reconcile-2",
           });
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
-          projections[threadId] = { runs: [], messages: [] };
+          projections[groupThreadId] = { runs: [], messages: [] };
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const afterGone = yield* groups.getTurnState(group.id);
           assert.equal(afterGone.turns[1]?.status, "failed");
@@ -4176,7 +4228,7 @@ it.effect(
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const third = (yield* groups.getTurnState(group.id)).turns[2];
           const thirdPrompt = `bot-group-turn-message:${third?.turnId ?? ""}`;
-          projections[threadId] = {
+          projections[groupThreadId] = {
             runs: [
               { id: "run:other", status: "completed", userMessageId: "message:private-question" },
               { id: "run:bots-ws-test", status: "completed", userMessageId: thirdPrompt },
@@ -4214,7 +4266,7 @@ it.effect(
 );
 
 it.effect(
-  "stage 4 adversarial P0-3: a group turn never binds a thread its bot does not control",
+  "stage 4 adversarial P0-3: group turns use their own group chat thread and never touch a user-owned Home thread",
   () =>
     withBotWsClient(
       stage2Scopes,
@@ -4222,16 +4274,17 @@ it.effect(
         Effect.gen(function* () {
           const created = yield* client[WS_METHODS.botCreate]({ name: "No Hijack Bot" });
           const botId = created.bot.botId;
-          const threadId = "thread:group-user-owned";
-          // An older generation still points the Home chat at this thread, but it owns no live
-          // conversation role and no bot control, so it is the user's thread.
+          const homeThreadId = "thread:group-user-owned";
+          // An older generation points the Home chat at this user-owned thread: a group turn
+          // must not bind or send there, and instead gets its isolated group-room thread.
           yield* seedChatBinding({
             botId,
             chatId: created.homeChat.chatId,
-            threadId,
+            threadId: homeThreadId,
             status: "superseded",
             isCurrent: false,
           });
+          const repository = yield* BotRepository.BotRepository;
           const groups = yield* BotGroupService.BotGroupService;
           const group = yield* groups.createGroup({ name: "No Hijack Room", members: [{ botId }] });
           yield* groups.sendMessage({
@@ -4241,15 +4294,23 @@ it.effect(
             clientRequestId: "group-nohijack-1",
           });
           const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
-          assert.equal(tick.groupTurns.dispatched, 0);
+          assert.equal(tick.groupTurns.dispatched, 1);
           const state = yield* groups.getTurnState(group.id);
-          assert.equal(state.turns[0]?.status, "failed");
-          assert.lengthOf(state.activeTurns, 0);
-          assert.deepEqual(yield* botThreadControlRows(threadId), []);
-          assert.isUndefined(
-            sendCalls.find((call) => call["threadId"] === threadId),
-            "a group turn must not send into a thread it does not control",
+          assert.equal(state.turns[0]?.status, "dispatched");
+          const groupThreadId = state.turns[0]?.dispatchedThreadId ?? "";
+          assert.isTrue(groupThreadId.length > 0);
+          assert.notEqual(groupThreadId, homeThreadId);
+          const groupChat = (yield* repository.listChats(botId)).find(
+            (chat) => chat.kind === "group",
           );
+          assert.equal(groupChat?.metadata.groupId, group.id);
+          assert.deepEqual(yield* botThreadControlRows(homeThreadId), []);
+          assert.deepEqual(yield* botThreadControlRows(groupThreadId), []);
+          assert.isUndefined(
+            sendCalls.find((call) => call["threadId"] === homeThreadId),
+            "a group turn must not send into a user-owned thread",
+          );
+          assert.isDefined(sendCalls.find((call) => call["threadId"] === groupThreadId));
         }),
       { wiredAutomation: true },
     ),
@@ -4632,4 +4693,896 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
       }),
     { nativeConversation: true },
   ),
+);
+
+const readConnectorDispatchStatus = (platform: string, accountId: string, eventId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly dispatch_status: string | null }>`
+            SELECT dispatch_status
+            FROM bot_connector_inbound_events
+            WHERE platform = ${platform}
+              AND account_id = ${accountId}
+              AND event_id = ${eventId}
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0]?.dispatch_status ?? null;
+  });
+
+interface RecordedLoopbackRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly body: unknown;
+}
+
+const withLoopbackTelegramServer = <A, E>(
+  botToken: string,
+  updates: ReadonlyArray<unknown>,
+  use: (mock: {
+    readonly baseUrl: string;
+    readonly requests: ReadonlyArray<RecordedLoopbackRequest>;
+    readonly sends: () => ReadonlyArray<RecordedLoopbackRequest>;
+  }) => Effect.Effect<A, E>,
+): Effect.Effect<A, E> =>
+  Effect.gen(function* () {
+    const requests: Array<RecordedLoopbackRequest> = [];
+    const server = yield* Effect.promise(
+      () =>
+        new Promise<NodeHttp.Server>((resolve) => {
+          const created = NodeHttp.createServer((request, response) => {
+            let raw = "";
+            request.on("data", (chunk) => {
+              raw += chunk;
+            });
+            request.on("end", () => {
+              let body: unknown;
+              if (raw.length > 0) {
+                try {
+                  body = JSON.parse(raw) as unknown;
+                } catch {
+                  body = raw;
+                }
+              }
+              const path = request.url ?? "/";
+              requests.push({ method: request.method ?? "GET", path, body });
+              response.setHeader("content-type", "application/json");
+              if (path === `/bot${botToken}/getUpdates`) {
+                response.writeHead(200);
+                response.end(JSON.stringify({ ok: true, result: updates }));
+                return;
+              }
+              if (path === `/bot${botToken}/sendMessage`) {
+                response.writeHead(200);
+                response.end(
+                  JSON.stringify({ ok: true, result: { message_id: 9100, date: 1767225600 } }),
+                );
+                return;
+              }
+              response.writeHead(404);
+              response.end(JSON.stringify({ ok: false, description: "unexpected mock path" }));
+            });
+          });
+          created.listen(0, "127.0.0.1", () => resolve(created));
+        }),
+    );
+    const address = server.address() as { readonly port: number };
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    return yield* use({
+      baseUrl,
+      requests,
+      sends: () => requests.filter((request) => request.path === `/bot${botToken}/sendMessage`),
+    }).pipe(
+      Effect.ensuring(
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              server.closeAllConnections();
+              server.close(() => resolve());
+            }),
+        ).pipe(Effect.ignore),
+      ),
+    );
+  });
+
+const makeConnectorDispatcher = (input: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly database: BotDatabase.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly conversation: BotConversationRuntime.BotConversationService["Service"];
+  readonly turnContext: BotTurnContextService.BotTurnContextService["Service"];
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+}) =>
+  BotRuntimeLayer.makeBotConnectorInboundDispatcher({
+    environmentId: input.currentEnvironmentId,
+    database: input.database,
+    repository: input.repository,
+    conversation: input.conversation,
+    turnContext: input.turnContext,
+    threadManagement: input.threadManagement,
+    threadControl: input.threadControl,
+    runOutcomes: input.runOutcomes,
+  });
+
+it.effect(
+  "R2 B7: automation outcomes complete, note quiet runs, and fail native runs without freezing",
+  () => {
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Automation Outcome Bot" });
+          const botId = created.bot.botId;
+          const threadId = "thread:r2-automation-home";
+          yield* seedConversationBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId,
+          });
+          // Registers this machine as the bot's local coordinator before dispatching.
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const automations = yield* BotAutomationService.BotAutomationService;
+          const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+          yield* automations.saveAutomation({
+            automationId: "r2-auto",
+            botId,
+            name: "R2 Auto",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { prompt: "R2 prompt", wakeBot: true },
+          });
+          const run = yield* automations.runNow("r2-auto");
+          assert.equal(run.status, "dispatched");
+          assert.equal(run.nativeEnvironmentId, String(environmentId));
+          assert.equal(run.nativeThreadId, threadId);
+          assert.equal(run.nativeRunId, "run:bots-ws-test");
+          assert.equal(run.nativeCommandId, `bot-automation:${run.runId}`);
+          assert.equal(run.nativeUserMessageId, `bot-automation-message:${run.runId}`);
+          const pending = yield* runOutcomes.getByCommand(
+            `bot-automation:${run.runId}`,
+            "automation",
+          );
+          assert.equal(pending?.status, "pending");
+          assert.equal(pending?.runId, "run:bots-ws-test");
+
+          const messageId = `bot-automation-message:${run.runId}`;
+          projections[threadId] = {
+            runs: [{ id: "run:bots-ws-test", status: "completed", userMessageId: messageId }],
+            messages: [
+              {
+                id: messageId,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "R2 prompt",
+                streaming: false,
+              },
+              {
+                id: "message:r2-automation-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "Automation finished",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const completed = (yield* automations.listRuns("r2-auto")).find(
+            (candidate) => candidate.runId === run.runId,
+          );
+          assert.equal(completed?.status, "completed");
+          assert.equal(completed?.executionStatus, "completed");
+          assert.equal(completed?.deliveryStatus, "delivered");
+          assert.equal(completed?.resultNote, "Automation finished");
+          // The hang-timeout sweep must never turn an already completed native run unknown.
+          yield* automations.tick(Date.parse(run.createdAt) + 11 * 60 * 1000);
+          const settled = (yield* automations.listRuns("r2-auto")).find(
+            (candidate) => candidate.runId === run.runId,
+          );
+          assert.equal(settled?.status, "completed");
+          assert.equal(settled?.executionStatus, "completed");
+          assert.equal(settled?.deliveryStatus, "delivered");
+
+          // Quiet NO_REPLY is delivered as noted/quiet, never frozen or marked delivered.
+          yield* automations.saveAutomation({
+            automationId: "r2-auto-quiet",
+            botId,
+            name: "R2 Auto Quiet",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { prompt: "Check quietly", wakeBot: true },
+          });
+          const quietRun = yield* automations.runNow("r2-auto-quiet");
+          assert.equal(quietRun.status, "dispatched");
+          const quietMessageId = `bot-automation-message:${quietRun.runId}`;
+          projections[threadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "completed",
+                userMessageId: quietMessageId,
+              },
+            ],
+            messages: [
+              {
+                id: quietMessageId,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "Check quietly",
+                streaming: false,
+              },
+              {
+                id: "message:r2-automation-quiet",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "NO_REPLY",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const quiet = (yield* automations.listRuns("r2-auto-quiet")).find(
+            (candidate) => candidate.runId === quietRun.runId,
+          );
+          assert.equal(quiet?.status, "completed");
+          assert.equal(quiet?.executionStatus, "quiet");
+          assert.equal(quiet?.deliveryStatus, "noted");
+          assert.equal(quiet?.resultNote, "NO_REPLY (quiet)");
+
+          // A failed native run fails its automation run instead of waiting for the sweep.
+          yield* automations.saveAutomation({
+            automationId: "r2-auto-fail",
+            botId,
+            name: "R2 Auto Fail",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { prompt: "Fail this run", wakeBot: true },
+          });
+          const failedRun = yield* automations.runNow("r2-auto-fail");
+          assert.equal(failedRun.status, "dispatched");
+          const failedMessageId = `bot-automation-message:${failedRun.runId}`;
+          projections[threadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "failed",
+                userMessageId: failedMessageId,
+              },
+            ],
+            messages: [
+              {
+                id: failedMessageId,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "Fail this run",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const failed = (yield* automations.listRuns("r2-auto-fail")).find(
+            (candidate) => candidate.runId === failedRun.runId,
+          );
+          assert.equal(failed?.status, "failed");
+          assert.equal(failed?.executionStatus, "failed");
+          assert.equal(failed?.errorCode, "run_failed");
+          assert.equal(failed?.errorMessage, "Native automation run failed");
+        }),
+      { wiredAutomation: true, nativeProjections: projections },
+    );
+  },
+);
+
+it.effect(
+  "R2 A1: interleaved groups, private Home, quiet turns and cancellations stay isolated",
+  () => {
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Isolation Bot" });
+          const botId = created.bot.botId;
+          const homeThreadId = String(created.homeChat.threadId);
+          assert.isTrue(homeThreadId.length > 0);
+          const repository = yield* BotRepository.BotRepository;
+          const groups = yield* BotGroupService.BotGroupService;
+          const groupA = yield* groups.createGroup({ name: "Group A", members: [{ botId }] });
+          const groupB = yield* groups.createGroup({ name: "Group B", members: [{ botId }] });
+          yield* groups.sendMessage({
+            groupId: groupA.id,
+            senderKind: "user",
+            text: `@${botId} alpha`,
+            clientRequestId: "r2-a1-alpha",
+          });
+          yield* groups.sendMessage({
+            groupId: groupB.id,
+            senderKind: "user",
+            text: `@${botId} beta`,
+            clientRequestId: "r2-a1-beta",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const turnA = (yield* groups.getTurnState(groupA.id)).turns[0];
+          const turnB = (yield* groups.getTurnState(groupB.id)).turns[0];
+          const threadA = turnA?.dispatchedThreadId ?? "";
+          const threadB = turnB?.dispatchedThreadId ?? "";
+          assert.equal(turnA?.status, "dispatched");
+          assert.equal(turnB?.status, "dispatched");
+          assert.isTrue(threadA.length > 0);
+          assert.isTrue(threadB.length > 0);
+          assert.notEqual(threadA, homeThreadId);
+          assert.notEqual(threadB, homeThreadId);
+          assert.notEqual(threadA, threadB);
+          const groupChats = (yield* repository.listChats(botId)).filter(
+            (chat) => chat.kind === "group",
+          );
+          assert.lengthOf(groupChats, 2);
+          assert.equal(new Set([homeThreadId, threadA, threadB]).size, 3);
+
+          // A concurrent private Home run carries a secret that must never enter a group room.
+          const conversation = yield* BotConversationRuntime.BotConversationService;
+          const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+          const threadControl = yield* ThreadControlStore.ThreadControlStore;
+          yield* BotRuntimeLayer.sendBotThreadTurn(
+            { threadManagement, threadControl, conversation },
+            {
+              environmentId,
+              botId,
+              threadId: homeThreadId,
+              text: "private question",
+              commandId: "r2-private-home-turn",
+              messageId: "r2-private-home-message",
+              mode: "auto",
+              createdBy: "agent",
+              allowInitialBind: false,
+            },
+          );
+          projections[homeThreadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "completed",
+                userMessageId: "r2-private-home-message",
+              },
+            ],
+            messages: [
+              {
+                id: "r2-private-home-message",
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "private question",
+                streaming: false,
+              },
+              {
+                id: "r2-private-home-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "PRIVATE HOME SECRET",
+                streaming: false,
+              },
+            ],
+          };
+          const promptA = `bot-group-turn-message:${turnA?.turnId ?? ""}`;
+          const promptB = `bot-group-turn-message:${turnB?.turnId ?? ""}`;
+          projections[threadA] = {
+            runs: [
+              { id: "run:bots-ws-test", status: "completed", userMessageId: promptA },
+              {
+                id: "run:other-private",
+                status: "completed",
+                userMessageId: "r2-private-home-message",
+              },
+            ],
+            messages: [
+              { id: promptA, role: "user", runId: "run:bots-ws-test", text: "", streaming: false },
+              {
+                id: "r2-a-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "Alpha reply",
+                streaming: false,
+              },
+              {
+                id: "r2-a-private-leak",
+                role: "assistant",
+                runId: "run:other-private",
+                text: "PRIVATE HOME SECRET",
+                streaming: false,
+              },
+            ],
+          };
+          projections[threadB] = {
+            runs: [
+              { id: "run:other-group", status: "completed", userMessageId: promptA },
+              { id: "run:bots-ws-test", status: "completed", userMessageId: promptB },
+            ],
+            messages: [
+              { id: promptB, role: "user", runId: "run:bots-ws-test", text: "", streaming: false },
+              {
+                id: "r2-b-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "Beta reply",
+                streaming: false,
+              },
+              {
+                id: "r2-b-alpha-leak",
+                role: "assistant",
+                runId: "run:other-group",
+                text: "Alpha reply",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const messagesA = yield* groups.listMessages(groupA.id);
+          const messagesB = yield* groups.listMessages(groupB.id);
+          assert.deepEqual(
+            messagesA.map((message) => message.text),
+            [`@${botId} alpha`, "Alpha reply"],
+          );
+          assert.deepEqual(
+            messagesB.map((message) => message.text),
+            [`@${botId} beta`, "Beta reply"],
+          );
+          assert.isFalse(
+            messagesA.some(
+              (message) => message.text.includes("Beta") || message.text.includes("PRIVATE"),
+            ),
+          );
+          assert.isFalse(
+            messagesB.some(
+              (message) => message.text.includes("Alpha") || message.text.includes("PRIVATE"),
+            ),
+          );
+          assert.equal((yield* groups.getTurnState(groupA.id)).turns[0]?.status, "completed");
+          assert.equal((yield* groups.getTurnState(groupB.id)).turns[0]?.status, "completed");
+
+          // NO_REPLY and tool-only empty output both settle quiet without posting a bot message.
+          yield* groups.sendMessage({
+            groupId: groupA.id,
+            senderKind: "user",
+            text: `@${botId} quiet`,
+            clientRequestId: "r2-a1-quiet-a",
+          });
+          yield* groups.sendMessage({
+            groupId: groupB.id,
+            senderKind: "user",
+            text: `@${botId} tools`,
+            clientRequestId: "r2-a1-quiet-b",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const quietTurnA = (yield* groups.getTurnState(groupA.id)).turns[1];
+          const quietTurnB = (yield* groups.getTurnState(groupB.id)).turns[1];
+          const quietPromptA = `bot-group-turn-message:${quietTurnA?.turnId ?? ""}`;
+          const quietPromptB = `bot-group-turn-message:${quietTurnB?.turnId ?? ""}`;
+          projections[threadA] = {
+            runs: [{ id: "run:bots-ws-test", status: "completed", userMessageId: quietPromptA }],
+            messages: [
+              {
+                id: quietPromptA,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "r2-a-quiet",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "NO_REPLY",
+                streaming: false,
+              },
+            ],
+          };
+          projections[threadB] = {
+            runs: [{ id: "run:bots-ws-test", status: "completed", userMessageId: quietPromptB }],
+            messages: [
+              {
+                id: quietPromptB,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "r2-b-tool-only",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const afterQuietA = yield* groups.listMessages(groupA.id);
+          const afterQuietB = yield* groups.listMessages(groupB.id);
+          assert.lengthOf(afterQuietA, 3);
+          assert.lengthOf(afterQuietB, 3);
+          assert.equal(afterQuietA.at(-1)?.senderKind, "user");
+          assert.equal(afterQuietB.at(-1)?.senderKind, "user");
+          assert.equal((yield* groups.getTurnState(groupA.id)).turns[1]?.status, "completed");
+          assert.equal((yield* groups.getTurnState(groupB.id)).turns[1]?.status, "completed");
+
+          // A cancelled run fails its turn with no reply; a late result for an already settled
+          // quiet turn never posts after the fact.
+          yield* groups.sendMessage({
+            groupId: groupA.id,
+            senderKind: "user",
+            text: `@${botId} cancel me`,
+            clientRequestId: "r2-a1-cancel",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const cancelledTurn = (yield* groups.getTurnState(groupA.id)).turns[2];
+          const cancelledPrompt = `bot-group-turn-message:${cancelledTurn?.turnId ?? ""}`;
+          projections[threadA] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "cancelled",
+                userMessageId: cancelledPrompt,
+              },
+            ],
+            messages: [
+              {
+                id: cancelledPrompt,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+            ],
+          };
+          projections[threadB] = {
+            runs: [{ id: "run:bots-ws-test", status: "completed", userMessageId: quietPromptB }],
+            messages: [
+              {
+                id: quietPromptB,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "r2-b-late",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "LATE RESULT AFTER QUIET",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal((yield* groups.getTurnState(groupA.id)).turns[2]?.status, "failed");
+          assert.lengthOf(yield* groups.listMessages(groupA.id), 4);
+          assert.lengthOf(yield* groups.listMessages(groupB.id), 3);
+          assert.isFalse(
+            (yield* groups.listMessages(groupB.id)).some((message) =>
+              message.text.includes("LATE RESULT"),
+            ),
+          );
+        }),
+      { wiredAutomation: true, nativeProjections: projections },
+    );
+  },
+);
+
+it.effect(
+  "R2 C2: connector inbound event delivers its async reply after the native projection settles",
+  () => {
+    const botToken = "tg-r2-async-token";
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    const update = {
+      update_id: 1001,
+      message: {
+        message_id: 101,
+        date: 1767225600,
+        chat: { id: 500, type: "private" },
+        from: { id: 777, is_bot: false, first_name: "Maya", username: "maya" },
+        text: "hello async connector",
+      },
+    };
+    return withLoopbackTelegramServer(botToken, [update], (mock) =>
+      withBotWsClient(
+        stage2Scopes,
+        ({ client, sendCalls }) =>
+          Effect.gen(function* () {
+            const created = yield* client[WS_METHODS.botCreate]({ name: "Connector Async Bot" });
+            const botId = created.bot.botId;
+            const threadId = String(created.homeChat.threadId);
+            assert.isTrue(threadId.length > 0);
+            const environment = yield* ServerEnvironment.ServerEnvironment;
+            const currentEnvironmentId = yield* environment.getEnvironmentId;
+            yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            const database = yield* BotDatabase.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const conversation = yield* BotConversationRuntime.BotConversationService;
+            const turnContext = yield* BotTurnContextService.BotTurnContextService;
+            const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+            const threadControl = yield* ThreadControlStore.ThreadControlStore;
+            const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+            const wiredHost = yield* LocalConnectorHostService.makeLocalConnectorHost(database, {
+              dispatchInboundEvent: makeConnectorDispatcher({
+                currentEnvironmentId,
+                database,
+                repository,
+                conversation,
+                turnContext,
+                threadManagement,
+                threadControl,
+                runOutcomes,
+              }),
+            });
+            yield* wiredHost.connectAccount({
+              accountId: "tg-r2-account",
+              botId,
+              platform: "telegram",
+              externalAccountId: "tg-r2-bot",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: mock.baseUrl },
+            });
+            const poll = yield* wiredHost.pollTelegramOnce("tg-r2-account");
+            assert.equal(poll.events[0]?.disposition, "accepted");
+            assert.isTrue(poll.events[0]?.botWorkCreated);
+            // Dispatch starts the run without fabricating a replyText.
+            assert.lengthOf(mock.sends(), 0);
+            const sent = sendCalls.find((call) => call["threadId"] === threadId);
+            assert.equal(sent?.["commandId"], "bot-connector:telegram:tg-r2-account:1001");
+            assert.equal(sent?.["messageId"], "bot-connector-message:telegram:tg-r2-account:1001");
+            const pending = yield* runOutcomes.getByCommand(
+              "bot-connector:telegram:tg-r2-account:1001",
+              "connector",
+            );
+            assert.equal(pending?.status, "pending");
+            assert.equal(pending?.runId, "run:bots-ws-test");
+
+            projections[threadId] = {
+              runs: [
+                {
+                  id: "run:bots-ws-test",
+                  status: "completed",
+                  userMessageId: "bot-connector-message:telegram:tg-r2-account:1001",
+                },
+              ],
+              messages: [
+                {
+                  id: "bot-connector-message:telegram:tg-r2-account:1001",
+                  role: "user",
+                  runId: "run:bots-ws-test",
+                  text: "hello async connector",
+                  streaming: false,
+                },
+                {
+                  id: "message:r2-connector-reply",
+                  role: "assistant",
+                  runId: "run:bots-ws-test",
+                  text: "Async connector reply",
+                  streaming: false,
+                },
+              ],
+            };
+            const tick = yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            assert.isAtLeast(tick.runOutcomes.delivered, 1);
+            const sends = mock.sends();
+            assert.lengthOf(sends, 1);
+            const body = sends[0]?.body as Record<string, unknown>;
+            assert.equal(body.chat_id, "500");
+            assert.equal(body.reply_to_message_id, 101);
+            assert.equal(body.text, "Async connector reply");
+            assert.equal(
+              yield* readConnectorDispatchStatus("telegram", "tg-r2-account", "1001"),
+              "replied",
+            );
+            const delivered = yield* runOutcomes.getByCommand(
+              "bot-connector:telegram:tg-r2-account:1001",
+              "connector",
+            );
+            assert.equal(delivered?.status, "delivered");
+            // A second tick never sends the same reply twice.
+            yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            assert.lengthOf(mock.sends(), 1);
+          }),
+        { wiredAutomation: true, nativeProjections: projections },
+      ),
+    );
+  },
+);
+
+it.effect(
+  "R2 C2: connector NO_REPLY outcome settles quietly with zero outbound platform calls",
+  () => {
+    const botToken = "tg-r2-quiet-token";
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    const update = {
+      update_id: 1002,
+      message: {
+        message_id: 102,
+        date: 1767225601,
+        chat: { id: 500, type: "private" },
+        from: { id: 777, is_bot: false, first_name: "Maya", username: "maya" },
+        text: "quiet connector hello",
+      },
+    };
+    return withLoopbackTelegramServer(botToken, [update], (mock) =>
+      withBotWsClient(
+        stage2Scopes,
+        ({ client }) =>
+          Effect.gen(function* () {
+            const created = yield* client[WS_METHODS.botCreate]({ name: "Connector Quiet Bot" });
+            const botId = created.bot.botId;
+            const threadId = String(created.homeChat.threadId);
+            const environment = yield* ServerEnvironment.ServerEnvironment;
+            const currentEnvironmentId = yield* environment.getEnvironmentId;
+            yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            const database = yield* BotDatabase.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const conversation = yield* BotConversationRuntime.BotConversationService;
+            const turnContext = yield* BotTurnContextService.BotTurnContextService;
+            const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+            const threadControl = yield* ThreadControlStore.ThreadControlStore;
+            const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+            const wiredHost = yield* LocalConnectorHostService.makeLocalConnectorHost(database, {
+              dispatchInboundEvent: makeConnectorDispatcher({
+                currentEnvironmentId,
+                database,
+                repository,
+                conversation,
+                turnContext,
+                threadManagement,
+                threadControl,
+                runOutcomes,
+              }),
+            });
+            yield* wiredHost.connectAccount({
+              accountId: "tg-r2-quiet-account",
+              botId,
+              platform: "telegram",
+              externalAccountId: "tg-r2-quiet-bot",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: mock.baseUrl },
+            });
+            const poll = yield* wiredHost.pollTelegramOnce("tg-r2-quiet-account");
+            assert.isTrue(poll.events[0]?.botWorkCreated);
+            projections[threadId] = {
+              runs: [
+                {
+                  id: "run:bots-ws-test",
+                  status: "completed",
+                  userMessageId: "bot-connector-message:telegram:tg-r2-quiet-account:1002",
+                },
+              ],
+              messages: [
+                {
+                  id: "bot-connector-message:telegram:tg-r2-quiet-account:1002",
+                  role: "user",
+                  runId: "run:bots-ws-test",
+                  text: "quiet connector hello",
+                  streaming: false,
+                },
+                {
+                  id: "message:r2-connector-quiet",
+                  role: "assistant",
+                  runId: "run:bots-ws-test",
+                  text: "NO_REPLY",
+                  streaming: false,
+                },
+              ],
+            };
+            const tick = yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            assert.isAtLeast(tick.runOutcomes.delivered, 1);
+            assert.lengthOf(mock.sends(), 0);
+            assert.equal(
+              yield* readConnectorDispatchStatus("telegram", "tg-r2-quiet-account", "1002"),
+              "completed_quiet",
+            );
+            const delivered = yield* runOutcomes.getByCommand(
+              "bot-connector:telegram:tg-r2-quiet-account:1002",
+              "connector",
+            );
+            assert.equal(delivered?.status, "delivered");
+            assert.isTrue(delivered?.quiet);
+            yield* BotRuntimeLayer.runBotBackgroundTick(currentEnvironmentId);
+            assert.lengthOf(mock.sends(), 0);
+          }),
+        { wiredAutomation: true, nativeProjections: projections },
+      ),
+    );
+  },
+);
+
+it.effect(
+  "R2 B2: bots.sideChat.close derives handover from DB work without caller-supplied pending lists",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Side Chat Close Bot" });
+          const botId = created.bot.botId;
+          const emptySide = yield* client[WS_METHODS.botSideChatOpen]({
+            botId,
+            title: "Empty Side Chat",
+          });
+          const emptyClosed = yield* client[WS_METHODS.botSideChatClose]({
+            botId,
+            chatId: emptySide.chat.chatId,
+            reason: "closed",
+          });
+          decodeWire(WS_METHODS.botSideChatClose, emptyClosed);
+          assert.isFalse(emptyClosed.handedOver);
+          assert.equal(emptyClosed.chat.status, "closed");
+
+          const busySide = yield* client[WS_METHODS.botSideChatOpen]({
+            botId,
+            title: "Busy Side Chat",
+          });
+          const sideChatId = busySide.chat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId: sideChatId,
+            title: "Carry this task over",
+          });
+          yield* client[WS_METHODS.botWaitUpsert]({
+            botId,
+            chatId: sideChatId,
+            itemId: item.item.itemId,
+            kind: "decision",
+            reason: "Approve the handover?",
+          });
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId: item.item.itemId,
+            chatId: sideChatId,
+            workerEnvironmentId: environmentId,
+            workerThreadId: ThreadId.make("thread:r2-side-chat-worker"),
+            commandId: "command:r2-side-chat-worker",
+            payload: { prompt: "Continue the task from the side chat" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "r2-side-chat-close-worker",
+          });
+          const busyClosed = yield* client[WS_METHODS.botSideChatClose]({
+            botId,
+            chatId: sideChatId,
+            reason: "closed",
+          });
+          decodeWire(WS_METHODS.botSideChatClose, busyClosed);
+          assert.isTrue(busyClosed.handedOver);
+          assert.equal(busyClosed.chat.status, "closed");
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const summary = Option.getOrThrow(yield* outbox.get(`chat-close-summary:${sideChatId}`));
+          const payload = JSON.parse(summary.payloadJson) as {
+            readonly handedOver?: boolean;
+            readonly counts?: {
+              readonly workers?: number;
+              readonly items?: number;
+              readonly waits?: number;
+            };
+          };
+          assert.isTrue(payload.handedOver);
+          assert.isAtLeast(payload.counts?.workers ?? 0, 1);
+          assert.isAtLeast(payload.counts?.items ?? 0, 1);
+          assert.isAtLeast(payload.counts?.waits ?? 0, 1);
+        }),
+      { wiredAutomation: false },
+    ),
 );

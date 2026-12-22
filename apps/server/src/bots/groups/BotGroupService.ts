@@ -411,6 +411,8 @@ export interface BotGroupDispatchTurn {
 
 export type BotGroupTurnExecutionResult =
   | { readonly status: "replied"; readonly text: string }
+  /** The bot answered with a quiet marker (NO_REPLY): complete the turn without posting. */
+  | { readonly status: "quiet" }
   /** A real async run was started and will post its reply through `recordBotReply` later. */
   | {
       readonly status: "dispatched_async";
@@ -438,6 +440,7 @@ export type BotGroupTurnExecutor = (
 export type BotGroupDispatchedTurnCheckResult =
   | { readonly status: "pending" }
   | { readonly status: "completed"; readonly text: string }
+  | { readonly status: "quiet" }
   | { readonly status: "failed"; readonly error?: string };
 
 /**
@@ -468,6 +471,8 @@ export interface DriveGroupTurnsResult {
   readonly skipped: number;
   /** Replies refused because the run stopped or the member left while the turn was in flight. */
   readonly stopped: number;
+  /** Quiet turns (NO_REPLY) completed without posting a message. */
+  readonly quiet: number;
   /** At least one reply hit the hop cap, so no further bot was woken. */
   readonly loopStopped: boolean;
 }
@@ -479,8 +484,18 @@ export const emptyDriveGroupTurnsResult: DriveGroupTurnsResult = {
   failed: 0,
   skipped: 0,
   stopped: 0,
+  quiet: 0,
   loopStopped: false,
 };
+
+export interface SettleQuietBotTurnInput {
+  readonly groupId: string;
+  readonly threadId?: string | null | undefined;
+  readonly turnId: string;
+  readonly botId: string;
+  readonly machineId?: string | undefined;
+  readonly generation: number;
+}
 
 export interface CheckGroupAutomationInput {
   readonly groupId: string;
@@ -1270,6 +1285,10 @@ export interface BotGroupServiceShape {
   readonly recordBotReply: (
     input: RecordBotReplyInput,
   ) => Effect.Effect<RecordBotReplyResult, BotGroupServiceError>;
+  /** Completes an in-flight turn for a quiet (NO_REPLY) answer without posting a message. */
+  readonly settleQuietBotTurn: (
+    input: SettleQuietBotTurnInput,
+  ) => Effect.Effect<boolean, BotGroupServiceError>;
   readonly drivePendingGroupTurns: (
     options?: DriveGroupTurnsOptions,
   ) => Effect.Effect<DriveGroupTurnsResult, BotGroupServiceError>;
@@ -2011,6 +2030,44 @@ export const layerWithOptions = (
           }),
         );
 
+      const settleQuietBotTurn = Effect.fn("BotGroupService.settleQuietBotTurn")(function* (
+        input: SettleQuietBotTurnInput,
+      ) {
+        const threadKey = normalizeThreadKey(input.threadId);
+        return yield* tx(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* requireGroup(sql, input.groupId);
+            if (threadKey !== "") {
+              yield* requireThread(sql, input.groupId, threadKey);
+            }
+            const state = yield* readTurnState(sql, input.groupId, threadKey);
+            if (input.generation !== state.turnGeneration) return false;
+            const turn = state.turns.find((entry) => entry.turnId === input.turnId);
+            if (turn === undefined) return false;
+            if (turn.botId !== input.botId) return false;
+            if (input.machineId !== undefined && turn.machineId !== input.machineId) return false;
+            if (turn.status === "completed") return true;
+            if (!IN_FLIGHT_TURN_STATUSES.has(turn.status)) return false;
+            const nowIso = yield* currentIso;
+            const turns = state.turns.map((entry) =>
+              entry.turnId === input.turnId
+                ? { ...entry, status: "completed" as const, finishedAt: nowIso }
+                : entry,
+            );
+            yield* writeTurnState(
+              sql,
+              input.groupId,
+              threadKey,
+              state.turnGeneration,
+              turns,
+              nowIso,
+            );
+            return true;
+          }),
+        );
+      });
+
       /**
        * Drives the room's turns: first it reconciles this machine's `dispatched` turns so their
        * finished runs' replies land, then it runs the active turns. Every turn is re-read before
@@ -2033,7 +2090,15 @@ export const layerWithOptions = (
           requestedMachineIds.length === 0 ? configuredLocalMachineIds : requestedMachineIds;
         if (executor === undefined && checker === undefined) return emptyDriveGroupTurnsResult;
 
-        const counts = { scanned: 0, replied: 0, dispatched: 0, failed: 0, skipped: 0, stopped: 0 };
+        const counts = {
+          scanned: 0,
+          replied: 0,
+          dispatched: 0,
+          failed: 0,
+          skipped: 0,
+          stopped: 0,
+          quiet: 0,
+        };
         let loopStopped = false;
         const handled = new Set<string>();
 
@@ -2117,7 +2182,20 @@ export const layerWithOptions = (
           // A stop already cancelled the turn and moved the generation; nothing to settle.
           if (turn.generation !== prepared.state.turnGeneration) return "stopped" as const;
           const member = prepared.members.find((entry) => entry.mentionKey === turn.memberKey);
-          if (member === undefined) return "stopped" as const;
+          if (member === undefined) {
+            // An inactive or deleted member will never answer this dispatched turn, so fail it
+            // instead of leaving it in flight forever.
+            const settled = yield* setGroupTurnStatus(
+              candidate.groupId,
+              candidate.threadKey,
+              turn.turnId,
+              turn.generation,
+              DISPATCHED_TURN_STATUSES,
+              "failed",
+              true,
+            );
+            return settled ? ("failed" as const) : ("stopped" as const);
+          }
           const checked = yield* reconciledBy(
             dispatchContext(prepared, turn, candidate.threadKey),
           ).pipe(
@@ -2128,6 +2206,17 @@ export const layerWithOptions = (
             ),
           );
           if (checked.status === "pending") return "skipped" as const;
+          if (checked.status === "quiet") {
+            const settled = yield* settleQuietBotTurn({
+              groupId: candidate.groupId,
+              threadId: candidate.threadKey === "" ? null : candidate.threadKey,
+              turnId: turn.turnId,
+              botId: turn.botId,
+              machineId: turn.machineId,
+              generation: turn.generation,
+            });
+            return settled ? ("quiet" as const) : ("stopped" as const);
+          }
           const text = checked.status === "completed" ? checked.text.trim() : "";
           if (text.length === 0) {
             const settled = yield* setGroupTurnStatus(
@@ -2177,11 +2266,14 @@ export const layerWithOptions = (
           return "replied" as const;
         });
 
-        const tally = (outcome: "replied" | "dispatched" | "failed" | "skipped" | "stopped") => {
+        const tally = (
+          outcome: "replied" | "dispatched" | "failed" | "skipped" | "stopped" | "quiet",
+        ) => {
           if (outcome === "replied") counts.replied += 1;
           else if (outcome === "dispatched") counts.dispatched += 1;
           else if (outcome === "failed") counts.failed += 1;
           else if (outcome === "stopped") counts.stopped += 1;
+          else if (outcome === "quiet") counts.quiet += 1;
           else counts.skipped += 1;
         };
 
@@ -2212,16 +2304,18 @@ export const layerWithOptions = (
           if (!isLocalMachine(turn.machineId)) return "skipped" as const;
           const member = prepared.members.find((entry) => entry.mentionKey === turn.memberKey);
           if (member === undefined) {
+            // deleteBot deactivates members without cancelling turns; never dispatch to a
+            // deleted or departed bot, fail the orphaned turn instead.
             yield* setGroupTurnStatus(
               candidate.groupId,
               candidate.threadKey,
               turn.turnId,
               turn.generation,
               RUNNABLE_TURN_STATUSES,
-              "cancelled",
+              "failed",
               true,
             );
-            return "stopped" as const;
+            return "failed" as const;
           }
           const execution = yield* turnExecutor(
             dispatchContext(prepared, turn, candidate.threadKey),
@@ -2235,6 +2329,17 @@ export const layerWithOptions = (
                   }),
             ),
           );
+          if (execution.status === "quiet") {
+            const settled = yield* settleQuietBotTurn({
+              groupId: candidate.groupId,
+              threadId: candidate.threadKey === "" ? null : candidate.threadKey,
+              turnId: turn.turnId,
+              botId: turn.botId,
+              machineId: turn.machineId,
+              generation: turn.generation,
+            });
+            return settled ? ("quiet" as const) : ("stopped" as const);
+          }
           if (execution.status === "replied") {
             const recorded = yield* recordBotReply({
               groupId: candidate.groupId,
@@ -2419,6 +2524,7 @@ export const layerWithOptions = (
         sendMessage,
         stopGroupRun,
         recordBotReply,
+        settleQuietBotTurn,
         drivePendingGroupTurns,
         checkGroupAutomationAllowed,
       });

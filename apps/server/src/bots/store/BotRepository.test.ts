@@ -94,14 +94,15 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 4);
-      assert.equal(first.health.latestMigrationVersion, 4);
+      assert.equal(first.health.schemaVersion, 5);
+      assert.equal(first.health.latestMigrationVersion, 5);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
         { version: 2, name: "UnifiedBotTables" },
         { version: 3, name: "CoreV2AuthoritativeSchema" },
         { version: 4, name: "PerBotPrWatchEventsAndAutomationState" },
+        { version: 5, name: "BotRunOutcomesAndGroupMemberChats" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -117,6 +118,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         "waits",
         "automations",
         "bot_automation_runs",
+        "bot_run_outcomes",
         "custom_templates",
         "connector_accounts",
       ]) {
@@ -588,6 +590,247 @@ it.effect("persists items, comments, links, and waits across database reopen", (
         }),
       );
     }),
+  ),
+);
+
+const deleteNow = "2026-01-01T00:00:00.000Z";
+
+it.effect("deleteBot retires work that could still run but keeps its audit history", () =>
+  withTempDir((stateDir) =>
+    withBotStore(
+      stateDir,
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const bot = yield* repository.createBot({ name: "Retiring Bot" });
+        const botId = bot.botId;
+
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            sql.unsafe(
+              `INSERT INTO bot_groups (group_id, name, reply_mode_json, created_at, updated_at)
+                 VALUES ('group-1', 'Room', '{}', ?, ?)`,
+              [deleteNow, deleteNow],
+            ),
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_group_members (group_id, machine_id, bot_id, handle, active, joined_at)
+              VALUES ('group-1', 'local', ${botId}, 'retiring', 1, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_outbox_actions (
+                action_id, idempotency_key, target_environment_id, target_thread_id, command_type,
+                payload_json, payload_digest, bot_id, bot_epoch, status, lease_id,
+                lease_expires_at, attempt_number, created_at, updated_at
+              ) VALUES
+                ('outbox-pending', 'outbox-pending', 'environment:delete', 'thread-1', 'thread.send',
+                 '{}', 'digest', ${botId}, 1, 'pending', 'lease-1', ${deleteNow}, 1,
+                 ${deleteNow}, ${deleteNow}),
+                ('outbox-completed', 'outbox-completed', 'environment:delete', 'thread-1', 'thread.send',
+                 '{}', 'digest', ${botId}, 1, 'completed', NULL, NULL, 1, ${deleteNow}, ${deleteNow}),
+                ('outbox-unknown', 'outbox-unknown', 'environment:delete', 'thread-1', 'thread.send',
+                 '{}', 'digest', ${botId}, 1, 'dispatched_unknown', 'lease-2', ${deleteNow}, 1,
+                 ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_handoffs (
+                handoff_id, client_request_id, request_json, source_environment_id,
+                source_thread_id, message_position, target_kind, bot_id, binding_id, status,
+                created_at, updated_at
+              ) VALUES
+                ('handoff-pending', 'handoff-pending', '{}', 'environment:source', 'thread-source',
+                 1, 'existing', ${botId}, 'binding-1', 'pending', ${deleteNow}, ${deleteNow}),
+                ('handoff-completed', 'handoff-completed', '{}', 'environment:source', 'thread-source',
+                 1, 'existing', ${botId}, 'binding-1', 'completed', ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_automation_runs (
+                run_id, automation_id, bot_id, trigger, dedupe_key, status, created_at, updated_at
+              ) VALUES
+                ('automation-run-pending', 'automation-1', ${botId}, 'schedule', 'dedupe-pending',
+                 'dispatched', ${deleteNow}, ${deleteNow}),
+                ('automation-run-completed', 'automation-1', ${botId}, 'schedule', 'dedupe-completed',
+                 'completed', ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_run_outcomes (
+                outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
+                consumer_ref_json, status, created_at, updated_at
+              ) VALUES
+                ('outcome-pending', ${botId}, 'environment:delete', 'thread-1', 'command-1', 'group',
+                 '{}', 'pending', ${deleteNow}, ${deleteNow}),
+                ('outcome-delivered', ${botId}, 'environment:delete', 'thread-1', 'command-2', 'group',
+                 '{}', 'delivered', ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO connector_accounts (
+                account_id, bot_id, platform, external_account_id, status, created_at, updated_at
+              ) VALUES ('account-1', ${botId}, 'slack', 'ext-1', 'paired', ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_connector_outbound_intents (
+                intent_id, platform, account_id, inbound_event_id, origin_json, body, status,
+                attempt_count, created_at, updated_at
+              ) VALUES
+                ('intent-pending', 'slack', 'account-1', 'event-1', '{}', 'hello', 'pending', 0,
+                 ${deleteNow}, ${deleteNow}),
+                ('intent-sent', 'slack', 'account-1', 'event-1', '{}', 'hello', 'sent', 1,
+                 ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_thread_control (
+                environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+              ) VALUES ('environment:delete', 'thread-controlled', 'bot_managed', ${botId},
+                'binding-1', 1, ${deleteNow})
+            `,
+          ),
+        );
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_workers (
+                worker_id, idempotency_key, bot_id, item_id, chat_id, worker_environment_id,
+                worker_thread_id, command_id, command_type, binding_id, outbox_action_id,
+                bot_epoch, control_version, payload_json, created_at, updated_at
+              ) VALUES ('worker-audit', 'worker-audit', ${botId}, 'item-1', 'chat-1',
+                'environment:delete', 'thread-worker', 'command-worker', 'bot.worker.dispatch',
+                'binding-1', 'outbox-worker', 1, 1, '{}', ${deleteNow}, ${deleteNow})
+            `,
+          ),
+        );
+
+        assert.isTrue(yield* repository.deleteBot(botId));
+
+        const select = <A extends object>(query: string, params: ReadonlyArray<unknown>) =>
+          database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) => sql.unsafe<A>(query, params)),
+          );
+
+        const members = yield* select<{
+          active: number;
+          left_at: string | null;
+        }>("SELECT active, left_at FROM bot_group_members WHERE bot_id = ?", [botId]);
+        assert.equal(members[0]?.active, 0);
+        assert.isNotNull(members[0]?.left_at);
+
+        const outbox = yield* select<{
+          action_id: string;
+          status: string;
+          lease_id: string | null;
+          last_error: string | null;
+        }>(
+          "SELECT action_id, status, lease_id, last_error FROM bot_outbox_actions WHERE bot_id = ?",
+          [botId],
+        );
+        const byActionId = new Map(outbox.map((row) => [row.action_id, row]));
+        assert.equal(byActionId.get("outbox-pending")?.status, "cancelled");
+        assert.isNull(byActionId.get("outbox-pending")?.lease_id);
+        assert.equal(byActionId.get("outbox-pending")?.last_error, "bot_deleted");
+        assert.equal(byActionId.get("outbox-completed")?.status, "completed");
+        assert.equal(byActionId.get("outbox-unknown")?.status, "dispatched_unknown");
+        assert.equal(byActionId.get("outbox-unknown")?.lease_id, "lease-2");
+
+        const handoffs = yield* select<{
+          handoff_id: string;
+          status: string;
+          failure_reason: string | null;
+        }>("SELECT handoff_id, status, failure_reason FROM bot_handoffs WHERE bot_id = ?", [botId]);
+        const byHandoffId = new Map(handoffs.map((row) => [row.handoff_id, row]));
+        assert.equal(byHandoffId.get("handoff-pending")?.status, "failed");
+        assert.equal(byHandoffId.get("handoff-pending")?.failure_reason, "bot_deleted");
+        assert.equal(byHandoffId.get("handoff-completed")?.status, "completed");
+        assert.isNull(byHandoffId.get("handoff-completed")?.failure_reason);
+
+        const automationRuns = yield* select<{
+          run_id: string;
+          status: string;
+          error_code: string | null;
+        }>("SELECT run_id, status, error_code FROM bot_automation_runs WHERE bot_id = ?", [botId]);
+        const byRunId = new Map(automationRuns.map((row) => [row.run_id, row]));
+        assert.equal(byRunId.get("automation-run-pending")?.status, "cancelled");
+        assert.equal(byRunId.get("automation-run-pending")?.error_code, "bot_deleted");
+        assert.equal(byRunId.get("automation-run-completed")?.status, "completed");
+        assert.isNull(byRunId.get("automation-run-completed")?.error_code);
+
+        const outcomes = yield* select<{
+          outcome_id: string;
+          status: string;
+          error_code: string | null;
+        }>("SELECT outcome_id, status, error_code FROM bot_run_outcomes WHERE bot_id = ?", [botId]);
+        const byOutcomeId = new Map(outcomes.map((row) => [row.outcome_id, row]));
+        assert.equal(byOutcomeId.get("outcome-pending")?.status, "cancelled");
+        assert.equal(byOutcomeId.get("outcome-pending")?.error_code, "bot_deleted");
+        assert.equal(byOutcomeId.get("outcome-delivered")?.status, "delivered");
+
+        const intents = yield* select<{ intent_id: string; status: string }>(
+          "SELECT intent_id, status FROM bot_connector_outbound_intents WHERE account_id = 'account-1'",
+          [],
+        );
+        const byIntentId = new Map(intents.map((row) => [row.intent_id, row]));
+        assert.equal(byIntentId.get("intent-pending")?.status, "failed");
+        assert.equal(byIntentId.get("intent-sent")?.status, "sent");
+
+        const control = yield* select<{
+          state: string;
+          bot_id: string | null;
+        }>(
+          "SELECT state, bot_id FROM bot_thread_control WHERE thread_id = 'thread-controlled'",
+          [],
+        );
+        assert.equal(control[0]?.state, "user_owned");
+        assert.isNull(control[0]?.bot_id);
+
+        const workers = yield* select<{ worker_id: string }>(
+          "SELECT worker_id FROM bot_workers WHERE bot_id = ?",
+          [botId],
+        );
+        assert.deepStrictEqual(
+          workers.map((row) => row.worker_id),
+          ["worker-audit"],
+        );
+        assert.isFalse(yield* repository.deleteBot(botId));
+      }),
+    ),
   ),
 );
 

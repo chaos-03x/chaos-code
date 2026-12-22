@@ -597,6 +597,12 @@ const CORE_V2_RUNTIME_SCHEMA = [
     started_at TEXT,
     dispatched_at TEXT,
     finished_at TEXT,
+    native_environment_id TEXT,
+    native_thread_id TEXT,
+    native_run_id TEXT,
+    native_command_id TEXT,
+    native_user_message_id TEXT,
+    execution_status TEXT,
     UNIQUE (automation_id, dedupe_key)
   )`,
   `CREATE INDEX IF NOT EXISTS bot_automation_runs_bot_status_idx
@@ -1341,9 +1347,97 @@ export const BOT_V4_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V4,
 ];
 
+/**
+ * Every consumer that waits on a bot turn (group room, automation, connector, first run and the
+ * proactive passes) records the same run identity and the same settled reply here, so one
+ * projection read at reconcile time decides for all of them instead of each re-deriving it.
+ */
+export const BOT_SCHEMA_MIGRATIONS_V5: BotPersistence.BotMigration = {
+  version: 5,
+  name: "BotRunOutcomesAndGroupMemberChats",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_run_outcomes (
+        outcome_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        command_id TEXT NOT NULL,
+        user_message_id TEXT,
+        run_id TEXT,
+        consumer_kind TEXT NOT NULL CHECK (
+          consumer_kind IN (
+            'group',
+            'automation',
+            'connector',
+            'sidechat_close',
+            'first_run',
+            'look_around',
+            'tidy_up'
+          )
+        ),
+        consumer_ref_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('pending', 'settled', 'delivered', 'failed', 'cancelled')
+        ),
+        final_text TEXT,
+        quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        settled_at TEXT,
+        delivered_at TEXT
+      )
+    `;
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_run_outcomes_command_consumer_uidx
+      ON bot_run_outcomes (command_id, consumer_kind)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_run_outcomes_pending_idx
+      ON bot_run_outcomes (status, environment_id, updated_at)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_run_outcomes_thread_run_idx
+      ON bot_run_outcomes (environment_id, thread_id, run_id)
+    `;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_group_member_chats (
+        group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+        group_thread_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, group_thread_id, bot_id)
+      )
+    `;
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_group_member_chats_chat_uidx
+      ON bot_group_member_chats (chat_id)
+    `;
+
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "native_environment_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "native_thread_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "native_run_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "native_command_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "native_user_message_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_automation_runs", "execution_status", "TEXT");
+  }),
+};
+
+export const BOT_V5_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V5,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
   ...BOT_V3_MIGRATIONS,
   ...BOT_V4_MIGRATIONS,
+  ...BOT_V5_MIGRATIONS,
 ];

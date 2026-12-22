@@ -116,6 +116,26 @@ const requireAccepted = (result: ConnectorIngestResult) => {
   return result;
 };
 
+const inboundDispatchStatus = (platform: "telegram" | "lark", accountId: string, eventId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly dispatch_status: string | null }>`
+          SELECT dispatch_status
+          FROM bot_connector_inbound_events
+          WHERE platform = ${platform}
+            AND account_id = ${accountId}
+            AND event_id = ${eventId}
+          LIMIT 1
+        `,
+      ),
+    );
+    return rows[0]?.dispatch_status ?? null;
+  });
+
 const makeTelegramMock = () => {
   const polls: Array<TelegramPollUpdatesInput> = [];
   const sends: Array<TelegramOutboundMessage> = [];
@@ -1987,5 +2007,317 @@ describe("local connector HTTP transports", () => {
         assert.strictEqual(body.msg_type, "text");
       }),
     ),
+  );
+
+  it.effect(
+    "delivers an async native-run reply once over Telegram loopback HTTP and marks the event replied",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const botToken = "tg-http-async-token";
+          const server = yield* startMockHttpServer(
+            telegramApiHandler({ botToken, updates: [telegramDmUpdate] }),
+          );
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              dispatchInboundEvent: () =>
+                Effect.succeed({
+                  dispatched: true as const,
+                  nativeRun: {
+                    botId: "bot-tg-async",
+                    environmentId: "env-http",
+                    threadId: "thread-http",
+                    commandId: "cmd-1001",
+                    userMessageId: "um-1001",
+                    runId: null,
+                  },
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-tg-async");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "tg-async-account",
+                botId: "bot-tg-async",
+                platform: "telegram",
+                externalAccountId: "tg-bot-async",
+                ownerExternalId: "777",
+                config: { botToken, apiBaseUrl: server.baseUrl },
+              });
+              const poll = yield* service.pollTelegramOnce("tg-async-account");
+              const statusAfterDispatch = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-async-account",
+                "1001",
+              );
+              const sendsAfterDispatch = sendRequestsTo(server, botToken).length;
+              const first = yield* service.handleBotRunOutcomeReply({
+                platform: "telegram",
+                accountId: "tg-async-account",
+                inboundEventId: "1001",
+                finalText: "  Async reply text  ",
+                quiet: false,
+                failed: false,
+                errorCode: null,
+              });
+              const sendsAfterReply = sendRequestsTo(server, botToken).length;
+              const statusAfterReply = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-async-account",
+                "1001",
+              );
+              const duplicate = yield* service.handleBotRunOutcomeReply({
+                platform: "telegram",
+                accountId: "tg-async-account",
+                inboundEventId: "1001",
+                finalText: "  Async reply text  ",
+                quiet: false,
+                failed: false,
+                errorCode: null,
+              });
+              const sendsAfterDuplicate = sendRequestsTo(server, botToken).length;
+              const statusAfterDuplicate = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-async-account",
+                "1001",
+              );
+              return {
+                poll,
+                statusAfterDispatch,
+                sendsAfterDispatch,
+                first,
+                sendsAfterReply,
+                statusAfterReply,
+                duplicate,
+                sendsAfterDuplicate,
+                statusAfterDuplicate,
+              };
+            }),
+          );
+
+          assert.strictEqual(result.poll.events[0]?.botWorkCreated, true);
+          assert.strictEqual(result.statusAfterDispatch, "dispatched");
+          assert.strictEqual(result.sendsAfterDispatch, 0);
+          assert.deepStrictEqual(result.first, { delivered: true, status: "replied" });
+          assert.strictEqual(result.sendsAfterReply, 1);
+          assert.strictEqual(result.statusAfterReply, "replied");
+          const sends = sendRequestsTo(server, botToken);
+          const sent = sends[0]?.body as Record<string, unknown>;
+          assert.strictEqual(sent.chat_id, "500");
+          assert.strictEqual(sent.reply_to_message_id, 101);
+          assert.strictEqual(sent.text, "Async reply text");
+          assert.deepStrictEqual(result.duplicate, { delivered: true, status: "replied" });
+          assert.strictEqual(result.sendsAfterDuplicate, 1);
+          assert.strictEqual(result.statusAfterDuplicate, "replied");
+        }),
+      ),
+  );
+
+  it.effect(
+    "settles quiet and failed async native-run outcomes without any outbound platform request",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const botToken = "tg-http-quiet-token";
+          const server = yield* startMockHttpServer(
+            telegramApiHandler({
+              botToken,
+              updates: [telegramDmUpdate, telegramGroupTopicUpdate],
+            }),
+          );
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              dispatchInboundEvent: ({ message }) =>
+                Effect.succeed({
+                  dispatched: true as const,
+                  nativeRun: {
+                    botId: "bot-tg-quiet",
+                    environmentId: "env-http",
+                    threadId: `thread-${message.eventId}`,
+                    commandId: `cmd-${message.eventId}`,
+                    userMessageId: null,
+                    runId: null,
+                  },
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-tg-quiet");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "tg-quiet-account",
+                botId: "bot-tg-quiet",
+                platform: "telegram",
+                externalAccountId: "tg-bot-quiet",
+                ownerExternalId: "777",
+                botUsername: "fixture_bot",
+                config: { botToken, apiBaseUrl: server.baseUrl },
+              });
+              const poll = yield* service.pollTelegramOnce("tg-quiet-account");
+              const quiet = yield* service.handleBotRunOutcomeReply({
+                platform: "telegram",
+                accountId: "tg-quiet-account",
+                inboundEventId: "1001",
+                finalText: "NO_REPLY",
+                quiet: true,
+                failed: false,
+                errorCode: null,
+              });
+              const quietStatus = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-quiet-account",
+                "1001",
+              );
+              const failed = yield* service.handleBotRunOutcomeReply({
+                platform: "telegram",
+                accountId: "tg-quiet-account",
+                inboundEventId: "1002",
+                finalText: "",
+                quiet: false,
+                failed: true,
+                errorCode: "run_failed",
+              });
+              const failedStatus = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-quiet-account",
+                "1002",
+              );
+              return { poll, quiet, quietStatus, failed, failedStatus };
+            }),
+          );
+
+          assert.strictEqual(result.poll.events.length, 2);
+          assert.deepStrictEqual(result.quiet, {
+            delivered: false,
+            status: "completed_quiet",
+          });
+          assert.strictEqual(result.quietStatus, "completed_quiet");
+          assert.deepStrictEqual(result.failed, { delivered: false, status: "run_failed" });
+          assert.strictEqual(result.failedStatus, "run_failed");
+          assert.strictEqual(sendRequestsTo(server, botToken).length, 0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "delivers an async native-run reply once over Lark loopback HTTP and marks the event replied",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const server = yield* startMockHttpServer(larkApiHandler);
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              dispatchInboundEvent: () =>
+                Effect.succeed({
+                  dispatched: true as const,
+                  nativeRun: {
+                    botId: "bot-lark-async",
+                    environmentId: "env-lark",
+                    threadId: "thread-lark",
+                    commandId: "cmd-lark-async",
+                    userMessageId: "um-lark-async",
+                  },
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-lark-async");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "lark-async-account",
+                botId: "bot-lark-async",
+                platform: "lark",
+                externalAccountId: "cli_lark_async",
+                ownerExternalId: "ou_owner",
+                botOpenId: "ou_bot",
+                config: {
+                  appId: "cli_app_async",
+                  appSecret: "lark-secret-async",
+                  apiBaseUrl: server.baseUrl,
+                },
+              });
+              const ingested = yield* service.ingestLarkWebhook({
+                accountId: "lark-async-account",
+                payload: larkGroupEnvelope("lark-async-event", "om_async_1"),
+              });
+              const statusAfterDispatch = yield* inboundDispatchStatus(
+                "lark",
+                "lark-async-account",
+                "lark-async-event",
+              );
+              const repliesAfterDispatch = server.requests.filter(
+                (request) =>
+                  request.path.startsWith("/open-apis/im/v1/messages/") &&
+                  request.path.endsWith("/reply"),
+              ).length;
+              const first = yield* service.handleBotRunOutcomeReply({
+                platform: "lark",
+                accountId: "lark-async-account",
+                inboundEventId: "lark-async-event",
+                finalText: "Async Lark answer",
+                quiet: false,
+                failed: false,
+              });
+              const repliesAfterReply = server.requests
+                .filter(
+                  (request) =>
+                    request.path.startsWith("/open-apis/im/v1/messages/") &&
+                    request.path.endsWith("/reply"),
+                )
+                .map((request) => ({
+                  path: request.path,
+                  body: request.body as Record<string, unknown>,
+                }));
+              const statusAfterReply = yield* inboundDispatchStatus(
+                "lark",
+                "lark-async-account",
+                "lark-async-event",
+              );
+              const duplicate = yield* service.handleBotRunOutcomeReply({
+                platform: "lark",
+                accountId: "lark-async-account",
+                inboundEventId: "lark-async-event",
+                finalText: "Async Lark answer",
+                quiet: false,
+                failed: false,
+              });
+              const repliesAfterDuplicate = server.requests.filter(
+                (request) =>
+                  request.path.startsWith("/open-apis/im/v1/messages/") &&
+                  request.path.endsWith("/reply"),
+              ).length;
+              return {
+                ingested,
+                statusAfterDispatch,
+                repliesAfterDispatch,
+                first,
+                repliesAfterReply,
+                statusAfterReply,
+                duplicate,
+                repliesAfterDuplicate,
+              };
+            }),
+          );
+
+          assert.strictEqual(result.ingested.kind, "event");
+          if (result.ingested.kind !== "event") throw new Error("expected an event ingest");
+          assert.strictEqual(result.ingested.botWorkCreated, true);
+          assert.strictEqual(result.statusAfterDispatch, "dispatched");
+          assert.strictEqual(result.repliesAfterDispatch, 0);
+          assert.deepStrictEqual(result.first, { delivered: true, status: "replied" });
+          assert.strictEqual(result.repliesAfterReply.length, 1);
+          assert.strictEqual(
+            result.repliesAfterReply[0]?.path,
+            "/open-apis/im/v1/messages/om_async_1/reply",
+          );
+          assert.deepStrictEqual(JSON.parse(String(result.repliesAfterReply[0]?.body.content)), {
+            text: "Async Lark answer",
+          });
+          assert.strictEqual(result.statusAfterReply, "replied");
+          assert.deepStrictEqual(result.duplicate, { delivered: true, status: "replied" });
+          assert.strictEqual(result.repliesAfterDuplicate, 1);
+        }),
+      ),
   );
 });

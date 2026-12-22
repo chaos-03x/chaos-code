@@ -1410,6 +1410,180 @@ it.live("compaction marks a conversation chat's custom connector session compact
   ),
 );
 
+it.live(
+  "ensureGroupChatReady gives each bot its own group room chat and native thread without touching Home",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const database = yield* BotDatabase.BotDatabase;
+
+        const seedGroup = (groupId: string) =>
+          database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                INSERT INTO bot_groups (
+                  group_id, name, reply_mode_json, scope, created_at, updated_at
+                ) VALUES (
+                  ${groupId}, ${groupId}, '{"kind":"mentions"}', 'group_room',
+                  '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                )
+              `,
+            ),
+          );
+
+        const created = yield* conversation.createBot({ name: "Group room bot" });
+        const botId = created.bot.botId;
+        const homeChatId = created.homeChat.chat.chatId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        yield* seedGroup("group-a");
+        yield* seedGroup("group-b");
+
+        const chatA1 = yield* conversation.ensureGroupChatReady({
+          botId,
+          groupId: "group-a",
+          groupThreadId: "t1",
+          title: "  Group A / t1  ",
+        });
+        const chatB1 = yield* conversation.ensureGroupChatReady({
+          botId,
+          groupId: "group-b",
+          groupThreadId: "t1",
+        });
+        const chatA2 = yield* conversation.ensureGroupChatReady({
+          botId,
+          groupId: "group-a",
+          groupThreadId: "t2",
+        });
+
+        for (const view of [chatA1, chatB1, chatA2]) {
+          assert.equal(view.locationState, "ready");
+          assert.equal(view.chat.kind, "group");
+          assert.equal(view.chat.status, "open");
+          assert.isNotNull(view.threadId);
+          assert.equal(view.chat.metadata.kind, "group");
+          assert.isTrue(view.chat.metadata.memberActive);
+        }
+        assert.equal(chatA1.chat.title, "Group A / t1");
+        assert.equal(chatB1.chat.title, "Group group-b");
+        assert.equal(chatA2.chat.title, "Group group-a");
+        assert.equal(chatA1.chat.metadata.groupId, "group-a");
+        assert.equal(chatA1.chat.metadata.groupThreadId, "t1");
+        assert.equal(chatB1.chat.metadata.groupId, "group-b");
+        assert.equal(chatB1.chat.metadata.groupThreadId, "t1");
+        assert.equal(chatA2.chat.metadata.groupId, "group-a");
+        assert.equal(chatA2.chat.metadata.groupThreadId, "t2");
+
+        const chatIds = [chatA1, chatB1, chatA2].map((view) => view.chat.chatId);
+        assert.equal(new Set(chatIds).size, 3);
+        const threadIds = [chatA1, chatB1, chatA2].map((view) => String(view.threadId));
+        assert.equal(new Set(threadIds).size, 3);
+        assert.isFalse(chatIds.includes(homeChatId));
+        assert.isFalse(threadIds.includes(String(homeThreadId)));
+
+        // Home stays untouched on its own binding.
+        const homeAfter = yield* conversation.getChatView(homeChatId);
+        assert.equal(homeAfter.threadId, homeThreadId);
+        assert.equal(homeAfter.locationState, "ready");
+
+        const metadataRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly group_id: string;
+                readonly group_thread_id: string;
+                readonly bot_id: string;
+                readonly chat_id: string;
+              }>`
+                SELECT group_id, group_thread_id, bot_id, chat_id
+                FROM bot_group_member_chats
+                WHERE bot_id = ${botId}
+                ORDER BY group_id ASC, group_thread_id ASC
+              `,
+          ),
+        );
+        assert.deepStrictEqual(
+          metadataRows.map((row) => ({
+            groupId: row.group_id,
+            groupThreadId: row.group_thread_id,
+            botId: row.bot_id,
+            chatId: row.chat_id,
+          })),
+          [
+            { groupId: "group-a", groupThreadId: "t1", botId, chatId: chatA1.chat.chatId },
+            { groupId: "group-a", groupThreadId: "t2", botId, chatId: chatA2.chat.chatId },
+            { groupId: "group-b", groupThreadId: "t1", botId, chatId: chatB1.chat.chatId },
+          ],
+        );
+
+        const lookedUp = yield* conversation.getGroupChatView({
+          botId,
+          groupId: "group-a",
+          groupThreadId: "t1",
+        });
+        assert.equal(lookedUp?.chat.chatId, chatA1.chat.chatId);
+        assert.equal(lookedUp?.threadId, chatA1.threadId);
+        assert.isNull(
+          yield* conversation.getGroupChatView({
+            botId,
+            groupId: "group-a",
+            groupThreadId: "missing-thread",
+          }),
+        );
+      }),
+    ),
+);
+
+it.live("ensureGroupChatReady is idempotent for the same group thread and bot", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const database = yield* BotDatabase.BotDatabase;
+      const created = yield* conversation.createBot({ name: "Idempotent group bot" });
+      const botId = created.bot.botId;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+              INSERT INTO bot_groups (
+                group_id, name, reply_mode_json, scope, created_at, updated_at
+              ) VALUES (
+                'group-idem', 'Idem', '{"kind":"mentions"}', 'group_room',
+                '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+              )
+            `,
+        ),
+      );
+      const first = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-idem",
+        groupThreadId: "topic-1",
+        title: "First title",
+      });
+      const second = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-idem",
+        groupThreadId: "topic-1",
+        title: "Second title",
+      });
+      const third = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-idem",
+        groupThreadId: "topic-1",
+      });
+      assert.equal(first.locationState, "ready");
+      assert.equal(second.chat.chatId, first.chat.chatId);
+      assert.equal(second.threadId, first.threadId);
+      assert.equal(third.chat.chatId, first.chat.chatId);
+      assert.equal(third.threadId, first.threadId);
+      assert.equal(third.chat.title, "First title");
+    }),
+  ),
+);
+
 it("caps remembered provider sessions per thread by evicting the oldest entry", () => {
   const sessions = new Map<string, Set<string>>();
   BotRuntimeLayer.rememberBoundedThreadSession(

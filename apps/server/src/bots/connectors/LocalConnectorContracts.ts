@@ -132,6 +132,42 @@ export const ConnectorAcceptedInbound = Schema.Struct({
 });
 export type ConnectorAcceptedInbound = typeof ConnectorAcceptedInbound.Type;
 
+/** Native run identity an async dispatcher starts; its settled reply arrives out of band. */
+export const ConnectorNativeRun = Schema.Struct({
+  botId: Schema.String,
+  environmentId: Schema.String,
+  threadId: Schema.String,
+  commandId: Schema.String,
+  userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type ConnectorNativeRun = typeof ConnectorNativeRun.Type;
+
+export const ConnectorRunOutcomeReplyStatus = Schema.Literals([
+  "replied",
+  "completed_quiet",
+  "run_failed",
+  "reply_pending",
+  "reply_unknown",
+  "reply_failed",
+]);
+export type ConnectorRunOutcomeReplyStatus = typeof ConnectorRunOutcomeReplyStatus.Type;
+
+export interface ConnectorRunOutcomeReplyInput {
+  readonly platform: ConnectorPlatform;
+  readonly accountId: string;
+  readonly inboundEventId: string;
+  readonly finalText: string;
+  readonly quiet: boolean;
+  readonly failed?: boolean | undefined;
+  readonly errorCode?: string | null | undefined;
+}
+
+export interface ConnectorRunOutcomeReplyResult {
+  readonly delivered: boolean;
+  readonly status: ConnectorRunOutcomeReplyStatus;
+}
+
 export const ConnectorIngestResult = Schema.Union([
   Schema.Struct({
     disposition: Schema.Literal("accepted"),

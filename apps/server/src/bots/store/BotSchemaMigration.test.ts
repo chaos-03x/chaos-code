@@ -25,6 +25,8 @@ const LEGACY_V2_MIGRATIONS = [
 
 const LEGACY_V3_MIGRATIONS = [...LEGACY_V2_MIGRATIONS, ...BotSchema.BOT_V3_MIGRATIONS];
 
+const LEGACY_V4_MIGRATIONS = [...LEGACY_V3_MIGRATIONS, ...BotSchema.BOT_V4_MIGRATIONS];
+
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -97,7 +99,7 @@ const seedLegacyBot = (botId: string) =>
     `;
   });
 
-it.effect("upgrades a fresh database to v4 and reopens idempotently", () =>
+it.effect("upgrades a fresh database to v5 and reopens idempotently", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
       const first = yield* openWith(
@@ -120,6 +122,7 @@ it.effect("upgrades a fresh database to v4 and reopens idempotently", () =>
                 ORDER BY pk
               `.pipe(Effect.map((rows) => rows.map((row) => row.name))),
             ),
+            automationRunColumns: yield* db.transaction(columnNames("bot_automation_runs")),
             checks: yield* db.transaction(integrityCheck),
             reapplied: yield* db.migrate,
           };
@@ -127,16 +130,27 @@ it.effect("upgrades a fresh database to v4 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 4);
-      assert.equal(first.health.latestMigrationVersion, 4);
+      assert.equal(first.health.schemaVersion, 5);
+      assert.equal(first.health.latestMigrationVersion, 5);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
         { version: 2, name: "UnifiedBotTables" },
         { version: 3, name: "CoreV2AuthoritativeSchema" },
         { version: 4, name: "PerBotPrWatchEventsAndAutomationState" },
+        { version: 5, name: "BotRunOutcomesAndGroupMemberChats" },
       ]);
       assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
+      for (const column of [
+        "native_environment_id",
+        "native_thread_id",
+        "native_run_id",
+        "native_command_id",
+        "native_user_message_id",
+        "execution_status",
+      ]) {
+        assert.include(first.automationRunColumns, column);
+      }
       assert.deepStrictEqual(first.checks.integrity, ["ok"]);
       assert.deepStrictEqual(first.checks.foreignKeys, []);
 
@@ -174,6 +188,8 @@ it.effect("upgrades a fresh database to v4 and reopens idempotently", () =>
         "bot_connector_cursors",
         "bot_pr_watches",
         "bot_pr_watch_deliveries",
+        "bot_run_outcomes",
+        "bot_group_member_chats",
       ]) {
         assert.include(first.tables, table);
       }
@@ -285,7 +301,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 4);
+      assert.equal(upgraded.health.schemaVersion, 5);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -822,7 +838,7 @@ it.effect(
 );
 
 it.effect(
-  "upgrades a v3 database to v4, preserves legacy PR watch events with backfilled bot ids, and adds missing automation tables",
+  "upgrades a v3 database to v5, preserves legacy PR watch events with backfilled bot ids, and adds missing automation tables",
   () =>
     withTempDir((stateDir) =>
       Effect.gen(function* () {
@@ -926,7 +942,7 @@ it.effect(
         );
 
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 4);
+        assert.equal(upgraded.health.schemaVersion, 5);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_proactive_settings");
         assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
@@ -964,6 +980,63 @@ it.effect(
             created_at: "2026-01-01T00:00:00.000Z",
           },
         ]);
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+      }),
+    ),
+);
+
+it.effect(
+  "upgrades a v4 database to v5 with run outcomes, group member chats and native automation columns",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const before = yield* openWith(
+          stateDir,
+          LEGACY_V4_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            return {
+              health: yield* db.health,
+              tables: yield* db.transaction(tableNames),
+              automationRunColumns: yield* db.transaction(columnNames("bot_automation_runs")),
+            };
+          }),
+        );
+        assert.isTrue(before.health.ok);
+        assert.equal(before.health.schemaVersion, 4);
+        assert.notInclude(before.tables, "bot_run_outcomes");
+        assert.notInclude(before.tables, "bot_group_member_chats");
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            return {
+              health: yield* db.health,
+              reapplied: yield* db.migrate,
+              tables: yield* db.transaction(tableNames),
+              automationRunColumns: yield* db.transaction(columnNames("bot_automation_runs")),
+              checks: yield* db.transaction(integrityCheck),
+            };
+          }),
+        );
+        assert.isTrue(upgraded.health.ok);
+        assert.equal(upgraded.health.schemaVersion, 5);
+        assert.deepStrictEqual(upgraded.reapplied, []);
+        assert.include(upgraded.tables, "bot_run_outcomes");
+        assert.include(upgraded.tables, "bot_group_member_chats");
+        for (const column of [
+          "native_environment_id",
+          "native_thread_id",
+          "native_run_id",
+          "native_command_id",
+          "native_user_message_id",
+          "execution_status",
+        ]) {
+          assert.include(upgraded.automationRunColumns, column);
+        }
         assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
         assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
       }),
