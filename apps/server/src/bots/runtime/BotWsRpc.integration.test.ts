@@ -58,6 +58,7 @@ import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
+import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
@@ -66,6 +67,19 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
 import * as Ws from "../../ws.ts";
 import * as BotService from "./BotService.ts";
+import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
+import * as McpSessionRegistryTestkit from "../../mcp/McpSessionRegistry.testkit.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as SourceControlProviderRegistry from "../../sourceControl/SourceControlProviderRegistry.ts";
+import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import * as VcsProjectConfig from "../../vcs/VcsProjectConfig.ts";
+import * as ProviderTurnStartFixtures from "../../../testkit/ProviderTurnStartFixtures.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 const environmentId = EnvironmentId.make("environment:bots-ws-test");
 
@@ -1383,6 +1397,123 @@ const withBotWsClient = <A, E>(
     return yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
       return yield* use({ client, stateDir, sendCalls });
+    }).pipe(
+      Effect.provide(appLayer),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+      Effect.scoped,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const layerLockNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+const layerLockConfig = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3-bots-ws-lock-",
+}).pipe(Layer.provide(NodeServices.layer));
+const layerLockVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerLockNode));
+const layerLockVcsRegistry = VcsDriverRegistry.layer.pipe(
+  Layer.provide(VcsProjectConfig.layer),
+  Layer.provide(layerLockVcsProcess),
+  Layer.provideMerge(layerLockConfig),
+);
+const layerLockSourceControl = Layer.effect(
+  SourceControlProviderRegistry.SourceControlProviderRegistry,
+  SourceControlProviderRegistry.makeWithProviders([]),
+).pipe(
+  Layer.provide(
+    Layer.mergeAll(layerLockVcsRegistry, TestSourceControlHost.layer()).pipe(
+      Layer.provideMerge(layerLockNode),
+    ),
+  ),
+);
+
+/**
+ * `RuntimeLayer.layer` as `server.ts` builds it: only leaves are stubbed here, so the services
+ * inside — `Orchestrator` and the thread lock it dispatches under — are the production ones.
+ * Nothing in this graph adds a `ThreadCommandExecutor.layer`: it arrives from the runtime layer.
+ */
+const layerProductionOrchestration = RuntimeLayer.layer.pipe(
+  Layer.provide(ProviderTurnStartFixtures.layer),
+  Layer.provideMerge(ModelManifest.layerTest),
+  Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
+  Layer.provideMerge(McpProviderSessions.layer),
+  Layer.provideMerge(McpSessionRegistryTestkit.layer),
+  Layer.provide(CheckpointStore.layer),
+  Layer.provideMerge(layerLockSourceControl),
+  Layer.provideMerge(ProjectStore.layer),
+  Layer.provideMerge(layerLockVcsRegistry),
+  Layer.provideMerge(layerLockVcsProcess),
+  Layer.provideMerge(layerLockConfig),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(NodeCrypto.layer),
+  Layer.provideMerge(FetchHttpClient.layer),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provide(NodeServices.layer),
+);
+
+const withProductionWsClient = <A, E>(
+  use: (context: {
+    readonly client: BotWsClient;
+    readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+    readonly control: ThreadControlStore.ThreadControlStore["Service"];
+    readonly executor: ThreadCommandExecutor.ThreadCommandExecutor["Service"];
+  }) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-ws-production-" });
+    const session = {
+      sessionId: AuthSessionId.make("bots-ws-production"),
+      subject: "bots-ws-production",
+      method: "browser-session-cookie" as const,
+      scopes: [...stage2Scopes],
+    };
+    const layerBotRuntime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+      Layer.orDie,
+    );
+    const appLayer = Ws.layerBotOnlyWsRpc(session).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          layerBotRuntime,
+          BotAutomationService.layerWithOptions().pipe(
+            Layer.provideMerge(Scheduler.layer),
+            Layer.provideMerge(layerBotRuntime),
+          ),
+          Layer.succeed(
+            ServerEnvironment.ServerEnvironment,
+            ServerEnvironment.ServerEnvironment.of({
+              getEnvironmentId: Effect.succeed(environmentId),
+              getDescriptor: Effect.succeed({ environmentId } as never),
+            }),
+          ),
+          Layer.succeed(PeerLinks.PeerLinks, {
+            list: Effect.succeed([]),
+            get: () => Effect.succeedNone,
+          } as unknown as PeerLinks.PeerLinks["Service"]),
+          NodeCrypto.layerSecureRandom,
+        ),
+      ),
+      // The production graph supplies the one thread lock and the thread service it drives.
+      Layer.provideMerge(layerProductionOrchestration),
+      Layer.provideMerge(
+        RpcInstrumentation.makeRpcInstrumentationLayer({
+          userAgent: undefined,
+          surface: undefined,
+        }),
+      ),
+      Layer.orDie,
+    );
+    return yield* Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const control = yield* ThreadControlStore.ThreadControlStore;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      return yield* use({ client, orchestrator, control, executor });
     }).pipe(
       Effect.provide(appLayer),
       Effect.ensuring(
@@ -2768,6 +2899,82 @@ it.effect("bots.workers.list reports the native run state instead of the control
 );
 
 it.effect(
+  "stage 2 adversarial R1: a cross-machine worker reports its own environment on the wire",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Remote Environment Bot",
+            clientRequestId: "remote-worker-env-create",
+          });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId,
+            title: "Check the peer",
+          });
+          const itemId = item.item.itemId;
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+          const peerThreadId = ThreadId.make("thread:worker-remote-peer");
+          // The row a caller in this environment persisted for a peer worker, in either dispatch
+          // shape: the origin column is not the environment the worker runs in.
+          yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            targetEnvironmentId: peerEnvironmentId,
+            originEnvironmentId: environmentId,
+            workerThreadId: peerThreadId,
+            commandId: "command:worker-remote-peer",
+            payload: { prompt: "Check the peer" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-remote-peer",
+          });
+
+          const listed = yield* client[WS_METHODS.botWorkersList]({ botId });
+          decodeWire(WS_METHODS.botWorkersList, listed);
+          assert.lengthOf(listed.workers, 1);
+          const remote = listed.workers[0];
+          // Clients open the worker's thread in this environment; the caller's would be empty.
+          assert.equal(String(remote?.workerEnvironmentId), "env-remote-peer");
+          assert.equal(remote?.runStatus, "unknown");
+
+          const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+          decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+          const snapshotRemote = snapshot.workers.find(
+            (worker) => String(worker.workerThreadId) === String(peerThreadId),
+          );
+          assert.equal(String(snapshotRemote?.workerEnvironmentId), "env-remote-peer");
+
+          // A local worker still reports this environment.
+          const localThreadId = ThreadId.make("thread:worker-local-env");
+          yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            workerThreadId: localThreadId,
+            commandId: "command:worker-local-env",
+            payload: { prompt: "Check here" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-local-env",
+          });
+          const both = yield* client[WS_METHODS.botWorkersList]({ botId });
+          const local = both.workers.find(
+            (worker) => String(worker.workerThreadId) === String(localThreadId),
+          );
+          assert.equal(String(local?.workerEnvironmentId), String(environmentId));
+        }),
+      { wiredAutomation: false },
+    ),
+);
+
+it.effect(
   "a queued handoff notification promotes pending_delivery only after its real receipt",
   () =>
     withBotWsClient(
@@ -3347,5 +3554,69 @@ it.effect(
           assert.equal(handedBack.controlVersion, takenOver.controlVersion + 1);
         }),
       { wiredAutomation: false },
+    ),
+);
+
+/** A fiber that has not finished yet: the lock holder is still blocking it. */
+const isPending = <A, E>(fiber: Fiber.Fiber<A, E>) =>
+  Effect.sync(() => fiber.pollUnsafe() === undefined);
+
+it.effect(
+  "stage 2 adversarial P1-6: ws control transitions wait on the orchestrator's own thread lock",
+  () =>
+    withProductionWsClient(({ client, orchestrator, control, executor }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Production Lock Bot",
+          clientRequestId: "production-lock-create",
+        });
+        const botId = created.bot.botId;
+        const threadId = ThreadId.make("thread:production-control-lock");
+        const bound = yield* control.bindToBot(
+          environmentId,
+          threadId,
+          botId,
+          "binding-production-lock",
+          0,
+        );
+        assert.equal(bound.state, "bot_managed");
+
+        const release = yield* Deferred.make<void>();
+        const entered = yield* Deferred.make<void>();
+        const holder = yield* executor
+          .withLock(
+            threadId,
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+
+        // Neither the bot control transition nor a real orchestration dispatch can pass the lock
+        // the runtime layer exported: both wait for its release.
+        const takeover = yield* client[WS_METHODS.botThreadControlTakeOver]({
+          environmentId,
+          threadId,
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+        const dispatch = yield* orchestrator
+          .dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("production-lock-dispatch"),
+            threadId,
+            title: "Blocked by the shared lock",
+          })
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.isTrue(yield* isPending(takeover));
+        assert.isTrue(yield* isPending(dispatch));
+        assert.equal((yield* control.getState(environmentId, threadId)).state, "bot_managed");
+
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(holder);
+        yield* Fiber.join(takeover).pipe(Effect.timeoutOption("20 seconds"));
+        yield* Fiber.join(dispatch).pipe(Effect.timeoutOption("20 seconds"));
+        assert.equal((yield* control.getState(environmentId, threadId)).state, "user_taken_over");
+      }),
     ),
 );

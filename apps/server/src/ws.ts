@@ -3579,9 +3579,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const config = yield* ServerConfig.ServerConfig;
       const botAnswer = yield* BotAnswerService.BotAnswerService;
       const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
-      const threadCommandExecutor = Option.getOrUndefined(
-        yield* Effect.serviceOption(ThreadCommandExecutor.ThreadCommandExecutor),
-      );
+      const threadCommandExecutor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       // An explicit local control transition serializes with message.dispatch on the same
       // thread, so a takeover and the bot send it must quarantine cannot interleave.
       const localThreadLock = <A, E, R>(
@@ -3589,7 +3587,6 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         threadId: ThreadId,
         effect: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, E, R> =>
-        threadCommandExecutor !== undefined &&
         String(environmentId) === String(currentEnvironmentId)
           ? threadCommandExecutor.withLock(threadId, effect)
           : effect;
@@ -3690,6 +3687,8 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       /**
        * Adds the honest native run state to each worker. A remote worker's run is unreadable
        * here, so it reports `unknown` instead of borrowing its local control state.
+       * `workerEnvironmentId` is the worker's own environment: clients open its thread there, so
+       * a cross-machine worker must never report the caller's environment.
        */
       const botWorkerViews = (workers: ReadonlyArray<BotHandoffService.WorkerWithControl>) =>
         Effect.forEach(
@@ -3700,7 +3699,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   .getThreadShell(ThreadId.make(worker.workerThreadId))
                   .pipe(Effect.orElseSucceed(() => null))
               : Effect.succeed(null)
-            ).pipe(Effect.map((shell) => ({ ...worker, ...botWorkerRunFields(shell) }))),
+            ).pipe(
+              Effect.map((shell) => ({
+                ...worker,
+                workerEnvironmentId: worker.targetEnvironmentId,
+                ...botWorkerRunFields(shell),
+              })),
+            ),
           { concurrency: "unbounded" },
         );
 

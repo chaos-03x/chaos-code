@@ -425,6 +425,9 @@ export const layerCore = Layer.mergeAll(
 );
 
 const layerLeaves = Layer.mergeAll(
+  // Merged out, not only provided: the WebSocket layer serializes an explicit control transition
+  // on the same thread lock `Orchestrator.dispatch` holds. Memoized, both are one lock.
+  ThreadCommandExecutor.layer,
   ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
   // The adapters' drivers take this same layer, so memoization shares one queue.
   ProviderContinuationRequests.layer,

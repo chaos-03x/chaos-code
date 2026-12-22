@@ -2396,3 +2396,103 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "stage 2 adversarial R1: a cross-machine dispatch records the worker's own environment",
+  () =>
+    withRuntimeDir(() =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-worker-env";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "remote-worker-env-item", title: "Check the peer", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-worker-env-dispatch",
+            itemId,
+            chatId,
+            // The caller sits in env-bot-mcp; the worker itself runs on the peer.
+            targetEnvironmentId: peerEnvironmentId,
+            workerThreadId: "thread-remote-peer-worker",
+            payload: { prompt: "Check the peer" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError).toBe(false);
+        expect(dispatched.structuredContent).toMatchObject({
+          targetEnvironmentId: peerEnvironmentId,
+          workerThreadId: "thread-remote-peer-worker",
+          dispatchStatus: "planned",
+          replayed: false,
+        });
+
+        const db = yield* BotDatabase.BotDatabase;
+        const workerEnvironments = (dispatchId: string) =>
+          db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly worker_environment_id: string;
+                  readonly target_environment_id: string;
+                }>`
+                  SELECT worker_environment_id, target_environment_id
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${dispatchId}
+                `,
+            ),
+          );
+        // The record names where the worker runs, so a client opening it reaches the peer.
+        expect(yield* workerEnvironments("remote-worker-env-dispatch")).toEqual([
+          { worker_environment_id: "env-remote-peer", target_environment_id: "env-remote-peer" },
+        ]);
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const listed = yield* handoff.listWorkers({ botId, itemId });
+        expect(listed.map((worker) => String(worker.workerEnvironmentId))).toEqual([
+          "env-remote-peer",
+        ]);
+
+        // Naming the worker's own environment must not make the dispatch look local: the peer
+        // still cannot carry attachments.
+        const refused = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-worker-env-attachments",
+            itemId,
+            chatId,
+            targetEnvironmentId: peerEnvironmentId,
+            workerThreadId: "thread-remote-peer-worker-2",
+            attachments: [
+              { path: "/tmp/spec.pdf", name: "spec.pdf", mediaType: "application/pdf" },
+            ],
+            payload: { prompt: "Read the attached spec" },
+          },
+          boundScope,
+        );
+        expect(refused.isError).toBe(true);
+        const failure = declaredFailure(refused);
+        expect(failure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect(String(failure?.["message"])).toContain("cannot carry attachments");
+        expect(yield* workerEnvironments("remote-worker-env-attachments")).toEqual([]);
+      }),
+    ),
+);

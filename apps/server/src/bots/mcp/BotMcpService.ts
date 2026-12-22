@@ -2690,7 +2690,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     const dispatchId = optionalTrimmed(input.dispatchId) ?? input.clientRequestId;
     const targetEnvironmentId = input.targetEnvironmentId ?? scope.environmentId;
     // The calling environment is the origin; the requested target may be a linked peer. Passing
-    // both lets the handoff service enforce cross-machine capabilities (attachments today).
+    // both lets the handoff service enforce cross-machine capabilities (attachments today), while
+    // the worker record names the environment the worker itself runs in.
     const originEnvironmentId = scope.environmentId;
     const commandId =
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
@@ -2699,7 +2700,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         botId: binding.botId,
         itemId: input.itemId,
         chatId: input.chatId,
-        workerEnvironmentId: originEnvironmentId,
+        workerEnvironmentId: targetEnvironmentId,
         targetEnvironmentId,
         originEnvironmentId,
         ...(input.workerThreadId === undefined ? {} : { workerThreadId: input.workerThreadId }),
