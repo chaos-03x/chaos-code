@@ -620,61 +620,75 @@ interface ThreadControlCheckRow {
   readonly control_version: number;
 }
 
-const assertAuthoritativeEpochWithSql = Effect.fnUntraced(function* (
+interface CoordinatorStateCheckRow {
+  readonly active_machine_id: string;
+  readonly active_epoch: number;
+  readonly status: string;
+}
+
+interface BotAuthorityRow {
+  readonly activeEpoch: number;
+  readonly coordinator: CoordinatorStateCheckRow | undefined;
+  readonly botStatus: string | undefined;
+}
+
+const readBotAuthorityWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   botId: string,
-  mode: "read" | "write",
 ) {
-  let activeEpoch: number | undefined;
-  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+  const hasBotStatus = yield* tableHasColumnWithSql(sql, "bots", "status");
+  let botActiveEpoch: number;
+  let botStatus: string | undefined;
+  if (hasBotStatus) {
     const rows = yield* sql<{ readonly active_epoch: number; readonly status: string }>`
       SELECT active_epoch, status
-      FROM bot_coordinator_state
+      FROM bots
       WHERE bot_id = ${botId}
       LIMIT 1
     `;
-    const coordinator = rows[0];
-    if (coordinator !== undefined) {
-      if (mode === "write" && coordinator.status !== "active") {
-        return yield* bindingFailure(
-          `Bot coordinator is ${coordinator.status}; refusing bot writes until it is active.`,
-        );
-      }
-      activeEpoch = Number(coordinator.active_epoch);
+    const bot = rows[0];
+    if (bot === undefined) {
+      return yield* bindingFailure("The bot bound to this session no longer exists.");
     }
-  }
-  if (activeEpoch === undefined) {
+    botActiveEpoch = Number(bot.active_epoch ?? 1);
+    botStatus = bot.status;
+  } else {
     const rows = yield* sql<{ readonly active_epoch: number }>`
       SELECT active_epoch
       FROM bots
       WHERE bot_id = ${botId}
       LIMIT 1
     `;
-    if (rows[0] === undefined) {
+    const bot = rows[0];
+    if (bot === undefined) {
       return yield* bindingFailure("The bot bound to this session no longer exists.");
     }
-    activeEpoch = Number(rows[0].active_epoch ?? 1);
+    botActiveEpoch = Number(bot.active_epoch ?? 1);
   }
-  if (mode === "write" && (yield* tableHasColumnWithSql(sql, "bots", "status"))) {
-    const rows = yield* sql<{ readonly status: string }>`
-      SELECT status
-      FROM bots
+  let coordinator: CoordinatorStateCheckRow | undefined;
+  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+    const rows = yield* sql<CoordinatorStateCheckRow>`
+      SELECT active_machine_id, active_epoch, status
+      FROM bot_coordinator_state
       WHERE bot_id = ${botId}
       LIMIT 1
     `;
-    if (rows[0] !== undefined && rows[0].status !== "active") {
-      return yield* bindingFailure(
-        `Bot ${botId} is ${rows[0].status}; refusing bot writes for a non-active bot.`,
-      );
-    }
+    coordinator = rows[0];
   }
-  return activeEpoch;
+  return {
+    activeEpoch: coordinator === undefined ? botActiveEpoch : Number(coordinator.active_epoch),
+    coordinator,
+    botStatus,
+  } satisfies BotAuthorityRow;
 });
+
+type BotMcpBindingAccess = "coordinator" | "worker";
 
 const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(function* (
   sql: SqlClient.SqlClient,
   scope: McpInvocationContext.McpInvocationScope,
   mode: "read" | "write",
+  access: BotMcpBindingAccess = "coordinator",
 ) {
   const thread = scope.thread;
   if (thread === undefined) {
@@ -736,14 +750,66 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
   if (row.role_kind !== "conversation" && row.role_kind !== "work") {
     return yield* bindingFailure("This bot session binding has an unknown thread role.");
   }
-  const activeEpoch = yield* assertAuthoritativeEpochWithSql(sql, row.bot_id, mode);
-  if (Number(row.epoch) !== activeEpoch) {
+  const isConversation = row.role_kind === "conversation";
+  const isWork = row.role_kind === "work";
+  const bindingEpoch = Number(row.epoch);
+  const authority = yield* readBotAuthorityWithSql(sql, row.bot_id);
+  if (mode === "write" && authority.botStatus !== undefined && authority.botStatus !== "active") {
     return yield* bindingFailure(
-      `This bot session binding is from epoch ${row.epoch}, but bot ${row.bot_id} is now at epoch ${activeEpoch}. Rebind a fresh session before using bot tools.`,
+      `Bot ${row.bot_id} is ${authority.botStatus}; refusing bot writes for a non-active bot.`,
     );
   }
+  const coordinator = authority.coordinator;
+  if (coordinator !== undefined) {
+    const requireCoordinator = isConversation || access === "coordinator";
+    if (requireCoordinator) {
+      if (coordinator.status !== "active") {
+        return yield* bindingFailure(
+          `Bot coordinator is ${coordinator.status}; refusing bot session operations until it is active.`,
+        );
+      }
+      if (coordinator.active_machine_id !== row.environment_id) {
+        return yield* bindingFailure(
+          "This machine is no longer the active coordinator for this bot.",
+        );
+      }
+      if (Number(coordinator.active_epoch) !== bindingEpoch) {
+        return yield* bindingFailure(
+          `This bot session binding is from epoch ${bindingEpoch}, but bot ${row.bot_id} is now at epoch ${Number(coordinator.active_epoch)}. Rebind a fresh session before using bot tools.`,
+        );
+      }
+    } else if (isWork && authority.botStatus !== undefined && authority.botStatus !== "active") {
+      return yield* bindingFailure(
+        `Bot ${row.bot_id} is ${authority.botStatus}; refusing bot session operations for a non-active bot.`,
+      );
+    }
+  } else if (bindingEpoch !== authority.activeEpoch) {
+    return yield* bindingFailure(
+      `This bot session binding is from epoch ${bindingEpoch}, but bot ${row.bot_id} is now at epoch ${authority.activeEpoch}. Rebind a fresh session before using bot tools.`,
+    );
+  }
+  if (isConversation && (yield* tableExistsWithSql(sql, "chat_bindings"))) {
+    const chatBindings = yield* sql<{
+      readonly is_current: number;
+      readonly environment_id: string;
+    }>`
+      SELECT is_current, environment_id
+      FROM chat_bindings
+      WHERE thread_id = ${row.thread_id}
+      ORDER BY is_current DESC
+      LIMIT 1
+    `;
+    const chatBinding = chatBindings[0];
+    if (
+      chatBinding !== undefined &&
+      (Number(chatBinding.is_current) !== 1 || chatBinding.environment_id !== row.environment_id)
+    ) {
+      return yield* bindingFailure(
+        "This conversation binding is no longer current on this machine.",
+      );
+    }
+  }
   const controlTableExists = yield* tableExistsWithSql(sql, "bot_thread_control");
-  const isWork = row.role_kind === "work";
   if (isWork && !controlTableExists) {
     return yield* bindingFailure(
       "Work bindings require a bot-managed thread control record, but the control table is missing.",
@@ -788,7 +854,7 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     threadId: thread.threadId,
     providerInstanceId: thread.providerInstanceId,
     providerSessionId: thread.providerSessionId,
-    epoch: activeEpoch,
+    epoch: authority.activeEpoch,
   };
 });
 
@@ -1384,13 +1450,21 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
-    options?: { readonly mode?: "read" | "write" | undefined },
+    options?: {
+      readonly mode?: "read" | "write" | undefined;
+      readonly access?: BotMcpBindingAccess | undefined;
+    },
   ): Effect.Effect<A, OrchestratorMcpFailure> =>
     database
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          const binding = yield* resolveBindingWithSql(sql, scope, options?.mode ?? "read");
+          const binding = yield* resolveBindingWithSql(
+            sql,
+            scope,
+            options?.mode ?? "read",
+            options?.access,
+          );
           yield* assertClaims(binding, input);
           return yield* effect(sql, binding);
         }),
@@ -1401,19 +1475,22 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
-  ): Effect.Effect<A, OrchestratorMcpFailure> => withBot(scope, input, effect, { mode: "write" });
+    options?: { readonly access?: BotMcpBindingAccess | undefined },
+  ): Effect.Effect<A, OrchestratorMcpFailure> =>
+    withBot(scope, input, effect, { mode: "write", access: options?.access });
 
   /** Resolves the explicit non-TOFU session binding and its claims in one transaction. */
   const authorizeBotAction = (
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     mode: "read" | "write",
+    access?: BotMcpBindingAccess,
   ): Effect.Effect<BotSessionBinding, OrchestratorMcpFailure> =>
     database
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          const binding = yield* resolveBindingWithSql(sql, scope, mode);
+          const binding = yield* resolveBindingWithSql(sql, scope, mode, access);
           yield* assertClaims(binding, input);
           return binding;
         }),
@@ -1497,24 +1574,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: BotMemoryReadInput,
   ) {
     yield* validateMemoryPath(input.path);
-    return yield* withBot(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const rows = yield* sql<HomeFileRow>`
+    return yield* withBot(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const rows = yield* sql<HomeFileRow>`
           SELECT content, revision, updated_at
           FROM bot_home_files
           WHERE bot_id = ${binding.botId} AND path = ${input.path}
           LIMIT 1
         `;
-        const file = rows[0];
-        return {
-          botId: binding.botId,
-          path: input.path,
-          revision: file?.revision ?? 0,
-          content: file?.content ?? null,
-          updatedAt: file?.updated_at ?? null,
-          epoch: binding.epoch,
-        };
-      }),
+          const file = rows[0];
+          return {
+            botId: binding.botId,
+            path: input.path,
+            revision: file?.revision ?? 0,
+            content: file?.content ?? null,
+            updatedAt: file?.updated_at ?? null,
+            epoch: binding.epoch,
+          };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2211,22 +2292,26 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemListInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const status = input.status ?? null;
-        const rows = yield* sql<ItemRow>`
+    return yield* withBot(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const status = input.status ?? null;
+          const rows = yield* sql<ItemRow>`
           SELECT *
           FROM items
           WHERE bot_id = ${binding.botId}
             AND (${status} IS NULL OR status = ${status})
           ORDER BY number ASC, item_id ASC
         `;
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          items: rows.map(toItemView),
-        };
-      }),
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            items: rows.map(toItemView),
+          };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2234,30 +2319,33 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemUpdateInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const current = yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
-        const currentVersion = Number(current.version);
-        if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
-          return yield* invalidRequest(
-            `Version conflict for bot item "${input.itemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
-          );
-        }
-        const title = input.title === undefined ? current.title : input.title.trim();
-        if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
-        const status = input.status ?? toItemStatus(current.status);
-        const description =
-          input.description === undefined ? current.description : input.description;
-        const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
-        const snoozedUntil =
-          input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
-        const wasTerminal = isItemTerminal(toItemStatus(current.status));
-        const nextTerminal = isItemTerminal(status);
-        let closeNote = input.closeNote === undefined ? current.close_note : input.closeNote;
-        if (wasTerminal && !nextTerminal) closeNote = null;
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const closedAt = nextTerminal ? (current.closed_at ?? nowIso) : null;
-        const updatedRows = yield* sql<ItemRow>`
+    return yield* withBotWrite(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const current = yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
+          const currentVersion = Number(current.version);
+          if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+            return yield* invalidRequest(
+              `Version conflict for bot item "${input.itemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
+            );
+          }
+          const title = input.title === undefined ? current.title : input.title.trim();
+          if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
+          const status = input.status ?? toItemStatus(current.status);
+          const description =
+            input.description === undefined ? current.description : input.description;
+          const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
+          const snoozedUntil =
+            input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
+          const wasTerminal = isItemTerminal(toItemStatus(current.status));
+          const nextTerminal = isItemTerminal(status);
+          let closeNote = input.closeNote === undefined ? current.close_note : input.closeNote;
+          if (wasTerminal && !nextTerminal) closeNote = null;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const closedAt = nextTerminal ? (current.closed_at ?? nowIso) : null;
+          const updatedRows = yield* sql<ItemRow>`
           UPDATE items
           SET
             title = ${title},
@@ -2273,14 +2361,15 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
           RETURNING *
         `;
-        const row = updatedRows[0];
-        if (row === undefined) {
-          return yield* invalidRequest(
-            `Bot item "${input.itemId}" was not found for the bound bot.`,
-          );
-        }
-        return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
-      }),
+          const row = updatedRows[0];
+          if (row === undefined) {
+            return yield* invalidRequest(
+              `Bot item "${input.itemId}" was not found for the bound bot.`,
+            );
+          }
+          return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2288,45 +2377,48 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemCommentInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        if (input.body.trim().length === 0) {
-          return yield* invalidRequest("Comment body must not be empty.");
-        }
-        const authorKind = input.authorKind ?? "bot";
-        const authorId = optionalTrimmed(input.authorId);
-        const clientRequestId = optionalTrimmed(input.clientRequestId);
-        if (clientRequestId === null) {
-          return yield* invalidRequest("clientRequestId must not be empty.");
-        }
-        yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
-        const existingRows = yield* sql<ItemCommentRow>`
+    return yield* withBotWrite(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          if (input.body.trim().length === 0) {
+            return yield* invalidRequest("Comment body must not be empty.");
+          }
+          const authorKind = input.authorKind ?? "bot";
+          const authorId = optionalTrimmed(input.authorId);
+          const clientRequestId = optionalTrimmed(input.clientRequestId);
+          if (clientRequestId === null) {
+            return yield* invalidRequest("clientRequestId must not be empty.");
+          }
+          yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
+          const existingRows = yield* sql<ItemCommentRow>`
           SELECT *
           FROM item_comments
           WHERE item_id = ${input.itemId} AND client_request_id = ${clientRequestId}
           LIMIT 1
         `;
-        const existing = existingRows[0];
-        if (existing !== undefined) {
-          if (
-            existing.author_kind === authorKind &&
-            existing.author_id === authorId &&
-            existing.body === input.body
-          ) {
-            return {
-              botId: binding.botId,
-              epoch: binding.epoch,
-              comment: toItemCommentView(existing),
-              replayed: true,
-            };
+          const existing = existingRows[0];
+          if (existing !== undefined) {
+            if (
+              existing.author_kind === authorKind &&
+              existing.author_id === authorId &&
+              existing.body === input.body
+            ) {
+              return {
+                botId: binding.botId,
+                epoch: binding.epoch,
+                comment: toItemCommentView(existing),
+                replayed: true,
+              };
+            }
+            return yield* invalidRequest(
+              `clientRequestId "${clientRequestId}" was already used for a different bot_item_comment. Retry with identical body or use a new clientRequestId.`,
+            );
           }
-          return yield* invalidRequest(
-            `clientRequestId "${clientRequestId}" was already used for a different bot_item_comment. Retry with identical body or use a new clientRequestId.`,
-          );
-        }
-        const commentId = newId("comment");
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`
+          const commentId = newId("comment");
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
           INSERT INTO item_comments (
             comment_id,
             item_id,
@@ -2345,27 +2437,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             ${nowIso}
           )
         `;
-        yield* sql`
+          yield* sql`
           UPDATE items
           SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
           WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
         `;
-        const rows = yield* sql<ItemCommentRow>`
+          const rows = yield* sql<ItemCommentRow>`
           SELECT * FROM item_comments WHERE comment_id = ${commentId} LIMIT 1
         `;
-        const row = rows[0];
-        if (row === undefined) {
-          return yield* invalidRequest(
-            `Bot item comment "${commentId}" was not found after saving.`,
-          );
-        }
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          comment: toItemCommentView(row),
-          replayed: false,
-        };
-      }),
+          const row = rows[0];
+          if (row === undefined) {
+            return yield* invalidRequest(
+              `Bot item comment "${commentId}" was not found after saving.`,
+            );
+          }
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            comment: toItemCommentView(row),
+            replayed: false,
+          };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2373,11 +2466,15 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitUpsertInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const wait = yield* upsertWaitWithSql(sql, binding.botId, input);
-        return { botId: binding.botId, epoch: binding.epoch, wait };
-      }),
+    return yield* withBotWrite(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const wait = yield* upsertWaitWithSql(sql, binding.botId, input);
+          return { botId: binding.botId, epoch: binding.epoch, wait };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2385,20 +2482,23 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitResolveInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
-        if (toWaitStatus(current.status) !== "active") {
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            wait: toWaitView(current),
-          };
-        }
-        const status = input.status ?? "resolved";
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const resolution = input.resolution === undefined ? current.resolution : input.resolution;
-        const updatedRows = yield* sql<WaitRow>`
+    return yield* withBotWrite(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
+          if (toWaitStatus(current.status) !== "active") {
+            return {
+              botId: binding.botId,
+              epoch: binding.epoch,
+              wait: toWaitView(current),
+            };
+          }
+          const status = input.status ?? "resolved";
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const resolution = input.resolution === undefined ? current.resolution : input.resolution;
+          const updatedRows = yield* sql<WaitRow>`
           UPDATE waits
           SET
             status = ${status},
@@ -2408,14 +2508,15 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           WHERE wait_id = ${input.waitId} AND bot_id = ${binding.botId}
           RETURNING *
         `;
-        const row = updatedRows[0];
-        if (row === undefined) {
-          return yield* invalidRequest(
-            `Bot wait "${input.waitId}" was not found for the bound bot.`,
-          );
-        }
-        return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
-      }),
+          const row = updatedRows[0];
+          if (row === undefined) {
+            return yield* invalidRequest(
+              `Bot wait "${input.waitId}" was not found for the bound bot.`,
+            );
+          }
+          return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2475,43 +2576,47 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAskOwnerInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const title = input.title.trim();
-        if (title.length === 0) return yield* invalidRequest("Ask title must not be empty.");
-        const explicitItemId = optionalTrimmed(input.itemId);
-        if (input.itemId !== undefined && explicitItemId === null) {
-          return yield* invalidRequest("itemId must not be empty.");
-        }
-        const chatId = optionalTrimmed(input.chatId);
-        if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
-        const clientRequestId = optionalTrimmed(input.clientRequestId);
-        if (input.clientRequestId !== undefined && clientRequestId === null) {
-          return yield* invalidRequest("clientRequestId must not be empty.");
-        }
-        const askKind: BotMcpAskKind | null = input.ask === null ? null : (input.ask ?? "decision");
-        const metadata = input.metadata ?? {};
-        const question = optionalTrimmed(input.question) ?? title;
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-
-        let itemRow: ItemRow;
-        if (explicitItemId !== null) {
-          const current = yield* requireOwnedItemRow(sql, binding.botId, explicitItemId);
-          const currentVersion = Number(current.version);
-          if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
-            return yield* invalidRequest(
-              `Version conflict for bot item "${explicitItemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
-            );
+    return yield* withBotWrite(
+      scope,
+      input,
+      (sql, binding) =>
+        Effect.gen(function* () {
+          const title = input.title.trim();
+          if (title.length === 0) return yield* invalidRequest("Ask title must not be empty.");
+          const explicitItemId = optionalTrimmed(input.itemId);
+          if (input.itemId !== undefined && explicitItemId === null) {
+            return yield* invalidRequest("itemId must not be empty.");
           }
-          const description =
-            input.description === undefined ? current.description : input.description;
-          const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
-          const snoozedUntil =
-            input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
-          const closeNote = isItemTerminal(toItemStatus(current.status))
-            ? null
-            : current.close_note;
-          const updatedRows = yield* sql<ItemRow>`
+          const chatId = optionalTrimmed(input.chatId);
+          if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
+          const clientRequestId = optionalTrimmed(input.clientRequestId);
+          if (input.clientRequestId !== undefined && clientRequestId === null) {
+            return yield* invalidRequest("clientRequestId must not be empty.");
+          }
+          const askKind: BotMcpAskKind | null =
+            input.ask === null ? null : (input.ask ?? "decision");
+          const metadata = input.metadata ?? {};
+          const question = optionalTrimmed(input.question) ?? title;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+
+          let itemRow: ItemRow;
+          if (explicitItemId !== null) {
+            const current = yield* requireOwnedItemRow(sql, binding.botId, explicitItemId);
+            const currentVersion = Number(current.version);
+            if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+              return yield* invalidRequest(
+                `Version conflict for bot item "${explicitItemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
+              );
+            }
+            const description =
+              input.description === undefined ? current.description : input.description;
+            const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
+            const snoozedUntil =
+              input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
+            const closeNote = isItemTerminal(toItemStatus(current.status))
+              ? null
+              : current.close_note;
+            const updatedRows = yield* sql<ItemRow>`
             UPDATE items
             SET
               title = ${title},
@@ -2527,65 +2632,65 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             WHERE item_id = ${explicitItemId} AND bot_id = ${binding.botId}
             RETURNING *
           `;
-          const updated = updatedRows[0];
-          if (updated === undefined) {
-            return yield* invalidRequest(
-              `Bot item "${explicitItemId}" was not found for the bound bot.`,
-            );
-          }
-          itemRow = updated;
-        } else {
-          const description = input.description ?? null;
-          const doneMeans = input.doneMeans ?? null;
-          const snoozedUntil = input.snoozedUntil ?? null;
-          const requestJson = serializeJson({
-            itemId: null,
-            chatId,
-            title,
-            description,
-            doneMeans,
-            status: "needs_you",
-            snoozedUntil,
-          });
-          if (clientRequestId !== null) {
-            const existingRows = yield* sql<ItemRow>`
+            const updated = updatedRows[0];
+            if (updated === undefined) {
+              return yield* invalidRequest(
+                `Bot item "${explicitItemId}" was not found for the bound bot.`,
+              );
+            }
+            itemRow = updated;
+          } else {
+            const description = input.description ?? null;
+            const doneMeans = input.doneMeans ?? null;
+            const snoozedUntil = input.snoozedUntil ?? null;
+            const requestJson = serializeJson({
+              itemId: null,
+              chatId,
+              title,
+              description,
+              doneMeans,
+              status: "needs_you",
+              snoozedUntil,
+            });
+            if (clientRequestId !== null) {
+              const existingRows = yield* sql<ItemRow>`
               SELECT *
               FROM items
               WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
               LIMIT 1
             `;
-            const existing = existingRows[0];
-            if (existing !== undefined) {
-              if (existing.create_request_json === requestJson) {
-                const waitRows = yield* sql<WaitRow>`
+              const existing = existingRows[0];
+              if (existing !== undefined) {
+                if (existing.create_request_json === requestJson) {
+                  const waitRows = yield* sql<WaitRow>`
                   SELECT *
                   FROM waits
                   WHERE bot_id = ${binding.botId} AND item_id = ${existing.item_id} AND status = 'active'
                   ORDER BY created_at DESC, wait_id DESC
                   LIMIT 1
                 `;
-                const activeWait = waitRows[0];
-                return {
-                  botId: binding.botId,
-                  epoch: binding.epoch,
-                  item: toItemView(existing),
-                  wait: activeWait === undefined ? null : toWaitView(activeWait),
-                  replayed: true,
-                };
+                  const activeWait = waitRows[0];
+                  return {
+                    botId: binding.botId,
+                    epoch: binding.epoch,
+                    item: toItemView(existing),
+                    wait: activeWait === undefined ? null : toWaitView(activeWait),
+                    replayed: true,
+                  };
+                }
+                return yield* invalidRequest(
+                  `clientRequestId "${clientRequestId}" was already used for a different bot_ask_owner. Retry with identical fields or use a new clientRequestId.`,
+                );
               }
-              return yield* invalidRequest(
-                `clientRequestId "${clientRequestId}" was already used for a different bot_ask_owner. Retry with identical fields or use a new clientRequestId.`,
-              );
             }
-          }
-          const numberRows = yield* sql<{ readonly number: number }>`
+            const numberRows = yield* sql<{ readonly number: number }>`
             SELECT COALESCE(MAX(number), 0) + 1 AS number
             FROM items
             WHERE bot_id = ${binding.botId}
           `;
-          const number = Number(numberRows[0]?.number ?? 1);
-          const itemId = newId("item");
-          yield* sql`
+            const number = Number(numberRows[0]?.number ?? 1);
+            const itemId = newId("item");
+            yield* sql`
             INSERT INTO items (
               item_id,
               bot_id,
@@ -2624,40 +2729,41 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               NULL
             )
           `;
-          const createdRows = yield* sql<ItemRow>`
+            const createdRows = yield* sql<ItemRow>`
             SELECT * FROM items WHERE item_id = ${itemId} LIMIT 1
           `;
-          const created = createdRows[0];
-          if (created === undefined) {
-            return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
+            const created = createdRows[0];
+            if (created === undefined) {
+              return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
+            }
+            itemRow = created;
           }
-          itemRow = created;
-        }
 
-        let wait: BotMcpWaitView | null = null;
-        if (askKind !== null) {
-          wait = yield* upsertWaitWithSql(sql, binding.botId, {
-            chatId,
-            itemId: itemRow.item_id,
-            kind: askKind,
-            reason: question,
-            status: "active",
-            metadata: { ...metadata, ask: askKind },
-          });
-          const refreshedRows = yield* sql<ItemRow>`
+          let wait: BotMcpWaitView | null = null;
+          if (askKind !== null) {
+            wait = yield* upsertWaitWithSql(sql, binding.botId, {
+              chatId,
+              itemId: itemRow.item_id,
+              kind: askKind,
+              reason: question,
+              status: "active",
+              metadata: { ...metadata, ask: askKind },
+            });
+            const refreshedRows = yield* sql<ItemRow>`
             SELECT * FROM items WHERE item_id = ${itemRow.item_id} AND bot_id = ${binding.botId} LIMIT 1
           `;
-          const refreshed = refreshedRows[0];
-          if (refreshed !== undefined) itemRow = refreshed;
-        }
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          item: toItemView(itemRow),
-          wait,
-          replayed: false,
-        };
-      }),
+            const refreshed = refreshedRows[0];
+            if (refreshed !== undefined) itemRow = refreshed;
+          }
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            item: toItemView(itemRow),
+            wait,
+            replayed: false,
+          };
+        }),
+      { access: "worker" },
     );
   });
 
@@ -2753,7 +2859,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWorkerReportInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write");
+    const binding = yield* authorizeBotAction(scope, input, "write", "worker");
     const handoff = yield* resolveHandoffService();
     const result = yield* handoff
       .routeWorkerReport({

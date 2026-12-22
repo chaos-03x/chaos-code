@@ -1026,7 +1026,7 @@ it.effect("refuses writes for paused bots, inactive coordinators, and cross-bot 
           (sql) => sql`
           INSERT INTO bot_coordinator_state (
             bot_id, active_machine_id, active_epoch, status, updated_at
-          ) VALUES ('bot-1', 'machine-a', 1, 'recovering', ${seededAt})
+          ) VALUES ('bot-1', ${String(environmentId)}, 1, 'recovering', ${seededAt})
         `,
         ),
       );
@@ -1080,6 +1080,214 @@ it.effect("refuses writes for paused bots, inactive coordinators, and cross-bot 
       expect(yield* countRevisions("bot-2")).toBe(0);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
+);
+
+it.effect(
+  "refuses conversation writes from the old coordinator even at a matching epoch while allowing worker reports",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botId = "bot-authority";
+        yield* seedBot(botId, 1);
+        const db = yield* BotDatabase.BotDatabase;
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+              ) VALUES (
+                ${botId}, ${String(environmentId)}, 1, 'active', NULL, ${seededAt}
+              )
+            `,
+          ),
+        );
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          epoch: 1,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "authority-item", title: "Work on W", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const initialWrite = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "authority-before", path: memoryPath, content: "before" },
+          boundScope,
+        );
+        expect(initialWrite.isError).toBe(false);
+
+        // The coordinator moves to machine B at epoch 2; machine A still holds old rows.
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${botId}`;
+              yield* sql`
+                UPDATE bot_coordinator_state
+                SET active_machine_id = 'machine-B', active_epoch = 2, updated_at = ${seededAt}
+                WHERE bot_id = ${botId}
+              `;
+            }),
+          ),
+        );
+
+        // A forged conversation binding on A that claims the new epoch 2 is still refused.
+        const forgedThreadId = ThreadId.make("thread-forged-on-a");
+        yield* bindSession({
+          botId,
+          threadId: forgedThreadId,
+          providerSessionId: "session-forged-on-a",
+          epoch: 2,
+        });
+        const forgedScope = threadScope(forgedThreadId, "session-forged-on-a");
+        const forgedWrite = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "authority-forged", path: memoryPath, content: "forged" },
+          forgedScope,
+        );
+        expect(forgedWrite.isError).toBe(true);
+        expect(declaredFailure(forgedWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+          message: expect.stringContaining("no longer the active coordinator"),
+        });
+        const staleWrite = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "authority-stale", path: memoryPath, content: "stale" },
+          boundScope,
+        );
+        expect(staleWrite.isError).toBe(true);
+        expect(declaredFailure(staleWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        // A real conversation binding on the new coordinator B can still write at epoch 2.
+        const bThreadId = ThreadId.make("thread-conversation-on-b");
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMcpService.issueBotSessionBindingWithSql(sql, {
+              botId,
+              environmentId: "machine-B",
+              threadId: String(bThreadId),
+              providerInstanceId,
+              providerSessionId: "session-conversation-on-b",
+              bindingId: "chat:b:g1",
+              botEpoch: 2,
+              roleKind: "conversation",
+              controlVersion: 0,
+            }),
+          ),
+        );
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(bThreadId, "session-conversation-on-b"),
+          environmentId: EnvironmentId.make("machine-B"),
+        };
+        const bWrite = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "authority-b-write", path: memoryPath, content: "from B" },
+          bScope,
+        );
+        expect(bWrite.isError).toBe(false);
+        expect(bWrite.structuredContent).toMatchObject({ content: "from B", epoch: 2 });
+
+        // A work binding on machine W still reports on its item and comments, but cannot write memory.
+        const workerEnvironmentId = EnvironmentId.make("machine-W");
+        const workerThreadId = ThreadId.make("thread-work-on-w");
+        const workerBindingId = "binding-work-w";
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const workerControl = yield* store.bindToBot(
+          workerEnvironmentId,
+          workerThreadId,
+          botId,
+          workerBindingId,
+          0,
+        );
+        expect(workerControl.state).toBe("bot_managed");
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMcpService.issueBotSessionBindingWithSql(sql, {
+              botId,
+              environmentId: String(workerEnvironmentId),
+              threadId: String(workerThreadId),
+              providerInstanceId,
+              providerSessionId: "session-work-on-w",
+              bindingId: workerBindingId,
+              botEpoch: 1,
+              roleKind: "work",
+              controlVersion: workerControl.controlVersion,
+            }),
+          ),
+        );
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_workers (
+                worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                project_id, workspace_root, command_id, command_type, binding_id,
+                outbox_action_id, bot_epoch, control_version, dispatch_status,
+                created_at, updated_at, payload_json
+              ) VALUES (
+                'worker-on-w', 'authority-worker-w', ${botId}, ${itemId}, ${chatId}, ${chatId},
+                ${String(workerEnvironmentId)}, ${String(workerThreadId)},
+                ${String(workerEnvironmentId)}, 'authority-dispatch-w',
+                NULL, NULL, 'command:authority-dispatch-w', 'worker.dispatch', ${workerBindingId},
+                'outbox-authority-w', 1, ${workerControl.controlVersion}, 'running',
+                ${seededAt}, ${seededAt}, '{}'
+              )
+            `,
+          ),
+        );
+        const workerScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(workerThreadId, "session-work-on-w"),
+          environmentId: workerEnvironmentId,
+        };
+        const report = yield* callTool(
+          "bot_worker_report",
+          { workerId: "worker-on-w", clientRequestId: "worker-report-w", body: "Finished on W" },
+          workerScope,
+        );
+        expect(report.isError).toBe(false);
+        expect(report.structuredContent).toMatchObject({ botId, workerId: "worker-on-w", itemId });
+        const comment = yield* callTool(
+          "bot_item_comment",
+          { clientRequestId: "worker-comment-w", itemId, body: "Comment from W" },
+          workerScope,
+        );
+        expect(comment.isError).toBe(false);
+        const workerWrite = yield* callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "worker-write-w",
+            path: memoryPath,
+            content: "worker must not write memory",
+          },
+          workerScope,
+        );
+        expect(workerWrite.isError).toBe(true);
+        expect(declaredFailure(workerWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        const afterWorkerRead = yield* callTool("bot_memory_read", { path: memoryPath }, bScope);
+        expect(afterWorkerRead.isError).toBe(false);
+        expect(afterWorkerRead.structuredContent).toMatchObject({ content: "from B" });
+        expect(yield* countRevisions(botId)).toBe(2);
+        expect(yield* countItemComments(itemId)).toBe(2);
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
 );
 
 it.effect("rejects a mismatched botId claim and keeps each bot's memory isolated", () =>
@@ -1956,7 +2164,7 @@ it.effect("keeps MCP memory in the read-only snapshot across an A to B coordinat
         providerSessionId: boundProviderSessionId,
         epoch: 1,
       });
-      yield* coordinator.registerCoordinator(botId, "machine-A");
+      yield* coordinator.registerCoordinator(botId, String(environmentId));
       expect(yield* activeEpoch(botId)).toBe(1);
 
       const first = yield* callTool(

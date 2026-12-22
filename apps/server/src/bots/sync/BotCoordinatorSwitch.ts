@@ -505,7 +505,19 @@ export const createHttpBotSwitchPeerTransport = (
           supersededByEpoch: input.supersededByEpoch,
         },
         decode: decodeRevokeAck,
-      }).pipe(Effect.asVoid),
+      }).pipe(
+        Effect.flatMap((ack) =>
+          ack.revoked
+            ? Effect.void
+            : Effect.fail(
+                new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "revokeOldCoordinator",
+                  reason: "Source answered without confirming revocation.",
+                }),
+              ),
+        ),
+      ),
     ),
   };
 };
@@ -2136,6 +2148,9 @@ const releaseMoveRequest = (
       AND status = 'in_progress'
   `.pipe(Effect.asVoid);
 
+// Matches BotBackupService.BOT_POST_RESTORE_RECONFIRM_MACHINE_ID without importing its Node-only module.
+const RESTORE_PENDING_MACHINE_ID = "restore-pending";
+
 const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoordinator")(
   function* (sql: SqlClient.SqlClient, input: ReconfirmCoordinatorInput) {
     return yield* sql.withTransaction(
@@ -2162,7 +2177,83 @@ const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoor
             operation: "reconfirmCoordinator",
           });
         }
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const nowIso = DateTime.formatIso(now);
+        if (state.pendingSwitchId !== null) {
+          const switchRow = yield* getSwitchRow(sql, state.pendingSwitchId);
+          if (switchRow === undefined) {
+            return yield* new BotSwitchIllegalStateError({
+              botId: input.botId,
+              switchId: state.pendingSwitchId,
+              status: state.status,
+              operation: "reconfirmCoordinator",
+              reason: "recovering coordinator references a missing pending switch",
+            });
+          }
+          if (switchRow.bot_id !== input.botId) {
+            return yield* new BotSwitchConflictError({
+              botId: input.botId,
+              switchId: state.pendingSwitchId,
+              reason: `pending switch belongs to bot ${switchRow.bot_id}`,
+            });
+          }
+          if (switchRow.status !== "committed" && switchRow.status !== "initiated") {
+            return yield* new BotSwitchIllegalStateError({
+              botId: input.botId,
+              switchId: state.pendingSwitchId,
+              status: state.status,
+              operation: "reconfirmCoordinator",
+              reason: `pending switch is ${switchRow.status}, not awaiting target confirmation`,
+            });
+          }
+          if (input.machineId !== switchRow.to_machine_id) {
+            return yield* new BotSwitchConflictError({
+              botId: input.botId,
+              switchId: state.pendingSwitchId,
+              reason: `recovering switch targets ${switchRow.to_machine_id}, so it cannot be reconfirmed onto ${input.machineId}`,
+            });
+          }
+          const switchPreflightVerified =
+            switchRow.preflight_verified_at !== null &&
+            switchRow.preflight_verified_at.trim().length > 0;
+          if (!switchPreflightVerified) {
+            const preflightValidation = yield* validateVerifiedPreflight(
+              sql,
+              input.botId,
+              Number(switchRow.expected_epoch),
+              input.machineId,
+              nowMs,
+              true,
+            );
+            if (!preflightValidation.ok) {
+              return yield* new BotPreflightFailedError({
+                botId: input.botId,
+                targetMachineId: input.machineId,
+                failures: [...new Set(preflightValidation.failures)],
+              });
+            }
+          }
+        } else if (
+          state.activeMachineId !== RESTORE_PENDING_MACHINE_ID &&
+          input.machineId !== state.activeMachineId
+        ) {
+          const preflightValidation = yield* validateVerifiedPreflight(
+            sql,
+            input.botId,
+            state.activeEpoch,
+            input.machineId,
+            nowMs,
+            true,
+          );
+          if (!preflightValidation.ok) {
+            return yield* new BotPreflightFailedError({
+              botId: input.botId,
+              targetMachineId: input.machineId,
+              failures: [...new Set(preflightValidation.failures)],
+            });
+          }
+        }
         const newEpoch = Math.max(1, state.activeEpoch + 1);
         yield* sql`
           UPDATE bot_coordinator_state
@@ -2644,14 +2735,16 @@ export interface BotCoordinatorSwitchShape {
     | BotEpochStaleError
     | SqlError.SqlError
   >;
-  /** Revives a `recovering` coordinator onto `machineId` at a new epoch; never touches an active bot. */
+  /** Revives a `recovering` coordinator onto a verified machine at a new epoch; never touches an active bot. */
   readonly reconfirmCoordinator: (
     input: ReconfirmCoordinatorInput,
   ) => Effect.Effect<
     CoordinatorState,
     | BotCoordinatorNotFoundError
     | BotSwitchIllegalStateError
+    | BotSwitchConflictError
     | BotEpochStaleError
+    | BotPreflightFailedError
     | SqlError.SqlError
   >;
   /** None when no peer transport is configured for the target; Some carries its live probe. */

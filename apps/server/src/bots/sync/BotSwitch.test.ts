@@ -1738,3 +1738,111 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "reconfirmCoordinator refuses an unverified machine for pending-switch and restored recovering rows",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+        yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+          switchId: "switch-reconfirm-guard",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        yield* coordinator.commitSwitch("bot-1", "switch-reconfirm-guard", "machine-B");
+
+        const pendingHijack = tagged(
+          yield* coordinator
+            .reconfirmCoordinator({
+              botId: "bot-1",
+              machineId: "machine-never-verified",
+              expectedEpoch: 2,
+            })
+            .pipe(Effect.flip),
+          "BotSwitchConflictError",
+        );
+        assert.match(pendingHijack.reason, /machine-B/);
+        const stillRecovering = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(stillRecovering.status, "recovering");
+        assert.equal(stillRecovering.activeMachineId, "machine-B");
+        assert.equal(stillRecovering.activeEpoch, 2);
+        assert.equal(stillRecovering.pendingSwitchId, "switch-reconfirm-guard");
+
+        const confirmedTarget = yield* coordinator.reconfirmCoordinator({
+          botId: "bot-1",
+          machineId: "machine-B",
+          expectedEpoch: 2,
+        });
+        assert.equal(confirmedTarget.status, "active");
+        assert.equal(confirmedTarget.activeMachineId, "machine-B");
+        assert.equal(confirmedTarget.activeEpoch, 3);
+
+        yield* coordinator.registerCoordinator("bot-restored", "env-A");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET status = 'recovering',
+                pending_switch_id = NULL
+              WHERE bot_id = 'bot-restored'
+            `;
+          }),
+        );
+        const restoredHijack = tagged(
+          yield* coordinator
+            .reconfirmCoordinator({
+              botId: "bot-restored",
+              machineId: "env-C",
+              expectedEpoch: 1,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(restoredHijack.failures.includes("preflight_missing"));
+        const restoredStillRecovering = Option.getOrThrow(
+          yield* coordinator.getCoordinatorState("bot-restored"),
+        );
+        assert.equal(restoredStillRecovering.status, "recovering");
+        assert.equal(restoredStillRecovering.activeMachineId, "env-A");
+        assert.equal(restoredStillRecovering.activeEpoch, 1);
+
+        yield* coordinator.registerCoordinator("bot-restored-self", "env-A");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET status = 'recovering',
+                pending_switch_id = NULL
+              WHERE bot_id = 'bot-restored-self'
+            `;
+          }),
+        );
+        const restoredSelf = yield* coordinator.reconfirmCoordinator({
+          botId: "bot-restored-self",
+          machineId: "env-A",
+          expectedEpoch: 1,
+        });
+        assert.equal(restoredSelf.status, "active");
+        assert.equal(restoredSelf.activeMachineId, "env-A");
+        assert.equal(restoredSelf.activeEpoch, 2);
+
+        yield* coordinator.preflight("bot-restored", "env-C", preflightProbe());
+        const preflightedTarget = yield* coordinator.reconfirmCoordinator({
+          botId: "bot-restored",
+          machineId: "env-C",
+          expectedEpoch: 1,
+        });
+        assert.equal(preflightedTarget.status, "active");
+        assert.equal(preflightedTarget.activeMachineId, "env-C");
+        assert.equal(preflightedTarget.activeEpoch, 2);
+      }),
+    ),
+);

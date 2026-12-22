@@ -1723,14 +1723,19 @@ export const createBotSwitchPeerHttpHandler = (
       }
       const unsafeBotId = rejectUnsafeBotId(input.value.botId);
       if (unsafeBotId !== null) return unsafeBotId;
-      if (options.revokeLocalCoordinator !== undefined) {
-        yield* options.revokeLocalCoordinator({
-          machineId: input.value.machineId,
-          botId: input.value.botId,
-          supersededByEpoch: input.value.supersededByEpoch,
+      if (options.revokeLocalCoordinator === undefined) {
+        return peerHttpResponse(501, {
+          revoked: false,
+          enforcedLocally: false,
+          error: "revoke_handler_not_configured",
         });
       }
-      return peerHttpResponse(200, { revoked: true });
+      yield* options.revokeLocalCoordinator({
+        machineId: input.value.machineId,
+        botId: input.value.botId,
+        supersededByEpoch: input.value.supersededByEpoch,
+      });
+      return peerHttpResponse(200, { revoked: true, enforcedLocally: true });
     }
 
     return peerHttpResponse(404, { error: "not_found" });

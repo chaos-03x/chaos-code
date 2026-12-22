@@ -161,6 +161,7 @@ const startPeerServer = (input: {
   readonly machineId: string;
   readonly stateDir: string;
   readonly mode: PeerServerMode;
+  readonly revokeLocalCoordinator?: boolean;
 }): Effect.Effect<PeerServerHandle, PeerServerError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.gen(function* () {
@@ -169,10 +170,14 @@ const startPeerServer = (input: {
         snapshotTarget: { stateDir: input.stateDir },
         probeLocalCapabilities: () => Effect.succeed(input.mode.probe),
         authToken: PEER_AUTH_TOKEN,
-        revokeLocalCoordinator: () =>
-          Effect.sync(() => {
-            input.mode.revokeCalls += 1;
-          }),
+        ...(input.revokeLocalCoordinator === false
+          ? {}
+          : {
+              revokeLocalCoordinator: () =>
+                Effect.sync(() => {
+                  input.mode.revokeCalls += 1;
+                }),
+            }),
       });
       return yield* Effect.tryPromise({
         try: () => listen(input.machineId, input.mode, handler),
@@ -1180,4 +1185,65 @@ it.effect(
         );
       }),
     ),
+);
+
+it.effect("moveBot only reports revokedSource true when the source peer confirms revocation", () =>
+  withSwitchEnv((env, { peers }) =>
+    Effect.gen(function* () {
+      const repo = yield* BotRepository.BotRepository;
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      const home = yield* Home.BotHomeSnapshot;
+      yield* seedHome;
+      const confirmedBotId = "bot-cross-machine-revoke-confirmed";
+      yield* repo.createBot({ botId: confirmedBotId, name: "Revoke Confirmed" });
+      yield* home.syncFile(confirmedBotId, "SOUL.md", "# Confirmed soul\n");
+      yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+      yield* coordinator.registerCoordinator(confirmedBotId, "machine-A2");
+
+      const modeA = freshMode();
+      const serverA = yield* startPeerServer({
+        machineId: "machine-A",
+        stateDir: env.dirA,
+        mode: modeA,
+        revokeLocalCoordinator: false,
+      });
+      const modeA2 = freshMode();
+      const serverA2 = yield* startPeerServer({
+        machineId: "machine-A2",
+        stateDir: env.dirA,
+        mode: modeA2,
+      });
+      const modeB = freshMode();
+      const serverB = yield* startPeerServer({
+        machineId: "machine-B",
+        stateDir: env.dirB,
+        mode: modeB,
+      });
+      peers.set("machine-A", serverA.url);
+      peers.set("machine-A2", serverA2.url);
+      peers.set("machine-B", serverB.url);
+
+      const unconfirmed = yield* coordinator.moveBot({
+        botId: BOT_ID,
+        targetMachineId: "machine-B",
+        switchId: "switch-revoke-unconfigured",
+        homeSnapshot: home,
+      });
+      assert.isFalse(unconfirmed.revokedSource);
+      assert.equal(modeA.revokeCalls, 0);
+      assert.equal(unconfirmed.state.activeMachineId, "machine-B");
+      assert.equal(unconfirmed.state.activeEpoch, 2);
+
+      const confirmed = yield* coordinator.moveBot({
+        botId: confirmedBotId,
+        targetMachineId: "machine-B",
+        switchId: "switch-revoke-confirmed",
+        homeSnapshot: home,
+      });
+      assert.isTrue(confirmed.revokedSource);
+      assert.equal(modeA2.revokeCalls, 1);
+      assert.equal(confirmed.state.activeMachineId, "machine-B");
+      assert.equal(confirmed.state.activeEpoch, 2);
+    }),
+  ),
 );

@@ -85,6 +85,7 @@ import {
   defaultAutomationTimeZone,
   makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
+  switchPreflightSatisfied,
   useBotsController,
   useBotsStore,
 } from "./useBotsController";
@@ -3133,7 +3134,6 @@ export function MachinePanel({
       controller.environmentId ??
       "",
   );
-  const [reason, setReason] = useState("");
   const [outputDir, setOutputDir] = useState("");
   const [backupDir, setBackupDir] = useState("");
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
@@ -3165,24 +3165,46 @@ export function MachinePanel({
     });
   };
 
-  const initiate = () => {
+  const move = () => {
     if (targetEnvironmentId.length === 0) return;
-    run("initiate", async () => {
-      const result = await useBotsStore.getState().initiateSwitch({
-        botId,
+    run("move", async () => {
+      const coordinatorState = useBotsStore.getState().controller.coordinatorState;
+      const result = await useBotsStore.getState().moveBot(botId, {
         targetEnvironmentId: targetEnvironmentId as EnvironmentId,
-        ...(reason.trim().length === 0 ? {} : { reason: reason.trim() }),
+        expectedEpoch: coordinatorState?.activeEpoch ?? null,
       });
       if (!result.ok) setError(result.error.message);
     });
   };
 
-  const commit = (switchId: string) => {
-    run("commit", async () => {
-      const result = await useBotsStore.getState().commitSwitch(switchId);
+  const cancel = (switchId: string) => {
+    if (switchId.length === 0) return;
+    run("cancel", async () => {
+      const result = await useBotsStore.getState().cancelSwitch(botId, switchId);
       if (!result.ok) setError(result.error.message);
     });
   };
+
+  const reconfirm = () => {
+    const coordinatorState = useBotsStore.getState().controller.coordinatorState;
+    if (coordinatorState === null || coordinatorState.status !== "recovering") return;
+    run("reconfirm", async () => {
+      const result = await useBotsStore.getState().reconfirmCoordinator(botId, {
+        targetEnvironmentId: coordinatorState.activeMachineId as EnvironmentId,
+        expectedEpoch: coordinatorState.activeEpoch,
+      });
+      if (!result.ok) setError(result.error.message);
+    });
+  };
+
+  const coordinatorState = controller.coordinatorState;
+  const pendingSwitchId =
+    coordinatorState?.status === "paused_switching" ? coordinatorState.pendingSwitchId : null;
+  const canCancel = coordinatorState?.status === "paused_switching" && pendingSwitchId !== null;
+  const canReconfirm = coordinatorState?.status === "recovering";
+  const canMove =
+    targetEnvironmentId.length > 0 &&
+    switchPreflightSatisfied(controller.switchPreflight, targetEnvironmentId, botId);
 
   const createBackup = () => {
     if (outputDir.trim().length === 0) return;
@@ -3323,13 +3345,6 @@ export function MachinePanel({
               aria-label={gt`Target environment ID`}
             />
           )}
-          <Input
-            value={reason}
-            disabled={busy !== null}
-            onChange={(event) => setReason(event.currentTarget.value)}
-            placeholder={gt`Switch reason (optional)`}
-            aria-label={gt`Switch reason`}
-          />
         </div>
         <div className="flex flex-wrap gap-2">
           <Button
@@ -3344,11 +3359,39 @@ export function MachinePanel({
           <Button
             type="button"
             size="sm"
-            disabled={busy !== null || targetEnvironmentId.length === 0}
-            onClick={initiate}
+            data-testid="bot-switch-move"
+            disabled={busy !== null || !canMove}
+            onClick={move}
           >
-            {gt`Initiate switch`}
+            {busy === "move" ? <Spinner size="xs" /> : null}
+            {gt`Move Bot`}
           </Button>
+          {canCancel && pendingSwitchId !== null ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="bot-switch-cancel"
+              disabled={busy !== null}
+              onClick={() => cancel(pendingSwitchId)}
+            >
+              {busy === "cancel" ? <Spinner size="xs" /> : null}
+              {gt`Cancel switch`}
+            </Button>
+          ) : null}
+          {coordinatorState !== null && coordinatorState.status === "recovering" ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="bot-switch-reconfirm"
+              disabled={busy !== null || coordinatorState.activeMachineId.trim().length === 0}
+              onClick={reconfirm}
+            >
+              {busy === "reconfirm" ? <Spinner size="xs" /> : null}
+              {gt`Reconfirm coordinator`}
+            </Button>
+          ) : null}
         </div>
 
         {controller.switchPreflight !== null ? (
@@ -3357,34 +3400,16 @@ export function MachinePanel({
           </p>
         ) : null}
 
-        {controller.coordinatorSwitch !== null ? (
-          <div
-            className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
-            data-testid="bot-switch-state"
-          >
-            <span className="font-medium">
-              {controller.coordinatorSwitch.status} · {controller.coordinatorSwitch.switchId}
-            </span>
-            <span className="truncate text-muted-foreground">
-              {controller.coordinatorSwitch.fromMachineId} -&gt;{" "}
-              {controller.coordinatorSwitch.toMachineId}
-            </span>
-            <span className="text-muted-foreground">
-              {gt`Epoch ${{ from: controller.coordinatorSwitch.expectedEpoch }} -> ${{ to: controller.coordinatorSwitch.newEpoch ?? "?" }} · ${{ count: controller.coordinatorSwitch.inFlightActions.length }} in-flight actions`}
-            </span>
-            {controller.coordinatorSwitch.status === "initiated" ? (
-              <div>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={busy !== null}
-                  onClick={() => commit(controller.coordinatorSwitch!.switchId)}
-                >
-                  {gt`Commit switch`}
-                </Button>
-              </div>
-            ) : null}
-          </div>
+        {!canMove && targetEnvironmentId.length > 0 ? (
+          <p className="text-muted-foreground text-2xs" data-testid="bot-switch-move-gate">
+            {gt`Run a passing preflight for this target before moving the Bot.`}
+          </p>
+        ) : null}
+
+        {canReconfirm ? (
+          <p className="text-muted-foreground text-2xs" data-testid="bot-switch-recovering">
+            {gt`Delivery stays paused until the target machine reconfirms this Bot.`}
+          </p>
         ) : null}
       </section>
 

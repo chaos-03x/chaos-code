@@ -522,6 +522,7 @@ const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
 const readActiveBotEpochWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   botId: string,
+  requiredMachineId?: string,
 ) {
   const botRows = yield* sql<{ readonly active_epoch: number | null; readonly status: string }>`
     SELECT active_epoch, status FROM bots WHERE bot_id = ${botId} LIMIT 1
@@ -530,14 +531,27 @@ const readActiveBotEpochWithSql = Effect.fnUntraced(function* (
   if (bot === undefined || bot.status !== "active") return null;
   if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
     const coordinatorRows = yield* sql<{
+      readonly active_machine_id: string | null;
       readonly active_epoch: number;
       readonly status: string;
     }>`
-      SELECT active_epoch, status FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+      SELECT active_machine_id, active_epoch, status
+      FROM bot_coordinator_state
+      WHERE bot_id = ${botId}
+      LIMIT 1
     `;
     const coordinator = coordinatorRows[0];
     if (coordinator !== undefined) {
-      return coordinator.status === "active" ? Number(coordinator.active_epoch) : null;
+      if (coordinator.status !== "active") return null;
+      if (
+        requiredMachineId !== undefined &&
+        coordinator.active_machine_id !== null &&
+        coordinator.active_machine_id !== undefined &&
+        coordinator.active_machine_id !== requiredMachineId
+      ) {
+        return null;
+      }
+      return Number(coordinator.active_epoch);
     }
   }
   const epoch = bot.active_epoch;
@@ -665,6 +679,34 @@ const hasActiveSessionBindingWithSql = (
         LIMIT 1
       `
   ).pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const hasActiveWorkSessionBindingWithSql = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly bindingId: string;
+    readonly controlVersion: number;
+  },
+) =>
+  sql<{ readonly status: string }>`
+    SELECT status
+    FROM bot_session_bindings
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.environmentId}
+      AND thread_id = ${input.threadId}
+      AND provider_instance_id = ${input.providerInstanceId}
+      AND provider_session_id = ${input.providerSessionId}
+      AND status = 'active'
+      AND revoked_at IS NULL
+      AND role_kind = 'work'
+      AND binding_id = ${input.bindingId}
+      AND control_version = ${input.controlVersion}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
 
 const hasActiveSessionBindingForSessionWithSql = (
   sql: SqlClient.SqlClient,
@@ -963,30 +1005,74 @@ export const layerBotMcpIdentityHook: Layer.Layer<
         .transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
             Effect.gen(function* () {
-              const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
-              // A paused, archived or mid-switch bot issues nothing. An active credential left
-              // behind is invalidated once; once rotated, the fresh session has no row and stays
-              // valid instead of rotating forever.
-              if (activeEpoch === null) {
+              if (threadRole.kind === "conversation") {
+                const activeEpoch = yield* readActiveBotEpochWithSql(
+                  sql,
+                  threadRole.botId,
+                  String(environmentId),
+                );
+                // While paused/mid-switch/moved away `onSessionPrepared` refuses to issue a
+                // binding, so inactivate only credentials that actually got a row; a session
+                // with no row stays valid instead of rotating on every turn.
+                if (activeEpoch === null) {
+                  return !(yield* hasSessionBindingForSessionWithSql(sql, {
+                    botId: threadRole.botId,
+                    ...bindingQuery(input),
+                  }));
+                }
+                if (yield* tableExistsWithSql(sql, "chat_bindings")) {
+                  const bindingRows = yield* sql<{
+                    readonly is_current: number;
+                    readonly environment_id: string;
+                  }>`
+                    SELECT is_current, environment_id
+                    FROM chat_bindings
+                    WHERE chat_id = ${threadRole.chatId}
+                      AND generation = ${threadRole.generation}
+                    LIMIT 1
+                  `;
+                  const binding = bindingRows[0];
+                  if (
+                    binding === undefined ||
+                    Number(binding.is_current) !== 1 ||
+                    binding.environment_id !== String(environmentId)
+                  ) {
+                    return !(yield* hasSessionBindingForSessionWithSql(sql, {
+                      botId: threadRole.botId,
+                      ...bindingQuery(input),
+                    }));
+                  }
+                }
+                return yield* hasActiveSessionBindingWithSql(sql, {
+                  botId: threadRole.botId,
+                  environmentId,
+                  threadId: input.threadId,
+                  providerInstanceId: input.providerInstanceId,
+                  providerSessionId: input.providerSessionId,
+                  activeEpoch,
+                  role: "conversation",
+                });
+              }
+              // Workers may report back from their assigned machine even after the coordinator
+              // moved elsewhere or advanced its epoch; only an active bot still gates them.
+              const botRows = yield* sql<{ readonly status: string }>`
+                SELECT status FROM bots WHERE bot_id = ${threadRole.botId} LIMIT 1
+              `;
+              const botStatus = botRows[0]?.status;
+              if (botStatus !== undefined && botStatus !== "active") {
                 return !(yield* hasActiveSessionBindingForSessionWithSql(sql, {
                   botId: threadRole.botId,
                   ...bindingQuery(input),
                 }));
               }
-              return yield* hasActiveSessionBindingWithSql(sql, {
+              return yield* hasActiveWorkSessionBindingWithSql(sql, {
                 botId: threadRole.botId,
                 environmentId,
                 threadId: input.threadId,
                 providerInstanceId: input.providerInstanceId,
                 providerSessionId: input.providerSessionId,
-                activeEpoch,
-                role: threadRole.kind,
-                ...(threadRole.kind === "work"
-                  ? {
-                      bindingId: threadRole.bindingId,
-                      controlVersion: threadRole.controlVersion,
-                    }
-                  : {}),
+                bindingId: threadRole.bindingId,
+                controlVersion: threadRole.controlVersion,
               });
             }),
           ),
@@ -1005,9 +1091,44 @@ export const layerBotMcpIdentityHook: Layer.Layer<
         .transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
             Effect.gen(function* () {
-              const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
-              // A paused, archived or mid-switch bot never gets an active MCP binding.
-              if (activeEpoch === null) return;
+              const activeEpoch =
+                threadRole.kind === "conversation"
+                  ? yield* readActiveBotEpochWithSql(sql, threadRole.botId, String(environmentId))
+                  : yield* readActiveBotEpochWithSql(sql, threadRole.botId);
+              // A paused, archived, mid-switch or remotely coordinated bot never gets an active
+              // MCP binding; any conversation credential left on this machine is revoked.
+              if (activeEpoch === null) {
+                const nowIso = DateTime.formatIso(yield* DateTime.now);
+                yield* sql`
+                  UPDATE bot_session_bindings
+                  SET status = 'revoked', revoked_at = ${nowIso}, updated_at = ${nowIso}
+                  WHERE environment_id = ${String(environmentId)}
+                    AND thread_id = ${String(input.threadId)}
+                    AND role_kind = 'conversation'
+                    AND status = 'active'
+                `;
+                return;
+              }
+              if (threadRole.kind === "conversation") {
+                const bindingRows = yield* sql<{
+                  readonly is_current: number;
+                  readonly environment_id: string;
+                }>`
+                  SELECT is_current, environment_id
+                  FROM chat_bindings
+                  WHERE chat_id = ${threadRole.chatId}
+                    AND generation = ${threadRole.generation}
+                  LIMIT 1
+                `;
+                const binding = bindingRows[0];
+                if (
+                  binding === undefined ||
+                  Number(binding.is_current) !== 1 ||
+                  binding.environment_id !== String(environmentId)
+                ) {
+                  return;
+                }
+              }
               yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
                 botId: threadRole.botId,
                 environmentId: String(environmentId),
@@ -1844,28 +1965,29 @@ const makeBotGroupDispatchedTurnChecker = (
       .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
     const dispatchedRunId = turn.turn.dispatchedRunId ?? null;
     const promptMessageId = `${BOT_GROUP_TURN_MESSAGE_PREFIX}${turn.turn.turnId}`;
-    const run =
-      dispatchedRunId === null
+    const matchedRun =
+      dispatchedRunId === null || dispatchedRunId.length === 0
         ? projection.runs.find((candidate) => String(candidate.userMessageId) === promptMessageId)
         : projection.runs.find((candidate) => String(candidate.id) === dispatchedRunId);
-    if (run === undefined) {
+    if (matchedRun === undefined) {
       return { status: "failed" as const, error: "dispatched_run_missing" };
     }
-    if (!ThreadManagementService.isTerminalRunStatus(run.status)) {
+    if (!ThreadManagementService.isTerminalRunStatus(matchedRun.status)) {
       return { status: "pending" as const };
     }
-    if (run.status !== "completed") {
-      return { status: "failed" as const, error: `run_${run.status}` };
+    if (matchedRun.status !== "completed") {
+      return { status: "failed" as const, error: `run_${matchedRun.status}` };
     }
-    const promptIndex = projection.messages.findIndex(
-      (message) => String(message.id) === promptMessageId,
-    );
+    const matchedRunId = String(matchedRun.id);
     const replies = projection.messages.filter(
-      (message, index) =>
+      (message) =>
         message.role === "assistant" &&
-        !message.streaming &&
-        (String(message.runId) === String(run.id) || (promptIndex >= 0 && index > promptIndex)),
+        message.streaming !== true &&
+        String(message.runId) === matchedRunId,
     );
+    if (replies.length === 0) {
+      return { status: "failed" as const, error: "missing_run_assistant_reply" };
+    }
     const text = replies.at(-1)?.text.trim() ?? "";
     if (text.length === 0) {
       return { status: "failed" as const, error: "empty_assistant_reply" };

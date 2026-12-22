@@ -662,3 +662,70 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "revoke endpoint refuses to acknowledge without a local callback and confirms when installed",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-revoke-state");
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+        const requestBody = JSON.stringify({
+          machineId: "review-target",
+          botId: "bot-revoke",
+          supersededByEpoch: 2,
+        });
+
+        const unconfigured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+        });
+        const refused = yield* unconfigured({
+          method: "POST",
+          path: Home.BOT_SWITCH_REVOKE_PATH,
+          headers: {},
+          body: requestBody,
+        });
+        assert.equal(refused.status, 501);
+        assert.deepStrictEqual(refused.body, {
+          revoked: false,
+          enforcedLocally: false,
+          error: "revoke_handler_not_configured",
+        });
+
+        const calls: Array<{
+          readonly machineId: string;
+          readonly botId: string;
+          readonly supersededByEpoch: number;
+        }> = [];
+        const configured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          revokeLocalCoordinator: (input) =>
+            Effect.sync(() => {
+              calls.push(input);
+            }),
+        });
+        const confirmed = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_REVOKE_PATH,
+          headers: {},
+          body: requestBody,
+        });
+        assert.equal(confirmed.status, 200);
+        assert.deepStrictEqual(confirmed.body, { revoked: true, enforcedLocally: true });
+        assert.deepStrictEqual(calls, [
+          { machineId: "review-target", botId: "bot-revoke", supersededByEpoch: 2 },
+        ]);
+      }),
+    ),
+);

@@ -54,6 +54,8 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotConversationRuntime from "./BotConversationService.ts";
+import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
@@ -4090,10 +4092,16 @@ it.effect(
           assert.equal((yield* groups.getTurnState(group.id)).turns[0]?.status, "dispatched");
           assert.lengthOf(yield* groups.listMessages(group.id), 1);
 
-          // The run's own answer is the room reply, and the turn settles on it.
+          // The run's own answer is the room reply, and the turn settles on it. A private run
+          // that finishes after it in the same projection must never leak into the group room.
           const promptMessageId = `bot-group-turn-message:${dispatched?.turnId ?? ""}`;
           projections[threadId] = {
             runs: [
+              {
+                id: "run:other",
+                status: "completed",
+                userMessageId: "message:private-question",
+              },
               {
                 id: "run:bots-ws-test",
                 status: "completed",
@@ -4115,6 +4123,20 @@ it.effect(
                 text: "Reconciled from the real run",
                 streaming: false,
               },
+              {
+                id: "message:private-question",
+                role: "user",
+                runId: "run:other",
+                text: "private question",
+                streaming: false,
+              },
+              {
+                id: "message:private-reply",
+                role: "assistant",
+                runId: "run:other",
+                text: "unrelated private reply",
+                streaming: false,
+              },
             ],
           };
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
@@ -4122,6 +4144,9 @@ it.effect(
           assert.lengthOf(messages, 2);
           assert.equal(messages[1]?.senderBotId, botId);
           assert.equal(messages[1]?.text, "Reconciled from the real run");
+          assert.isFalse(
+            messages.some((message) => message.text.includes("unrelated private reply")),
+          );
           const state = yield* groups.getTurnState(group.id);
           assert.equal(state.turns[0]?.status, "completed");
           assert.lengthOf(state.activeTurns, 0);
@@ -4139,6 +4164,49 @@ it.effect(
           const afterGone = yield* groups.getTurnState(group.id);
           assert.equal(afterGone.turns[1]?.status, "failed");
           assert.lengthOf(afterGone.activeTurns, 0);
+
+          // A completed run without its own settled assistant reply fails instead of borrowing
+          // another run's message from the same thread.
+          yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: `@${botId} third`,
+            clientRequestId: "group-reconcile-3",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const third = (yield* groups.getTurnState(group.id)).turns[2];
+          const thirdPrompt = `bot-group-turn-message:${third?.turnId ?? ""}`;
+          projections[threadId] = {
+            runs: [
+              { id: "run:other", status: "completed", userMessageId: "message:private-question" },
+              { id: "run:bots-ws-test", status: "completed", userMessageId: thirdPrompt },
+            ],
+            messages: [
+              {
+                id: thirdPrompt,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "message:other-reply-only",
+                role: "assistant",
+                runId: "run:other",
+                text: "unrelated private reply",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const afterMissingReply = yield* groups.getTurnState(group.id);
+          assert.equal(afterMissingReply.turns[2]?.status, "failed");
+          assert.lengthOf(afterMissingReply.activeTurns, 0);
+          const finalMessages = yield* groups.listMessages(group.id);
+          assert.lengthOf(finalMessages, 4);
+          assert.isFalse(
+            finalMessages.some((message) => message.text.includes("unrelated private reply")),
+          );
         }),
       { wiredAutomation: true, nativeProjections: projections },
     );
@@ -4185,4 +4253,271 @@ it.effect(
         }),
       { wiredAutomation: true },
     ),
+);
+
+it.effect("FINAL-CHECK old host must not grant a new writable MCP session after moveBot", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client, stateDir }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "HostReview",
+          clientRequestId: "host-create",
+        });
+        const {
+          bot: { botId },
+          homeChat,
+        } = created;
+        const conversation = yield* BotConversationRuntime.BotConversationService;
+        const initial = yield* conversation.ensureChatReady(botId, homeChat.chatId);
+        assert.isNotNull(initial.threadId);
+        const threadId = ThreadId.make(String(initial.threadId));
+        const home = yield* BotHomeSnapshot.BotHomeSnapshot;
+        const c = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+        const database = yield* BotDatabase.BotDatabase;
+        const mcp = yield* BotMcpService.BotMcpService;
+        yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "before",
+          clientRequestId: "before",
+        });
+
+        const prepareSession = (session: never) =>
+          Effect.gen(function* () {
+            const hook = yield* BotUpstreamHooks.BotMcpIdentityHook;
+            yield* hook.onSessionPrepared(session);
+          }).pipe(Effect.provide(BotRuntimeLayer.layerBotMcpIdentityHook));
+
+        // An existing session on the old coordinator A is bound before the move.
+        const oldSession = {
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: "session-before-move-on-a",
+        } as never;
+        yield* prepareSession(oldSession);
+        const activeBeforeMove = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count
+                  FROM bot_session_bindings
+                  WHERE environment_id = ${String(environmentId)}
+                    AND thread_id = ${String(threadId)}
+                    AND role_kind = 'conversation'
+                    AND status = 'active'
+                `,
+          ),
+        );
+        assert.equal(Number(activeBeforeMove[0]?.count ?? 0), 1);
+
+        const peerTransport = {
+          probeTarget: () =>
+            Effect.succeed({
+              connected: true,
+              modelAvailable: true,
+              repoMapped: true,
+              requiredTools: [],
+              availableTools: [],
+              authValid: true,
+              unresolvedHomeConflicts: [],
+            }),
+          transferSnapshotAndMaterialize: (
+            input: BotCoordinatorSwitch.BotSwitchPeerTransferSnapshotInput,
+          ) =>
+            BotHomeSnapshot.receiveSnapshotBundle({
+              stateDir: stateDir + "/target",
+              botId,
+              manifest: input.manifest,
+              blobs: input.blobs,
+            }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
+        };
+        const moved = yield* c.moveBot({
+          botId,
+          targetMachineId: "verified-B",
+          switchId: "review-move",
+          clientRequestId: "move-1",
+          homeSnapshot: home,
+          peerTransport,
+        });
+        assert.equal(moved.state.activeMachineId, "verified-B");
+
+        // The old session on A fails even before onSessionPrepared revokes its row.
+        const oldSessionResult = yield* Effect.exit(
+          mcp.writeMemory({ environmentId, thread: oldSession } as never, {
+            clientRequestId: "after-old",
+            path: "MEMORY.md",
+            content: "former coordinator wrote this (old session)",
+          }),
+        );
+        assert.isTrue(Exit.isFailure(oldSessionResult));
+
+        const newSession = {
+          threadId,
+          providerSessionId: "new-session-on-former-machine",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        } as never;
+        yield* prepareSession(newSession);
+
+        const lingering = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count
+                  FROM bot_session_bindings
+                  WHERE environment_id = ${String(environmentId)}
+                    AND thread_id = ${String(threadId)}
+                    AND role_kind = 'conversation'
+                    AND status = 'active'
+                `,
+          ),
+        );
+        assert.equal(Number(lingering[0]?.count ?? 0), 0);
+
+        const result = yield* Effect.exit(
+          mcp.writeMemory({ environmentId, thread: newSession } as never, {
+            clientRequestId: "after",
+            path: "MEMORY.md",
+            content: "former coordinator wrote this",
+          }),
+        );
+        assert.isTrue(Exit.isFailure(result));
+        const now = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(now.content, "before");
+
+        // A worker on machine W still reports on its item and comments, but cannot write memory.
+        const bots = yield* BotService.BotService;
+        const item = yield* bots.createItem({
+          botId,
+          chatId: homeChat.chatId,
+          title: "Review worker item",
+        });
+        const workerEnvironmentId = EnvironmentId.make("machine-W");
+        const workerThreadId = ThreadId.make("thread:review-worker");
+        const workerBindingId = "binding-review-worker";
+        const control = yield* ThreadControlStore.ThreadControlStore;
+        const boundControl = yield* control.bindToBot(
+          workerEnvironmentId,
+          workerThreadId,
+          botId,
+          workerBindingId,
+          0,
+        );
+        assert.equal(boundControl.state, "bot_managed");
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId: String(workerEnvironmentId),
+                threadId: String(workerThreadId),
+                providerInstanceId: "codex",
+                providerSessionId: "session-review-worker",
+                bindingId: workerBindingId,
+                botEpoch: 1,
+                roleKind: "work",
+                controlVersion: boundControl.controlVersion,
+              });
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                  INSERT INTO bot_workers (
+                    worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                    worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                    project_id, workspace_root, command_id, command_type, binding_id,
+                    outbox_action_id, bot_epoch, control_version, dispatch_status,
+                    created_at, updated_at, payload_json
+                  ) VALUES (
+                    'review-worker-w', 'review-worker-w', ${botId}, ${item.itemId}, ${homeChat.chatId}, ${homeChat.chatId},
+                    ${String(workerEnvironmentId)}, ${String(workerThreadId)},
+                    ${String(workerEnvironmentId)}, 'review-dispatch-w',
+                    NULL, NULL, 'command:review-worker-w', 'worker.dispatch', ${workerBindingId},
+                    'outbox-review-worker-w', 1, ${boundControl.controlVersion}, 'running',
+                    ${nowIso}, ${nowIso}, '{}'
+                  )
+                `;
+            }),
+          ),
+        );
+        const workerScope = {
+          environmentId: workerEnvironmentId,
+          requestNamespace: "bot-ws-test",
+          thread: {
+            threadId: workerThreadId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerSessionId: "session-review-worker",
+          },
+          client: undefined,
+          issuedAt: 0,
+          capabilities: new Set(["orchestration"] as const),
+        } as never;
+        const report = yield* mcp.reportWorker(workerScope, {
+          workerId: "review-worker-w",
+          clientRequestId: "review-worker-report",
+          body: "Finished on machine W",
+        });
+        assert.equal(report.workerId, "review-worker-w");
+        const comment = yield* mcp.addItemComment(workerScope, {
+          clientRequestId: "review-worker-comment",
+          itemId: item.itemId,
+          body: "Comment from machine W",
+        });
+        assert.equal(comment.comment.body, "Comment from machine W");
+        const workerWrite = yield* Effect.exit(
+          mcp.writeMemory(workerScope, {
+            clientRequestId: "review-worker-write",
+            path: "MEMORY.md",
+            content: "worker must not write memory",
+          }),
+        );
+        assert.isTrue(Exit.isFailure(workerWrite));
+        const stillBefore = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(stillBefore.content, "before");
+
+        // A conversation session bound on the new coordinator B at the new epoch can write.
+        const verifiedB = EnvironmentId.make("verified-B");
+        const bThreadId = ThreadId.make("thread:conversation-on-verified-b");
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMcpService.issueBotSessionBindingWithSql(sql, {
+              botId,
+              environmentId: String(verifiedB),
+              threadId: String(bThreadId),
+              providerInstanceId: "codex",
+              providerSessionId: "session-on-verified-b",
+              bindingId: `chat:${homeChat.chatId}:g2`,
+              botEpoch: 2,
+              roleKind: "conversation",
+              controlVersion: 0,
+            }),
+          ),
+        );
+        const bScope = {
+          environmentId: verifiedB,
+          thread: {
+            threadId: bThreadId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerSessionId: "session-on-verified-b",
+          },
+        } as never;
+        yield* mcp.writeMemory(bScope, {
+          clientRequestId: "review-b-write",
+          path: "MEMORY.md",
+          content: "written by verified B",
+        });
+        const finalContent = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(finalContent.content, "written by verified B");
+      }),
+    { nativeConversation: true },
+  ),
 );

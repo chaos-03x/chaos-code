@@ -26,7 +26,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { BotTopBar } from "./BotTopBar";
-import { NativeChatThread } from "./BotWorkspaceView";
+import { MachinePanel, NativeChatThread } from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
 import { HandToBotDialog } from "./HandToBotDialog";
 import {
@@ -41,6 +41,8 @@ import {
   type BotConnectorAccountView,
   type BotCoordinatorStateView,
   type BotCoordinatorSwitchView,
+  type BotPreflightReportView,
+  type BotSwitchMoveResultView,
   type BotGroupRouteView,
   type BotGroupRunStopView,
   type BotGroupThreadView,
@@ -66,8 +68,10 @@ import {
   needsFromBotNow,
   reduceBotsControllerState,
   reduceMemoryEditorState,
+  switchPreflightSatisfied,
   switchSidebarView,
   threadControlToWorker,
+  type BotsControllerState,
   type BotRecord,
   type BotRpcResult,
   type BotsUiState,
@@ -76,6 +80,7 @@ import {
 } from "./useBotsController";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
+const TARGET_ENVIRONMENT_ID = EnvironmentId.make("environment:target");
 const BOT_ID = BotId.make("bot-1");
 const OTHER_BOT_ID = BotId.make("bot-2");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -394,6 +399,45 @@ function switchFixture(
     snapshotDigest: null,
     createdAt: T0,
     updatedAt: T0,
+    ...overrides,
+  };
+}
+
+function preflightReportFixture(
+  overrides: Partial<BotPreflightReportView> = {},
+): BotPreflightReportView {
+  return {
+    ok: true,
+    botId: BOT_ID,
+    targetMachineId: String(TARGET_ENVIRONMENT_ID),
+    requiredTools: [],
+    checkedAt: T0,
+    ...overrides,
+  };
+}
+
+function switchMoveResultFixture(
+  overrides: Partial<BotSwitchMoveResultView> = {},
+): BotSwitchMoveResultView {
+  return {
+    replayed: false,
+    botId: BOT_ID,
+    switchId: "switch-move-1",
+    fromMachineId: "machine-a",
+    toMachineId: String(TARGET_ENVIRONMENT_ID),
+    expectedEpoch: 1,
+    newEpoch: 2,
+    snapshotDigest: "digest-1",
+    materializedDir: "/tmp/bots/bot-1",
+    verifiedFiles: 3,
+    revokedSource: true,
+    state: coordinatorStateFixture({
+      activeMachineId: String(TARGET_ENVIRONMENT_ID),
+      activeEpoch: 2,
+      status: "active",
+      pendingSwitchId: null,
+      updatedAt: T1,
+    }),
     ...overrides,
   };
 }
@@ -1460,14 +1504,23 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(botGroupMessageIntentKey({ groupId: "g", threadId: "t", text: "a" })).toBe("g|t|a");
   });
 
-  it("wires coordinator switch status, preflight, initiate and commit actions", async () => {
+  it("wires coordinator switch status, preflight, move, cancel and reconfirm actions", async () => {
     let preflightInput: unknown;
-    let initiateInput: unknown;
-    let commitInput: unknown;
-    const committed = switchFixture({
-      status: "committed",
-      newEpoch: 2,
-      snapshotDigest: "digest-1",
+    let moveInput: Parameters<BotRpcInvoker["switchMove"]>[0] | undefined;
+    let cancelInput: unknown;
+    let reconfirmInput: unknown;
+    const movedState = coordinatorStateFixture({
+      activeMachineId: String(TARGET_ENVIRONMENT_ID),
+      activeEpoch: 2,
+      status: "active",
+      pendingSwitchId: null,
+      updatedAt: T1,
+    });
+    const recoveredState = coordinatorStateFixture({
+      activeMachineId: String(TARGET_ENVIRONMENT_ID),
+      activeEpoch: 3,
+      status: "active",
+      pendingSwitchId: null,
       updatedAt: T1,
     });
     setBotRpcInvokerFactoryForTest(() =>
@@ -1478,56 +1531,163 @@ describe("bots live Stage 2-5 controller actions", () => {
         }),
         switchPreflight: async (input) => {
           preflightInput = input;
+          return { ok: true, value: preflightReportFixture() };
+        },
+        switchMove: async (input) => {
+          moveInput = input;
+          return { ok: true, value: switchMoveResultFixture({ state: movedState }) };
+        },
+        switchCancel: async (input) => {
+          cancelInput = input;
           return {
             ok: true,
-            value: {
-              ok: true,
-              botId: BOT_ID,
-              targetMachineId: "environment:target",
-              requiredTools: [],
-              checkedAt: T0,
-            },
+            value: switchFixture({ status: "failed", updatedAt: T1 }),
           };
         },
-        switchInitiate: async (input) => {
-          initiateInput = input;
-          return { ok: true, value: switchFixture() };
-        },
-        switchCommit: async (input) => {
-          commitInput = input;
-          return { ok: true, value: committed };
+        switchReconfirm: async (input) => {
+          reconfirmInput = input;
+          return { ok: true, value: recoveredState };
         },
       }),
     );
     seedSelectedBot();
     await useBotsStore.getState().loadSwitchStatus(BOT_ID);
     expect(useBotsStore.getState().controller.coordinatorState?.activeEpoch).toBe(1);
+
+    // Move stays off the wire until this Bot has a passing preflight for this target.
+    const blockedMove = await useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+    });
+    expect(blockedMove.ok).toBe(false);
+    expect(moveInput).toBeUndefined();
+
     const preflight = await useBotsStore.getState().runSwitchPreflight({
       botId: BOT_ID,
-      targetEnvironmentId: ENVIRONMENT_ID,
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
     });
     expect(preflight.ok).toBe(true);
     expect(preflightInput).toEqual({
       botId: BOT_ID,
-      targetEnvironmentId: ENVIRONMENT_ID,
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
     });
-    await useBotsStore.getState().initiateSwitch({
+
+    const move = await useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+      sourceOffline: true,
+    });
+    expect(move.ok).toBe(true);
+    expect(moveInput).toMatchObject({
       botId: BOT_ID,
-      targetEnvironmentId: ENVIRONMENT_ID,
-      reason: "Mac mini maintenance",
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+      sourceOffline: true,
+      clientRequestId: expect.any(String),
     });
-    expect(initiateInput).toEqual({
+    const controllerAfterMove = useBotsStore.getState().controller;
+    expect(controllerAfterMove.coordinatorState?.activeMachineId).toBe(
+      String(TARGET_ENVIRONMENT_ID),
+    );
+    expect(controllerAfterMove.coordinatorState?.activeEpoch).toBe(2);
+
+    const paused = coordinatorStateFixture({
+      status: "paused_switching",
+      pendingSwitchId: "switch-1",
+      activeEpoch: 1,
+    });
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "coordinator-state-loaded",
+        botId: BOT_ID,
+        state: paused,
+      }),
+    }));
+    const cancelled = await useBotsStore.getState().cancelSwitch(BOT_ID, "switch-1");
+    expect(cancelled.ok).toBe(true);
+    expect(cancelInput).toEqual({ botId: BOT_ID, switchId: "switch-1" });
+    expect(useBotsStore.getState().controller.coordinatorState).toMatchObject({
+      status: "active",
+      pendingSwitchId: null,
+      activeMachineId: "machine-a",
+      activeEpoch: 1,
+    });
+
+    const recovering = coordinatorStateFixture({
+      status: "recovering",
+      activeMachineId: String(TARGET_ENVIRONMENT_ID),
+      activeEpoch: 2,
+      pendingSwitchId: "switch-1",
+    });
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "coordinator-state-loaded",
+        botId: BOT_ID,
+        state: recovering,
+      }),
+    }));
+    const reconfirmed = await useBotsStore.getState().reconfirmCoordinator(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 2,
+    });
+    expect(reconfirmed.ok).toBe(true);
+    expect(reconfirmInput).toEqual({
       botId: BOT_ID,
-      targetEnvironmentId: ENVIRONMENT_ID,
-      reason: "Mac mini maintenance",
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 2,
     });
-    expect(useBotsStore.getState().controller.coordinatorSwitch?.status).toBe("initiated");
-    await useBotsStore.getState().commitSwitch("switch-1");
-    expect(commitInput).toEqual({ switchId: "switch-1" });
-    const controller = useBotsStore.getState().controller;
-    expect(controller.coordinatorSwitch?.status).toBe("committed");
-    expect(controller.coordinatorState?.activeMachineId).toBe("environment:target");
-    expect(controller.coordinatorState?.activeEpoch).toBe(2);
+    expect(useBotsStore.getState().controller.coordinatorState).toMatchObject({
+      status: "active",
+      activeMachineId: String(TARGET_ENVIRONMENT_ID),
+      activeEpoch: 3,
+      pendingSwitchId: null,
+    });
+  });
+
+  it("reuses the move clientRequestId on retry and clears it after the move settles", async () => {
+    const moveInputs: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
+    let attempts = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        switchPreflight: async () => ({ ok: true, value: preflightReportFixture() }),
+        switchMove: async (input) => {
+          moveInputs.push(input);
+          attempts += 1;
+          if (attempts === 1) {
+            return {
+              ok: false,
+              error: { kind: "unavailable", message: "peer transport failed" },
+            };
+          }
+          return { ok: true, value: switchMoveResultFixture() };
+        },
+      }),
+    );
+    seedSelectedBot();
+    await useBotsStore.getState().runSwitchPreflight({
+      botId: BOT_ID,
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+    });
+    const intent = { targetEnvironmentId: TARGET_ENVIRONMENT_ID, expectedEpoch: 1 };
+
+    const failed = await useBotsStore.getState().moveBot(BOT_ID, intent);
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) expect(failed.error.message).toBe("peer transport failed");
+
+    const retried = await useBotsStore.getState().moveBot(BOT_ID, intent);
+    expect(retried.ok).toBe(true);
+    expect(moveInputs).toHaveLength(2);
+    expect(moveInputs[0]?.clientRequestId).toBeTruthy();
+    expect(moveInputs[1]?.clientRequestId).toBe(moveInputs[0]?.clientRequestId);
+
+    // The settled move is acknowledged, so the next identical intent gets a fresh key.
+    const next = await useBotsStore.getState().moveBot(BOT_ID, {
+      ...intent,
+      expectedEpoch: 2,
+    });
+    expect(next.ok).toBe(true);
+    expect(moveInputs[2]?.clientRequestId).toBeTruthy();
+    expect(moveInputs[2]?.clientRequestId).not.toBe(moveInputs[0]?.clientRequestId);
   });
 
   it("wires backup create/verify and read-only import plan/apply actions", async () => {
@@ -1723,6 +1883,124 @@ describe("bots live Stage 2-5 controller actions", () => {
         expect(source).not.toContain(phrase);
       }
     }
+  });
+});
+
+describe("desktop Machine controls unified switch flow", () => {
+  const readSource = (file: string): string =>
+    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+  const controllerFixture = (
+    overrides: Partial<BotsControllerState> = {},
+  ): BotsControllerState => ({
+    ...createInitialBotsControllerState(),
+    environmentId: ENVIRONMENT_ID,
+    selectedBotId: BOT_ID,
+    selectedBot: botRecord(),
+    ...overrides,
+  });
+  const machines = [
+    {
+      environmentId: TARGET_ENVIRONMENT_ID,
+      label: "Target machine",
+      connected: true,
+      machine: "server" as const,
+    },
+  ];
+  const renderMachine = (controller: BotsControllerState): string =>
+    renderToStaticMarkup(createElement(MachinePanel, { controller, botId: BOT_ID, machines }));
+
+  it("uses move, cancel and reconfirm RPCs and never renders legacy initiate/commit bypasses", () => {
+    const controllerSource = readSource("useBotsController.ts");
+    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchMove]");
+    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchCancel]");
+    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchReconfirm]");
+    expect(controllerSource).toMatch(
+      /idempotency\.clientRequestIdFor\(\s*BOT_WS_METHODS\.switchMove/,
+    );
+    expect(controllerSource).toMatch(/idempotency\.acknowledge\(BOT_WS_METHODS\.switchMove/);
+    expect(controllerSource).not.toContain("switchInitiate");
+    expect(controllerSource).not.toContain("switchCommit");
+
+    const viewSource = readSource("BotWorkspaceView.tsx");
+    expect(viewSource).toContain("useBotsStore.getState().moveBot(");
+    expect(viewSource).toContain("useBotsStore.getState().cancelSwitch(");
+    expect(viewSource).toContain("useBotsStore.getState().reconfirmCoordinator(");
+    expect(viewSource).toContain("gt`Move Bot`");
+    expect(viewSource).toContain("gt`Cancel switch`");
+    expect(viewSource).toContain("gt`Reconfirm coordinator`");
+    expect(viewSource).not.toContain("Initiate switch");
+    expect(viewSource).not.toContain("Commit switch");
+    expect(viewSource).not.toContain("initiateSwitch");
+    expect(viewSource).not.toContain("commitSwitch");
+
+    const preflight = preflightReportFixture();
+    expect(switchPreflightSatisfied(preflight, String(TARGET_ENVIRONMENT_ID), BOT_ID)).toBe(true);
+    expect(switchPreflightSatisfied(preflight, String(ENVIRONMENT_ID), BOT_ID)).toBe(false);
+    expect(switchPreflightSatisfied(preflight, String(TARGET_ENVIRONMENT_ID), OTHER_BOT_ID)).toBe(
+      false,
+    );
+    expect(
+      switchPreflightSatisfied(
+        preflightReportFixture({ ok: false }),
+        String(TARGET_ENVIRONMENT_ID),
+        BOT_ID,
+      ),
+    ).toBe(false);
+    expect(switchPreflightSatisfied(null, String(TARGET_ENVIRONMENT_ID), BOT_ID)).toBe(false);
+
+    const activeHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          activeMachineId: "machine-a",
+          status: "active",
+          activeEpoch: 1,
+        }),
+        switchPreflight: preflight,
+      }),
+    );
+    expect(activeHtml).toContain('data-testid="bot-machine-panel"');
+    expect(activeHtml).toContain("Move Bot");
+    expect(activeHtml).not.toContain("Cancel switch");
+    expect(activeHtml).not.toContain("Reconfirm coordinator");
+    expect(activeHtml).not.toContain("Initiate switch");
+    expect(activeHtml).not.toContain("Commit switch");
+
+    const waitingHtml = renderMachine(controllerFixture());
+    expect(waitingHtml).toContain('data-testid="bot-switch-move"');
+    expect(waitingHtml).toContain('data-testid="bot-switch-move-gate"');
+
+    const pausedHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "paused_switching",
+          pendingSwitchId: "switch-1",
+        }),
+      }),
+    );
+    expect(pausedHtml).toContain("Cancel switch");
+    expect(pausedHtml).not.toContain("Reconfirm coordinator");
+
+    const pausedWithoutPendingHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "paused_switching",
+          pendingSwitchId: null,
+        }),
+      }),
+    );
+    expect(pausedWithoutPendingHtml).not.toContain("Cancel switch");
+
+    const recoveringHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "recovering",
+          activeMachineId: String(TARGET_ENVIRONMENT_ID),
+          pendingSwitchId: "switch-1",
+        }),
+      }),
+    );
+    expect(recoveringHtml).toContain("Reconfirm coordinator");
+    expect(recoveringHtml).not.toContain("Cancel switch");
   });
 });
 

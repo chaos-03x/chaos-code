@@ -292,7 +292,8 @@ export type BotCoordinatorStateView = NonNullable<
   BotRpcSuccess<typeof BOT_WS_METHODS.switchStatus>
 >;
 export type BotPreflightReportView = BotRpcSuccess<typeof BOT_WS_METHODS.switchPreflight>;
-export type BotCoordinatorSwitchView = BotRpcSuccess<typeof BOT_WS_METHODS.switchInitiate>;
+export type BotCoordinatorSwitchView = BotRpcSuccess<typeof BOT_WS_METHODS.switchCancel>;
+export type BotSwitchMoveResultView = BotRpcSuccess<typeof BOT_WS_METHODS.switchMove>;
 export type BotBackupManifestView = BotRpcSuccess<typeof BOT_WS_METHODS.backupCreate>;
 export type BotBackupVerificationView = BotRpcSuccess<typeof BOT_WS_METHODS.backupVerify>;
 export type BotBackupRestoreView = BotRpcSuccess<typeof BOT_WS_METHODS.backupRestore>;
@@ -607,14 +608,22 @@ export interface BotRpcInvoker {
     readonly botId: BotId;
     readonly targetEnvironmentId: EnvironmentId;
   }) => Promise<BotRpcResult<BotPreflightReportView>>;
-  readonly switchInitiate: (input: {
+  readonly switchMove: (input: {
     readonly botId: BotId;
     readonly targetEnvironmentId: EnvironmentId;
-    readonly reason?: string | null;
-  }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
-  readonly switchCommit: (input: {
+    readonly clientRequestId?: string;
+    readonly expectedEpoch?: number;
+    readonly sourceOffline?: boolean;
+  }) => Promise<BotRpcResult<BotSwitchMoveResultView>>;
+  readonly switchCancel: (input: {
+    readonly botId: BotId;
     readonly switchId: string;
   }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly switchReconfirm: (input: {
+    readonly botId: BotId;
+    readonly targetEnvironmentId: EnvironmentId;
+    readonly expectedEpoch?: number;
+  }) => Promise<BotRpcResult<BotCoordinatorStateView>>;
   readonly backupCreate: (input: {
     readonly outputDir: string;
   }) => Promise<BotRpcResult<BotBackupManifestView>>;
@@ -633,6 +642,17 @@ export interface BotRpcInvoker {
     readonly botId?: BotId;
     readonly dryRun?: boolean;
   }) => Promise<BotRpcResult<BotImportApplyResultView>>;
+}
+
+/** A preflight only unlocks the Bot and target machine it actually verified. */
+export function switchPreflightSatisfied(
+  preflight: BotPreflightReportView | null,
+  targetEnvironmentId: string,
+  botId: BotId,
+): boolean {
+  const target = targetEnvironmentId.trim();
+  if (target.length === 0 || preflight === null || !preflight.ok) return false;
+  return preflight.targetMachineId.trim() === target && String(preflight.botId) === String(botId);
 }
 
 type AnyRecord = Readonly<Record<string, unknown>>;
@@ -1047,7 +1067,6 @@ export interface BotsControllerState {
   readonly groupRunStop: BotGroupRunStopView | null;
   readonly coordinatorState: BotCoordinatorStateView | null;
   readonly switchPreflight: BotPreflightReportView | null;
-  readonly coordinatorSwitch: BotCoordinatorSwitchView | null;
   readonly backupManifest: BotBackupManifestView | null;
   readonly backupVerification: BotBackupVerificationView | null;
   readonly backupRestoreResult: BotBackupRestoreView | null;
@@ -1097,7 +1116,6 @@ export function createInitialBotsControllerState(): BotsControllerState {
     groupRunStop: null,
     coordinatorState: null,
     switchPreflight: null,
-    coordinatorSwitch: null,
     backupManifest: null,
     backupVerification: null,
     backupRestoreResult: null,
@@ -1241,11 +1259,6 @@ export type BotsControllerAction =
       readonly botId: BotId;
       readonly report: BotPreflightReportView;
     }
-  | {
-      readonly type: "switch-state-updated";
-      readonly botId: BotId;
-      readonly coordinatorSwitch: BotCoordinatorSwitchView;
-    }
   | { readonly type: "backup-created"; readonly manifest: BotBackupManifestView }
   | { readonly type: "backup-verified"; readonly verification: BotBackupVerificationView }
   | { readonly type: "backup-restored"; readonly result: BotBackupRestoreView }
@@ -1342,7 +1355,6 @@ export function reduceBotsControllerState(
               connectors: [],
               coordinatorState: null,
               switchPreflight: null,
-              coordinatorSwitch: null,
               importApplyResult: null,
             }),
         status: "ready",
@@ -1407,7 +1419,6 @@ export function reduceBotsControllerState(
         connectors: [],
         coordinatorState: null,
         switchPreflight: null,
-        coordinatorSwitch: null,
         importApplyResult: null,
         globalNeedsYou: recomputeGlobalNeeds(state, shell),
       };
@@ -1451,7 +1462,6 @@ export function reduceBotsControllerState(
               connectors: [],
               coordinatorState: null,
               switchPreflight: null,
-              coordinatorSwitch: null,
               importApplyResult: null,
             }
           : {}),
@@ -1483,7 +1493,6 @@ export function reduceBotsControllerState(
         connectors: [],
         coordinatorState: null,
         switchPreflight: null,
-        coordinatorSwitch: null,
         importApplyResult: null,
         notice: null,
       };
@@ -1809,29 +1818,24 @@ export function reduceBotsControllerState(
       };
     case "group-run-stop-recorded":
       return { ...state, groupRunStop: action.stop };
-    case "coordinator-state-loaded":
+    case "coordinator-state-loaded": {
       if (state.selectedBotId !== action.botId) return state;
-      return { ...state, coordinatorState: action.state };
+      if (action.state === null) return { ...state, coordinatorState: null };
+      const activeEpoch = action.state.activeEpoch;
+      const botRecords = state.botRecords.map((record) =>
+        record.botId === action.botId && record.activeEpoch !== activeEpoch
+          ? { ...record, activeEpoch }
+          : record,
+      );
+      const selectedBot =
+        state.selectedBot?.botId === action.botId && state.selectedBot.activeEpoch !== activeEpoch
+          ? { ...state.selectedBot, activeEpoch }
+          : state.selectedBot;
+      return { ...state, coordinatorState: action.state, botRecords, selectedBot };
+    }
     case "switch-preflight-loaded":
       if (state.selectedBotId !== action.botId) return state;
       return { ...state, switchPreflight: action.report };
-    case "switch-state-updated": {
-      if (state.selectedBotId !== action.botId) return state;
-      const coordinatorState =
-        action.coordinatorSwitch.status === "committed" &&
-        state.coordinatorState !== null &&
-        state.coordinatorState.botId === action.botId
-          ? {
-              ...state.coordinatorState,
-              activeMachineId: action.coordinatorSwitch.toMachineId,
-              activeEpoch: action.coordinatorSwitch.newEpoch ?? state.coordinatorState.activeEpoch,
-              status: "active" as const,
-              pendingSwitchId: null,
-              updatedAt: action.coordinatorSwitch.updatedAt,
-            }
-          : state.coordinatorState;
-      return { ...state, coordinatorState, coordinatorSwitch: action.coordinatorSwitch };
-    }
     case "backup-created":
       return {
         ...state,
@@ -2563,17 +2567,32 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           targetEnvironmentId: input.targetEnvironmentId,
         }),
       ),
-    switchInitiate: (input) =>
+    switchMove: (input) =>
       wrapBotRpc(environmentId, (client) =>
-        client[BOT_WS_METHODS.switchInitiate]({
+        client[BOT_WS_METHODS.switchMove]({
           botId: input.botId,
           targetEnvironmentId: input.targetEnvironmentId,
-          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          ...(input.clientRequestId === undefined
+            ? {}
+            : { clientRequestId: input.clientRequestId }),
+          ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+          ...(input.sourceOffline === undefined ? {} : { sourceOffline: input.sourceOffline }),
         }),
       ),
-    switchCommit: (input) =>
+    switchCancel: (input) =>
       wrapBotRpc(environmentId, (client) =>
-        client[BOT_WS_METHODS.switchCommit]({ switchId: input.switchId }),
+        client[BOT_WS_METHODS.switchCancel]({
+          botId: input.botId,
+          switchId: input.switchId,
+        }),
+      ),
+    switchReconfirm: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.switchReconfirm]({
+          botId: input.botId,
+          targetEnvironmentId: input.targetEnvironmentId,
+          ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+        }),
       ),
     backupCreate: (input) =>
       wrapBotRpc(environmentId, (client) =>
@@ -2773,12 +2792,25 @@ export interface BotsStore {
     readonly botId: BotId;
     readonly targetEnvironmentId: EnvironmentId;
   }) => Promise<BotRpcResult<BotPreflightReportView>>;
-  readonly initiateSwitch: (input: {
-    readonly botId: BotId;
-    readonly targetEnvironmentId: EnvironmentId;
-    readonly reason?: string | null;
-  }) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
-  readonly commitSwitch: (switchId: string) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly moveBot: (
+    botId: BotId,
+    input: {
+      readonly targetEnvironmentId: EnvironmentId;
+      readonly expectedEpoch?: number | null | undefined;
+      readonly sourceOffline?: boolean | undefined;
+    },
+  ) => Promise<BotRpcResult<BotSwitchMoveResultView>>;
+  readonly cancelSwitch: (
+    botId: BotId,
+    switchId: string,
+  ) => Promise<BotRpcResult<BotCoordinatorSwitchView>>;
+  readonly reconfirmCoordinator: (
+    botId: BotId,
+    input: {
+      readonly targetEnvironmentId: EnvironmentId;
+      readonly expectedEpoch?: number | null | undefined;
+    },
+  ) => Promise<BotRpcResult<BotCoordinatorStateView>>;
   readonly createBackup: (outputDir: string) => Promise<BotRpcResult<BotBackupManifestView>>;
   readonly verifyBackup: (backupDir: string) => Promise<BotRpcResult<BotBackupVerificationView>>;
   readonly restoreBackup: (
@@ -3808,13 +3840,135 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
       return result;
     },
-    initiateSwitch: async (input) => {
+    moveBot: async (botId, input) => {
+      const validationFailure = (message: string): BotRpcResult<never> => ({
+        ok: false,
+        error: { kind: "validation", message },
+      });
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
-      const result = await defaultInvokerFor(environmentId).switchInitiate({
-        botId: input.botId,
+      const target = String(input.targetEnvironmentId).trim();
+      if (target.length === 0) {
+        return validationFailure(mSource(msg("Select a target machine before moving the Bot.")));
+      }
+      const controller = get().controller;
+      if (!switchPreflightSatisfied(controller.switchPreflight, target, botId)) {
+        return validationFailure(
+          mSource(msg("Run a passing preflight for this target machine before moving the Bot.")),
+        );
+      }
+      const expectedEpoch =
+        typeof input.expectedEpoch === "number" &&
+        Number.isInteger(input.expectedEpoch) &&
+        input.expectedEpoch > 0
+          ? input.expectedEpoch
+          : null;
+      if (
+        expectedEpoch !== null &&
+        controller.coordinatorState !== null &&
+        controller.coordinatorState.botId === botId &&
+        controller.coordinatorState.activeEpoch !== expectedEpoch
+      ) {
+        return validationFailure(
+          mSource(msg("The coordinator epoch changed. Refresh and try again.")),
+        );
+      }
+      const sourceOffline = input.sourceOffline === true;
+      const intentKey = [
+        String(botId),
+        target,
+        expectedEpoch === null ? "" : String(expectedEpoch),
+        String(sourceOffline),
+      ].join(":");
+      const clientRequestId = idempotency.clientRequestIdFor(BOT_WS_METHODS.switchMove, intentKey);
+      const result = await defaultInvokerFor(environmentId).switchMove({
+        botId,
         targetEnvironmentId: input.targetEnvironmentId,
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        clientRequestId,
+        ...(expectedEpoch === null ? {} : { expectedEpoch }),
+        ...(sourceOffline ? { sourceOffline: true } : {}),
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      // Settled move: a later identical move is a new intent, not a replay.
+      idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "coordinator-state-loaded",
+          botId: result.value.state.botId,
+          state: result.value.state,
+        }),
+      }));
+      return result;
+    },
+    cancelSwitch: async (botId, switchId) => {
+      const trimmedSwitchId = switchId.trim();
+      if (trimmedSwitchId.length === 0) {
+        return {
+          ok: false,
+          error: {
+            kind: "validation",
+            message: mSource(msg("Choose a pending switch to cancel.")),
+          },
+        };
+      }
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).switchCancel({
+        botId,
+        switchId: trimmedSwitchId,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      const cancelled = result.value;
+      set((state) => {
+        if (state.controller.selectedBotId !== botId) return state;
+        const current = state.controller.coordinatorState;
+        const nextState: BotCoordinatorStateView = {
+          botId,
+          activeMachineId: cancelled.fromMachineId,
+          activeEpoch: current?.botId === botId ? current.activeEpoch : cancelled.expectedEpoch,
+          status: "active",
+          pendingSwitchId: null,
+          updatedAt: cancelled.updatedAt,
+        };
+        return {
+          controller: reduceBotsControllerState(state.controller, {
+            type: "coordinator-state-loaded",
+            botId,
+            state: nextState,
+          }),
+        };
+      });
+      return result;
+    },
+    reconfirmCoordinator: async (botId, input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const target = String(input.targetEnvironmentId).trim();
+      if (target.length === 0) {
+        return {
+          ok: false,
+          error: {
+            kind: "validation",
+            message: mSource(msg("Select the machine to reconfirm for this Bot.")),
+          },
+        };
+      }
+      const expectedEpoch =
+        typeof input.expectedEpoch === "number" &&
+        Number.isInteger(input.expectedEpoch) &&
+        input.expectedEpoch > 0
+          ? input.expectedEpoch
+          : undefined;
+      const result = await defaultInvokerFor(environmentId).switchReconfirm({
+        botId,
+        targetEnvironmentId: input.targetEnvironmentId,
+        ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
       });
       if (!result.ok) {
         reportActionFailure(result.error);
@@ -3822,26 +3976,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
-          type: "switch-state-updated",
-          botId: input.botId,
-          coordinatorSwitch: result.value,
-        }),
-      }));
-      return result;
-    },
-    commitSwitch: async (switchId) => {
-      const environmentId = get().controller.environmentId;
-      if (environmentId === null) return noEnvironmentFailure();
-      const result = await defaultInvokerFor(environmentId).switchCommit({ switchId });
-      if (!result.ok) {
-        reportActionFailure(result.error);
-        return result;
-      }
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "switch-state-updated",
+          type: "coordinator-state-loaded",
           botId: result.value.botId,
-          coordinatorSwitch: result.value,
+          state: result.value,
         }),
       }));
       return result;

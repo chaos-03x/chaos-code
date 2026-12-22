@@ -1,14 +1,17 @@
 import * as ByteSize from "effect/ByteSize";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerConfig from "../../config.ts";
@@ -18,6 +21,7 @@ import {
   BOT_SWITCH_PROBE_PATH,
   BOT_SWITCH_REVOKE_PATH,
   BOT_SWITCH_TRANSFER_PATH,
+  BotSwitchPeerError,
   type BotSwitchPeerHttpHandler,
   type BotSwitchPeerProbeCapabilities,
   type BotSwitchPeerProbeInput,
@@ -137,6 +141,53 @@ const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
     }),
   );
 
+const makeRevokeLocalCoordinator =
+  (database: BotPersistence.BotDatabase["Service"]) =>
+  (input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly supersededByEpoch: number;
+  }): Effect.Effect<void, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
+            UPDATE bot_session_bindings
+            SET status = 'revoked',
+              revoked_at = COALESCE(revoked_at, ${nowIso}),
+              updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+              AND environment_id = ${input.machineId}
+              AND status = 'active'
+              AND bot_epoch < ${input.supersededByEpoch}
+          `;
+          yield* sql`
+            UPDATE bot_coordinator_state
+            SET status = 'recovering',
+              active_epoch = ${input.supersededByEpoch},
+              pending_switch_id = NULL,
+              updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+              AND active_machine_id = ${input.machineId}
+              AND active_epoch < ${input.supersededByEpoch}
+          `;
+        }),
+      )
+      .pipe(
+        Effect.asVoid,
+        Effect.mapError(
+          (cause) =>
+            new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "revokeLocalCoordinator",
+              reason:
+                cause instanceof Error && cause.message.length > 0 ? cause.message : String(cause),
+            }),
+        ),
+      );
+
 /**
  * The receiving half of the cross-machine switch, mounted beside the linked-thread routes. The
  * peer link authenticates the caller, so the handler itself carries no shared secret.
@@ -149,10 +200,16 @@ export const layer = Layer.unwrap(
     const path = yield* Path.Path;
     const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const machineId = yield* environment.getEnvironmentId;
+    const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
+    const revokeLocalCoordinator =
+      Option.isSome(database) && database.value.enabled
+        ? makeRevokeLocalCoordinator(database.value)
+        : undefined;
     const handler = createBotSwitchPeerHttpHandler({
       machineId: String(machineId),
       snapshotTarget: { stateDir: BotRuntimeLayer.resolveBotsStateDir(config) },
       probeLocalCapabilities: makeLocalCapabilityProbe(fileSystem, path, registry),
+      ...(revokeLocalCoordinator === undefined ? {} : { revokeLocalCoordinator }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler),
