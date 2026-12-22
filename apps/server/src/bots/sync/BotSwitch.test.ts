@@ -15,6 +15,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as Coordinator from "./BotCoordinatorSwitch.ts";
 import * as Home from "./BotHomeSnapshot.ts";
@@ -45,8 +46,8 @@ interface StaleChildResults {
   readonly commitApproval: string;
 }
 
-const appLayer = (env: SwitchEnv) =>
-  Layer.mergeAll(Home.layer(env.blobDir), Coordinator.layer).pipe(
+const appLayer = (env: SwitchEnv, options?: Coordinator.BotCoordinatorSwitchOptions) =>
+  Layer.mergeAll(Home.layer(env.blobDir), Coordinator.layerWithOptions(options)).pipe(
     Layer.provide(NodeSqliteClient.layer({ filename: env.dbPath })),
     Layer.provide(NodeServices.layer),
   );
@@ -65,6 +66,7 @@ const withSwitch = <A, E>(
     E,
     Home.BotHomeSnapshot | Coordinator.BotCoordinatorSwitch | FileSystem.FileSystem | Path.Path
   >,
+  options?: Coordinator.BotCoordinatorSwitchOptions,
 ): Effect.Effect<A, E | SqlError.SqlError | PlatformError.PlatformError, never> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -76,7 +78,7 @@ const withSwitch = <A, E>(
       blobDir: path.join(root, "home-blobs"),
     };
     return yield* use(env).pipe(
-      Effect.provide(appLayer(env)),
+      Effect.provide(appLayer(env, options)),
       Effect.ensuring(
         Home.makeSnapshotTreeWritable(root).pipe(
           Effect.andThen(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)),
@@ -357,12 +359,20 @@ it.effect(
         );
         assert.equal(inflight.outcome, "unknown");
 
+        const passingPreflight = yield* coordinator.preflight(
+          "bot-1",
+          "machine-B",
+          preflightProbe(),
+        );
+        assert.isTrue(passingPreflight.ok);
+
         const initiated = yield* coordinator.initiateSwitch("bot-1", "machine-B", {
           switchId: "switch-1",
           expectedEpoch: 1,
           sourceOffline: true,
         });
         assert.equal(initiated.status, "initiated");
+        assert.equal(initiated.preflightVerifiedAt, passingPreflight.checkedAt);
         assert.equal(initiated.fromMachineId, "machine-A");
         assert.equal(initiated.toMachineId, "machine-B");
         assert.equal(initiated.expectedEpoch, 1);
@@ -758,6 +768,7 @@ it.effect("commitSwitch atomically bumps bots.active_epoch to the new coordinato
       );
       assert.equal(Number(registeredRows[0]?.active_epoch), 1);
 
+      yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
       const initiated = yield* coordinator.initiateSwitch("bot-1", "machine-B", {
         switchId: "switch-epoch-sync",
         expectedEpoch: 1,
@@ -824,6 +835,9 @@ it.effect("switching back to A requires a brand-new higher epoch and never reuse
       assert.equal(stillB.activeMachineId, "machine-B");
       assert.equal(stillB.activeEpoch, 2);
 
+      const preflightForA = yield* coordinator.preflight("bot-1", "machine-A", preflightProbe());
+      assert.isTrue(preflightForA.ok);
+
       const backToA = yield* coordinator.initiateSwitch("bot-1", "machine-A", {
         switchId: "switch-back",
         expectedEpoch: 2,
@@ -877,6 +891,736 @@ it.effect("switching back to A requires a brand-new higher epoch and never reuse
       assert.equal(finalState.status, "active");
       assert.equal(finalState.activeMachineId, "machine-A");
       assert.equal(finalState.activeEpoch, 3);
+    }),
+  ),
+);
+
+it.effect(
+  "unreachable target preflight failure keeps the coordinator active and rejects initiateSwitch",
+  () =>
+    withSwitch(() =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        const before = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+
+        const preflightError = tagged(
+          yield* coordinator
+            .preflight("bot-1", "machine-B", preflightProbe({ connected: false }))
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(preflightError.failures.includes("connectivity"));
+
+        const initiateError = tagged(
+          yield* coordinator
+            .initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-unreachable",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(initiateError.failures.includes("preflight_failed"));
+        assert.isTrue(initiateError.failures.includes("connectivity"));
+
+        const after = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(after.status, "active");
+        assert.equal(after.activeMachineId, before.activeMachineId);
+        assert.equal(after.activeEpoch, before.activeEpoch);
+        assert.isNull(after.pendingSwitchId);
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-unreachable")));
+      }),
+    ),
+);
+
+it.effect(
+  "never-preflighted targets and inline failed preflights are rejected without pausing the source",
+  () =>
+    withSwitch(() =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+
+        const missing = tagged(
+          yield* coordinator
+            .initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-never-preflighted",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(missing.failures.includes("preflight_missing"));
+
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+        const inlineFailed = tagged(
+          yield* coordinator
+            .initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-inline-failed",
+              expectedEpoch: 1,
+              sourceOffline: false,
+              preflight: { ok: false, failures: ["caller_reported_failure"] },
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(inlineFailed.failures.includes("caller_reported_failure"));
+
+        const inlinePassedWithoutRecord = tagged(
+          yield* coordinator
+            .initiateSwitch("bot-1", "machine-C", {
+              switchId: "switch-inline-only",
+              expectedEpoch: 1,
+              sourceOffline: false,
+              preflight: { ok: true },
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(inlinePassedWithoutRecord.failures.includes("preflight_missing"));
+
+        const after = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(after.status, "active");
+        assert.equal(after.activeMachineId, "machine-A");
+        assert.equal(after.activeEpoch, 1);
+        assert.isNull(after.pendingSwitchId);
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-never-preflighted")));
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-inline-failed")));
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-inline-only")));
+      }),
+    ),
+);
+
+it.effect("expired passing preflight is rejected by initiateSwitch", () =>
+  withSwitch(() =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      const report = yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+      assert.isTrue(report.ok);
+
+      yield* TestClock.adjust("6 minutes");
+      const expired = tagged(
+        yield* coordinator
+          .initiateSwitch("bot-1", "machine-B", {
+            switchId: "switch-expired",
+            expectedEpoch: 1,
+            sourceOffline: false,
+          })
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(expired.failures.includes("preflight_expired"));
+
+      const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(state.status, "active");
+      assert.equal(state.activeMachineId, "machine-A");
+      assert.equal(state.activeEpoch, 1);
+      assert.isNull(state.pendingSwitchId);
+      assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-expired")));
+    }),
+  ),
+);
+
+it.effect("preflight TTL is configurable through layer options", () =>
+  withSwitch(
+    () =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+        yield* TestClock.adjust("2 seconds");
+        const expired = tagged(
+          yield* coordinator
+            .initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-short-ttl",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(expired.failures.includes("preflight_expired"));
+        const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(state.status, "active");
+        assert.equal(state.activeMachineId, "machine-A");
+        assert.equal(state.activeEpoch, 1);
+      }),
+    { preflightTtlMs: 1000 },
+  ),
+);
+
+it.effect("preflight scoped to machine B does not authorize a replaced target machine C", () =>
+  withSwitch(() =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      const reportB = yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+      assert.isTrue(reportB.ok);
+
+      const replaced = tagged(
+        yield* coordinator
+          .initiateSwitch("bot-1", "machine-C", {
+            switchId: "switch-replaced",
+            expectedEpoch: 1,
+            sourceOffline: false,
+          })
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(replaced.failures.includes("preflight_missing"));
+
+      const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(state.status, "active");
+      assert.equal(state.activeMachineId, "machine-A");
+      assert.equal(state.activeEpoch, 1);
+      assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-replaced")));
+    }),
+  ),
+);
+
+it.effect("failed preflight invalidates an earlier passing preflight for the same target", () =>
+  withSwitch(() =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      const passed = yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+      assert.isTrue(passed.ok);
+      const persistedPassed = Option.getOrThrow(
+        yield* coordinator.getPreflight("bot-1", 1, "machine-B"),
+      );
+      assert.isTrue(persistedPassed.ok);
+
+      yield* coordinator
+        .preflight("bot-1", "machine-B", preflightProbe({ authValid: false }))
+        .pipe(Effect.flip);
+      const persistedFailed = Option.getOrThrow(
+        yield* coordinator.getPreflight("bot-1", 1, "machine-B"),
+      );
+      assert.isFalse(persistedFailed.ok);
+      assert.isTrue(persistedFailed.reasons.includes("auth"));
+
+      const invalidated = tagged(
+        yield* coordinator
+          .initiateSwitch("bot-1", "machine-B", {
+            switchId: "switch-invalidated",
+            expectedEpoch: 1,
+            sourceOffline: false,
+          })
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(invalidated.failures.includes("preflight_failed"));
+      assert.isTrue(invalidated.failures.includes("auth"));
+
+      const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(state.status, "active");
+      assert.equal(state.activeMachineId, "machine-A");
+      assert.equal(state.activeEpoch, 1);
+      assert.isNull(state.pendingSwitchId);
+    }),
+  ),
+);
+
+it.effect("unresolved bot_home_conflicts block preflight and switch initiation", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS bot_home_conflicts (
+              conflict_id TEXT PRIMARY KEY,
+              bot_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              resolved INTEGER NOT NULL DEFAULT 0
+            )
+          `;
+          yield* sql`
+            INSERT INTO bot_home_conflicts (conflict_id, bot_id, path, resolved)
+            VALUES ('conflict-1', 'bot-1', 'MEMORY.md', 0)
+          `;
+        }),
+      );
+
+      const conflictError = tagged(
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe()).pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(conflictError.failures.includes("unresolved_home_conflict:MEMORY.md"));
+      const failedRecord = Option.getOrThrow(
+        yield* coordinator.getPreflight("bot-1", 1, "machine-B"),
+      );
+      assert.isFalse(failedRecord.ok);
+      assert.isTrue(failedRecord.checks.unresolvedHomeConflicts.includes("MEMORY.md"));
+
+      const blockedInitiate = tagged(
+        yield* coordinator
+          .initiateSwitch("bot-1", "machine-B", {
+            switchId: "switch-conflict-1",
+            expectedEpoch: 1,
+            sourceOffline: false,
+          })
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(blockedInitiate.failures.includes("unresolved_home_conflict:MEMORY.md"));
+
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE bot_home_conflicts SET resolved = 1 WHERE conflict_id = 'conflict-1'`;
+        }),
+      );
+      const report = yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+      assert.isTrue(report.ok);
+
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO bot_home_conflicts (conflict_id, bot_id, path, resolved)
+            VALUES ('conflict-2', 'bot-1', 'SOUL.md', 0)
+          `;
+        }),
+      );
+      const blockedAfterPassingPreflight = tagged(
+        yield* coordinator
+          .initiateSwitch("bot-1", "machine-B", {
+            switchId: "switch-conflict-2",
+            expectedEpoch: 1,
+            sourceOffline: false,
+          })
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(
+        blockedAfterPassingPreflight.failures.includes("unresolved_home_conflict:SOUL.md"),
+      );
+
+      const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(state.status, "active");
+      assert.equal(state.activeMachineId, "machine-A");
+      assert.equal(state.activeEpoch, 1);
+      assert.isNull(state.pendingSwitchId);
+      assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-conflict-1")));
+      assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-conflict-2")));
+    }),
+  ),
+);
+
+it.effect(
+  "direct commitSwitch after preflight expiry or invalidation fails without entering recovering",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+        yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+          switchId: "switch-expired-commit",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        yield* TestClock.adjust("6 minutes");
+        const expiredCommit = tagged(
+          yield* coordinator
+            .commitSwitch("bot-1", "switch-expired-commit", "machine-B")
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(expiredCommit.failures.includes("preflight_expired"));
+        const stillPaused = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(stillPaused.status, "paused_switching");
+        assert.equal(stillPaused.activeMachineId, "machine-A");
+        assert.equal(stillPaused.activeEpoch, 1);
+        assert.equal(stillPaused.pendingSwitchId, "switch-expired-commit");
+        const expiredSwitch = Option.getOrThrow(
+          yield* coordinator.getSwitch("switch-expired-commit"),
+        );
+        assert.equal(expiredSwitch.status, "initiated");
+        assert.isNull(expiredSwitch.newEpoch);
+
+        const cancelled = yield* coordinator.cancelSwitch("bot-1", "switch-expired-commit");
+        assert.equal(cancelled.status, "failed");
+        const afterCancel = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(afterCancel.status, "active");
+        assert.equal(afterCancel.activeMachineId, "machine-A");
+        assert.equal(afterCancel.activeEpoch, 1);
+        assert.isNull(afterCancel.pendingSwitchId);
+
+        yield* coordinator.registerCoordinator("bot-2", "machine-A");
+        yield* coordinator.preflight("bot-2", "machine-B", preflightProbe());
+        yield* coordinator.initiateSwitch("bot-2", "machine-B", {
+          switchId: "switch-invalidated-commit",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        yield* coordinator
+          .preflight("bot-2", "machine-B", preflightProbe({ connected: false }))
+          .pipe(Effect.flip);
+        const invalidatedCommit = tagged(
+          yield* coordinator
+            .commitSwitch("bot-2", "switch-invalidated-commit", "machine-B")
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(invalidatedCommit.failures.includes("preflight_failed"));
+        assert.isTrue(invalidatedCommit.failures.includes("connectivity"));
+        const pausedBot2 = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-2"));
+        assert.equal(pausedBot2.status, "paused_switching");
+        assert.equal(pausedBot2.activeMachineId, "machine-A");
+        assert.equal(pausedBot2.activeEpoch, 1);
+        const aborted = yield* coordinator.abortSwitch("bot-2", "switch-invalidated-commit");
+        assert.equal(aborted.status, "failed");
+        const activeBot2 = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-2"));
+        assert.equal(activeBot2.status, "active");
+        assert.equal(activeBot2.activeMachineId, "machine-A");
+        assert.equal(activeBot2.activeEpoch, 1);
+        assert.isNull(activeBot2.pendingSwitchId);
+
+        yield* coordinator.registerCoordinator("bot-3", "machine-A");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+            INSERT INTO bot_switch_log (
+              switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+              source_offline, status, in_flight_json, snapshot_digest, preflight_verified_at,
+              created_at, updated_at
+            )
+            VALUES (
+              'switch-legacy-commit', 'bot-3', 'machine-A', 'machine-B', 1, NULL,
+              0, 'initiated', '[]', NULL, NULL,
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+            )
+          `;
+            yield* sql`
+            UPDATE bot_coordinator_state
+            SET status = 'paused_switching',
+              pending_switch_id = 'switch-legacy-commit'
+            WHERE bot_id = 'bot-3'
+          `;
+          }),
+        );
+        const legacyCommit = tagged(
+          yield* coordinator
+            .commitSwitch("bot-3", "switch-legacy-commit", "machine-B")
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(legacyCommit.failures.includes("switch_preflight_unverified"));
+        assert.isTrue(legacyCommit.failures.includes("preflight_missing"));
+        const legacyState = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-3"));
+        assert.equal(legacyState.status, "paused_switching");
+        assert.equal(legacyState.activeMachineId, "machine-A");
+        assert.equal(legacyState.activeEpoch, 1);
+
+        yield* coordinator.registerCoordinator("bot-4", "machine-A");
+        yield* coordinator.preflight("bot-4", "machine-B", preflightProbe());
+        yield* coordinator.initiateSwitch("bot-4", "machine-B", {
+          switchId: "switch-conflict-commit",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+            CREATE TABLE IF NOT EXISTS bot_home_conflicts (
+              conflict_id TEXT PRIMARY KEY,
+              bot_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              resolved INTEGER NOT NULL DEFAULT 0
+            )
+          `;
+            yield* sql`
+            INSERT INTO bot_home_conflicts (conflict_id, bot_id, path, resolved)
+            VALUES ('conflict-commit', 'bot-4', 'MEMORY.md', 0)
+          `;
+          }),
+        );
+        const conflictCommit = tagged(
+          yield* coordinator
+            .commitSwitch("bot-4", "switch-conflict-commit", "machine-B")
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(conflictCommit.failures.includes("unresolved_home_conflict:MEMORY.md"));
+        const pausedBot4 = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-4"));
+        assert.equal(pausedBot4.status, "paused_switching");
+        assert.equal(pausedBot4.activeMachineId, "machine-A");
+        assert.equal(pausedBot4.activeEpoch, 1);
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE bot_home_conflicts SET resolved = 1 WHERE conflict_id = 'conflict-commit'`;
+          }),
+        );
+        const committed = yield* coordinator.commitSwitch(
+          "bot-4",
+          "switch-conflict-commit",
+          "machine-B",
+        );
+        assert.equal(committed.status, "committed");
+        assert.equal(committed.newEpoch, 2);
+      }),
+    ),
+);
+
+it.effect(
+  "cancelSwitch restores the source and committed recovering switches require readiness or an incremented rollback epoch",
+  () =>
+    withSwitch(() =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+        yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+          switchId: "switch-cancel",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        const cancelled = yield* coordinator.cancelSwitch("bot-1", "switch-cancel");
+        assert.equal(cancelled.status, "failed");
+        const activeAgain = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(activeAgain.status, "active");
+        assert.equal(activeAgain.activeMachineId, "machine-A");
+        assert.equal(activeAgain.activeEpoch, 1);
+        assert.isNull(activeAgain.pendingSwitchId);
+        const cancelledReplay = yield* coordinator.cancelSwitch("bot-1", "switch-cancel");
+        assert.equal(cancelledReplay.status, "failed");
+        const preflightAfterCancel = Option.getOrThrow(
+          yield* coordinator.getPreflight("bot-1", 1, "machine-B"),
+        );
+        assert.isTrue(preflightAfterCancel.ok);
+
+        yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+          switchId: "switch-commit-cancel",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        const committed = yield* coordinator.commitSwitch(
+          "bot-1",
+          "switch-commit-cancel",
+          "machine-B",
+        );
+        assert.equal(committed.status, "committed");
+        assert.equal(committed.newEpoch, 2);
+
+        const cancelCommitted = tagged(
+          yield* coordinator.cancelSwitch("bot-1", "switch-commit-cancel").pipe(Effect.flip),
+          "BotSwitchIllegalStateError",
+        );
+        assert.equal(cancelCommitted.status, "recovering");
+        const recovering = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(recovering.status, "recovering");
+        assert.equal(recovering.activeMachineId, "machine-B");
+        assert.equal(recovering.activeEpoch, 2);
+
+        const wrongRestore = tagged(
+          yield* coordinator
+            .rollbackSwitch("bot-1", "switch-commit-cancel", "machine-B")
+            .pipe(Effect.flip),
+          "BotSwitchConflictError",
+        );
+        assert.match(wrongRestore.reason, /rollback must restore source machine/);
+        const stillRecovering = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(stillRecovering.status, "recovering");
+        assert.equal(stillRecovering.activeEpoch, 2);
+
+        const rolledBack = yield* coordinator.rollbackSwitch(
+          "bot-1",
+          "switch-commit-cancel",
+          "machine-A",
+        );
+        assert.equal(rolledBack.status, "failed");
+        assert.equal(rolledBack.newEpoch, 3);
+        const rolledBackState = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(rolledBackState.status, "active");
+        assert.equal(rolledBackState.activeMachineId, "machine-A");
+        assert.equal(rolledBackState.activeEpoch, 3);
+        assert.isNull(rolledBackState.pendingSwitchId);
+        yield* coordinator.assertCoordinatorAuthorized("bot-1", "machine-A", 3);
+        assert.equal(
+          (yield* coordinator
+            .assertCoordinatorAuthorized("bot-1", "machine-A", 1)
+            .pipe(Effect.flip))._tag,
+          "BotEpochStaleError",
+        );
+        assert.equal(
+          (yield* coordinator
+            .assertCoordinatorAuthorized("bot-1", "machine-B", 2)
+            .pipe(Effect.flip))._tag,
+          "BotEpochStaleError",
+        );
+        const rollbackReplay = yield* coordinator.rollbackSwitch(
+          "bot-1",
+          "switch-commit-cancel",
+          "machine-A",
+        );
+        assert.equal(rollbackReplay.status, "failed");
+        assert.equal(rollbackReplay.newEpoch, 3);
+      }),
+    ),
+);
+
+it.effect("markTargetReady requires a verified preflight and refuses unverified commits", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      const expectedDigest = "a".repeat(64);
+
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      yield* coordinator.preflight(
+        "bot-1",
+        "machine-B",
+        preflightProbe({ snapshotDigest: expectedDigest }),
+      );
+      yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+        switchId: "switch-digest",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      yield* coordinator.commitSwitch("bot-1", "switch-digest", "machine-B");
+
+      const digestMismatch = tagged(
+        yield* coordinator
+          .markTargetReady("bot-1", "switch-digest", "machine-B", 2, "b".repeat(64))
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(digestMismatch.failures.includes("snapshot_digest_mismatch"));
+      const stillRecovering = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(stillRecovering.status, "recovering");
+      assert.equal(stillRecovering.activeMachineId, "machine-B");
+      assert.equal(stillRecovering.activeEpoch, 2);
+
+      const ready = yield* coordinator.markTargetReady(
+        "bot-1",
+        "switch-digest",
+        "machine-B",
+        2,
+        expectedDigest,
+      );
+      assert.equal(ready.status, "ready");
+      assert.equal(ready.snapshotDigest, expectedDigest);
+      const active = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(active.status, "active");
+      assert.equal(active.activeMachineId, "machine-B");
+      assert.equal(active.activeEpoch, 2);
+
+      yield* coordinator.registerCoordinator("bot-2", "machine-A");
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO bot_switch_log (
+              switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+              source_offline, status, in_flight_json, snapshot_digest, preflight_verified_at,
+              created_at, updated_at
+            )
+            VALUES (
+              'switch-legacy-ready', 'bot-2', 'machine-A', 'machine-B', 1, 2,
+              0, 'committed', '[]', NULL, NULL,
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+            )
+          `;
+          yield* sql`
+            UPDATE bot_coordinator_state
+            SET active_machine_id = 'machine-B',
+              active_epoch = 2,
+              status = 'recovering',
+              pending_switch_id = 'switch-legacy-ready'
+            WHERE bot_id = 'bot-2'
+          `;
+        }),
+      );
+      const legacyReady = tagged(
+        yield* coordinator
+          .markTargetReady("bot-2", "switch-legacy-ready", "machine-B", 2, "c".repeat(64))
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(legacyReady.failures.includes("switch_preflight_unverified"));
+      assert.isTrue(legacyReady.failures.includes("preflight_missing"));
+      const legacyRecovering = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-2"));
+      assert.equal(legacyRecovering.status, "recovering");
+      assert.equal(legacyRecovering.activeMachineId, "machine-B");
+      assert.equal(legacyRecovering.activeEpoch, 2);
+      const recoveredLegacy = yield* coordinator.rollbackSwitch("bot-2", "switch-legacy-ready");
+      assert.equal(recoveredLegacy.status, "failed");
+      assert.equal(recoveredLegacy.newEpoch, 3);
+      const legacyActive = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-2"));
+      assert.equal(legacyActive.status, "active");
+      assert.equal(legacyActive.activeMachineId, "machine-A");
+      assert.equal(legacyActive.activeEpoch, 3);
+
+      yield* coordinator.registerCoordinator("bot-3", "machine-A");
+      yield* coordinator.preflight("bot-3", "machine-B", preflightProbe());
+      yield* coordinator.initiateSwitch("bot-3", "machine-B", {
+        switchId: "switch-ready-conflict",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      yield* coordinator.commitSwitch("bot-3", "switch-ready-conflict", "machine-B");
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TABLE IF NOT EXISTS bot_home_conflicts (
+              conflict_id TEXT PRIMARY KEY,
+              bot_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              resolved INTEGER NOT NULL DEFAULT 0
+            )
+          `;
+          yield* sql`
+            INSERT INTO bot_home_conflicts (conflict_id, bot_id, path, resolved)
+            VALUES ('conflict-ready', 'bot-3', 'SOUL.md', 0)
+          `;
+        }),
+      );
+      const blockedReady = tagged(
+        yield* coordinator
+          .markTargetReady("bot-3", "switch-ready-conflict", "machine-B", 2, "d".repeat(64))
+          .pipe(Effect.flip),
+        "BotPreflightFailedError",
+      );
+      assert.isTrue(blockedReady.failures.includes("unresolved_home_conflict:SOUL.md"));
+      const stillRecoveringBot3 = Option.getOrThrow(
+        yield* coordinator.getCoordinatorState("bot-3"),
+      );
+      assert.equal(stillRecoveringBot3.status, "recovering");
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE bot_home_conflicts SET resolved = 1 WHERE conflict_id = 'conflict-ready'`;
+        }),
+      );
+      const readyBot3 = yield* coordinator.markTargetReady(
+        "bot-3",
+        "switch-ready-conflict",
+        "machine-B",
+        2,
+        "d".repeat(64),
+      );
+      assert.equal(readyBot3.status, "ready");
     }),
   ),
 );

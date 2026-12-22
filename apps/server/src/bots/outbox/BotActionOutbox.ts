@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
   bot_id TEXT NOT NULL,
   bot_epoch INTEGER NOT NULL,
   control_version INTEGER,
+  binding_id TEXT,
   status TEXT NOT NULL CHECK (
     status IN (
       'pending',
@@ -57,12 +58,22 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
       'rejected'
     )
   ),
+  lease_id TEXT,
+  lease_expires_at TEXT,
+  attempt_number INTEGER NOT NULL DEFAULT 0,
   receipt_sequence INTEGER,
   last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )
 `.trim();
+
+const DEFAULT_LEASE_DURATION_MS = 60_000;
+
+export interface ClaimPendingOptions {
+  readonly leaseId?: string | undefined;
+  readonly leaseDurationMs?: number | undefined;
+}
 
 export class BotOutboxConflictError extends Schema.TaggedError<BotOutboxConflictError>()(
   "BotOutboxConflictError",
@@ -161,6 +172,7 @@ export interface BotOutboxActionInput {
   readonly botId: string;
   readonly botEpoch: number;
   readonly controlVersion?: number | null | undefined;
+  readonly bindingId?: string | null | undefined;
 }
 
 export interface BotOutboxAction {
@@ -175,7 +187,11 @@ export interface BotOutboxAction {
   readonly botId: string;
   readonly botEpoch: number;
   readonly controlVersion: number | null;
+  readonly bindingId: string | null;
   readonly status: BotOutboxActionStatus;
+  readonly leaseId: string | null;
+  readonly leaseExpiresAt: string | null;
+  readonly attemptNumber: number;
   readonly receiptSequence: number | null;
   readonly lastError: string | null;
   readonly createdAt: string;
@@ -223,7 +239,11 @@ interface OutboxRow {
   readonly bot_id: string;
   readonly bot_epoch: number;
   readonly control_version: number | null;
+  readonly binding_id: string | null;
   readonly status: string;
+  readonly lease_id: string | null;
+  readonly lease_expires_at: string | null;
+  readonly attempt_number: number;
   readonly receipt_sequence: number | null;
   readonly last_error: string | null;
   readonly created_at: string;
@@ -271,7 +291,11 @@ function rowToAction(row: OutboxRow): BotOutboxAction {
     botId: row.bot_id,
     botEpoch: row.bot_epoch,
     controlVersion: row.control_version,
+    bindingId: row.binding_id,
     status: asStatus(row.status),
+    leaseId: row.lease_id,
+    leaseExpiresAt: row.lease_expires_at,
+    attemptNumber: Number(row.attempt_number ?? 0),
     receiptSequence: row.receipt_sequence,
     lastError: row.last_error,
     createdAt: row.created_at,
@@ -339,8 +363,15 @@ const writeTransition = (
   lastError: string | null,
   nowIso: string,
   expectedStatus?: BotOutboxActionStatus,
-): Effect.Effect<BotOutboxAction, BotOutboxNotFoundError | BotOutboxConflictError | SqlError> =>
-  sql<OutboxRow>`
+  operation = "transition",
+): Effect.Effect<
+  BotOutboxAction,
+  BotOutboxNotFoundError | BotOutboxConflictError | BotOutboxIllegalTransitionError | SqlError
+> => {
+  if (expectedStatus === "dispatched_unknown" && status === "pending") {
+    return illegalTransition(actionId, "dispatched_unknown", operation);
+  }
+  return sql<OutboxRow>`
     UPDATE bot_outbox_actions
     SET
       status = ${status},
@@ -370,6 +401,79 @@ const writeTransition = (
       });
     }),
   );
+};
+
+const tableExists = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name = ${table}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const checkControlEligibility = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  action: {
+    readonly botId: string;
+    readonly targetEnvironmentId: string;
+    readonly targetThreadId: string | null;
+    readonly bindingId: string | null;
+    readonly controlVersion: number | null;
+  },
+) {
+  if (!(yield* tableExists(sql, "bot_thread_control"))) {
+    return { ok: true } as const;
+  }
+  if (action.targetThreadId === null) {
+    if (action.bindingId === null && action.controlVersion === null) {
+      return { ok: true } as const;
+    }
+    return {
+      ok: false,
+      reason: `Action ${action.botId} carries control metadata without a target thread.`,
+    } as const;
+  }
+  const rows = yield* sql<{
+    readonly state: string;
+    readonly bot_id: string | null;
+    readonly binding_id: string | null;
+    readonly control_version: number;
+  }>`
+    SELECT state, bot_id, binding_id, control_version
+    FROM bot_thread_control
+    WHERE environment_id = ${action.targetEnvironmentId}
+      AND thread_id = ${action.targetThreadId}
+    LIMIT 1
+  `;
+  const control = rows[0];
+  if (control === undefined) {
+    if (action.bindingId !== null || action.controlVersion !== null) {
+      return {
+        ok: false,
+        reason: `Thread ${action.targetThreadId} has no bot-managed control record for this action.`,
+      } as const;
+    }
+    return { ok: true } as const;
+  }
+  if (control.state !== "bot_managed" || control.bot_id !== action.botId) {
+    return {
+      ok: false,
+      reason: `Thread ${action.targetThreadId} is ${control.state} for ${control.bot_id ?? "no bot"}, not bot_managed for ${action.botId}.`,
+    } as const;
+  }
+  if (action.bindingId !== null && control.binding_id !== action.bindingId) {
+    return {
+      ok: false,
+      reason: `Stale binding ${action.bindingId} != ${control.binding_id ?? "<none>"} for thread ${action.targetThreadId}.`,
+    } as const;
+  }
+  if (action.controlVersion !== null && Number(control.control_version) !== action.controlVersion) {
+    return {
+      ok: false,
+      reason: `Stale control version ${action.controlVersion} != ${control.control_version} for thread ${action.targetThreadId}.`,
+    } as const;
+  }
+  return { ok: true } as const;
+});
 
 function normalizeAction(action: BotOutboxActionInput) {
   return {
@@ -384,6 +488,7 @@ function normalizeAction(action: BotOutboxActionInput) {
     botId: action.botId,
     botEpoch: action.botEpoch,
     controlVersion: action.controlVersion ?? null,
+    bindingId: action.bindingId ?? null,
   };
 }
 
@@ -403,6 +508,20 @@ export const initOutboxSchema: Effect.Effect<void, BotOutboxStorageError, SqlCli
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql.unsafe(OUTBOX_MIGRATION_SQL);
+      const columns = yield* sql<{ readonly name: string }>`
+        SELECT name FROM pragma_table_info(${"bot_outbox_actions"})
+      `;
+      const present = new Set(columns.map((column) => column.name));
+      for (const [name, definition] of [
+        ["binding_id", "TEXT"],
+        ["lease_id", "TEXT"],
+        ["lease_expires_at", "TEXT"],
+        ["attempt_number", "INTEGER NOT NULL DEFAULT 0"],
+      ] as const) {
+        if (!present.has(name)) {
+          yield* sql.unsafe(`ALTER TABLE bot_outbox_actions ADD COLUMN ${name} ${definition}`);
+        }
+      }
       yield* sql`
         CREATE INDEX IF NOT EXISTS bot_outbox_actions_bot_status
         ON bot_outbox_actions (bot_id, status, created_at)
@@ -473,7 +592,8 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               existing.itemId !== normalized.itemId ||
               existing.botId !== normalized.botId ||
               existing.botEpoch !== normalized.botEpoch ||
-              existing.controlVersion !== normalized.controlVersion
+              existing.controlVersion !== normalized.controlVersion ||
+              existing.bindingId !== normalized.bindingId
             ) {
               return yield* new BotOutboxConflictError({
                 actionId: normalized.actionId,
@@ -499,7 +619,11 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               bot_id,
               bot_epoch,
               control_version,
+              binding_id,
               status,
+              lease_id,
+              lease_expires_at,
+              attempt_number,
               receipt_sequence,
               last_error,
               created_at,
@@ -516,7 +640,11 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               ${normalized.botId},
               ${normalized.botEpoch},
               ${normalized.controlVersion},
+              ${normalized.bindingId},
               'pending',
+              NULL,
+              NULL,
+              0,
               NULL,
               NULL,
               ${nowIso},
@@ -540,6 +668,7 @@ export const enqueueWithBusinessEffect = <A, E, R>(
 export const claimPending = (
   selector: string | ClaimPendingSelector,
   activeEpochForBot: number,
+  options?: ClaimPendingOptions,
 ): Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError, SqlClient.SqlClient> =>
   catchStorageErrors(
     "claimPending",
@@ -550,7 +679,12 @@ export const claimPending = (
       const targetEnvironmentId =
         typeof selector === "string" ? undefined : selector.targetEnvironmentId;
       const limit = typeof selector === "string" ? undefined : selector.limit;
-      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
+      const leaseExpiresAt = DateTime.formatIso(
+        DateTime.add(now, { milliseconds: Math.max(0, leaseDurationMs) }),
+      );
 
       return yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -577,9 +711,35 @@ export const claimPending = (
                 row.bot_epoch,
               );
             }
+            const eligibility = yield* checkControlEligibility(sql, {
+              botId: row.bot_id,
+              targetEnvironmentId: row.target_environment_id,
+              targetThreadId: row.target_thread_id,
+              bindingId: row.binding_id,
+              controlVersion: row.control_version,
+            });
+            if (!eligibility.ok) {
+              yield* writeTransition(
+                sql,
+                row.action_id,
+                "cancelled",
+                row.receipt_sequence,
+                eligibility.reason,
+                nowIso,
+                "pending",
+                "claimPending",
+              );
+              return [];
+            }
+            const leaseId = options?.leaseId ?? `lease-${NodeCrypto.randomUUID()}`;
             const updatedRows = yield* sql<OutboxRow>`
               UPDATE bot_outbox_actions
-              SET status = 'claimed', updated_at = ${nowIso}
+              SET
+                status = 'claimed',
+                lease_id = ${leaseId},
+                lease_expires_at = ${leaseExpiresAt},
+                attempt_number = attempt_number + 1,
+                updated_at = ${nowIso}
               WHERE action_id = ${row.action_id}
                 AND status = 'pending'
                 AND bot_epoch = ${activeEpochForBot}
@@ -620,13 +780,43 @@ export const claimPending = (
                 staleReason,
                 nowIso,
                 "pending",
+                "claimPending",
               );
               continue;
             }
             if (claimed.length >= count) continue;
+            const eligibility = yield* checkControlEligibility(sql, {
+              botId: candidate.bot_id,
+              targetEnvironmentId: candidate.target_environment_id,
+              targetThreadId: candidate.target_thread_id,
+              bindingId: candidate.binding_id,
+              controlVersion: candidate.control_version,
+            });
+            if (!eligibility.ok) {
+              yield* writeTransition(
+                sql,
+                candidate.action_id,
+                "cancelled",
+                candidate.receipt_sequence,
+                eligibility.reason,
+                nowIso,
+                "pending",
+                "claimPending",
+              );
+              continue;
+            }
+            const leaseId =
+              options?.leaseId === undefined
+                ? `lease-${NodeCrypto.randomUUID()}`
+                : `${options.leaseId}:${candidate.action_id}`;
             const updatedRows = yield* sql<OutboxRow>`
               UPDATE bot_outbox_actions
-              SET status = 'claimed', updated_at = ${nowIso}
+              SET
+                status = 'claimed',
+                lease_id = ${leaseId},
+                lease_expires_at = ${leaseExpiresAt},
+                attempt_number = attempt_number + 1,
+                updated_at = ${nowIso}
               WHERE action_id = ${candidate.action_id}
                 AND status = 'pending'
                 AND bot_epoch = ${activeEpochForBot}
@@ -646,16 +836,20 @@ export const claimPending = (
 
 export const markDispatchedUnknown = (
   actionId: string,
+  options?: { readonly leaseId?: string | undefined } | string,
 ): Effect.Effect<BotOutboxAction, BotOutboxError, SqlClient.SqlClient> =>
   catchStorageErrors(
     "markDispatchedUnknown",
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const leaseId = typeof options === "string" ? options : options?.leaseId;
       const nowIso = DateTime.formatIso(yield* DateTime.now);
-      return yield* sql.withTransaction(
+      const outcome = yield* sql.withTransaction(
         Effect.gen(function* () {
           const row = yield* requireRow(sql, actionId);
-          if (row.status === "dispatched_unknown") return rowToAction(row);
+          if (row.status === "dispatched_unknown") {
+            return { kind: "ok" as const, action: rowToAction(row) };
+          }
           if (row.status !== "claimed") {
             return yield* illegalTransition(
               row.action_id,
@@ -663,7 +857,38 @@ export const markDispatchedUnknown = (
               "markDispatchedUnknown",
             );
           }
-          return yield* writeTransition(
+          if (leaseId !== undefined && row.lease_id !== leaseId) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${leaseId} does not hold the claimed action (current lease ${row.lease_id ?? "<none>"})`,
+            });
+          }
+          const eligibility = yield* checkControlEligibility(sql, {
+            botId: row.bot_id,
+            targetEnvironmentId: row.target_environment_id,
+            targetThreadId: row.target_thread_id,
+            bindingId: row.binding_id,
+            controlVersion: row.control_version,
+          });
+          if (!eligibility.ok) {
+            yield* writeTransition(
+              sql,
+              actionId,
+              "cancelled",
+              row.receipt_sequence,
+              eligibility.reason,
+              nowIso,
+              "claimed",
+              "markDispatchedUnknown",
+            );
+            return {
+              kind: "stale" as const,
+              reason: eligibility.reason,
+              idempotencyKey: row.idempotency_key ?? "",
+            };
+          }
+          const action = yield* writeTransition(
             sql,
             actionId,
             "dispatched_unknown",
@@ -671,9 +896,19 @@ export const markDispatchedUnknown = (
             null,
             nowIso,
             "claimed",
+            "markDispatchedUnknown",
           );
+          return { kind: "ok" as const, action };
         }),
       );
+      if (outcome.kind === "stale") {
+        return yield* new BotOutboxConflictError({
+          actionId,
+          idempotencyKey: outcome.idempotencyKey,
+          reason: outcome.reason,
+        });
+      }
+      return outcome.action;
     }),
   );
 
@@ -789,6 +1024,32 @@ export const reconcileWithTargetReceipt = <E, R>(
           if (lookup.state === "absent_confirmed") {
             if (current.status === "accepted") return current;
             if (lookup.replaySafe) {
+              if (current.status === "dispatched_unknown") {
+                return yield* illegalTransition(
+                  actionId,
+                  "dispatched_unknown",
+                  "reconcileWithTargetReceipt",
+                );
+              }
+              const eligibility = yield* checkControlEligibility(sql, {
+                botId: current.botId,
+                targetEnvironmentId: current.targetEnvironmentId,
+                targetThreadId: current.targetThreadId,
+                bindingId: current.bindingId,
+                controlVersion: current.controlVersion,
+              });
+              if (!eligibility.ok) {
+                return yield* writeTransition(
+                  sql,
+                  actionId,
+                  "cancelled",
+                  current.receiptSequence,
+                  eligibility.reason,
+                  nowIso,
+                  initial.status,
+                  "reconcileWithTargetReceipt",
+                );
+              }
               return yield* writeTransition(
                 sql,
                 actionId,
@@ -797,6 +1058,7 @@ export const reconcileWithTargetReceipt = <E, R>(
                 null,
                 nowIso,
                 initial.status,
+                "reconcileWithTargetReceipt",
               );
             }
             return yield* writeTransition(
@@ -807,6 +1069,7 @@ export const reconcileWithTargetReceipt = <E, R>(
               "Target confirmed the action absent, but the action is not replay-safe",
               nowIso,
               initial.status,
+              "reconcileWithTargetReceipt",
             );
           }
 
@@ -824,6 +1087,47 @@ export const reconcileWithTargetReceipt = <E, R>(
             nowIso,
             initial.status,
           );
+        }),
+      );
+    }),
+  );
+
+export const reclaimExpiredClaims = (
+  nowIso: string,
+): Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError, SqlClient.SqlClient> =>
+  catchStorageErrors(
+    "reclaimExpiredClaims",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<OutboxRow>`
+            SELECT *
+            FROM bot_outbox_actions
+            WHERE status = 'claimed'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ${nowIso}
+            ORDER BY created_at ASC, action_id ASC
+          `;
+          const reclaimed: BotOutboxAction[] = [];
+          for (const row of rows) {
+            const updatedRows = yield* sql<OutboxRow>`
+              UPDATE bot_outbox_actions
+              SET
+                status = 'pending',
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                updated_at = ${nowIso}
+              WHERE action_id = ${row.action_id}
+                AND status = 'claimed'
+                AND lease_expires_at IS NOT NULL
+                AND lease_expires_at <= ${nowIso}
+              RETURNING *
+            `;
+            const updated = updatedRows[0];
+            if (updated !== undefined) reclaimed.push(rowToAction(updated));
+          }
+          return reclaimed;
         }),
       );
     }),
@@ -928,10 +1232,15 @@ export interface BotActionOutboxShape {
   readonly claimPending: (
     selector: string | ClaimPendingSelector,
     activeEpochForBot: number,
+    options?: ClaimPendingOptions,
   ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
   readonly markDispatchedUnknown: (
     actionId: string,
+    options?: { readonly leaseId?: string | undefined } | string,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
+  readonly reclaimExpiredClaims: (
+    nowIso: string,
+  ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
   readonly reconcileWithTargetReceipt: <E, R>(
     actionId: string,
     targetEnvironmentId: string,
@@ -980,11 +1289,18 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
       claimPending: Effect.fnUntraced(function* (
         selector: string | ClaimPendingSelector,
         activeEpochForBot: number,
+        options?: ClaimPendingOptions,
       ) {
-        return yield* run(claimPending(selector, activeEpochForBot));
+        return yield* run(claimPending(selector, activeEpochForBot, options));
       }),
-      markDispatchedUnknown: Effect.fnUntraced(function* (actionId: string) {
-        return yield* run(markDispatchedUnknown(actionId));
+      markDispatchedUnknown: Effect.fnUntraced(function* (
+        actionId: string,
+        options?: { readonly leaseId?: string | undefined } | string,
+      ) {
+        return yield* run(markDispatchedUnknown(actionId, options));
+      }),
+      reclaimExpiredClaims: Effect.fnUntraced(function* (nowIso: string) {
+        return yield* run(reclaimExpiredClaims(nowIso));
       }),
       reconcileWithTargetReceipt: Effect.fnUntraced(function* <E, R>(
         actionId: string,

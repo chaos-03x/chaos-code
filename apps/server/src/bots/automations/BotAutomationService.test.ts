@@ -1,7 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { EnvironmentId } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +14,7 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
@@ -30,15 +33,23 @@ const BASE = at("2027-01-01T10:00:00.000Z");
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 
+const silentSchedulerLayer = Layer.succeed(
+  Scheduler.Scheduler,
+  Scheduler.Scheduler.of({
+    register: () => Effect.void,
+  }),
+);
+
 const harnessLayer = (
   stateDir: string,
   options: BotAutomationService.BotAutomationServiceOptions = {},
+  schedulerLayer: Layer.Layer<Scheduler.Scheduler> = Scheduler.layer,
 ) => {
   const database = BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
     Layer.provide(NodeServices.layer),
   );
   const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
-  const dependencies = Layer.merge(repository, Scheduler.layer);
+  const dependencies = Layer.merge(repository, schedulerLayer);
   return BotAutomationService.layerWithOptions(options).pipe(Layer.provideMerge(dependencies));
 };
 
@@ -46,11 +57,12 @@ const withServices = <A, E>(
   stateDir: string,
   options: BotAutomationService.BotAutomationServiceOptions,
   use: Effect.Effect<A, E, HarnessServices>,
+  schedulerLayer: Layer.Layer<Scheduler.Scheduler> = Scheduler.layer,
 ): Effect.Effect<
   A,
   E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError,
   Scope.Scope
-> => use.pipe(Effect.provide(harnessLayer(stateDir, options)));
+> => use.pipe(Effect.provide(harnessLayer(stateDir, options, schedulerLayer)));
 
 const withTempDir = <A, E, R>(
   use: (stateDir: string) => Effect.Effect<A, E, R>,
@@ -70,6 +82,41 @@ const createAutomation = (
   service: BotAutomationService.BotAutomationService["Service"],
   input: BotAutomationService.SaveAutomationInput,
 ) => service.saveAutomation(input);
+
+const upsertCoordinatorState = (
+  botId: string,
+  activeMachineId: string,
+  activeEpoch: number,
+  status: "active" | "paused_switching" | "recovering",
+) =>
+  withSql(
+    Effect.flatMap(
+      SqlClient.SqlClient,
+      (sql) => sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id,
+          active_machine_id,
+          active_epoch,
+          status,
+          pending_switch_id,
+          updated_at
+        ) VALUES (
+          ${botId},
+          ${activeMachineId},
+          ${activeEpoch},
+          ${status},
+          NULL,
+          ${"2027-01-01T00:00:00.000Z"}
+        )
+        ON CONFLICT(bot_id) DO UPDATE SET
+          active_machine_id = excluded.active_machine_id,
+          active_epoch = excluded.active_epoch,
+          status = excluded.status,
+          pending_switch_id = excluded.pending_switch_id,
+          updated_at = excluded.updated_at
+      `,
+    ),
+  );
 
 describe("BotAutomationService", () => {
   it.effect(
@@ -953,7 +1000,7 @@ describe("BotAutomationService", () => {
   );
 
   it.effect(
-    "A09: ownership and epoch preconditions reject stale hosts and prevent double scheduling",
+    "A09: authoritative epoch preconditions and legacy ownerEpoch rules never stall scheduling",
     () =>
       withTempDir((stateDir) =>
         withServices(
@@ -964,7 +1011,7 @@ describe("BotAutomationService", () => {
             const service = yield* BotAutomationService.BotAutomationService;
             const bot = yield* repository.createBot({ name: "Owned Bot" });
             const dtstart = at("2026-12-31T00:00:00.000Z");
-            yield* createAutomation(service, {
+            const saved = yield* createAutomation(service, {
               automationId: "owned",
               botId: bot.botId,
               name: "Owned",
@@ -972,6 +1019,17 @@ describe("BotAutomationService", () => {
               timeZone: "UTC",
               config: { dtstart, ownerEpoch: 1 },
             });
+            assert.isUndefined(saved.config.ownerEpoch);
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE automations
+                  SET config_json = ${JSON.stringify({ dtstart, ownerEpoch: 1 })}
+                  WHERE automation_id = 'owned'
+                `,
+              ),
+            );
             yield* repository.updateBot({ botId: bot.botId, activeEpoch: 2 });
 
             const staleRun = yield* service
@@ -980,25 +1038,12 @@ describe("BotAutomationService", () => {
             assert.equal(staleRun._tag, "BotAutomationOwnershipError");
             assert.lengthOf(yield* service.listRuns("owned"), 0);
 
-            const staleTick = yield* service.tick(BASE, { expectedEpoch: 1 }).pipe(Effect.flip);
-            assert.equal(staleTick._tag, "BotAutomationOwnershipError");
+            const staleTick = yield* service.tick(BASE, { expectedEpoch: 1 });
+            assert.lengthOf(staleTick, 0);
             assert.lengthOf(yield* service.listRuns("owned"), 0);
 
-            const staleOwnerConfig = yield* service.tick(BASE).pipe(Effect.flip);
-            assert.equal(staleOwnerConfig._tag, "BotAutomationOwnershipError");
-            assert.lengthOf(yield* service.listRuns("owned"), 0);
-
-            yield* createAutomation(service, {
-              automationId: "owned",
-              botId: bot.botId,
-              name: "Owned",
-              schedule: "0 9 * * *",
-              timeZone: "UTC",
-              expectedEpoch: 2,
-              config: { dtstart, ownerEpoch: 2 },
-            });
-            yield* service.tick(BASE, { expectedEpoch: 2 });
-            yield* service.tick(BASE, { expectedEpoch: 2 });
+            yield* service.tick(BASE);
+            yield* service.tick(BASE);
             const runs = yield* service.listRuns("owned");
             assert.lengthOf(runs, 1);
             assert.equal(runs[0]?.status, "dispatched");
@@ -1469,5 +1514,380 @@ describe("BotAutomationService", () => {
           assert.equal(yield* Ref.get(wakes), 3);
         }),
       ),
+  );
+
+  it.effect(
+    "Core v2 C06/C07: active bot records one due note while paused bot schedules nothing",
+    () =>
+      withTempDir((stateDir) => {
+        const wakes: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            dispatch: (input) => {
+              wakes.push(input.automation.automationId);
+              return Effect.void;
+            },
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const activeBot = yield* repository.createBot({ name: "Active Schedule Bot" });
+            const pausedBot = yield* repository.createBot({ name: "Paused Schedule Bot" });
+            const dtstart = at("2026-12-31T00:00:00.000Z");
+            yield* createAutomation(service, {
+              automationId: "active-note",
+              botId: activeBot.botId,
+              name: "Active note",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Record one note" },
+            });
+            yield* createAutomation(service, {
+              automationId: "paused-note",
+              botId: pausedBot.botId,
+              name: "Paused note",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Do not record" },
+            });
+            yield* createAutomation(service, {
+              automationId: "paused-wake",
+              botId: pausedBot.botId,
+              name: "Paused wake",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: true, dtstart, prompt: "Do not wake" },
+            });
+            yield* repository.updateBot({ botId: pausedBot.botId, status: "paused" });
+            const due = at("2027-01-01T09:00:00.000Z");
+            yield* service.tick(due);
+            yield* service.tick(due + 1_000);
+
+            const activeRuns = yield* service.listRuns("active-note");
+            assert.lengthOf(activeRuns, 1);
+            assert.equal(activeRuns[0]?.deliveryStatus, "noted");
+            assert.isFalse(activeRuns[0]?.modelWoken);
+
+            for (const automationId of ["paused-note", "paused-wake"]) {
+              const runs = yield* service.listRuns(automationId);
+              const applied = runs.filter(
+                (run) =>
+                  run.deliveryStatus === "noted" || run.status === "dispatched" || run.modelWoken,
+              );
+              assert.lengthOf(applied, 0);
+              assert.lengthOf(runs, 0);
+            }
+            assert.lengthOf(wakes, 0);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "isolates coordinator-switched, paused, stale-epoch and dispatch-failing bots from healthy bots",
+    () =>
+      withTempDir((stateDir) => {
+        const dispatches: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            dispatch: (input) => {
+              if (input.automation.automationId === "stale-dispatch") {
+                return Effect.fail(new BotAutomationService.BotAutomationDispatchError());
+              }
+              dispatches.push(input.automation.automationId);
+              return Effect.void;
+            },
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const dtstart = at("2026-12-31T00:00:00.000Z");
+            const addDue = (botId: string, automationId: string, wakeBot: boolean) =>
+              createAutomation(service, {
+                automationId,
+                botId,
+                name: automationId,
+                schedule: "0 9 * * *",
+                timeZone: "UTC",
+                config: { wakeBot, dtstart, prompt: automationId },
+              });
+
+            const stalePendingBot = yield* repository.createBot({ name: "Stale Pending Bot" });
+            yield* addDue(stalePendingBot.botId, "stale-pending", false);
+            const preTick = yield* service.tick(BASE, { dispatch: false });
+            assert.lengthOf(preTick, 1);
+            assert.equal(preTick[0]?.status, "pending");
+            yield* upsertCoordinatorState(stalePendingBot.botId, "machine-local", 2, "active");
+
+            const switchingBot = yield* repository.createBot({ name: "Switching Bot" });
+            yield* addDue(switchingBot.botId, "paused-switch", false);
+            yield* upsertCoordinatorState(
+              switchingBot.botId,
+              "machine-local",
+              1,
+              "paused_switching",
+            );
+
+            const remoteBot = yield* repository.createBot({ name: "Remote Bot" });
+            yield* addDue(remoteBot.botId, "other-machine", false);
+            yield* upsertCoordinatorState(remoteBot.botId, "machine-remote", 4, "active");
+
+            const pausedBot = yield* repository.createBot({ name: "Paused Bot" });
+            yield* addDue(pausedBot.botId, "paused-bot", false);
+            yield* repository.updateBot({ botId: pausedBot.botId, status: "paused" });
+
+            const failingBot = yield* repository.createBot({ name: "Failing Dispatch Bot" });
+            yield* addDue(failingBot.botId, "stale-dispatch", true);
+
+            const healthyBot = yield* repository.createBot({ name: "Healthy Bot" });
+            yield* addDue(healthyBot.botId, "healthy-bot", true);
+
+            const ticked = yield* service.tick(BASE);
+            const byAutomation = new Map(ticked.map((run) => [run.automationId, run] as const));
+            assert.equal(byAutomation.get("stale-pending")?.status, "skipped_closed");
+            assert.equal(byAutomation.get("stale-pending")?.errorCode, "stale_epoch");
+            assert.equal(byAutomation.get("stale-dispatch")?.status, "dispatch_failed");
+            assert.equal(byAutomation.get("healthy-bot")?.status, "dispatched");
+
+            assert.lengthOf(yield* service.listRuns("stale-pending"), 1);
+            assert.lengthOf(yield* service.listRuns("paused-switch"), 0);
+            assert.lengthOf(yield* service.listRuns("other-machine"), 0);
+            assert.lengthOf(yield* service.listRuns("paused-bot"), 0);
+            assert.lengthOf(yield* service.listRuns("stale-dispatch"), 1);
+            const healthyRuns = yield* service.listRuns("healthy-bot");
+            assert.lengthOf(healthyRuns, 1);
+            assert.equal(healthyRuns[0]?.status, "dispatched");
+            assert.isTrue(healthyRuns[0]?.modelWoken);
+            assert.deepStrictEqual(dispatches, ["healthy-bot"]);
+
+            yield* service.tick(BASE);
+            assert.lengthOf(yield* service.listRuns("healthy-bot"), 1);
+            assert.deepStrictEqual(dispatches, ["healthy-bot"]);
+          }),
+        ).pipe(
+          Effect.provideService(
+            ServerEnvironment.ServerEnvironment,
+            ServerEnvironment.ServerEnvironment.of({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-local")),
+              getDescriptor: Effect.succeed({
+                environmentId: EnvironmentId.make("machine-local"),
+              } as never),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "pause then resume skips paused occurrences and preserves the original cadence anchor",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const pauseAt = at("2027-01-01T08:00:00.000Z");
+            const d1 = at("2027-01-01T09:00:00.000Z");
+            const d2 = at("2027-01-02T09:00:00.000Z");
+            const resumeAt = at("2027-01-02T12:00:00.000Z");
+            const d3 = at("2027-01-03T09:00:00.000Z");
+            const dtstart = at("2027-01-01T00:00:00.000Z");
+            yield* TestClock.adjust(Duration.millis(pauseAt));
+            const bot = yield* repository.createBot({ name: "Cadence Bot" });
+            yield* createAutomation(service, {
+              automationId: "daily-cadence",
+              botId: bot.botId,
+              name: "Daily cadence",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Daily note" },
+            });
+
+            const paused = yield* service.pauseAutomation("daily-cadence");
+            assert.equal(paused.config.pausedAt, pauseAt);
+            yield* service.tick(d1);
+            yield* service.tick(d2);
+            assert.lengthOf(yield* service.listRuns("daily-cadence"), 0);
+
+            yield* TestClock.adjust(Duration.millis(resumeAt - pauseAt));
+            const resumed = yield* service.resumeAutomation("daily-cadence");
+            assert.equal(resumed.schedule, "0 9 * * *");
+            assert.equal(resumed.timeZone, "UTC");
+            assert.equal(resumed.config.dtstart, dtstart);
+            assert.equal(resumed.config.resumedAt, resumeAt);
+            assert.equal(resumed.config.executableAfterMs, resumeAt);
+            assert.isUndefined(resumed.config.pausedAt);
+
+            yield* service.tick(resumeAt);
+            assert.lengthOf(yield* service.listRuns("daily-cadence"), 0);
+
+            yield* service.tick(d3);
+            const runs = yield* service.listRuns("daily-cadence");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-03T09:00:00.000Z");
+            assert.equal(runs[0]?.status, "completed");
+            assert.equal(runs[0]?.deliveryStatus, "noted");
+            yield* service.tick(d3);
+            assert.lengthOf(yield* service.listRuns("daily-cadence"), 1);
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "bot pause and resume apply a resume floor without backfilling paused occurrences",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const d1 = at("2027-01-01T09:00:00.000Z");
+            const d2 = at("2027-01-02T09:00:00.000Z");
+            const resumeAt = at("2027-01-02T12:00:00.000Z");
+            const d3 = at("2027-01-03T09:00:00.000Z");
+            const dtstart = at("2027-01-01T00:00:00.000Z");
+            yield* TestClock.adjust(Duration.millis(at("2027-01-01T08:00:00.000Z")));
+            const bot = yield* repository.createBot({ name: "Bot Pause Floor" });
+            yield* createAutomation(service, {
+              automationId: "bot-floor-daily",
+              botId: bot.botId,
+              name: "Bot floor daily",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Daily note" },
+            });
+            yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+            yield* service.tick(d1);
+            yield* service.tick(d2);
+            assert.lengthOf(yield* service.listRuns("bot-floor-daily"), 0);
+
+            yield* TestClock.adjust(Duration.millis(resumeAt - at("2027-01-01T08:00:00.000Z")));
+            yield* repository.updateBot({ botId: bot.botId, status: "active" });
+            yield* service.tick(resumeAt);
+            assert.lengthOf(yield* service.listRuns("bot-floor-daily"), 0);
+
+            yield* service.tick(d3);
+            const runs = yield* service.listRuns("bot-floor-daily");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-03T09:00:00.000Z");
+            assert.equal(runs[0]?.deliveryStatus, "noted");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect("coordinator ownership gates runNow and pending dispatch before execution", () =>
+    withTempDir((stateDir) => {
+      const dispatches: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "machine-local",
+          dispatch: (input) => {
+            dispatches.push(input.automation.automationId);
+            return Effect.void;
+          },
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const dtstart = at("2026-12-31T00:00:00.000Z");
+          const bot = yield* repository.createBot({ name: "Coordinator Bot" });
+          yield* createAutomation(service, {
+            automationId: "remote-auto",
+            botId: bot.botId,
+            name: "Remote auto",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { wakeBot: true, dtstart, prompt: "Run only as coordinator" },
+          });
+
+          yield* upsertCoordinatorState(bot.botId, "machine-remote", 2, "active");
+          const remoteRun = yield* service
+            .runNow("remote-auto", { nowMillis: BASE })
+            .pipe(Effect.flip);
+          assert.equal(remoteRun._tag, "BotConflictError");
+          assert.lengthOf(yield* service.tick(BASE), 0);
+          assert.lengthOf(yield* service.listRuns("remote-auto"), 0);
+
+          yield* upsertCoordinatorState(bot.botId, "machine-local", 2, "paused_switching");
+          const switchingRun = yield* service
+            .runNow("remote-auto", { nowMillis: BASE })
+            .pipe(Effect.flip);
+          assert.equal(switchingRun._tag, "BotConflictError");
+          assert.lengthOf(yield* service.tick(BASE), 0);
+          assert.lengthOf(yield* service.listRuns("remote-auto"), 0);
+
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  UPDATE automations
+                  SET config_json = ${JSON.stringify({
+                    wakeBot: true,
+                    dtstart,
+                    ownerEpoch: 1,
+                    prompt: "Run only as coordinator",
+                  })}
+                  WHERE automation_id = 'remote-auto'
+                `,
+            ),
+          );
+          yield* upsertCoordinatorState(bot.botId, "machine-local", 3, "active");
+          const run = yield* service.runNow("remote-auto", { nowMillis: BASE });
+          assert.equal(run.status, "dispatched");
+          assert.equal(run.epoch, 3);
+          assert.isTrue(run.modelWoken);
+          assert.deepStrictEqual(dispatches, ["remote-auto"]);
+
+          yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+          const pausedRun = yield* service
+            .runNow("remote-auto", { nowMillis: BASE + 1_000 })
+            .pipe(Effect.flip);
+          assert.equal(pausedRun._tag, "BotConflictError");
+          yield* repository.updateBot({ botId: bot.botId, status: "archived" });
+          const archivedRun = yield* service
+            .runNow("remote-auto", { nowMillis: BASE + 2_000 })
+            .pipe(Effect.flip);
+          assert.equal(archivedRun._tag, "BotConflictError");
+
+          const pendingBot = yield* repository.createBot({ name: "Pending Pause Bot" });
+          yield* createAutomation(service, {
+            automationId: "pending-pause",
+            botId: pendingBot.botId,
+            name: "Pending pause",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { wakeBot: true, dtstart, prompt: "Do not dispatch after pause" },
+          });
+          yield* service.tick(BASE, { dispatch: false });
+          const pendingRuns = yield* service.listRuns("pending-pause");
+          assert.lengthOf(pendingRuns, 1);
+          assert.equal(pendingRuns[0]?.status, "pending");
+
+          yield* repository.updateBot({ botId: pendingBot.botId, status: "paused" });
+          yield* service.tick(BASE);
+          const skippedRuns = yield* service.listRuns("pending-pause");
+          assert.lengthOf(skippedRuns, 1);
+          assert.equal(skippedRuns[0]?.status, "skipped_closed");
+          assert.equal(skippedRuns[0]?.errorCode, "bot_not_active");
+          assert.deepStrictEqual(dispatches, ["remote-auto"]);
+
+          yield* repository.updateBot({ botId: pendingBot.botId, status: "active" });
+          yield* service.tick(BASE);
+          assert.lengthOf(yield* service.listRuns("pending-pause"), 1);
+          assert.deepStrictEqual(dispatches, ["remote-auto"]);
+        }),
+      );
+    }),
   );
 });

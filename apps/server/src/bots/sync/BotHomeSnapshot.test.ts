@@ -1,0 +1,364 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+
+import * as Home from "./BotHomeSnapshot.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotRepository from "../store/BotRepository.ts";
+import * as BotSchema from "../store/BotSchema.ts";
+
+interface TestEnv {
+  readonly root: string;
+  readonly stateDir: string;
+  readonly dbPath: string;
+  readonly blobDir: string;
+  readonly targetDir: string;
+}
+
+const appLayer = (env: TestEnv) => {
+  const sqlite = NodeSqliteClient.layer({ filename: env.dbPath });
+  return Layer.mergeAll(
+    BotRepository.layer.pipe(
+      Layer.provide(
+        BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir: env.stateDir,
+          dbPath: env.dbPath,
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }),
+      ),
+    ),
+    Home.layer(env.blobDir),
+  ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
+};
+
+type AppServices =
+  | BotRepository.BotRepository
+  | Home.BotHomeSnapshot
+  | SqlClient.SqlClient
+  | FileSystem.FileSystem
+  | Path.Path;
+
+const withTestEnv = <A, E>(
+  use: (env: TestEnv) => Effect.Effect<A, E, AppServices>,
+): Effect.Effect<
+  A,
+  | E
+  | PlatformError.PlatformError
+  | BotPersistence.BotDatabaseError
+  | BotPersistence.BotMigrationError
+  | SqlError.SqlError,
+  never
+> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectory({ prefix: "t3-bot-home-snapshot-" });
+    const env: TestEnv = {
+      root,
+      stateDir: path.join(root, "state"),
+      dbPath: path.join(root, "state", "bots.sqlite"),
+      blobDir: path.join(root, "home-blobs"),
+      targetDir: path.join(root, "snapshot-target"),
+    };
+    yield* fs.makeDirectory(env.stateDir, { recursive: true });
+    return yield* use(env).pipe(
+      Effect.provide(appLayer(env)),
+      Effect.ensuring(
+        Home.makeSnapshotTreeWritable(root).pipe(
+          Effect.andThen(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const writeHome = (
+  repo: BotRepository.BotRepository["Service"],
+  botId: string,
+  path: string,
+  content: string,
+) => repo.writeHomeFile({ botId, path, content });
+
+it.effect(
+  "exports authoritative bot_home_files without syncFile, fetches its blob, and materializes read-only",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repo = yield* BotRepository.BotRepository;
+        const home = yield* Home.BotHomeSnapshot;
+        const bot = yield* repo.createBot({ botId: "bot-1", name: "Files" });
+        const content = "Stored directly in bot_home_files";
+        yield* writeHome(repo, bot.botId, "MEMORY.md", content);
+        yield* writeHome(repo, bot.botId, "memory/notes.md", "nested note\n");
+
+        const manifest = yield* home.exportSnapshotManifest(bot.botId);
+        const file = manifest.files.find((entry) => entry.path === "MEMORY.md");
+        assert.isDefined(file);
+        const nested = manifest.files.find((entry) => entry.path === "memory/notes.md");
+        assert.isDefined(nested);
+        const bytes = new TextEncoder().encode(content);
+        assert.equal(file?.bytes, bytes.byteLength);
+        assert.equal(file?.sha256, Home.sha256Hex(bytes));
+        assert.equal(file?.revision, 1);
+        assert.equal(nested?.sha256, Home.sha256Hex(new TextEncoder().encode("nested note\n")));
+        assert.equal(manifest.version, 2);
+        assert.equal(
+          manifest.manifestDigest,
+          Home.computeManifestDigest({
+            botId: manifest.botId,
+            version: manifest.version,
+            files: manifest.files,
+          }),
+        );
+
+        const fetched = yield* home.fetchBlob(file?.sha256 ?? "");
+        assert.equal(new TextDecoder().decode(fetched), content);
+        assert.isTrue(yield* fs.exists(path.join(env.blobDir, "blobs", file?.sha256 ?? "")));
+
+        const materialized = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+        const materializedFile = path.join(materialized.currentPath, "MEMORY.md");
+        assert.equal(yield* fs.readFileString(materializedFile), content);
+        assert.equal(
+          yield* fs.readFileString(path.join(materialized.currentPath, "memory", "notes.md")),
+          "nested note\n",
+        );
+        const fileInfo = yield* fs.lstat(materializedFile);
+        assert.equal(fileInfo.mode & 0o777, 0o444);
+        const dirInfo = yield* fs.lstat(materialized.snapshotDir);
+        assert.equal(dirInfo.mode & 0o777, 0o555);
+        const nestedDirInfo = yield* fs.lstat(path.join(materialized.snapshotDir, "memory"));
+        assert.equal(nestedDirInfo.mode & 0o777, 0o555);
+        const currentInfo = yield* fs.lstat(materialized.currentPath);
+        assert.equal(currentInfo.type, "SymbolicLink");
+      }),
+    ),
+);
+
+it.effect("detects tampered cached snapshot content and rebuilds it cleanly", () =>
+  withTestEnv((env) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repo = yield* BotRepository.BotRepository;
+      const home = yield* Home.BotHomeSnapshot;
+      const bot = yield* repo.createBot({ botId: "bot-tamper", name: "Tamper" });
+      yield* writeHome(repo, bot.botId, "SOUL.md", "# Original soul\n");
+      const manifest = yield* home.exportSnapshotManifest(bot.botId);
+      const first = yield* Home.materializeReadOnlySnapshot(
+        env.targetDir,
+        manifest,
+        home.fetchBlob,
+      );
+      const cachedFile = path.join(first.snapshotDir, "SOUL.md");
+      yield* fs.chmod(cachedFile, 0o644);
+      yield* fs.writeFileString(cachedFile, "# Tampered soul\n");
+      yield* fs.chmod(cachedFile, 0o444);
+      yield* fs.chmod(first.snapshotDir, 0o555);
+
+      const rebuilt = yield* Home.materializeReadOnlySnapshot(
+        env.targetDir,
+        manifest,
+        home.fetchBlob,
+      );
+      assert.equal(rebuilt.snapshotDir, first.snapshotDir);
+      assert.equal(
+        yield* fs.readFileString(path.join(rebuilt.currentPath, "SOUL.md")),
+        "# Original soul\n",
+      );
+      assert.equal((yield* fs.lstat(rebuilt.snapshotDir)).mode & 0o777, 0o555);
+      assert.equal(
+        (yield* fs.lstat(path.join(rebuilt.snapshotDir, "SOUL.md"))).mode & 0o777,
+        0o444,
+      );
+      assert.isFalse(yield* fs.exists(path.join(env.targetDir, "STRAY.md")));
+    }),
+  ),
+);
+
+it.effect(
+  "detects an extra file, writable permissions, and a symlink in cached snapshot and rebuilds",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repo = yield* BotRepository.BotRepository;
+        const home = yield* Home.BotHomeSnapshot;
+        const bot = yield* repo.createBot({ botId: "bot-tamper-2", name: "Tamper 2" });
+        yield* writeHome(repo, bot.botId, "SOUL.md", "# Real soul\n");
+        const manifest = yield* home.exportSnapshotManifest(bot.botId);
+        const first = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+
+        yield* fs.chmod(first.snapshotDir, 0o755);
+        yield* fs.writeFileString(path.join(first.snapshotDir, "STRAY.md"), "stray", {
+          mode: 0o444,
+        });
+        yield* fs.chmod(first.snapshotDir, 0o555);
+        const extraRebuilt = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+        assert.isFalse(yield* fs.exists(path.join(extraRebuilt.snapshotDir, "STRAY.md")));
+        assert.equal((yield* fs.lstat(extraRebuilt.snapshotDir)).mode & 0o777, 0o555);
+
+        yield* fs.chmod(path.join(extraRebuilt.snapshotDir, "SOUL.md"), 0o644);
+        const writableRebuilt = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+        assert.equal(
+          (yield* fs.lstat(path.join(writableRebuilt.snapshotDir, "SOUL.md"))).mode & 0o777,
+          0o444,
+        );
+        assert.equal((yield* fs.lstat(writableRebuilt.snapshotDir)).mode & 0o777, 0o555);
+
+        const outsideTarget = path.join(env.root, "outside-secret.txt");
+        yield* fs.writeFileString(outsideTarget, "outside secret");
+        const soulPath = path.join(writableRebuilt.snapshotDir, "SOUL.md");
+        yield* fs.chmod(writableRebuilt.snapshotDir, 0o755);
+        yield* fs.remove(soulPath);
+        yield* fs.symlink(outsideTarget, soulPath);
+        yield* fs.chmod(writableRebuilt.snapshotDir, 0o555);
+        const symlinkRebuilt = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+        const rebuiltSoul = path.join(symlinkRebuilt.snapshotDir, "SOUL.md");
+        assert.equal((yield* fs.lstat(rebuiltSoul)).type, "File");
+        assert.equal(yield* fs.readFileString(rebuiltSoul), "# Real soul\n");
+        assert.equal(yield* fs.readFileString(outsideTarget), "outside secret");
+        assert.equal((yield* fs.lstat(symlinkRebuilt.snapshotDir)).mode & 0o777, 0o555);
+      }),
+    ),
+);
+
+it.effect("exports snapshot-only rows while rejecting bots with unresolved Home conflicts", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repo = yield* BotRepository.BotRepository;
+      const home = yield* Home.BotHomeSnapshot;
+      const sql = yield* SqlClient.SqlClient;
+      const bot = yield* repo.createBot({ botId: "bot-conflict", name: "Conflict" });
+      yield* writeHome(repo, bot.botId, "SOUL.md", "authoritative soul");
+      yield* writeHome(repo, bot.botId, "MEMORY.md", "authoritative memory");
+
+      const insertConflict = (path: string) => sql`
+        INSERT INTO bot_home_conflicts (
+          conflict_id,
+          bot_id,
+          path,
+          authoritative_revision,
+          authoritative_sha256,
+          authoritative_bytes,
+          authoritative_source,
+          snapshot_revision,
+          snapshot_sha256,
+          snapshot_bytes,
+          snapshot_source,
+          detected_at,
+          resolved
+        ) VALUES (
+          ${`home-conflict:${bot.botId}:${path}`},
+          ${bot.botId},
+          ${path},
+          1,
+          ${"a".repeat(64)},
+          10,
+          'bot_home_files',
+          0,
+          ${"b".repeat(64)},
+          0,
+          'bot_home_snapshot_files',
+          '2026-01-01T00:00:00.000Z',
+          0
+        )
+      `;
+      yield* insertConflict("SOUL.md");
+      yield* insertConflict("MEMORY.md");
+
+      const error = yield* Effect.flip(home.exportSnapshotManifest(bot.botId));
+      assert.equal(error._tag, "BotHomeConflictUnresolvedError");
+      if (error._tag === "BotHomeConflictUnresolvedError") {
+        assert.deepStrictEqual(error.paths, ["MEMORY.md", "SOUL.md"]);
+      }
+      assert.include(error.message, "MEMORY.md");
+      assert.include(error.message, "SOUL.md");
+
+      yield* sql`
+        UPDATE bot_home_conflicts
+        SET resolved = 1, resolved_at = '2026-01-01T00:00:00.000Z', resolution = 'authoritative'
+        WHERE bot_id = ${bot.botId}
+      `;
+      const manifest = yield* home.exportSnapshotManifest(bot.botId);
+      assert.deepStrictEqual(
+        manifest.files.map((file) => file.path),
+        ["MEMORY.md", "SOUL.md"],
+      );
+
+      yield* sql`
+        INSERT INTO bot_home_snapshot_files (
+          bot_id, path, revision, sha256, bytes, updated_at
+        ) VALUES (
+          ${bot.botId},
+          'snapshot-only.md',
+          3,
+          ${Home.sha256Hex(new TextEncoder().encode("snapshot-only\n"))},
+          ${new TextEncoder().encode("snapshot-only\n").byteLength},
+          '2026-01-01T00:00:00.000Z'
+        )
+      `;
+      const withSnapshotOnly = yield* home.exportSnapshotManifest(bot.botId);
+      assert.deepStrictEqual(
+        withSnapshotOnly.files.map((file) => file.path),
+        ["MEMORY.md", "SOUL.md", "snapshot-only.md"],
+      );
+      assert.equal(withSnapshotOnly.version, 3);
+    }),
+  ),
+);
+
+it.effect("commitFile updates authoritative bot_home_files without version drift", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repo = yield* BotRepository.BotRepository;
+      const home = yield* Home.BotHomeSnapshot;
+      const bot = yield* repo.createBot({ botId: "bot-sync", name: "Sync" });
+      yield* writeHome(repo, bot.botId, "SOUL.md", "base soul");
+
+      const committed = yield* home.commitFile("bot-sync", "MEMORY.md", "committed memory\n", {
+        baseVersion: 1,
+        epoch: 1,
+        activeEpochCheck: Effect.void,
+      });
+      assert.equal(committed.version, 2);
+      const authoritative = yield* repo.readHomeFile("bot-sync", "MEMORY.md");
+      assert.equal(authoritative.content, "committed memory\n");
+      assert.equal(authoritative.revision, 2);
+
+      const manifest = yield* home.exportSnapshotManifest("bot-sync");
+      assert.equal(manifest.version, 2);
+      const file = manifest.files.find((entry) => entry.path === "MEMORY.md");
+      assert.equal(file?.sha256, Home.sha256Hex(new TextEncoder().encode("committed memory\n")));
+      assert.equal(file?.bytes, new TextEncoder().encode("committed memory\n").byteLength);
+    }),
+  ),
+);

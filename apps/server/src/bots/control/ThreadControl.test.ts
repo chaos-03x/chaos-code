@@ -33,13 +33,18 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "../store/BotSchema.ts";
 import * as ThreadControlStore from "./ThreadControlStore.ts";
 
 const environmentId = EnvironmentId.make("environment:control-test");
 
 const botDatabaseLayer = (stateDir: string) =>
-  BotPersistence.layerBotDatabase(stateDir).pipe(Layer.provide(NodeServices.layer), Layer.orDie);
+  BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+    Layer.provide(NodeServices.layer),
+    Layer.orDie,
+  );
 
 const storeLayer = (stateDir: string) =>
   ThreadControlStore.layer.pipe(Layer.provideMerge(botDatabaseLayer(stateDir)));
@@ -60,7 +65,7 @@ const seedBotRow = (botId: string) =>
   }).pipe(Effect.orDie);
 
 const withThreadControlStore = <A, E>(
-  use: Effect.Effect<A, E, ThreadControlStore.ThreadControlStore>,
+  use: Effect.Effect<A, E, ThreadControlStore.ThreadControlStore | BotPersistence.BotDatabase>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -566,6 +571,389 @@ it.effect("scopes queued command guards to their own environment", () =>
         ),
       );
       expect(rejected._tag).toBe("Failure");
+    }),
+  ),
+);
+
+const initOutbox = Effect.gen(function* () {
+  const db = yield* BotPersistence.BotDatabase;
+  yield* db.transaction(BotActionOutbox.initOutboxSchema);
+}).pipe(Effect.orDie);
+
+it.effect("a conversation thread never takes over when a user sends a message", () =>
+  withThreadControlStore(
+    withGuard((guard) =>
+      Effect.gen(function* () {
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const db = yield* BotPersistence.BotDatabase;
+        const threadId = ThreadId.make("thread:conversation-home");
+        const now = "2026-01-01T00:00:00.000Z";
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO chats (
+                  chat_id, bot_id, kind, title, status, metadata_json,
+                  created_epoch, created_at, updated_at
+                ) VALUES (
+                  'chat-home-1', 'bot-1', 'home', 'Home', 'open', '{}',
+                  1, ${now}, ${now}
+                )
+              `;
+              yield* sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id,
+                  status, is_current, created_at, updated_at
+                ) VALUES (
+                  'chat-home-1', 1, 'bot-1', ${environmentId}, ${threadId},
+                  'ready', 1, ${now}, ${now}
+                )
+              `;
+              yield* sql`
+                INSERT INTO bot_session_bindings (
+                  bot_id, session_id, created_at, environment_id, thread_id,
+                  provider_instance_id, provider_session_id, epoch, binding_id,
+                  bot_epoch, role_kind, control_version, status, updated_at
+                ) VALUES (
+                  'bot-1', 'session-conv', ${now}, ${environmentId}, ${threadId},
+                  'codex', 'session-conv', 1, 'binding-1',
+                  1, 'conversation', 0, 'active', ${now}
+                )
+              `;
+            }),
+          ),
+        );
+        yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+        yield* store.registerBotQueuedCommand(
+          environmentId,
+          CommandId.make("command:conv:1"),
+          threadId,
+          "bot-1",
+          "binding-1",
+          1,
+          MessageId.make("message:conv:1"),
+        );
+
+        const sent = yield* guard.gateSend(
+          {
+            threadId,
+            commandId: CommandId.make("command:user:conv"),
+            createdBy: "user",
+            messageId: MessageId.make("message:user:conv"),
+          },
+          Effect.succeed("user-sent" as const),
+        );
+        expect(sent).toBe("user-sent");
+        const state = yield* store.getState(environmentId, threadId);
+        expect(state.state).toBe("bot_managed");
+        expect(state.controlVersion).toBe(1);
+        const guards = yield* store.listQueuedCommandGuards(environmentId, threadId);
+        expect(guards.map((row) => row.status)).toEqual(["active"]);
+
+        const direct = yield* store.takeOverByUser(environmentId, threadId);
+        expect(direct.state).toBe("bot_managed");
+        expect(direct.controlVersion).toBe(1);
+        const bindingRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly status: string }>`
+                SELECT status FROM bot_session_bindings WHERE thread_id = ${threadId}
+              `,
+          ),
+        );
+        expect(bindingRows.map((row) => row.status)).toEqual(["active"]);
+      }),
+    ),
+  ),
+);
+
+it.effect(
+  "takeOverByUser atomically quarantines guards, revokes bindings, and cancels outbox actions",
+  () =>
+    withThreadControlStore(
+      Effect.gen(function* () {
+        yield* seedBotRow("bot-2");
+        yield* initOutbox;
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const db = yield* BotPersistence.BotDatabase;
+        const threadId = ThreadId.make("thread:takeover-artifacts");
+        const otherThreadId = ThreadId.make("thread:other");
+        const now = "2026-01-01T00:00:00.000Z";
+        yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+        yield* store.registerBotQueuedCommand(
+          environmentId,
+          CommandId.make("command:takeover:1"),
+          threadId,
+          "bot-1",
+          "binding-1",
+          1,
+          MessageId.make("message:takeover:1"),
+        );
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO bot_session_bindings (
+                  bot_id, session_id, created_at, environment_id, thread_id,
+                  provider_instance_id, provider_session_id, epoch, binding_id,
+                  bot_epoch, role_kind, control_version, status, updated_at
+                ) VALUES
+                  ('bot-1', 's-takeover', ${now}, ${environmentId}, ${threadId},
+                   'codex', 's-takeover', 1, 'binding-1', 1, 'work', 1, 'active', ${now}),
+                  ('bot-1', 's-other', ${now}, ${environmentId}, ${otherThreadId},
+                   'codex', 's-other', 1, 'binding-other', 1, 'work', 1, 'active', ${now})
+              `;
+              const insertAction = (
+                actionId: string,
+                input: {
+                  readonly thread: string | null;
+                  readonly binding: string | null;
+                  readonly bot: string;
+                  readonly status: string;
+                },
+              ) =>
+                sql`
+                  INSERT INTO bot_outbox_actions (
+                    action_id, idempotency_key, target_environment_id, target_thread_id,
+                    command_type, payload_json, payload_digest, item_id, bot_id,
+                    bot_epoch, control_version, binding_id, status, attempt_number,
+                    created_at, updated_at
+                  ) VALUES (
+                    ${actionId}, ${actionId}, ${String(environmentId)}, ${input.thread},
+                    'thread.send', '{}', 'digest', NULL, ${input.bot},
+                    1, 1, ${input.binding}, ${input.status}, 0, ${now}, ${now}
+                  )
+                `;
+              yield* insertAction("outbox-pending", {
+                thread: String(threadId),
+                binding: "binding-1",
+                bot: "bot-1",
+                status: "pending",
+              });
+              yield* insertAction("outbox-claimed", {
+                thread: null,
+                binding: "binding-1",
+                bot: "bot-1",
+                status: "claimed",
+              });
+              yield* insertAction("outbox-unrelated", {
+                thread: String(otherThreadId),
+                binding: "binding-other",
+                bot: "bot-1",
+                status: "pending",
+              });
+              yield* insertAction("outbox-other-bot", {
+                thread: String(otherThreadId),
+                binding: "binding-2",
+                bot: "bot-2",
+                status: "pending",
+              });
+            }),
+          ),
+        );
+
+        const taken = yield* store.takeOverByUser(environmentId, threadId);
+        expect(taken.state).toBe("user_taken_over");
+        expect(taken.controlVersion).toBe(2);
+
+        const guards = yield* store.listQueuedCommandGuards(environmentId, threadId);
+        expect(guards.map((row) => row.status)).toEqual(["quarantined"]);
+        const persisted = yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const bindings = yield* sql<{
+                readonly thread_id: string;
+                readonly status: string;
+                readonly revoked_at: string | null;
+              }>`
+                SELECT thread_id, status, revoked_at
+                FROM bot_session_bindings
+                ORDER BY thread_id
+              `;
+              const actions = yield* sql<{
+                readonly action_id: string;
+                readonly status: string;
+                readonly last_error: string | null;
+              }>`
+                SELECT action_id, status, last_error
+                FROM bot_outbox_actions
+                ORDER BY action_id
+              `;
+              return { bindings, actions };
+            }),
+          ),
+        );
+        expect(
+          persisted.bindings.map((row) => [row.thread_id, row.status, row.revoked_at !== null]),
+        ).toEqual([
+          [String(otherThreadId), "active", false],
+          [String(threadId), "revoked", true],
+        ]);
+        expect(persisted.actions).toEqual([
+          {
+            action_id: "outbox-claimed",
+            status: "cancelled",
+            last_error: "Cancelled due to user takeover",
+          },
+          { action_id: "outbox-other-bot", status: "pending", last_error: null },
+          {
+            action_id: "outbox-pending",
+            status: "cancelled",
+            last_error: "Cancelled due to user takeover",
+          },
+          { action_id: "outbox-unrelated", status: "pending", last_error: null },
+        ]);
+      }),
+    ),
+);
+
+it.effect("releaseAllForBot returns managed and taken-over threads to the user", () =>
+  withThreadControlStore(
+    Effect.gen(function* () {
+      yield* seedBotRow("bot-2");
+      yield* initOutbox;
+      const store = yield* ThreadControlStore.ThreadControlStore;
+      const db = yield* BotPersistence.BotDatabase;
+      const threadA = ThreadId.make("thread:release-a");
+      const threadB = ThreadId.make("thread:release-b");
+      const threadC = ThreadId.make("thread:release-c");
+      const now = "2026-01-01T00:00:00.000Z";
+      yield* store.bindToBot(environmentId, threadA, "bot-1", "binding-a", 0);
+      yield* store.registerBotQueuedCommand(
+        environmentId,
+        CommandId.make("command:release:a"),
+        threadA,
+        "bot-1",
+        "binding-a",
+        1,
+        MessageId.make("message:release:a"),
+      );
+      yield* store.bindToBot(environmentId, threadB, "bot-1", "binding-b", 0);
+      yield* store.takeOverByUser(environmentId, threadB);
+      yield* store.bindToBot(environmentId, threadC, "bot-2", "binding-c", 0);
+      yield* store.registerBotQueuedCommand(
+        environmentId,
+        CommandId.make("command:release:c"),
+        threadC,
+        "bot-2",
+        "binding-c",
+        1,
+        MessageId.make("message:release:c"),
+      );
+      yield* db.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO bot_session_bindings (
+                bot_id, session_id, created_at, environment_id, thread_id,
+                provider_instance_id, provider_session_id, epoch, binding_id,
+                bot_epoch, role_kind, control_version, status, updated_at
+              ) VALUES
+                ('bot-1', 's-release-a', ${now}, ${environmentId}, ${threadA},
+                 'codex', 's-release-a', 1, 'binding-a', 1, 'work', 1, 'active', ${now}),
+                ('bot-1', 's-release-b', ${now}, ${environmentId}, ${threadB},
+                 'codex', 's-release-b', 1, 'binding-b', 1, 'work', 2, 'active', ${now}),
+                ('bot-2', 's-release-c', ${now}, ${environmentId}, ${threadC},
+                 'codex', 's-release-c', 1, 'binding-c', 1, 'work', 1, 'active', ${now})
+            `;
+            for (const [actionId, botId, threadId, status] of [
+              ["release-pending", "bot-1", threadA, "pending"],
+              ["release-claimed", "bot-1", null, "claimed"],
+              ["release-other-bot", "bot-2", threadC, "pending"],
+            ] as const) {
+              yield* sql`
+                INSERT INTO bot_outbox_actions (
+                  action_id, idempotency_key, target_environment_id, target_thread_id,
+                  command_type, payload_json, payload_digest, item_id, bot_id,
+                  bot_epoch, control_version, status, attempt_number, created_at, updated_at
+                ) VALUES (
+                  ${actionId}, ${actionId}, ${String(environmentId)}, ${threadId === null ? null : String(threadId)},
+                  'thread.send', '{}', 'digest', NULL, ${botId},
+                  1, 1, ${status}, 0, ${now}, ${now}
+                )
+              `;
+            }
+          }),
+        ),
+      );
+
+      const releaseAll = store.releaseAllForBot;
+      if (releaseAll === undefined) throw new Error("releaseAllForBot is missing");
+      const result = yield* releaseAll("bot-1");
+      expect(result).toEqual({
+        releasedThreads: 2,
+        revokedGuards: 1,
+        cancelledOutboxActions: 2,
+      });
+
+      const a = yield* store.getState(environmentId, threadA);
+      const b = yield* store.getState(environmentId, threadB);
+      const c = yield* store.getState(environmentId, threadC);
+      expect(a).toMatchObject({
+        state: "user_owned",
+        botId: null,
+        bindingId: null,
+        controlVersion: 2,
+      });
+      expect(b).toMatchObject({
+        state: "user_owned",
+        botId: null,
+        bindingId: null,
+        controlVersion: 3,
+      });
+      expect(c).toMatchObject({
+        state: "bot_managed",
+        botId: "bot-2",
+        bindingId: "binding-c",
+        controlVersion: 1,
+      });
+
+      const persisted = yield* db.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const bindings = yield* sql<{
+              readonly bot_id: string;
+              readonly thread_id: string;
+              readonly status: string;
+              readonly revoked_at: string | null;
+            }>`
+              SELECT bot_id, thread_id, status, revoked_at
+              FROM bot_session_bindings
+              ORDER BY thread_id
+            `;
+            const actions = yield* sql<{
+              readonly action_id: string;
+              readonly status: string;
+            }>`
+              SELECT action_id, status FROM bot_outbox_actions ORDER BY action_id
+            `;
+            const guards = yield* sql<{
+              readonly command_id: string;
+              readonly status: string;
+            }>`
+              SELECT command_id, status FROM bot_queued_command_guards ORDER BY command_id
+            `;
+            return { bindings, actions, guards };
+          }),
+        ),
+      );
+      expect(
+        persisted.bindings.map((row) => [row.bot_id, row.status, row.revoked_at !== null]),
+      ).toEqual([
+        ["bot-1", "revoked", true],
+        ["bot-1", "revoked", true],
+        ["bot-2", "active", false],
+      ]);
+      expect(persisted.actions).toEqual([
+        { action_id: "release-claimed", status: "cancelled" },
+        { action_id: "release-other-bot", status: "pending" },
+        { action_id: "release-pending", status: "cancelled" },
+      ]);
+      expect(persisted.guards).toEqual([
+        { command_id: "command:release:a", status: "quarantined" },
+        { command_id: "command:release:c", status: "active" },
+      ]);
     }),
   ),
 );

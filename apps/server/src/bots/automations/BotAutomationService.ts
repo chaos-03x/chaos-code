@@ -13,6 +13,7 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import {
   botAutomationCardRows,
@@ -221,6 +222,28 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
         PRIMARY KEY (bot_id, kind)
       )
     `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_automation_bot_pauses (
+        bot_id TEXT PRIMARY KEY,
+        resumed_at TEXT NOT NULL,
+        paused_at TEXT,
+        updated_at TEXT NOT NULL
+      )
+    `;
+    const botColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info('bots')
+    `;
+    if (botColumns.some((column) => column.name === "status")) {
+      yield* sql.unsafe(`
+        CREATE TRIGGER IF NOT EXISTS bot_automation_bot_resume_trigger
+        AFTER UPDATE OF status ON bots
+        WHEN OLD.status <> 'active' AND NEW.status = 'active'
+        BEGIN
+          INSERT OR REPLACE INTO bot_automation_bot_pauses (bot_id, resumed_at, paused_at, updated_at)
+          VALUES (NEW.bot_id, NEW.updated_at, OLD.paused_at, NEW.updated_at);
+        END
+      `);
+    }
   },
 );
 
@@ -249,7 +272,10 @@ export interface BotAutomationConfig {
   readonly catchUpWindowMs?: number | undefined;
   readonly hangTimeoutMs?: number | undefined;
   readonly dispatchTimeoutMs?: number | undefined;
-  readonly ownerEpoch?: number | undefined;
+  readonly pausedAt?: number | undefined;
+  readonly resumedAt?: number | undefined;
+  readonly executableAfterMs?: number | undefined;
+  readonly resumeFloorMs?: number | undefined;
   readonly itemId?: string | undefined;
   readonly waitId?: string | undefined;
   readonly prWatch?: BotAutomationPrWatchConfig | undefined;
@@ -465,6 +491,7 @@ export interface BotAutomationServiceOptions {
   readonly catchUpWindowMs?: number | undefined;
   readonly hangTimeoutMs?: number | undefined;
   readonly dispatchTimeoutMs?: number | undefined;
+  readonly localMachineId?: string | undefined;
   readonly dispatch?:
     | ((input: {
         readonly automation: BotRepository.AutomationRecord;
@@ -1199,14 +1226,150 @@ const getAutomationRow = Effect.fn("BotAutomationService.getAutomationRow")(func
   return rows[0] === undefined ? null : rowToAutomation(rows[0]);
 });
 
-const getBotActiveEpoch = Effect.fn("BotAutomationService.getBotActiveEpoch")(function* (
+type BotExecutionIneligibleReason =
+  | "bot_missing"
+  | "bot_paused"
+  | "bot_archived"
+  | "bot_not_active"
+  | "coordinator_paused_switching"
+  | "coordinator_recovering"
+  | "coordinator_not_active"
+  | "coordinator_other_machine";
+
+type BotExecutionEligibility =
+  | { readonly eligible: true; readonly reason: null; readonly activeEpoch: number }
+  | {
+      readonly eligible: false;
+      readonly reason: BotExecutionIneligibleReason;
+      readonly activeEpoch: number;
+    };
+
+const validEpoch = (value: unknown, fallback: number): number => {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : fallback;
+};
+
+const stripLegacyOwnerEpoch = (
+  config: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const sanitized: Record<string, unknown> = { ...config };
+  delete sanitized.ownerEpoch;
+  return sanitized;
+};
+
+const automationResumeFloorMs = (config: BotAutomationConfig): number | undefined => {
+  for (const key of ["executableAfterMs", "resumeFloorMs"] as const) {
+    const value = config[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+};
+
+const maxDefined = (...values: ReadonlyArray<number | null | undefined>): number | undefined => {
+  let result: number | undefined;
+  for (const value of values) {
+    if (
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      (result === undefined || value > result)
+    ) {
+      result = value;
+    }
+  }
+  return result;
+};
+
+const resolveBotExecutionEligibility = Effect.fn(
+  "BotAutomationService.resolveBotExecutionEligibility",
+)(function* (sql: SqlClient.SqlClient, botId: string, localMachineId: string | undefined) {
+  const botRows = yield* sql<{
+    readonly status?: string | null;
+    readonly active_epoch?: number | null;
+  }>`SELECT * FROM bots WHERE bot_id = ${botId} LIMIT 1`;
+  const botRow = botRows[0];
+  if (botRow === undefined) {
+    return {
+      eligible: false,
+      reason: "bot_missing",
+      activeEpoch: 1,
+    } satisfies BotExecutionEligibility;
+  }
+  const fallbackEpoch = validEpoch(botRow.active_epoch, 1);
+  const status =
+    typeof botRow.status === "string" && botRow.status.length > 0 ? botRow.status : "active";
+  if (status !== "active") {
+    return {
+      eligible: false,
+      reason:
+        status === "paused"
+          ? "bot_paused"
+          : status === "archived"
+            ? "bot_archived"
+            : "bot_not_active",
+      activeEpoch: fallbackEpoch,
+    } satisfies BotExecutionEligibility;
+  }
+  const coordinatorTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema
+    WHERE type = 'table' AND name = 'bot_coordinator_state'
+    LIMIT 1
+  `;
+  if (coordinatorTable.length > 0) {
+    const coordinatorRows = yield* sql<{
+      readonly active_machine_id: string;
+      readonly active_epoch: number;
+      readonly status: string;
+    }>`
+      SELECT active_machine_id, active_epoch, status
+      FROM bot_coordinator_state
+      WHERE bot_id = ${botId}
+      LIMIT 1
+    `;
+    const coordinator = coordinatorRows[0];
+    if (coordinator !== undefined) {
+      const activeEpoch = validEpoch(coordinator.active_epoch, fallbackEpoch);
+      if (coordinator.status !== "active") {
+        return {
+          eligible: false,
+          reason:
+            coordinator.status === "paused_switching"
+              ? "coordinator_paused_switching"
+              : coordinator.status === "recovering"
+                ? "coordinator_recovering"
+                : "coordinator_not_active",
+          activeEpoch,
+        } satisfies BotExecutionEligibility;
+      }
+      if (
+        localMachineId !== undefined &&
+        String(coordinator.active_machine_id) !== localMachineId
+      ) {
+        return {
+          eligible: false,
+          reason: "coordinator_other_machine",
+          activeEpoch,
+        } satisfies BotExecutionEligibility;
+      }
+      return { eligible: true, reason: null, activeEpoch } satisfies BotExecutionEligibility;
+    }
+  }
+  return {
+    eligible: true,
+    reason: null,
+    activeEpoch: fallbackEpoch,
+  } satisfies BotExecutionEligibility;
+});
+
+const getBotResumeFloorMs = Effect.fn("BotAutomationService.getBotResumeFloorMs")(function* (
   sql: SqlClient.SqlClient,
   botId: string,
 ) {
-  const rows = yield* sql<{ readonly active_epoch: number }>`
-    SELECT active_epoch FROM bots WHERE bot_id = ${botId} LIMIT 1
+  const rows = yield* sql<{ readonly resumed_at: string | null }>`
+    SELECT resumed_at FROM bot_automation_bot_pauses WHERE bot_id = ${botId} LIMIT 1
   `;
-  return rows[0] === undefined ? null : Number(rows[0].active_epoch);
+  return millisFromIso(rows[0]?.resumed_at);
 });
 
 const isConnectorPairedSql = Effect.fn("BotAutomationService.isConnectorPaired")(function* (
@@ -1472,6 +1635,14 @@ export class BotAutomationService extends Context.Service<
       enabled: boolean,
       options?: BotAutomationPrecondition | undefined,
     ) => Effect.Effect<BotRepository.AutomationRecord, BotAutomationServiceError>;
+    readonly pauseAutomation: (
+      automationId: string,
+      options?: BotAutomationPrecondition | undefined,
+    ) => Effect.Effect<BotRepository.AutomationRecord, BotAutomationServiceError>;
+    readonly resumeAutomation: (
+      automationId: string,
+      options?: BotAutomationPrecondition | undefined,
+    ) => Effect.Effect<BotRepository.AutomationRecord, BotAutomationServiceError>;
     readonly runNow: (
       automationId: string,
       options?: RunNowOptions | undefined,
@@ -1567,6 +1738,15 @@ export const layerWithOptions = (
       const repository = yield* BotRepository.BotRepository;
       const database = yield* BotPersistence.BotDatabase;
       const scheduler = yield* Scheduler.Scheduler;
+      const environmentOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      const environmentMachineId = Option.isSome(environmentOption)
+        ? String(yield* environmentOption.value.getEnvironmentId)
+        : undefined;
+      const configuredMachineId = options.localMachineId?.trim();
+      const localMachineId =
+        configuredMachineId !== undefined && configuredMachineId.length > 0
+          ? configuredMachineId
+          : environmentMachineId;
 
       const withSql = <A, E>(
         effect: Effect.Effect<A, E, SqlClient.SqlClient>,
@@ -1582,6 +1762,14 @@ export const layerWithOptions = (
         Effect.flatMap(SqlClient.SqlClient, (sql) => initBotAutomationSchema(sql)),
       ).pipe(Effect.orDie);
 
+      const getEligibility = Effect.fnUntraced(function* (botId: string) {
+        return yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            resolveBotExecutionEligibility(sql, botId, localMachineId),
+          ),
+        );
+      });
+
       const assertExpectedEpoch = Effect.fnUntraced(function* (
         botId: string,
         expectedEpoch: number | undefined,
@@ -1589,12 +1777,15 @@ export const layerWithOptions = (
         if (expectedEpoch === undefined) {
           return;
         }
-        const bot = yield* repository.getBot(botId);
-        if (bot.activeEpoch !== expectedEpoch) {
+        const eligibility = yield* getEligibility(botId);
+        if (eligibility.reason === "bot_missing") {
+          return yield* new BotRepository.BotNotFoundError({ entity: "bot", id: botId });
+        }
+        if (eligibility.activeEpoch !== expectedEpoch) {
           return yield* new BotAutomationOwnershipError({
             botId,
             expectedEpoch,
-            activeEpoch: bot.activeEpoch,
+            activeEpoch: eligibility.activeEpoch,
           });
         }
       });
@@ -1603,18 +1794,62 @@ export const layerWithOptions = (
         automation: BotRepository.AutomationRecord,
         expectedEpoch: number | undefined,
       ) {
-        const config = readConfig(automation.config);
-        const bot = yield* repository.getBot(automation.botId);
-        const requiredEpoch =
-          typeof config.ownerEpoch === "number" ? config.ownerEpoch : expectedEpoch;
-        if (requiredEpoch !== undefined && bot.activeEpoch !== requiredEpoch) {
+        if (expectedEpoch === undefined) {
+          return;
+        }
+        const eligibility = yield* getEligibility(automation.botId);
+        if (eligibility.reason === "bot_missing") {
+          return yield* new BotRepository.BotNotFoundError({
+            entity: "bot",
+            id: automation.botId,
+          });
+        }
+        if (eligibility.activeEpoch !== expectedEpoch) {
           return yield* new BotAutomationOwnershipError({
             botId: automation.botId,
             automationId: automation.automationId,
-            expectedEpoch: requiredEpoch,
-            activeEpoch: bot.activeEpoch,
+            expectedEpoch,
+            activeEpoch: eligibility.activeEpoch,
           });
         }
+      });
+
+      const requireExecutableBot = Effect.fnUntraced(function* (
+        botId: string,
+        automationId: string | undefined,
+        expectedEpoch: number | undefined,
+      ) {
+        const eligibility = yield* getEligibility(botId);
+        if (eligibility.reason === "bot_missing") {
+          return yield* new BotRepository.BotNotFoundError({ entity: "bot", id: botId });
+        }
+        if (expectedEpoch !== undefined && eligibility.activeEpoch !== expectedEpoch) {
+          return yield* new BotAutomationOwnershipError({
+            botId,
+            ...(automationId === undefined ? {} : { automationId }),
+            expectedEpoch,
+            activeEpoch: eligibility.activeEpoch,
+          });
+        }
+        if (!eligibility.eligible) {
+          return yield* new BotRepository.BotConflictError({
+            entity: "bot",
+            id: botId,
+            reason:
+              eligibility.reason === "bot_paused"
+                ? "the bot is paused and cannot run automations"
+                : eligibility.reason === "bot_archived"
+                  ? "the bot is archived and cannot run automations"
+                  : eligibility.reason === "coordinator_paused_switching"
+                    ? "the bot coordinator is switching machines"
+                    : eligibility.reason === "coordinator_recovering"
+                      ? "the bot coordinator is recovering on its target machine"
+                      : eligibility.reason === "coordinator_other_machine"
+                        ? "the bot is coordinated by another machine"
+                        : "the bot coordinator is not active",
+          });
+        }
+        return eligibility;
       });
 
       const assertConnectorPaired = Effect.fnUntraced(function* (botId: string, platform: string) {
@@ -1653,9 +1888,6 @@ export const layerWithOptions = (
         nowMillis: number,
       ) {
         const nowIso = isoFromMillis(nowMillis);
-        const bot = yield* repository
-          .getBot(automation.botId)
-          .pipe(Effect.mapError((cause) => cause));
         const claimed = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
@@ -1667,7 +1899,74 @@ export const layerWithOptions = (
                 run: current === undefined ? null : rowToRun(current),
               };
             }
-            const next = yield* markRunDispatching(sql, runId, bot.activeEpoch, nowIso);
+            const currentRun = rowToRun(current);
+            const eligibility = yield* resolveBotExecutionEligibility(
+              sql,
+              automation.botId,
+              localMachineId,
+            );
+            if (eligibility.reason === "bot_missing") {
+              const failed = yield* markRunTerminal(
+                sql,
+                runId,
+                "skipped_closed",
+                "bot_not_active",
+                "The bot no longer exists, so the run was skipped.",
+                nowIso,
+              );
+              return { claimed: false as const, run: failed ?? currentRun };
+            }
+            if (!eligibility.eligible) {
+              if (
+                eligibility.reason === "bot_paused" ||
+                eligibility.reason === "bot_archived" ||
+                eligibility.reason === "bot_not_active"
+              ) {
+                const failed = yield* markRunTerminal(
+                  sql,
+                  runId,
+                  "skipped_closed",
+                  "bot_not_active",
+                  "The bot is not active, so the run was skipped.",
+                  nowIso,
+                );
+                return { claimed: false as const, run: failed ?? currentRun };
+              }
+              return { claimed: false as const, run: currentRun };
+            }
+            if (eligibility.activeEpoch !== currentRun.epoch) {
+              const failed = yield* markRunTerminal(
+                sql,
+                runId,
+                "skipped_closed",
+                "stale_epoch",
+                "The bot's execution epoch changed before this run started.",
+                nowIso,
+              );
+              return { claimed: false as const, run: failed ?? currentRun };
+            }
+            if (currentRun.trigger !== "manual") {
+              const floorMs = maxDefined(
+                automationResumeFloorMs(readConfig(automation.config)),
+                yield* getBotResumeFloorMs(sql, automation.botId),
+              );
+              const scheduledMs =
+                millisFromIso(currentRun.scheduledFor) ??
+                millisFromIso(currentRun.createdAt) ??
+                nowMillis;
+              if (floorMs !== undefined && scheduledMs < floorMs) {
+                const failed = yield* markRunTerminal(
+                  sql,
+                  runId,
+                  "skipped_missed",
+                  "before_resume_floor",
+                  "The run was scheduled before the pause/resume boundary.",
+                  nowIso,
+                );
+                return { claimed: false as const, run: failed ?? currentRun };
+              }
+            }
+            const next = yield* markRunDispatching(sql, runId, eligibility.activeEpoch, nowIso);
             return { claimed: next !== null, run: next };
           }),
         );
@@ -1680,6 +1979,46 @@ export const layerWithOptions = (
         const run = claimed.run;
         if (run === null) {
           return yield* new BotRepository.BotNotFoundError({ entity: "automation", id: runId });
+        }
+        const recheckDispatchEligibility = Effect.fnUntraced(function* (
+          runEpoch: number,
+          errorNowIso: string,
+        ) {
+          return yield* withSql(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const eligibility = yield* resolveBotExecutionEligibility(
+                sql,
+                automation.botId,
+                localMachineId,
+              );
+              if (eligibility.eligible && eligibility.activeEpoch === runEpoch) {
+                return { ok: true as const, epoch: eligibility.activeEpoch };
+              }
+              const code = eligibility.eligible ? "stale_epoch" : eligibility.reason;
+              const message = eligibility.eligible
+                ? "The bot's execution epoch changed before this run started."
+                : eligibility.reason === "bot_paused" ||
+                    eligibility.reason === "bot_archived" ||
+                    eligibility.reason === "bot_not_active" ||
+                    eligibility.reason === "bot_missing"
+                  ? "The bot is not active, so the run was skipped."
+                  : "The bot coordinator is no longer active on this machine.";
+              const updated = yield* markRunTerminal(
+                sql,
+                runId,
+                "skipped_closed",
+                code,
+                message,
+                errorNowIso,
+              );
+              return { ok: false as const, run: updated };
+            }),
+          );
+        });
+        const initialEligibility = yield* recheckDispatchEligibility(run.epoch, nowIso);
+        if (!initialEligibility.ok) {
+          return initialEligibility.run ?? run;
         }
         const config = readConfig(automation.config);
         const homeChat = yield* repository.getHomeChat(automation.botId);
@@ -1798,6 +2137,10 @@ export const layerWithOptions = (
           return failed ?? run;
         }
         if (wakeBot && dispatch !== undefined) {
+          const beforeDispatch = yield* recheckDispatchEligibility(run.epoch, nowIso);
+          if (!beforeDispatch.ok) {
+            return beforeDispatch.run ?? run;
+          }
           const timeoutMs =
             config.dispatchTimeoutMs ?? options.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
           const hookAttempt = yield* dispatch({
@@ -1875,6 +2218,10 @@ export const layerWithOptions = (
             yield* rememberItemEnded(run.itemId, "Wait fired and started its run.");
           }
           return dispatched ?? run;
+        }
+        const beforeNote = yield* recheckDispatchEligibility(run.epoch, nowIso);
+        if (!beforeNote.ok) {
+          return beforeNote.run ?? run;
         }
         const note =
           typeof config.prompt === "string" && config.prompt.trim().length > 0
@@ -1970,47 +2317,55 @@ export const layerWithOptions = (
       ) {
         const nowIso = isoFromMillis(nowMillis);
         const bots = yield* repository.listBots();
-        const botById = new Map(bots.map((bot) => [bot.botId, bot] as const));
         const automations: Array<BotRepository.AutomationRecord> = [];
         for (const bot of bots) {
-          const listed = yield* repository.listAutomations(bot.botId);
+          const listed = yield* repository.listAutomations(bot.botId).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning("Bot automation tick could not list automations for bot", {
+                  botId: bot.botId,
+                  cause,
+                }).pipe(Effect.as([] as ReadonlyArray<BotRepository.AutomationRecord>)),
+            ),
+          );
           automations.push(...listed);
         }
         const automationById = new Map(
           automations.map((automation) => [automation.automationId, automation] as const),
         );
-        if (tickOptions?.expectedEpoch !== undefined) {
-          for (const bot of bots) {
-            if (bot.activeEpoch !== tickOptions.expectedEpoch) {
-              return yield* new BotAutomationOwnershipError({
-                botId: bot.botId,
-                expectedEpoch: tickOptions.expectedEpoch,
-                activeEpoch: bot.activeEpoch,
-              });
-            }
-          }
-        }
-        for (const automation of automations) {
-          const config = readConfig(automation.config);
-          const bot = botById.get(automation.botId);
-          if (
-            bot !== undefined &&
-            typeof config.ownerEpoch === "number" &&
-            config.ownerEpoch !== bot.activeEpoch
-          ) {
-            return yield* new BotAutomationOwnershipError({
-              botId: automation.botId,
-              automationId: automation.automationId,
-              expectedEpoch: config.ownerEpoch,
-              activeEpoch: bot.activeEpoch,
-            });
-          }
-        }
         const planned = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             const touched = new Set<string>();
             const toDispatch: Array<{ readonly automationId: string; readonly runId: string }> = [];
+            const eligibilityByBot = new Map<string, BotExecutionEligibility>();
+            const botFloorByBot = new Map<string, number | null>();
+            const getEligibilityFor = Effect.fn("BotAutomationService.tick.eligibilityFor")(
+              function* (botId: string) {
+                const cached = eligibilityByBot.get(botId);
+                if (cached !== undefined) {
+                  return cached;
+                }
+                const eligibility = yield* resolveBotExecutionEligibility(
+                  sql,
+                  botId,
+                  localMachineId,
+                );
+                eligibilityByBot.set(botId, eligibility);
+                return eligibility;
+              },
+            );
+            const getBotFloorFor = Effect.fn("BotAutomationService.tick.botFloorFor")(function* (
+              botId: string,
+            ) {
+              if (botFloorByBot.has(botId)) {
+                return botFloorByBot.get(botId) ?? null;
+              }
+              const floor = yield* getBotResumeFloorMs(sql, botId);
+              botFloorByBot.set(botId, floor);
+              return floor;
+            });
             const pendingRows = yield* sql<RunRow>`
               SELECT * FROM bot_automation_runs
               WHERE status = 'pending'
@@ -2043,11 +2398,65 @@ export const layerWithOptions = (
                 touched.add(run.runId);
                 continue;
               }
+              const eligibility = yield* getEligibilityFor(automation.botId);
+              if (eligibility.reason === "bot_missing" || !eligibility.eligible) {
+                if (
+                  eligibility.reason === "bot_missing" ||
+                  eligibility.reason === "bot_paused" ||
+                  eligibility.reason === "bot_archived" ||
+                  eligibility.reason === "bot_not_active"
+                ) {
+                  yield* markRunTerminal(
+                    sql,
+                    run.runId,
+                    "skipped_closed",
+                    "bot_not_active",
+                    "The bot is not active, so this pending run was skipped.",
+                    nowIso,
+                  );
+                  touched.add(run.runId);
+                }
+                continue;
+              }
+              if (
+                tickOptions?.expectedEpoch !== undefined &&
+                eligibility.activeEpoch !== tickOptions.expectedEpoch
+              ) {
+                continue;
+              }
+              if (run.epoch !== eligibility.activeEpoch) {
+                yield* markRunTerminal(
+                  sql,
+                  run.runId,
+                  "skipped_closed",
+                  "stale_epoch",
+                  "The bot's execution epoch changed before this run started.",
+                  nowIso,
+                );
+                touched.add(run.runId);
+                continue;
+              }
               const config = readConfig(automation.config);
+              const floorMs = maxDefined(
+                automationResumeFloorMs(config),
+                yield* getBotFloorFor(automation.botId),
+              );
               const catchUpWindowMs =
                 config.catchUpWindowMs ?? options.catchUpWindowMs ?? DEFAULT_CATCH_UP_WINDOW_MS;
               const scheduledMs =
                 millisFromIso(run.scheduledFor) ?? millisFromIso(run.createdAt) ?? nowMillis;
+              if (run.trigger !== "manual" && floorMs !== undefined && scheduledMs < floorMs) {
+                yield* markRunTerminal(
+                  sql,
+                  run.runId,
+                  "skipped_missed",
+                  "before_resume_floor",
+                  "The run was scheduled before the pause/resume boundary.",
+                  nowIso,
+                );
+                touched.add(run.runId);
+                continue;
+              }
               if (nowMillis - scheduledMs > catchUpWindowMs) {
                 yield* markRunTerminal(
                   sql,
@@ -2097,50 +2506,142 @@ export const layerWithOptions = (
               }
             }
             for (const automation of automations) {
-              if (!isAutomationActive(automation)) {
-                continue;
-              }
-              const config = readConfig(automation.config);
-              if (isWaitAutomation(automation)) {
-                const by = config.once?.by;
-                if (typeof by !== "number" || by > nowMillis) {
-                  continue;
+              const attempt = yield* Effect.gen(function* () {
+                if (!isAutomationActive(automation)) {
+                  return;
                 }
-                const existingRuns = yield* sql<RunRow>`
-                  SELECT * FROM bot_automation_runs
-                  WHERE automation_id = ${automation.automationId}
-                  ORDER BY created_at ASC, run_id ASC
-                `;
-                const alreadyEnded = existingRuns.some((row) => {
-                  const run = rowToRun(row);
-                  return (
-                    run.trigger === "wait" ||
-                    run.trigger === "event" ||
-                    run.trigger === "manual" ||
-                    run.status === "skipped_expired" ||
-                    run.status === "skipped_closed" ||
-                    run.status === "skipped_declined"
-                  );
-                });
-                if (alreadyEnded) {
-                  continue;
+                const eligibility = yield* getEligibilityFor(automation.botId);
+                if (!eligibility.eligible) {
+                  return;
                 }
-                const itemId = config.itemId ?? config.once?.itemId ?? null;
+                if (
+                  tickOptions?.expectedEpoch !== undefined &&
+                  eligibility.activeEpoch !== tickOptions.expectedEpoch
+                ) {
+                  return;
+                }
+                const config = readConfig(automation.config);
+                const floorMs = maxDefined(
+                  automationResumeFloorMs(config),
+                  yield* getBotFloorFor(automation.botId),
+                );
+                if (isWaitAutomation(automation)) {
+                  const by = config.once?.by;
+                  if (typeof by !== "number" || by > nowMillis) {
+                    return;
+                  }
+                  const existingRuns = yield* sql<RunRow>`
+                    SELECT * FROM bot_automation_runs
+                    WHERE automation_id = ${automation.automationId}
+                    ORDER BY created_at ASC, run_id ASC
+                  `;
+                  const alreadyEnded = existingRuns.some((row) => {
+                    const run = rowToRun(row);
+                    return (
+                      run.trigger === "wait" ||
+                      run.trigger === "event" ||
+                      run.trigger === "manual" ||
+                      run.status === "skipped_expired" ||
+                      run.status === "skipped_closed" ||
+                      run.status === "skipped_declined"
+                    );
+                  });
+                  if (alreadyEnded) {
+                    return;
+                  }
+                  if (floorMs !== undefined && by < floorMs) {
+                    const skipped = yield* insertRun(sql, {
+                      automationId: automation.automationId,
+                      botId: automation.botId,
+                      trigger: "wait",
+                      dedupeKey: `wait:${by}`,
+                      status: "skipped_missed",
+                      scheduledFor: isoFromMillis(by),
+                      wakeBot: config.wakeBot ?? true,
+                      itemId: config.itemId ?? config.once?.itemId ?? null,
+                      context: {
+                        ...automation.config,
+                        itemId: config.itemId ?? config.once?.itemId ?? null,
+                        waitId: config.waitId ?? config.once?.waitId ?? null,
+                        endReason: "before_resume_floor",
+                      },
+                      errorCode: "before_resume_floor",
+                      errorMessage: "The wait ended inside a paused window before resume.",
+                      epoch: eligibility.activeEpoch,
+                      createdAt: nowIso,
+                      finishedAt: nowIso,
+                    });
+                    touched.add(skipped.run.runId);
+                    yield* sql`
+                      UPDATE automations
+                      SET enabled = 0, status = 'archived', updated_at = ${nowIso}
+                      WHERE automation_id = ${automation.automationId}
+                    `;
+                    return;
+                  }
+                  const itemId = config.itemId ?? config.once?.itemId ?? null;
+                  const inserted = yield* insertRun(sql, {
+                    automationId: automation.automationId,
+                    botId: automation.botId,
+                    trigger: "wait",
+                    dedupeKey: `wait:${by}`,
+                    status: "pending",
+                    scheduledFor: isoFromMillis(by),
+                    wakeBot: config.wakeBot ?? true,
+                    itemId,
+                    context: {
+                      ...automation.config,
+                      itemId,
+                      waitId: config.waitId ?? config.once?.waitId ?? null,
+                    },
+                    epoch: eligibility.activeEpoch,
+                    createdAt: nowIso,
+                  });
+                  touched.add(inserted.run.runId);
+                  if (inserted.inserted) {
+                    toDispatch.push({
+                      automationId: automation.automationId,
+                      runId: inserted.run.runId,
+                    });
+                  }
+                  return;
+                }
+                if (!automation.schedule || automation.schedule.trim().length === 0) {
+                  return;
+                }
+                const dtstart =
+                  typeof config.dtstart === "number"
+                    ? config.dtstart
+                    : (millisFromIso(automation.createdAt) ?? nowMillis);
+                const latest = safeLatestOccurrence(
+                  automation.schedule,
+                  dtstart,
+                  nowMillis,
+                  automation.timeZone,
+                );
+                if (latest === null) {
+                  return;
+                }
+                if (floorMs !== undefined && latest < floorMs) {
+                  return;
+                }
+                const dedupeKey = `scheduled:${latest}`;
+                const existing = yield* findRunByDedupe(sql, automation.automationId, dedupeKey);
+                if (existing !== null) {
+                  return;
+                }
+                const itemId = config.itemId ?? null;
                 const inserted = yield* insertRun(sql, {
                   automationId: automation.automationId,
                   botId: automation.botId,
-                  trigger: "wait",
-                  dedupeKey: `wait:${by}`,
+                  trigger: "scheduled",
+                  dedupeKey,
                   status: "pending",
-                  scheduledFor: isoFromMillis(by),
+                  scheduledFor: isoFromMillis(latest),
                   wakeBot: config.wakeBot ?? true,
                   itemId,
-                  context: {
-                    ...automation.config,
-                    itemId,
-                    waitId: config.waitId ?? config.once?.waitId ?? null,
-                  },
-                  epoch: botById.get(automation.botId)?.activeEpoch ?? 1,
+                  context: { ...automation.config },
+                  epoch: eligibility.activeEpoch,
                   createdAt: nowIso,
                 });
                 touched.add(inserted.run.runId);
@@ -2150,62 +2651,29 @@ export const layerWithOptions = (
                     runId: inserted.run.runId,
                   });
                 }
-                continue;
-              }
-              if (!automation.schedule || automation.schedule.trim().length === 0) {
-                continue;
-              }
-              const dtstart =
-                typeof config.dtstart === "number"
-                  ? config.dtstart
-                  : (millisFromIso(automation.createdAt) ?? nowMillis);
-              const latest = safeLatestOccurrence(
-                automation.schedule,
-                dtstart,
-                nowMillis,
-                automation.timeZone,
-              );
-              if (latest === null) {
-                continue;
-              }
-              const dedupeKey = `scheduled:${latest}`;
-              const existing = yield* findRunByDedupe(sql, automation.automationId, dedupeKey);
-              if (existing !== null) {
-                continue;
-              }
-              const itemId = config.itemId ?? null;
-              const inserted = yield* insertRun(sql, {
-                automationId: automation.automationId,
-                botId: automation.botId,
-                trigger: "scheduled",
-                dedupeKey,
-                status: "pending",
-                scheduledFor: isoFromMillis(latest),
-                wakeBot: config.wakeBot ?? true,
-                itemId,
-                context: { ...automation.config },
-                epoch: botById.get(automation.botId)?.activeEpoch ?? 1,
-                createdAt: nowIso,
-              });
-              touched.add(inserted.run.runId);
-              if (inserted.inserted) {
-                toDispatch.push({
+                const next = safeNextOccurrence(
+                  automation.schedule,
+                  dtstart,
+                  nowMillis,
+                  automation.timeZone,
+                );
+                if (next !== null) {
+                  yield* sql`
+                    UPDATE automations
+                    SET next_run_at = ${isoFromMillis(next)}
+                    WHERE automation_id = ${automation.automationId}
+                  `;
+                }
+              }).pipe(Effect.exit);
+              if (Exit.isFailure(attempt)) {
+                if (Cause.hasInterruptsOnly(attempt.cause)) {
+                  return yield* Effect.failCause(attempt.cause);
+                }
+                yield* Effect.logWarning("Bot automation tick skipped an automation", {
                   automationId: automation.automationId,
-                  runId: inserted.run.runId,
+                  botId: automation.botId,
+                  cause: attempt.cause,
                 });
-              }
-              const next = safeNextOccurrence(
-                automation.schedule,
-                dtstart,
-                nowMillis,
-                automation.timeZone,
-              );
-              if (next !== null) {
-                yield* sql`
-                  UPDATE automations
-                  SET next_run_at = ${isoFromMillis(next)}
-                  WHERE automation_id = ${automation.automationId}
-                `;
               }
             }
             return { touched: [...touched], toDispatch };
@@ -2243,8 +2711,21 @@ export const layerWithOptions = (
                 if (automation === undefined) {
                   return;
                 }
-                const run = yield* dispatchIsolated(automation, entry.runId, nowMillis);
-                results.set(run.runId, run);
+                const attempt = yield* Effect.exit(
+                  dispatchIsolated(automation, entry.runId, nowMillis),
+                );
+                if (Exit.isSuccess(attempt)) {
+                  results.set(attempt.value.runId, attempt.value);
+                  return;
+                }
+                if (Cause.hasInterruptsOnly(attempt.cause)) {
+                  return yield* Effect.failCause(attempt.cause);
+                }
+                yield* Effect.logWarning("Bot automation tick could not dispatch a due run", {
+                  automationId: entry.automationId,
+                  runId: entry.runId,
+                  cause: attempt.cause,
+                });
               }),
             { concurrency: "unbounded", discard: true },
           );
@@ -2275,7 +2756,7 @@ export const layerWithOptions = (
               });
             }
           }
-          const config = input.config ?? {};
+          const sanitizedConfig = stripLegacyOwnerEpoch(input.config ?? {});
           if (input.expectedEpoch !== undefined) {
             yield* assertExpectedEpoch(input.botId, input.expectedEpoch);
           }
@@ -2283,11 +2764,51 @@ export const layerWithOptions = (
           const platform =
             eventSource !== undefined
               ? connectorPlatformFor(eventSource)
-              : config.prWatch !== undefined
+              : sanitizedConfig.prWatch !== undefined
                 ? "github"
                 : undefined;
           if (platform !== undefined) {
             yield* assertConnectorPaired(input.botId, platform);
+          }
+          const existing =
+            input.automationId === undefined
+              ? null
+              : yield* withSql(
+                  Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                    getAutomationRow(sql, input.automationId ?? ""),
+                  ),
+                );
+          const existingConfig = existing === null ? {} : stripLegacyOwnerEpoch(existing.config);
+          const config: Record<string, unknown> = { ...sanitizedConfig };
+          for (const key of [
+            "pausedAt",
+            "resumedAt",
+            "executableAfterMs",
+            "resumeFloorMs",
+          ] as const) {
+            if (!(key in config) && key in existingConfig) {
+              config[key] = existingConfig[key];
+            }
+          }
+          const nextStatus: BotRepository.AutomationStatus = input.status ?? "active";
+          if (existing !== null && existing.status !== "active" && nextStatus === "active") {
+            const nowMillis = yield* nowMillisEffect;
+            const previousFloor = automationResumeFloorMs(readConfig(existingConfig));
+            config.resumedAt = nowMillis;
+            config.executableAfterMs =
+              previousFloor === undefined ? nowMillis : Math.max(previousFloor, nowMillis);
+            delete config.pausedAt;
+          } else if (existing !== null && existing.status === "active" && nextStatus !== "active") {
+            const nowMillis = yield* nowMillisEffect;
+            if (typeof config.pausedAt !== "number") {
+              config.pausedAt = nowMillis;
+            }
+            delete config.resumedAt;
+          } else if (existing === null && nextStatus !== "active") {
+            const nowMillis = yield* nowMillisEffect;
+            if (typeof config.pausedAt !== "number") {
+              config.pausedAt = nowMillis;
+            }
           }
           return yield* repository.upsertAutomation({
             ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
@@ -2328,6 +2849,22 @@ export const layerWithOptions = (
         ) {
           const automation = yield* getAutomationOrThrow(automationId);
           yield* assertAutomationOwnership(automation, precondition?.expectedEpoch);
+          const nowMillis = yield* nowMillisEffect;
+          const existingConfig = stripLegacyOwnerEpoch(automation.config);
+          const config: Record<string, unknown> = { ...existingConfig };
+          const wasActive = automation.enabled && automation.status === "active";
+          if (!enabled) {
+            if (wasActive || typeof config.pausedAt !== "number") {
+              config.pausedAt = nowMillis;
+            }
+            delete config.resumedAt;
+          } else if (!wasActive) {
+            const previousFloor = automationResumeFloorMs(readConfig(existingConfig));
+            config.resumedAt = nowMillis;
+            config.executableAfterMs =
+              previousFloor === undefined ? nowMillis : Math.max(previousFloor, nowMillis);
+            delete config.pausedAt;
+          }
           return yield* repository.upsertAutomation({
             automationId: automation.automationId,
             botId: automation.botId,
@@ -2341,10 +2878,24 @@ export const layerWithOptions = (
             status: enabled ? "active" : "paused",
             ...(automation.eventSource === null ? {} : { eventSource: automation.eventSource }),
             ...(automation.eventName === null ? {} : { eventName: automation.eventName }),
-            config: readConfig(automation.config),
+            config,
             ...(automation.nextRunAt === null ? {} : { nextRunAt: automation.nextRunAt }),
             ...(automation.lastRunAt === null ? {} : { lastRunAt: automation.lastRunAt }),
           });
+        });
+
+      const pauseAutomation: BotAutomationService["Service"]["pauseAutomation"] = Effect.fnUntraced(
+        function* (automationId: string, precondition?: BotAutomationPrecondition) {
+          return yield* setAutomationEnabled(automationId, false, precondition);
+        },
+      );
+
+      const resumeAutomation: BotAutomationService["Service"]["resumeAutomation"] =
+        Effect.fnUntraced(function* (
+          automationId: string,
+          precondition?: BotAutomationPrecondition,
+        ) {
+          return yield* setAutomationEnabled(automationId, true, precondition);
         });
 
       const recordWaitEnd = Effect.fnUntraced(function* (
@@ -2366,6 +2917,11 @@ export const layerWithOptions = (
         const inserted = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const eligibility = yield* resolveBotExecutionEligibility(
+              sql,
+              automation.botId,
+              localMachineId,
+            );
             const runs = yield* sql<RunRow>`
               SELECT * FROM bot_automation_runs
               WHERE automation_id = ${automation.automationId}
@@ -2396,7 +2952,7 @@ export const layerWithOptions = (
               errorCode: `wait_${reason}`,
               errorMessage: `The wait ended (${reason}) before it ran.`,
               resultNote: `Wait ended: ${reason}`,
-              epoch: 1,
+              epoch: eligibility.activeEpoch,
               createdAt: nowIso,
               finishedAt: nowIso,
               modelWoken: false,
@@ -2480,11 +3036,14 @@ export const layerWithOptions = (
         runOptions?: RunNowOptions,
       ) {
         const automation = yield* getAutomationOrThrow(automationId);
-        yield* assertAutomationOwnership(automation, runOptions?.expectedEpoch);
+        const eligibility = yield* requireExecutableBot(
+          automation.botId,
+          automation.automationId,
+          runOptions?.expectedEpoch,
+        );
         const nowMillis = runOptions?.nowMillis ?? (yield* nowMillisEffect);
         const nowIso = isoFromMillis(nowMillis);
         const config = readConfig(automation.config);
-        const bot = yield* repository.getBot(automation.botId);
         const extraContext = runOptions?.context ?? {};
         const dedupeKey =
           runOptions?.dedupeKey ??
@@ -2502,7 +3061,7 @@ export const layerWithOptions = (
               wakeBot: config.wakeBot ?? true,
               itemId,
               context: { ...automation.config, ...extraContext },
-              epoch: bot.activeEpoch,
+              epoch: eligibility.activeEpoch,
               createdAt: nowIso,
             }),
           ),
@@ -2633,22 +3192,26 @@ export const layerWithOptions = (
                 });
               }
               const config = readConfig(automation.config);
-              const activeEpoch = yield* getBotActiveEpoch(sql, automation.botId);
-              if (activeEpoch === null) {
+              const eligibility = yield* resolveBotExecutionEligibility(
+                sql,
+                automation.botId,
+                localMachineId,
+              );
+              if (eligibility.reason === "bot_missing") {
                 return yield* new BotRepository.BotNotFoundError({
                   entity: "automation",
                   id: automation.botId,
                 });
               }
-              const requiredEpoch =
-                typeof config.ownerEpoch === "number"
-                  ? config.ownerEpoch
-                  : precondition?.expectedEpoch;
-              if (requiredEpoch !== undefined && activeEpoch !== requiredEpoch) {
+              const activeEpoch = eligibility.activeEpoch;
+              if (
+                precondition?.expectedEpoch !== undefined &&
+                activeEpoch !== precondition.expectedEpoch
+              ) {
                 return yield* new BotAutomationOwnershipError({
                   botId: automation.botId,
                   automationId: automation.automationId,
-                  expectedEpoch: requiredEpoch,
+                  expectedEpoch: precondition.expectedEpoch,
                   activeEpoch,
                 });
               }
@@ -2729,6 +3292,40 @@ export const layerWithOptions = (
                     deduplicated: false,
                     coalesced: false,
                     reason: "automation_not_active",
+                    run: skipped.run,
+                    eventRun: skipped.run,
+                  } satisfies RecordExternalEventResult,
+                  dispatchRunId: null,
+                };
+              }
+              if (!eligibility.eligible) {
+                const skipped = yield* insertRun(sql, {
+                  automationId: automation.automationId,
+                  botId: automation.botId,
+                  trigger: "event",
+                  dedupeKey,
+                  status: "skipped_closed",
+                  scheduledFor: nowIso,
+                  wakeBot: config.wakeBot ?? true,
+                  itemId: config.itemId ?? config.once?.itemId ?? null,
+                  context: { ...payload, eventKind, skipReason: eligibility.reason },
+                  eventSource: source,
+                  eventId,
+                  prKey: prKey ?? null,
+                  headSha: headSha ?? null,
+                  eventKind,
+                  errorCode: eligibility.reason,
+                  errorMessage: "The bot is not executable for this event.",
+                  epoch: activeEpoch,
+                  createdAt: nowIso,
+                  finishedAt: nowIso,
+                });
+                return {
+                  result: {
+                    accepted: false,
+                    deduplicated: false,
+                    coalesced: false,
+                    reason: eligibility.reason,
                     run: skipped.run,
                     eventRun: skipped.run,
                   } satisfies RecordExternalEventResult,
@@ -3515,6 +4112,8 @@ export const layerWithOptions = (
         saveAutomation,
         deleteAutomation,
         setAutomationEnabled,
+        pauseAutomation,
+        resumeAutomation,
         runNow,
         completeRun,
         cancelRun,

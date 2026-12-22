@@ -76,7 +76,7 @@ const seedBackup = (root: string) =>
     const stateDir = path.join(root, "state");
     const blobDir = path.join(root, "home-blobs");
     const backupDir = path.join(root, "backup");
-    const blobText = "immutable-blob-v1";
+    const blobText = "You are calm.";
     const blobBytes = new TextEncoder().encode(blobText);
     const blobSha = sha256Bytes(blobBytes);
     yield* writeFile(path.join(blobDir, "blobs", blobSha), blobBytes);
@@ -284,6 +284,95 @@ it.effect(
 );
 
 it.effect(
+  "failed second backup leaves staged cleanup and the previous published backup verifiable and restorable",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const seeded = yield* seedBackup(root);
+        const before = yield* BotBackup.verifyBackup(seeded.backupDir);
+        assert.isTrue(yield* exists(path.join(seeded.backupDir, "current.json")));
+
+        const sourceDbPath = path.join(seeded.stateDir, "bots.sqlite");
+        yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.writeHomeFile({
+            botId: seeded.botId,
+            path: "SOUL.md",
+            content: "mutated after backup 1",
+          });
+        }).pipe(Effect.provide(botLayerFor(seeded.stateDir)));
+        yield* attempt(() => NodeFSP.rm(path.join(seeded.blobDir, "blobs", seeded.blobSha)));
+
+        const failed = yield* Effect.flip(
+          BotBackup.createBackup({
+            sourceDbPath,
+            blobDir: seeded.blobDir,
+            backupDir: seeded.backupDir,
+          }),
+        );
+        assert.equal(failed._tag, "BotBackupError");
+
+        const after = yield* BotBackup.verifyBackup(seeded.backupDir);
+        assert.equal(after.manifest.manifestDigest, before.manifest.manifestDigest);
+        assert.equal(after.manifest.createdAt, seeded.manifest.createdAt);
+        assert.equal(after.manifest.db.sha256, seeded.manifest.db.sha256);
+        const backupEntries = yield* attempt(() => NodeFSP.readdir(seeded.backupDir));
+        assert.isFalse(backupEntries.some((entry) => entry.startsWith(".backup-staging-")));
+
+        const restoredStateDir = path.join(root, "restore-after-failed-backup");
+        const restoredDb = path.join(restoredStateDir, "bots.sqlite");
+        const restoredBlobs = path.join(restoredStateDir, "home-blobs");
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir: seeded.backupDir,
+          targetDbPath: restoredDb,
+          targetBlobDir: restoredBlobs,
+        });
+        assert.equal(restored.manifest.manifestDigest, before.manifest.manifestDigest);
+        assert.equal(restored.restoredBlobs, 1);
+        assert.equal(
+          yield* readFileOrNull(path.join(restoredBlobs, "blobs", seeded.blobSha)),
+          seeded.blobText,
+        );
+        const soul = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          return yield* repo.readHomeFile(seeded.botId, "SOUL.md");
+        }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
+        assert.equal(soul.content, "You are calm.");
+        assert.equal(soul.revision, 1);
+      }),
+    ),
+);
+
+it.effect("verified legacy flat backup directories remain readable and restorable", () =>
+  withTempRoot((root) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const seeded = yield* seedBackup(root);
+      const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
+      const contentDir = NodePath.dirname(verification.dbPath);
+      const flatBackup = path.join(root, "flat-backup");
+      yield* attempt(() => NodeFSP.cp(contentDir, flatBackup, { recursive: true }));
+      assert.isFalse(yield* exists(path.join(flatBackup, "current.json")));
+      const flatVerification = yield* BotBackup.verifyBackup(flatBackup);
+      assert.equal(flatVerification.manifest.manifestDigest, seeded.manifest.manifestDigest);
+      const restoredDb = path.join(root, "flat-restore", "bots.sqlite");
+      const restoredBlobs = path.join(root, "flat-restore", "home-blobs");
+      const restored = yield* BotBackup.restoreBackup({
+        backupDir: flatBackup,
+        targetDbPath: restoredDb,
+        targetBlobDir: restoredBlobs,
+      });
+      assert.equal(restored.manifest.manifestDigest, seeded.manifest.manifestDigest);
+      assert.equal(
+        yield* readFileOrNull(path.join(restoredBlobs, "blobs", seeded.blobSha)),
+        seeded.blobText,
+      );
+    }),
+  ),
+);
+
+it.effect(
   "refuses restore when a blob is missing or the DB digest is tampered and leaves existing target intact",
   () =>
     withTempRoot((root) =>
@@ -301,7 +390,12 @@ it.effect(
 
         const missingBlobBackup = path.join(root, "backup-missing-blob");
         yield* attempt(() => NodeFSP.cp(seeded.backupDir, missingBlobBackup, { recursive: true }));
-        yield* attempt(() => NodeFSP.rm(path.join(missingBlobBackup, "blobs", seeded.blobSha)));
+        const missingVerification = yield* BotBackup.verifyBackup(missingBlobBackup);
+        yield* attempt(() =>
+          NodeFSP.rm(
+            path.join(NodePath.dirname(missingVerification.dbPath), "blobs", seeded.blobSha),
+          ),
+        );
         const missingErr = yield* Effect.flip(
           BotBackup.restoreBackup({
             backupDir: missingBlobBackup,
@@ -321,7 +415,8 @@ it.effect(
 
         const tamperedDbBackup = path.join(root, "backup-tampered-db");
         yield* attempt(() => NodeFSP.cp(seeded.backupDir, tamperedDbBackup, { recursive: true }));
-        const tamperedDbPath = path.join(tamperedDbBackup, "bots.sqlite");
+        const tamperedVerification = yield* BotBackup.verifyBackup(tamperedDbBackup);
+        const tamperedDbPath = tamperedVerification.dbPath;
         const originalDbBytes = yield* attempt(() => NodeFSP.readFile(tamperedDbPath));
         const tampered = new Uint8Array(originalDbBytes);
         tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff;

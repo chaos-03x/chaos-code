@@ -60,6 +60,18 @@ export class BotHomeInvalidPathError extends Schema.TaggedError<BotHomeInvalidPa
   }
 }
 
+export class BotHomeConflictUnresolvedError extends Schema.TaggedError<BotHomeConflictUnresolvedError>()(
+  "BotHomeConflictUnresolvedError",
+  {
+    botId: Schema.String,
+    paths: Schema.Array(Schema.String),
+  },
+) {
+  override get message(): string {
+    return `Bot Home ${this.botId} has unresolved conflicts (${this.paths.join(", ")}); resolve them before exporting a snapshot.`;
+  }
+}
+
 export interface BotHomeSnapshotFile {
   readonly path: string;
   readonly sha256: string;
@@ -223,7 +235,13 @@ export interface BotHomeSnapshotShape {
   >;
   readonly exportSnapshotManifest: (
     botId: string,
-  ) => Effect.Effect<BotHomeSnapshotManifest, SqlError.SqlError>;
+  ) => Effect.Effect<
+    BotHomeSnapshotManifest,
+    | BotHomeConflictUnresolvedError
+    | BotHomeDigestMismatchError
+    | SqlError.SqlError
+    | PlatformError.PlatformError
+  >;
   readonly fetchBlob: (
     sha256: string,
   ) => Effect.Effect<Uint8Array, BotHomeDigestMismatchError | PlatformError.PlatformError>;
@@ -255,6 +273,113 @@ const rowToSnapshotFile = (row: SnapshotFileRow): BotHomeSnapshotFile => ({
   bytes: Number(row.bytes),
   revision: Number(row.revision),
 });
+
+const tableExists = Effect.fn("BotHomeSnapshot.tableExists")(function* (
+  sql: SqlClient.SqlClient,
+  table: string,
+) {
+  const rows = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ${table} LIMIT 1
+  `;
+  return rows.length > 0;
+});
+
+const tableColumns = Effect.fn("BotHomeSnapshot.tableColumns")(function* (
+  sql: SqlClient.SqlClient,
+  table: string,
+) {
+  const rows = yield* sql<{ readonly name: string }>`SELECT name FROM pragma_table_info(${table})`;
+  return new Set(rows.map((row) => row.name));
+});
+
+const readCurrentHomeVersion = Effect.fn("BotHomeSnapshot.readCurrentHomeVersion")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  let version = 0;
+  if (yield* tableExists(sql, "bot_home_snapshot_state")) {
+    const rows = yield* sql<{ readonly version: number }>`
+      SELECT version FROM bot_home_snapshot_state WHERE bot_id = ${botId} LIMIT 1
+    `;
+    version = Math.max(version, Number(rows[0]?.version ?? 0));
+  }
+  if (yield* tableExists(sql, "bots")) {
+    const columns = yield* tableColumns(sql, "bots");
+    if (columns.has("home_version")) {
+      const rows = yield* sql<{ readonly home_version: number | null }>`
+        SELECT home_version FROM bots WHERE bot_id = ${botId} LIMIT 1
+      `;
+      version = Math.max(version, Number(rows[0]?.home_version ?? 0));
+    }
+  }
+  if (yield* tableExists(sql, "bot_home_files")) {
+    const columns = yield* tableColumns(sql, "bot_home_files");
+    if (columns.has("revision")) {
+      const rows = yield* sql<{ readonly max_revision: number | null }>`
+        SELECT MAX(revision) AS max_revision FROM bot_home_files WHERE bot_id = ${botId}
+      `;
+      version = Math.max(version, Number(rows[0]?.max_revision ?? 0));
+    }
+  }
+  return Number.isFinite(version) ? version : 0;
+});
+
+const writeAuthoritativeBotHomeFile = Effect.fn("BotHomeSnapshot.writeAuthoritativeBotHomeFile")(
+  function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+    filePath: string,
+    contentText: string,
+    nowIso: string,
+    revision: number,
+    sha256: string,
+    byteLength: number,
+  ) {
+    const columns = yield* tableColumns(sql, "bot_home_files");
+    const hasRevision = columns.has("revision");
+    const hasSha = columns.has("sha256");
+    const hasBytes = columns.has("bytes");
+    if (hasRevision && hasSha && hasBytes) {
+      yield* sql`
+      INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision, sha256, bytes)
+      VALUES (
+        ${botId},
+        ${filePath},
+        ${contentText},
+        ${nowIso},
+        ${revision},
+        ${sha256},
+        ${byteLength}
+      )
+      ON CONFLICT(bot_id, path) DO UPDATE SET
+        content = excluded.content,
+        updated_at = excluded.updated_at,
+        revision = excluded.revision,
+        sha256 = excluded.sha256,
+        bytes = excluded.bytes
+    `;
+      return;
+    }
+    if (hasRevision) {
+      yield* sql`
+      INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+      VALUES (${botId}, ${filePath}, ${contentText}, ${nowIso}, ${revision})
+      ON CONFLICT(bot_id, path) DO UPDATE SET
+        content = excluded.content,
+        updated_at = excluded.updated_at,
+        revision = excluded.revision
+    `;
+      return;
+    }
+    yield* sql`
+    INSERT INTO bot_home_files (bot_id, path, content, updated_at)
+    VALUES (${botId}, ${filePath}, ${contentText}, ${nowIso})
+    ON CONFLICT(bot_id, path) DO UPDATE SET
+      content = excluded.content,
+      updated_at = excluded.updated_at
+  `;
+  },
+);
 
 const writeBlobAtomic = Effect.fn("BotHomeSnapshot.writeBlobAtomic")(function* (
   fs: FileSystem.FileSystem,
@@ -333,13 +458,7 @@ const runCommitFile = Effect.fn("BotHomeSnapshot.runCommitFile")(function* (
     Effect.gen(function* () {
       yield* options.activeEpochCheck;
       const nowIso = DateTime.formatIso(yield* DateTime.now);
-      const stateRows = yield* sql<SnapshotStateRow>`
-          SELECT bot_id, version, updated_at
-          FROM bot_home_snapshot_state
-          WHERE bot_id = ${botId}
-          LIMIT 1
-        `;
-      const currentVersion = Number(stateRows[0]?.version ?? 0);
+      const currentVersion = yield* readCurrentHomeVersion(sql, botId);
       if (currentVersion !== options.baseVersion) {
         return yield* new BotHomeVersionConflictError({
           botId,
@@ -367,6 +486,19 @@ const runCommitFile = Effect.fn("BotHomeSnapshot.runCommitFile")(function* (
             bytes = excluded.bytes,
             updated_at = excluded.updated_at
         `;
+      if (yield* tableExists(sql, "bot_home_files")) {
+        const contentText = typeof content === "string" ? content : new TextDecoder().decode(bytes);
+        yield* writeAuthoritativeBotHomeFile(
+          sql,
+          botId,
+          filePath,
+          contentText,
+          nowIso,
+          revision,
+          sha256,
+          bytes.byteLength,
+        );
+      }
       return {
         botId,
         path: filePath,
@@ -496,24 +628,85 @@ const runReadFile = Effect.fn("BotHomeSnapshot.runReadFile")(function* (
 
 const runExportSnapshotManifest = Effect.fn("BotHomeSnapshot.runExportSnapshotManifest")(function* (
   sql: SqlClient.SqlClient,
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  blobDir: string,
   botId: string,
 ) {
-  const stateRows = yield* sql<SnapshotStateRow>`
-      SELECT bot_id, version, updated_at
-      FROM bot_home_snapshot_state
-      WHERE bot_id = ${botId}
-      LIMIT 1
-    `;
-  const version = Number(stateRows[0]?.version ?? 0);
-  const fileRows = yield* sql<SnapshotFileRow>`
-      SELECT bot_id, path, revision, sha256, bytes, updated_at
-      FROM bot_home_snapshot_files
-      WHERE bot_id = ${botId}
-      ORDER BY path
-    `;
-  const files = fileRows.map(rowToSnapshotFile);
-  const manifestDigest = computeManifestDigest({ botId, version, files });
-  return { botId, version, files, manifestDigest } satisfies BotHomeSnapshotManifest;
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      if (yield* tableExists(sql, "bot_home_conflicts")) {
+        const conflictRows = yield* sql<{ readonly path: string }>`
+          SELECT path
+          FROM bot_home_conflicts
+          WHERE bot_id = ${botId} AND resolved = 0
+          ORDER BY path ASC
+        `;
+        if (conflictRows.length > 0) {
+          return yield* new BotHomeConflictUnresolvedError({
+            botId,
+            paths: conflictRows.map((row) => row.path),
+          });
+        }
+      }
+      const filesByPath = new Map<string, BotHomeSnapshotFile>();
+      if (yield* tableExists(sql, "bot_home_files")) {
+        const columns = yield* tableColumns(sql, "bot_home_files");
+        const rows = columns.has("revision")
+          ? yield* sql<{
+              readonly path: string;
+              readonly content: string;
+              readonly revision: number;
+            }>`
+              SELECT path, content, revision
+              FROM bot_home_files
+              WHERE bot_id = ${botId}
+              ORDER BY path ASC
+            `
+          : yield* sql<{
+              readonly path: string;
+              readonly content: string;
+              readonly revision: number;
+            }>`
+              SELECT path, content, 0 AS revision
+              FROM bot_home_files
+              WHERE bot_id = ${botId}
+              ORDER BY path ASC
+            `;
+        for (const row of rows) {
+          const content = typeof row.content === "string" ? row.content : String(row.content ?? "");
+          const bytes = new TextEncoder().encode(content);
+          const sha256 = sha256Hex(bytes);
+          yield* writeBlobAtomic(fs, path, blobDir, botId, sha256, bytes);
+          filesByPath.set(row.path, {
+            path: row.path,
+            sha256,
+            bytes: bytes.byteLength,
+            revision: Number(row.revision ?? 0),
+          });
+        }
+      }
+      if (yield* tableExists(sql, "bot_home_snapshot_files")) {
+        const fileRows = yield* sql<SnapshotFileRow>`
+          SELECT bot_id, path, revision, sha256, bytes, updated_at
+          FROM bot_home_snapshot_files
+          WHERE bot_id = ${botId}
+          ORDER BY path ASC
+        `;
+        for (const row of fileRows) {
+          if (filesByPath.has(row.path)) continue;
+          filesByPath.set(row.path, rowToSnapshotFile(row));
+        }
+      }
+      const files = [...filesByPath.values()].toSorted((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+      );
+      const maxFileRevision = files.reduce((max, file) => Math.max(max, file.revision), 0);
+      const version = Math.max(yield* readCurrentHomeVersion(sql, botId), maxFileRevision);
+      const manifestDigest = computeManifestDigest({ botId, version, files });
+      return { botId, version, files, manifestDigest } satisfies BotHomeSnapshotManifest;
+    }),
+  );
 });
 
 const runFetchBlob = Effect.fn("BotHomeSnapshot.runFetchBlob")(function* (
@@ -556,6 +749,15 @@ const collectDirectories: (
   return directories;
 });
 
+const lstatIfExists = (
+  fs: FileSystem.FileSystem,
+  target: string,
+): Effect.Effect<FileSystem.File.Info | null, never> =>
+  fs.lstat(target).pipe(
+    Effect.map((info) => info as FileSystem.File.Info | null),
+    Effect.orElseSucceed(() => null),
+  );
+
 const makeTreeWritableInternal: (
   fs: FileSystem.FileSystem,
   path: Path.Path,
@@ -563,14 +765,16 @@ const makeTreeWritableInternal: (
 ) => Effect.Effect<void, PlatformError.PlatformError> = Effect.fn(
   "BotHomeSnapshot.makeTreeWritableInternal",
 )(function* (fs: FileSystem.FileSystem, path: Path.Path, root: string) {
-  const stat = yield* fs.stat(root);
-  if (stat.type === "Directory") {
+  const info = yield* lstatIfExists(fs, root);
+  if (info === null) return;
+  if (info.type === "SymbolicLink") return;
+  if (info.type === "Directory") {
     yield* fs.chmod(root, 0o755);
     const entries = yield* fs.readDirectory(root);
     for (const entry of entries) {
       yield* makeTreeWritableInternal(fs, path, path.join(root, entry));
     }
-  } else {
+  } else if (info.type === "File") {
     yield* fs.chmod(root, 0o644);
   }
 });
@@ -594,9 +798,99 @@ const removeTreeForce = Effect.fn("BotHomeSnapshot.removeTreeForce")(function* (
   path: Path.Path,
   root: string,
 ) {
-  if (!(yield* fs.exists(root))) return;
+  if ((yield* lstatIfExists(fs, root)) === null) return;
   yield* makeTreeWritableInternal(fs, path, root).pipe(Effect.ignore);
   yield* fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore);
+});
+
+const expectedSnapshotDirectories = (
+  files: ReadonlyArray<BotHomeSnapshotFile>,
+): ReadonlySet<string> => {
+  const directories = new Set<string>();
+  for (const file of files) {
+    const parts = file.path.split("/");
+    for (let index = 1; index < parts.length; index += 1) {
+      directories.add(parts.slice(0, index).join("/"));
+    }
+  }
+  return directories;
+};
+
+const validateSnapshotDir = Effect.fn("BotHomeSnapshot.validateSnapshotDir")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  snapshotDir: string,
+  manifest: BotHomeSnapshotManifest,
+) {
+  const rootInfo = yield* lstatIfExists(fs, snapshotDir);
+  if (rootInfo === null || rootInfo.type !== "Directory" || (rootInfo.mode & 0o222) !== 0) {
+    return false;
+  }
+  const rootReal = yield* fs
+    .realPath(snapshotDir)
+    .pipe(Effect.orElseSucceed((): string | null => null));
+  if (rootReal === null) return false;
+
+  const expectedFiles = new Map(manifest.files.map((entry) => [entry.path, entry] as const));
+  const expectedDirectories = expectedSnapshotDirectories(manifest.files);
+  const actualFiles = new Set<string>();
+  const actualDirectories = new Set<string>();
+  const pending: Array<{ readonly absolute: string; readonly relative: string }> = [
+    { absolute: snapshotDir, relative: "" },
+  ];
+
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (current === undefined) break;
+    const names = yield* fs
+      .readDirectory(current.absolute)
+      .pipe(Effect.orElseSucceed((): Array<string> | null => null));
+    if (names === null) return false;
+    for (const name of names) {
+      const absolute = path.join(current.absolute, name);
+      const relative = current.relative.length === 0 ? name : `${current.relative}/${name}`;
+      const info = yield* lstatIfExists(fs, absolute);
+      if (info === null) return false;
+      if (info.type === "SymbolicLink") return false;
+      if ((info.mode & 0o222) !== 0) return false;
+      const entryReal = yield* fs
+        .realPath(absolute)
+        .pipe(Effect.orElseSucceed((): string | null => null));
+      if (entryReal === null) return false;
+      const relativeToRoot = path.relative(rootReal, entryReal);
+      if (
+        relativeToRoot.length === 0 ||
+        relativeToRoot === ".." ||
+        relativeToRoot.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativeToRoot)
+      ) {
+        return false;
+      }
+      if (info.type === "Directory") {
+        if (!expectedDirectories.has(relative) || actualDirectories.has(relative)) return false;
+        actualDirectories.add(relative);
+        pending.push({ absolute, relative });
+        continue;
+      }
+      if (info.type !== "File") return false;
+      const expected = expectedFiles.get(relative);
+      if (expected === undefined || actualFiles.has(relative)) return false;
+      const bytes = yield* fs
+        .readFile(absolute)
+        .pipe(Effect.orElseSucceed((): Uint8Array | null => null));
+      if (bytes === null) return false;
+      if (bytes.byteLength !== expected.bytes || sha256Hex(bytes) !== expected.sha256) {
+        return false;
+      }
+      actualFiles.add(relative);
+    }
+  }
+
+  return (
+    actualFiles.size === expectedFiles.size &&
+    actualDirectories.size === expectedDirectories.size &&
+    [...expectedFiles.keys()].every((entryPath) => actualFiles.has(entryPath))
+  );
 });
 
 export const materializeReadOnlySnapshot = Effect.fn("BotHomeSnapshot.materializeReadOnlySnapshot")(
@@ -659,39 +953,54 @@ export const materializeReadOnlySnapshot = Effect.fn("BotHomeSnapshot.materializ
 
     yield* fs.makeDirectory(resolvedTarget, { recursive: true, mode: 0o755 });
 
+    const sortedFiles = [...manifest.files].toSorted((left, right) =>
+      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+    );
+    const finalDirExists = (yield* lstatIfExists(fs, finalDir)) !== null;
+    const cachedValid = finalDirExists
+      ? yield* validateSnapshotDir(fs, path, finalDir, manifest)
+      : false;
+
     const attempt = Effect.gen(function* () {
-      yield* fs.makeDirectory(stagingDir, { recursive: true, mode: 0o755 });
-      const sortedFiles = [...manifest.files].toSorted((left, right) =>
-        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
-      );
-      for (const entry of sortedFiles) {
-        const bytes = yield* fetchBlob(entry.sha256);
-        const actualDigest = sha256Hex(bytes);
-        if (bytes.byteLength !== entry.bytes || actualDigest !== entry.sha256) {
+      if (!cachedValid) {
+        if ((yield* lstatIfExists(fs, finalDir)) !== null) {
+          yield* removeTreeForce(fs, path, finalDir);
+        }
+        yield* fs.makeDirectory(stagingDir, { recursive: true, mode: 0o755 });
+        for (const entry of sortedFiles) {
+          const bytes = yield* fetchBlob(entry.sha256);
+          const actualDigest = sha256Hex(bytes);
+          if (bytes.byteLength !== entry.bytes || actualDigest !== entry.sha256) {
+            return yield* new BotHomeDigestMismatchError({
+              botId: manifest.botId,
+              path: entry.path,
+              expected: entry.sha256,
+              actual: actualDigest,
+              reason:
+                bytes.byteLength !== entry.bytes ? "blob_size_mismatch" : "blob_digest_mismatch",
+            });
+          }
+          const relativeParts = entry.path.split("/");
+          const destination = path.join(stagingDir, ...relativeParts);
+          yield* fs.makeDirectory(path.dirname(destination), { recursive: true, mode: 0o755 });
+          yield* fs.writeFile(destination, bytes, { mode: 0o444 });
+          yield* fs.chmod(destination, 0o444);
+        }
+
+        const directories = yield* collectDirectories(fs, path, stagingDir);
+        for (const directory of directories.toSorted((left, right) => right.length - left.length)) {
+          yield* fs.chmod(directory, 0o555);
+        }
+        const stagedValid = yield* validateSnapshotDir(fs, path, stagingDir, manifest);
+        if (!stagedValid) {
           return yield* new BotHomeDigestMismatchError({
             botId: manifest.botId,
-            path: entry.path,
-            expected: entry.sha256,
-            actual: actualDigest,
-            reason:
-              bytes.byteLength !== entry.bytes ? "blob_size_mismatch" : "blob_digest_mismatch",
+            path: "<staging>",
+            expected: manifest.manifestDigest,
+            actual: "invalid_staged_tree",
+            reason: "staged_snapshot_verification_failed",
           });
         }
-        const relativeParts = entry.path.split("/");
-        const destination = path.join(stagingDir, ...relativeParts);
-        yield* fs.makeDirectory(path.dirname(destination), { recursive: true, mode: 0o755 });
-        yield* fs.writeFile(destination, bytes, { mode: 0o444 });
-        yield* fs.chmod(destination, 0o444);
-      }
-
-      const directories = yield* collectDirectories(fs, path, stagingDir);
-      for (const directory of directories.toSorted((left, right) => right.length - left.length)) {
-        yield* fs.chmod(directory, 0o555);
-      }
-
-      if (yield* fs.exists(finalDir)) {
-        yield* removeTreeForce(fs, path, stagingDir);
-      } else {
         yield* fs.rename(stagingDir, finalDir);
       }
 
@@ -757,7 +1066,7 @@ export const layer = (
           runReadFile(sql, fs, path, root, botId, filePath),
         ),
         exportSnapshotManifest: Effect.fn("BotHomeSnapshot.exportSnapshotManifest")(
-          (botId: string) => runExportSnapshotManifest(sql, botId),
+          (botId: string) => runExportSnapshotManifest(sql, fs, path, root, botId),
         ),
         fetchBlob: Effect.fn("BotHomeSnapshot.fetchBlob")((sha256: string) =>
           runFetchBlob(fs, path, root, sha256),

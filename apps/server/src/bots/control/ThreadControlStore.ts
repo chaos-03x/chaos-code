@@ -93,6 +93,12 @@ export type ThreadControlError = typeof ThreadControlError.Type;
 const isThreadControlDomainError = Schema.is(ThreadControlDomainError);
 export const isThreadControlError = Schema.is(ThreadControlError);
 
+export interface BotReleaseResult {
+  readonly releasedThreads: number;
+  readonly revokedGuards: number;
+  readonly cancelledOutboxActions: number;
+}
+
 export interface ThreadControlStateRecord {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -211,6 +217,9 @@ export interface ThreadControlStoreShape {
     readonly messageId: MessageId;
     readonly createdBy: OrchestrationV2Actor;
   }) => Effect.Effect<boolean, ThreadControlError>;
+  readonly releaseAllForBot?: (
+    botId: string,
+  ) => Effect.Effect<BotReleaseResult, ThreadControlError>;
 }
 
 interface ThreadControlRow {
@@ -297,6 +306,224 @@ export const initThreadControlSchema: Effect.Effect<void, SqlError.SqlError, Sql
       yield* sql.unsafe(statement);
     }
   });
+
+const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name = ${table}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const tableHasColumnWithSql = (sql: SqlClient.SqlClient, table: string, column: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table})
+  `.pipe(Effect.map((rows) => rows.some((row) => row.name === column)));
+
+const hasCurrentConversationBindingWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+) {
+  if (!(yield* tableExistsWithSql(sql, "chat_bindings"))) return false;
+  if (!(yield* tableHasColumnWithSql(sql, "chat_bindings", "is_current"))) return false;
+  const rows = yield* sql<{ readonly chat_id: string }>`
+    SELECT chat_id
+    FROM chat_bindings
+    WHERE environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND is_current = 1
+    LIMIT 1
+  `;
+  return rows[0] !== undefined;
+});
+
+const revokeThreadSessionBindingsWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  nowIso: string,
+) {
+  if (!(yield* tableExistsWithSql(sql, "bot_session_bindings"))) return;
+  if (!(yield* tableHasColumnWithSql(sql, "bot_session_bindings", "status"))) return;
+  const hasRevokedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "revoked_at");
+  const hasUpdatedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "updated_at");
+  if (hasRevokedAt && hasUpdatedAt) {
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET status = 'revoked', revoked_at = ${nowIso}, updated_at = ${nowIso}
+      WHERE environment_id = ${environmentId}
+        AND thread_id = ${threadId}
+        AND status = 'active'
+    `;
+  } else {
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET status = 'revoked'
+      WHERE environment_id = ${environmentId}
+        AND thread_id = ${threadId}
+        AND status = 'active'
+    `;
+  }
+});
+
+const cancelThreadOutboxActionsWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly botId: string | null;
+    readonly bindingId: string | null;
+    readonly nowIso: string;
+    readonly reason: string;
+  },
+) {
+  if (!(yield* tableExistsWithSql(sql, "bot_outbox_actions"))) return;
+  const hasBindingId = yield* tableHasColumnWithSql(sql, "bot_outbox_actions", "binding_id");
+  const hasLastError = yield* tableHasColumnWithSql(sql, "bot_outbox_actions", "last_error");
+  const hasUpdatedAt = yield* tableHasColumnWithSql(sql, "bot_outbox_actions", "updated_at");
+  if (hasBindingId && input.bindingId !== null) {
+    if (hasLastError && hasUpdatedAt) {
+      yield* sql`
+        UPDATE bot_outbox_actions
+        SET
+          status = 'cancelled',
+          last_error = ${input.reason},
+          updated_at = ${input.nowIso}
+        WHERE status IN ('pending', 'claimed')
+          AND (
+            (target_environment_id = ${input.environmentId} AND target_thread_id = ${input.threadId})
+            OR binding_id = ${input.bindingId}
+            OR (
+              bot_id = ${input.botId ?? ""}
+              AND target_environment_id = ${input.environmentId}
+              AND target_thread_id = ${input.threadId}
+            )
+          )
+      `;
+    } else {
+      yield* sql`
+        UPDATE bot_outbox_actions
+        SET status = 'cancelled'
+        WHERE status IN ('pending', 'claimed')
+          AND (
+            (target_environment_id = ${input.environmentId} AND target_thread_id = ${input.threadId})
+            OR binding_id = ${input.bindingId}
+          )
+      `;
+    }
+    return;
+  }
+  if (hasLastError && hasUpdatedAt) {
+    yield* sql`
+      UPDATE bot_outbox_actions
+      SET
+        status = 'cancelled',
+        last_error = ${input.reason},
+        updated_at = ${input.nowIso}
+      WHERE status IN ('pending', 'claimed')
+        AND target_environment_id = ${input.environmentId}
+        AND target_thread_id = ${input.threadId}
+    `;
+  } else {
+    yield* sql`
+      UPDATE bot_outbox_actions
+      SET status = 'cancelled'
+      WHERE status IN ('pending', 'claimed')
+        AND target_environment_id = ${input.environmentId}
+        AND target_thread_id = ${input.threadId}
+    `;
+  }
+});
+
+/**
+ * Releases every thread a bot controls back to its user and revokes all of the bot's local
+ * execution credentials. Safe to call inside a caller-owned transaction.
+ */
+export const releaseAllForBotWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  let releasedThreads = 0;
+  let revokedGuards = 0;
+  let cancelledOutboxActions = 0;
+  if (yield* tableExistsWithSql(sql, "bot_thread_control")) {
+    const released = yield* sql<{ readonly thread_id: string }>`
+      UPDATE bot_thread_control
+      SET
+        state = 'user_owned',
+        bot_id = NULL,
+        binding_id = NULL,
+        control_version = control_version + 1,
+        updated_at = ${nowIso}
+      WHERE bot_id = ${botId}
+      RETURNING thread_id
+    `;
+    releasedThreads = released.length;
+  }
+  if (yield* tableExistsWithSql(sql, "bot_queued_command_guards")) {
+    const guards = yield* sql<{ readonly command_id: string }>`
+      UPDATE bot_queued_command_guards
+      SET status = 'quarantined'
+      WHERE bot_id = ${botId}
+        AND status = 'active'
+      RETURNING command_id
+    `;
+    revokedGuards = guards.length;
+  }
+  if (yield* tableExistsWithSql(sql, "bot_session_bindings")) {
+    if (yield* tableHasColumnWithSql(sql, "bot_session_bindings", "status")) {
+      const hasRevokedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "revoked_at");
+      const hasUpdatedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "updated_at");
+      if (hasRevokedAt && hasUpdatedAt) {
+        yield* sql`
+          UPDATE bot_session_bindings
+          SET status = 'revoked', revoked_at = ${nowIso}, updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+            AND status = 'active'
+        `;
+      } else {
+        yield* sql`
+          UPDATE bot_session_bindings
+          SET status = 'revoked'
+          WHERE bot_id = ${botId}
+            AND status = 'active'
+        `;
+      }
+    }
+  }
+  if (yield* tableExistsWithSql(sql, "bot_outbox_actions")) {
+    const hasLastError = yield* tableHasColumnWithSql(sql, "bot_outbox_actions", "last_error");
+    const hasUpdatedAt = yield* tableHasColumnWithSql(sql, "bot_outbox_actions", "updated_at");
+    if (hasLastError && hasUpdatedAt) {
+      const actions = yield* sql<{ readonly action_id: string }>`
+        UPDATE bot_outbox_actions
+        SET
+          status = 'cancelled',
+          last_error = 'Cancelled because the bot was deleted or released',
+          updated_at = ${nowIso}
+        WHERE bot_id = ${botId}
+          AND status IN ('pending', 'claimed')
+        RETURNING action_id
+      `;
+      cancelledOutboxActions = actions.length;
+    } else {
+      const actions = yield* sql<{ readonly action_id: string }>`
+        UPDATE bot_outbox_actions
+        SET status = 'cancelled'
+        WHERE bot_id = ${botId}
+          AND status IN ('pending', 'claimed')
+        RETURNING action_id
+      `;
+      cancelledOutboxActions = actions.length;
+    }
+  }
+  return {
+    releasedThreads,
+    revokedGuards,
+    cancelledOutboxActions,
+  } satisfies BotReleaseResult;
+});
 
 const asState = (value: string): ThreadControlState => {
   if ((THREAD_CONTROL_STATES as ReadonlyArray<string>).includes(value)) {
@@ -453,6 +680,11 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const current = yield* loadControl(sql, environmentId, threadId);
+        // A Bot conversation thread (home/side) is never a worker control record; user messages
+        // in the bot chat must pass through without taking over the thread.
+        if (yield* hasCurrentConversationBindingWithSql(sql, environmentId, threadId)) {
+          return current;
+        }
         if (current.state !== "bot_managed") return current;
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const updated = yield* sql<ThreadControlRow>`
@@ -484,6 +716,15 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
             AND thread_id = ${threadId}
             AND status = 'active'
         `;
+        yield* revokeThreadSessionBindingsWithSql(sql, environmentId, threadId, nowIso);
+        yield* cancelThreadOutboxActionsWithSql(sql, {
+          environmentId,
+          threadId,
+          botId: current.botId,
+          bindingId: current.bindingId,
+          nowIso,
+          reason: "Cancelled due to user takeover",
+        });
         return rowToControl(row);
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
@@ -648,6 +889,15 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
                 AND status = 'active'
             `;
           }
+          yield* revokeThreadSessionBindingsWithSql(sql, environmentId, threadId, nowIso);
+          yield* cancelThreadOutboxActionsWithSql(sql, {
+            environmentId,
+            threadId,
+            botId: current.botId,
+            bindingId: current.bindingId,
+            nowIso,
+            reason: "Cancelled due to bot transfer",
+          });
         }
         return rowToControl(row);
       }),
@@ -717,6 +967,15 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
               AND status = 'active'
           `;
         }
+        yield* revokeThreadSessionBindingsWithSql(sql, environmentId, threadId, nowIso);
+        yield* cancelThreadOutboxActionsWithSql(sql, {
+          environmentId,
+          threadId,
+          botId: current.botId,
+          bindingId: current.bindingId,
+          nowIso,
+          reason: "Cancelled because the thread was released to the user",
+        });
         return rowToControl(row);
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
@@ -982,6 +1241,12 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
         ),
       );
 
+  const releaseAllForBot: NonNullable<ThreadControlStoreShape["releaseAllForBot"]> = (botId) =>
+    runTransaction(
+      "releaseAllForBot",
+      Effect.flatMap(SqlClient.SqlClient, (sql) => releaseAllForBotWithSql(sql, botId)),
+    ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
+
   return ThreadControlStore.of({
     getState,
     bindToBot,
@@ -996,6 +1261,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
     cancelQueuedCommandGuard,
     markQueuedCommandDispatched,
     canStartQueuedRun,
+    releaseAllForBot,
   });
 };
 

@@ -98,6 +98,41 @@ const BOT_MCP_COLUMNS: ReadonlyArray<{
     definition: "INTEGER NOT NULL DEFAULT 1",
   },
   {
+    table: "bot_session_bindings",
+    column: "binding_id",
+    definition: "TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "bot_epoch",
+    definition: "INTEGER NOT NULL DEFAULT 1",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "role_kind",
+    definition: "TEXT NOT NULL DEFAULT 'conversation'",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "control_version",
+    definition: "INTEGER NOT NULL DEFAULT 0",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "status",
+    definition: "TEXT NOT NULL DEFAULT 'needs_rebuild'",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "revoked_at",
+    definition: "TEXT",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "updated_at",
+    definition: "TEXT",
+  },
+  {
     table: "bot_home_files",
     column: "revision",
     definition: "INTEGER NOT NULL DEFAULT 0",
@@ -143,11 +178,6 @@ export const ensureBotMcpSchema = Effect.gen(function* () {
     yield* sql.unsafe(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
   yield* sql`
-    UPDATE bot_session_bindings
-    SET provider_session_id = session_id
-    WHERE provider_session_id = '' AND session_id <> ''
-  `;
-  yield* sql`
     CREATE INDEX IF NOT EXISTS bot_session_bindings_identity_idx
     ON bot_session_bindings (environment_id, thread_id)
   `;
@@ -160,12 +190,15 @@ export const ensureBotMcpSchema = Effect.gen(function* () {
 
 interface BindingRow {
   readonly bot_id: string;
-  readonly active_epoch: number;
+  readonly binding_id: string;
   readonly environment_id: string;
   readonly thread_id: string;
   readonly provider_instance_id: string;
   readonly provider_session_id: string;
   readonly epoch: number;
+  readonly role_kind: string;
+  readonly control_version: number;
+  readonly status: string;
 }
 
 const bindingFailure = (message: string) =>
@@ -173,102 +206,6 @@ const bindingFailure = (message: string) =>
 
 const invalidRequest = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
-
-export interface UpsertBotSessionBindingInput {
-  readonly botId: string;
-  readonly environmentId: string;
-  readonly threadId: string;
-  readonly providerInstanceId?: string | undefined;
-  readonly providerSessionId?: string | undefined;
-  readonly epoch?: number | undefined;
-}
-
-const readBotActiveEpochWithSql = Effect.fn("BotMcpService.readBotActiveEpochWithSql")(function* (
-  sql: SqlClient.SqlClient,
-  botId: string,
-) {
-  const rows = yield* sql<{ readonly active_epoch: number }>`
-      SELECT active_epoch
-      FROM bots
-      WHERE bot_id = ${botId}
-      LIMIT 1
-    `;
-  return Number(rows[0]?.active_epoch ?? 1);
-});
-
-/**
- * Writes a session binding for a thread the bot owns. A binding that already pinned provider
- * credentials is kept as-is: pinning is one-way for a session, and a fresh session must not
- * overwrite it.
- */
-export const upsertBotSessionBindingWithSql = Effect.fn(
-  "BotMcpService.upsertBotSessionBindingWithSql",
-)(function* (sql: SqlClient.SqlClient, input: UpsertBotSessionBindingInput) {
-  const providerInstanceId = input.providerInstanceId ?? "";
-  const providerSessionId = input.providerSessionId ?? "";
-  const existingRows = yield* sql<BindingRow>`
-    SELECT
-      b.bot_id,
-      b.active_epoch,
-      s.environment_id,
-      s.thread_id,
-      s.provider_instance_id,
-      s.provider_session_id,
-      s.epoch
-    FROM bot_session_bindings s
-    JOIN bots b ON b.bot_id = s.bot_id
-    WHERE s.bot_id = ${input.botId}
-      AND s.environment_id = ${input.environmentId}
-      AND s.thread_id = ${input.threadId}
-    ORDER BY s.created_at ASC
-    LIMIT 1
-  `;
-  const existing = existingRows[0];
-  const epoch = input.epoch ?? (yield* readBotActiveEpochWithSql(sql, input.botId));
-  const sessionId =
-    providerSessionId !== ""
-      ? providerSessionId
-      : `${input.environmentId}:${input.threadId}:pending`;
-  if (existing !== undefined) {
-    if (existing.provider_instance_id !== "" || existing.provider_session_id !== "") return;
-    yield* sql`
-      UPDATE bot_session_bindings
-      SET
-        provider_instance_id = ${providerInstanceId},
-        provider_session_id = ${providerSessionId},
-        session_id = ${sessionId},
-        epoch = ${epoch}
-      WHERE bot_id = ${input.botId}
-        AND environment_id = ${input.environmentId}
-        AND thread_id = ${input.threadId}
-        AND provider_instance_id = ''
-        AND provider_session_id = ''
-    `;
-    return;
-  }
-  const nowIso = DateTime.formatIso(yield* DateTime.now);
-  yield* sql`
-    INSERT INTO bot_session_bindings (
-      bot_id,
-      session_id,
-      created_at,
-      environment_id,
-      thread_id,
-      provider_instance_id,
-      provider_session_id,
-      epoch
-    ) VALUES (
-      ${input.botId},
-      ${sessionId},
-      ${nowIso},
-      ${input.environmentId},
-      ${input.threadId},
-      ${providerInstanceId},
-      ${providerSessionId},
-      ${epoch}
-    )
-  `;
-});
 
 const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
   sql<{ readonly name: string }>`
@@ -282,77 +219,452 @@ const tableHasColumnWithSql = (sql: SqlClient.SqlClient, table: string, column: 
     SELECT name FROM pragma_table_info(${table})
   `.pipe(Effect.map((rows) => rows.some((row) => row.name === column)));
 
-const botOwnsThreadWithSql = Effect.fn("BotMcpService.botOwnsThreadWithSql")(function* (
+const isPlaceholderProviderSessionId = (value: string): boolean => {
+  const trimmed = value.trim();
+  return (
+    trimmed.length === 0 ||
+    trimmed === "pending" ||
+    trimmed.startsWith("pending:") ||
+    trimmed.endsWith(":pending")
+  );
+};
+
+export class BotSessionBindingValidationError extends Schema.TaggedError<BotSessionBindingValidationError>()(
+  "BotSessionBindingValidationError",
+  {
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export interface UpsertBotSessionBindingInput {
+  readonly botId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly providerInstanceId?: string | undefined;
+  readonly providerSessionId?: string | undefined;
+  readonly epoch?: number | undefined;
+}
+
+export interface IssueBotSessionBindingInput {
+  readonly botId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly providerInstanceId: string;
+  readonly providerSessionId: string;
+  readonly bindingId: string;
+  readonly botEpoch: number;
+  readonly roleKind: "conversation" | "work";
+  readonly controlVersion?: number | null | undefined;
+}
+
+export interface RevokeBotSessionBindingsForThreadInput {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly revokedAt: string;
+}
+
+export interface RevokeBotSessionBindingsForBotInput {
+  readonly botId: string;
+  readonly revokedAt: string;
+}
+
+const readBotActiveEpochWithSql = Effect.fn("BotMcpService.readBotActiveEpochWithSql")(function* (
   sql: SqlClient.SqlClient,
-  environmentId: string,
-  threadId: string,
   botId: string,
 ) {
-  if (yield* tableExistsWithSql(sql, "bot_thread_control")) {
-    const rows = yield* sql<{ readonly bot_id: string }>`
-      SELECT bot_id
-      FROM bot_thread_control
-      WHERE environment_id = ${environmentId}
-        AND thread_id = ${threadId}
-        AND state = 'bot_managed'
-        AND bot_id = ${botId}
+  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+    const coordinatorRows = yield* sql<{ readonly active_epoch: number }>`
+      SELECT active_epoch
+      FROM bot_coordinator_state
+      WHERE bot_id = ${botId}
       LIMIT 1
     `;
-    if (rows[0] !== undefined) return true;
+    if (coordinatorRows[0] !== undefined) return Number(coordinatorRows[0].active_epoch);
   }
-  if (
-    (yield* tableExistsWithSql(sql, "chats")) &&
-    (yield* tableHasColumnWithSql(sql, "chats", "thread_id"))
-  ) {
-    const rows = yield* sql<{ readonly bot_id: string }>`
-      SELECT bot_id
-      FROM chats
-      WHERE thread_id = ${threadId}
-        AND bot_id = ${botId}
-        AND status = 'open'
-      LIMIT 1
-    `;
-    if (rows[0] !== undefined) return true;
-  }
-  return false;
+  const rows = yield* sql<{ readonly active_epoch: number }>`
+    SELECT active_epoch
+    FROM bots
+    WHERE bot_id = ${botId}
+    LIMIT 1
+  `;
+  return Number(rows[0]?.active_epoch ?? 1);
 });
 
-const discoverThreadOwnersWithSql = Effect.fn("BotMcpService.discoverThreadOwnersWithSql")(
-  function* (sql: SqlClient.SqlClient, environmentId: string, threadId: string) {
-    const owners = new Set<string>();
-    if (yield* tableExistsWithSql(sql, "bot_thread_control")) {
-      const rows = yield* sql<{ readonly bot_id: string | null }>`
-        SELECT DISTINCT bot_id
-        FROM bot_thread_control
-        WHERE environment_id = ${environmentId}
-          AND thread_id = ${threadId}
-          AND state = 'bot_managed'
+export const issueBotSessionBindingWithSql = Effect.fn(
+  "BotMcpService.issueBotSessionBindingWithSql",
+)(function* (sql: SqlClient.SqlClient, input: IssueBotSessionBindingInput) {
+  const botId = input.botId.trim();
+  const environmentId = input.environmentId.trim();
+  const threadId = input.threadId.trim();
+  const providerInstanceId = input.providerInstanceId.trim();
+  const providerSessionId = input.providerSessionId.trim();
+  const bindingId = input.bindingId.trim();
+  const controlVersion = input.controlVersion ?? 0;
+  if (botId.length === 0 || environmentId.length === 0 || threadId.length === 0) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "botId, environmentId and threadId must not be empty.",
+    });
+  }
+  if (providerInstanceId.length === 0) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "providerInstanceId must not be empty.",
+    });
+  }
+  if (isPlaceholderProviderSessionId(providerSessionId)) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "providerSessionId must be a real provider session, not a pending placeholder.",
+    });
+  }
+  if (bindingId.length === 0 || bindingId === "pending") {
+    return yield* new BotSessionBindingValidationError({
+      reason: "bindingId must be an explicit non-pending identifier.",
+    });
+  }
+  if (!Number.isInteger(input.botEpoch) || input.botEpoch < 1) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "botEpoch must be a positive integer.",
+    });
+  }
+  if (!Number.isInteger(controlVersion) || controlVersion < 0) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "controlVersion must be a non-negative integer.",
+    });
+  }
+  if (!(yield* tableHasColumnWithSql(sql, "bot_session_bindings", "status"))) {
+    return yield* new BotSessionBindingValidationError({
+      reason: "The bot MCP binding schema is not initialized.",
+    });
+  }
+  const existingRows = yield* sql<{
+    readonly bot_id: string;
+    readonly session_id: string;
+    readonly environment_id: string;
+    readonly thread_id: string;
+    readonly provider_instance_id: string;
+    readonly provider_session_id: string;
+    readonly binding_id: string;
+    readonly status: string;
+    readonly bot_epoch: number;
+    readonly role_kind: string;
+    readonly control_version: number;
+  }>`
+    SELECT
+      bot_id,
+      session_id,
+      environment_id,
+      thread_id,
+      provider_instance_id,
+      provider_session_id,
+      binding_id,
+      status,
+      bot_epoch,
+      role_kind,
+      control_version
+    FROM bot_session_bindings
+    WHERE bot_id = ${botId}
+      AND session_id = ${providerSessionId}
+    LIMIT 1
+  `;
+  const existing = existingRows[0];
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  if (existing !== undefined) {
+    const sameActiveBinding =
+      existing.status === "active" &&
+      existing.environment_id === environmentId &&
+      existing.thread_id === threadId &&
+      existing.provider_instance_id === providerInstanceId &&
+      existing.provider_session_id === providerSessionId &&
+      existing.binding_id === bindingId &&
+      Number(existing.bot_epoch) === input.botEpoch &&
+      existing.role_kind === input.roleKind &&
+      Number(existing.control_version) === controlVersion;
+    if (sameActiveBinding) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET updated_at = ${nowIso}, revoked_at = NULL
+        WHERE bot_id = ${botId} AND session_id = ${providerSessionId}
       `;
-      for (const row of rows) {
-        if (row.bot_id !== null && row.bot_id !== "") owners.add(row.bot_id);
-      }
+      return;
     }
-    if (
-      (yield* tableExistsWithSql(sql, "chats")) &&
-      (yield* tableHasColumnWithSql(sql, "chats", "thread_id"))
-    ) {
-      const rows = yield* sql<{ readonly bot_id: string | null }>`
-        SELECT DISTINCT bot_id
-        FROM chats
-        WHERE thread_id = ${threadId}
-          AND status = 'open'
+    return yield* new BotSessionBindingValidationError({
+      reason:
+        existing.status === "revoked"
+          ? `Provider session ${providerSessionId} belonged to a revoked binding and cannot be reused; rebuild the provider session.`
+          : `Provider session ${providerSessionId} already belongs to another bot binding.`,
+    });
+  }
+  yield* sql`
+    UPDATE bot_session_bindings
+    SET status = 'revoked', revoked_at = ${nowIso}, updated_at = ${nowIso}
+    WHERE bot_id = ${botId}
+      AND environment_id = ${environmentId}
+      AND thread_id = ${threadId}
+      AND status = 'active'
+  `;
+  yield* sql`
+    INSERT INTO bot_session_bindings (
+      bot_id,
+      session_id,
+      created_at,
+      environment_id,
+      thread_id,
+      provider_instance_id,
+      provider_session_id,
+      epoch,
+      binding_id,
+      bot_epoch,
+      role_kind,
+      control_version,
+      status,
+      revoked_at,
+      updated_at
+    ) VALUES (
+      ${botId},
+      ${providerSessionId},
+      ${nowIso},
+      ${environmentId},
+      ${threadId},
+      ${providerInstanceId},
+      ${providerSessionId},
+      ${input.botEpoch},
+      ${bindingId},
+      ${input.botEpoch},
+      ${input.roleKind},
+      ${controlVersion},
+      'active',
+      NULL,
+      ${nowIso}
+    )
+  `;
+});
+
+const revokeBindingsWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  revokedAt: string,
+  filter:
+    | { readonly botId: string }
+    | { readonly environmentId: string; readonly threadId: string },
+) {
+  if (!(yield* tableExistsWithSql(sql, "bot_session_bindings"))) return;
+  if (!(yield* tableHasColumnWithSql(sql, "bot_session_bindings", "status"))) return;
+  const hasRevokedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "revoked_at");
+  const hasUpdatedAt = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "updated_at");
+  if ("botId" in filter) {
+    if (hasRevokedAt && hasUpdatedAt) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET status = 'revoked', revoked_at = ${revokedAt}, updated_at = ${revokedAt}
+        WHERE bot_id = ${filter.botId} AND status = 'active'
       `;
-      for (const row of rows) {
-        if (row.bot_id !== null && row.bot_id !== "") owners.add(row.bot_id);
-      }
+    } else {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET status = 'revoked'
+        WHERE bot_id = ${filter.botId} AND status = 'active'
+      `;
     }
-    return [...owners];
-  },
-);
+    return;
+  }
+  if (hasRevokedAt && hasUpdatedAt) {
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET status = 'revoked', revoked_at = ${revokedAt}, updated_at = ${revokedAt}
+      WHERE environment_id = ${filter.environmentId}
+        AND thread_id = ${filter.threadId}
+        AND status = 'active'
+    `;
+  } else {
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET status = 'revoked'
+      WHERE environment_id = ${filter.environmentId}
+        AND thread_id = ${filter.threadId}
+        AND status = 'active'
+    `;
+  }
+});
+
+export const revokeBotSessionBindingsForThreadWithSql = Effect.fn(
+  "BotMcpService.revokeBotSessionBindingsForThreadWithSql",
+)(function* (sql: SqlClient.SqlClient, input: RevokeBotSessionBindingsForThreadInput) {
+  yield* revokeBindingsWithSql(sql, input.revokedAt, {
+    environmentId: input.environmentId,
+    threadId: input.threadId,
+  });
+});
+
+export const revokeBotSessionBindingsForBotWithSql = Effect.fn(
+  "BotMcpService.revokeBotSessionBindingsForBotWithSql",
+)(function* (sql: SqlClient.SqlClient, input: RevokeBotSessionBindingsForBotInput) {
+  yield* revokeBindingsWithSql(sql, input.revokedAt, { botId: input.botId });
+});
+
+/**
+ * Legacy handoff placeholder writer. Pending rows never carry a trusted runtime identity:
+ * they are recorded as `needs_rebuild` and only an explicit issue with real provider identity
+ * can create an active credential. Active bindings are kept as-is.
+ */
+export const upsertBotSessionBindingWithSql = Effect.fn(
+  "BotMcpService.upsertBotSessionBindingWithSql",
+)(function* (sql: SqlClient.SqlClient, input: UpsertBotSessionBindingInput) {
+  const providerInstanceId = input.providerInstanceId ?? "";
+  const rawProviderSessionId = input.providerSessionId ?? "";
+  const providerSessionId = isPlaceholderProviderSessionId(rawProviderSessionId)
+    ? ""
+    : rawProviderSessionId;
+  const existingRows = yield* sql<{
+    readonly session_id: string;
+    readonly provider_instance_id: string;
+    readonly provider_session_id: string;
+    readonly status: string;
+  }>`
+    SELECT
+      s.session_id,
+      s.provider_instance_id,
+      s.provider_session_id,
+      s.status
+    FROM bot_session_bindings s
+    JOIN bots b ON b.bot_id = s.bot_id
+    WHERE s.bot_id = ${input.botId}
+      AND s.environment_id = ${input.environmentId}
+      AND s.thread_id = ${input.threadId}
+    ORDER BY s.created_at ASC
+    LIMIT 1
+  `;
+  const existing = existingRows[0];
+  if (existing !== undefined) {
+    if (existing.status === "active" || existing.status === "revoked") return;
+    if (existing.provider_instance_id !== "" || existing.provider_session_id !== "") return;
+    const sessionId = providerSessionId !== "" ? providerSessionId : existing.session_id;
+    const epoch = input.epoch ?? (yield* readBotActiveEpochWithSql(sql, input.botId));
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET
+        provider_instance_id = ${providerInstanceId},
+        provider_session_id = ${providerSessionId},
+        session_id = ${sessionId},
+        epoch = ${epoch},
+        bot_epoch = ${epoch},
+        status = 'needs_rebuild',
+        updated_at = ${nowIso}
+      WHERE bot_id = ${input.botId}
+        AND environment_id = ${input.environmentId}
+        AND thread_id = ${input.threadId}
+        AND session_id = ${existing.session_id}
+        AND status NOT IN ('active', 'revoked')
+    `;
+    return;
+  }
+  const epoch = input.epoch ?? (yield* readBotActiveEpochWithSql(sql, input.botId));
+  const sessionId =
+    providerSessionId !== ""
+      ? providerSessionId
+      : `${input.environmentId}:${input.threadId}:pending`;
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    INSERT INTO bot_session_bindings (
+      bot_id,
+      session_id,
+      created_at,
+      environment_id,
+      thread_id,
+      provider_instance_id,
+      provider_session_id,
+      epoch,
+      binding_id,
+      bot_epoch,
+      role_kind,
+      control_version,
+      status,
+      revoked_at,
+      updated_at
+    ) VALUES (
+      ${input.botId},
+      ${sessionId},
+      ${nowIso},
+      ${input.environmentId},
+      ${input.threadId},
+      ${providerInstanceId},
+      ${providerSessionId},
+      ${epoch},
+      '',
+      ${epoch},
+      'work',
+      0,
+      'needs_rebuild',
+      NULL,
+      ${nowIso}
+    )
+  `;
+});
+
+interface ThreadControlCheckRow {
+  readonly state: string;
+  readonly bot_id: string | null;
+  readonly binding_id: string | null;
+  readonly control_version: number;
+}
+
+const assertAuthoritativeEpochWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  mode: "read" | "write",
+) {
+  let activeEpoch: number | undefined;
+  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+    const rows = yield* sql<{ readonly active_epoch: number; readonly status: string }>`
+      SELECT active_epoch, status
+      FROM bot_coordinator_state
+      WHERE bot_id = ${botId}
+      LIMIT 1
+    `;
+    const coordinator = rows[0];
+    if (coordinator !== undefined) {
+      if (mode === "write" && coordinator.status !== "active") {
+        return yield* bindingFailure(
+          `Bot coordinator is ${coordinator.status}; refusing bot writes until it is active.`,
+        );
+      }
+      activeEpoch = Number(coordinator.active_epoch);
+    }
+  }
+  if (activeEpoch === undefined) {
+    const rows = yield* sql<{ readonly active_epoch: number }>`
+      SELECT active_epoch
+      FROM bots
+      WHERE bot_id = ${botId}
+      LIMIT 1
+    `;
+    if (rows[0] === undefined) {
+      return yield* bindingFailure("The bot bound to this session no longer exists.");
+    }
+    activeEpoch = Number(rows[0].active_epoch ?? 1);
+  }
+  if (mode === "write" && (yield* tableHasColumnWithSql(sql, "bots", "status"))) {
+    const rows = yield* sql<{ readonly status: string }>`
+      SELECT status
+      FROM bots
+      WHERE bot_id = ${botId}
+      LIMIT 1
+    `;
+    if (rows[0] !== undefined && rows[0].status !== "active") {
+      return yield* bindingFailure(
+        `Bot ${botId} is ${rows[0].status}; refusing bot writes for a non-active bot.`,
+      );
+    }
+  }
+  return activeEpoch;
+});
 
 const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(function* (
   sql: SqlClient.SqlClient,
   scope: McpInvocationContext.McpInvocationScope,
+  mode: "read" | "write",
 ) {
   const thread = scope.thread;
   if (thread === undefined) {
@@ -362,153 +674,111 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
         "Bot tools act as a bound T3 thread session, so they need an agent running inside a bound thread.",
     });
   }
+  if (
+    isPlaceholderProviderSessionId(thread.providerSessionId) ||
+    thread.providerInstanceId.trim().length === 0
+  ) {
+    return yield* bindingFailure(
+      "This session has no real provider identity, so it cannot act as a bot.",
+    );
+  }
   const rows = yield* sql<BindingRow>`
     SELECT
-      b.bot_id,
-      b.active_epoch,
+      s.bot_id,
+      s.binding_id,
       s.environment_id,
       s.thread_id,
       s.provider_instance_id,
       s.provider_session_id,
-      s.epoch
+      s.bot_epoch AS epoch,
+      s.role_kind,
+      s.control_version,
+      s.status
     FROM bot_session_bindings s
     JOIN bots b ON b.bot_id = s.bot_id
     WHERE s.environment_id = ${scope.environmentId}
       AND s.thread_id = ${thread.threadId}
+      AND s.provider_instance_id = ${thread.providerInstanceId}
+      AND s.provider_session_id = ${thread.providerSessionId}
+      AND s.status = 'active'
     LIMIT 2
   `;
-  const row = rows[0];
-  if (row === undefined) {
-    const owners = yield* discoverThreadOwnersWithSql(sql, scope.environmentId, thread.threadId);
-    if (owners.length === 0) {
-      return yield* bindingFailure(
-        "This thread is not bound to a bot. Bot tools are only available to sessions bound to a bot.",
-      );
-    }
-    if (owners.length > 1) {
-      return yield* bindingFailure(
-        "Multiple bots own this thread; refuse to guess which bot owns this session.",
-      );
-    }
-    const botId = owners[0]!;
-    const botRows = yield* sql<{ readonly active_epoch: number }>`
-      SELECT active_epoch
-      FROM bots
-      WHERE bot_id = ${botId}
-      LIMIT 1
-    `;
-    const bot = botRows[0];
-    if (bot === undefined) {
-      return yield* bindingFailure(
-        "This thread is not bound to a bot. Bot tools are only available to sessions bound to a bot.",
-      );
-    }
-    const activeEpoch = Number(bot.active_epoch);
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    yield* sql`
-      INSERT INTO bot_session_bindings (
-        bot_id,
-        session_id,
-        created_at,
-        environment_id,
-        thread_id,
-        provider_instance_id,
-        provider_session_id,
-        epoch
-      ) VALUES (
-        ${botId},
-        ${thread.providerSessionId},
-        ${nowIso},
-        ${scope.environmentId},
-        ${thread.threadId},
-        ${thread.providerInstanceId},
-        ${thread.providerSessionId},
-        ${activeEpoch}
-      )
-    `;
-    return {
-      botId,
-      environmentId: scope.environmentId,
-      threadId: thread.threadId,
-      providerInstanceId: thread.providerInstanceId,
-      providerSessionId: thread.providerSessionId,
-      epoch: activeEpoch,
-    };
+  if (rows.length === 0) {
+    return yield* bindingFailure(
+      "No active bot session binding matches this thread and provider session. Bot tools require an explicitly issued runtime binding.",
+    );
   }
   if (rows.length > 1) {
     return yield* bindingFailure(
-      "Multiple bot bindings match this thread; refuse to guess which bot owns this session.",
+      "Multiple bot bindings match this thread and provider session; refuse to guess which bot owns this session.",
     );
   }
-  if (row.epoch !== row.active_epoch) {
+  const row = rows[0]!;
+  if (
+    isPlaceholderProviderSessionId(row.provider_session_id) ||
+    row.binding_id.trim().length === 0 ||
+    row.binding_id.trim() === "pending"
+  ) {
     return yield* bindingFailure(
-      `This bot session binding is from epoch ${row.epoch}, but bot ${row.bot_id} is now at epoch ${row.active_epoch}. Rebind a fresh session before using bot tools.`,
+      "This bot session binding has no usable binding identity; rebuild the session binding before using bot tools.",
     );
   }
-  const pinned = row.provider_instance_id !== "" || row.provider_session_id !== "";
-  if (pinned) {
-    if (
-      row.provider_instance_id !== thread.providerInstanceId ||
-      row.provider_session_id !== thread.providerSessionId
-    ) {
-      return yield* bindingFailure(
-        "This session's provider instance or provider session does not match the bot binding.",
-      );
+  if (row.role_kind !== "conversation" && row.role_kind !== "work") {
+    return yield* bindingFailure("This bot session binding has an unknown thread role.");
+  }
+  const activeEpoch = yield* assertAuthoritativeEpochWithSql(sql, row.bot_id, mode);
+  if (Number(row.epoch) !== activeEpoch) {
+    return yield* bindingFailure(
+      `This bot session binding is from epoch ${row.epoch}, but bot ${row.bot_id} is now at epoch ${activeEpoch}. Rebind a fresh session before using bot tools.`,
+    );
+  }
+  const controlTableExists = yield* tableExistsWithSql(sql, "bot_thread_control");
+  const isWork = row.role_kind === "work";
+  if (isWork && !controlTableExists) {
+    return yield* bindingFailure(
+      "Work bindings require a bot-managed thread control record, but the control table is missing.",
+    );
+  }
+  if (controlTableExists) {
+    const controlRows = yield* sql<ThreadControlCheckRow>`
+      SELECT state, bot_id, binding_id, control_version
+      FROM bot_thread_control
+      WHERE environment_id = ${scope.environmentId}
+        AND thread_id = ${thread.threadId}
+      LIMIT 1
+    `;
+    const control = controlRows[0];
+    if (control === undefined) {
+      if (isWork) {
+        return yield* bindingFailure(
+          "This thread has no bot-managed control record for the work session binding.",
+        );
+      }
+    } else {
+      if (control.state !== "bot_managed" || control.bot_id !== row.bot_id) {
+        return yield* bindingFailure(
+          `This thread control is ${control.state}${control.bot_id === null ? "" : ` by another bot`}, so this bot session can no longer act on it.`,
+        );
+      }
+      if (control.binding_id !== row.binding_id) {
+        return yield* bindingFailure(
+          "This bot session binding no longer matches the thread's current binding.",
+        );
+      }
+      if (Number(control.control_version) !== Number(row.control_version)) {
+        return yield* bindingFailure(
+          `This bot session binding is at control version ${row.control_version}, but the thread is at ${control.control_version}.`,
+        );
+      }
     }
-    return {
-      botId: row.bot_id,
-      environmentId: scope.environmentId,
-      threadId: thread.threadId,
-      providerInstanceId: thread.providerInstanceId,
-      providerSessionId: row.provider_session_id,
-      epoch: row.epoch,
-    };
-  }
-  const owned = yield* botOwnsThreadWithSql(sql, scope.environmentId, thread.threadId, row.bot_id);
-  if (!owned) {
-    return yield* bindingFailure(
-      "This thread is not owned by the bot bound to this session, so its pending binding cannot be pinned.",
-    );
-  }
-  const pinnedRows = yield* sql<{
-    readonly bot_id: string;
-    readonly environment_id: string;
-    readonly thread_id: string;
-    readonly provider_instance_id: string;
-    readonly provider_session_id: string;
-    readonly epoch: number;
-  }>`
-    UPDATE bot_session_bindings
-    SET
-      provider_instance_id = ${thread.providerInstanceId},
-      provider_session_id = ${thread.providerSessionId},
-      session_id = ${thread.providerSessionId}
-    WHERE bot_id = ${row.bot_id}
-      AND environment_id = ${scope.environmentId}
-      AND thread_id = ${thread.threadId}
-      AND provider_instance_id = ''
-      AND provider_session_id = ''
-    RETURNING
-      bot_id,
-      environment_id,
-      thread_id,
-      provider_instance_id,
-      provider_session_id,
-      epoch
-  `;
-  const pinnedRow = pinnedRows[0];
-  if (pinnedRow === undefined) {
-    return yield* bindingFailure(
-      "This session's provider instance or provider session does not match the bot binding.",
-    );
   }
   return {
-    botId: pinnedRow.bot_id,
+    botId: row.bot_id,
     environmentId: scope.environmentId,
     threadId: thread.threadId,
     providerInstanceId: thread.providerInstanceId,
-    providerSessionId: pinnedRow.provider_session_id,
-    epoch: Number(pinnedRow.epoch),
+    providerSessionId: thread.providerSessionId,
+    epoch: activeEpoch,
   };
 });
 
@@ -1057,7 +1327,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
   ) {
     return yield* database
-      .transaction(Effect.flatMap(SqlClient.SqlClient, (sql) => resolveBindingWithSql(sql, scope)))
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => resolveBindingWithSql(sql, scope, "read")),
+      )
       .pipe(Effect.mapError(mapStorageFailure));
   });
 
@@ -1065,17 +1337,24 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
+    options?: { readonly mode?: "read" | "write" | undefined },
   ): Effect.Effect<A, OrchestratorMcpFailure> =>
     database
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          const binding = yield* resolveBindingWithSql(sql, scope);
+          const binding = yield* resolveBindingWithSql(sql, scope, options?.mode ?? "read");
           yield* assertClaims(binding, input);
           return yield* effect(sql, binding);
         }),
       )
       .pipe(Effect.mapError(mapStorageFailure));
+
+  const withBotWrite = <A, E extends OrchestratorMcpFailure | SqlError>(
+    scope: McpInvocationContext.McpInvocationScope,
+    input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
+    effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
+  ): Effect.Effect<A, OrchestratorMcpFailure> => withBot(scope, input, effect, { mode: "write" });
 
   const readMemory = Effect.fn("BotMcpService.readMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
@@ -1108,7 +1387,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: BotMemoryWriteInput,
   ) {
     yield* validateMemoryPath(input.path);
-    const written = yield* withBot(scope, input, (sql, binding) =>
+    const written = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const digest = memoryDigest(input.path, input.content);
         const existingRows = yield* sql<RevisionRequestRow>`
@@ -1212,7 +1491,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotMemoryUndoInput,
   ) {
-    const undone = yield* withBot(scope, input, (sql, binding) =>
+    const undone = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const targetRows = yield* sql<MemoryRevisionRow>`
           SELECT
@@ -1370,7 +1649,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatOpenInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const kind = input.kind ?? "side";
         const explicitChatId = optionalTrimmed(input.chatId);
@@ -1574,7 +1853,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatResetInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const explicitChatId = optionalTrimmed(input.chatId);
         if (input.chatId !== undefined && explicitChatId === null) {
@@ -1669,7 +1948,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemCreateInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const title = input.title.trim();
         if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
@@ -1819,7 +2098,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemUpdateInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const current = yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
         const currentVersion = Number(current.version);
@@ -1873,7 +2152,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemCommentInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         if (input.body.trim().length === 0) {
           return yield* invalidRequest("Comment body must not be empty.");
@@ -1958,7 +2237,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitUpsertInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const wait = yield* upsertWaitWithSql(sql, binding.botId, input);
         return { botId: binding.botId, epoch: binding.epoch, wait };
@@ -1970,7 +2249,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitResolveInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
         if (toWaitStatus(current.status) !== "active") {
@@ -2029,7 +2308,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAutomationUpsertInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const timeZone = input.timeZone.trim();
         if (timeZone.length === 0 || !isKnownTimeZone(timeZone)) {
@@ -2139,7 +2418,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotAskOwnerInput,
   ) {
-    return yield* withBot(scope, input, (sql, binding) =>
+    return yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
         const title = input.title.trim();
         if (title.length === 0) return yield* invalidRequest("Ask title must not be empty.");

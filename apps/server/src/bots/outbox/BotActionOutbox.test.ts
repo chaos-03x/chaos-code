@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -105,6 +106,63 @@ const getAction = (filename: string, actionId: string) =>
     Effect.gen(function* () {
       const outbox = yield* Outbox.BotActionOutbox;
       return Option.getOrThrow(yield* outbox.get(actionId));
+    }),
+  );
+
+const initThreadControl = (filename: string) =>
+  withSqlite(
+    filename,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        CREATE TABLE IF NOT EXISTS bot_thread_control (
+          environment_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('user_owned', 'bot_managed', 'user_taken_over')),
+          bot_id TEXT,
+          binding_id TEXT,
+          control_version INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (environment_id, thread_id)
+        )
+      `;
+    }),
+  );
+
+const upsertThreadControl = (
+  filename: string,
+  input: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly state: "user_owned" | "bot_managed" | "user_taken_over";
+    readonly botId: string | null;
+    readonly bindingId: string | null;
+    readonly controlVersion: number;
+  },
+) =>
+  withSqlite(
+    filename,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO bot_thread_control (
+          environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+        ) VALUES (
+          ${input.environmentId},
+          ${input.threadId},
+          ${input.state},
+          ${input.botId},
+          ${input.bindingId},
+          ${input.controlVersion},
+          '2026-01-01T00:00:00.000Z'
+        )
+        ON CONFLICT(environment_id, thread_id) DO UPDATE SET
+          state = excluded.state,
+          bot_id = excluded.bot_id,
+          binding_id = excluded.binding_id,
+          control_version = excluded.control_version,
+          updated_at = excluded.updated_at
+      `;
     }),
   );
 
@@ -857,7 +915,7 @@ it.effect("cancel refuses accepted and dispatched_unknown actions without mutati
   ),
 );
 
-it.effect("replays only safe confirmed absence and freezes mismatched target receipts", () =>
+it.effect("replays only safe confirmed absence from claimed and freezes mismatched receipts", () =>
   runTest((filename) =>
     Effect.gen(function* () {
       yield* initDb(filename);
@@ -874,7 +932,9 @@ it.effect("replays only safe confirmed absence and freezes mismatched target rec
         filename,
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
-          for (const action of [replayable, unsafe, mismatched]) {
+          yield* outbox.enqueueWithBusinessEffect(replayable, insertBusiness(replayable.actionId));
+          yield* outbox.claimPending(replayable.actionId, 1);
+          for (const action of [unsafe, mismatched]) {
             yield* outbox.enqueueWithBusinessEffect(action, insertBusiness(action.actionId));
             yield* outbox.claimPending(action.actionId, 1);
             yield* outbox.markDispatchedUnknown(action.actionId);
@@ -926,6 +986,259 @@ it.effect("replays only safe confirmed absence and freezes mismatched target rec
       );
       assert.equal(yield* countOutbox(filename), 3);
       assert.equal(yield* countBusiness(filename), 3);
+    }),
+  ),
+);
+
+it.effect("dispatched_unknown cannot bounce back to pending", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const action = makeAction({
+        actionId: "action-unknown-no-replay",
+        idempotencyKey: "key-unknown-no-replay",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
+          yield* outbox.claimPending(action.actionId, 1);
+          yield* outbox.markDispatchedUnknown(action.actionId);
+          const error = yield* Effect.flip(
+            outbox.reconcileWithTargetReceipt(action.actionId, "env-A", () =>
+              Effect.succeed({
+                state: "absent_confirmed" as const,
+                replaySafe: true,
+              }),
+            ),
+          );
+          assert.equal(error._tag, "BotOutboxIllegalTransitionError");
+          if (error._tag === "BotOutboxIllegalTransitionError") {
+            assert.equal(error.fromStatus, "dispatched_unknown");
+          }
+          const claimAgain = yield* Effect.flip(outbox.claimPending(action.actionId, 1));
+          assert.equal(claimAgain._tag, "BotOutboxIllegalTransitionError");
+        }),
+      );
+      const stored = yield* getAction(filename, action.actionId);
+      assert.equal(stored.status, "dispatched_unknown");
+      assert.equal(stored.attemptNumber, 1);
+      assert.equal(stored.bindingId, null);
+      assert.equal(stored.controlVersion, 3);
+    }),
+  ),
+);
+
+it.effect("enforces claim leases, reclaims only expired claims, and rejects stale holders", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const action = makeAction({
+        actionId: "action-lease",
+        idempotencyKey: "key-lease",
+      });
+      let firstExpiresAt = "";
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
+          const first = yield* outbox.claimPending(action.actionId, 1, {
+            leaseId: "lease-1",
+            leaseDurationMs: 60_000,
+          });
+          const claimed = first[0]!;
+          assert.equal(claimed.status, "claimed");
+          assert.equal(claimed.leaseId, "lease-1");
+          assert.equal(claimed.attemptNumber, 1);
+          assert.isNotNull(claimed.leaseExpiresAt);
+          firstExpiresAt = claimed.leaseExpiresAt!;
+
+          const expiryBase = DateTime.makeUnsafe(firstExpiresAt);
+          const beforeExpiry = DateTime.formatIso(
+            DateTime.add(expiryBase, { milliseconds: -1_000 }),
+          );
+          assert.lengthOf(yield* outbox.reclaimExpiredClaims(beforeExpiry), 0);
+          assert.equal(Option.getOrThrow(yield* outbox.get(action.actionId)).status, "claimed");
+
+          const afterExpiry = DateTime.formatIso(DateTime.add(expiryBase, { milliseconds: 1_000 }));
+          const reclaimed = yield* outbox.reclaimExpiredClaims(afterExpiry);
+          assert.lengthOf(reclaimed, 1);
+          assert.equal(reclaimed[0]?.status, "pending");
+          assert.equal(reclaimed[0]?.leaseId, null);
+          assert.equal(reclaimed[0]?.leaseExpiresAt, null);
+          assert.equal(reclaimed[0]?.attemptNumber, 1);
+
+          const second = yield* outbox.claimPending(action.actionId, 1, {
+            leaseId: "lease-2",
+            leaseDurationMs: 60_000,
+          });
+          const secondClaim = second[0]!;
+          assert.equal(secondClaim.leaseId, "lease-2");
+          assert.equal(secondClaim.attemptNumber, 2);
+
+          const staleLease = yield* Effect.flip(
+            outbox.markDispatchedUnknown(action.actionId, { leaseId: "lease-1" }),
+          );
+          assert.equal(staleLease._tag, "BotOutboxConflictError");
+          const stillClaimed = Option.getOrThrow(yield* outbox.get(action.actionId));
+          assert.equal(stillClaimed.status, "claimed");
+          assert.equal(stillClaimed.leaseId, "lease-2");
+
+          const dispatched = yield* outbox.markDispatchedUnknown(action.actionId, {
+            leaseId: "lease-2",
+          });
+          assert.equal(dispatched.status, "dispatched_unknown");
+          assert.equal(dispatched.leaseId, "lease-2");
+
+          const farFuture = DateTime.formatIso(
+            DateTime.add(expiryBase, { milliseconds: 86_400_000 }),
+          );
+          assert.lengthOf(yield* outbox.reclaimExpiredClaims(farFuture), 0);
+          assert.equal(
+            Option.getOrThrow(yield* outbox.get(action.actionId)).status,
+            "dispatched_unknown",
+          );
+        }),
+      );
+      const stored = yield* getAction(filename, action.actionId);
+      assert.equal(stored.status, "dispatched_unknown");
+      assert.equal(stored.controlVersion, 3);
+      assert.equal(stored.botEpoch, 1);
+    }),
+  ),
+);
+
+it.effect("cancels work actions queued before takeover/handback instead of renewing them", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      yield* initThreadControl(filename);
+      yield* upsertThreadControl(filename, {
+        environmentId: "env-A",
+        threadId: "thread-A",
+        state: "bot_managed",
+        botId: "bot-1",
+        bindingId: "b1",
+        controlVersion: 1,
+      });
+      yield* upsertThreadControl(filename, {
+        environmentId: "env-A",
+        threadId: "thread-B",
+        state: "bot_managed",
+        botId: "bot-1",
+        bindingId: "b-other",
+        controlVersion: 1,
+      });
+      const stale = makeAction({
+        actionId: "action-pre-takeover",
+        idempotencyKey: "key-pre-takeover",
+        targetThreadId: "thread-A",
+        controlVersion: 1,
+        bindingId: "b1",
+      });
+      const valid = makeAction({
+        actionId: "action-other-thread",
+        idempotencyKey: "key-other-thread",
+        targetThreadId: "thread-B",
+        controlVersion: 1,
+        bindingId: "b-other",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(stale, insertBusiness("item-stale"));
+          yield* outbox.enqueueWithBusinessEffect(valid, insertBusiness("item-valid"));
+
+          // Simulate takeover (v2) then handback to a new binding (v3, b2).
+          yield* upsertThreadControl(filename, {
+            environmentId: "env-A",
+            threadId: "thread-A",
+            state: "user_taken_over",
+            botId: "bot-1",
+            bindingId: "b1",
+            controlVersion: 2,
+          });
+          yield* upsertThreadControl(filename, {
+            environmentId: "env-A",
+            threadId: "thread-A",
+            state: "bot_managed",
+            botId: "bot-1",
+            bindingId: "b2",
+            controlVersion: 3,
+          });
+
+          const claimed = yield* outbox.claimPending({ botId: "bot-1", limit: 10 }, 1);
+          assert.deepEqual(
+            claimed.map((item) => item.actionId),
+            [valid.actionId],
+          );
+        }),
+      );
+      const staleRow = yield* getAction(filename, stale.actionId);
+      assert.equal(staleRow.status, "cancelled");
+      assert.match(staleRow.lastError ?? "", /Stale (control version 1|binding b1)/);
+      assert.equal(staleRow.controlVersion, 1);
+      assert.equal(staleRow.bindingId, "b1");
+      assert.equal(staleRow.botEpoch, 1);
+      const validRow = yield* getAction(filename, valid.actionId);
+      assert.equal(validRow.status, "claimed");
+      assert.equal(validRow.controlVersion, 1);
+      assert.equal(validRow.bindingId, "b-other");
+    }),
+  ),
+);
+
+it.effect("a claimed work action is cancelled before delivery if its control is taken over", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      yield* initThreadControl(filename);
+      yield* upsertThreadControl(filename, {
+        environmentId: "env-A",
+        threadId: "thread-A",
+        state: "bot_managed",
+        botId: "bot-1",
+        bindingId: "b1",
+        controlVersion: 1,
+      });
+      const action = makeAction({
+        actionId: "action-claimed-then-taken-over",
+        idempotencyKey: "key-claimed-then-taken-over",
+        targetThreadId: "thread-A",
+        controlVersion: 1,
+        bindingId: "b1",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
+          const claimed = yield* outbox.claimPending(action.actionId, 1, {
+            leaseId: "lease-delivery",
+          });
+          assert.equal(claimed[0]?.status, "claimed");
+          yield* upsertThreadControl(filename, {
+            environmentId: "env-A",
+            threadId: "thread-A",
+            state: "user_taken_over",
+            botId: "bot-1",
+            bindingId: "b1",
+            controlVersion: 2,
+          });
+          const blocked = yield* Effect.flip(
+            outbox.markDispatchedUnknown(action.actionId, { leaseId: "lease-delivery" }),
+          );
+          assert.equal(blocked._tag, "BotOutboxConflictError");
+        }),
+      );
+      const stored = yield* getAction(filename, action.actionId);
+      assert.equal(stored.status, "cancelled");
+      assert.match(stored.lastError ?? "", /user_taken_over|not bot_managed/i);
+      assert.equal(stored.controlVersion, 1);
+      assert.equal(stored.bindingId, "b1");
     }),
   ),
 );

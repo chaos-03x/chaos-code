@@ -15,7 +15,13 @@ export const BOT_BACKUP_FORMAT = "t3-bot-backup" as const;
 export const BOT_BACKUP_MANIFEST_VERSION = 1;
 export const BOT_BACKUP_DB_FILENAME = "bots.sqlite";
 
+const BOT_BACKUP_RELEASES_DIRNAME = "releases";
+const BOT_BACKUP_CURRENT_FILENAME = "current.json";
+const BOT_BACKUP_CURRENT_FORMAT = "t3-bot-backup-current" as const;
+const BOT_BACKUP_CURRENT_VERSION = 1;
+
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const RELEASE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export class BotBackupError extends Schema.TaggedError<BotBackupError>()("BotBackupError", {
   operation: Schema.String,
@@ -391,9 +397,82 @@ const parseBackupManifest = (raw: string, manifestPath: string): BotBackupManife
   return { ...payload, manifestDigest: record.manifestDigest };
 };
 
+interface BotBackupCurrentPointer {
+  readonly format: typeof BOT_BACKUP_CURRENT_FORMAT;
+  readonly pointerVersion: number;
+  readonly releaseId: string;
+}
+
+const resolveBackupContentDir = async (
+  backupDir: string,
+  operation: string,
+): Promise<{ readonly contentDir: string; readonly legacy: boolean }> => {
+  const pointerPath = NodePath.join(backupDir, BOT_BACKUP_CURRENT_FILENAME);
+  let raw: string;
+  try {
+    raw = await NodeFSP.readFile(pointerPath, "utf8");
+  } catch (cause) {
+    if (isNotFoundError(cause)) {
+      return { contentDir: backupDir, legacy: true };
+    }
+    throw new BotBackupError({
+      operation,
+      detail: `Backup current pointer could not be read: ${errorMessage(cause)}`,
+      path: pointerPath,
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    throw new BotBackupError({
+      operation,
+      detail: `Backup current pointer is not valid JSON: ${errorMessage(cause)}`,
+      path: pointerPath,
+    });
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new BotBackupError({
+      operation,
+      detail: "Backup current pointer must be a JSON object.",
+      path: pointerPath,
+    });
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.format !== BOT_BACKUP_CURRENT_FORMAT) {
+    throw new BotBackupError({
+      operation,
+      detail: `Unsupported backup current pointer format ${JSON.stringify(record.format)}.`,
+      path: pointerPath,
+    });
+  }
+  if (record.pointerVersion !== BOT_BACKUP_CURRENT_VERSION) {
+    throw new BotBackupError({
+      operation,
+      detail: `Unsupported backup current pointer version ${JSON.stringify(record.pointerVersion)}.`,
+      path: pointerPath,
+    });
+  }
+  if (
+    typeof record.releaseId !== "string" ||
+    !RELEASE_ID_PATTERN.test(record.releaseId) ||
+    record.releaseId === "." ||
+    record.releaseId === ".."
+  ) {
+    throw new BotBackupError({
+      operation,
+      detail: "Backup current pointer has an invalid release id.",
+      path: pointerPath,
+    });
+  }
+  const contentDir = NodePath.join(backupDir, BOT_BACKUP_RELEASES_DIRNAME, record.releaseId);
+  return { contentDir, legacy: false };
+};
+
 const verifyBackupInternal = async (backupDirInput: string): Promise<BotBackupVerification> => {
   const backupDir = NodePath.resolve(backupDirInput);
-  const manifestPath = NodePath.join(backupDir, "manifest.json");
+  const { contentDir } = await resolveBackupContentDir(backupDir, "verifyBackup");
+  const manifestPath = NodePath.join(contentDir, "manifest.json");
   let rawManifest: string;
   try {
     rawManifest = await NodeFSP.readFile(manifestPath, "utf8");
@@ -405,7 +484,7 @@ const verifyBackupInternal = async (backupDirInput: string): Promise<BotBackupVe
     });
   }
   const manifest = parseBackupManifest(rawManifest, manifestPath);
-  const dbPath = NodePath.join(backupDir, manifest.db.path);
+  const dbPath = NodePath.join(contentDir, manifest.db.path);
   let dbBytes: Uint8Array;
   try {
     dbBytes = await NodeFSP.readFile(dbPath);
@@ -433,7 +512,7 @@ const verifyBackupInternal = async (backupDirInput: string): Promise<BotBackupVe
   }
   verifySqliteSnapshot(dbPath, manifest.db.schemaVersion, "verifyBackup");
   for (const blob of manifest.blobs) {
-    const blobPath = NodePath.join(backupDir, "blobs", blob.sha256);
+    const blobPath = NodePath.join(contentDir, "blobs", blob.sha256);
     let bytes: Uint8Array;
     try {
       bytes = await NodeFSP.readFile(blobPath);
@@ -477,13 +556,13 @@ const createBackupImpl = async (
       path: sourceDbPath,
     });
   }
-  await NodeFSP.mkdir(NodePath.join(backupDir, "blobs"), { recursive: true });
-  const stagingDb = NodePath.join(
-    backupDir,
-    `.${BOT_BACKUP_DB_FILENAME}.${NodeCrypto.randomUUID()}.tmp`,
-  );
-  await removePath(stagingDb);
+  const releasesDir = NodePath.join(backupDir, BOT_BACKUP_RELEASES_DIRNAME);
+  await NodeFSP.mkdir(releasesDir, { recursive: true });
+  const releaseId = NodeCrypto.randomUUID();
+  const stagingDir = NodePath.join(backupDir, `.backup-staging-${NodeCrypto.randomUUID()}`);
+  const stagingDb = NodePath.join(stagingDir, BOT_BACKUP_DB_FILENAME);
   try {
+    await NodeFSP.mkdir(NodePath.join(stagingDir, "blobs"), { recursive: true });
     const source = new NodeSqlite.DatabaseSync(sourceDbPath);
     try {
       source.exec("PRAGMA busy_timeout = 5000;");
@@ -511,9 +590,6 @@ const createBackupImpl = async (
     }
     const dbBytes = await NodeFSP.readFile(stagingDb);
     const dbDigest = sha256Bytes(dbBytes);
-    const finalDbPath = NodePath.join(backupDir, BOT_BACKUP_DB_FILENAME);
-    await NodeFSP.rename(stagingDb, finalDbPath);
-    await fsyncDirectory(backupDir);
 
     const blobs: Array<BotBackupBlobEntry> = [];
     for (const sha256 of referencedBlobs) {
@@ -536,7 +612,7 @@ const createBackupImpl = async (
           path: sourceBlob,
         });
       }
-      const targetBlob = NodePath.join(backupDir, "blobs", sha256);
+      const targetBlob = NodePath.join(stagingDir, "blobs", sha256);
       await writeFileAtomic(targetBlob, bytes, 0o444);
       blobs.push({ sha256, bytes: bytes.byteLength });
     }
@@ -558,13 +634,36 @@ const createBackupImpl = async (
       manifestDigest: computeBackupManifestDigest(payload),
     };
     await writeFileAtomic(
-      NodePath.join(backupDir, "manifest.json"),
+      NodePath.join(stagingDir, "manifest.json"),
       `${JSON.stringify(manifest, null, 2)}\n`,
       0o600,
     );
+    const stagedVerification = await verifyBackupInternal(stagingDir);
+    if (stagedVerification.manifest.manifestDigest !== manifest.manifestDigest) {
+      throw new BotBackupError({
+        operation: "createBackup",
+        detail: "Staged backup verification did not match the created manifest.",
+        path: stagingDir,
+      });
+    }
+    const releaseDir = NodePath.join(releasesDir, releaseId);
+    await NodeFSP.rename(stagingDir, releaseDir);
+    await fsyncDirectory(releasesDir);
+    await fsyncDirectory(releaseDir);
+    const pointer: BotBackupCurrentPointer = {
+      format: BOT_BACKUP_CURRENT_FORMAT,
+      pointerVersion: BOT_BACKUP_CURRENT_VERSION,
+      releaseId,
+    };
+    await writeFileAtomic(
+      NodePath.join(backupDir, BOT_BACKUP_CURRENT_FILENAME),
+      `${JSON.stringify(pointer, null, 2)}\n`,
+      0o600,
+    );
+    await fsyncDirectory(backupDir);
     return manifest;
   } catch (cause) {
-    await removePath(stagingDb).catch(() => undefined);
+    await removePath(stagingDir).catch(() => undefined);
     throw cause;
   }
 };
@@ -590,6 +689,17 @@ const collectSnapshotBlobRefs = (
         });
       }
       refs.add(row.sha256);
+    }
+  }
+  const homeFilesTable = snapshot
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_home_files'")
+    .get();
+  if (homeFilesTable !== undefined) {
+    const rows = snapshot.prepare("SELECT content FROM bot_home_files").all();
+    for (const row of rows) {
+      if (typeof row.content !== "string") continue;
+      const bytes = new TextEncoder().encode(row.content);
+      refs.add(sha256Bytes(bytes));
     }
   }
   try {
@@ -645,6 +755,7 @@ const restoreBackupImpl = async (
 ): Promise<BotBackupRestoreResult> => {
   const verification = await verifyBackupInternal(options.backupDir);
   const backupDir = verification.backupDir;
+  const backupContentDir = NodePath.dirname(verification.dbPath);
   const manifest = verification.manifest;
   const targetDbPath = NodePath.resolve(options.targetDbPath);
   const targetBlobDir = NodePath.resolve(options.targetBlobDir);
@@ -683,7 +794,7 @@ const restoreBackupImpl = async (
     await NodeFSP.mkdir(NodePath.join(stagingBlobDir, "blobs"), { recursive: true, mode: 0o755 });
     await NodeFSP.mkdir(NodePath.join(stagingBlobDir, "tmp"), { recursive: true, mode: 0o755 });
     for (const blob of manifest.blobs) {
-      const sourceBlob = NodePath.join(backupDir, "blobs", blob.sha256);
+      const sourceBlob = NodePath.join(backupContentDir, "blobs", blob.sha256);
       const bytes = await NodeFSP.readFile(sourceBlob);
       if (bytes.byteLength !== blob.bytes || sha256Bytes(bytes) !== blob.sha256) {
         throw new BotBackupError({
