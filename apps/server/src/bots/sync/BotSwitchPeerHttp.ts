@@ -141,8 +141,8 @@ const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
     }),
   );
 
-const makeRevokeLocalCoordinator =
-  (database: BotPersistence.BotDatabase["Service"]) =>
+export const makeRevokeLocalCoordinator =
+  (database: Pick<BotPersistence.BotDatabase["Service"], "transaction">) =>
   (input: {
     readonly machineId: string;
     readonly botId: string;
@@ -161,18 +161,34 @@ const makeRevokeLocalCoordinator =
             WHERE bot_id = ${input.botId}
               AND environment_id = ${input.machineId}
               AND status = 'active'
+              AND role_kind = 'conversation'
               AND bot_epoch < ${input.supersededByEpoch}
           `;
-          yield* sql`
+          const revokedStates = yield* sql<{ readonly bot_id: string }>`
             UPDATE bot_coordinator_state
-            SET status = 'recovering',
+            SET active_machine_id = 'revoked-superseded',
+              status = 'recovering',
               active_epoch = ${input.supersededByEpoch},
               pending_switch_id = NULL,
               updated_at = ${nowIso}
             WHERE bot_id = ${input.botId}
               AND active_machine_id = ${input.machineId}
               AND active_epoch < ${input.supersededByEpoch}
+            RETURNING bot_id
           `;
+          if (revokedStates.length > 0) {
+            const botColumns = yield* sql<{ readonly name: string }>`
+              SELECT name FROM pragma_table_info(${"bots"})
+            `;
+            if (botColumns.some((column) => column.name === "active_epoch")) {
+              yield* sql`
+                UPDATE bots
+                SET active_epoch = ${input.supersededByEpoch},
+                  updated_at = ${nowIso}
+                WHERE bot_id = ${input.botId}
+              `;
+            }
+          }
         }),
       )
       .pipe(

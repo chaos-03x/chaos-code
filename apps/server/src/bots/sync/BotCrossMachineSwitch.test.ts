@@ -58,6 +58,7 @@ interface PeerServerMode {
   readonly probe: MutableProbeCapabilities;
   transfer: TransferBehavior;
   revokeCalls: number;
+  revokeLegacyAck: boolean;
 }
 
 interface PeerServerHandle {
@@ -155,6 +156,7 @@ const freshMode = (
   },
   transfer: "healthy",
   revokeCalls: 0,
+  revokeLegacyAck: false,
 });
 
 const startPeerServer = (input: {
@@ -206,6 +208,12 @@ const listen = (
             Array.isArray(value) ? value[0] : value,
           ]),
         );
+        if (requestPath === Home.BOT_SWITCH_REVOKE_PATH && mode.revokeLegacyAck) {
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json");
+          response.end(JSON.stringify({ revoked: true }));
+          return;
+        }
         if (requestPath === Home.BOT_SWITCH_TRANSFER_PATH && mode.transfer === "http_500") {
           response.statusCode = 500;
           response.setHeader("content-type", "text/plain");
@@ -1244,6 +1252,48 @@ it.effect("moveBot only reports revokedSource true when the source peer confirms
       assert.equal(modeA2.revokeCalls, 1);
       assert.equal(confirmed.state.activeMachineId, "machine-B");
       assert.equal(confirmed.state.activeEpoch, 2);
+    }),
+  ),
+);
+
+it.effect("moveBot reports revokedSource false when a legacy source omits enforcedLocally", () =>
+  withSwitchEnv((env, { peers }) =>
+    Effect.gen(function* () {
+      const repo = yield* BotRepository.BotRepository;
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      const home = yield* Home.BotHomeSnapshot;
+      yield* seedHome;
+      const legacyBotId = "bot-cross-machine-revoke-legacy";
+      yield* repo.createBot({ botId: legacyBotId, name: "Legacy Revoke Ack" });
+      yield* home.syncFile(legacyBotId, "SOUL.md", "# Legacy ack soul\n");
+      yield* coordinator.registerCoordinator(legacyBotId, "machine-A-legacy");
+
+      const modeA = freshMode();
+      modeA.revokeLegacyAck = true;
+      const serverA = yield* startPeerServer({
+        machineId: "machine-A-legacy",
+        stateDir: env.dirA,
+        mode: modeA,
+      });
+      const modeB = freshMode();
+      const serverB = yield* startPeerServer({
+        machineId: "machine-B-legacy",
+        stateDir: env.dirB,
+        mode: modeB,
+      });
+      peers.set("machine-A-legacy", serverA.url);
+      peers.set("machine-B-legacy", serverB.url);
+
+      const moved = yield* coordinator.moveBot({
+        botId: legacyBotId,
+        targetMachineId: "machine-B-legacy",
+        switchId: "switch-revoke-legacy",
+        homeSnapshot: home,
+      });
+      assert.isFalse(moved.revokedSource);
+      assert.equal(modeA.revokeCalls, 0);
+      assert.equal(moved.state.activeMachineId, "machine-B-legacy");
+      assert.equal(moved.state.activeEpoch, 2);
     }),
   ),
 );

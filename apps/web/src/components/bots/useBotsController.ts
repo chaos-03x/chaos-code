@@ -3894,13 +3894,24 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }
       // Settled move: a later identical move is a new intent, not a replay.
       idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
+      set((state) => {
+        const controller = reduceBotsControllerState(state.controller, {
           type: "coordinator-state-loaded",
           botId: result.value.state.botId,
           state: result.value.state,
-        }),
-      }));
+        });
+        return {
+          controller:
+            result.value.revokedSource === false
+              ? {
+                  ...controller,
+                  notice: mSource(
+                    msg`Moved to target; former host did not confirm local revocation (old writes are fenced by H)`,
+                  ),
+                }
+              : controller,
+        };
+      });
       return result;
     },
     cancelSwitch: async (botId, switchId) => {

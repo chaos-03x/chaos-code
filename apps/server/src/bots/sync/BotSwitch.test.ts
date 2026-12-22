@@ -1846,3 +1846,124 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "reconfirmCoordinator rejects sentinel targets and requires a fresh preflight for revoked-superseded hosts",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-revoked-host", "machine-A");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS bots (
+                bot_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                active_epoch INTEGER NOT NULL DEFAULT 1
+              )
+            `;
+            const nowIso = "2026-01-01T00:00:00.000Z";
+            yield* sql`
+              INSERT OR REPLACE INTO bots (
+                bot_id, name, created_at, updated_at, active_epoch
+              )
+              VALUES ('bot-revoked-host', 'Revoked Host', ${nowIso}, ${nowIso}, 2)
+            `;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET active_machine_id = 'revoked-superseded',
+                status = 'recovering',
+                active_epoch = 2,
+                pending_switch_id = NULL
+              WHERE bot_id = 'bot-revoked-host'
+            `;
+          }),
+        );
+
+        for (const sentinel of ["restore-pending", "revoked-superseded"]) {
+          const rejected = tagged(
+            yield* coordinator
+              .reconfirmCoordinator({
+                botId: "bot-revoked-host",
+                machineId: sentinel,
+                expectedEpoch: 2,
+              })
+              .pipe(Effect.flip),
+            "BotSwitchConflictError",
+          );
+          assert.match(rejected.reason, /sentinel/);
+        }
+
+        const stillFenced = Option.getOrThrow(
+          yield* coordinator.getCoordinatorState("bot-revoked-host"),
+        );
+        assert.equal(stillFenced.status, "recovering");
+        assert.equal(stillFenced.activeMachineId, "revoked-superseded");
+        assert.equal(stillFenced.activeEpoch, 2);
+        assert.isNull(stillFenced.pendingSwitchId);
+
+        const missing = tagged(
+          yield* coordinator
+            .reconfirmCoordinator({
+              botId: "bot-revoked-host",
+              machineId: "machine-A",
+              expectedEpoch: 2,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(missing.failures.includes("preflight_missing"));
+
+        const report = yield* coordinator.preflight(
+          "bot-revoked-host",
+          "machine-A",
+          preflightProbe(),
+        );
+        assert.isTrue(report.ok);
+        yield* TestClock.adjust("6 minutes");
+        const expired = tagged(
+          yield* coordinator
+            .reconfirmCoordinator({
+              botId: "bot-revoked-host",
+              machineId: "machine-A",
+              expectedEpoch: 2,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(expired.failures.includes("preflight_expired"));
+
+        const fresh = yield* coordinator.preflight(
+          "bot-revoked-host",
+          "machine-A",
+          preflightProbe(),
+        );
+        assert.isTrue(fresh.ok);
+        const recovered = yield* coordinator.reconfirmCoordinator({
+          botId: "bot-revoked-host",
+          machineId: "machine-A",
+          expectedEpoch: 2,
+        });
+        assert.equal(recovered.status, "active");
+        assert.equal(recovered.activeMachineId, "machine-A");
+        assert.equal(recovered.activeEpoch, 3);
+        assert.isNull(recovered.pendingSwitchId);
+        const botEpoch = yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ readonly active_epoch: number }>`
+              SELECT active_epoch FROM bots WHERE bot_id = 'bot-revoked-host'
+            `;
+            return Number(rows[0]?.active_epoch);
+          }),
+        );
+        assert.equal(botEpoch, 3);
+      }),
+    ),
+);

@@ -5,8 +5,7 @@ import type {
   BotSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { useGT } from "gt-react";
-import { T } from "gt-react";
+import { mSource, msg, T, useGT } from "gt-react";
 import {
   ArrowLeftIcon,
   BotIcon,
@@ -546,7 +545,7 @@ export function BotWorkspaceView() {
           })}
         </div>
 
-        {controller.notice !== null ? (
+        {controller.notice !== null && tab !== "machine" ? (
           <Alert variant="info" size="compact" data-testid="bot-workspace-notice">
             <CircleAlertIcon />
             <AlertDescription>{controller.notice}</AlertDescription>
@@ -3118,6 +3117,25 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   );
 }
 
+const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
+
+/** Reconfirmation always targets a real environment, never a recovery sentinel. */
+export const resolveReconfirmTargetMachineId = (input: {
+  readonly activeMachineId: string;
+  readonly localEnvironmentId: EnvironmentId | null;
+  readonly selectedTargetEnvironmentId: string;
+}): EnvironmentId | null => {
+  const active = input.activeMachineId.trim();
+  if (!RECONFIRM_SENTINEL_MACHINE_IDS.has(active)) {
+    return active.length === 0 ? null : (active as EnvironmentId);
+  }
+  if (input.localEnvironmentId !== null && String(input.localEnvironmentId).trim().length > 0) {
+    return input.localEnvironmentId;
+  }
+  const selected = input.selectedTargetEnvironmentId.trim();
+  return selected.length === 0 ? null : (selected as EnvironmentId);
+};
+
 export function MachinePanel({
   controller,
   botId,
@@ -3188,9 +3206,18 @@ export function MachinePanel({
   const reconfirm = () => {
     const coordinatorState = useBotsStore.getState().controller.coordinatorState;
     if (coordinatorState === null || coordinatorState.status !== "recovering") return;
+    const reconfirmTarget = resolveReconfirmTargetMachineId({
+      activeMachineId: coordinatorState.activeMachineId,
+      localEnvironmentId: controller.environmentId,
+      selectedTargetEnvironmentId: targetEnvironmentId,
+    });
+    if (reconfirmTarget === null) {
+      setError(mSource(msg("Select the real machine to reconfirm this Bot.")));
+      return;
+    }
     run("reconfirm", async () => {
       const result = await useBotsStore.getState().reconfirmCoordinator(botId, {
-        targetEnvironmentId: coordinatorState.activeMachineId as EnvironmentId,
+        targetEnvironmentId: reconfirmTarget,
         expectedEpoch: coordinatorState.activeEpoch,
       });
       if (!result.ok) setError(result.error.message);
@@ -3198,6 +3225,14 @@ export function MachinePanel({
   };
 
   const coordinatorState = controller.coordinatorState;
+  const reconfirmTargetMachineId =
+    coordinatorState === null
+      ? null
+      : resolveReconfirmTargetMachineId({
+          activeMachineId: coordinatorState.activeMachineId,
+          localEnvironmentId: controller.environmentId,
+          selectedTargetEnvironmentId: targetEnvironmentId,
+        });
   const pendingSwitchId =
     coordinatorState?.status === "paused_switching" ? coordinatorState.pendingSwitchId : null;
   const canCancel = coordinatorState?.status === "paused_switching" && pendingSwitchId !== null;
@@ -3268,6 +3303,24 @@ export function MachinePanel({
       {error !== null ? (
         <Alert variant="error" size="compact">
           <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {controller.notice !== null ? (
+        <Alert variant="info" size="compact" data-testid="bot-machine-notice">
+          <CircleAlertIcon />
+          <AlertDescription>{controller.notice}</AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="icon-micro"
+              variant="ghost-muted"
+              aria-label={gt`Dismiss notice`}
+              onClick={() => useBotsStore.getState().setNotice(null)}
+            >
+              <XIcon />
+            </Button>
+          </AlertAction>
         </Alert>
       ) : null}
 
@@ -3385,7 +3438,7 @@ export function MachinePanel({
               size="sm"
               variant="outline"
               data-testid="bot-switch-reconfirm"
-              disabled={busy !== null || coordinatorState.activeMachineId.trim().length === 0}
+              disabled={busy !== null || reconfirmTargetMachineId === null}
               onClick={reconfirm}
             >
               {busy === "reconfirm" ? <Spinner size="xs" /> : null}

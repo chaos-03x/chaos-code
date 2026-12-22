@@ -26,7 +26,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { BotTopBar } from "./BotTopBar";
-import { MachinePanel, NativeChatThread } from "./BotWorkspaceView";
+import {
+  MachinePanel,
+  NativeChatThread,
+  resolveReconfirmTargetMachineId,
+} from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
 import { HandToBotDialog } from "./HandToBotDialog";
 import {
@@ -2001,6 +2005,60 @@ describe("desktop Machine controls unified switch flow", () => {
     );
     expect(recoveringHtml).toContain("Reconfirm coordinator");
     expect(recoveringHtml).not.toContain("Cancel switch");
+  });
+
+  it("surfaces revokedSource false as a non-blocking Machine panel notice", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        switchPreflight: async () => ({ ok: true, value: preflightReportFixture() }),
+        switchMove: async () => ({
+          ok: true,
+          value: switchMoveResultFixture({ revokedSource: false }),
+        }),
+      }),
+    );
+    seedSelectedBot();
+    await useBotsStore.getState().runSwitchPreflight({
+      botId: BOT_ID,
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+    });
+    const moved = await useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+    });
+    expect(moved.ok).toBe(true);
+    const controller = useBotsStore.getState().controller;
+    expect(controller.notice).toContain("former host did not confirm local revocation");
+    expect(controller.coordinatorState?.activeMachineId).toBe(String(TARGET_ENVIRONMENT_ID));
+    const html = renderMachine(controller);
+    expect(html).toContain('data-testid="bot-machine-notice"');
+    expect(html).toContain("old writes are fenced by H");
+  });
+
+  it("resolves sentinel reconfirm targets to the real local environment", () => {
+    for (const activeMachineId of ["restore-pending", "revoked-superseded"]) {
+      expect(
+        resolveReconfirmTargetMachineId({
+          activeMachineId,
+          localEnvironmentId: ENVIRONMENT_ID,
+          selectedTargetEnvironmentId: String(TARGET_ENVIRONMENT_ID),
+        }),
+      ).toBe(ENVIRONMENT_ID);
+    }
+    expect(
+      resolveReconfirmTargetMachineId({
+        activeMachineId: "revoked-superseded",
+        localEnvironmentId: null,
+        selectedTargetEnvironmentId: String(TARGET_ENVIRONMENT_ID),
+      }),
+    ).toBe(TARGET_ENVIRONMENT_ID);
+    expect(
+      resolveReconfirmTargetMachineId({
+        activeMachineId: "machine-real",
+        localEnvironmentId: ENVIRONMENT_ID,
+        selectedTargetEnvironmentId: String(TARGET_ENVIRONMENT_ID),
+      }),
+    ).toBe("machine-real");
   });
 });
 

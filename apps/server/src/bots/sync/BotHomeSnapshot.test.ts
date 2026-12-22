@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as Home from "./BotHomeSnapshot.ts";
+import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
@@ -24,22 +25,21 @@ interface TestEnv {
 
 const appLayer = (env: TestEnv) => {
   const sqlite = NodeSqliteClient.layer({ filename: env.dbPath });
+  const database = BotPersistence.layerBotDatabaseFromSqlClient({
+    stateDir: env.stateDir,
+    dbPath: env.dbPath,
+    migrations: BotSchema.BOT_FULL_MIGRATIONS,
+  });
   return Layer.mergeAll(
-    BotRepository.layer.pipe(
-      Layer.provide(
-        BotPersistence.layerBotDatabaseFromSqlClient({
-          stateDir: env.stateDir,
-          dbPath: env.dbPath,
-          migrations: BotSchema.BOT_FULL_MIGRATIONS,
-        }),
-      ),
-    ),
+    BotRepository.layer.pipe(Layer.provide(database)),
+    database,
     Home.layer(env.blobDir),
   ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
 };
 
 type AppServices =
   | BotRepository.BotRepository
+  | BotPersistence.BotDatabase
   | Home.BotHomeSnapshot
   | SqlClient.SqlClient
   | FileSystem.FileSystem
@@ -726,6 +726,102 @@ it.effect(
         assert.deepStrictEqual(calls, [
           { machineId: "review-target", botId: "bot-revoke", supersededByEpoch: 2 },
         ]);
+      }),
+    ),
+);
+
+it.effect(
+  "revokeLocalCoordinator fences the coordinator with a sentinel, syncs bots.active_epoch, and keeps worker bindings",
+  () =>
+    withTestEnv(() =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const repo = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        yield* repo.createBot({ botId: "bot-revoke-state", name: "Revoke State" });
+        const now = "2026-01-01T00:00:00.000Z";
+        yield* sql`
+          UPDATE bots
+          SET active_epoch = 1,
+            updated_at = ${now}
+          WHERE bot_id = 'bot-revoke-state'
+        `;
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+          )
+          VALUES ('bot-revoke-state', 'machine-old', 1, 'active', 'switch-pending', ${now})
+        `;
+        yield* sql`
+          INSERT INTO bot_session_bindings (
+            bot_id, session_id, created_at, environment_id, thread_id, provider_instance_id,
+            provider_session_id, bot_epoch, role_kind, status, updated_at
+          )
+          VALUES
+            ('bot-revoke-state', 'session-conversation', ${now}, 'machine-old', 'thread-conv',
+              'codex', 'provider-conv', 1, 'conversation', 'active', ${now}),
+            ('bot-revoke-state', 'session-work', ${now}, 'machine-old', 'thread-work',
+              'codex', 'provider-work', 1, 'work', 'active', ${now})
+        `;
+
+        const revoke = BotSwitchPeerHttp.makeRevokeLocalCoordinator(database);
+        yield* revoke({
+          machineId: "machine-old",
+          botId: "bot-revoke-state",
+          supersededByEpoch: 2,
+        });
+
+        const bindings = yield* sql<{
+          readonly session_id: string;
+          readonly role_kind: string;
+          readonly status: string;
+          readonly revoked_at: string | null;
+        }>`
+          SELECT session_id, role_kind, status, revoked_at
+          FROM bot_session_bindings
+          WHERE bot_id = 'bot-revoke-state'
+          ORDER BY session_id ASC
+        `;
+        assert.equal(bindings.length, 2);
+        const conversation = bindings.find((row) => row.session_id === "session-conversation");
+        const work = bindings.find((row) => row.session_id === "session-work");
+        assert.equal(conversation?.role_kind, "conversation");
+        assert.equal(conversation?.status, "revoked");
+        assert.isString(conversation?.revoked_at);
+        assert.equal(work?.role_kind, "work");
+        assert.equal(work?.status, "active");
+        assert.isNull(work?.revoked_at ?? null);
+
+        const states = yield* sql<{
+          readonly active_machine_id: string;
+          readonly active_epoch: number;
+          readonly status: string;
+          readonly pending_switch_id: string | null;
+        }>`
+          SELECT active_machine_id, active_epoch, status, pending_switch_id
+          FROM bot_coordinator_state
+          WHERE bot_id = 'bot-revoke-state'
+        `;
+        assert.deepStrictEqual(
+          states.map((row) => ({
+            activeMachineId: row.active_machine_id,
+            activeEpoch: Number(row.active_epoch),
+            status: row.status,
+            pendingSwitchId: row.pending_switch_id,
+          })),
+          [
+            {
+              activeMachineId: "revoked-superseded",
+              activeEpoch: 2,
+              status: "recovering",
+              pendingSwitchId: null,
+            },
+          ],
+        );
+        const bots = yield* sql<{ readonly active_epoch: number }>`
+          SELECT active_epoch FROM bots WHERE bot_id = 'bot-revoke-state'
+        `;
+        assert.equal(Number(bots[0]?.active_epoch), 2);
       }),
     ),
 );

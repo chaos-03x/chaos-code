@@ -367,7 +367,10 @@ const VerifiedSnapshotPayloadSchema = Schema.Struct({
   verifiedFiles: Schema.Int,
 });
 
-const RevokeAckPayloadSchema = Schema.Struct({ revoked: Schema.Boolean });
+const RevokeAckPayloadSchema = Schema.Struct({
+  revoked: Schema.Boolean,
+  enforcedLocally: Schema.Boolean,
+});
 
 const decodeProbeChecks = Schema.decodeUnknownOption(
   Schema.fromJsonString(ProbeChecksPayloadSchema),
@@ -507,13 +510,13 @@ export const createHttpBotSwitchPeerTransport = (
         decode: decodeRevokeAck,
       }).pipe(
         Effect.flatMap((ack) =>
-          ack.revoked
+          ack.revoked && ack.enforcedLocally
             ? Effect.void
             : Effect.fail(
                 new BotSwitchPeerError({
                   machineId: input.machineId,
                   operation: "revokeOldCoordinator",
-                  reason: "Source answered without confirming revocation.",
+                  reason: "Source answered without confirming local revocation enforcement.",
                 }),
               ),
         ),
@@ -2150,12 +2153,24 @@ const releaseMoveRequest = (
 
 // Matches BotBackupService.BOT_POST_RESTORE_RECONFIRM_MACHINE_ID without importing its Node-only module.
 const RESTORE_PENDING_MACHINE_ID = "restore-pending";
+// Set by the peer revoke handler; a revoked host can never self-reconfirm without a fresh preflight.
+const REVOKED_SUPERSEDED_MACHINE_ID = "revoked-superseded";
 
 const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoordinator")(
   function* (sql: SqlClient.SqlClient, input: ReconfirmCoordinatorInput) {
     return yield* sql.withTransaction(
       Effect.gen(function* () {
         const state = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
+        if (
+          input.machineId === RESTORE_PENDING_MACHINE_ID ||
+          input.machineId === REVOKED_SUPERSEDED_MACHINE_ID
+        ) {
+          return yield* new BotSwitchConflictError({
+            botId: input.botId,
+            switchId: state.pendingSwitchId ?? "",
+            reason: `sentinel target machine ${input.machineId} cannot be reconfirmed; reconfirm a real machine`,
+          });
+        }
         if (state.status !== "recovering") {
           return yield* new BotSwitchIllegalStateError({
             botId: input.botId,
@@ -2180,6 +2195,23 @@ const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoor
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
         const nowIso = DateTime.formatIso(now);
+        if (state.activeMachineId === REVOKED_SUPERSEDED_MACHINE_ID) {
+          const preflightValidation = yield* validateVerifiedPreflight(
+            sql,
+            input.botId,
+            state.activeEpoch,
+            input.machineId,
+            nowMs,
+            true,
+          );
+          if (!preflightValidation.ok) {
+            return yield* new BotPreflightFailedError({
+              botId: input.botId,
+              targetMachineId: input.machineId,
+              failures: [...new Set(preflightValidation.failures)],
+            });
+          }
+        }
         if (state.pendingSwitchId !== null) {
           const switchRow = yield* getSwitchRow(sql, state.pendingSwitchId);
           if (switchRow === undefined) {
@@ -2236,6 +2268,7 @@ const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoor
           }
         } else if (
           state.activeMachineId !== RESTORE_PENDING_MACHINE_ID &&
+          state.activeMachineId !== REVOKED_SUPERSEDED_MACHINE_ID &&
           input.machineId !== state.activeMachineId
         ) {
           const preflightValidation = yield* validateVerifiedPreflight(
