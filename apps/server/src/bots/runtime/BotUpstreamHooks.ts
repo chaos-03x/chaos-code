@@ -61,6 +61,11 @@ export class BotTurnContextHook extends Context.Service<
     readonly onTurnContextDelivered: (input: BotTurnContextDeliveredInput) => Effect.Effect<void>;
     readonly onTurnCompleted?: (input: BotTurnCompletedInput) => Effect.Effect<void>;
     readonly onCompactionCompleted?: (input: BotCompactionCompletedInput) => Effect.Effect<void>;
+    /** Fast check so ordinary terminal runs never read thread records for bot hooks. */
+    readonly isBotThread?: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<boolean>;
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotTurnContextHook") {}
 
@@ -178,6 +183,7 @@ export const layerBotTurnContextHookNoop: Layer.Layer<BotTurnContextHook> = Laye
     ),
     onTurnCompleted: Effect.fn("BotTurnContextHook.onTurnCompleted")(() => Effect.void),
     onCompactionCompleted: Effect.fn("BotTurnContextHook.onCompactionCompleted")(() => Effect.void),
+    isBotThread: Effect.fn("BotTurnContextHook.isBotThread")(() => Effect.succeed(false)),
   }),
 );
 

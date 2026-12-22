@@ -120,6 +120,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import { isQuietBotResult, quietBotResultText } from "@t3tools/shared/botQuietResult";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
@@ -181,6 +182,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
+import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
   cancelledBeforeStart,
@@ -20192,6 +20194,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
     if (Option.isNone(environment)) return;
     const environmentId = yield* environment.value.getEnvironmentId;
+    if (hook.value.isBotThread !== undefined) {
+      const isBotThread = yield* hook.value.isBotThread({ environmentId, threadId }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot thread classification hook failed", {
+                environmentId,
+                threadId,
+                runId: run.id,
+                cause,
+              }).pipe(Effect.as(false)),
+        ),
+      );
+      if (!isBotThread) return;
+    }
     const records = yield* projectionStore.getThreadRecords(threadId, ["messages", "turnItems"], {
       messageIds: [run.userMessageId],
       turnItemRunIds: [run.id],
@@ -20217,13 +20234,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (run.status !== "completed" || onTurnCompleted === undefined) return;
     const userMessage = records.messages.find((message) => message.id === run.userMessageId);
     const ownerTurn =
-      userMessage === undefined
-        ? true
-        : userMessage.createdBy === "user" &&
-          userMessage.scheduledTaskId === undefined &&
-          userMessage.notification === undefined &&
-          userMessage.delegatedCompletion === undefined &&
-          !userMessage.text.trimStart().startsWith("/");
+      userMessage !== undefined &&
+      userMessage.createdBy === "user" &&
+      userMessage.scheduledTaskId === undefined &&
+      userMessage.notification === undefined &&
+      userMessage.delegatedCompletion === undefined &&
+      !isSlashCommandMessage(userMessage);
     if (!ownerTurn) return;
     const hasAssistantReply = records.turnItems.some(
       (item) =>
@@ -20232,7 +20248,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !item.streaming &&
         item.phase !== "commentary" &&
         item.phase !== "partial_answer" &&
-        (item.text.trim().length > 0 || (item.attachments?.length ?? 0) > 0),
+        !isQuietBotResult(item.text) &&
+        (quietBotResultText(item.text).trim().length > 0 || (item.attachments?.length ?? 0) > 0),
     );
     yield* onTurnCompleted({
       environmentId,

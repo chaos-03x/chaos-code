@@ -1413,7 +1413,20 @@ const make = Effect.gen(function* () {
       if (target.kind === "new_blank" || target.kind === "new_template") {
         const conversationService = yield* resolveConversationService();
         if (conversationService !== undefined) {
-          yield* conversationService.ensureChatReady(botId, chatId);
+          const view = yield* conversationService.ensureChatReady(botId, chatId);
+          if (
+            view.locationState !== "ready" ||
+            view.threadId === null ||
+            String(view.threadId).trim().length === 0
+          ) {
+            const reason = `bot chat ${chatId} is not ready (${view.locationState ?? "unbound"})`;
+            yield* markHandoffFailed(handoffId, "move", null, reason).pipe(Effect.ignore);
+            return yield* new BotHandoffFlowError({
+              handoffId,
+              stage: "move",
+              reason,
+            });
+          }
         }
       }
       if (row.chat_id !== chatId) {

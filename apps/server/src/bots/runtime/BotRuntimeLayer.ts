@@ -790,6 +790,26 @@ interface PendingTurnContext {
 }
 
 const PENDING_TURN_CONTEXT_LIMIT = 64;
+const THREAD_SESSION_LIMIT = 2048;
+
+/** Tracks provider sessions per thread with bounded memory, evicting the oldest thread entry. */
+export const rememberBoundedThreadSession = (
+  threadSessions: Map<string, Set<string>>,
+  threadId: ThreadId,
+  sessionId: string,
+  limit: number = THREAD_SESSION_LIMIT,
+): void => {
+  const key = String(threadId);
+  const sessions = threadSessions.get(key) ?? new Set<string>();
+  sessions.add(sessionId);
+  threadSessions.delete(key);
+  threadSessions.set(key, sessions);
+  while (threadSessions.size > limit) {
+    const oldest = threadSessions.keys().next().value;
+    if (oldest === undefined) break;
+    threadSessions.delete(oldest);
+  }
+};
 
 export const layerBotTurnContextHook: Layer.Layer<
   BotUpstreamHooks.BotTurnContextHook,
@@ -813,10 +833,7 @@ export const layerBotTurnContextHook: Layer.Layer<
     const pendingTurnContexts = yield* Ref.make<ReadonlyMap<string, PendingTurnContext>>(new Map());
     const threadSessions = new Map<string, Set<string>>();
     const rememberThreadSession = (threadId: ThreadId, sessionId: string) => {
-      const key = String(threadId);
-      const sessions = threadSessions.get(key) ?? new Set<string>();
-      sessions.add(sessionId);
-      threadSessions.set(key, sessions);
+      rememberBoundedThreadSession(threadSessions, threadId, sessionId);
     };
 
     const rememberPendingTurnContext = (runId: string, pending: PendingTurnContext) =>
@@ -957,7 +974,14 @@ export const layerBotTurnContextHook: Layer.Layer<
         return;
       }
       const sessions = new Set<string>(threadSessions.get(String(input.threadId)) ?? []);
-      if (role.kind === "conversation") sessions.add(String(role.chatId));
+      if (role.kind === "conversation") {
+        sessions.add(String(role.chatId));
+        const chats = yield* repository
+          .listChats(role.botId)
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+        const chat = chats.find((candidate) => candidate.chatId === role.chatId);
+        if (chat !== undefined) sessions.add(chatSessionIdOf(chat));
+      }
       const bindings = yield* database
         .transaction(
           Effect.flatMap(
@@ -1000,6 +1024,17 @@ export const layerBotTurnContextHook: Layer.Layer<
         (input: BotUpstreamHooks.BotCompactionCompletedInput) =>
           onCompactionCompleted(input).pipe(Effect.ignore),
       ),
+      isBotThread: Effect.fn("BotUpstreamHooks.BotTurnContextHook.isBotThread")(function* (input) {
+        const resolved = yield* Effect.result(
+          conversation.resolveThreadRole(input.environmentId, input.threadId),
+        );
+        if (resolved._tag === "Failure") return false;
+        const role = resolved.success;
+        return (
+          role.kind === "conversation" ||
+          (role.kind === "work" && role.control.state === "bot_managed")
+        );
+      }),
     });
   }),
 );

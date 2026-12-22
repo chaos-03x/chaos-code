@@ -39,6 +39,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as BotService from "./BotService.ts";
 
 export class BotConversationError extends Schema.TaggedError<BotConversationError>()(
@@ -88,6 +89,8 @@ export interface BotConversationCreateResult {
 export interface BotHomeChatResetInput {
   readonly botId: string;
   readonly chatId?: string | undefined;
+  readonly title?: string | null | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface BotHomeChatResetResult {
@@ -782,6 +785,16 @@ const make = Effect.gen(function* () {
     } satisfies LaunchOutcome;
   });
 
+  const nextGenerationFor = (existing: ChatBindingRow | undefined): number => {
+    if (existing === undefined) return 1;
+    const staleReady =
+      existing.status === "ready" &&
+      (existing.is_current !== 1 || existing.thread_id.trim().length === 0);
+    return existing.status === "closed" || existing.status === "superseded" || staleReady
+      ? Number(existing.generation) + 1
+      : Number(existing.generation);
+  };
+
   const ensureChatThreadReady = Effect.fn("BotConversationService.ensureChatThreadReady")(
     function* (input: {
       readonly bot: BotRepository.BotRecord;
@@ -792,9 +805,10 @@ const make = Effect.gen(function* () {
       const existing = yield* readBindingRow(input.chat.chatId);
       if (
         existing !== undefined &&
-        (existing.status === "ready" ||
-          existing.status === "closed" ||
-          existing.status === "superseded")
+        existing.status === "ready" &&
+        existing.is_current === 1 &&
+        existing.thread_id.trim().length > 0 &&
+        Number(existing.generation) === input.generation
       ) {
         return viewFor(input.chat, existing);
       }
@@ -900,10 +914,11 @@ const make = Effect.gen(function* () {
     const refreshedChats = yield* repository.listChats(created.bot.botId);
     const homeChatRecord =
       refreshedChats.find((chat) => chat.chatId === created.homeChat.chatId) ?? created.homeChat;
+    const existingBinding = yield* readBindingRow(homeChatRecord.chatId);
     const homeChat = yield* ensureChatThreadReady({
       bot: created.bot,
       chat: homeChatRecord,
-      generation: 1,
+      generation: nextGenerationFor(existingBinding),
       preferredModelSelection: input.modelSelection,
     });
     return {
@@ -919,10 +934,11 @@ const make = Effect.gen(function* () {
   )(function* (botId) {
     const bot = yield* repository.getBot(botId);
     const chat = yield* bots.openOrGetHomeChat(botId);
+    const existingBinding = yield* readBindingRow(chat.chatId);
     return yield* ensureChatThreadReady({
       bot,
       chat,
-      generation: 1,
+      generation: nextGenerationFor(existingBinding),
       preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
     });
   });
@@ -932,10 +948,11 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const bot = yield* repository.getBot(input.botId);
     const chat = yield* bots.openSideChat(input.botId, input.title);
+    const existingBinding = yield* readBindingRow(chat.chatId);
     return yield* ensureChatThreadReady({
       bot,
       chat,
-      generation: 1,
+      generation: nextGenerationFor(existingBinding),
       preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
     });
   });
@@ -960,16 +977,11 @@ const make = Effect.gen(function* () {
       existing !== undefined &&
       existing.status === "ready" &&
       existing.is_current === 1 &&
-      existing.thread_id.length > 0
+      existing.thread_id.trim().length > 0
     ) {
       return viewFor(chat, existing);
     }
-    const generation =
-      existing === undefined
-        ? 1
-        : existing.status === "closed" || existing.status === "superseded"
-          ? Number(existing.generation) + 1
-          : Number(existing.generation);
+    const generation = nextGenerationFor(existing);
     return yield* ensureChatThreadReady({
       bot,
       chat,
@@ -978,6 +990,33 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const compensateOrphanChatThread = Effect.fn("BotConversationService.compensateOrphanChatThread")(
+    function* (input: { readonly chatId: string; readonly threadId: ThreadId }) {
+      const management = yield* Effect.serviceOption(
+        ThreadManagementService.ThreadManagementService,
+      );
+      if (Option.isNone(management)) return;
+      yield* management.value
+        .dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make(`${bindingOperationId(input.chatId, 1)}:orphan-cleanup`),
+          threadId: input.threadId,
+        })
+        .pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to compensate an orphan bot chat thread", {
+                  chatId: input.chatId,
+                  threadId: input.threadId,
+                  cause,
+                }).pipe(Effect.asVoid),
+          ),
+        );
+    },
+  );
+
   const resetHomeChat: BotConversationService["Service"]["resetHomeChat"] = Effect.fn(
     "BotConversationService.resetHomeChat",
   )(function* (input) {
@@ -985,8 +1024,15 @@ const make = Effect.gen(function* () {
     const chats = yield* repository.listChats(input.botId);
     const currentHome = chats.find((chat) => chat.kind === "home" && chat.status === "open");
     const requestedChatId = trimOrNull(input.chatId);
+    if (input.chatId !== undefined && requestedChatId === null) {
+      return yield* new BotRepository.BotValidationError({
+        field: "chatId",
+        reason: "must not be empty",
+      });
+    }
     const newChatId = requestedChatId ?? `chat-${NodeCrypto.randomUUID()}`;
-    if (chats.some((chat) => chat.chatId === newChatId)) {
+    const existingChat = yield* readChatRow(newChatId);
+    if (existingChat !== undefined) {
       return yield* new BotRepository.BotConflictError({
         entity: "chat",
         id: newChatId,
@@ -1011,6 +1057,7 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const title = trimOrNull(input.title) ?? HOME_CHAT_TITLE;
     yield* run(
       "swapHomeChat",
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -1037,6 +1084,7 @@ const make = Effect.gen(function* () {
             );
           }
           const metadata = {
+            ...input.metadata,
             environmentId: String(environmentId),
             threadId: String(outcome.threadId),
             generation: 1,
@@ -1063,7 +1111,7 @@ const make = Effect.gen(function* () {
               ${newChatId},
               ${input.botId},
               'home',
-              ${HOME_CHAT_TITLE},
+              ${title},
               'open',
               NULL,
               ${encodeJson(metadata)},
@@ -1103,6 +1151,14 @@ const make = Effect.gen(function* () {
           `;
           yield* appendChatChange(sql, input.botId, newChatId, 1, nowIso);
         }),
+      ),
+    ).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : compensateOrphanChatThread({ chatId: newChatId, threadId: outcome.threadId }).pipe(
+              Effect.andThen(Effect.failCause(cause)),
+            ),
       ),
     );
 

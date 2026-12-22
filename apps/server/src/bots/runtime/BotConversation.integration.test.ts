@@ -33,6 +33,7 @@ import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotService from "./BotService.ts";
+import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
@@ -599,6 +600,14 @@ it.live("first run rides Home turns and ends only after a completed Home reply",
         });
         assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
       }
+
+      const afterQuiet = yield* homeTurn("run-home-after-quiet");
+      assert.isString(afterQuiet);
+      if (afterQuiet !== null) {
+        assert.include(afterQuiet, BOT_FIRST_RUN_RULES);
+        assert.include(afterQuiet, BOT_CREATED_KICKOFF);
+      }
+      assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
 
       const automationTurn = yield* homeTurn("run-home-automation", {
         firstRunEligible: false,
@@ -1255,3 +1264,187 @@ it.live(
       }),
     ),
 );
+
+it.live(
+  "ensureChatReady relaunches an open chat whose binding is superseded, closed or non-current",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const database = yield* BotDatabase.BotDatabase;
+
+        const created = yield* conversation.createBot({ name: "Stale binding bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chat.chatId;
+        const initialThreadId = created.homeChat.threadId;
+        assert.isNotNull(initialThreadId);
+
+        const setBinding = (status: string, isCurrent: number) =>
+          database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE chat_bindings
+                SET status = ${status}, is_current = ${isCurrent}
+                WHERE chat_id = ${chatId}
+              `,
+            ),
+          );
+
+        yield* setBinding("superseded", 0);
+        const afterSuperseded = yield* conversation.ensureChatReady(botId, chatId);
+        assert.equal(afterSuperseded.locationState, "ready");
+        assert.equal(afterSuperseded.generation, 2);
+        assert.isNotNull(afterSuperseded.threadId);
+        assert.notEqual(afterSuperseded.threadId, initialThreadId);
+
+        yield* setBinding("closed", 0);
+        const afterClosed = yield* conversation.ensureChatReady(botId, chatId);
+        assert.equal(afterClosed.locationState, "ready");
+        assert.equal(afterClosed.generation, 3);
+        assert.isNotNull(afterClosed.threadId);
+        assert.notEqual(afterClosed.threadId, afterSuperseded.threadId);
+
+        yield* setBinding("ready", 0);
+        const afterNonCurrent = yield* conversation.ensureChatReady(botId, chatId);
+        assert.equal(afterNonCurrent.locationState, "ready");
+        assert.equal(afterNonCurrent.generation, 4);
+        assert.isNotNull(afterNonCurrent.threadId);
+        assert.notEqual(afterNonCurrent.threadId, afterClosed.threadId);
+        const rows = yield* bindingRows(chatId);
+        assert.equal(rows[0]?.generation, 4);
+        assert.equal(rows[0]?.status, "ready");
+        assert.equal(rows[0]?.is_current, 1);
+
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`UPDATE chats SET status = 'closed' WHERE chat_id = ${chatId}`,
+          ),
+        );
+        const rejected = yield* Effect.flip(conversation.ensureChatReady(botId, chatId));
+        assert.equal(rejected._tag, "BotValidationError");
+      }),
+    ),
+);
+
+it.live("resetHomeChat compensates the newly launched native thread when the swap fails", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const repository = yield* BotRepository.BotRepository;
+      const database = yield* BotDatabase.BotDatabase;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+
+      const created = yield* conversation.createBot({ name: "Swap failure bot" });
+      const botId = created.bot.botId;
+      const before = yield* threads.listProjectThreads({ includeSubagents: true });
+      const beforeIds = before.map((thread) => String(thread.id)).toSorted();
+
+      const failingChatId = "chat-swap-failure";
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          sql.unsafe(
+            `CREATE TRIGGER fail_home_swap BEFORE INSERT ON chats WHEN NEW.chat_id = '${failingChatId}' BEGIN SELECT RAISE(ABORT, 'forced swap failure'); END`,
+          ),
+        ),
+      );
+
+      const failure = yield* Effect.flip(
+        conversation.resetHomeChat({ botId, chatId: failingChatId }),
+      );
+      assert.equal(failure._tag, "BotRepositoryStorageError");
+      assert.equal((yield* repository.getHomeChat(botId)).chatId, created.homeChat.chat.chatId);
+      const after = yield* threads.listProjectThreads({ includeSubagents: true });
+      assert.deepStrictEqual(after.map((thread) => String(thread.id)).toSorted(), beforeIds);
+    }),
+  ),
+);
+
+it.live("compaction marks a conversation chat's custom connector session compacted", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const repository = yield* BotRepository.BotRepository;
+      const turnContext = yield* BotTurnContextService.BotTurnContextService;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+
+      const created = yield* conversation.createBot({
+        name: "Connector compaction bot",
+        soulContent: "# Soul\nKeep the connector invariant.",
+      });
+      const botId = created.bot.botId;
+      yield* repository.writeHomeFile({
+        botId,
+        path: "MEMORY.md",
+        content: "Remember the connector fact.",
+      });
+      const sessionId = "connector-session-custom";
+      const chat = yield* repository.createChat({
+        botId,
+        kind: "side",
+        title: "Connector session",
+        metadata: { sessionId },
+      });
+      const view = yield* conversation.ensureChatReady(botId, chat.chatId);
+      assert.equal(view.locationState, "ready");
+      assert.isNotNull(view.threadId);
+      if (view.threadId === null) return;
+
+      yield* turnContext.prepareTurnContext(botId, sessionId, { firstRun: false });
+      yield* hook.onCompactionCompleted!({
+        environmentId,
+        threadId: view.threadId,
+      });
+
+      const after = yield* turnContext.prepareTurnContext(botId, sessionId, {
+        firstRun: false,
+      });
+      assert.deepStrictEqual(after.changedPaths, ["SOUL.md", "MEMORY.md"]);
+      assert.isString(after.changeNote);
+      if (after.changeNote === null) return;
+      assert.include(after.changeNote, "the conversation was compacted");
+      assert.include(after.preamble, "Keep the connector invariant.");
+      assert.include(after.preamble, "Remember the connector fact.");
+    }),
+  ),
+);
+
+it("caps remembered provider sessions per thread by evicting the oldest entry", () => {
+  const sessions = new Map<string, Set<string>>();
+  BotRuntimeLayer.rememberBoundedThreadSession(
+    sessions,
+    ThreadId.make("thread:session-0"),
+    "session-0",
+    3,
+  );
+  BotRuntimeLayer.rememberBoundedThreadSession(
+    sessions,
+    ThreadId.make("thread:session-1"),
+    "session-1",
+    3,
+  );
+  BotRuntimeLayer.rememberBoundedThreadSession(
+    sessions,
+    ThreadId.make("thread:session-2"),
+    "session-2",
+    3,
+  );
+  BotRuntimeLayer.rememberBoundedThreadSession(
+    sessions,
+    ThreadId.make("thread:session-1"),
+    "session-1b",
+    3,
+  );
+  BotRuntimeLayer.rememberBoundedThreadSession(
+    sessions,
+    ThreadId.make("thread:session-3"),
+    "session-3",
+    3,
+  );
+  assert.deepStrictEqual(
+    [...sessions.keys()],
+    ["thread:session-2", "thread:session-1", "thread:session-3"],
+  );
+  assert.deepStrictEqual([...sessions.get("thread:session-1")!], ["session-1", "session-1b"]);
+});

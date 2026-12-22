@@ -303,6 +303,16 @@ const make = Effect.gen(function* () {
    */
   const commitTurnContext: BotTurnContextService["Service"]["commitTurnContext"] = (tracker) =>
     Effect.sync(() => {
+      const existing = trackers.get(tracker.sessionId);
+      if (existing !== undefined && existing.compactionGen > tracker.compactionGen) {
+        trackers.set(tracker.sessionId, {
+          ...tracker,
+          soulDigest: EMPTY_COMPACTED_DIGEST,
+          memoryDigest: EMPTY_COMPACTED_DIGEST,
+          compactionGen: existing.compactionGen,
+        });
+        return;
+      }
       trackers.set(tracker.sessionId, tracker);
     });
 

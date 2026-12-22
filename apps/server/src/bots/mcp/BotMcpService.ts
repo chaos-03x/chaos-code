@@ -795,10 +795,16 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     );
   }
   if (isConversation) {
-    const chatBindingMatch = /^chat:(.+):g(\d+)$/.exec(row.binding_id);
+    const chatBindingMatch = /^chat:(.+):g([1-9]\d*)$/.exec(row.binding_id);
     const chatId = chatBindingMatch?.[1];
     const generation = chatBindingMatch === null ? undefined : Number(chatBindingMatch[2]);
-    if (chatId === undefined || generation === undefined || !Number.isSafeInteger(generation)) {
+    if (
+      chatId === undefined ||
+      generation === undefined ||
+      !Number.isSafeInteger(generation) ||
+      generation < 1 ||
+      chatBindingMatch?.[2] !== String(generation)
+    ) {
       return yield* bindingFailure(
         "This conversation binding has a malformed binding id; expected chat:<chatId>:g<generation>.",
       );
@@ -1239,27 +1245,6 @@ const toAutomationView = (automation: BotRepository.AutomationRecord): BotMcpAut
   lastRunAt: automation.lastRunAt,
   createdAt: automation.createdAt,
   updatedAt: automation.updatedAt,
-});
-
-const readChatRowWithSql = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, chatId: string) {
-  const rows = yield* sql<ChatRow>`
-    SELECT * FROM chats WHERE chat_id = ${chatId} LIMIT 1
-  `;
-  return rows[0];
-});
-
-const readOpenHomeChatRowWithSql = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  botId: string,
-) {
-  const rows = yield* sql<ChatRow>`
-    SELECT *
-    FROM chats
-    WHERE bot_id = ${botId} AND kind = 'home' AND status = 'open'
-    ORDER BY created_at DESC, chat_id DESC
-    LIMIT 1
-  `;
-  return rows[0];
 });
 
 const requireOwnedChatRow = Effect.fnUntraced(function* (
@@ -1983,17 +1968,17 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     }
     const conversation = yield* resolveConversationService();
     const readOpenHome = () =>
-      database
-        .transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            readOpenHomeChatRowWithSql(sql, binding.botId),
-          ),
-        )
-        .pipe(Effect.mapError(mapStorageFailure));
+      conversation.listChatsWithLocations(binding.botId, { kind: "home", status: "open" }).pipe(
+        Effect.map((views) => views.at(-1)),
+        Effect.mapError(mapConversationFailure),
+      );
     const readChat = (chatId: string) =>
-      database
-        .transaction(Effect.flatMap(SqlClient.SqlClient, (sql) => readChatRowWithSql(sql, chatId)))
-        .pipe(Effect.mapError(mapStorageFailure));
+      conversation
+        .getChatView(chatId)
+        .pipe(
+          Effect.catchTags({ BotNotFoundError: () => Effect.undefined }),
+          Effect.mapError(mapConversationFailure),
+        );
 
     if (kind === "home") {
       const openHome = yield* readOpenHome();
@@ -2055,16 +2040,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       const existing = yield* readChat(explicitChatId);
       if (existing !== undefined) {
         const openHome = yield* readOpenHome();
-        const homeChatId = openHome?.chat_id ?? null;
+        const homeChatId = openHome?.chat.chatId ?? null;
         if (
-          existing.bot_id !== binding.botId ||
-          existing.kind !== "side" ||
-          existing.parent_chat_id !== homeChatId
+          existing.chat.botId !== binding.botId ||
+          existing.chat.kind !== "side" ||
+          existing.chat.parentChatId !== homeChatId
         ) {
           return yield* invalidRequest(`Bot chat "${explicitChatId}" already exists.`);
         }
         const view = yield* conversation
-          .ensureChatReady(binding.botId, existing.chat_id)
+          .ensureChatReady(binding.botId, existing.chat.chatId)
           .pipe(Effect.mapError(mapConversationFailure));
         return {
           botId: binding.botId,
@@ -2079,7 +2064,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       if (repository !== undefined) {
         const openHome = yield* readOpenHome();
         const homeChatId =
-          openHome?.chat_id ??
+          openHome?.chat.chatId ??
           (yield* conversation
             .openHomeChat(binding.botId)
             .pipe(Effect.mapError(mapConversationFailure))).chat.chatId;

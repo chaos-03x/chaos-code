@@ -456,6 +456,42 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+/**
+ * Commits a background-compaction provider-thread switch and then runs its bot completion
+ * notification inside the same uninterruptible boundary. Hook failures are logged and never
+ * abort the commit.
+ */
+export const commitBackgroundCompactionApply = Effect.fn(
+  "orchestrationV2.providerTurnStart.commitBackgroundCompactionApply",
+)(function* <Outcome extends string, E, R>(input: {
+  readonly write: Effect.Effect<Outcome, E, R>;
+  readonly isCommitted: (outcome: Outcome) => boolean;
+  readonly onCommitState: (committed: boolean) => void;
+  readonly onCommitted: Effect.Effect<void>;
+  readonly context?: Readonly<Record<string, unknown>> | undefined;
+}): Effect.fn.Return<Outcome, E, R> {
+  return yield* Effect.uninterruptible(
+    Effect.gen(function* () {
+      const outcome = yield* input.write;
+      const committed = input.isCommitted(outcome);
+      input.onCommitState(committed);
+      if (committed) {
+        yield* input.onCommitted.pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Bot compaction completion hook failed", {
+                ...input.context,
+                cause,
+              }).pipe(Effect.asVoid),
+          ),
+        );
+      }
+      return outcome;
+    }),
+  );
+});
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -933,32 +969,34 @@ export const layer: Layer.Layer<
             }),
         );
         const command = reason === "compaction_command";
-        return yield* writeBeforeStart({
-          run,
-          rootNode,
-          attempt,
-          turnItems: input.projection.turnItems,
-          signal,
-          status: command ? "completed" : "starting",
-          now,
-          startedAt: now,
-          providerInstanceId: run.providerInstanceId,
-          itemProviderThreadId: providerThread.id,
-          item,
-          providerThreadUpdate: command ? { ...switched, status: "idle" } : switched,
-          beforeWrite: enabled.pipe(
-            Effect.flatMap((on) =>
-              on ? backgroundCompactions.release(compaction) : Effect.succeed(false),
+        return yield* commitBackgroundCompactionApply({
+          write: writeBeforeStart({
+            run,
+            rootNode,
+            attempt,
+            turnItems: input.projection.turnItems,
+            signal,
+            status: command ? "completed" : "starting",
+            now,
+            startedAt: now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: providerThread.id,
+            item,
+            providerThreadUpdate: command ? { ...switched, status: "idle" } : switched,
+            beforeWrite: enabled.pipe(
+              Effect.flatMap((on) =>
+                on ? backgroundCompactions.release(compaction) : Effect.succeed(false),
+              ),
             ),
-          ),
-          additionalEvents: carriedHandoffs,
+            additionalEvents: carriedHandoffs,
+          }),
+          isCommitted: (outcome) => outcome === "switched" || outcome === "settled",
+          onCommitState: (value) => {
+            committed = value;
+          },
+          onCommitted: notifyBotCompactionCompleted(run.threadId),
+          context: logContext,
         }).pipe(
-          Effect.tap((outcome) =>
-            Effect.sync(() => {
-              committed = outcome === "switched" || outcome === "settled";
-            }),
-          ),
-          Effect.uninterruptible,
           Effect.tap((outcome) =>
             Effect.logInfo("background compaction apply", { ...logContext, reason, outcome }),
           ),
@@ -974,9 +1012,6 @@ export const layer: Layer.Layer<
                 .release(compaction)
                 .pipe(Effect.andThen(input.discard?.(compaction.prepared) ?? Effect.void)),
       );
-      if (outcome === "switched" || outcome === "settled") {
-        yield* notifyBotCompactionCompleted(run.threadId);
-      }
       return outcome;
     });
 
@@ -2988,7 +3023,7 @@ export const layer: Layer.Layer<
           message.scheduledTaskId === undefined &&
           message.notification === undefined &&
           message.delegatedCompletion === undefined &&
-          !message.text.trimStart().startsWith("/"));
+          !isSlashCommandMessage(message));
       const botTurnContext = Option.isSome(botTurnContextHook)
         ? yield* botTurnContextHook.value
             .resolveTurnContext({

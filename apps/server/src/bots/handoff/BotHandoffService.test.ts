@@ -38,6 +38,7 @@ type HarnessServices =
 
 interface HarnessOptions {
   readonly conversation?: boolean | undefined;
+  readonly failLaunch?: boolean | undefined;
 }
 
 const handoffProvider = Schema.decodeSync(ServerProvider)({
@@ -65,53 +66,65 @@ const handoffProvider = Schema.decodeSync(ServerProvider)({
 const sourceEnvironment = EnvironmentId.make("env-source");
 const workerEnvironment = EnvironmentId.make("env-remote-worker");
 
-const conversationSupportLayer = Layer.mergeAll(
-  Layer.effect(
-    ThreadLaunchService.ThreadLaunchService,
-    Effect.sync(() => {
-      let launches = 0;
-      return ThreadLaunchService.ThreadLaunchService.of({
-        launch: () =>
-          Effect.sync(() => {
-            launches += 1;
-            return {
-              threadId: ThreadId.make(`thread:bot-handoff-native-${launches}`),
-              projection: {} as never,
-              resumed: false,
-            };
-          }),
-        checkWorktreeBase: () => Effect.void,
-        isNonGitProject: () => Effect.succeed(false),
-        childWorktreeRepositories: () => Effect.undefined,
-        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
-        retryPreparation: () => Effect.die("unused in the bot handoff harness"),
-        prepareRun: () => Effect.void,
-      });
-    }),
-  ),
-  Layer.succeed(
-    ManagedProjectFolders.ManagedProjectFolders,
-    ManagedProjectFolders.ManagedProjectFolders.of({
-      scratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
-      settledScratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
-      ensureScratchProject: Effect.succeed({
-        projectId: ProjectId.make("project:bot-handoff-native"),
+const conversationSupportLayer = (options?: HarnessOptions) =>
+  Layer.mergeAll(
+    Layer.effect(
+      ThreadLaunchService.ThreadLaunchService,
+      Effect.sync(() => {
+        let launches = 0;
+        return ThreadLaunchService.ThreadLaunchService.of({
+          launch: (input) => {
+            if (options?.failLaunch === true) {
+              return Effect.fail(
+                new ThreadLaunchService.ThreadLaunchError({
+                  operation: "create-thread",
+                  commandId: input.commandId,
+                  projectId: input.projectId,
+                  cause: new Error("simulated thread launch failure"),
+                }),
+              );
+            }
+            return Effect.sync(() => {
+              launches += 1;
+              return {
+                threadId: ThreadId.make(`thread:bot-handoff-native-${launches}`),
+                projection: {} as never,
+                resumed: false,
+              };
+            });
+          },
+          checkWorktreeBase: () => Effect.void,
+          isNonGitProject: () => Effect.succeed(false),
+          childWorktreeRepositories: () => Effect.undefined,
+          resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+          retryPreparation: () => Effect.die("unused in the bot handoff harness"),
+          prepareRun: () => Effect.void,
+        });
       }),
-      isScratchProject: () => Effect.succeed(true),
-      folderForThread: () => Effect.succeedNone,
-      namedProjectsRoot: "/tmp/bot-handoff-projects",
-      createNamedProject: () => Effect.die("unused in the bot handoff harness"),
-    }),
-  ),
-  Layer.succeed(
-    ServerEnvironment.ServerEnvironment,
-    ServerEnvironment.ServerEnvironment.of({
-      getEnvironmentId: Effect.succeed(sourceEnvironment),
-      getDescriptor: Effect.succeed({ environmentId: sourceEnvironment } as never),
-    }),
-  ),
-  ProviderRegistryMock.layer([handoffProvider]),
-);
+    ),
+    Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-handoff-native"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-handoff-projects",
+        createNamedProject: () => Effect.die("unused in the bot handoff harness"),
+      }),
+    ),
+    Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(sourceEnvironment),
+        getDescriptor: Effect.succeed({ environmentId: sourceEnvironment } as never),
+      }),
+    ),
+    ProviderRegistryMock.layer([handoffProvider]),
+  );
 
 const harnessLayer = (stateDir: string, options?: HarnessOptions) => {
   const database = BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
@@ -126,7 +139,7 @@ const harnessLayer = (stateDir: string, options?: HarnessOptions) => {
   }
   const conversation = BotConversationService.layer.pipe(
     Layer.provideMerge(Layer.mergeAll(botService, repository, database)),
-    Layer.provideMerge(conversationSupportLayer),
+    Layer.provideMerge(conversationSupportLayer(options)),
   );
   return BotHandoffService.layer.pipe(Layer.provideMerge(Layer.mergeAll(base, conversation)));
 };
@@ -1159,6 +1172,48 @@ describe("BotHandoffService", () => {
         { conversation: true },
       ),
     ),
+  );
+
+  it.effect(
+    "a new_blank handoff fails before ownership move or notify when its Home thread cannot launch",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+            const sourceThreadId = ThreadId.make("thread-native-home-launch-fail");
+            const before = yield* control.getState(sourceEnvironment, sourceThreadId);
+            let notifyCalls = 0;
+            const failure = flowError(
+              yield* Effect.flip(
+                handoff.handOffThread({
+                  sourceEnvironmentId: sourceEnvironment,
+                  sourceThreadId,
+                  messagePosition: 1,
+                  target: { kind: "new_blank", name: "Launch Fail Native Bot" },
+                  goal: "Do not move the source thread",
+                  clientRequestId: "handoff-native-home-launch-fail",
+                  notifyBot: async () => {
+                    notifyCalls += 1;
+                    return "should-not-notify";
+                  },
+                }),
+              ),
+            );
+            assert.equal(notifyCalls, 0);
+            assert.equal(failure.stage, "move");
+            const after = yield* control.getState(sourceEnvironment, sourceThreadId);
+            assert.equal(after.state, "user_owned");
+            assert.equal(after.controlVersion, before.controlVersion);
+            const row = yield* handoffRow(failure.handoffId);
+            assert.notEqual(row?.status, "completed");
+            assert.notEqual(row?.status, "pending_delivery");
+          }),
+          { conversation: true, failLaunch: true },
+        ),
+      ),
   );
 
   it.effect(
