@@ -591,12 +591,19 @@ export interface BotWaitAnswerPayload {
   readonly expectedVersion?: number;
 }
 
-/** One intent key per wait: every retry of the same decision reuses its request id. */
+/**
+ * One intent key per wait decision: every retry of the same decision reuses its request id, while a
+ * changed decision (a different kind or an edited answer) answers under a fresh one instead of
+ * tripping the server's `client_request_id_reused` guard.
+ */
 export function botWaitAnswerIntentKey(input: {
   readonly botId: string;
   readonly waitId: string;
+  readonly decision: BotWaitDecisionInput;
 }): string {
-  return `${input.botId.trim()}:${input.waitId.trim()}`;
+  return `${input.botId.trim()}:${input.waitId.trim()}:${input.decision.kind}:${
+    trimmedOrNull(input.decision.text) ?? ""
+  }`;
 }
 
 export function buildBotWaitAnswerPayload(

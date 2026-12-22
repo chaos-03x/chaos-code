@@ -3190,7 +3190,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             payload: { ...queuedRun, queueHeld: true },
           },
         ]);
-        return;
+        // A quarantined run must not strand the runs behind it: only the first queued run is
+        // examined, so a queue pass asks for the next one. An explicit start of this run ends here.
+        return options?.queuedRunId === undefined ? true : undefined;
       }
       // A scheduled delivery starts on the thread's current pick, so /goal must suit that provider.
       yield* ensureGoalCommandSupported(
@@ -3985,11 +3987,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A second pass starts the first run exempt from the provider failure hold.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
+  // A later pass starts the next unheld queued run after one was held (a quarantined bot command
+  // or a provider failure hold). Each pass holds at least one run, so the queue bounds the loop.
+  const startNextQueuedRun = (
+    ...args: Parameters<typeof startNextQueuedRunOnce>
+  ): ReturnType<typeof startNextQueuedRunOnce> =>
+    Effect.suspend(() => startNextQueuedRunOnce(...args)).pipe(
       Effect.flatMap((runLeftUnheld) =>
-        runLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+        runLeftUnheld === true ? startNextQueuedRun(args[0]) : Effect.void,
       ),
     );
 
@@ -19525,6 +19530,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
+    // A bot send refused before its commit never reached the target, so the queued-command guard
+    // it registered is dropped again. A guard a takeover already quarantined is left on record.
+    const releaseBotDispatchGuard = Effect.fnUntraced(function* () {
+      if (command.type !== "message.dispatch") return;
+      const botControl = yield* botOrchestrationControl;
+      if (botControl === undefined) return;
+      yield* botControl
+        .onDispatchRejected({
+          threadId: command.threadId,
+          commandId: command.commandId,
+        })
+        .pipe(Effect.ignore);
+    });
+
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined) {
@@ -19582,7 +19601,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         requeueUnreadSteers(command.threadId).pipe(
           Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
         ),
-      );
+      ).pipe(Effect.tapError(() => releaseBotDispatchGuard()));
     }
 
     const plan = yield* dispatchOnce(command, cascadeIds, pendingRestartStop).pipe(
@@ -19626,11 +19645,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorSteerBlockedByQuestionError"
           ) {
+            yield* releaseBotDispatchGuard();
             return yield* cause;
           }
           // Resolving a turn's policy refuses the same way, from inside the decision.
           const ceiling = runtimePolicyCeilingCause(cause);
           if (ceiling !== undefined) {
+            yield* releaseBotDispatchGuard();
             const { threadId, runtimeMode, maxRuntimeMode, organization } = ceiling;
             return yield* new OrchestratorRuntimeModeAboveCeilingError({
               commandId: command.commandId,
@@ -19647,17 +19668,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return yield* cause;
           }
           // The send never reached the target, so its bot queued-command guard is released.
-          if (command.type === "message.dispatch") {
-            const botControl = yield* botOrchestrationControl;
-            if (botControl !== undefined) {
-              yield* botControl
-                .onDispatchRejected({
-                  threadId: command.threadId,
-                  commandId: command.commandId,
-                })
-                .pipe(Effect.ignore);
-            }
-          }
+          yield* releaseBotDispatchGuard();
           const rejectedAt = yield* DateTime.now;
           const receipt = yield* eventSink
             .commitRejectedCommand({

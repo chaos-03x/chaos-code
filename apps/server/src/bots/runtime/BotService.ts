@@ -1,3 +1,4 @@
+import { EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -39,6 +40,7 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE = "chat.close.summary";
 
@@ -370,6 +372,24 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
   );
   const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
+  // Captured once so a side chat closed before its Home chat has a binding still addresses the
+  // machine it runs on, instead of a literal placeholder no drainer owns.
+  const localEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const capturedEnvironmentId = Option.isSome(localEnvironment)
+    ? yield* localEnvironment.value.getEnvironmentId.pipe(
+        Effect.map((id) => String(id)),
+        Effect.orElseSucceed(() => null),
+      )
+    : null;
+  const resolveLocalEnvironmentId = Effect.fnUntraced(function* () {
+    if (capturedEnvironmentId !== null) return capturedEnvironmentId;
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    if (Option.isNone(environment)) return null;
+    return yield* environment.value.getEnvironmentId.pipe(
+      Effect.map((id) => String(id)),
+      Effect.orElseSucceed(() => null),
+    );
+  });
 
   const isBotRepositoryStorageError = Schema.is(BotRepository.BotRepositoryStorageError);
   const storageError = (operation: string, cause: unknown): BotRepository.BotRepositoryError =>
@@ -1249,11 +1269,23 @@ const make = Effect.gen(function* () {
             LIMIT 1
           `;
           const homeBinding = homeBindingRows[0];
-          const sideEnvironmentId =
-            typeof side.metadata["environmentId"] === "string"
-              ? side.metadata["environmentId"]
-              : null;
-          const targetEnvironmentId = homeBinding?.environment_id ?? sideEnvironmentId ?? "local";
+          const coordinatorRows = yield* sql<{ readonly active_machine_id: string }>`
+            SELECT active_machine_id
+            FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ active_machine_id: string }>));
+          const capturedEnvironmentId = yield* resolveLocalEnvironmentId();
+          // A summary this machine cannot address would sit undrained forever, so it is skipped
+          // rather than pinned to a placeholder environment no coordinator owns.
+          const targetEnvironmentId =
+            [
+              homeBinding?.environment_id ?? "",
+              coordinatorRows[0]?.active_machine_id ?? "",
+              capturedEnvironmentId ?? "",
+            ]
+              .map((candidate) => candidate.trim())
+              .find((candidate) => candidate.length > 0) ?? null;
           const targetThreadId =
             homeBinding !== undefined && homeBinding.thread_id.length > 0
               ? homeBinding.thread_id
@@ -1276,22 +1308,31 @@ const make = Effect.gen(function* () {
             clean,
             handedOver: handover.ok ? handover.handedOver : false,
           };
-          const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
-            {
-              actionId: summaryActionId,
-              idempotencyKey: summaryActionId,
-              targetEnvironmentId,
-              targetThreadId,
-              commandType: BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE,
-              payload: summaryPayload,
-              itemId: null,
-              botId: input.botId,
-              botEpoch: bot.activeEpoch,
-              controlVersion: null,
-              bindingId: null,
-            },
-            Effect.void,
-          );
+          let enqueuedActionId = "";
+          if (targetEnvironmentId === null) {
+            yield* Effect.logWarning(
+              "Closed a side chat without a summary delivery: no environment owns this bot yet",
+              { botId: input.botId, chatId: input.chatId },
+            );
+          } else {
+            const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
+              {
+                actionId: summaryActionId,
+                idempotencyKey: summaryActionId,
+                targetEnvironmentId: EnvironmentId.make(targetEnvironmentId),
+                targetThreadId,
+                commandType: BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE,
+                payload: summaryPayload,
+                itemId: null,
+                botId: input.botId,
+                botEpoch: bot.activeEpoch,
+                controlVersion: null,
+                bindingId: null,
+              },
+              Effect.void,
+            );
+            enqueuedActionId = enqueued.actionId;
+          }
           return {
             chat: closedChat,
             migration: {
@@ -1302,7 +1343,7 @@ const make = Effect.gen(function* () {
               migratedItemIds,
               migratedWaitIds,
               pendingOutboxActionIds,
-              summaryActionId: enqueued.actionId,
+              summaryActionId: enqueuedActionId,
               clean,
             } satisfies ClosedSideChatMigrationSummary,
           };

@@ -163,7 +163,7 @@ function chatStatusLabel(gt: ReturnType<typeof useGT>, status: BotChatView["stat
  * The chat's native T3 thread, or the honest state of a thread that does not exist yet. The
  * Bot UI never renders its own composer: a chat is read in the thread the server bound to it.
  */
-function NativeChatThread({
+export function NativeChatThread({
   chat,
   disabled,
   onOpen,
@@ -195,10 +195,19 @@ function NativeChatThread({
     );
   }
   const state = chat.locationState ?? null;
-  if (state === "closed") {
-    return (
-      <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
-        <span className="text-muted-foreground">{gt`This chat's native thread is closed.`}</span>
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
+      <span className="text-muted-foreground" data-testid="bot-chat-thread-state">
+        {state === "closed"
+          ? gt`This chat's native thread is closed.`
+          : state === "preparing"
+            ? gt`Preparing the native thread…`
+            : state === "failed"
+              ? gt`The native thread could not start.`
+              : gt`No native thread yet.`}
+      </span>
+      {/* Only an open chat can be prepared: bots.chats.ensureReady rejects a closed one every time. */}
+      {chat.status === "open" ? (
         <Button
           type="button"
           size="micro"
@@ -210,29 +219,7 @@ function NativeChatThread({
           <RefreshCwIcon />
           {gt`Retry`}
         </Button>
-      </div>
-    );
-  }
-  return (
-    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
-      <span className="text-muted-foreground" data-testid="bot-chat-thread-state">
-        {state === "preparing"
-          ? gt`Preparing the native thread…`
-          : state === "failed"
-            ? gt`The native thread could not start.`
-            : gt`No native thread yet.`}
-      </span>
-      <Button
-        type="button"
-        size="micro"
-        variant="outline"
-        disabled={disabled}
-        data-testid="bot-chat-thread-retry"
-        onClick={onRetry}
-      >
-        <RefreshCwIcon />
-        {gt`Retry`}
-      </Button>
+      ) : null}
     </div>
   );
 }

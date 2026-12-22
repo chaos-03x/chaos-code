@@ -14,6 +14,7 @@ import {
   MessageId,
   ProviderInstanceId,
   ProviderSessionId,
+  RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -1006,6 +1007,12 @@ export const layerBotUpstreamHooks: Layer.Layer<
 export interface BotThreadTurnServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
   readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  /**
+   * A Bot conversation thread is created and owned by its chat binding. It must never get a
+   * `bot_thread_control` row (architecture §3 thread role uniqueness), so a send to it skips
+   * control entirely and dispatches straight through the thread manager.
+   */
+  readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
 }
 
 export interface SendBotThreadTurnInput {
@@ -1037,6 +1044,41 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
   const threadId = ThreadId.make(input.threadId);
   const dispatchError = (reason: string) =>
     new BotAutomationService.BotAutomationDispatchError({ reason });
+  // The conversation role is read from `chat_bindings` before any control state: a chat thread
+  // has no control row and must not gain one from a bot turn.
+  const conversationRole =
+    services.conversation === undefined
+      ? null
+      : yield* services.conversation.resolveThreadRole(input.environmentId, threadId).pipe(
+          Effect.map((role) => (role.kind === "conversation" ? role : null)),
+          Effect.orElseSucceed(() => null),
+        );
+  if (conversationRole !== null) {
+    if (String(conversationRole.botId) !== input.botId) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} is the conversation of bot ${conversationRole.botId}, not ${input.botId}.`,
+      );
+    }
+    const shell = yield* services.threadManagement
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+    if (shell === null) {
+      return yield* dispatchError(`Thread ${input.threadId} was not found.`);
+    }
+    return yield* services.threadManagement
+      .sendToThread({
+        projectId: shell.projectId,
+        commandId: CommandId.make(input.commandId),
+        threadId,
+        messageId: MessageId.make(input.messageId),
+        text: input.text,
+        attachments: [],
+        mode: input.mode ?? "auto",
+        createdBy: input.createdBy ?? "agent",
+        creationSource: "server",
+      })
+      .pipe(Effect.catch((cause) => dispatchError(errorMessageOf(cause))));
+  }
   const control = yield* services.threadControl
     .getState(input.environmentId, threadId)
     .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
@@ -1547,6 +1589,49 @@ const handoffNotificationText = (payload: Record<string, unknown>): string | nul
     .join("\n");
 };
 
+const CHAT_CLOSE_SUMMARY_REASONS: Readonly<Record<string, string>> = {
+  closed: "the user closed it",
+  archived: "the user archived it",
+  reset: "it was reset",
+};
+
+const readStringList = (payload: Record<string, unknown>, key: string): ReadonlyArray<string> =>
+  Array.isArray(payload[key])
+    ? (payload[key] as ReadonlyArray<unknown>).filter(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      )
+    : [];
+
+/**
+ * The bot receives a closed side chat's summary as a prose turn: the migration already moved its
+ * work, so this is context, not a control handover.
+ */
+const chatCloseSummaryText = (payload: Record<string, unknown>): string | null => {
+  const fromChatId = typeof payload.fromChatId === "string" ? payload.fromChatId : null;
+  const toChatId = typeof payload.toChatId === "string" ? payload.toChatId : null;
+  if (fromChatId === null || toChatId === null) return null;
+  const reasonRaw = typeof payload.reason === "string" ? payload.reason : "closed";
+  const reason = CHAT_CLOSE_SUMMARY_REASONS[reasonRaw] ?? reasonRaw;
+  const workers = readStringList(payload, "migratedWorkerIds");
+  const items = readStringList(payload, "migratedItemIds");
+  const waits = readStringList(payload, "migratedWaitIds");
+  const pending = readStringList(payload, "pendingOutboxActionIds");
+  const clean = payload.clean === true;
+  const handedOver = payload.handedOver === true;
+  return [
+    `Side chat ${fromChatId} was closed because ${reason}; its work now belongs to this chat (${toChatId}).`,
+    workers.length === 0 && items.length === 0 && waits.length === 0
+      ? "Nothing active needed to be moved."
+      : `Moved ${workers.length} worker(s), ${items.length} item(s) and ${waits.length} wait(s) here.`,
+    pending.length === 0 ? null : `${pending.length} pending delivery item(s) were rerouted here.`,
+    clean ? "No active work was left behind." : null,
+    handedOver ? "An active run was handed over with the chat." : null,
+    "Continue the work from this chat.",
+  ]
+    .filter((line): line is string => line !== null)
+    .join("\n");
+};
+
 /**
  * One background tick: completes coordinator switches this machine committed, then claims and
  * drains local outbox actions for the active bots it coordinates.
@@ -1690,11 +1775,58 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
   const resolveOutboxTarget = Effect.fn("BotRuntimeLayer.resolveOutboxTarget")(function* (
     action: BotActionOutbox.BotOutboxAction,
   ): Effect.fn.Return<BotExecutionService.BotExecutionTarget> {
+    const threadService = threadManagement;
     const chats = () =>
       repository
         .listChats(action.botId)
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+    const ensureReady = Effect.fn("BotRuntimeLayer.ensureOutboxChatReady")(function* (
+      chatId: string,
+    ) {
+      const conversation = yield* Effect.serviceOption(
+        BotConversationService.BotConversationService,
+      );
+      if (Option.isNone(conversation)) return;
+      yield* conversation.value.ensureChatReady(action.botId, chatId).pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Bot outbox could not make a chat ready", {
+                botId: action.botId,
+                chatId,
+                cause,
+              }),
+        ),
+      );
+    });
     const payload = parsePayloadObject(action.payloadJson) ?? {};
+    if (action.commandType === "chat.close.summary") {
+      const text = chatCloseSummaryText(payload);
+      const chatId =
+        typeof payload.toChatId === "string" && payload.toChatId.length > 0
+          ? payload.toChatId
+          : null;
+      if (text === null || chatId === null) {
+        return {
+          kind: "rejected",
+          reason: "Chat close summary payload is missing its Home chat.",
+        };
+      }
+      const chat = (yield* chats()).find((candidate) => candidate.chatId === chatId);
+      if (chat === undefined) {
+        return { kind: "rejected", reason: `Chat ${chatId} no longer exists.` };
+      }
+      let bound = yield* resolveBoundBotThread(database, action.botId, chat);
+      if (Option.isNone(bound)) {
+        yield* ensureReady(chatId);
+        bound = yield* resolveBoundBotThread(database, action.botId, chat);
+      }
+      if (Option.isNone(bound)) {
+        return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
+      }
+      return { kind: "target", threadId: bound.value.threadId, text };
+    }
     if (action.commandType === "handoff.notify") {
       const notification = handoffNotificationText(payload);
       const chatId =
@@ -1716,11 +1848,164 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
       if (chat === undefined) {
         return { kind: "rejected", reason: `Handoff chat ${chatId} no longer exists.` };
       }
-      const bound = yield* resolveBoundBotThread(database, action.botId, chat);
+      let bound = yield* resolveBoundBotThread(database, action.botId, chat);
+      if (Option.isNone(bound)) {
+        yield* ensureReady(chatId);
+        bound = yield* resolveBoundBotThread(database, action.botId, chat);
+      }
       if (Option.isNone(bound)) {
         return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
       }
       return { kind: "target", threadId: bound.value.threadId, text: notification };
+    }
+    if (action.commandType === "native.decision") {
+      const answers = yield* Effect.serviceOption(BotAnswerService.BotAnswerService);
+      if (Option.isNone(answers)) {
+        return {
+          kind: "settled",
+          reason: "Bot answers are unavailable on this server.",
+        };
+      }
+      if (threadService === undefined) {
+        return { kind: "settled", reason: "Thread state is unavailable on this server." };
+      }
+      // The answer only applies while the exact run and request it was created for are still live.
+      const verifyTargetRequest = Effect.fnUntraced(function* (
+        origin: BotAnswerService.AnswerOriginalRequest,
+      ) {
+        if (String(origin.environmentId) !== String(currentEnvironmentId)) {
+          return {
+            state: "unknown" as const,
+            reason: `Request ${origin.requestId} belongs to ${origin.environmentId}, not ${currentEnvironmentId}.`,
+          };
+        }
+        const shell = yield* threadService
+          .getThreadShell(origin.threadId)
+          .pipe(Effect.catchCause(() => Effect.succeed(null)));
+        if (shell === null) {
+          return {
+            state: "ended" as const,
+            reason: `Thread ${origin.threadId} no longer exists.`,
+          };
+        }
+        const activeRunId = shell.activeRunId ?? null;
+        if (origin.runId !== undefined && activeRunId !== null && activeRunId !== origin.runId) {
+          // A newer run took the thread: the decision belongs to the original run, not this one.
+          return { state: "live" as const, runId: activeRunId };
+        }
+        if (origin.runId !== undefined && activeRunId === null) {
+          return {
+            state: "ended" as const,
+            reason: `Run ${origin.runId} already ended; nothing is waiting for this answer.`,
+          };
+        }
+        const projection = yield* threadService
+          .getThreadProjection(origin.threadId)
+          .pipe(Effect.catchCause(() => Effect.succeed(null)));
+        if (projection === null) {
+          return {
+            state: "unknown" as const,
+            reason: `Thread ${origin.threadId} could not be read; nothing was approved.`,
+          };
+        }
+        const request = projection.runtimeRequests.find(
+          (candidate) => String(candidate.id) === String(origin.requestId),
+        );
+        if (request === undefined) {
+          return {
+            state: "ended" as const,
+            reason: `Request ${origin.requestId} already ended; nothing is waiting for this answer.`,
+          };
+        }
+        if (request.status !== "pending") {
+          return {
+            state: "ended" as const,
+            reason: `Request ${origin.requestId} is ${request.status}.`,
+          };
+        }
+        return { state: "live" as const, runId: activeRunId ?? origin.runId };
+      });
+      const delivery = yield* answers.value
+        .deliverNativeDecision(action.actionId, verifyTargetRequest)
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot outbox could not deliver a native decision", {
+                  actionId: action.actionId,
+                  cause,
+                }).pipe(Effect.as(null)),
+          ),
+        );
+      if (delivery === null) {
+        // Nothing was sent; leave the claimed row for the next tick instead of freezing it.
+        return { kind: "settled", reason: "The native decision could not be verified yet." };
+      }
+      if (delivery.outcome !== "deliver") {
+        // A stale or already-cancelled request keeps the owner's decision and sends nothing.
+        return {
+          kind: "settled",
+          reason: delivery.notice ?? `The native decision was ${delivery.outcome}.`,
+        };
+      }
+      const origin = delivery.origin;
+      const decision = delivery.decision;
+      if (origin === null || decision === null) {
+        return {
+          kind: "settled",
+          reason: "The delivery action has no usable original request; nothing was approved.",
+        };
+      }
+      const dispatchNativeDecision = Effect.fnUntraced(function* (commandId: string) {
+        const dispatchError = (reason: string) =>
+          new BotExecutionService.BotExecutionDispatchError({ reason });
+        let inputAnswers: Record<string, unknown> | undefined;
+        if (decision.kind === "answer") {
+          const text = decision.text?.trim() ?? "";
+          if (text.length === 0) {
+            return yield* dispatchError(
+              `The decision for request ${origin.requestId} carries no answer text.`,
+            );
+          }
+          const projection = yield* threadService
+            .getThreadProjection(origin.threadId)
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          const question = projection.turnItems.find(
+            (item) =>
+              item.type === "user_input_request" &&
+              String(item.requestId) === String(origin.requestId),
+          );
+          if (question === undefined || question.type !== "user_input_request") {
+            return yield* dispatchError(
+              `The question for request ${origin.requestId} was not found.`,
+            );
+          }
+          inputAnswers = Object.fromEntries(question.questions.map((entry) => [entry.id, text]));
+        }
+        yield* threadService
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(commandId),
+            threadId: origin.threadId,
+            requestId: RuntimeRequestId.make(origin.requestId),
+            ...(inputAnswers === undefined ? {} : { answers: inputAnswers }),
+            ...(decision.kind === "approve"
+              ? { decision: "accept" as const }
+              : decision.kind === "reject"
+                ? { decision: "decline" as const }
+                : {}),
+            createdBy: "system",
+            creationSource: "server",
+          })
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        return {};
+      });
+      return {
+        kind: "target",
+        threadId: String(origin.threadId),
+        text: "",
+        dispatch: dispatchNativeDecision,
+      };
     }
     const text = BotExecutionService.outboxTextOf(action);
     if (text === null) {
@@ -1773,6 +2058,18 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
     return bots;
   });
 
+  const isConversationThread = (threadId: string) =>
+    database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          readUpstreamThreadRole(sql, currentEnvironmentId, ThreadId.make(threadId)),
+        ),
+      )
+      .pipe(
+        Effect.map((role) => Option.isSome(role) && role.value.kind === "conversation"),
+        Effect.orElseSucceed(() => false),
+      );
+
   const drained =
     threadManagement === undefined
       ? { reclaimed: 0, reconciled: 0, frozen: 0, completed: 0, rejected: 0 }
@@ -1787,6 +2084,7 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
           ),
           readControl: (threadId) =>
             threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),
+          isConversationThread,
           listActiveBots,
           resolveTarget: resolveOutboxTarget,
           dispatch: Effect.fn("BotRuntimeLayer.dispatchOutboxAction")(function* (input) {
@@ -1808,9 +2106,13 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
                 text: input.text,
                 attachments: [],
                 mode: "auto",
-                createdBy: "system",
+                createdBy: input.conversationThread ? "agent" : "system",
                 creationSource: "server",
-                ...(input.botControl === undefined ? {} : { botControl: input.botControl }),
+                // A chat conversation thread has no bot_thread_control row to verify, and a
+                // control credential here would only create one.
+                ...(input.botControl === undefined || input.conversationThread
+                  ? {}
+                  : { botControl: input.botControl }),
               })
               .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
             return { runId: String(sent.run.id) };
@@ -1864,6 +2166,7 @@ export const layerServerIntegrations: Layer.Layer<
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const repository = yield* BotRepository.BotRepository;
     const threadControl = yield* ThreadControlStore.ThreadControlStore;
+    const botConversation = yield* BotConversationService.BotConversationService;
     const turnContext = yield* BotTurnContextService.BotTurnContextService;
     const tickContext = yield* Effect.context<
       BotRuntimeServices | ThreadManagementService.ThreadManagementService
@@ -1919,7 +2222,7 @@ export const layerServerIntegrations: Layer.Layer<
             .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
             .join("\n\n");
           yield* sendBotThreadTurn(
-            { threadManagement, threadControl },
+            { threadManagement, threadControl, conversation: botConversation },
             {
               environmentId: currentEnvironmentId,
               botId: bot.botId,

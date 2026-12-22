@@ -24,6 +24,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { BotTopBar } from "./BotTopBar";
+import { NativeChatThread } from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
 import { HandToBotDialog } from "./HandToBotDialog";
 import {
@@ -989,6 +990,34 @@ describe("desktop Bot UI render invariants", () => {
     expect(html).toContain("Alpha");
     expect(html).toContain("Beta");
     expect(html).toContain('data-testid="bots-machine-selector"');
+  });
+
+  it("offers the native-thread retry only while the chat is open", () => {
+    const renderThread = (chat: ReturnType<typeof chatFixture>): string =>
+      renderToStaticMarkup(
+        createElement(NativeChatThread, {
+          chat,
+          disabled: false,
+          onOpen: noop,
+          onRetry: noop,
+        }),
+      );
+
+    for (const locationState of ["preparing", "failed"] as const) {
+      expect(renderThread(chatFixture({ status: "open", locationState }))).toContain(
+        'data-testid="bot-chat-thread-retry"',
+      );
+    }
+
+    const closed = renderThread(
+      chatFixture({ status: "closed", locationState: "closed", closedAt: T1 }),
+    );
+    expect(closed).toContain("native thread is closed.");
+    expect(closed).not.toContain('data-testid="bot-chat-thread-retry"');
+    // bots.chats.ensureReady rejects a non-open chat, so a stale state must not resurrect the button.
+    expect(renderThread(chatFixture({ status: "closed", locationState: "failed" }))).not.toContain(
+      'data-testid="bot-chat-thread-retry"',
+    );
   });
 
   it("renders an unavailable banner without crashing when bots are disabled", () => {

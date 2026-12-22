@@ -2312,3 +2312,87 @@ it.effect(
       }).pipe(Effect.provide(layerHarness(stateDir))),
     ),
 );
+
+it.effect(
+  "stage 2 adversarial P1-4: a cross-environment dispatch with attachments is refused before any launch",
+  () =>
+    withRuntimeDir(() =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-attachment-guard";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "remote-attachment-item", title: "Remote checks", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const attachments = [
+          { path: "/tmp/spec.pdf", name: "spec.pdf", mediaType: "application/pdf" },
+        ];
+
+        const refused = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-attachment-dispatch",
+            itemId,
+            chatId,
+            // The caller sits in env-bot-mcp; the target is a linked peer.
+            targetEnvironmentId: "env-remote-peer",
+            attachments,
+            payload: { prompt: "Read the attached spec" },
+          },
+          boundScope,
+        );
+        expect(refused.isError).toBe(true);
+        const failure = declaredFailure(refused);
+        expect(failure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect(String(failure?.["message"])).toContain("cannot carry attachments");
+
+        // No worker row or outbox action was created for the refused dispatch.
+        const db = yield* BotDatabase.BotDatabase;
+        const workers = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly worker_id: string }>`
+                SELECT worker_id
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"remote-attachment-dispatch"}
+              `,
+          ),
+        );
+        expect(workers).toHaveLength(0);
+
+        // A local dispatch without a thread still needs a launcher; it is a typed capability gap.
+        const localNoThread = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-no-thread-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Run locally without a reserved thread" },
+          },
+          boundScope,
+        );
+        expect(localNoThread.isError).toBe(true);
+        const localFailure = declaredFailure(localNoThread);
+        expect(localFailure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect(String(localFailure?.["message"])).toMatch(/thread-launch adapter|workerThreadId/);
+      }),
+    ),
+);

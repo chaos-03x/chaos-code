@@ -472,3 +472,119 @@ it.effect(
       }).pipe(Effect.provide(outboxLayer(files))),
     ),
 );
+
+it.effect(
+  "a settled native decision is cancelled by its resolver and never sent a second command",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        let dispatches = 0;
+        const service = BotExecutionService.makeBotExecutionService({
+          environmentId,
+          outbox,
+          receipts,
+          listActiveBots: () => Effect.succeed([{ botId: "bot-1", activeEpoch: 1 }]),
+          resolveTarget: (action) =>
+            outbox.cancel(action.actionId, "the original request already ended").pipe(
+              Effect.catchCause(() => Effect.void),
+              Effect.as({
+                kind: "settled" as const,
+                reason: "the original request already ended",
+              }),
+            ),
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatches += 1;
+              return { runId: "run:should-not-run" };
+            }),
+        });
+        const action = makeAction({
+          actionId: "action-stale-decision",
+          idempotencyKey: "idem-stale-decision",
+          commandType: "native.decision",
+          targetThreadId,
+          payload: { requestId: "request-1", decision: { kind: "approve" } },
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: "lease-stale-decision",
+        });
+        assert.equal(claimed.length, 1);
+        const outcome = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+        assert.equal(dispatches, 0);
+        assert.equal(outcome.status, "cancelled");
+        assert.match(outcome.lastError ?? "", /already ended/);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect("a Bot conversation thread receives a chat turn without work-control metadata", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const seen: Array<BotExecutionService.BotExecutionDispatchInput> = [];
+      const service = BotExecutionService.makeBotExecutionService({
+        environmentId,
+        outbox,
+        receipts,
+        readControl: () =>
+          Effect.succeed({
+            environmentId,
+            threadId: ThreadId.make(targetThreadId),
+            state: "bot_managed",
+            botId: "bot-1",
+            bindingId: "binding-1",
+            controlVersion: 4,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          }),
+        isConversationThread: () => Effect.succeed(true),
+        listActiveBots: () => Effect.succeed([{ botId: "bot-1", activeEpoch: 1 }]),
+        resolveTarget: (action) =>
+          Effect.succeed(
+            action.targetThreadId === null
+              ? { kind: "rejected" as const, reason: "No target thread" }
+              : {
+                  kind: "target" as const,
+                  threadId: action.targetThreadId,
+                  text: "Resume the conversation",
+                },
+          ),
+        dispatch: (input) =>
+          Effect.gen(function* () {
+            seen.push(input);
+            yield* receipts
+              .insertIfAbsent({
+                commandId: CommandId.make(input.commandId),
+                threadId: ThreadId.make(input.targetThreadId),
+                commandType: "chat.turn",
+                acceptedAt: yield* DateTime.now,
+                resultSequence: 6,
+                status: "accepted",
+                error: null,
+              })
+              .pipe(Effect.orDie);
+            return { runId: "run:chat-turn" };
+          }),
+      });
+      const action = makeAction({
+        actionId: "action-conversation-turn",
+        idempotencyKey: "idem-conversation-turn",
+        commandType: "chat.turn",
+        payload: { text: "Resume the conversation" },
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const claimed = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: "lease-conversation-turn",
+      });
+      const outcome = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+      assert.equal(outcome.status, "accepted");
+      assert.equal(outcome.receiptSequence, 6);
+      assert.equal(seen.length, 1);
+      assert.isTrue(seen[0]?.conversationThread);
+      assert.isUndefined(seen[0]?.botControl);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);

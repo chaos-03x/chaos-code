@@ -1359,9 +1359,13 @@ describe("single-effective wait answers", () => {
         decision: { kind: "answer", text: "Reject the rollout" },
       }),
     ).toMatchObject({ ok: true });
-    expect(botWaitAnswerIntentKey({ botId: String(BOT_ID), waitId: " wait-1 " })).toBe(
-      `${BOT_ID}:wait-1`,
-    );
+    expect(
+      botWaitAnswerIntentKey({
+        botId: String(BOT_ID),
+        waitId: " wait-1 ",
+        decision: { kind: "answer", text: "  Approve the rollout " },
+      }),
+    ).toBe(`${BOT_ID}:wait-1:answer:Approve the rollout`);
 
     expect(
       buildBotWaitAnswerPayload({ ...draft, decision: { kind: "answer", text: "   " } }),
@@ -1374,6 +1378,33 @@ describe("single-effective wait answers", () => {
       ok: false,
       message: "No bot is selected.",
     });
+  });
+
+  it("keys an intent by its decision so a retry reuses the id and a changed decision does not", () => {
+    const base = {
+      botId: ` ${BOT_ID} `,
+      waitId: "wait-1",
+      decision: { kind: "approve" as const, text: null },
+    };
+    const approve = botWaitAnswerIntentKey(base);
+    expect(botWaitAnswerIntentKey({ ...base, decision: { kind: "approve" } })).toBe(approve);
+    expect(botWaitAnswerIntentKey({ ...base, decision: { kind: "approve", text: "   " } })).toBe(
+      approve,
+    );
+    // A changed kind or edited answer after a failed call is a different intent: fresh request id.
+    expect(botWaitAnswerIntentKey({ ...base, decision: { kind: "reject" } })).not.toBe(approve);
+    expect(
+      botWaitAnswerIntentKey({ ...base, decision: { kind: "answer", text: "Ship it" } }),
+    ).not.toBe(approve);
+    expect(botWaitAnswerIntentKey({ ...base, decision: { kind: "answer", text: "Ship it" } })).toBe(
+      botWaitAnswerIntentKey({
+        ...base,
+        decision: { kind: "answer", text: "  Ship it " },
+      }),
+    );
+    expect(
+      botWaitAnswerIntentKey({ ...base, decision: { kind: "answer", text: "Hold it" } }),
+    ).not.toBe(botWaitAnswerIntentKey({ ...base, decision: { kind: "answer", text: "Ship it" } }));
   });
 
   it("surfaces an answer another device already recorded without treating it as an error", () => {

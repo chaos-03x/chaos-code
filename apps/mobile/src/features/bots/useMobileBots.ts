@@ -1023,7 +1023,11 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   }): Promise<BotCallResult<BotWaitAnswerResult> | null> => {
     if (botId === null) return null;
     const wireBotId = String(botId);
-    const intentKey = botWaitAnswerIntentKey({ botId: wireBotId, waitId: input.waitId });
+    const intentKey = botWaitAnswerIntentKey({
+      botId: wireBotId,
+      waitId: input.waitId,
+      decision: input.decision,
+    });
     const clientRequestId = botWaitAnswers.clientRequestIdFor(BOT_WAIT_ANSWER_OPERATION, intentKey);
     const payload = buildBotWaitAnswerPayload({
       botId: wireBotId,

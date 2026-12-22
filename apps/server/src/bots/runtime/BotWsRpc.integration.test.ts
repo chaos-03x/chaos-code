@@ -21,8 +21,10 @@ import {
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -55,6 +57,7 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
@@ -1085,6 +1088,18 @@ interface BotTestHarnessOptions {
   readonly nativeRuns?:
     | Readonly<Record<string, { readonly status: string; readonly latestRunId: string | null }>>
     | undefined;
+  /** Pending runtime requests the scripted native projection exposes per thread. */
+  readonly nativeRuntimeRequests?:
+    | Readonly<
+        Record<
+          string,
+          ReadonlyArray<{
+            readonly requestId: string;
+            readonly status: "pending" | "resolved" | "expired" | "cancelled";
+          }>
+        >
+      >
+    | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -1179,14 +1194,46 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
           }),
         getThreadShell: (threadId: ThreadId) => {
           const scripted = options.nativeRuns?.[String(threadId)];
+          const busy =
+            scripted !== undefined &&
+            (scripted.status === "preparing" ||
+              scripted.status === "starting" ||
+              scripted.status === "running" ||
+              scripted.status === "waiting");
           return Effect.succeed({
             id: threadId,
             projectId: ProjectId.make("project:bots-ws-test"),
+            activeRunId: busy ? scripted.latestRunId : null,
+            activityRunStatus: busy ? scripted.status : null,
             ...(scripted === undefined
               ? {}
               : { status: scripted.status, latestRunId: scripted.latestRunId }),
           });
         },
+        getThreadProjection: (threadId: ThreadId) =>
+          Effect.succeed({
+            runtimeRequests: (options.nativeRuntimeRequests?.[String(threadId)] ?? []).map(
+              (request) => ({ id: request.requestId, status: request.status }),
+            ),
+          }),
+        dispatch: (command: {
+          readonly type: string;
+          readonly commandId: string;
+          readonly threadId: ThreadId;
+        }) =>
+          Effect.gen(function* () {
+            sendCalls.push(command as unknown as Record<string, unknown>);
+            yield* receipts.insertIfAbsent({
+              commandId: command.commandId as never,
+              threadId: command.threadId,
+              commandType: command.type,
+              acceptedAt: yield* DateTime.now,
+              resultSequence: sendCalls.length,
+              status: "accepted",
+              error: null,
+            });
+            return { sequence: sendCalls.length, storedEvents: [] };
+          }),
         sendToThread: (input: { readonly commandId: string; readonly threadId: ThreadId }) =>
           Effect.gen(function* () {
             sendCalls.push(input as unknown as Record<string, unknown>);
@@ -1271,6 +1318,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
     NodeCrypto.layerSecureRandom,
+    ThreadCommandExecutor.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
     ...(options.nativeConversation === true ? [layerNativeConversation] : []),
   );
@@ -2791,5 +2839,513 @@ it.effect(
           assert.equal(after?.delivery_status, "delivered");
         }),
       { nativeConversation: true, wiredAutomation: false },
+    ),
+);
+
+/** Seeds the one ready, current binding a Bot conversation thread owns. */
+const seedConversationBinding = (input: {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly threadId: string;
+}) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql`
+            INSERT INTO chat_bindings (
+              chat_id,
+              generation,
+              bot_id,
+              environment_id,
+              thread_id,
+              status,
+              operation_id,
+              is_current,
+              failure_json,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${input.chatId},
+              1,
+              ${input.botId},
+              ${String(environmentId)},
+              ${input.threadId},
+              'ready',
+              ${`binding:${input.chatId}:1`},
+              1,
+              NULL,
+              ${nowIso},
+              ${nowIso}
+            )
+            ON CONFLICT (chat_id, generation) DO UPDATE SET
+              bot_id = excluded.bot_id,
+              environment_id = excluded.environment_id,
+              thread_id = excluded.thread_id,
+              status = 'ready',
+              operation_id = excluded.operation_id,
+              is_current = 1,
+              failure_json = NULL,
+              updated_at = excluded.updated_at
+          `,
+      ),
+    );
+  });
+
+const botThreadControlRows = (threadId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    return yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly state: string }>`
+            SELECT state
+            FROM bot_thread_control
+            WHERE environment_id = ${environmentId} AND thread_id = ${threadId}
+          `,
+      ),
+    );
+  });
+
+it.effect(
+  "stage 2 adversarial P0-1: a closed side chat's summary reaches its Home conversation without 'local'",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Summary Bot",
+            clientRequestId: "summary-create",
+          });
+          const botId = created.bot.botId;
+          const side = yield* client[WS_METHODS.botSideChatOpen]({
+            botId,
+            title: "Investigation",
+          });
+          const closed = yield* client[WS_METHODS.botSideChatClose]({
+            botId,
+            chatId: side.chat.chatId,
+            reason: "closed",
+          });
+          assert.equal(closed.chat.status, "closed");
+
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const summary = Option.getOrThrow(
+            yield* outbox.get(`chat-close-summary:${side.chat.chatId}`),
+          );
+          assert.equal(summary.commandType, "chat.close.summary");
+          assert.equal(summary.targetEnvironmentId, environmentId);
+          assert.notEqual(summary.targetEnvironmentId, "local");
+          const payload = JSON.parse(summary.payloadJson) as {
+            readonly toChatId?: string;
+            readonly fromChatId?: string;
+          };
+          assert.equal(payload.toChatId, created.homeChat.chatId);
+          assert.equal(payload.fromChatId, side.chat.chatId);
+
+          yield* seedConversationBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId: "thread:summary-home",
+          });
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(tick.actionsRejected, 0);
+          assert.isAtLeast(tick.actionsCompleted, 1);
+          const delivered = Option.getOrThrow(
+            yield* outbox.get(`chat-close-summary:${side.chat.chatId}`),
+          );
+          assert.equal(delivered.status, "accepted");
+          assert.equal(delivered.targetThreadId, "thread:summary-home");
+          assert.isAtLeast(delivered.receiptSequence ?? 0, 1);
+          const sent = sendCalls.find((call) => call["threadId"] === "thread:summary-home");
+          assert.isDefined(sent);
+          assert.match(String(sent?.["text"]), /Side chat .* was closed because/);
+          // The summary is a chat turn; a conversation thread never gains work control.
+          assert.deepEqual(yield* botThreadControlRows("thread:summary-home"), []);
+        }),
+      { wiredAutomation: false },
+    ),
+);
+
+it.effect(
+  "stage 2 adversarial P0-1: native.decision delivers a live request and cancels a stale one",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Native Decision Bot",
+            clientRequestId: "native-decision-create",
+          });
+          const botId = created.bot.botId;
+          const threadId = ThreadId.make("thread:native-decision");
+          const requestId = "request-native-1";
+          const runId = "run:native-1";
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const enqueueDecision = (input: {
+            readonly actionId: string;
+            readonly waitId: string;
+            readonly originRunId: string;
+            readonly decision: Record<string, unknown>;
+          }) =>
+            outbox.enqueueWithBusinessEffect(
+              {
+                actionId: input.actionId,
+                idempotencyKey: input.actionId,
+                targetEnvironmentId: environmentId,
+                targetThreadId: threadId,
+                commandId: `command:bot:answer:${input.waitId}`,
+                commandType: "native.decision",
+                payload: {
+                  waitId: input.waitId,
+                  botId,
+                  commandId: `command:bot:answer:${input.waitId}`,
+                  requestId,
+                  origin: {
+                    environmentId,
+                    threadId,
+                    runId: input.originRunId,
+                    requestId,
+                    version: 1,
+                  },
+                  decision: input.decision,
+                },
+                botId,
+                botEpoch: created.bot.activeEpoch,
+              },
+              Effect.void,
+            );
+
+          yield* enqueueDecision({
+            actionId: "answer:wait-native-live:deliver",
+            waitId: "wait-native-live",
+            originRunId: runId,
+            decision: { kind: "approve" },
+          });
+          const live = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(live.actionsRejected, 0);
+          const delivered = Option.getOrThrow(yield* outbox.get("answer:wait-native-live:deliver"));
+          assert.equal(delivered.status, "accepted");
+          const nativeCall = sendCalls.find((call) => call["type"] === "runtime-request.respond");
+          assert.isDefined(nativeCall);
+          assert.equal(nativeCall?.["commandId"], "command:bot:answer:wait-native-live");
+          assert.equal(nativeCall?.["requestId"], requestId);
+          assert.equal(nativeCall?.["decision"], "accept");
+          assert.isUndefined(
+            sendCalls.find((call) => typeof call["text"] === "string"),
+            "the decision must be a native respond, never a chat turn",
+          );
+
+          yield* enqueueDecision({
+            actionId: "answer:wait-native-stale:deliver",
+            waitId: "wait-native-stale",
+            originRunId: "run:native-ended",
+            decision: { kind: "approve" },
+          });
+          const stale = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(stale.actionsRejected, 0);
+          const cancelled = Option.getOrThrow(
+            yield* outbox.get("answer:wait-native-stale:deliver"),
+          );
+          assert.equal(cancelled.status, "cancelled");
+          assert.match(cancelled.lastError ?? "", /already ended|saved/);
+          assert.equal(
+            sendCalls.filter((call) => call["type"] === "runtime-request.respond").length,
+            1,
+          );
+        }),
+      {
+        wiredAutomation: false,
+        nativeRuns: {
+          "thread:native-decision": { status: "running", latestRunId: "run:native-1" },
+        },
+        nativeRuntimeRequests: {
+          "thread:native-decision": [{ requestId: "request-native-1", status: "pending" }],
+        },
+      },
+    ),
+);
+
+it.effect(
+  "stage 2 adversarial P0-2: handoff notifies only its chosen chat and keeps a conversation thread free of control",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Handoff Conversation Bot",
+            clientRequestId: "handoff-conversation-create",
+          });
+          const botId = created.bot.botId;
+          const repository = yield* BotRepository.BotRepository;
+          const side = yield* repository.createChat({
+            botId,
+            kind: "side",
+            title: "Conversation target",
+          });
+          yield* seedConversationBinding({
+            botId,
+            chatId: side.chatId,
+            threadId: "thread:handoff-conversation",
+          });
+          // The Home chat is bound too: a notify that re-decides its target would hit that thread.
+          yield* seedConversationBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId: "thread:handoff-home",
+          });
+
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "handoff-conversation",
+            botId,
+            environmentId,
+            threadId: ThreadId.make("thread:handoff-busy-source"),
+            targetChatId: side.chatId,
+            goal: "Continue from the busy thread",
+          });
+          assert.equal(result.chatId, side.chatId);
+          assert.equal(result.deliveryStatus, "delivered");
+          assert.equal(result.observedExistingRun, true);
+          assert.equal(result.kickoff, "observed_existing_run");
+          const delivered = sendCalls.find(
+            (call) => call["threadId"] === "thread:handoff-conversation",
+          );
+          assert.isDefined(delivered);
+          assert.isUndefined(delivered?.["botControl"]);
+          assert.isUndefined(
+            sendCalls.find((call) => call["threadId"] === "thread:handoff-home"),
+            "the Home chat must not receive this handoff",
+          );
+          assert.deepEqual(yield* botThreadControlRows("thread:handoff-conversation"), []);
+
+          // A later chat turn into the same conversation thread succeeds without control metadata.
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(
+            {
+              actionId: "chat-turn-conversation",
+              idempotencyKey: "chat-turn-conversation",
+              targetEnvironmentId: environmentId,
+              targetThreadId: "thread:handoff-conversation",
+              commandType: "chat.turn",
+              payload: { text: "Resume the conversation", chatId: side.chatId },
+              botId,
+              botEpoch: created.bot.activeEpoch,
+            },
+            Effect.void,
+          );
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(tick.actionsRejected, 0);
+          const turn = Option.getOrThrow(yield* outbox.get("chat-turn-conversation"));
+          assert.equal(turn.status, "accepted");
+          assert.equal(turn.targetThreadId, "thread:handoff-conversation");
+          assert.deepEqual(yield* botThreadControlRows("thread:handoff-conversation"), []);
+        }),
+      {
+        wiredAutomation: false,
+        nativeRuns: {
+          "thread:handoff-busy-source": {
+            status: "running",
+            latestRunId: "run:handoff-busy",
+          },
+        },
+      },
+    ),
+);
+
+it.effect(
+  "stage 2 adversarial P0-2: an unbound handoff queues on the service's chat, not Home",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Handoff Split Brain Bot",
+            clientRequestId: "handoff-split-create",
+          });
+          const botId = created.bot.botId;
+          yield* seedConversationBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId: "thread:handoff-split-home",
+          });
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "handoff-split-brain",
+            botId,
+            environmentId,
+            threadId: ThreadId.make("thread:handoff-split-source"),
+            goal: "Use the handoff chat",
+          });
+          assert.notEqual(result.chatId, created.homeChat.chatId);
+          assert.equal(result.deliveryStatus, "pending_delivery");
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const queued = Option.getOrThrow(yield* outbox.get(`handoff-notify:${result.handoffId}`));
+          const payload = JSON.parse(queued.payloadJson) as { readonly chatId?: string };
+          assert.equal(payload.chatId, result.chatId);
+        }),
+      { wiredAutomation: false },
+    ),
+);
+
+it.effect(
+  "stage 2 adversarial P0-3: actions.recheck promotes a frozen handoff.notify from its real receipt",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Frozen Handoff Bot",
+            clientRequestId: "frozen-handoff-create",
+          });
+          const botId = created.bot.botId;
+          const repository = yield* BotRepository.BotRepository;
+          const side = yield* repository.createChat({
+            botId,
+            kind: "side",
+            title: "Frozen target",
+          });
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "frozen-handoff",
+            botId,
+            environmentId,
+            threadId: ThreadId.make("thread:frozen-handoff-source"),
+            targetChatId: side.chatId,
+          });
+          assert.equal(result.deliveryStatus, "pending_delivery");
+          const actionId = `handoff-notify:${result.handoffId}`;
+          const targetThreadId = "thread:frozen-handoff-target";
+          const commandId = `command:bot:outbox:${actionId}`;
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  UPDATE bot_outbox_actions
+                  SET
+                    status = 'frozen_unknown',
+                    command_id = ${commandId},
+                    target_thread_id = ${targetThreadId},
+                    last_error = 'operator froze this row'
+                  WHERE action_id = ${actionId}
+                `,
+            ),
+          );
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          yield* receipts.insertIfAbsent({
+            commandId: CommandId.make(commandId),
+            threadId: ThreadId.make(targetThreadId),
+            commandType: "handoff.notify",
+            acceptedAt: yield* DateTime.now,
+            resultSequence: 41,
+            status: "accepted",
+            error: null,
+          });
+          const handoffRow = yield* database
+            .transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly status: string; readonly delivery_status: string }>`
+                    SELECT status, delivery_status
+                    FROM bot_handoffs
+                    WHERE handoff_id = ${result.handoffId}
+                    LIMIT 1
+                  `,
+              ),
+            )
+            .pipe(Effect.map((rows) => rows[0]));
+          assert.equal(handoffRow?.delivery_status, "pending_delivery");
+
+          const rechecked = yield* client[WS_METHODS.botActionsRecheck]({ botId, actionId });
+          assert.isTrue(rechecked.resolved);
+          // A real receipt completes a delivery action and proves the handoff reached its target.
+          assert.equal(rechecked.action.status, "completed");
+          const accepted = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(accepted.receiptSequence, 41);
+          const promoted = yield* database
+            .transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly status: string; readonly delivery_status: string }>`
+                    SELECT status, delivery_status
+                    FROM bot_handoffs
+                    WHERE handoff_id = ${result.handoffId}
+                    LIMIT 1
+                  `,
+              ),
+            )
+            .pipe(Effect.map((rows) => rows[0]));
+          assert.equal(promoted?.status, "completed");
+          assert.equal(promoted?.delivery_status, "delivered");
+        }),
+      { wiredAutomation: false },
+    ),
+);
+
+it.effect(
+  "stage 2 adversarial P1-6: explicit local takeOver and handBack serialize on the thread lock",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Lock Bot",
+            clientRequestId: "lock-create",
+          });
+          const botId = created.bot.botId;
+          const threadId = ThreadId.make("thread:control-lock");
+          const control = yield* ThreadControlStore.ThreadControlStore;
+          const bound = yield* control.bindToBot(environmentId, threadId, botId, "binding-lock", 0);
+          assert.equal(bound.state, "bot_managed");
+          const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+          const release = yield* Deferred.make<void>();
+          const entered = yield* Deferred.make<void>();
+          // Hold the thread lock, then prove the takeover waits for it instead of racing.
+          const holder = yield* executor
+            .withLock(
+              threadId,
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(entered);
+          const takeover = yield* client[WS_METHODS.botThreadControlTakeOver]({
+            environmentId,
+            threadId,
+          }).pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          // While the lock is held, the explicit takeover has not run.
+          const stillManaged = yield* control.getState(environmentId, threadId);
+          assert.equal(stillManaged.state, "bot_managed");
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(holder);
+          yield* Fiber.join(takeover).pipe(Effect.timeoutOption("20 seconds"));
+          const takenOver = yield* control.getState(environmentId, threadId);
+          assert.equal(takenOver.state, "user_taken_over");
+
+          const handedBack = yield* client[WS_METHODS.botThreadControlHandBack]({
+            environmentId,
+            threadId,
+            botId,
+            bindingId: "binding-lock",
+            expectedVersion: takenOver.controlVersion,
+          });
+          assert.equal(handedBack.state, "bot_managed");
+          assert.equal(handedBack.controlVersion, takenOver.controlVersion + 1);
+        }),
+      { wiredAutomation: false },
     ),
 );

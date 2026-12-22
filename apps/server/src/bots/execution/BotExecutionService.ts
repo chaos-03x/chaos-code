@@ -30,7 +30,23 @@ export type BotTargetReceipt =
   | { readonly kind: "unreachable"; readonly reason: string };
 
 export type BotExecutionTarget =
-  | { readonly kind: "target"; readonly threadId: string; readonly text: string }
+  | {
+      readonly kind: "target";
+      readonly threadId: string;
+      readonly text: string;
+      /**
+       * The resolver already verified the action against live target state (a native decision
+       * against a still-pending request), so this replaces the generic send. It receives the one
+       * stable command id the target must record its receipt under.
+       */
+      readonly dispatch?:
+        | ((
+            commandId: string,
+          ) => Effect.Effect<BotExecutionDispatchResult, BotExecutionDispatchError>)
+        | undefined;
+    }
+  /** The action already reached a terminal state in the resolver; no command may be sent. */
+  | { readonly kind: "settled"; readonly reason: string }
   | { readonly kind: "rejected"; readonly reason: string };
 
 export interface BotExecutionActiveBot {
@@ -44,6 +60,8 @@ export interface BotExecutionDispatchInput {
   readonly targetThreadId: string;
   readonly text: string;
   readonly botControl: ThreadControlStore.ThreadControlBotOrigin | undefined;
+  /** A Bot conversation thread is bound by its chat and never carries work control metadata. */
+  readonly conversationThread: boolean;
 }
 
 export interface BotExecutionDispatchResult {
@@ -115,6 +133,11 @@ export interface BotExecutionServiceOptions {
       >)
     | undefined;
   readonly listActiveBots: () => Effect.Effect<ReadonlyArray<BotExecutionActiveBot>>;
+  /**
+   * A Bot conversation thread is a chat binding, never a work thread: it has no
+   * `bot_thread_control` row and must not need one to receive a chat turn.
+   */
+  readonly isConversationThread?: ((threadId: string) => Effect.Effect<boolean>) | undefined;
   readonly resolveTarget: (
     action: BotActionOutbox.BotOutboxAction,
   ) => Effect.Effect<BotExecutionTarget>;
@@ -398,15 +421,30 @@ export const makeBotExecutionService = (
     }
     const leaseId = action.leaseId ?? undefined;
     const target = yield* options.resolveTarget(action);
+    if (target.kind === "settled") {
+      // The resolver proved the action already ended (a stale native decision cancelled it), so
+      // nothing may be sent and its terminal row is the result.
+      return yield* options.outbox.get(action.actionId);
+    }
     if (target.kind === "rejected") {
       yield* options.outbox
         .reject(action.actionId, target.reason, { leaseId })
         .pipe(Effect.orElseSucceed(() => undefined));
       return yield* options.outbox.get(action.actionId);
     }
-    // A controlled thread requires the exact credentials the action was created under. Never
+    const conversationThread =
+      options.isConversationThread === undefined
+        ? false
+        : yield* options
+            .isConversationThread(target.threadId)
+            .pipe(Effect.orElseSucceed(() => false));
+    // A controlled work thread requires the exact credentials the action was created under. Never
     // rebind or upgrade a command to whatever control happens to be current at dispatch time.
-    if (options.readControl !== undefined) {
+    // A conversation thread is owned by its chat binding and has no control row to match, and a
+    // native decision only delivers the owner's recorded answer to the exact request it verified.
+    const requiresControlCredentials =
+      !conversationThread && action.commandType !== "native.decision";
+    if (options.readControl !== undefined && requiresControlCredentials) {
       const control = yield* options
         .readControl(target.threadId)
         .pipe(Effect.orElseSucceed(() => null));
@@ -447,15 +485,18 @@ export const makeBotExecutionService = (
             expectedControlVersion: action.controlVersion,
           }
         : undefined;
-    const sent = yield* options
-      .dispatch({
-        action,
-        commandId,
-        targetThreadId: target.threadId,
-        text: target.text,
-        botControl,
-      })
-      .pipe(Effect.exit);
+    const send =
+      target.dispatch === undefined
+        ? options.dispatch({
+            action,
+            commandId,
+            targetThreadId: target.threadId,
+            text: target.text,
+            botControl,
+            conversationThread,
+          })
+        : target.dispatch(commandId);
+    const sent = yield* send.pipe(Effect.exit);
     const failureReason =
       sent._tag === "Failure"
         ? `Dispatch to ${target.threadId} failed: ${describeCause(sent.cause)}`
@@ -515,9 +556,9 @@ export const makeBotExecutionService = (
         );
         if (Option.isNone(result)) continue;
         if (isAcceptedStatus(result.value.status)) completed += 1;
-        else if (result.value.status === "rejected" || result.value.status === "cancelled") {
-          rejected += 1;
-        }
+        // A cancelled row is a deliberate stop (stale native decision, lost control), not a
+        // rejection: the tick's rejection count stays reserved for target refusals.
+        else if (result.value.status === "rejected") rejected += 1;
       }
     }
     return {

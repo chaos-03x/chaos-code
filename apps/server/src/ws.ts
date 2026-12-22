@@ -152,6 +152,7 @@ import {
   RpcClientId,
   EnvironmentAuthorizationError,
   ThreadId,
+  EnvironmentId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
   WS_METHODS,
@@ -197,6 +198,7 @@ import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as CommandReceiptStore from "./orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
@@ -3577,6 +3579,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const config = yield* ServerConfig.ServerConfig;
       const botAnswer = yield* BotAnswerService.BotAnswerService;
       const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
+      const threadCommandExecutor = Option.getOrUndefined(
+        yield* Effect.serviceOption(ThreadCommandExecutor.ThreadCommandExecutor),
+      );
+      // An explicit local control transition serializes with message.dispatch on the same
+      // thread, so a takeover and the bot send it must quarantine cannot interleave.
+      const localThreadLock = <A, E, R>(
+        environmentId: EnvironmentId,
+        threadId: ThreadId,
+        effect: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, E, R> =>
+        threadCommandExecutor !== undefined &&
+        String(environmentId) === String(currentEnvironmentId)
+          ? threadCommandExecutor.withLock(threadId, effect)
+          : effect;
       // The RPC surface only rechecks and traces actions; claiming and dispatching stay in the
       // background tick, which owns the target transport adapters.
       const botExecution = BotExecutionService.makeBotExecutionService({
@@ -3585,6 +3601,8 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         receipts: Option.getOrUndefined(
           yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
         ),
+        // A frozen `handoff.notify` recheck that finds its real receipt promotes the handoff.
+        handoffs: botHandoff,
         readControl: (threadId) =>
           threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),
         listActiveBots: () => Effect.succeed([]),
@@ -3677,7 +3695,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         Effect.forEach(
           workers,
           (worker) =>
-            (String(worker.workerEnvironmentId) === String(currentEnvironmentId)
+            (String(worker.targetEnvironmentId) === String(currentEnvironmentId)
               ? threadManagement
                   .getThreadShell(ThreadId.make(worker.workerThreadId))
                   .pipe(Effect.orElseSucceed(() => null))
@@ -4066,15 +4084,25 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botThreadControlGet]: (input) =>
           botRead(threadControl.getState(input.environmentId, input.threadId)),
         [WS_METHODS.botThreadControlTakeOver]: (input) =>
-          botWrite(threadControl.takeOverByUser(input.environmentId, input.threadId)),
-        [WS_METHODS.botThreadControlHandBack]: (input) =>
           botWrite(
-            threadControl.handBackToBot(
+            localThreadLock(
               input.environmentId,
               input.threadId,
-              input.botId,
-              input.bindingId,
-              input.expectedVersion,
+              threadControl.takeOverByUser(input.environmentId, input.threadId),
+            ),
+          ),
+        [WS_METHODS.botThreadControlHandBack]: (input) =>
+          botWrite(
+            localThreadLock(
+              input.environmentId,
+              input.threadId,
+              threadControl.handBackToBot(
+                input.environmentId,
+                input.threadId,
+                input.botId,
+                input.bindingId,
+                input.expectedVersion,
+              ),
             ),
           ),
         [WS_METHODS.botChatsList]: (input) =>
@@ -4109,7 +4137,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 workers.filter((worker) => {
                   if (
                     input.targetEnvironmentId !== undefined &&
-                    worker.workerEnvironmentId !== input.targetEnvironmentId
+                    worker.targetEnvironmentId !== input.targetEnvironmentId
                   ) {
                     return false;
                   }
@@ -4222,29 +4250,64 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   ),
                 );
               const messagePosition = page.items.at(-1)?.position ?? 0;
+              const shell = yield* threadManagement.getThreadShell(input.threadId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new BotValidationError({
+                      field: "threadId",
+                      message: `Could not read thread ${input.threadId} for handoff: ${cause.message}`,
+                    }),
+                ),
+              );
+              const activityStatus = shell?.activityRunStatus ?? null;
+              const sourceThreadBusy =
+                shell !== null &&
+                (shell.activeRunId != null ||
+                  activityStatus === "preparing" ||
+                  activityStatus === "starting" ||
+                  activityStatus === "running" ||
+                  activityStatus === "waiting");
               const notifyBot = Effect.fn("ws.botHandoff.notifyBot")(function* (
                 notification: BotHandoffService.HandoffNotification,
               ) {
                 const environmentId = yield* serverEnvironment.getEnvironmentId;
+                // The receiving business chat is decided once by the handoff service; re-deriving
+                // it here is what split the source thread and the notified chat apart.
                 const chats = yield* botRepository.listChats(input.botId);
-                const targetChat =
-                  input.targetChatId !== undefined && input.targetChatId !== null
-                    ? chats.find((chat) => chat.chatId === input.targetChatId)
-                    : chats.find((chat) => chat.kind === "home" && chat.status === "open");
+                const targetChat = chats.find((chat) => chat.chatId === notification.chatId);
                 if (targetChat === undefined) {
                   return yield* new BotValidationError({
                     field: "targetChatId",
-                    message: `Target chat for bot ${input.botId} was not found.`,
+                    message: `Target chat ${notification.chatId} for bot ${input.botId} was not found.`,
                   });
                 }
-                const bound = yield* BotRuntimeLayer.resolveBoundBotThread(
+                let bound = yield* BotRuntimeLayer.resolveBoundBotThread(
                   botDatabase,
                   input.botId,
                   targetChat,
                 );
+                if (Option.isNone(bound)) {
+                  // A chat the user asked to receive a handoff gets its own thread first; the
+                  // queued notification below is the fallback only if that fails.
+                  yield* botConversation.ensureChatReady(input.botId, notification.chatId).pipe(
+                    Effect.asVoid,
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("Could not make the handoff chat ready", {
+                        botId: input.botId,
+                        chatId: notification.chatId,
+                        cause,
+                      }),
+                    ),
+                  );
+                  bound = yield* BotRuntimeLayer.resolveBoundBotThread(
+                    botDatabase,
+                    input.botId,
+                    targetChat,
+                  );
+                }
                 if (Option.isSome(bound)) {
                   const sent = yield* BotRuntimeLayer.sendBotThreadTurn(
-                    { threadManagement, threadControl },
+                    { threadManagement, threadControl, conversation: botConversation },
                     {
                       environmentId,
                       botId: input.botId,
@@ -4292,6 +4355,8 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 sourceThreadId: input.threadId,
                 messagePosition,
                 target: { kind: "existing", botId: input.botId },
+                ...(input.targetChatId === undefined ? {} : { targetChatId: input.targetChatId }),
+                sourceThreadBusy,
                 ...(input.goal === undefined ? {} : { goal: input.goal }),
                 clientRequestId: input.clientRequestId,
                 notifyBot: (notification) =>

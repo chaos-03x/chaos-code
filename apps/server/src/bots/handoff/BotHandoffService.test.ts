@@ -969,6 +969,93 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "a dispatch whose target is another environment is cross-machine even from the caller's own worker",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Cross Env Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Cross-environment work",
+            });
+            const attachments = [
+              { path: "/tmp/spec.pdf", name: "spec.pdf", mediaType: "application/pdf" },
+            ];
+
+            // The origin is this environment while the requested target is the linked peer.
+            const blocked = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                originEnvironmentId: workerEnvironment,
+                targetEnvironmentId: sourceEnvironment,
+                dispatchId: "dispatch-cross-env-attachments",
+                attachments,
+                payload: { prompt: "Read the attached spec", attachments },
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-cross-env-attachments-key",
+              }),
+            );
+            assert.equal(blocked._tag, "BotHandoffCapabilityError");
+            if (blocked._tag !== "BotHandoffCapabilityError") return;
+            assert.equal(blocked.code, "attachments_unsupported");
+            assert.deepEqual(blocked.preservedFiles, attachments);
+            assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 0);
+
+            // Without a reserved thread or a connected remote adapter, the gap is typed, not silent.
+            const noThread = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                originEnvironmentId: workerEnvironment,
+                targetEnvironmentId: sourceEnvironment,
+                dispatchId: "dispatch-cross-env-no-thread",
+                payload: { prompt: "Run remotely" },
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-cross-env-no-thread-key",
+              }),
+            );
+            assert.equal(noThread._tag, "BotHandoffCapabilityError");
+            if (noThread._tag !== "BotHandoffCapabilityError") return;
+            assert.equal(noThread.code, "capability_unavailable");
+            assert.match(noThread.reason, /remote dispatch adapter/);
+
+            // A same-environment dispatch without a thread also needs a launcher.
+            const localNoThread = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                originEnvironmentId: workerEnvironment,
+                dispatchId: "dispatch-local-no-thread",
+                payload: { prompt: "Run locally" },
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-local-no-thread-key",
+              }),
+            );
+            assert.equal(localNoThread._tag, "BotHandoffCapabilityError");
+            if (localNoThread._tag !== "BotHandoffCapabilityError") return;
+            assert.equal(localNoThread.code, "capability_unavailable");
+            assert.match(localNoThread.reason, /thread-launch adapter/);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "a cross-machine dispatch persists the stable command id and accepted remote keys, never launches twice, and reports the attachment forwarding limit honestly",
     () =>
       withTempDir((stateDir) =>

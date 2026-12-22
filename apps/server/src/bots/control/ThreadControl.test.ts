@@ -994,7 +994,11 @@ const makeStubAdapter = (
  * One production-shaped graph: the Orchestrator and ThreadManagementService share the same
  * memoized ThreadCommandExecutor, so a send that dispatched inside the executor's lock deadlocks.
  */
-const integrationLayer = (stateDir: string, onControlRead?: () => void) => {
+const integrationLayer = (
+  stateDir: string,
+  onControlRead?: () => void,
+  controlOptions: { readonly failStartQueuedRun?: boolean } = {},
+) => {
   const layerDb = SqlitePersistence.layerMemory;
   const layerSettings = ServerSettings.layerTest();
   const layerCore = ProviderReplayHarness.layerWithRegistry(
@@ -1016,14 +1020,26 @@ const integrationLayer = (stateDir: string, onControlRead?: () => void) => {
     Layer.provide(serverEnvironmentLayer),
   );
   const layerHook =
-    onControlRead === undefined
+    onControlRead === undefined && controlOptions.failStartQueuedRun !== true
       ? layerRealHook
       : Layer.effect(
           BotUpstreamHooks.BotOrchestrationControlHook,
           Effect.map(BotUpstreamHooks.BotOrchestrationControlHook, (hook) => ({
             ...hook,
             canStartQueuedRun: (input) =>
-              Effect.sync(onControlRead).pipe(Effect.andThen(hook.canStartQueuedRun(input))),
+              Effect.gen(function* () {
+                if (onControlRead !== undefined) yield* Effect.sync(onControlRead);
+                if (controlOptions.failStartQueuedRun === true) {
+                  // A control store read that fails must keep the queue and fail the send.
+                  return yield* new BotUpstreamHooks.BotOrchestrationControlRejectedError({
+                    threadId: input.threadId,
+                    commandId: String(input.messageId),
+                    reason: "The bot control store is unavailable.",
+                    code: "control_unavailable",
+                  });
+                }
+                return yield* hook.canStartQueuedRun(input);
+              }),
           })),
         ).pipe(Layer.provide(layerRealHook));
   // Every service, the Orchestrator's own reactions included, is built with the hook in context.
@@ -2143,6 +2159,135 @@ it.live("observing a finished child task never reads, acknowledges, or messages 
       expect(dispatched).toEqual([]);
       expect(sends).toEqual([]);
     }).pipe(Effect.provide(layerObserved));
+    yield* fs.remove(stateDir, { recursive: true, force: true });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("a quarantined queued bot run is held while the next unheld queued run starts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-thread-control-skip-" });
+    yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* ThreadControlStore.ThreadControlStore;
+      const projectId = ProjectId.make("project:thread-control-skip");
+      const threadId = ThreadId.make("thread:control:skip-quarantined");
+      yield* seedBotRow("bot-1");
+      const firstRun = yield* createThreadWithActiveRun({
+        projectId,
+        threadId,
+        commandPrefix: "skip",
+        title: "Skip quarantined",
+      });
+      yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+      const botMessageId = MessageId.make("skip:bot:msg");
+      const botSend = yield* threads.sendToThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("skip:bot"),
+        messageId: botMessageId,
+        text: "Quarantined bot work",
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "mcp",
+        botControl: { botId: "bot-1", bindingId: "binding-1", expectedControlVersion: 1 },
+      });
+      expect(botSend.delivery).toBe("queued");
+      const botRunId = botSend.run.id;
+
+      // The user takes over with their own queued message behind the bot's.
+      const userMessageId = MessageId.make("skip:user:msg");
+      const userSend = yield* threads.sendToThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("skip:user"),
+        messageId: userMessageId,
+        text: "User work that must still start",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(userSend.delivery).toBe("queued");
+      const userRunId = userSend.run.id;
+
+      yield* completeRun(threadId, firstRun.id, "skip:first-completed");
+      yield* orchestrator.resumeQueuedRuns.pipe(Effect.timeoutOption("20 seconds"));
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const botRun = projection.runs.find((run) => run.id === botRunId);
+      const userRun = projection.runs.find((run) => run.id === userRunId);
+      // The quarantined bot run is held instead of stranding the user's run behind it.
+      expect(botRun?.status).toBe("queued");
+      expect(botRun?.queueHeld).toBe(true);
+      expect(userRun?.status).not.toBe("queued");
+    }).pipe(Effect.provide(integrationLayer(stateDir)));
+    yield* fs.remove(stateDir, { recursive: true, force: true });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("a pre-commit queue refusal after the bot gate releases the active guard", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-thread-control-guard-" });
+    yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* ThreadControlStore.ThreadControlStore;
+      const projectId = ProjectId.make("project:thread-control-guard");
+      const threadId = ThreadId.make("thread:control:guard-cleanup");
+      yield* seedBotRow("bot-1");
+      const firstRun = yield* createThreadWithActiveRun({
+        projectId,
+        threadId,
+        commandPrefix: "guard",
+        title: "Guard cleanup",
+      });
+      yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+      // One bot command waits in the queue when the next send's start pass runs.
+      const queuedCommandId = CommandId.make("guard:queued");
+      const queued = yield* threads.sendToThread({
+        projectId,
+        threadId,
+        commandId: queuedCommandId,
+        messageId: MessageId.make("guard:queued:msg"),
+        text: "Already queued bot work",
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "mcp",
+        botControl: { botId: "bot-1", bindingId: "binding-1", expectedControlVersion: 1 },
+      });
+      expect(queued.delivery).toBe("queued");
+      yield* completeRun(threadId, firstRun.id, "guard:first-completed");
+      const idle = yield* orchestrator.getThreadProjection(threadId);
+      expect(idle.runs.find((run) => run.id === queued.run.id)?.status).toBe("queued");
+
+      // The stored control read fails after the gate registered the new send's active guard.
+      const commandId = CommandId.make("guard:bot-send");
+      const refused = yield* Effect.result(
+        threads.sendToThread({
+          projectId,
+          threadId,
+          commandId,
+          messageId: MessageId.make("guard:bot:msg"),
+          text: "Send now",
+          attachments: [],
+          mode: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+          botControl: { botId: "bot-1", bindingId: "binding-1", expectedControlVersion: 1 },
+        }),
+      );
+      expect(refused._tag).toBe("Failure");
+      // The refused send leaves no active guard behind; the older queued command keeps its own.
+      const guards = yield* store.listQueuedCommandGuards(environmentId, threadId);
+      expect(guards.filter((guard) => guard.commandId === commandId)).toEqual([]);
+      expect(guards.filter((guard) => guard.status === "active")).toEqual([
+        expect.objectContaining({ commandId: queuedCommandId, status: "active" }),
+      ]);
+    }).pipe(Effect.provide(integrationLayer(stateDir, undefined, { failStartQueuedRun: true })));
     yield* fs.remove(stateDir, { recursive: true, force: true });
   }).pipe(Effect.provide(NodeServices.layer)),
 );

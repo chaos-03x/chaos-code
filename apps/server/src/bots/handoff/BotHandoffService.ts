@@ -278,6 +278,8 @@ export interface DispatchWorkerForItemInput {
   readonly itemId: string;
   readonly chatId: string;
   readonly workerEnvironmentId: EnvironmentId;
+  /** The environment the caller dispatches from; defaults to `workerEnvironmentId`. */
+  readonly originEnvironmentId?: EnvironmentId | undefined;
   readonly workerThreadId?: ThreadId | undefined;
   readonly commandId?: string | undefined;
   readonly dispatchId?: string | undefined;
@@ -1757,19 +1759,16 @@ const make = Effect.gen(function* () {
         reason: "must not be empty",
       });
     }
-    const adapter = input.remoteDispatchAdapter ?? input.localLaunchAdapter;
-    if (dispatch.workerThreadId.length === 0 && adapter === undefined) {
-      return yield* new BotHandoffValidationError({
-        field: "workerThreadId",
-        reason: "is required unless a launch adapter creates the worker thread",
-      });
-    }
+    // The worker runs wherever `targetEnvironmentId` says; `workerEnvironmentId` is the origin of
+    // the call. Comparing the two is what makes a peer dispatch cross-machine at all.
+    const originEnvironmentId = input.originEnvironmentId ?? normalized.workerEnvironmentId;
     const crossMachine =
       input.remoteDispatchAdapter !== undefined ||
-      (input.targetEnvironmentId !== undefined &&
-        String(input.targetEnvironmentId) !== String(input.workerEnvironmentId));
+      String(dispatch.targetEnvironmentId) !== String(originEnvironmentId);
     // PeerForwarding refuses to forward attachments today. Report that capability gap honestly and
-    // keep the original files instead of silently launching a worker without them.
+    // keep the original files instead of silently launching a worker without them. This runs
+    // before the thread requirement: a cross-machine dispatch with attachments is refused for its
+    // attachments, not for a thread id the caller could not have known.
     if (
       crossMachine &&
       dispatch.attachments.length > 0 &&
@@ -1781,6 +1780,18 @@ const make = Effect.gen(function* () {
         reason:
           "A dispatch to a linked environment cannot carry attachments yet; the original files are preserved.",
         retryable: false,
+        preservedFiles: dispatch.attachments,
+      });
+    }
+    const adapter = input.remoteDispatchAdapter ?? input.localLaunchAdapter;
+    if (dispatch.workerThreadId.length === 0 && adapter === undefined) {
+      return yield* new BotHandoffCapabilityError({
+        code: "capability_unavailable",
+        dispatchId: dispatch.dispatchId,
+        reason: crossMachine
+          ? `Creating a worker thread on ${dispatch.targetEnvironmentId} requires a connected remote dispatch adapter; pass the reserved workerThreadId or connect the environment.`
+          : "Creating a worker thread here requires a thread-launch adapter; pass the reserved workerThreadId.",
+        retryable: true,
         preservedFiles: dispatch.attachments,
       });
     }
