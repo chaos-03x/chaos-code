@@ -2152,7 +2152,27 @@ export const layerWithOptions = (
             clientRequestId: `group-turn:${turn.turnId}`,
             text,
           });
-          if (!recorded.ok) return "stopped" as const;
+          if (!recorded.ok) {
+            // A superseded or cancelled turn needs no settling. Every other refusal (an ambiguous
+            // member machine, a conflicting client request) must fail the turn right here: the
+            // reply will never come, so leaving it `dispatched` would stick forever.
+            if (
+              recorded.error === "stale_turn_generation" ||
+              recorded.error === "member_left_group"
+            ) {
+              return "stopped" as const;
+            }
+            const settled = yield* setGroupTurnStatus(
+              candidate.groupId,
+              candidate.threadKey,
+              turn.turnId,
+              turn.generation,
+              DISPATCHED_TURN_STATUSES,
+              "failed",
+              true,
+            );
+            return settled ? ("failed" as const) : ("stopped" as const);
+          }
           if (recorded.loopStopped) loopStopped = true;
           return "replied" as const;
         });

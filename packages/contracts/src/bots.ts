@@ -9,7 +9,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { BotId, BotMemoryPath } from "./botMcp.ts";
+import { BotId, BotMemoryPath, BotWorkerControlState } from "./botMcp.ts";
 import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";
 
 export const BotName = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
@@ -226,13 +226,7 @@ export const BotWaitSummary = Schema.Struct({
 });
 export type BotWaitSummary = typeof BotWaitSummary.Type;
 
-export const BotWorkerControlState = Schema.Literals([
-  "user_owned",
-  "bot_managed",
-  "user_taken_over",
-]);
-export type BotWorkerControlState = typeof BotWorkerControlState.Type;
-
+/** `BotWorkerControlState` lives in `botMcp.ts`; redefining it here duplicated the export. */
 export const BotWorkerStatus = Schema.Literals([
   "running",
   "waiting",

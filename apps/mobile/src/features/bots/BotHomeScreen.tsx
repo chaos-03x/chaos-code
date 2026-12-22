@@ -2045,10 +2045,12 @@ function CoordinatorCard(props: {
   // A preflight pass only unlocks the bot it was run for.
   const canInitiate = botSwitchPreflightSatisfied(props.gate, target, props.botId);
   const pendingSwitchId = pendingSwitch?.switchId ?? props.status?.pendingSwitchId ?? null;
+  // Only a switch the server can still cancel is offered: an initiated one, or a coordinator
+  // parked in `paused_switching` by an interrupted switch.
   const switchInterrupted =
     pendingSwitch === null
       ? props.status?.status === "paused_switching"
-      : pendingSwitch.status === "initiated" || pendingSwitch.status === "ready";
+      : pendingSwitch.status === "initiated";
   const canCancel = switchInterrupted && pendingSwitchId !== null;
   // A committed switch or a restored backup leaves the coordinator recovering until reconfirmed.
   const canReconfirm = props.status?.status === "recovering";
