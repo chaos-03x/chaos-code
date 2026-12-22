@@ -2312,6 +2312,40 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       if (Option.isSome(replayed)) return replayed.value;
       return yield* conflictOnReuse(existing);
     }
+  }
+
+  // A stale, non-active or same-machine request is refused before the reservation, the target
+  // probe and `bot_switch_preflights`; nothing remote is contacted for a move that cannot run.
+  const state = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
+  if (state.status !== "active") {
+    return yield* new BotSwitchIllegalStateError({
+      botId: input.botId,
+      switchId: input.switchId,
+      status: state.status,
+      operation: "moveBot",
+      reason: "a bot can only be moved while its coordinator is active",
+    });
+  }
+  if (input.expectedEpoch !== undefined && state.activeEpoch !== input.expectedEpoch) {
+    return yield* new BotEpochStaleError({
+      botId: input.botId,
+      machineId: input.targetMachineId,
+      epoch: input.expectedEpoch,
+      activeEpoch: state.activeEpoch,
+      activeMachineId: state.activeMachineId,
+      status: state.status,
+      operation: "moveBot",
+    });
+  }
+  if (state.activeMachineId === input.targetMachineId) {
+    return yield* new BotSwitchConflictError({
+      botId: input.botId,
+      switchId: input.switchId,
+      reason: `target machine ${input.targetMachineId} is already the active coordinator`,
+    });
+  }
+
+  if (clientRequestId !== null) {
     const nowIso = DateTime.formatIso(yield* DateTime.now);
     const reserved = yield* sql<{ readonly client_request_id: string }>`
       INSERT INTO bot_requests (
@@ -2343,8 +2377,11 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       ? Effect.void
       : releaseMoveRequest(sql, callerNamespace, clientRequestId).pipe(Effect.ignore);
 
+  // Set the moment `commitSwitch` succeeds: from then on the bot is on a new epoch, so the
+  // idempotency reservation must survive a later interruption instead of inviting a re-run.
+  let committed = false;
+
   return yield* Effect.gen(function* () {
-    const state = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
     const expectedEpoch = input.expectedEpoch ?? state.activeEpoch;
     const sourceOffline = input.sourceOffline === true;
 
@@ -2403,16 +2440,17 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
         });
       }
       return transfer;
-    }).pipe(Effect.tapError(() => restoreSource));
+    }).pipe(Effect.onError(() => restoreSource));
     const transfer = yield* preCommit;
 
-    const committed = yield* runCommitSwitch(
+    const committedSwitch = yield* runCommitSwitch(
       sql,
       input.botId,
       input.switchId,
       input.targetMachineId,
-    ).pipe(Effect.tapError(() => restoreSource));
-    const newEpoch = committed.newEpoch ?? initiated.expectedEpoch + 1;
+    ).pipe(Effect.onError(() => restoreSource));
+    committed = true;
+    const newEpoch = committedSwitch.newEpoch ?? initiated.expectedEpoch + 1;
     yield* runMarkTargetReady(
       sql,
       input.botId,
@@ -2421,7 +2459,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       newEpoch,
       transfer.snapshotDigest,
     ).pipe(
-      Effect.tapError(() =>
+      Effect.onError(() =>
         runRollbackSwitch(sql, input.botId, input.switchId, initiated.fromMachineId).pipe(
           Effect.ignore,
         ),
@@ -2459,7 +2497,9 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       preflight,
     } satisfies MoveBotResult;
   }).pipe(
-    Effect.tapError(() => releaseReservation),
+    // Runs on fail, die and interrupt; an interruption can leave the switch paused, so the source
+    // is restored and the reservation released while the bot is still on its original epoch.
+    Effect.onError(() => (committed ? Effect.void : releaseReservation)),
     Effect.tap((result) =>
       clientRequestId === null
         ? Effect.void
@@ -2477,8 +2517,17 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
                 AND client_request_id = ${clientRequestId}
                 AND payload_digest = ${payloadDigest}
                 AND status = 'in_progress'
-            `.pipe(Effect.catch(() => releaseReservation));
-          }),
+            `;
+          }).pipe(
+            // The move already committed here: never fail it and never delete the reservation,
+            // because a re-run would move a bot that is no longer on the source epoch.
+            Effect.catch((error) =>
+              Effect.logWarning(
+                "Bot move committed but its bot_requests row could not be completed",
+                { botId: input.botId, switchId: result.switchId, cause: error },
+              ),
+            ),
+          ),
     ),
   );
 });

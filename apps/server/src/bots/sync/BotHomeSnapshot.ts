@@ -75,6 +75,28 @@ export class BotHomeConflictUnresolvedError extends Schema.TaggedError<BotHomeCo
   }
 }
 
+export class BotHomeSnapshotTooLargeError extends Schema.TaggedError<BotHomeSnapshotTooLargeError>()(
+  "BotHomeSnapshotTooLargeError",
+  {
+    botId: Schema.String,
+    reason: Schema.String,
+    limit: Schema.Int,
+    actual: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Bot Home snapshot for ${this.botId} exceeds ${this.reason}: ${this.actual} > ${this.limit}.`;
+  }
+}
+
+export const SNAPSHOT_MAX_MANIFEST_FILES = 1000;
+export const SNAPSHOT_MAX_BLOB_BYTES = 10 * 1024 * 1024;
+export const SNAPSHOT_MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
+
+// A blob travels as UTF-8 or base64 text; refuse an encoded payload that cannot fit the blob limit.
+const SNAPSHOT_MAX_BLOB_PAYLOAD_CHARS = Math.ceil((SNAPSHOT_MAX_BLOB_BYTES * 4) / 3) + 64;
+const SNAPSHOT_MAX_BUNDLE_PAYLOAD_CHARS = Math.ceil((SNAPSHOT_MAX_BUNDLE_BYTES * 4) / 3) + 1024;
+
 export interface BotHomeSnapshotFile {
   readonly path: string;
   readonly sha256: string;
@@ -318,6 +340,27 @@ export const validateBotHomePath = (
   }
   return Effect.void;
 };
+
+/**
+ * A bot id becomes a directory name below the snapshots root on the receiving machine, so it must
+ * be one safe segment: a leading dot or a separator would let a request write outside that root.
+ */
+const SNAPSHOT_BOT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export const isSnapshotBotIdSafe = (botId: string): boolean => SNAPSHOT_BOT_ID_PATTERN.test(botId);
+
+export const validateSnapshotBotId = (
+  botId: string,
+): Effect.Effect<void, BotHomeInvalidPathError> =>
+  isSnapshotBotIdSafe(botId)
+    ? Effect.void
+    : Effect.fail(
+        new BotHomeInvalidPathError({
+          path: botId,
+          reason:
+            "bot id must be a single path segment of 1-128 letters, digits, dots, underscores or hyphens, starting with a letter or digit",
+        }),
+      );
 
 export const initBotHomeSnapshotSchema: Effect.Effect<
   void,
@@ -1103,6 +1146,7 @@ export const materializeReadOnlySnapshot = Effect.fn("BotHomeSnapshot.materializ
   ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    yield* validateSnapshotBotId(manifest.botId);
     const expectedDigest = computeManifestDigest({
       botId: manifest.botId,
       version: manifest.version,
@@ -1234,6 +1278,52 @@ export const materializeReadOnlySnapshot = Effect.fn("BotHomeSnapshot.materializ
 );
 
 /**
+ * Rejects a bundle whose declared files or encoded payloads cannot fit the receive limits, before
+ * any of it is decoded, hashed to disk, or materialized.
+ */
+const checkSnapshotBundleLimits = (
+  botId: string,
+  manifest: BotHomeSnapshotManifest,
+  blobs: Readonly<Record<string, string>>,
+): BotHomeSnapshotTooLargeError | null => {
+  const tooLarge = (reason: string, limit: number, actual: number) =>
+    new BotHomeSnapshotTooLargeError({ botId, reason, limit, actual });
+  if (manifest.files.length > SNAPSHOT_MAX_MANIFEST_FILES) {
+    return tooLarge("manifest_files", SNAPSHOT_MAX_MANIFEST_FILES, manifest.files.length);
+  }
+  const payloads = Object.values(blobs);
+  if (payloads.length > SNAPSHOT_MAX_MANIFEST_FILES) {
+    return tooLarge("bundle_blobs", SNAPSHOT_MAX_MANIFEST_FILES, payloads.length);
+  }
+  const declaredBytes = new Map<string, number>();
+  for (const file of manifest.files) {
+    const bytes = Number.isSafeInteger(file.bytes) ? Math.max(0, file.bytes) : 0;
+    if (bytes > SNAPSHOT_MAX_BLOB_BYTES) {
+      return tooLarge("blob_bytes", SNAPSHOT_MAX_BLOB_BYTES, bytes);
+    }
+    declaredBytes.set(file.sha256, Math.max(declaredBytes.get(file.sha256) ?? 0, bytes));
+  }
+  let totalBytes = 0;
+  for (const bytes of declaredBytes.values()) {
+    totalBytes += bytes;
+  }
+  if (totalBytes > SNAPSHOT_MAX_BUNDLE_BYTES) {
+    return tooLarge("bundle_bytes", SNAPSHOT_MAX_BUNDLE_BYTES, totalBytes);
+  }
+  let totalPayloadChars = 0;
+  for (const payload of payloads) {
+    if (payload.length > SNAPSHOT_MAX_BLOB_PAYLOAD_CHARS) {
+      return tooLarge("blob_payload", SNAPSHOT_MAX_BLOB_PAYLOAD_CHARS, payload.length);
+    }
+    totalPayloadChars += payload.length;
+    if (totalPayloadChars > SNAPSHOT_MAX_BUNDLE_PAYLOAD_CHARS) {
+      return tooLarge("bundle_payload", SNAPSHOT_MAX_BUNDLE_PAYLOAD_CHARS, totalPayloadChars);
+    }
+  }
+  return null;
+};
+
+/**
  * Verifies a transferred bundle against its own bytes before using any of it: the manifest digest
  * is recomputed here, every blob is checked against its SHA-256 and declared size, then the tree is
  * materialized read-only below `stateDir` and read back file by file. The sender's digest is never
@@ -1244,8 +1334,22 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const stateDir = path.resolve(input.stateDir);
   const botId = input.botId;
+  yield* validateSnapshotBotId(botId);
+  const stateDir = path.resolve(input.stateDir);
+  const snapshotsRoot = path.join(stateDir, "snapshots");
+  const resolvedBotDir = path.resolve(snapshotsRoot, botId);
+  const relativeBotDir = path.relative(snapshotsRoot, resolvedBotDir);
+  if (
+    relativeBotDir.length === 0 ||
+    relativeBotDir.startsWith("..") ||
+    path.isAbsolute(relativeBotDir)
+  ) {
+    return yield* new BotHomeInvalidPathError({
+      path: resolvedBotDir,
+      reason: "bot id must resolve to one directory directly below the snapshots root",
+    });
+  }
   if (input.manifest.botId !== botId) {
     return yield* new BotHomeDigestMismatchError({
       botId,
@@ -1268,6 +1372,11 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
       actual: input.manifest.manifestDigest,
       reason: "manifest_digest_mismatch",
     });
+  }
+  // Every size limit is checked before the first byte reaches the blob store or a snapshot tree.
+  const tooLarge = checkSnapshotBundleLimits(botId, input.manifest, input.blobs);
+  if (tooLarge !== null) {
+    return yield* tooLarge;
   }
   const declaredBytes = new Map<string, number>();
   const seenPaths = new Set<string>();
@@ -1305,6 +1414,8 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
     declaredBytes.set(entry.sha256, entry.bytes);
   }
 
+  // Verify the whole bundle in memory first: one bad blob writes nothing at all.
+  const verifiedBlobs = new Map<string, Uint8Array>();
   for (const [sha256, bytes] of declaredBytes) {
     const payload = input.blobs[sha256];
     if (payload === undefined) {
@@ -1337,11 +1448,15 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
           content.byteLength !== bytes ? "received_blob_size_mismatch" : "received_blob_mismatch",
       });
     }
+    verifiedBlobs.set(sha256, content);
+  }
+
+  for (const [sha256, content] of verifiedBlobs) {
     yield* writeBlobAtomic(fs, path, stateDir, botId, sha256, content);
   }
 
   const materialized = yield* materializeReadOnlySnapshot(
-    path.join(stateDir, "snapshots", botId),
+    resolvedBotDir,
     input.manifest,
     (sha256: string) => runFetchBlob(fs, path, stateDir, sha256),
   );
@@ -1427,6 +1542,7 @@ const peerHttpFailure = (
     | BotHomeDigestMismatchError
     | BotHomeInvalidPathError
     | BotHomeConflictUnresolvedError
+    | BotHomeSnapshotTooLargeError
     | BotSwitchPeerError
     | PlatformError.PlatformError,
 ): BotSwitchPeerHttpResponse => {
@@ -1444,6 +1560,14 @@ const peerHttpFailure = (
       return peerHttpResponse(409, {
         error: "home_conflict_unresolved",
         paths: error.paths,
+        message: error.message,
+      });
+    case "BotHomeSnapshotTooLargeError":
+      return peerHttpResponse(413, {
+        error: "payload_too_large",
+        reason: error.reason,
+        limit: error.limit,
+        actual: error.actual,
         message: error.message,
       });
     case "BotSwitchPeerError":
@@ -1467,13 +1591,49 @@ const peerHttpFailure = (
 export const createBotSwitchPeerHttpHandler = (
   options: BotSwitchPeerHttpHandlerOptions,
 ): BotSwitchPeerHttpHandler => {
-  const authorized = (headers: Readonly<Record<string, string | undefined>>): boolean => {
-    if (options.authToken === undefined) return true;
+  const expectedToken = options.authToken;
+  // An empty or blank configured token can never be satisfied, so it fails closed instead of
+  // admitting `Authorization: Bearer ` or an empty header.
+  const authEnforced = expectedToken !== undefined;
+  const tokenConfigured = expectedToken !== undefined && expectedToken.trim().length > 0;
+  const normalizedHeaders = (
+    headers: Readonly<Record<string, string | undefined>>,
+  ): Record<string, string> => {
+    const normalized: Record<string, string> = {};
+    for (const [name, value] of Object.entries(headers)) {
+      if (value === undefined) continue;
+      normalized[name.toLowerCase()] = value;
+    }
+    return normalized;
+  };
+  const tokenMatches = (provided: string): boolean => {
+    if (expectedToken === undefined || provided.length === 0) return false;
+    const expectedDigest = NodeCrypto.createHash("sha256").update(expectedToken).digest();
+    const providedDigest = NodeCrypto.createHash("sha256").update(provided).digest();
     return (
-      headers["authorization"] === `Bearer ${options.authToken}` ||
-      headers["x-bot-switch-token"] === options.authToken
+      expectedDigest.byteLength === providedDigest.byteLength &&
+      NodeCrypto.timingSafeEqual(expectedDigest, providedDigest)
     );
   };
+  const authorized = (headers: Readonly<Record<string, string | undefined>>): boolean => {
+    if (!authEnforced) return true;
+    if (!tokenConfigured) return false;
+    const normalized = normalizedHeaders(headers);
+    const authorization = normalized["authorization"];
+    if (authorization !== undefined) {
+      const bearerPrefix = "Bearer ";
+      if (
+        authorization.startsWith(bearerPrefix) &&
+        tokenMatches(authorization.slice(bearerPrefix.length))
+      ) {
+        return true;
+      }
+    }
+    const headerToken = normalized["x-bot-switch-token"];
+    return headerToken !== undefined && tokenMatches(headerToken);
+  };
+  const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
+    isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
   const handle = Effect.fnUntraced(function* (request: BotSwitchPeerHttpRequest) {
     if (!authorized(request.headers)) {
       return peerHttpResponse(401, { error: "unauthorized" });
@@ -1489,6 +1649,8 @@ export const createBotSwitchPeerHttpHandler = (
       if (input.value.targetMachineId !== options.machineId) {
         return peerHttpResponse(409, { error: "wrong_machine" });
       }
+      const unsafeBotId = rejectUnsafeBotId(input.value.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
       const capabilities = yield* options.probeLocalCapabilities({
         targetMachineId: input.value.targetMachineId,
         botId: input.value.botId,
@@ -1521,6 +1683,14 @@ export const createBotSwitchPeerHttpHandler = (
       ) {
         return peerHttpResponse(400, { error: "invalid_request" });
       }
+      const unsafeBotId = rejectUnsafeBotId(input.value.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      const tooLarge = checkSnapshotBundleLimits(
+        input.value.botId,
+        input.value.manifest,
+        input.value.blobs,
+      );
+      if (tooLarge !== null) return peerHttpFailure(tooLarge);
       if ("receiveAndMaterialize" in options.snapshotTarget) {
         const result = yield* options.snapshotTarget.receiveAndMaterialize({
           targetMachineId: input.value.targetMachineId,
@@ -1551,6 +1721,8 @@ export const createBotSwitchPeerHttpHandler = (
       if (input.value.machineId !== options.machineId) {
         return peerHttpResponse(409, { error: "wrong_machine" });
       }
+      const unsafeBotId = rejectUnsafeBotId(input.value.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
       if (options.revokeLocalCoordinator !== undefined) {
         yield* options.revokeLocalCoordinator({
           machineId: input.value.machineId,

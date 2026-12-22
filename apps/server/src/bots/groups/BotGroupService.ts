@@ -260,6 +260,9 @@ const IN_FLIGHT_TURN_STATUSES: ReadonlySet<BotGroupTurnStatus> = new Set(["activ
 /** Turns a driver may pick up: `dispatched` already has a live run posting its reply. */
 const RUNNABLE_TURN_STATUSES: ReadonlySet<BotGroupTurnStatus> = new Set(["active"]);
 
+/** A dispatched turn may only be settled by its reconciler while it still waits on its run. */
+const DISPATCHED_TURN_STATUSES: ReadonlySet<BotGroupTurnStatus> = new Set(["dispatched"]);
+
 const TURN_STATUSES: ReadonlySet<string> = new Set([
   "active",
   "dispatched",
@@ -279,6 +282,17 @@ export interface BotGroupTurnRecord {
   readonly status: BotGroupTurnStatus;
   readonly startedAt: string;
   readonly finishedAt: string | null;
+  /** The live run a `dispatched` turn waits on, so a later tick can reconcile its reply. */
+  readonly dispatchedThreadId?: string | null | undefined;
+  readonly dispatchedRunId?: string | null | undefined;
+  readonly dispatchedEnvironmentId?: string | null | undefined;
+}
+
+/** The dispatch metadata a turn records when its reply is produced by a real thread run. */
+export interface BotGroupTurnDispatch {
+  readonly threadId?: string | undefined;
+  readonly runId?: string | undefined;
+  readonly environmentId?: string | undefined;
 }
 
 export interface BotGroupTurnStateRecord {
@@ -336,6 +350,8 @@ export interface SendBotGroupMessageInput {
   readonly threadId?: string | null | undefined;
   readonly senderKind: "user" | "bot";
   readonly senderBotId?: string | undefined;
+  /** The machine a bot sender posts from, when the same bot is a member of two machines. */
+  readonly senderMachineId?: string | undefined;
   readonly text: string;
   readonly clientRequestId: string;
   readonly hopDepth?: number | undefined;
@@ -355,7 +371,11 @@ export type RecordBotReplyResult =
   | ({ readonly ok: true } & BotGroupRouteResult)
   | {
       readonly ok: false;
-      readonly error: "member_left_group" | "stale_turn_generation" | "ambiguous_member_machine";
+      readonly error:
+        | "member_left_group"
+        | "stale_turn_generation"
+        | "ambiguous_member_machine"
+        | "client_request_conflict";
     };
 
 export interface StopBotGroupRunResult {
@@ -392,7 +412,12 @@ export interface BotGroupDispatchTurn {
 export type BotGroupTurnExecutionResult =
   | { readonly status: "replied"; readonly text: string }
   /** A real async run was started and will post its reply through `recordBotReply` later. */
-  | { readonly status: "dispatched_async" }
+  | {
+      readonly status: "dispatched_async";
+      readonly threadId?: string | undefined;
+      readonly runId?: string | undefined;
+      readonly environmentId?: string | undefined;
+    }
   | { readonly status: "failed"; readonly error: string };
 
 export class BotGroupTurnExecutorError extends Schema.TaggedError<BotGroupTurnExecutorError>()(
@@ -410,10 +435,27 @@ export type BotGroupTurnExecutor = (
   turn: BotGroupDispatchTurn,
 ) => Effect.Effect<BotGroupTurnExecutionResult, BotGroupTurnExecutorError>;
 
+export type BotGroupDispatchedTurnCheckResult =
+  | { readonly status: "pending" }
+  | { readonly status: "completed"; readonly text: string }
+  | { readonly status: "failed"; readonly error?: string };
+
+/**
+ * How a later driver tick learns whether a `dispatched` turn's live run produced a reply. A
+ * checker that fails settles the turn instead of leaving it in flight forever.
+ */
+export type BotGroupDispatchedTurnChecker = (
+  turn: BotGroupDispatchTurn,
+) => Effect.Effect<BotGroupDispatchedTurnCheckResult, BotGroupTurnExecutorError>;
+
 export interface DriveGroupTurnsOptions {
   readonly limit?: number | undefined;
   readonly executor?: BotGroupTurnExecutor | undefined;
   readonly localMachineId?: string | undefined;
+  /** Every machine id this process answers for; `["local"]` is the legacy single-id shorthand. */
+  readonly localMachineIds?: ReadonlyArray<string> | undefined;
+  /** Reconciles `dispatched` turns, so their reply lands and wakes whoever they mention. */
+  readonly checkDispatchedTurn?: BotGroupDispatchedTurnChecker | undefined;
 }
 
 export interface DriveGroupTurnsResult {
@@ -513,11 +555,42 @@ export class BotGroupInvalidInputError extends Schema.TaggedError<BotGroupInvali
   }
 }
 
+/**
+ * A `clientRequestId` names one request. Replaying it with different content is a caller bug, not
+ * an idempotent retry, so it is refused instead of returning the message the first request stored.
+ */
+export class BotGroupClientRequestConflictError extends Schema.TaggedError<BotGroupClientRequestConflictError>()(
+  "BotGroupClientRequestConflictError",
+  {
+    groupId: Schema.String,
+    clientRequestId: Schema.String,
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Group ${this.groupId} already used clientRequestId ${this.clientRequestId} for a different message: ${this.detail}`;
+  }
+}
+
+export class BotGroupAmbiguousMemberError extends Schema.TaggedError<BotGroupAmbiguousMemberError>()(
+  "BotGroupAmbiguousMemberError",
+  {
+    groupId: Schema.String,
+    botId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Bot ${this.botId} is an active member of group ${this.groupId} on more than one machine; pass the machine it speaks for.`;
+  }
+}
+
 export type BotGroupServiceError =
   | BotGroupNotFoundError
   | BotGroupThreadNotFoundError
   | BotGroupMemberLeftError
   | BotGroupInvalidInputError
+  | BotGroupClientRequestConflictError
+  | BotGroupAmbiguousMemberError
   | BotPersistence.BotDatabaseError
   | BotPersistence.BotDatabaseDisabledError
   | SqlError.SqlError;
@@ -722,6 +795,15 @@ const parseTurns = (value: string): ReadonlyArray<BotGroupTurnRecord> => {
         status: record.status as BotGroupTurnStatus,
         startedAt: record.startedAt,
         finishedAt: typeof record.finishedAt === "string" ? record.finishedAt : null,
+        ...(typeof record.dispatchedThreadId === "string"
+          ? { dispatchedThreadId: record.dispatchedThreadId }
+          : {}),
+        ...(typeof record.dispatchedRunId === "string"
+          ? { dispatchedRunId: record.dispatchedRunId }
+          : {}),
+        ...(typeof record.dispatchedEnvironmentId === "string"
+          ? { dispatchedEnvironmentId: record.dispatchedEnvironmentId }
+          : {}),
       });
     }
     return turns;
@@ -1060,6 +1142,31 @@ const routeResultFromMessage = (
   turnGeneration: message.turnGeneration,
 });
 
+/**
+ * Whether the stored message a `clientRequestId` already names is the same request. A retry
+ * repeats whose thread, text and author; anything else is a different request wearing that key.
+ */
+const messageMatchesRequest = (
+  message: BotGroupMessageRecord,
+  expected: {
+    readonly threadId: string | null;
+    readonly text: string;
+    readonly senderKind: "user" | "bot";
+    readonly senderBotId: string | null;
+  },
+): boolean =>
+  message.threadId === expected.threadId &&
+  message.text === expected.text &&
+  message.senderKind === expected.senderKind &&
+  message.senderBotId === expected.senderBotId;
+
+const conflictDetail = (message: BotGroupMessageRecord): string =>
+  [
+    `stored thread ${message.threadId ?? "<none>"}`,
+    `stored sender ${message.senderBotId ?? "owner"}`,
+    `stored text ${JSON.stringify(message.text.slice(0, 80))}`,
+  ].join(", ");
+
 const resolveUserMentions = (
   text: string,
   members: ReadonlyArray<BotGroupMemberRecord>,
@@ -1179,9 +1286,23 @@ export interface BotGroupServiceOptions {
   readonly maxBotHopDepth?: number | undefined;
   /** The machine this process answers group turns for; `local` means "this process". */
   readonly localMachineId?: string | undefined;
+  /** Every machine id this process answers for; added to `localMachineId` when both are set. */
+  readonly localMachineIds?: ReadonlyArray<string> | undefined;
   /** The production turn driver. Without one, `drivePendingGroupTurns` does no work. */
   readonly executor?: BotGroupTurnExecutor | undefined;
+  /** Reconciles these machines' `dispatched` turns into their real replies. */
+  readonly checkDispatchedTurn?: BotGroupDispatchedTurnChecker | undefined;
 }
+
+const normalizeMachineIds = (
+  ids: ReadonlyArray<string> | undefined,
+  single: string | undefined,
+): ReadonlyArray<string> => {
+  const cleaned = [...(ids ?? []), ...(single === undefined ? [] : [single])]
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  return [...new Set(cleaned)];
+};
 
 export const layerWithOptions = (
   options: BotGroupServiceOptions = {},
@@ -1190,8 +1311,12 @@ export const layerWithOptions = (
     options.maxBotHopDepth === undefined || !Number.isFinite(options.maxBotHopDepth)
       ? DEFAULT_MAX_BOT_HOP_DEPTH
       : Math.max(0, Math.floor(options.maxBotHopDepth));
-  const configuredLocalMachineId = (options.localMachineId ?? LOCAL_MACHINE_ID).trim();
+  const configuredLocalMachineIds = (() => {
+    const ids = normalizeMachineIds(options.localMachineIds, options.localMachineId);
+    return ids.length === 0 ? [LOCAL_MACHINE_ID] : ids;
+  })();
   const configuredExecutor = options.executor;
+  const configuredChecker = options.checkDispatchedTurn;
 
   return Layer.effect(
     BotGroupService,
@@ -1554,19 +1679,48 @@ export const layerWithOptions = (
               input.clientRequestId,
             );
             if (existing !== undefined) {
-              return routeResultFromMessage(rowToMessage(existing), true);
+              const stored = rowToMessage(existing);
+              if (
+                !messageMatchesRequest(stored, {
+                  threadId: threadKey === "" ? null : threadKey,
+                  text: input.text,
+                  senderKind: input.senderKind,
+                  senderBotId: input.senderKind === "bot" ? (input.senderBotId ?? null) : null,
+                })
+              ) {
+                return yield* new BotGroupClientRequestConflictError({
+                  groupId: input.groupId,
+                  clientRequestId: input.clientRequestId,
+                  detail: conflictDetail(stored),
+                });
+              }
+              return routeResultFromMessage(stored, true);
             }
             const members = yield* loadMemberRows(sql, input.groupId, true);
             let senderMember: BotGroupMemberRecord | undefined;
             if (input.senderKind === "bot") {
-              const senderBotId = input.senderBotId ?? "";
-              senderMember = members.find((member) => member.botId === senderBotId);
-              if (senderBotId.length === 0 || senderMember === undefined) {
+              const senderBotId = (input.senderBotId ?? "").trim();
+              const senderMachineId = input.senderMachineId?.trim() ?? "";
+              const candidates = members.filter(
+                (member) =>
+                  member.botId === senderBotId &&
+                  (senderMachineId.length === 0 || member.machineId === senderMachineId),
+              );
+              const only = candidates[0];
+              if (senderBotId.length === 0 || only === undefined) {
                 return yield* new BotGroupMemberLeftError({
                   groupId: input.groupId,
                   botId: senderBotId,
                 });
               }
+              // Without a machine id two active rows for one bot id leave no honest author.
+              if (candidates.length > 1) {
+                return yield* new BotGroupAmbiguousMemberError({
+                  groupId: input.groupId,
+                  botId: senderBotId,
+                });
+              }
+              senderMember = only;
             }
             const messageDepth = input.senderKind === "bot" ? normalizeDepth(input.hopDepth) : 0;
             const resolved =
@@ -1691,9 +1845,20 @@ export const layerWithOptions = (
               input.clientRequestId,
             );
             if (existing !== undefined) {
+              const stored = rowToMessage(existing);
+              if (
+                !messageMatchesRequest(stored, {
+                  threadId: threadKey === "" ? null : threadKey,
+                  text: input.text,
+                  senderKind: "bot",
+                  senderBotId: input.botId,
+                })
+              ) {
+                return { ok: false as const, error: "client_request_conflict" as const };
+              }
               return {
                 ok: true as const,
-                ...routeResultFromMessage(rowToMessage(existing), true),
+                ...routeResultFromMessage(stored, true),
               };
             }
             const memberRows = yield* loadReplyMemberRows(
@@ -1802,22 +1967,43 @@ export const layerWithOptions = (
         );
       });
 
+      /**
+       * A compare-and-set on the turn's generation and current status. A stop or a departed
+       * member settles the turn first; a driver that already dispatched it must not reopen it.
+       */
       const setGroupTurnStatus = (
         groupId: string,
         threadKey: string,
         turnId: string,
+        expectedGeneration: number,
+        allowedCurrentStatuses: ReadonlySet<BotGroupTurnStatus>,
         status: BotGroupTurnStatus,
         finished: boolean,
+        dispatch?: BotGroupTurnDispatch,
       ) =>
         tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             const state = yield* readTurnState(sql, groupId, threadKey);
-            if (!state.turns.some((turn) => turn.turnId === turnId)) return false;
+            if (state.turnGeneration !== expectedGeneration) return false;
+            const current = state.turns.find((turn) => turn.turnId === turnId);
+            if (current === undefined || !allowedCurrentStatuses.has(current.status)) return false;
             const nowIso = yield* currentIso;
             const turns = state.turns.map((turn) =>
               turn.turnId === turnId
-                ? { ...turn, status, finishedAt: finished ? nowIso : turn.finishedAt }
+                ? {
+                    ...turn,
+                    status,
+                    finishedAt: finished ? nowIso : turn.finishedAt,
+                    ...(dispatch === undefined
+                      ? {}
+                      : {
+                          dispatchedThreadId: dispatch.threadId ?? turn.dispatchedThreadId ?? null,
+                          dispatchedRunId: dispatch.runId ?? turn.dispatchedRunId ?? null,
+                          dispatchedEnvironmentId:
+                            dispatch.environmentId ?? turn.dispatchedEnvironmentId ?? null,
+                        }),
+                  }
                 : turn,
             );
             yield* writeTurnState(sql, groupId, threadKey, state.turnGeneration, turns, nowIso);
@@ -1826,32 +2012,41 @@ export const layerWithOptions = (
         );
 
       /**
-       * Drives the room's active turns through `executor`, one reply at a time, until nothing
-       * runnable is left or `limit` turns were examined. Every turn is re-read before it is run
-       * and its reply is recorded with the machine and generation it was created for, so a stop
-       * or a departed member is refused instead of reopening the run.
+       * Drives the room's turns: first it reconciles this machine's `dispatched` turns so their
+       * finished runs' replies land, then it runs the active turns. Every turn is re-read before
+       * it runs, so a stop or a departed member is refused instead of reopening the run.
        */
       const drivePendingGroupTurnsUnlocked = Effect.fnUntraced(function* (
         options?: DriveGroupTurnsOptions,
       ) {
         const executor = options?.executor ?? configuredExecutor;
-        const localMachineId = (options?.localMachineId ?? configuredLocalMachineId).trim();
+        const checker = options?.checkDispatchedTurn ?? configuredChecker;
         const limit =
           options?.limit === undefined || !Number.isFinite(options.limit)
             ? DEFAULT_GROUP_TURN_LIMIT
             : Math.max(1, Math.floor(options.limit));
-        if (executor === undefined) return emptyDriveGroupTurnsResult;
+        const requestedMachineIds =
+          options?.localMachineIds === undefined && options?.localMachineId === undefined
+            ? configuredLocalMachineIds
+            : normalizeMachineIds(options?.localMachineIds, options?.localMachineId);
+        const localMachineIds =
+          requestedMachineIds.length === 0 ? configuredLocalMachineIds : requestedMachineIds;
+        if (executor === undefined && checker === undefined) return emptyDriveGroupTurnsResult;
 
-        let scanned = 0;
-        let replied = 0;
-        let dispatched = 0;
-        let failed = 0;
-        let skipped = 0;
-        let stopped = 0;
+        const counts = { scanned: 0, replied: 0, dispatched: 0, failed: 0, skipped: 0, stopped: 0 };
         let loopStopped = false;
         const handled = new Set<string>();
 
-        const listRunnable = () =>
+        /** A turn for another machine belongs to that machine's driver, never to this one. */
+        const isLocalMachine = (machineId: string): boolean => localMachineIds.includes(machineId);
+
+        interface TurnCandidate {
+          readonly groupId: string;
+          readonly threadKey: string;
+          readonly turn: BotGroupTurnRecord;
+        }
+
+        const listTurnsByStatus = (status: BotGroupTurnStatus, localOnly: boolean) =>
           tx(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
@@ -1859,29 +2054,21 @@ export const layerWithOptions = (
                   SELECT * FROM bot_group_turn_state
                   ORDER BY group_id ASC, thread_id ASC
                 `;
-              const runnable: Array<{
-                readonly groupId: string;
-                readonly threadKey: string;
-                readonly turn: BotGroupTurnRecord;
-              }> = [];
+              const found: TurnCandidate[] = [];
               for (const row of rows) {
                 for (const turn of parseTurns(row.active_turns_json)) {
-                  if (!RUNNABLE_TURN_STATUSES.has(turn.status)) continue;
+                  if (turn.status !== status) continue;
+                  if (localOnly && !isLocalMachine(turn.machineId)) continue;
                   if (handled.has(turnKeyOf(row.group_id, row.thread_id, turn.turnId))) continue;
-                  runnable.push({ groupId: row.group_id, threadKey: row.thread_id, turn });
+                  found.push({ groupId: row.group_id, threadKey: row.thread_id, turn });
                 }
               }
-              return runnable;
+              return found;
             }),
           );
 
-        const runTurn = Effect.fnUntraced(function* (candidate: {
-          readonly groupId: string;
-          readonly threadKey: string;
-          readonly turn: BotGroupTurnRecord;
-        }) {
-          handled.add(turnKeyOf(candidate.groupId, candidate.threadKey, candidate.turn.turnId));
-          const prepared = yield* tx(
+        const prepareCandidate = (candidate: TurnCandidate) =>
+          tx(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
               const group = yield* requireGroup(sql, candidate.groupId);
@@ -1896,34 +2083,129 @@ export const layerWithOptions = (
               return { group, state, members, messages };
             }),
           );
+
+        const dispatchContext = (
+          prepared: {
+            readonly group: BotGroupRecord;
+            readonly members: ReadonlyArray<BotGroupMemberRecord>;
+            readonly messages: ReadonlyArray<BotGroupMessageRecord>;
+          },
+          turn: BotGroupTurnRecord,
+          threadKey: string,
+        ): BotGroupDispatchTurn => ({
+          group: prepared.group,
+          threadId: threadKey === "" ? null : threadKey,
+          turn,
+          messages: prepared.messages,
+          members: prepared.members,
+          maxBotHopDepth,
+        });
+
+        /**
+         * A dispatched turn's reply is written by its live run. This settles it once the run has
+         * a final answer, so the room never waits on a turn whose run already finished or died.
+         */
+        const reconcileTurn = Effect.fnUntraced(function* (
+          candidate: TurnCandidate,
+          reconciledBy: BotGroupDispatchedTurnChecker,
+        ) {
+          handled.add(turnKeyOf(candidate.groupId, candidate.threadKey, candidate.turn.turnId));
+          const prepared = yield* prepareCandidate(candidate);
+          const turn = prepared.state.turns.find((entry) => entry.turnId === candidate.turn.turnId);
+          if (turn === undefined || turn.status !== "dispatched") return "skipped" as const;
+          if (!isLocalMachine(turn.machineId)) return "skipped" as const;
+          // A stop already cancelled the turn and moved the generation; nothing to settle.
+          if (turn.generation !== prepared.state.turnGeneration) return "stopped" as const;
+          const member = prepared.members.find((entry) => entry.mentionKey === turn.memberKey);
+          if (member === undefined) return "stopped" as const;
+          const checked = yield* reconciledBy(
+            dispatchContext(prepared, turn, candidate.threadKey),
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.succeed({ status: "failed" as const, error: causeMessage(cause) }),
+            ),
+          );
+          if (checked.status === "pending") return "skipped" as const;
+          const text = checked.status === "completed" ? checked.text.trim() : "";
+          if (text.length === 0) {
+            const settled = yield* setGroupTurnStatus(
+              candidate.groupId,
+              candidate.threadKey,
+              turn.turnId,
+              turn.generation,
+              DISPATCHED_TURN_STATUSES,
+              "failed",
+              true,
+            );
+            return settled ? ("failed" as const) : ("stopped" as const);
+          }
+          // Recording the reply completes the turn and wakes every member it mentions, so the
+          // next drive pass dispatches them in this same call.
+          const recorded = yield* recordBotReply({
+            groupId: candidate.groupId,
+            threadId: candidate.threadKey === "" ? null : candidate.threadKey,
+            botId: turn.botId,
+            machineId: turn.machineId,
+            turnGeneration: turn.generation,
+            clientRequestId: `group-turn:${turn.turnId}`,
+            text,
+          });
+          if (!recorded.ok) return "stopped" as const;
+          if (recorded.loopStopped) loopStopped = true;
+          return "replied" as const;
+        });
+
+        const tally = (outcome: "replied" | "dispatched" | "failed" | "skipped" | "stopped") => {
+          if (outcome === "replied") counts.replied += 1;
+          else if (outcome === "dispatched") counts.dispatched += 1;
+          else if (outcome === "failed") counts.failed += 1;
+          else if (outcome === "stopped") counts.stopped += 1;
+          else counts.skipped += 1;
+        };
+
+        if (checker !== undefined) {
+          const dispatchedTurns = yield* listTurnsByStatus("dispatched", true);
+          let reconcileBudget = limit;
+          for (const candidate of dispatchedTurns) {
+            if (reconcileBudget <= 0) break;
+            reconcileBudget -= 1;
+            counts.scanned += 1;
+            tally(yield* reconcileTurn(candidate, checker));
+          }
+        }
+
+        const runTurn = Effect.fnUntraced(function* (
+          candidate: TurnCandidate,
+          turnExecutor: BotGroupTurnExecutor,
+        ) {
+          handled.add(turnKeyOf(candidate.groupId, candidate.threadKey, candidate.turn.turnId));
+          const prepared = yield* prepareCandidate(candidate);
           const turn = prepared.state.turns.find((entry) => entry.turnId === candidate.turn.turnId);
           if (turn === undefined || !RUNNABLE_TURN_STATUSES.has(turn.status)) {
             return "skipped" as const;
           }
+          if (turn.generation !== prepared.state.turnGeneration) return "stopped" as const;
+          // A turn for another machine belongs to that machine's driver; leaving it active
+          // lets the owner answer it instead of this process inventing a local reply.
+          if (!isLocalMachine(turn.machineId)) return "skipped" as const;
           const member = prepared.members.find((entry) => entry.mentionKey === turn.memberKey);
-          if (member === undefined || turn.generation !== prepared.state.turnGeneration) {
+          if (member === undefined) {
             yield* setGroupTurnStatus(
               candidate.groupId,
               candidate.threadKey,
               turn.turnId,
+              turn.generation,
+              RUNNABLE_TURN_STATUSES,
               "cancelled",
               true,
             );
             return "stopped" as const;
           }
-          // A turn for another machine belongs to that machine's driver; leaving it active
-          // lets the owner answer it instead of this process inventing a local reply.
-          if (turn.machineId !== localMachineId) {
-            return "skipped" as const;
-          }
-          const execution = yield* executor({
-            group: prepared.group,
-            threadId: candidate.threadKey === "" ? null : candidate.threadKey,
-            turn,
-            messages: prepared.messages,
-            members: prepared.members,
-            maxBotHopDepth,
-          }).pipe(
+          const execution = yield* turnExecutor(
+            dispatchContext(prepared, turn, candidate.threadKey),
+          ).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.interrupt
@@ -1948,53 +2230,60 @@ export const layerWithOptions = (
             return "replied" as const;
           }
           if (execution.status === "dispatched_async") {
-            yield* setGroupTurnStatus(
+            const settled = yield* setGroupTurnStatus(
               candidate.groupId,
               candidate.threadKey,
               turn.turnId,
+              turn.generation,
+              RUNNABLE_TURN_STATUSES,
               "dispatched",
               false,
+              {
+                ...(execution.threadId === undefined ? {} : { threadId: execution.threadId }),
+                ...(execution.runId === undefined ? {} : { runId: execution.runId }),
+                ...(execution.environmentId === undefined
+                  ? {}
+                  : { environmentId: execution.environmentId }),
+              },
             );
-            return "dispatched" as const;
+            return settled ? ("dispatched" as const) : ("stopped" as const);
           }
-          yield* setGroupTurnStatus(
+          yield* Effect.logWarning("Bot group turn failed", {
+            groupId: candidate.groupId,
+            botId: turn.botId,
+            error: execution.error,
+          });
+          const settled = yield* setGroupTurnStatus(
             candidate.groupId,
             candidate.threadKey,
             turn.turnId,
+            turn.generation,
+            RUNNABLE_TURN_STATUSES,
             "failed",
             true,
           );
-          return "failed" as const;
+          return settled ? ("failed" as const) : ("stopped" as const);
         });
 
-        let processed = 0;
-        while (processed < limit) {
-          const runnable = yield* listRunnable();
-          if (runnable.length === 0) break;
-          let progressed = 0;
-          for (const candidate of runnable) {
-            if (processed >= limit) break;
-            processed += 1;
-            scanned += 1;
-            const outcome = yield* runTurn(candidate);
-            if (outcome === "replied") {
-              replied += 1;
-              progressed += 1;
-            } else if (outcome === "dispatched") {
-              dispatched += 1;
-              progressed += 1;
-            } else if (outcome === "failed") {
-              failed += 1;
-            } else if (outcome === "stopped") {
-              stopped += 1;
-            } else {
-              skipped += 1;
+        if (executor !== undefined) {
+          let processed = 0;
+          while (processed < limit) {
+            const runnable = yield* listTurnsByStatus("active", false);
+            if (runnable.length === 0) break;
+            let progressed = 0;
+            for (const candidate of runnable) {
+              if (processed >= limit) break;
+              processed += 1;
+              counts.scanned += 1;
+              const outcome = yield* runTurn(candidate, executor);
+              tally(outcome);
+              if (outcome === "replied" || outcome === "dispatched") progressed += 1;
             }
+            // Nothing settled this round: the rest is another machine's work or a settled turn.
+            if (progressed === 0) break;
           }
-          // Nothing settled this round: the rest is another machine's work or a settled turn.
-          if (progressed === 0) break;
         }
-        return { scanned, replied, dispatched, failed, skipped, stopped, loopStopped };
+        return { ...counts, loopStopped };
       });
 
       // Two overlapping ticks would read the same active turn and dispatch it twice.

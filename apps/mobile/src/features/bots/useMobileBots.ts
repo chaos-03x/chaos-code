@@ -32,6 +32,7 @@ import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   BOT_WS_METHODS,
   BOT_WORKSPACE_WS_METHODS,
+  botGroupMessageIntentKey,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
   createBotEnvironmentController,
@@ -77,7 +78,6 @@ import {
   BOT_GROUP_MESSAGE_OPERATION,
   BOT_WAIT_ANSWER_OPERATION,
   botCoordinatorStateFromSwitch,
-  botGroupMessageIntentKey,
   botSwitchGateAfterPreflight,
   botSwitchGateAfterSwitch,
   botSwitchInitiateBlockedReason,
@@ -96,9 +96,12 @@ import {
   buildBotHandoffThreadPayload,
   buildBotImportApplyPayload,
   buildBotImportPlanPayload,
+  buildBotSwitchCancelPayload,
   buildBotSwitchCommitPayload,
   buildBotSwitchInitiatePayload,
+  buildBotSwitchMovePayload,
   buildBotSwitchPreflightPayload,
+  buildBotSwitchReconfirmPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   isBotsDisabledError,
@@ -290,6 +293,15 @@ type BotSwitchInitiateResult = Effect.Success<
 >;
 type BotSwitchCommitResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchCommit]>
+>;
+type BotSwitchMoveResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchMove]>
+>;
+type BotSwitchCancelResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchCancel]>
+>;
+type BotSwitchReconfirmResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchReconfirm]>
 >;
 type BotBackupCreateResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupCreate]>
@@ -532,6 +544,13 @@ const botWaitAnswers = createBotIdempotencyRegistry();
 // One request id per group message intent: the wire carries it, so a retried send replays
 // server-side instead of posting the same text twice.
 const botGroupMessages = createBotIdempotencyRegistry();
+// One request id per move intent: a retried move asks the server for its stored result.
+const botSwitchMoves = createBotIdempotencyRegistry();
+// A second tap on Send joins the first in-flight RPC instead of posting the same text twice.
+const botGroupMessageSends = new Map<
+  string,
+  Promise<BotCallResult<BotGroupsMessageSendResult> | null>
+>();
 
 /** Starts a bot-list read and returns the token its result must present before applying. */
 export function beginBotListRequest(environmentId: EnvironmentId): BotRequestToken {
@@ -833,6 +852,20 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   const [error, setError] = useState<string | null>(null);
   const [disabled, setDisabled] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a newly selected bot must not inherit the previous one's scratch state
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- a different bot or environment starts with no preflight, group route, backup or import result
+    setSwitchGate({ preflight: null, switch: null });
+    setGroupThreads([]);
+    setGroupRoute(null);
+    setGroupRunStop(null);
+    setBackupManifest(null);
+    setBackupVerification(null);
+    setImportPlan(null);
+    setImportApplyResult(null);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the reset only reruns for a different bot or environment
+  }, [environmentId, botId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bot's workspace snapshot from its bot RPC
   useEffect(() => {
@@ -1414,13 +1447,15 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
   };
 
   /** The owner is the only sender a client may name; `senderKind: "user"` is not a parameter. */
-  const sendGroupMessage = async (input: {
-    readonly groupId: string;
-    readonly threadId: string;
-    readonly text: string;
-  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
+  const sendGroupMessageOnce = async (
+    input: {
+      readonly groupId: string;
+      readonly threadId: string;
+      readonly text: string;
+    },
+    intentKey: string,
+  ): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
     if (environmentId === null) return null;
-    const intentKey = botGroupMessageIntentKey(input);
     const clientRequestId = botGroupMessages.clientRequestIdFor(
       BOT_GROUP_MESSAGE_OPERATION,
       intentKey,
@@ -1446,6 +1481,39 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       refresh();
     }
     return result;
+  };
+
+  /** A double tap joins the first send's RPC, so one message never posts two routes. */
+  const sendGroupMessage = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
+    if (environmentId === null) return null;
+    // The shared key is exact text, so trim first: the payload trims, and the key must match it.
+    const intentKey = botGroupMessageIntentKey({
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+      text: input.text.trim(),
+    });
+    const inFlightKey = `${String(environmentId)}:${intentKey}`;
+    const inFlight = botGroupMessageSends.get(inFlightKey);
+    if (inFlight !== undefined) return inFlight;
+    const pending = sendGroupMessageOnce(input, intentKey);
+    botGroupMessageSends.set(inFlightKey, pending);
+    void pending.then(
+      () => {
+        if (botGroupMessageSends.get(inFlightKey) === pending) {
+          botGroupMessageSends.delete(inFlightKey);
+        }
+      },
+      () => {
+        if (botGroupMessageSends.get(inFlightKey) === pending) {
+          botGroupMessageSends.delete(inFlightKey);
+        }
+      },
+    );
+    return pending;
   };
 
   const stopGroupRun = async (input: {
@@ -1491,6 +1559,7 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
       switchGate,
       input,
       coordinatorStatus?.activeEpoch ?? null,
+      String(botId),
     );
     if (blocked !== null) return validationFailure(blocked);
     const payload = buildBotSwitchInitiatePayload({
@@ -1528,6 +1597,96 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
         const next = botCoordinatorStateFromSwitch(current, result.value);
         return next === null ? current : { ...current, ...next };
       });
+      refresh();
+    }
+    return result;
+  };
+
+  /** One round trip for the whole move; the result carries the coordinator it left behind. */
+  const moveBot = async (input: {
+    readonly targetEnvironmentId: string;
+    readonly expectedEpoch?: number | null | undefined;
+    readonly sourceOffline?: boolean | undefined;
+  }): Promise<BotCallResult<BotSwitchMoveResult> | null> => {
+    if (botId === null) return null;
+    const wireBotId = String(botId);
+    const blocked = botSwitchInitiateBlockedReason(
+      switchGate,
+      input,
+      coordinatorStatus?.activeEpoch ?? null,
+      wireBotId,
+    );
+    if (blocked !== null) return validationFailure(blocked);
+    const expectedEpoch = input.expectedEpoch ?? null;
+    const sourceOffline = input.sourceOffline === true;
+    const intentKey = [
+      wireBotId,
+      input.targetEnvironmentId.trim(),
+      expectedEpoch === null ? "" : String(expectedEpoch),
+      String(sourceOffline),
+    ].join(":");
+    const clientRequestId = botSwitchMoves.clientRequestIdFor(BOT_WS_METHODS.switchMove, intentKey);
+    const payload = buildBotSwitchMovePayload({
+      botId: wireBotId,
+      targetEnvironmentId: input.targetEnvironmentId,
+      clientRequestId,
+      expectedEpoch,
+      sourceOffline,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchMove](payload.value),
+    );
+    if (result.ok) {
+      // The target took the bot; a later identical move is a new intent, not a replay.
+      botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
+      setCoordinatorStatus(result.value.state);
+      // The switch is settled, so the gate keeps its preflight verdict and drops the record.
+      setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
+      refresh();
+    }
+    return result;
+  };
+
+  const cancelSwitch = async (
+    switchId: string,
+  ): Promise<BotCallResult<BotSwitchCancelResult> | null> => {
+    if (botId === null) return null;
+    const payload = buildBotSwitchCancelPayload({ botId: String(botId), switchId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchCancel](payload.value),
+    );
+    if (result.ok) {
+      setSwitchGate((current) => botSwitchGateAfterSwitch(current, result.value));
+      setCoordinatorStatus((current) => {
+        if (current === null) return current;
+        const next = botCoordinatorStateFromSwitch(current, result.value);
+        return next === null ? current : { ...current, ...next };
+      });
+      refresh();
+    }
+    return result;
+  };
+
+  /** After a restore or an interrupted commit, delivery waits for the target to reconfirm. */
+  const reconfirmCoordinator = async (
+    targetEnvironmentId?: string | null,
+  ): Promise<BotCallResult<BotSwitchReconfirmResult> | null> => {
+    if (botId === null) return null;
+    const target = (targetEnvironmentId ?? coordinatorStatus?.activeMachineId ?? "").trim();
+    const payload = buildBotSwitchReconfirmPayload({
+      botId: String(botId),
+      targetEnvironmentId: target,
+      expectedEpoch: coordinatorStatus?.activeEpoch ?? null,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchReconfirm](payload.value),
+    );
+    if (result.ok) {
+      setCoordinatorStatus(result.value);
+      setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
       refresh();
     }
     return result;
@@ -1705,6 +1864,9 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     runSwitchPreflight,
     initiateSwitch,
     commitSwitch,
+    moveBot,
+    cancelSwitch,
+    reconfirmCoordinator,
     createBackup,
     verifyBackup,
     planImport,

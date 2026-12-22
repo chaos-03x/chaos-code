@@ -340,7 +340,7 @@ describe("BotGroupService", () => {
             const replay = yield* service.sendMessage({
               groupId: "idem",
               senderKind: "user",
-              text: "@Alice different text",
+              text: "@Alice hello",
               clientRequestId: "same-req",
             });
             assert.isTrue(replay.replayed);
@@ -353,6 +353,23 @@ describe("BotGroupService", () => {
             const state = yield* service.getTurnState("idem");
             assert.lengthOf(state.turns, 1);
             assert.lengthOf(state.activeTurns, 1);
+
+            // The same key with different content is a different request, not a retry.
+            const conflicted = yield* Effect.flip(
+              service.sendMessage({
+                groupId: "idem",
+                senderKind: "user",
+                text: "@Alice different text",
+                clientRequestId: "same-req",
+              }),
+            );
+            assert.equal(conflicted._tag, "BotGroupClientRequestConflictError");
+            assert.lengthOf(yield* service.listMessages("idem"), 1);
+            assert.equal(
+              (yield* service.getTurnState("idem")).turns.length,
+              1,
+              "a refused replay must not schedule another turn",
+            );
           }),
         );
       }),
@@ -911,7 +928,7 @@ describe("BotGroupService", () => {
           const replayedSend = yield* service.sendMessage({
             groupId: "idem-turns",
             senderKind: "user",
-            text: "@Alice hello again",
+            text: "@Alice hello",
             clientRequestId: "same-send",
           });
           assert.isTrue(replayedSend.replayed);
@@ -1077,5 +1094,345 @@ describe("BotGroupService", () => {
         }),
       ),
     ),
+  );
+
+  it.effect(
+    "reconciles a dispatched group turn into the room and wakes the member it mentions",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "reconcile",
+              name: "Reconcile room",
+              members: [
+                { botId: "bot-alice", handle: "Alice" },
+                { botId: "bot-bob", handle: "Bob" },
+              ],
+            });
+            yield* service.sendMessage({
+              groupId: "reconcile",
+              senderKind: "user",
+              text: "@Alice start",
+              clientRequestId: "u-1",
+            });
+
+            const executor: BotGroups.BotGroupTurnExecutor = (turn) =>
+              Effect.succeed({
+                status: "dispatched_async" as const,
+                threadId: `thread:${turn.turn.botId}`,
+                runId: `run:${turn.turn.botId}:${turn.turn.hopDepth}`,
+                environmentId: "env-test",
+              });
+            const checks: string[] = [];
+            const scripted: Record<string, "pending" | "completed" | "failed" | "empty"> = {
+              "bot-alice": "pending",
+            };
+            const checkDispatchedTurn: BotGroups.BotGroupDispatchedTurnChecker = (turn) => {
+              const state = scripted[turn.turn.botId] ?? "pending";
+              checks.push(`${turn.turn.botId}:${state}`);
+              if (state === "completed") {
+                return Effect.succeed({ status: "completed" as const, text: "Done @Bob" });
+              }
+              if (state === "failed") {
+                return Effect.succeed({ status: "failed" as const, error: "run_died" });
+              }
+              if (state === "empty") {
+                return Effect.succeed({ status: "completed" as const, text: "   " });
+              }
+              return Effect.succeed({ status: "pending" as const });
+            };
+
+            const first = yield* service.drivePendingGroupTurns({
+              executor,
+              checkDispatchedTurn,
+            });
+            assert.equal(first.dispatched, 1);
+            assert.equal(first.replied, 0);
+            assert.lengthOf(checks, 0);
+            const dispatched = (yield* service.getTurnState("reconcile")).turns[0];
+            assert.equal(dispatched?.status, "dispatched");
+            assert.equal(dispatched?.dispatchedThreadId, "thread:bot-alice");
+            assert.equal(dispatched?.dispatchedRunId, "run:bot-alice:1");
+            assert.equal(dispatched?.dispatchedEnvironmentId, "env-test");
+
+            // A run that is still working keeps its turn in flight, metadata and all.
+            const pending = yield* service.drivePendingGroupTurns({
+              executor,
+              checkDispatchedTurn,
+            });
+            assert.equal(pending.replied, 0);
+            assert.equal(pending.dispatched, 0);
+            assert.deepEqual(checks, ["bot-alice:pending"]);
+            const stillDispatched = (yield* service.getTurnState("reconcile")).turns[0];
+            assert.equal(stillDispatched?.status, "dispatched");
+            assert.equal(stillDispatched?.dispatchedRunId, "run:bot-alice:1");
+
+            // Its finished text is the room reply, and the member it mentions wakes in this call.
+            scripted["bot-alice"] = "completed";
+            const completed = yield* service.drivePendingGroupTurns({
+              executor,
+              checkDispatchedTurn,
+            });
+            assert.equal(completed.replied, 1);
+            assert.equal(completed.dispatched, 1);
+            const messages = yield* service.listMessages("reconcile");
+            assert.lengthOf(messages, 2);
+            assert.equal(messages[1]?.senderBotId, "bot-alice");
+            assert.equal(messages[1]?.text, "Done @Bob");
+            const afterReply = yield* service.getTurnState("reconcile");
+            assert.equal(afterReply.turns[0]?.status, "completed");
+            const bobTurn = afterReply.turns.find((turn) => turn.botId === "bot-bob");
+            assert.equal(bobTurn?.status, "dispatched");
+            assert.equal(bobTurn?.dispatchedRunId, "run:bot-bob:2");
+
+            // A run that dies settles its turn instead of leaving the room waiting forever.
+            scripted["bot-bob"] = "failed";
+            const failed = yield* service.drivePendingGroupTurns({ executor, checkDispatchedTurn });
+            assert.equal(failed.failed, 1);
+            assert.equal(failed.replied, 0);
+            assert.lengthOf(yield* service.listMessages("reconcile"), 2);
+            const settled = yield* service.getTurnState("reconcile");
+            assert.equal(settled.turns.find((turn) => turn.botId === "bot-bob")?.status, "failed");
+            assert.lengthOf(settled.activeTurns, 0);
+          }),
+        ),
+      ),
+  );
+
+  it.effect("settles a dispatched turn whose run finished with no reply text", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({
+            id: "empty-reply",
+            name: "Empty reply room",
+            members: [{ botId: "bot-alice", handle: "Alice" }],
+          });
+          yield* service.sendMessage({
+            groupId: "empty-reply",
+            senderKind: "user",
+            text: "@Alice answer",
+            clientRequestId: "u-1",
+          });
+          yield* service.drivePendingGroupTurns({
+            executor: () => Effect.succeed({ status: "dispatched_async" as const, runId: "run-1" }),
+          });
+          const driven = yield* service.drivePendingGroupTurns({
+            executor: () => Effect.die("the reconciler must not re-dispatch a settled turn"),
+            checkDispatchedTurn: () =>
+              Effect.succeed({ status: "completed" as const, text: " \n " }),
+          });
+          assert.equal(driven.failed, 1);
+          assert.equal(driven.replied, 0);
+          const state = yield* service.getTurnState("empty-reply");
+          assert.equal(state.turns[0]?.status, "failed");
+          assert.lengthOf(state.activeTurns, 0);
+          assert.lengthOf(yield* service.listMessages("empty-reply"), 1);
+
+          // A checker that throws is a failed run, never a turn that stays dispatched.
+          yield* service.sendMessage({
+            groupId: "empty-reply",
+            senderKind: "user",
+            text: "@Alice retry",
+            clientRequestId: "u-2",
+          });
+          yield* service.drivePendingGroupTurns({
+            executor: () => Effect.succeed({ status: "dispatched_async" as const }),
+          });
+          const thrown = yield* service.drivePendingGroupTurns({
+            executor: () => Effect.die("nothing to run"),
+            checkDispatchedTurn: () => Effect.die(new Error("projection unavailable")),
+          });
+          assert.equal(thrown.failed, 1);
+          assert.equal((yield* service.getTurnState("empty-reply")).turns[1]?.status, "failed");
+        }),
+      ),
+    ),
+  );
+
+  it.effect("never reopens a turn its executor stopped while dispatching", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({
+            id: "stop-dispatch",
+            name: "Stop dispatch room",
+            members: [{ botId: "bot-alice", handle: "Alice" }],
+          });
+          yield* service.sendMessage({
+            groupId: "stop-dispatch",
+            senderKind: "user",
+            text: "@Alice go",
+            clientRequestId: "u-1",
+          });
+          const executor: BotGroups.BotGroupTurnExecutor = () =>
+            Effect.gen(function* () {
+              const stopped = yield* service.stopGroupRun("stop-dispatch").pipe(Effect.orDie);
+              assert.equal(stopped.cancelledTurns, 1);
+              return {
+                status: "dispatched_async" as const,
+                threadId: "thread:stopped",
+                runId: "run:stopped",
+              };
+            });
+          const driven = yield* service.drivePendingGroupTurns({ executor });
+          assert.equal(driven.dispatched, 0);
+          assert.equal(driven.stopped, 1);
+          const state = yield* service.getTurnState("stop-dispatch");
+          assert.isTrue(state.turns.every((turn) => turn.status === "cancelled"));
+          assert.isTrue(state.turns.every((turn) => turn.dispatchedRunId === undefined));
+          assert.lengthOf(state.activeTurns, 0);
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "drives a member registered under this host's real environment id, not a remote one",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "machines",
+              name: "Machines room",
+              members: [
+                { botId: "bot-alice", machineId: "env-real-1", handle: "Alice" },
+                { botId: "bot-bob", machineId: "env-remote-2", handle: "Bob" },
+              ],
+            });
+            yield* service.sendMessage({
+              groupId: "machines",
+              senderKind: "user",
+              text: "@Alice @Bob report",
+              clientRequestId: "u-1",
+            });
+            const executor: BotGroups.BotGroupTurnExecutor = (turn) =>
+              Effect.succeed({ status: "replied" as const, text: `${turn.turn.handle} here` });
+
+            const local = yield* service.drivePendingGroupTurns({
+              executor,
+              localMachineIds: ["local"],
+            });
+            assert.equal(local.scanned, 2);
+            assert.equal(local.replied, 0);
+            assert.equal(local.skipped, 2);
+            assert.lengthOf((yield* service.getTurnState("machines")).activeTurns, 2);
+
+            // The legacy sentinel and this host's real environment id are both this process.
+            const own = yield* service.drivePendingGroupTurns({
+              executor,
+              localMachineIds: ["local", "env-real-1"],
+            });
+            assert.equal(own.scanned, 2);
+            assert.equal(own.replied, 1);
+            assert.equal(own.skipped, 1);
+            const afterOwn = yield* service.getTurnState("machines");
+            assert.equal(
+              afterOwn.turns.find((turn) => turn.botId === "bot-alice")?.status,
+              "completed",
+            );
+            assert.equal(afterOwn.turns.find((turn) => turn.botId === "bot-bob")?.status, "active");
+
+            // The remote machine's own driver is the one allowed to answer its turn.
+            const remote = yield* service.drivePendingGroupTurns({
+              executor,
+              localMachineIds: ["env-remote-2"],
+            });
+            assert.equal(remote.replied, 1);
+            const afterRemote = yield* service.getTurnState("machines");
+            assert.isTrue(afterRemote.turns.every((turn) => turn.status === "completed"));
+            assert.lengthOf(afterRemote.activeTurns, 0);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "refuses a reused reply key with different text and scopes a bot sender by machine",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "conflict",
+              name: "Conflict room",
+              members: [
+                { botId: "bot-shared", machineId: "machine-a", handle: "alpha" },
+                { botId: "bot-shared", machineId: "machine-b", handle: "beta" },
+              ],
+            });
+            yield* service.sendMessage({
+              groupId: "conflict",
+              senderKind: "user",
+              text: "@beta take this",
+              clientRequestId: "u-1",
+            });
+            const reply = yield* service.recordBotReply({
+              groupId: "conflict",
+              botId: "bot-shared",
+              machineId: "machine-b",
+              turnGeneration: 0,
+              text: "handled on beta",
+              clientRequestId: "reply-1",
+            });
+            assert.isTrue(reply.ok);
+            const replay = yield* service.recordBotReply({
+              groupId: "conflict",
+              botId: "bot-shared",
+              machineId: "machine-b",
+              turnGeneration: 0,
+              text: "handled on beta",
+              clientRequestId: "reply-1",
+            });
+            assert.isTrue(replay.ok);
+            if (replay.ok) assert.isTrue(replay.replayed);
+            const conflict = yield* service.recordBotReply({
+              groupId: "conflict",
+              botId: "bot-shared",
+              machineId: "machine-b",
+              turnGeneration: 0,
+              text: "something else entirely",
+              clientRequestId: "reply-1",
+            });
+            assert.isFalse(conflict.ok);
+            if (!conflict.ok) assert.equal(conflict.error, "client_request_conflict");
+            assert.lengthOf(yield* service.listMessages("conflict"), 2);
+
+            // A bot id that is a member on two machines has no author without its machine.
+            const ambiguous = yield* Effect.flip(
+              service.sendMessage({
+                groupId: "conflict",
+                senderKind: "bot",
+                senderBotId: "bot-shared",
+                text: "@alpha ping",
+                clientRequestId: "bot-ambiguous",
+              }),
+            );
+            assert.equal(ambiguous._tag, "BotGroupAmbiguousMemberError");
+            const scoped = yield* service.sendMessage({
+              groupId: "conflict",
+              senderKind: "bot",
+              senderBotId: "bot-shared",
+              senderMachineId: "machine-b",
+              text: "on beta",
+              clientRequestId: "bot-scoped",
+            });
+            assert.equal(scoped.message.senderBotId, "bot-shared");
+            assert.deepEqual(scoped.targets, []);
+          }),
+        ),
+      ),
   );
 });

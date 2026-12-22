@@ -4,8 +4,10 @@ import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -19,6 +21,7 @@ import {
   createHttpLarkTransport,
   LarkConnectorAdapter,
   larkPairingCodeMatches,
+  verifyLarkWebhookEnvelope,
   type LarkConnectorTransport,
   type LarkOutboundMessage,
   type LarkSendMessageResult,
@@ -39,6 +42,7 @@ import {
   type TelegramPollUpdatesInput,
   type TelegramSendMessageResult,
 } from "./TelegramConnectorAdapter.ts";
+import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 
@@ -68,6 +72,29 @@ const withHostStore = <A, E>(
   use: Effect.Effect<A, E, BotPersistence.BotDatabase | LocalConnectorHostService>,
 ): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
   use.pipe(Effect.provide(hostLayer(stateDir, options)));
+
+const gatedHostLayer = (stateDir: string, options: LocalConnectorHostOptions) =>
+  hostLayer(stateDir, options).pipe(Layer.provideMerge(layerBotMaintenanceGate));
+
+const withGatedHostStore = <A, E>(
+  stateDir: string,
+  options: LocalConnectorHostOptions,
+  use: Effect.Effect<
+    A,
+    E,
+    BotPersistence.BotDatabase | LocalConnectorHostService | BotMaintenanceGate
+  >,
+): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
+  use.pipe(Effect.provide(gatedHostLayer(stateDir, options)));
+
+const failureErrorOf = (
+  exit: Exit.Exit<unknown, unknown>,
+): { readonly _tag?: string; readonly detail?: string } | undefined =>
+  Exit.isFailure(exit)
+    ? (Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as
+        | { readonly _tag?: string; readonly detail?: string }
+        | undefined)
+    : undefined;
 
 const seedBot = (botId: string) =>
   Effect.gen(function* () {
@@ -976,6 +1003,336 @@ describe("local connector host service", () => {
       }),
     ),
   );
+
+  it.effect(
+    "rejects Lark webhook, event, and reply writes while a maintenance restore holds the gate",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const mock = makeLarkMock();
+          const envelope = larkGroupEnvelope("lark-gate-event-1", "om_gate_1");
+          const result = yield* withGatedHostStore(
+            stateDir,
+            { larkTransport: mock.transport },
+            Effect.gen(function* () {
+              yield* seedBot("bot-gate-1");
+              const service = yield* LocalConnectorHostService;
+              const gate = yield* BotMaintenanceGate;
+              yield* service.connectAccount({
+                accountId: "lark-gate-account",
+                botId: "bot-gate-1",
+                platform: "lark",
+                externalAccountId: "cli_gate_app",
+                ownerExternalId: "ou_owner",
+                botOpenId: "ou_bot",
+              });
+              const accepted = requireAccepted(
+                yield* service.handleLarkEvent("lark-gate-account", envelope),
+              );
+              const entered = yield* Deferred.make<void>();
+              const release = yield* Deferred.make<void>();
+              const holder = yield* Effect.forkChild(
+                gate.runExclusive(
+                  Deferred.succeed(entered, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                  ),
+                ),
+                { startImmediately: true },
+              );
+              yield* Deferred.await(entered);
+              const webhook = yield* Effect.exit(
+                service.ingestLarkWebhook({
+                  accountId: "lark-gate-account",
+                  payload: larkGroupEnvelope("lark-gate-event-2", "om_gate_2"),
+                }),
+              );
+              const handled = yield* Effect.exit(
+                service.handleLarkEvent(
+                  "lark-gate-account",
+                  larkGroupEnvelope("lark-gate-event-3", "om_gate_3"),
+                ),
+              );
+              const reply = yield* Effect.exit(
+                service.sendReply({
+                  inboundEventId: accepted.message.eventId,
+                  platform: "lark",
+                  accountId: "lark-gate-account",
+                  body: "blocked during restore",
+                }),
+              );
+              yield* Deferred.succeed(release, undefined);
+              yield* Fiber.join(holder);
+              const afterRelease = yield* service.ingestLarkWebhook({
+                accountId: "lark-gate-account",
+                payload: larkGroupEnvelope("lark-gate-event-4", "om_gate_4"),
+              });
+              return { accepted, webhook, handled, reply, afterRelease };
+            }),
+          );
+
+          assert.strictEqual(result.accepted.botWorkCreated, false);
+          const blockedExits: ReadonlyArray<Exit.Exit<unknown, unknown>> = [
+            result.webhook,
+            result.handled,
+            result.reply,
+          ];
+          for (const exit of blockedExits) {
+            assert.isTrue(Exit.isFailure(exit));
+            if (!Exit.isFailure(exit)) continue;
+            assert.isFalse(Cause.hasDies(exit.cause));
+            const error = failureErrorOf(exit);
+            assert.strictEqual(error?._tag, "LocalConnectorHostError");
+            assert.include(error?.detail ?? "", "maintenance_restore_in_progress");
+          }
+          assert.strictEqual(mock.sends.length, 0);
+          assert.strictEqual(result.afterRelease.kind, "event");
+        }),
+      ),
+  );
+
+  it.effect(
+    "keeps a configured Lark verification token enforced when the caller sends a blank token",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const mock = makeLarkMock();
+          const result = yield* withHostStore(
+            stateDir,
+            { larkTransport: mock.transport },
+            Effect.gen(function* () {
+              yield* seedBot("bot-lark-verify");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "lark-verify-account",
+                botId: "bot-lark-verify",
+                platform: "lark",
+                externalAccountId: "cli_verify",
+                ownerExternalId: "ou_owner",
+                botOpenId: "ou_bot",
+                config: { verificationToken: "super-secret-verify" },
+              });
+              const forged = larkEnvelopeWithToken(
+                larkGroupEnvelope("lark-verify-forged", "om_verify_forged"),
+                "forged-token",
+              );
+              const blankCaller = yield* service.ingestLarkWebhook({
+                accountId: "lark-verify-account",
+                payload: forged,
+                verificationToken: "",
+              });
+              const wrongCaller = yield* service.ingestLarkWebhook({
+                accountId: "lark-verify-account",
+                payload: forged,
+                verificationToken: "   ",
+              });
+              const verified = yield* service.ingestLarkWebhook({
+                accountId: "lark-verify-account",
+                payload: larkEnvelopeWithToken(
+                  larkGroupEnvelope("lark-verify-ok", "om_verify_ok"),
+                  "super-secret-verify",
+                ),
+                verificationToken: "super-secret-verify",
+              });
+              const blankChallengeToken = verifyLarkWebhookEnvelope(
+                { type: "url_verification", challenge: "challenge-blank", token: "" },
+                { verificationToken: "" },
+              );
+              return { blankCaller, wrongCaller, verified, blankChallengeToken };
+            }),
+          );
+
+          assert.strictEqual(result.blankCaller.kind, "rejected");
+          if (result.blankCaller.kind !== "rejected") throw new Error("expected rejection");
+          assert.strictEqual(result.blankCaller.reason, "verification_token_mismatch");
+          assert.strictEqual(result.wrongCaller.kind, "rejected");
+          assert.strictEqual(result.verified.kind, "event");
+          assert.deepStrictEqual(result.blankChallengeToken, {
+            kind: "rejected",
+            reason: "verification_token_mismatch",
+          });
+          assert.strictEqual(mock.sends.length, 0);
+        }),
+      ),
+  );
+
+  it.effect("refuses to echo a Lark URL challenge for an account that does not exist", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const exit = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const service = yield* LocalConnectorHostService;
+            return yield* Effect.exit(
+              service.ingestLarkWebhook({
+                accountId: "ghost-lark-account",
+                payload: { type: "url_verification", challenge: "c1" },
+              }),
+            );
+          }),
+        );
+        const error = failureErrorOf(exit);
+        assert.strictEqual(error?._tag, "LocalConnectorHostError");
+        assert.include((error?.detail ?? "").toLowerCase(), "not found");
+        assert.notInclude(prettyErrorOf(exit), "c1");
+      }),
+    ),
+  );
+
+  it.effect("scrubs Lark verification tokens and signing secrets from every account view", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeLarkMock();
+        const result = yield* withHostStore(
+          stateDir,
+          { larkTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-scrub");
+            const service = yield* LocalConnectorHostService;
+            const account = yield* service.connectAccount({
+              accountId: "lark-scrub-account",
+              botId: "bot-lark-scrub",
+              platform: "lark",
+              externalAccountId: "cli_scrub",
+              config: {
+                appId: "cli_scrub_app",
+                appSecret: "lark-app-secret-scrub",
+                verificationToken: "verify-token-scrub",
+                signingSecret: "signing-secret-scrub",
+              },
+            });
+            const fetched = yield* service.getAccount("lark-scrub-account");
+            const listed = yield* service.listAccounts({ botId: "bot-lark-scrub" });
+            // Redaction must be view-only: the stored token still verifies callbacks.
+            const challenge = yield* service.ingestLarkWebhook({
+              accountId: "lark-scrub-account",
+              payload: {
+                type: "url_verification",
+                challenge: "scrub-challenge",
+                token: "verify-token-scrub",
+              },
+            });
+            return { account, fetched, listed, challenge };
+          }),
+        );
+
+        const configs = [
+          result.account.config,
+          result.fetched?.config ?? {},
+          result.listed[0]?.config ?? {},
+        ];
+        for (const config of configs) {
+          assert.isUndefined(config.appSecret);
+          assert.isUndefined(config.verificationToken);
+          assert.isUndefined(config.signingSecret);
+          assert.strictEqual(config.appId, "cli_scrub_app");
+        }
+        assert.strictEqual(result.challenge.kind, "challenge");
+      }),
+    ),
+  );
+
+  it.effect("keeps whitespace-only credentials from turning connectAccount into a defect", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-blank-creds");
+            const service = yield* LocalConnectorHostService;
+            const telegram = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "tg-blank-account",
+                botId: "bot-blank-creds",
+                platform: "telegram",
+                externalAccountId: "tg-blank",
+                config: { botToken: "   " },
+              }),
+            );
+            const lark = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "lark-blank-account",
+                botId: "bot-blank-creds",
+                platform: "lark",
+                externalAccountId: "cli_blank",
+                config: { appId: "  ", appSecret: "   " },
+              }),
+            );
+            const accounts = yield* service.listAccounts({ botId: "bot-blank-creds" });
+            return { telegram, lark, accounts };
+          }),
+        );
+
+        for (const exit of [result.telegram, result.lark]) {
+          assert.isTrue(Exit.isSuccess(exit));
+          if (!Exit.isSuccess(exit)) continue;
+          assert.strictEqual(exit.value.status, "configured");
+        }
+        assert.deepStrictEqual(
+          result.accounts.map((account) => account.status),
+          ["configured", "configured"],
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "keeps a retryable Telegram refusal queued and dispatches it once the bot resumes",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const mock = makeTelegramMock();
+          mock.setUpdates([telegramDmUpdate]);
+          let paused = true;
+          const dispatches: Array<string> = [];
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              telegramTransport: mock.transport,
+              dispatchInboundEvent: ({ message }) =>
+                Effect.sync(() => {
+                  dispatches.push(message.eventId);
+                  if (paused) {
+                    return { dispatched: false as const, reason: "bot_paused", retryable: true };
+                  }
+                  return { dispatched: true as const, replyText: "resumed reply" };
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-tg-deferred");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "tg-deferred-account",
+                botId: "bot-tg-deferred",
+                platform: "telegram",
+                externalAccountId: "tg-bot-deferred",
+                ownerExternalId: "777",
+              });
+              const first = yield* service.pollTelegramOnce("tg-deferred-account");
+              const cursorWhilePaused = yield* service.getCursor("telegram", "tg-deferred-account");
+              paused = false;
+              const second = yield* service.pollTelegramOnce("tg-deferred-account");
+              const cursorAfterResume = yield* service.getCursor("telegram", "tg-deferred-account");
+              const third = yield* service.pollTelegramOnce("tg-deferred-account");
+              return { first, cursorWhilePaused, second, cursorAfterResume, third };
+            }),
+          );
+
+          assert.strictEqual(result.first.events[0]?.botWorkCreated, false);
+          // The cursor stops one update short of the deferred one, so Telegram redelivers it.
+          assert.strictEqual(result.cursorWhilePaused, 1000);
+          assert.strictEqual(mock.polls[1]?.offset, 1001);
+          assert.strictEqual(result.second.events[0]?.botWorkCreated, true);
+          assert.strictEqual(result.cursorAfterResume, 1001);
+          assert.strictEqual(result.third.events[0]?.disposition, "duplicate");
+          assert.strictEqual(result.third.events[0]?.botWorkCreated, false);
+          assert.deepStrictEqual(dispatches, ["1001", "1001"]);
+          assert.strictEqual(mock.sends.length, 1);
+          assert.strictEqual(mock.sends[0]?.text, "resumed reply");
+        }),
+      ),
+  );
 });
 
 interface RecordedHttpRequest {
@@ -1243,14 +1600,18 @@ describe("local connector HTTP transports", () => {
               ownerExternalId: "777",
               config: { botToken, apiBaseUrl: server.baseUrl },
             });
-            return yield* service.pollTelegramOnce("tg-honest-account");
+            const poll = yield* service.pollTelegramOnce("tg-honest-account");
+            const cursor = yield* service.getCursor("telegram", "tg-honest-account");
+            return { poll, cursor };
           }),
         );
 
         assert.deepStrictEqual(
-          result.events.map((event) => event.botWorkCreated),
+          result.poll.events.map((event) => event.botWorkCreated),
           [false, false, true],
         );
+        // A plain refusal is consumed; only a dispatcher-declared retryable refusal stays queued.
+        assert.strictEqual(result.cursor, 1103);
         assert.strictEqual(sendRequestsTo(server, botToken).length, 1);
       }),
     ),
@@ -1590,6 +1951,40 @@ describe("local connector HTTP transports", () => {
         );
         assert.notInclude(prettyErrorOf(larkExit), appSecret);
         assert.include(prettyErrorOf(larkExit), "Lark");
+      }),
+    ),
+  );
+
+  it.effect("keeps a blank reply target on the Lark reply endpoint when rootId is set", () =>
+    withTempDir(() =>
+      Effect.gen(function* () {
+        const server = yield* startMockHttpServer(larkApiHandler);
+        const transport = createHttpLarkTransport({
+          appId: "cli_app_reply",
+          appSecret: "lark-secret-reply",
+          apiBaseUrl: server.baseUrl,
+        });
+        const sent = yield* Effect.promise(() =>
+          transport.sendMessage({
+            accountId: "lark-reply-account",
+            chatId: "oc_reply",
+            messageId: "om_message_root",
+            replyToMessageId: "",
+            rootId: "om_root",
+            text: "thread reply",
+          }),
+        );
+        assert.strictEqual(sent.messageId, "om_sent_reply");
+        const replies = server.requests.filter(
+          (request) =>
+            request.path.startsWith("/open-apis/im/v1/messages/") &&
+            request.path.endsWith("/reply"),
+        );
+        assert.strictEqual(replies.length, 1);
+        assert.strictEqual(replies[0]?.path, "/open-apis/im/v1/messages/om_message_root/reply");
+        const body = replies[0]?.body as Record<string, unknown>;
+        assert.strictEqual(body.reply_in_thread, true);
+        assert.strictEqual(body.msg_type, "text");
       }),
     ),
   );

@@ -18,6 +18,7 @@ import {
 import * as NodeFS from "node:fs";
 import {
   applyBotSnapshotUpdate,
+  botGroupMessageIntentKey,
   botGroupMessageSendPayload,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
@@ -39,7 +40,6 @@ import {
   botCoordinatorStateFromSwitch,
   botCreateInputFromDraft,
   botErrorMessage,
-  botGroupMessageIntentKey,
   botGroupThreadsForGroup,
   botHomeChatFromViews,
   botImportApplySummary,
@@ -79,9 +79,12 @@ import {
   buildBotHandoffThreadPayload,
   buildBotImportApplyPayload,
   buildBotImportPlanPayload,
+  buildBotSwitchCancelPayload,
   buildBotSwitchCommitPayload,
   buildBotSwitchInitiatePayload,
+  buildBotSwitchMovePayload,
   buildBotSwitchPreflightPayload,
+  buildBotSwitchReconfirmPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   frozenBotActions,
@@ -1512,7 +1515,7 @@ describe("bot recovery RPC wiring", () => {
 
   it("sends a group message with a stable replay key from the shared registry", () => {
     expect(source).toContain("const botGroupMessages = createBotIdempotencyRegistry();");
-    const send = hookFunction("const sendGroupMessage = async");
+    const send = hookFunction("const sendGroupMessageOnce = async");
     expect(send).toContain("botGroupMessages.clientRequestIdFor(");
     expect(send).toContain("BOT_GROUP_MESSAGE_OPERATION");
     expect(send).toContain("client[BOT_WS_METHODS.groupsMessageSend](");
@@ -1520,6 +1523,10 @@ describe("bot recovery RPC wiring", () => {
     // Stage 4c's wire contract: the replay key travels with the message, not just in memory.
     expect(send).toContain("clientRequestId: payload.value.clientRequestId");
     expect(send).toContain("botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey)");
+    // One intent, one RPC: the wrapper hands a repeat tap the send already in flight.
+    const shared = hookFunction("const sendGroupMessage = async");
+    expect(shared).toContain("sendGroupMessageOnce(input, intentKey)");
+    expect(shared).toContain("if (inFlight !== undefined) return inFlight;");
   });
 });
 
@@ -1607,7 +1614,10 @@ describe("multi-bot group chat helpers", () => {
     expect(replay.ok && replay.value.clientRequestId).toBe(first.value.clientRequestId);
     const edited = buildBotGroupMessagePayload({ ...intent, text: "@alpha ship instead" });
     expect(edited.ok && edited.value.clientRequestId).not.toBe(first.value.clientRequestId);
-    expect(botGroupMessageIntentKey(intent)).toBe("group-1:thread-1:@alpha build");
+    // The intent key is the shared one, keyed on the trimmed text the payload sends.
+    expect(
+      botGroupMessageIntentKey({ groupId: "group-1", threadId: "thread-1", text: "@alpha build" }),
+    ).toBe("group-1|thread-1|@alpha build");
     const explicit = buildBotGroupMessagePayload({ ...intent, clientRequestId: "request-1" });
     expect(explicit.ok && explicit.value.clientRequestId).toBe("request-1");
     expect(buildBotGroupMessagePayload({ ...intent, text: "  " })).toEqual({
@@ -1727,6 +1737,24 @@ describe("coordinator switch gate", () => {
     expect(botSwitchPreflightSatisfied(failed, "environment:b")).toBe(false);
   });
 
+  it("keeps a preflight pass scoped to the bot it was run for", () => {
+    const passed = botSwitchGateAfterPreflight(init, "environment:b", okReport);
+    expect(botSwitchPreflightSatisfied(passed, "environment:b", String(BOT_ID))).toBe(true);
+    // A pass for bot-1 never unlocks the same machine for another bot.
+    expect(botSwitchPreflightSatisfied(passed, "environment:b", "bot-2")).toBe(false);
+    expect(
+      botSwitchInitiateBlockedReason(passed, { targetEnvironmentId: "environment:b" }, 3, "bot-2"),
+    ).toBe("Run a passing preflight for this target machine first.");
+    expect(
+      botSwitchInitiateBlockedReason(
+        passed,
+        { targetEnvironmentId: "environment:b" },
+        3,
+        String(BOT_ID),
+      ),
+    ).toBeNull();
+  });
+
   it("drops a pending switch when the target changes, and blocks a stale epoch", () => {
     const switchRecord = {
       switchId: "switch-1",
@@ -1788,7 +1816,22 @@ describe("coordinator switch gate", () => {
       sourceOffline: true,
       status: "committed" as const,
     };
+    // A commit moves the machine but delivery waits for the target's reconfirmation.
     expect(botCoordinatorStateFromSwitch({ activeEpoch: 3 }, switchRecord)).toEqual({
+      activeMachineId: "environment:b",
+      activeEpoch: 4,
+      status: "recovering",
+      pendingSwitchId: "switch-1",
+    });
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 3 },
+        {
+          ...switchRecord,
+          status: "ready",
+        },
+      ),
+    ).toEqual({
       activeMachineId: "environment:b",
       activeEpoch: 4,
       status: "active",
@@ -1817,6 +1860,30 @@ describe("coordinator switch gate", () => {
           status: "failed",
           newEpoch: null,
         },
+      ),
+    ).toEqual({
+      activeMachineId: "environment:a",
+      activeEpoch: 3,
+      status: "active",
+      pendingSwitchId: null,
+    });
+    // A failure frees the coordinator it parked, but a stale record must not move the machine back.
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 4, status: "active", pendingSwitchId: null },
+        { ...switchRecord, switchId: "switch-0", status: "failed", newEpoch: null },
+      ),
+    ).toBeNull();
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 3, status: "paused_switching", pendingSwitchId: "switch-9" },
+        { ...switchRecord, status: "failed", newEpoch: null },
+      ),
+    ).toBeNull();
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 3, status: "paused_switching", pendingSwitchId: "switch-1" },
+        { ...switchRecord, status: "failed", newEpoch: null },
       ),
     ).toEqual({
       activeMachineId: "environment:a",
@@ -1872,6 +1939,92 @@ describe("coordinator switch gate", () => {
     });
   });
 
+  it("builds the exact Stage 4a move, cancel and reconfirm payloads", () => {
+    const move = buildBotSwitchMovePayload({
+      botId: String(BOT_ID),
+      targetEnvironmentId: " environment:b ",
+      clientRequestId: "move-1",
+      expectedEpoch: 3,
+      sourceOffline: true,
+    });
+    expect(move).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        targetEnvironmentId: EnvironmentId.make("environment:b"),
+        clientRequestId: "move-1",
+        expectedEpoch: 3,
+        sourceOffline: true,
+      },
+    });
+    // An omitted request id is minted from the intent, so a retry replays the stored result.
+    const minted = buildBotSwitchMovePayload({
+      botId: String(BOT_ID),
+      targetEnvironmentId: "environment:b",
+    });
+    expect(minted.ok).toBe(true);
+    if (!minted.ok) return;
+    expect(minted.value.clientRequestId.length).toBeGreaterThan(0);
+    expect(minted.value.expectedEpoch).toBeUndefined();
+    expect(minted.value.sourceOffline).toBeUndefined();
+    expect(
+      buildBotSwitchMovePayload({
+        botId: String(BOT_ID),
+        targetEnvironmentId: "environment:b",
+        expectedEpoch: 0,
+        sourceOffline: false,
+      }),
+    ).toEqual({ ok: true, value: minted.value });
+    expect(buildBotSwitchMovePayload({ botId: " ", targetEnvironmentId: "environment:b" })).toEqual(
+      { ok: false, message: "No bot is selected." },
+    );
+    expect(buildBotSwitchMovePayload({ botId: String(BOT_ID), targetEnvironmentId: " " })).toEqual({
+      ok: false,
+      message: "Enter the machine to switch to.",
+    });
+
+    expect(buildBotSwitchCancelPayload({ botId: ` ${BOT_ID} `, switchId: " switch-1 " })).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, switchId: "switch-1" },
+    });
+    expect(buildBotSwitchCancelPayload({ botId: "", switchId: "switch-1" })).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+    expect(buildBotSwitchCancelPayload({ botId: String(BOT_ID), switchId: " " })).toEqual({
+      ok: false,
+      message: "Choose a pending switch to commit.",
+    });
+
+    expect(
+      buildBotSwitchReconfirmPayload({
+        botId: String(BOT_ID),
+        targetEnvironmentId: " environment:b ",
+        expectedEpoch: 4,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        targetEnvironmentId: EnvironmentId.make("environment:b"),
+        expectedEpoch: 4,
+      },
+    });
+    expect(
+      buildBotSwitchReconfirmPayload({
+        botId: String(BOT_ID),
+        targetEnvironmentId: "environment:b",
+        expectedEpoch: -1,
+      }),
+    ).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, targetEnvironmentId: EnvironmentId.make("environment:b") },
+    });
+    expect(
+      buildBotSwitchReconfirmPayload({ botId: String(BOT_ID), targetEnvironmentId: "" }),
+    ).toEqual({ ok: false, message: "Enter the machine to switch to." });
+  });
+
   it("wires preflight, initiate and commit through the real switch RPCs", () => {
     const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
     expect(hook).toContain("client[BOT_WS_METHODS.switchPreflight](payload.value)");
@@ -1891,6 +2044,60 @@ describe("coordinator switch gate", () => {
     expect(screen).toContain("botPreflightFailureReasons(preflight.report)");
     expect(screen).toContain("onPreflight={home.runSwitchPreflight}");
     expect(screen).toContain("onCommit={home.commitSwitch}");
+  });
+
+  it("wires move, cancel and reconfirm through the Stage 4a switch RPCs", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("buildBotSwitchMovePayload(");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchCancel](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchReconfirm](payload.value)");
+    // A retried move asks for the stored result instead of moving the bot a second time.
+    expect(hook).toContain("botSwitchMoves.clientRequestIdFor(");
+    expect(hook).toContain("botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey)");
+    // The preflight gate is asked about the bot on screen, never about any bot.
+    expect(hook).toMatch(
+      /botSwitchInitiateBlockedReason\(\s*switchGate,[\s\S]{0,160}?String\(botId\)/,
+    );
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("label={gt`Move bot`}");
+    expect(screen).toContain("label={gt`Cancel switch`}");
+    expect(screen).toContain("label={gt`Reconfirm coordinator`}");
+    expect(screen).toContain("botSwitchPreflightSatisfied(props.gate, target, props.botId)");
+    expect(screen).toContain("onMove={home.moveBot}");
+    expect(screen).toContain("onCancel={home.cancelSwitch}");
+    expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
+    // Reconfirm is offered exactly while a commit or restore left the coordinator recovering.
+    expect(screen).toContain('const canReconfirm = props.status?.status === "recovering"');
+  });
+
+  it("clears every per-bot scratch state when the bot or environment changes", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    const reset = hook.slice(
+      hook.indexOf("setSwitchGate({ preflight: null, switch: null });"),
+      hook.indexOf("}, [environmentId, botId]);"),
+    );
+    for (const setter of [
+      "setGroupThreads([])",
+      "setGroupRoute(null)",
+      "setGroupRunStop(null)",
+      "setBackupManifest(null)",
+      "setBackupVerification(null)",
+      "setImportPlan(null)",
+      "setImportApplyResult(null)",
+    ]) {
+      expect(reset).toContain(setter);
+    }
+  });
+
+  it("shares one in-flight send per group message intent", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("const botGroupMessageSends = new Map<");
+    expect(hook).toContain("const inFlight = botGroupMessageSends.get(inFlightKey);");
+    expect(hook).toContain("if (inFlight !== undefined) return inFlight;");
+    expect(hook).toContain("botGroupMessageSends.set(inFlightKey, pending);");
+    expect(hook).toContain("botGroupMessageSends.delete(inFlightKey);");
   });
 });
 

@@ -444,3 +444,221 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "refuses a traversal bot id in the peer handler and receiver before anything reaches the disk",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-state");
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+        });
+        const content = new TextEncoder().encode("# Soul\n");
+        const files = [
+          {
+            path: "SOUL.md",
+            sha256: Home.sha256Hex(content),
+            bytes: content.byteLength,
+            revision: 1,
+          },
+        ];
+        const botId = "../../escaped-outside-stateDir";
+        const manifest = {
+          botId,
+          version: 1,
+          files,
+          manifestDigest: Home.computeManifestDigest({ botId, version: 1, files }),
+        };
+        const blobs = { [files[0]?.sha256 ?? ""]: "utf8:# Soul\n" };
+        const response = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId,
+            switchId: "switch-traversal",
+            expectedNewEpoch: 2,
+            manifest,
+            blobs,
+          }),
+        });
+        assert.equal(response.status, 400);
+        assert.equal((response.body as { readonly error: string }).error, "invalid_bot_id");
+        assert.isFalse(yield* fs.exists(path.join(env.root, "escaped-outside-stateDir")));
+        assert.isFalse(yield* fs.exists(path.join(env.root, "..", "escaped-outside-stateDir")));
+        assert.isFalse(yield* fs.exists(stateDir), "the handler wrote nothing at all");
+
+        const direct = yield* Home.receiveSnapshotBundle({
+          stateDir,
+          botId,
+          manifest,
+          blobs,
+        }).pipe(Effect.flip);
+        assert.equal(direct._tag, "BotHomeInvalidPathError");
+        assert.isFalse(yield* fs.exists(stateDir));
+
+        const invalidIds = ["", ".", "..", "a/b", "a\\b", ".hidden", "nul\0byte", "x".repeat(129)];
+        for (const invalid of invalidIds) {
+          const error = yield* Home.validateSnapshotBotId(invalid).pipe(Effect.flip);
+          assert.equal(error._tag, "BotHomeInvalidPathError", `${invalid} must be refused`);
+        }
+        yield* Home.validateSnapshotBotId("Bot_1.v2-x");
+        assert.isTrue(Home.isSnapshotBotIdSafe("bot-1"));
+        assert.isFalse(Home.isSnapshotBotIdSafe("../bot-1"));
+      }),
+    ),
+);
+
+it.effect(
+  "peer handler fails closed on an empty token, accepts mixed-case headers, and bounds bundle sizes",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-auth-state");
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+        const probeRequest = (headers: Record<string, string>) => ({
+          method: "POST",
+          path: Home.BOT_SWITCH_PROBE_PATH,
+          headers,
+          body: JSON.stringify({ targetMachineId: "machine-B", botId: "bot-1", sourceEpoch: 1 }),
+        });
+
+        const closedHandler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          authToken: "",
+        });
+        for (const headers of [
+          {},
+          { authorization: "Bearer " },
+          { authorization: "" },
+          { "x-bot-switch-token": "" },
+          { authorization: "Bearer anything" },
+        ]) {
+          const answer = yield* closedHandler(probeRequest(headers));
+          assert.equal(answer.status, 401, `empty configured token must never admit ${headers}`);
+        }
+
+        const token = "s3cret-peer-token";
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          authToken: token,
+        });
+        const wrongToken = yield* handler(
+          probeRequest({ authorization: "Bearer s3cret-peer-tokeX" }),
+        );
+        assert.equal(wrongToken.status, 401);
+        const missingToken = yield* handler(probeRequest({}));
+        assert.equal(missingToken.status, 401);
+        const mixedCaseAuthorization = yield* handler(
+          probeRequest({ Authorization: `Bearer ${token}` }),
+        );
+        assert.equal(mixedCaseAuthorization.status, 200);
+        const mixedCaseHeaderToken = yield* handler(probeRequest({ "X-Bot-Switch-Token": token }));
+        assert.equal(mixedCaseHeaderToken.status, 200);
+
+        const sha = Home.sha256Hex(new TextEncoder().encode("small"));
+        const oversizedFiles = [
+          {
+            path: "MEMORY.md",
+            sha256: sha,
+            bytes: Home.SNAPSHOT_MAX_BLOB_BYTES + 1,
+            revision: 1,
+          },
+        ];
+        const oversizedManifest = {
+          botId: "bot-1",
+          version: 1,
+          files: oversizedFiles,
+          manifestDigest: Home.computeManifestDigest({
+            botId: "bot-1",
+            version: 1,
+            files: oversizedFiles,
+          }),
+        };
+        const oversized = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: "bot-1",
+            switchId: "switch-oversized",
+            expectedNewEpoch: 2,
+            manifest: oversizedManifest,
+            blobs: { [sha]: "utf8:small" },
+          }),
+        });
+        assert.equal(oversized.status, 413);
+        assert.equal((oversized.body as { readonly reason: string }).reason, "blob_bytes");
+
+        const crowdedFiles = Array.from(
+          { length: Home.SNAPSHOT_MAX_MANIFEST_FILES + 1 },
+          (_, index) => ({
+            path: `notes/${index}.md`,
+            sha256: sha,
+            bytes: 5,
+            revision: 1,
+          }),
+        );
+        const crowdedManifest = {
+          botId: "bot-1",
+          version: 1,
+          files: crowdedFiles,
+          manifestDigest: Home.computeManifestDigest({
+            botId: "bot-1",
+            version: 1,
+            files: crowdedFiles,
+          }),
+        };
+        const crowded = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: { "X-Bot-Switch-Token": token },
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: "bot-1",
+            switchId: "switch-crowded",
+            expectedNewEpoch: 2,
+            manifest: crowdedManifest,
+            blobs: { [sha]: "utf8:small" },
+          }),
+        });
+        assert.equal(crowded.status, 413);
+        assert.equal((crowded.body as { readonly reason: string }).reason, "manifest_files");
+        assert.isFalse(yield* fs.exists(stateDir), "no rejected bundle wrote anything");
+
+        const receiverTooLarge = yield* Home.receiveSnapshotBundle({
+          stateDir,
+          botId: "bot-1",
+          manifest: oversizedManifest,
+          blobs: { [sha]: "utf8:small" },
+        }).pipe(Effect.flip);
+        assert.equal(receiverTooLarge._tag, "BotHomeSnapshotTooLargeError");
+        assert.isFalse(yield* fs.exists(stateDir));
+      }),
+    ),
+);

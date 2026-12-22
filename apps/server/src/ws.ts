@@ -4605,22 +4605,54 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 if (Option.isSome(peerProbe)) {
                   probe = peerProbe.value;
                 } else {
-                  // No transport is configured for this machine, so no live capability probe is
-                  // possible. Report that honestly instead of a false-green local link read.
-                  const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
-                  const link = links.find(
-                    (candidate) =>
-                      String(candidate.environmentId) === String(input.targetEnvironmentId),
-                  );
-                  const connected = link !== undefined && link.status === "reachable";
-                  probe = {
-                    connected,
-                    modelAvailable: false,
-                    repoMapped: false,
-                    requiredTools: [],
-                    availableTools: [],
-                    authValid: connected,
-                  };
+                  // The switch service has no transport of its own here, so ask the target over
+                  // its peer link. A link that cannot be resolved or an unanswered probe keeps
+                  // every capability false instead of reporting a green machine.
+                  const transport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
+                    peerLinks,
+                    environmentId: currentEnvironmentId,
+                  });
+                  const state = yield* botCoordinatorSwitch
+                    .getCoordinatorState(input.botId)
+                    .pipe(
+                      Effect.orElseSucceed(() =>
+                        Option.none<BotCoordinatorSwitch.CoordinatorState>(),
+                      ),
+                    );
+                  const live = yield* transport
+                    .probeTarget({
+                      targetMachineId: input.targetEnvironmentId,
+                      botId: input.botId,
+                      sourceEpoch: Option.isSome(state) ? state.value.activeEpoch : 1,
+                      requiredTools: [],
+                      requiredRepoPaths: [],
+                    })
+                    .pipe(Effect.option);
+                  if (Option.isSome(live)) {
+                    probe = {
+                      connected: live.value.connected,
+                      modelAvailable: live.value.modelAvailable,
+                      repoMapped: live.value.repoMapped,
+                      requiredTools: live.value.requiredTools,
+                      availableTools: live.value.availableTools,
+                      authValid: live.value.authValid,
+                    };
+                  } else {
+                    const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+                    const link = links.find(
+                      (candidate) =>
+                        String(candidate.environmentId) === String(input.targetEnvironmentId),
+                    );
+                    const connected = link !== undefined && link.status === "reachable";
+                    probe = {
+                      connected,
+                      modelAvailable: false,
+                      repoMapped: false,
+                      requiredTools: [],
+                      availableTools: [],
+                      authValid: false,
+                    };
+                  }
                 }
               }
               return yield* botCoordinatorSwitch
@@ -4684,11 +4716,21 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botWrite(
             Effect.gen(function* () {
               const switchId = yield* random.uuidV4().pipe(Effect.orDie);
+              // A real move to another machine needs a link to it; a local target keeps failing
+              // honestly instead of handing the switch service a transport it cannot use.
+              const peerTransport =
+                String(input.targetEnvironmentId) === String(currentEnvironmentId)
+                  ? undefined
+                  : BotRuntimeLayer.makePeerLinksBotSwitchTransport({
+                      peerLinks,
+                      environmentId: currentEnvironmentId,
+                    });
               const result = yield* botCoordinatorSwitch.moveBot({
                 botId: input.botId,
                 targetMachineId: input.targetEnvironmentId,
                 switchId,
                 homeSnapshot: botHomeSnapshot,
+                ...(peerTransport === undefined ? {} : { peerTransport }),
                 ...(input.clientRequestId === undefined
                   ? {}
                   : { clientRequestId: input.clientRequestId }),

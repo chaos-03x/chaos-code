@@ -19,6 +19,7 @@ import {
   WS_METHODS,
   type AuthEnvironmentScope,
   type PeerLinkSummary,
+  PeerLinkError,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -1351,6 +1352,21 @@ interface BotTestHarnessOptions {
         >
       >
     | undefined;
+  /**
+   * Scripted runs and messages per thread, read live so a test can move a run from `running` to
+   * `completed` between background ticks.
+   */
+  readonly nativeProjections?:
+    | Readonly<
+        Record<
+          string,
+          {
+            readonly runs?: ReadonlyArray<Record<string, unknown>>;
+            readonly messages?: ReadonlyArray<Record<string, unknown>>;
+          }
+        >
+      >
+    | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -1466,6 +1482,8 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
             runtimeRequests: (options.nativeRuntimeRequests?.[String(threadId)] ?? []).map(
               (request) => ({ id: request.requestId, status: request.status }),
             ),
+            runs: options.nativeProjections?.[String(threadId)]?.runs ?? [],
+            messages: options.nativeProjections?.[String(threadId)]?.messages ?? [],
           }),
         dispatch: (command: {
           readonly type: string;
@@ -1543,6 +1561,14 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   const peerLinks = {
     list: Effect.succeed(options.peerLinksList ?? []),
     get: () => Effect.succeedNone,
+    // No peer link is usable here: a real switch or probe must fail instead of pretending.
+    resolve: (target: EnvironmentId) =>
+      Effect.fail(
+        new PeerLinkError({
+          reason: "unknown_link",
+          message: `No peer link is stored for ${target}.`,
+        }),
+      ),
   } as unknown as PeerLinks.PeerLinks["Service"];
   const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
     Layer.orDie,
@@ -1931,13 +1957,22 @@ it.effect("replays an explicitly keyed group message instead of posting it twice
       };
       const first = yield* client[WS_METHODS.botGroupsMessageSend](payload);
       assert.isFalse(first.replayed);
-      const replay = yield* client[WS_METHODS.botGroupsMessageSend]({
-        ...payload,
-        text: "Only once, retried",
-      });
+      const replay = yield* client[WS_METHODS.botGroupsMessageSend](payload);
       assert.isTrue(replay.replayed);
       assert.equal(replay.message.id, first.message.id);
       decodeWire(WS_METHODS.botGroupsMessageSend, replay);
+
+      // The same key with different text is a different message, never a silent replay.
+      const conflict = yield* Effect.exit(
+        client[WS_METHODS.botGroupsMessageSend]({ ...payload, text: "Only once, retried" }),
+      );
+      expectFailureTag(conflict, "BotConflictError");
+      const conflictCode = Exit.isFailure(conflict)
+        ? (Option.getOrUndefined(Cause.findErrorOption(conflict.cause)) as
+            | { readonly code?: string }
+            | undefined)
+        : undefined;
+      assert.equal(conflictCode?.code, "client_request_id_reused");
 
       const groups = yield* BotGroupService.BotGroupService;
       const messages = yield* groups.listMessages(group.group.id, thread.thread.id);
@@ -1996,14 +2031,16 @@ it.effect(
           3,
         );
 
-        const moveWithoutTransport = yield* Effect.exit(
+        // With the live peer-link transport, a target this machine has no link to fails its
+        // preflight probe honestly instead of ever looking reachable.
+        const moveWithoutLink = yield* Effect.exit(
           client[WS_METHODS.botSwitchMove]({
             botId,
             targetEnvironmentId: EnvironmentId.make("env-no-transport"),
             clientRequestId: "move-without-transport",
           }),
         );
-        expectFailureTag(moveWithoutTransport, "BotConflictError");
+        expectFailureTag(moveWithoutLink, "BotValidationError", "preflight");
         const cancelUnknown = yield* Effect.exit(
           client[WS_METHODS.botSwitchCancel]({ botId, switchId: "switch-missing" }),
         );
@@ -3418,15 +3455,22 @@ it.effect(
     ),
 );
 
-/** Seeds the one ready, current binding a Bot conversation thread owns. */
-const seedConversationBinding = (input: {
+/**
+ * Seeds one chat binding row in the state a test needs: a ready, current conversation thread, or
+ * an older generation's thread that still has no live conversation role.
+ */
+const seedChatBinding = (input: {
   readonly botId: string;
   readonly chatId: string;
   readonly threadId: string;
+  readonly status?: "ready" | "superseded" | "closed" | undefined;
+  readonly isCurrent?: boolean | undefined;
 }) =>
   Effect.gen(function* () {
     const database = yield* BotDatabase.BotDatabase;
     const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const status = input.status ?? "ready";
+    const isCurrent = input.isCurrent === false ? 0 : 1;
     yield* database.transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
@@ -3450,9 +3494,9 @@ const seedConversationBinding = (input: {
               ${input.botId},
               ${String(environmentId)},
               ${input.threadId},
-              'ready',
+              ${status},
               ${`binding:${input.chatId}:1`},
-              1,
+              ${isCurrent},
               NULL,
               ${nowIso},
               ${nowIso}
@@ -3461,15 +3505,22 @@ const seedConversationBinding = (input: {
               bot_id = excluded.bot_id,
               environment_id = excluded.environment_id,
               thread_id = excluded.thread_id,
-              status = 'ready',
+              status = excluded.status,
               operation_id = excluded.operation_id,
-              is_current = 1,
+              is_current = excluded.is_current,
               failure_json = NULL,
               updated_at = excluded.updated_at
           `,
       ),
     );
   });
+
+/** Seeds the one ready, current binding a Bot conversation thread owns. */
+const seedConversationBinding = (input: {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly threadId: string;
+}) => seedChatBinding({ ...input, status: "ready", isCurrent: true });
 
 const botThreadControlRows = (threadId: string) =>
   Effect.gen(function* () {
@@ -3987,5 +4038,151 @@ it.effect(
         yield* Fiber.join(dispatch).pipe(Effect.timeoutOption("20 seconds"));
         assert.equal((yield* control.getState(environmentId, threadId)).state, "user_taken_over");
       }),
+    ),
+);
+
+it.effect(
+  "stage 4 adversarial P0-2: the real tick reconciles a dispatched group turn into the room",
+  () => {
+    const threadId = "thread:group-reconcile-home";
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {
+      [threadId]: {
+        runs: [{ id: "run:bots-ws-test", status: "running" }],
+        messages: [],
+      },
+    };
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Group Reconcile Bot" });
+          const botId = created.bot.botId;
+          yield* seedConversationBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId,
+          });
+          const groups = yield* BotGroupService.BotGroupService;
+          const group = yield* groups.createGroup({
+            name: "Reconcile Room",
+            members: [{ botId }],
+          });
+          yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: `@${botId} start`,
+            clientRequestId: "group-reconcile-1",
+          });
+
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const dispatched = (yield* groups.getTurnState(group.id)).turns[0];
+          assert.equal(dispatched?.status, "dispatched");
+          assert.equal(dispatched?.dispatchedThreadId, threadId);
+          assert.equal(dispatched?.dispatchedRunId, "run:bots-ws-test");
+          assert.equal(dispatched?.dispatchedEnvironmentId, String(environmentId));
+
+          // The run is still working: the turn stays dispatched and the room gets no reply.
+          const pending = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(pending.groupTurns.replied, 0);
+          assert.equal((yield* groups.getTurnState(group.id)).turns[0]?.status, "dispatched");
+          assert.lengthOf(yield* groups.listMessages(group.id), 1);
+
+          // The run's own answer is the room reply, and the turn settles on it.
+          const promptMessageId = `bot-group-turn-message:${dispatched?.turnId ?? ""}`;
+          projections[threadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "completed",
+                userMessageId: promptMessageId,
+              },
+            ],
+            messages: [
+              {
+                id: promptMessageId,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "message:group-reconciled-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "Reconciled from the real run",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const messages = yield* groups.listMessages(group.id);
+          assert.lengthOf(messages, 2);
+          assert.equal(messages[1]?.senderBotId, botId);
+          assert.equal(messages[1]?.text, "Reconciled from the real run");
+          const state = yield* groups.getTurnState(group.id);
+          assert.equal(state.turns[0]?.status, "completed");
+          assert.lengthOf(state.activeTurns, 0);
+
+          // The run is gone from the projection: the turn fails instead of waiting forever.
+          yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: `@${botId} again`,
+            clientRequestId: "group-reconcile-2",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          projections[threadId] = { runs: [], messages: [] };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const afterGone = yield* groups.getTurnState(group.id);
+          assert.equal(afterGone.turns[1]?.status, "failed");
+          assert.lengthOf(afterGone.activeTurns, 0);
+        }),
+      { wiredAutomation: true, nativeProjections: projections },
+    );
+  },
+);
+
+it.effect(
+  "stage 4 adversarial P0-3: a group turn never binds a thread its bot does not control",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "No Hijack Bot" });
+          const botId = created.bot.botId;
+          const threadId = "thread:group-user-owned";
+          // An older generation still points the Home chat at this thread, but it owns no live
+          // conversation role and no bot control, so it is the user's thread.
+          yield* seedChatBinding({
+            botId,
+            chatId: created.homeChat.chatId,
+            threadId,
+            status: "superseded",
+            isCurrent: false,
+          });
+          const groups = yield* BotGroupService.BotGroupService;
+          const group = yield* groups.createGroup({ name: "No Hijack Room", members: [{ botId }] });
+          yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: `@${botId} go`,
+            clientRequestId: "group-nohijack-1",
+          });
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(tick.groupTurns.dispatched, 0);
+          const state = yield* groups.getTurnState(group.id);
+          assert.equal(state.turns[0]?.status, "failed");
+          assert.lengthOf(state.activeTurns, 0);
+          assert.deepEqual(yield* botThreadControlRows(threadId), []);
+          assert.isUndefined(
+            sendCalls.find((call) => call["threadId"] === threadId),
+            "a group turn must not send into a thread it does not control",
+          );
+        }),
+      { wiredAutomation: true },
     ),
 );

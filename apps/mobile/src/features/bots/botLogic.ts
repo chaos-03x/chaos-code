@@ -12,6 +12,7 @@ import {
   type BotWorkerSummary,
 } from "@t3tools/contracts";
 import {
+  botGroupMessageSendPayload,
   botQueryKeys,
   buildBotCreateDraft,
   type BotCreateDraft,
@@ -970,7 +971,6 @@ export function upsertBotConnectorAccount<
 
 /** Group rooms: the owner sends as `user`; a bot sender is never offered from a client. */
 export const BOT_GROUP_MESSAGE_OPERATION = "bots.groups.message.send";
-export const BOT_GROUP_SENDER_ID = "user";
 
 export interface BotGroupCreateDraftInput {
   readonly name: string;
@@ -1039,7 +1039,6 @@ export interface BotGroupMessageDraftInput {
   readonly groupId: string;
   readonly threadId: string;
   readonly text: string;
-  readonly senderId?: string | null | undefined;
   /** Minted once per message by the idempotency registry so a retry replays instead of reposting. */
   readonly clientRequestId?: string | null | undefined;
 }
@@ -1054,14 +1053,6 @@ export interface BotGroupMessagePayload {
 }
 
 /** One request id per group message intent: a retried send keeps its id, edited text gets a new one. */
-export function botGroupMessageIntentKey(input: {
-  readonly groupId: string;
-  readonly threadId: string;
-  readonly text: string;
-}): string {
-  return `${input.groupId.trim()}:${input.threadId.trim()}:${input.text.trim()}`;
-}
-
 export function buildBotGroupMessagePayload(
   input: BotGroupMessageDraftInput,
 ): BotFormValidation<BotGroupMessagePayload> {
@@ -1071,17 +1062,15 @@ export function buildBotGroupMessagePayload(
   if (threadId.length === 0) return { ok: false, message: mSource(BOT_GROUP_THREAD_REQUIRED) };
   const text = input.text.trim();
   if (text.length === 0) return { ok: false, message: mSource(BOT_GROUP_MESSAGE_REQUIRED) };
+  const clientRequestId =
+    trimmedOrNull(input.clientRequestId) ??
+    botRequestId("bot-group-message", [groupId, threadId, text]);
+  // The wire shape is the shared one, so mobile cannot drift from web on the owner author.
   return {
     ok: true,
     value: {
-      groupId,
-      threadId,
-      senderKind: "user",
-      senderId: trimmedOrNull(input.senderId) ?? BOT_GROUP_SENDER_ID,
-      text,
-      clientRequestId:
-        trimmedOrNull(input.clientRequestId) ??
-        botRequestId("bot-group-message", [groupId, threadId, text]),
+      ...botGroupMessageSendPayload({ groupId, threadId, text, clientRequestId }),
+      clientRequestId,
     },
   };
 }
@@ -1175,14 +1164,20 @@ export function botPreflightFailureReasons(report: BotPreflightReportLike): stri
   return missingTools.length > 0 ? missingTools : [...BOT_PREFLIGHT_REQUIREMENTS];
 }
 
-/** A preflight for another target, or a failed one, never unlocks an initiate. */
+/**
+ * A preflight is only valid for the bot, machine and verdict it recorded. Passing the bot being
+ * gated keeps a pass for bot A from unlocking a switch of bot B on the same machine.
+ */
 export function botSwitchPreflightSatisfied(
   gate: BotSwitchGateState,
   targetEnvironmentId: string,
+  currentBotId?: string | null | undefined,
 ): boolean {
   const target = targetEnvironmentId.trim();
   if (target.length === 0 || gate.preflight === null) return false;
-  return gate.preflight.targetEnvironmentId === target && gate.preflight.report.ok;
+  if (gate.preflight.targetEnvironmentId !== target || !gate.preflight.report.ok) return false;
+  const botId = trimmedOrNull(currentBotId);
+  return botId === null || gate.preflight.report.botId.trim() === botId;
 }
 
 /** A fresh target drops the old verdict, so a stale pass cannot carry over to it. */
@@ -1212,10 +1207,11 @@ export function botSwitchInitiateBlockedReason(
   gate: BotSwitchGateState,
   input: BotSwitchInitiateInput,
   activeEpoch: number | null,
+  currentBotId?: string | null | undefined,
 ): string | null {
   const target = input.targetEnvironmentId.trim();
   if (target.length === 0) return mSource(BOT_SWITCH_TARGET_REQUIRED);
-  if (!botSwitchPreflightSatisfied(gate, target)) {
+  if (!botSwitchPreflightSatisfied(gate, target, currentBotId)) {
     return mSource(BOT_SWITCH_PREFLIGHT_REQUIRED);
   }
   const expectedEpoch = input.expectedEpoch;
@@ -1250,11 +1246,17 @@ export interface BotCoordinatorStateFields {
 }
 
 /**
- * The coordinator header fields a switch record implies. A committed switch moves the machine;
- * an initiated one parks the coordinator until commit; a failed one frees it again.
+ * The coordinator header fields a switch record implies. A committed switch moves the machine but
+ * stays `recovering` until the target reconfirms delivery; an initiated one parks the coordinator
+ * until commit; a ready one hands delivery to the target; a failed one frees it again.
  */
 export function botCoordinatorStateFromSwitch(
-  current: { readonly activeEpoch: number },
+  current: {
+    readonly activeEpoch: number;
+    /** Present when the caller holds the whole header, which an old switch must not regress. */
+    readonly status?: BotCoordinatorStateFields["status"] | undefined;
+    readonly pendingSwitchId?: string | null | undefined;
+  },
   next: BotCoordinatorSwitchLike,
 ): BotCoordinatorStateFields | null {
   switch (next.status) {
@@ -1262,24 +1264,38 @@ export function botCoordinatorStateFromSwitch(
       return {
         activeMachineId: next.toMachineId,
         activeEpoch: next.newEpoch ?? current.activeEpoch,
+        status: "recovering",
+        pendingSwitchId: next.switchId,
+      };
+    case "ready":
+      return {
+        activeMachineId: next.toMachineId,
+        activeEpoch: next.newEpoch ?? current.activeEpoch,
         status: "active",
         pendingSwitchId: null,
       };
     case "initiated":
-    case "ready":
       return {
         activeMachineId: next.fromMachineId,
         activeEpoch: current.activeEpoch,
         status: "paused_switching",
         pendingSwitchId: next.switchId,
       };
-    case "failed":
+    case "failed": {
+      // A failure only frees the coordinator it parked; a stale record must not drag the machine
+      // back to `fromMachineId` after a newer switch already moved it.
+      const concernsParkedSwitch =
+        current.status === undefined ||
+        (current.status === "paused_switching" &&
+          (current.pendingSwitchId ?? next.switchId) === next.switchId);
+      if (!concernsParkedSwitch) return null;
       return {
         activeMachineId: next.fromMachineId,
         activeEpoch: current.activeEpoch,
         status: "active",
         pendingSwitchId: null,
       };
+    }
   }
 }
 
@@ -1339,6 +1355,90 @@ export function buildBotSwitchCommitPayload(input: {
   const switchId = input.switchId.trim();
   if (switchId.length === 0) return { ok: false, message: mSource(BOT_SWITCH_ID_REQUIRED) };
   return { ok: true, value: { switchId } };
+}
+
+function positiveIntOrNull(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+export interface BotSwitchMoveDraftInput {
+  readonly botId: string;
+  readonly targetEnvironmentId: string;
+  /** Minted once per intent so a retried move replays its stored result instead of moving again. */
+  readonly clientRequestId?: string | null | undefined;
+  readonly expectedEpoch?: number | null | undefined;
+  readonly sourceOffline?: boolean | null | undefined;
+}
+
+export interface BotSwitchMovePayload {
+  readonly botId: BotId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly clientRequestId: string;
+  readonly expectedEpoch?: number;
+  readonly sourceOffline?: boolean;
+}
+
+/** `bots.switch.move`: one request that materializes and verifies the bot on the target. */
+export function buildBotSwitchMovePayload(
+  input: BotSwitchMoveDraftInput,
+): BotFormValidation<BotSwitchMovePayload> {
+  const target = buildBotSwitchPreflightPayload(input);
+  if (!target.ok) return target;
+  const expectedEpoch = positiveIntOrNull(input.expectedEpoch);
+  const sourceOffline = input.sourceOffline === true;
+  const clientRequestId =
+    trimmedOrNull(input.clientRequestId) ??
+    botRequestId("bot-switch-move", [
+      String(target.value.botId),
+      String(target.value.targetEnvironmentId),
+      expectedEpoch === null ? null : String(expectedEpoch),
+      String(sourceOffline),
+    ]);
+  return {
+    ok: true,
+    value: {
+      ...target.value,
+      clientRequestId,
+      ...(expectedEpoch === null ? {} : { expectedEpoch }),
+      ...(sourceOffline ? { sourceOffline } : {}),
+    },
+  };
+}
+
+export interface BotSwitchCancelPayload {
+  readonly botId: BotId;
+  readonly switchId: string;
+}
+
+/** `bots.switch.cancel`: frees a coordinator parked on a switch that will not commit. */
+export function buildBotSwitchCancelPayload(input: {
+  readonly botId: string;
+  readonly switchId: string;
+}): BotFormValidation<BotSwitchCancelPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const switchId = input.switchId.trim();
+  if (switchId.length === 0) return { ok: false, message: mSource(BOT_SWITCH_ID_REQUIRED) };
+  return { ok: true, value: { botId: BotId.make(botId), switchId } };
+}
+
+export interface BotSwitchReconfirmPayload {
+  readonly botId: BotId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly expectedEpoch?: number;
+}
+
+/** `bots.switch.reconfirm`: the target machine proves it holds the bot before delivery resumes. */
+export function buildBotSwitchReconfirmPayload(
+  input: BotSwitchPreflightDraftInput & { readonly expectedEpoch?: number | null | undefined },
+): BotFormValidation<BotSwitchReconfirmPayload> {
+  const target = buildBotSwitchPreflightPayload(input);
+  if (!target.ok) return target;
+  const expectedEpoch = positiveIntOrNull(input.expectedEpoch);
+  return {
+    ok: true,
+    value: { ...target.value, ...(expectedEpoch === null ? {} : { expectedEpoch }) },
+  };
 }
 
 export interface BotBackupManifestLike {

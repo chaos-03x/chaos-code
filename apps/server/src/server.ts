@@ -148,6 +148,7 @@ import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import * as BotSwitchPeerHttp from "./bots/sync/BotSwitchPeerHttp.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -1037,6 +1038,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
     LinkThreadHttp.layer,
+    // The receiving half of a cross-machine bot switch, for the same peer links.
+    BotSwitchPeerHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,

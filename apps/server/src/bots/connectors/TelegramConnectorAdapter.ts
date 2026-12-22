@@ -113,8 +113,8 @@ const telegramId = (value: string): number | string =>
 export const createHttpTelegramTransport = (
   options: HttpTelegramTransportOptions,
 ): TelegramConnectorTransport => {
-  const botToken = options.botToken;
-  if (botToken.trim().length === 0) {
+  const botToken = options.botToken.trim();
+  if (botToken.length === 0) {
     throw telegramTransportError("pollUpdates", "a bot token is required");
   }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;

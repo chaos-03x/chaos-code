@@ -37,6 +37,7 @@ import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
@@ -240,6 +241,7 @@ export const toBotRpcError = (error: {
       });
     case "BotIdempotencyConflictError":
     case "BotHandoffIdempotencyConflictError":
+    case "BotGroupClientRequestConflictError":
       return new BotConflictError({
         message,
         code: "client_request_id_reused",
@@ -290,6 +292,12 @@ export const toBotRpcError = (error: {
         message,
         ...(botId === undefined ? {} : { botId }),
         code: "member_left_group",
+      });
+    case "BotGroupAmbiguousMemberError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "ambiguous_member_machine",
       });
     case "LocalConnectorHostError":
       if (detail.includes("not found")) {
@@ -1783,7 +1791,7 @@ const makeBotGroupTurnExecutor = (
     ) {
       return yield* failed(`chat ${home.chatId} has no thread on this environment.`);
     }
-    yield* sendBotThreadTurn(
+    const sent = yield* sendBotThreadTurn(
       {
         threadManagement: services.threadManagement,
         threadControl: services.threadControl,
@@ -1798,10 +1806,71 @@ const makeBotGroupTurnExecutor = (
         messageId: `bot-group-turn-message:${turn.turn.turnId}`,
         mode: "auto",
         createdBy: "agent",
-        allowInitialBind: true,
+        // A group turn answers in the chat's own conversation thread. If that binding is gone
+        // mid-flight, refuse instead of silently binding whatever thread it now points at.
+        allowInitialBind: false,
       },
     ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
-    return { status: "dispatched_async" as const };
+    return {
+      status: "dispatched_async" as const,
+      threadId: String(threadId),
+      runId: String(sent.run.id),
+      environmentId: String(services.environmentId),
+    };
+  });
+
+interface BotGroupDispatchedTurnCheckerServices {
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+}
+
+const BOT_GROUP_TURN_MESSAGE_PREFIX = "bot-group-turn-message:";
+
+/**
+ * Reads the live thread run a dispatched group turn started: still in flight, finished with the
+ * reply text the room should record, or gone. A missing thread, run or answer is a failure so
+ * the turn settles instead of waiting on a run that will never post.
+ */
+const makeBotGroupDispatchedTurnChecker = (
+  services: BotGroupDispatchedTurnCheckerServices,
+): BotGroupService.BotGroupDispatchedTurnChecker =>
+  Effect.fnUntraced(function* (turn) {
+    const failed = (reason: string) => new BotGroupService.BotGroupTurnExecutorError({ reason });
+    const threadId = turn.turn.dispatchedThreadId ?? turn.threadId;
+    if (threadId === undefined || threadId === null || threadId.length === 0) {
+      return { status: "failed" as const, error: "dispatched_turn_without_thread" };
+    }
+    const projection = yield* services.threadManagement
+      .getThreadProjection(ThreadId.make(threadId))
+      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    const dispatchedRunId = turn.turn.dispatchedRunId ?? null;
+    const promptMessageId = `${BOT_GROUP_TURN_MESSAGE_PREFIX}${turn.turn.turnId}`;
+    const run =
+      dispatchedRunId === null
+        ? projection.runs.find((candidate) => String(candidate.userMessageId) === promptMessageId)
+        : projection.runs.find((candidate) => String(candidate.id) === dispatchedRunId);
+    if (run === undefined) {
+      return { status: "failed" as const, error: "dispatched_run_missing" };
+    }
+    if (!ThreadManagementService.isTerminalRunStatus(run.status)) {
+      return { status: "pending" as const };
+    }
+    if (run.status !== "completed") {
+      return { status: "failed" as const, error: `run_${run.status}` };
+    }
+    const promptIndex = projection.messages.findIndex(
+      (message) => String(message.id) === promptMessageId,
+    );
+    const replies = projection.messages.filter(
+      (message, index) =>
+        message.role === "assistant" &&
+        !message.streaming &&
+        (String(message.runId) === String(run.id) || (promptIndex >= 0 && index > promptIndex)),
+    );
+    const text = replies.at(-1)?.text.trim() ?? "";
+    if (text.length === 0) {
+      return { status: "failed" as const, error: "empty_assistant_reply" };
+    }
+    return { status: "completed" as const, text };
   });
 
 /**
@@ -2351,11 +2420,21 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           threadControl,
           coordinator,
         });
+  const groupChecker =
+    threadManagement === undefined
+      ? undefined
+      : makeBotGroupDispatchedTurnChecker({ threadManagement });
   const groupTurns = database.enabled
     ? yield* botGroups
         .drivePendingGroupTurns({
           executor: groupExecutor,
-          localMachineId: BotGroupService.BOT_GROUP_LOCAL_MACHINE_ID,
+          // A member stored as `local` and one stored under this host's real environment id
+          // are both this process's work; any other machine's members stay for its own driver.
+          localMachineIds: [
+            BotGroupService.BOT_GROUP_LOCAL_MACHINE_ID,
+            String(currentEnvironmentId),
+          ],
+          ...(groupChecker === undefined ? {} : { checkDispatchedTurn: groupChecker }),
         })
         .pipe(
           Effect.catchCause((cause) =>
@@ -2683,6 +2762,73 @@ export const layerServerIntegrations: Layer.Layer<
     );
   }),
 );
+
+/**
+ * The live machine-to-machine link for `bots.switch.move` and its probe: each call resolves the
+ * target environment's peer link for its address and bearer token, then speaks the bot-switch
+ * protocol there. No link, or a peer that does not answer, is a typed failure — never a green
+ * probe of a machine this process cannot actually reach.
+ */
+export const makePeerLinksBotSwitchTransport = (input: {
+  readonly peerLinks: PeerLinks.PeerLinks["Service"];
+  readonly environmentId: EnvironmentId;
+}): BotCoordinatorSwitch.BotSwitchPeerTransport => {
+  const supportsMachine = (machineId: string) => machineId !== String(input.environmentId);
+  const transportFor = (
+    machineId: string,
+    operation: string,
+  ): Effect.Effect<
+    BotCoordinatorSwitch.BotSwitchPeerTransport,
+    BotCoordinatorSwitch.BotSwitchPeerError
+  > =>
+    input.peerLinks.resolve(EnvironmentId.make(machineId)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BotCoordinatorSwitch.BotSwitchPeerError({
+            machineId,
+            operation,
+            reason: `No usable peer link: ${errorMessageOf(cause)}`,
+          }),
+      ),
+      Effect.map((resolved) =>
+        BotCoordinatorSwitch.createHttpBotSwitchPeerTransport({
+          resolveBaseUrl: () => resolved.url,
+          authToken: resolved.token,
+        }),
+      ),
+    );
+  const overPeer = <A>(
+    machineId: string,
+    operation: string,
+    use: (
+      transport: BotCoordinatorSwitch.BotSwitchPeerTransport,
+    ) => Effect.Effect<A, BotCoordinatorSwitch.BotSwitchPeerError>,
+  ): Effect.Effect<A, BotCoordinatorSwitch.BotSwitchPeerError> =>
+    transportFor(machineId, operation).pipe(Effect.flatMap(use));
+
+  return {
+    supportsMachine,
+    probeTarget: Effect.fn("BotSwitchPeerTransport.probeTarget")((request) =>
+      overPeer(request.targetMachineId, "probeTarget", (transport) =>
+        transport.probeTarget(request),
+      ),
+    ),
+    transferSnapshotAndMaterialize: Effect.fn(
+      "BotSwitchPeerTransport.transferSnapshotAndMaterialize",
+    )((request) =>
+      overPeer(request.targetMachineId, "transferSnapshotAndMaterialize", (transport) =>
+        transport.transferSnapshotAndMaterialize(request),
+      ),
+    ),
+    revokeOldCoordinator: Effect.fn("BotSwitchPeerTransport.revokeOldCoordinator")((request) =>
+      overPeer(request.machineId, "revokeOldCoordinator", (transport) =>
+        transport.revokeOldCoordinator === undefined
+          ? Effect.void
+          : transport.revokeOldCoordinator(request),
+      ),
+    ),
+  };
+};
 
 export const layerWithOptions = (
   options: BotRuntimeLayerOptions,

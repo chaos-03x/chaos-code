@@ -2024,11 +2024,15 @@ function GroupsCard(props: {
 }
 
 function CoordinatorCard(props: {
+  readonly botId: string | null;
   readonly status: BotCoordinatorStateView | null;
   readonly gate: BotSwitchGateState;
   readonly onPreflight: MobileBotHomeReturn["runSwitchPreflight"];
   readonly onInitiate: MobileBotHomeReturn["initiateSwitch"];
   readonly onCommit: MobileBotHomeReturn["commitSwitch"];
+  readonly onMove: MobileBotHomeReturn["moveBot"];
+  readonly onCancel: MobileBotHomeReturn["cancelSwitch"];
+  readonly onReconfirm: MobileBotHomeReturn["reconfirmCoordinator"];
 }) {
   const gt = useGT();
   const [target, setTarget] = useState("");
@@ -2038,7 +2042,16 @@ function CoordinatorCard(props: {
 
   const preflight = props.gate.preflight;
   const pendingSwitch = props.gate.switch;
-  const canInitiate = botSwitchPreflightSatisfied(props.gate, target);
+  // A preflight pass only unlocks the bot it was run for.
+  const canInitiate = botSwitchPreflightSatisfied(props.gate, target, props.botId);
+  const pendingSwitchId = pendingSwitch?.switchId ?? props.status?.pendingSwitchId ?? null;
+  const switchInterrupted =
+    pendingSwitch === null
+      ? props.status?.status === "paused_switching"
+      : pendingSwitch.status === "initiated" || pendingSwitch.status === "ready";
+  const canCancel = switchInterrupted && pendingSwitchId !== null;
+  // A committed switch or a restored backup leaves the coordinator recovering until reconfirmed.
+  const canReconfirm = props.status?.status === "recovering";
 
   const runPreflight = async () => {
     setBusy("preflight");
@@ -2092,6 +2105,56 @@ function CoordinatorCard(props: {
     );
   };
 
+  const move = async () => {
+    setBusy("move");
+    setError(null);
+    setNotice(null);
+    const result = await props.onMove({
+      targetEnvironmentId: target.trim(),
+      expectedEpoch: props.status?.activeEpoch ?? null,
+    });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      gt`Moved ${{ bot: result.value.botId }} to ${{ machine: result.value.toMachineId }} · epoch ${{ epoch: String(result.value.newEpoch) }}.`,
+    );
+  };
+
+  const cancel = async () => {
+    if (pendingSwitchId === null) return;
+    setBusy("cancel");
+    setError(null);
+    setNotice(null);
+    const result = await props.onCancel(pendingSwitchId);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(gt`Cancelled switch ${{ id: result.value.switchId }}.`);
+  };
+
+  const reconfirm = async () => {
+    setBusy("reconfirm");
+    setError(null);
+    setNotice(null);
+    const result = await props.onReconfirm(null);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      gt`Coordinator reconfirmed on ${{ machine: result.value.activeMachineId }} · epoch ${{ epoch: String(result.value.activeEpoch) }}.`,
+    );
+  };
+
   return (
     <BotCard title={gt`Coordinator`} subtitle={gt`Which machine owns this bot, and how to move it`}>
       {props.status === null ? (
@@ -2141,6 +2204,13 @@ function CoordinatorCard(props: {
           disabled={busy !== null || !canInitiate}
           onPress={() => void initiate()}
         />
+        <Button
+          label={gt`Move bot`}
+          size="compact"
+          loading={busy === "move"}
+          disabled={busy !== null || !canInitiate}
+          onPress={() => void move()}
+        />
         {pendingSwitch !== null && pendingSwitch.status === "initiated" ? (
           <Button
             label={gt`Commit switch`}
@@ -2151,7 +2221,33 @@ function CoordinatorCard(props: {
             onPress={() => void commit()}
           />
         ) : null}
+        {canCancel ? (
+          <Button
+            label={gt`Cancel switch`}
+            size="compact"
+            tone="secondary"
+            loading={busy === "cancel"}
+            disabled={busy !== null}
+            onPress={() => void cancel()}
+          />
+        ) : null}
+        {canReconfirm ? (
+          <Button
+            label={gt`Reconfirm coordinator`}
+            size="compact"
+            tone="secondary"
+            loading={busy === "reconfirm"}
+            disabled={busy !== null}
+            onPress={() => void reconfirm()}
+          />
+        ) : null}
       </View>
+      {canReconfirm ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt`Delivery stays paused until the target machine reconfirms this bot.`}
+        </Text>
+      ) : null}
+
       {canInitiate ? null : (
         <Text className="text-xs text-foreground-muted">
           {gt`Run a passing preflight for this target before initiating the switch.`}
@@ -2575,11 +2671,15 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   onDisconnect={home.disconnectConnector}
                 />
                 <CoordinatorCard
+                  botId={botId === null ? null : String(botId)}
                   status={home.coordinatorStatus}
                   gate={home.switchGate}
                   onPreflight={home.runSwitchPreflight}
                   onInitiate={home.initiateSwitch}
                   onCommit={home.commitSwitch}
+                  onMove={home.moveBot}
+                  onCancel={home.cancelSwitch}
+                  onReconfirm={home.reconfirmCoordinator}
                 />
                 <GroupsCard
                   groups={home.groups}

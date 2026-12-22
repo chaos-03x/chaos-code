@@ -7,7 +7,9 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1096,6 +1098,86 @@ it.effect(
           .pipe(Effect.flip);
         assert.equal(staleA._tag, "BotEpochStaleError");
         assert.equal((yield* activeMachine(BOT_ID)).activeEpoch, 2);
+      }),
+    ),
+);
+
+it.effect(
+  "C04: interrupting a move mid-transfer restores the source and releases the idempotency key",
+  () =>
+    withSwitchEnv((env, { peers, transport }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const home = yield* Home.BotHomeSnapshot;
+        yield* seedHome;
+        yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+        const modeB = freshMode();
+        const serverB = yield* startPeerServer({
+          machineId: "machine-B",
+          stateDir: env.dirB,
+          mode: modeB,
+        });
+        peers.set("machine-B", serverB.url);
+
+        const transferStarted = yield* Deferred.make<void>();
+        const transferGate = yield* Deferred.make<void>();
+        const gatedTransport: Coordinator.BotSwitchPeerTransport = {
+          ...transport,
+          transferSnapshotAndMaterialize: (input) =>
+            Deferred.succeed(transferStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(transferGate)),
+              Effect.andThen(transport.transferSnapshotAndMaterialize(input)),
+            ),
+        };
+        const move = (switchId: string, clientRequestId: string) =>
+          coordinator.moveBot({
+            botId: BOT_ID,
+            targetMachineId: "machine-B",
+            switchId,
+            expectedEpoch: 1,
+            clientRequestId,
+            peerTransport: gatedTransport,
+            homeSnapshot: home,
+          });
+
+        const fiber = yield* move("switch-interrupt", "move-interrupt").pipe(Effect.forkScoped);
+        yield* Deferred.await(transferStarted);
+        const paused = yield* activeMachine(BOT_ID);
+        assert.equal(paused.status, "paused_switching");
+        assert.equal(paused.pendingSwitchId, "switch-interrupt");
+
+        yield* Fiber.interrupt(fiber);
+
+        const restored = yield* activeMachine(BOT_ID);
+        assert.equal(restored.status, "active");
+        assert.equal(restored.activeMachineId, "machine-A");
+        assert.equal(restored.activeEpoch, 1);
+        assert.isNull(restored.pendingSwitchId);
+        const interrupted = Option.getOrThrow(yield* coordinator.getSwitch("switch-interrupt"));
+        assert.equal(interrupted.status, "failed");
+        assert.deepStrictEqual(yield* requestRows("move-interrupt"), []);
+        assert.isFalse(
+          yield* fs.exists(`${env.dirB}/snapshots`),
+          "an interrupted transfer materialized nothing",
+        );
+
+        // The released key lets the same request run again instead of answering a stale conflict.
+        const retried = yield* coordinator.moveBot({
+          botId: BOT_ID,
+          targetMachineId: "machine-B",
+          switchId: "switch-interrupt-retry",
+          expectedEpoch: 1,
+          clientRequestId: "move-interrupt",
+          homeSnapshot: home,
+        });
+        assert.isFalse(retried.replayed);
+        assert.equal(retried.state.activeMachineId, "machine-B");
+        assert.equal(retried.state.activeEpoch, 2);
+        assert.deepStrictEqual(
+          (yield* requestRows("move-interrupt")).map((row) => row.status),
+          ["completed"],
+        );
       }),
     ),
 );

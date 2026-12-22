@@ -1624,3 +1624,117 @@ it.effect("markTargetReady requires a verified preflight and refuses unverified 
     }),
   ),
 );
+
+it.effect(
+  "moveBot rejects a stale epoch or same-machine target before it probes or writes a preflight",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const probes: Array<Coordinator.BotSwitchPeerProbeTargetInput> = [];
+        const transport: Coordinator.BotSwitchPeerTransport = {
+          probeTarget: (input) =>
+            Effect.sync(() => {
+              probes.push(input);
+            }).pipe(
+              Effect.as({
+                connected: true,
+                modelAvailable: true,
+                repoMapped: true,
+                requiredTools: [],
+                availableTools: [],
+                authValid: true,
+                unresolvedHomeConflicts: [],
+              } satisfies Coordinator.PreflightChecks),
+            ),
+          transferSnapshotAndMaterialize: () =>
+            Effect.fail(
+              new Coordinator.BotSwitchPeerError({
+                machineId: "machine-B",
+                operation: "transferSnapshotAndMaterialize",
+                reason: "a refused move must never transfer a snapshot",
+              }),
+            ),
+        };
+        yield* coordinator.registerCoordinator("bot-1", "machine-A");
+        yield* home.syncFile("bot-1", "SOUL.md", "# Soul\n");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              CREATE TABLE IF NOT EXISTS bot_requests (
+                caller_namespace TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                client_request_id TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'in_progress',
+                result_kind TEXT,
+                result_id TEXT,
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (caller_namespace, operation, client_request_id)
+              )
+            `;
+          }),
+        );
+
+        const staleEpoch = tagged(
+          yield* coordinator
+            .moveBot({
+              botId: "bot-1",
+              targetMachineId: "machine-B",
+              switchId: "switch-move-stale",
+              expectedEpoch: 0,
+              clientRequestId: "move-refused-stale",
+              peerTransport: transport,
+              homeSnapshot: home,
+            })
+            .pipe(Effect.flip),
+          "BotEpochStaleError",
+        );
+        assert.equal(staleEpoch.activeEpoch, 1);
+
+        const sameMachine = yield* coordinator
+          .moveBot({
+            botId: "bot-1",
+            targetMachineId: "machine-A",
+            switchId: "switch-move-same",
+            expectedEpoch: 1,
+            clientRequestId: "move-refused-same",
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(sameMachine._tag, "BotSwitchConflictError");
+
+        assert.lengthOf(probes, 0, "no refused move may contact the target");
+        assert.isTrue(Option.isNone(yield* coordinator.getPreflight("bot-1", 1, "machine-B")));
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-move-stale")));
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-move-same")));
+        assert.deepStrictEqual(
+          yield* runSql(
+            env.dbPath,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const preflights = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM bot_switch_preflights WHERE bot_id = 'bot-1'
+          `;
+              const requests = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM bot_requests
+            WHERE client_request_id IN ('move-refused-stale', 'move-refused-same')
+          `;
+              return [Number(preflights[0]?.count ?? 0), Number(requests[0]?.count ?? 0)];
+            }),
+          ),
+          [0, 0],
+        );
+        const stillActive = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(stillActive.status, "active");
+        assert.equal(stillActive.activeMachineId, "machine-A");
+        assert.equal(stillActive.activeEpoch, 1);
+      }),
+    ),
+);

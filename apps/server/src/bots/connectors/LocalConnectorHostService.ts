@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import {
   ConnectorExternalMessage,
@@ -99,6 +100,12 @@ export interface ConnectorDispatchOutcome {
   /** True only when bot work was actually created for the event. */
   readonly dispatched: boolean;
   readonly reason?: string | undefined;
+  /**
+   * Marks a refusal as temporary (bot paused, coordinator switch, maintenance), so the
+   * connector keeps the message queued for a retry instead of consuming it. The host cannot
+   * tell a pause from a permanent refusal, so only the dispatcher can say.
+   */
+  readonly retryable?: boolean | undefined;
   /** Answer text the connector host sends back to the origin topic, when there is one. */
   readonly replyText?: string | undefined;
 }
@@ -175,6 +182,7 @@ const LOCAL_CONNECTOR_HOST_SCHEMA = [
     route_json TEXT NOT NULL,
     received_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    dispatch_status TEXT,
     PRIMARY KEY (platform, account_id, event_id)
   )`,
   `CREATE INDEX IF NOT EXISTS bot_connector_inbound_events_account_idx
@@ -216,6 +224,13 @@ export const initLocalConnectorHostSchema: Effect.Effect<
   for (const statement of LOCAL_CONNECTOR_HOST_SCHEMA) {
     yield* sql.unsafe(statement);
   }
+  // Stores created before deferred dispatch shipped carry the older inbound row shape.
+  const inboundColumns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_connector_inbound_events"})
+  `;
+  if (!inboundColumns.some((column) => column.name === "dispatch_status")) {
+    yield* sql`ALTER TABLE bot_connector_inbound_events ADD COLUMN dispatch_status TEXT`;
+  }
 });
 
 interface AccountRow {
@@ -234,6 +249,10 @@ interface AccountRow {
 interface InboundRow {
   readonly message_json: string;
   readonly route_json: string;
+}
+
+interface InboundDispatchRow extends InboundRow {
+  readonly dispatch_status: string | null;
 }
 
 interface OutboundRow {
@@ -306,7 +325,13 @@ const asOutboundStatus = (value: string): ConnectorOutboundStatus => {
   throw new Error(`Unknown connector outbound status: ${value}`);
 };
 
-const CONNECTOR_CREDENTIAL_CONFIG_KEYS = ["botToken", "appSecret", "tenantAccessToken"] as const;
+const CONNECTOR_CREDENTIAL_CONFIG_KEYS = [
+  "botToken",
+  "appSecret",
+  "tenantAccessToken",
+  "verificationToken",
+  "signingSecret",
+] as const;
 
 /** Account views never carry connector credentials; transports read them from the raw config. */
 const redactConnectorConfig = (
@@ -367,7 +392,9 @@ const readOptionalString = (
   key: string,
 ): string | undefined => {
   const value = config[key];
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 };
 
 const readOptionalStringArray = (
@@ -597,6 +624,31 @@ const buildExternalMessage = (
   return { message, route, eventKey: connectorEventKey(event) };
 };
 
+/** Per-inbound-row delivery state. Absent means the row predates deferred dispatch. */
+type DispatchStatus = "dispatched" | "declined" | "deferred";
+
+const parseDispatchStatus = (value: string | null): DispatchStatus | undefined =>
+  value === "dispatched" || value === "declined" || value === "deferred" ? value : undefined;
+
+interface IngestOutcome {
+  readonly result: ConnectorIngestResult;
+  readonly dispatchStatus: DispatchStatus | undefined;
+}
+
+interface DispatchAcceptedOutcome {
+  readonly result: ConnectorIngestResult;
+  /** True when a retryable refusal kept the event unconsumed for a later poll. */
+  readonly deferred: boolean;
+}
+
+type InboundMessageIngest = Extract<
+  ConnectorIngestResult,
+  { readonly disposition: "accepted" | "duplicate" }
+>;
+
+const isInboundMessageIngest = (result: ConnectorIngestResult): result is InboundMessageIngest =>
+  result.disposition === "accepted" || result.disposition === "duplicate";
+
 const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEventInTransaction")(
   function* (
     sql: SqlClient.SqlClient,
@@ -607,8 +659,8 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
     nowIso: string,
   ) {
     const eventKey = connectorEventKey(event);
-    const existingRows = yield* sql<InboundRow>`
-    SELECT message_json, route_json
+    const existingRows = yield* sql<InboundDispatchRow>`
+    SELECT message_json, route_json, dispatch_status
     FROM bot_connector_inbound_events
     WHERE platform = ${event.platform}
       AND account_id = ${event.accountId}
@@ -618,19 +670,25 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
     const existing = existingRows[0];
     if (existing !== undefined) {
       return {
-        disposition: "duplicate",
-        eventKey,
-        message: parseExternalMessageJson(existing.message_json),
-        route: parseReplyRouteJson(existing.route_json),
-        botWorkCreated: false,
-      } satisfies ConnectorIngestResult;
+        result: {
+          disposition: "duplicate",
+          eventKey,
+          message: parseExternalMessageJson(existing.message_json),
+          route: parseReplyRouteJson(existing.route_json),
+          botWorkCreated: false,
+        } satisfies ConnectorIngestResult,
+        dispatchStatus: parseDispatchStatus(existing.dispatch_status),
+      } satisfies IngestOutcome;
     }
 
     const pairingCode = readOptionalString(rawConfig, "pairingCode");
     const ownerExternalId = readOptionalString(rawConfig, "ownerExternalId");
     if (pairingCode !== undefined && ownerExternalId === undefined) {
       if (!pairingCodeMatched) {
-        return rejectedResult("rejected_unpaired", eventKey, "sender_not_paired");
+        return {
+          result: rejectedResult("rejected_unpaired", eventKey, "sender_not_paired"),
+          dispatchStatus: undefined,
+        } satisfies IngestOutcome;
       }
       // Pairing rewrites the stored config, so it must spread the unredacted copy or the
       // account's transport credentials would disappear.
@@ -645,7 +703,10 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
       WHERE account_id = ${account.accountId}
     `;
     } else if (!event.isAllowedSender) {
-      return rejectedResult("rejected_unauthorized", eventKey, "sender_not_authorized");
+      return {
+        result: rejectedResult("rejected_unauthorized", eventKey, "sender_not_authorized"),
+        dispatchStatus: undefined,
+      } satisfies IngestOutcome;
     }
 
     const { message, route } = buildExternalMessage(event);
@@ -658,7 +719,10 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
       ${stringifyJson(message)}, ${stringifyJson(route)}, ${event.receivedAt}, ${nowIso}
     )
   `;
-    return acceptedResult(eventKey, message, route, false);
+    return {
+      result: acceptedResult(eventKey, message, route, false),
+      dispatchStatus: undefined,
+    } satisfies IngestOutcome;
   },
 );
 
@@ -731,6 +795,11 @@ export interface LocalConnectorHostOptions {
       }) => Effect.Effect<ConnectorDispatchOutcome, LocalConnectorHostError>)
     | undefined;
   readonly sendTimeoutMs?: number | undefined;
+  /**
+   * Optional maintenance gate; the layer also picks up the ambient `BotMaintenanceGate`
+   * service, and this option exists for callers that build the service by hand.
+   */
+  readonly maintenanceGate?: BotMaintenanceGateShape | undefined;
 }
 
 export class LocalConnectorHostService extends Context.Service<
@@ -744,6 +813,7 @@ const newConnectorAccountId = (platform: ConnectorPlatform): string =>
 const makeService = (
   database: BotPersistence.BotDatabase["Service"],
   options: LocalConnectorHostOptions,
+  maintenanceGateAtMake: Option.Option<BotMaintenanceGateShape>,
 ): LocalConnectorHostShape => {
   // Lark keeps its tenant token inside the transport, so one transport per account is reused
   // until its stored credentials change.
@@ -751,6 +821,31 @@ const makeService = (
     string,
     { readonly credentials: LarkHttpCredentials; readonly transport: LarkConnectorTransport }
   >();
+
+  // A maintenance restore swaps the whole bot store, so connector writes fail fast instead of
+  // racing it. Captured at construction and re-resolved per call for standalone harnesses.
+  const maintenanceGateOption = (): Effect.Effect<Option.Option<BotMaintenanceGateShape>> =>
+    options.maintenanceGate !== undefined
+      ? Effect.succeedSome(options.maintenanceGate)
+      : Option.isSome(maintenanceGateAtMake)
+        ? Effect.succeed(maintenanceGateAtMake)
+        : Effect.serviceOption(BotMaintenanceGate);
+
+  const withMaintenanceWrite = Effect.fn("LocalConnectorHostService.withMaintenanceWrite")(
+    function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+      const gate = yield* maintenanceGateOption();
+      if (Option.isNone(gate)) return yield* effect;
+      return yield* gate.value.runWrite(
+        effect,
+        () =>
+          new LocalConnectorHostError({
+            operation: "maintenanceGate",
+            detail:
+              "maintenance_restore_in_progress: bot database maintenance restore is in progress; retry after restore completes.",
+          }),
+      );
+    },
+  );
 
   const resolveTelegramTransport = (
     account: ConnectorAccountRecord,
@@ -833,10 +928,20 @@ const makeService = (
           updatedAt: "",
           revokedAt: null,
         };
-        const hasLiveTransport =
-          input.platform === "telegram"
-            ? resolveTelegramTransport(provisionalAccount, mergedConfig) !== undefined
-            : resolveLarkTransport(provisionalAccount, mergedConfig) !== undefined;
+        // Transport constructors reject malformed credentials synchronously; keep that a typed
+        // failure so a bad config never turns into a fiber defect.
+        const hasLiveTransport = yield* Effect.try({
+          try: () =>
+            input.platform === "telegram"
+              ? resolveTelegramTransport(provisionalAccount, mergedConfig) !== undefined
+              : resolveLarkTransport(provisionalAccount, mergedConfig) !== undefined,
+          catch: (cause) =>
+            new LocalConnectorHostError({
+              operation: "connectAccount",
+              detail: `The ${input.platform === "telegram" ? "Telegram" : "Lark"} connector rejected the supplied credentials.`,
+              cause,
+            }),
+        });
         const nextStatus: ConnectorAccountStatus = hasLiveTransport ? "paired" : "configured";
 
         const byIdRows =
@@ -976,14 +1081,48 @@ const makeService = (
       }),
     );
 
+  const persistDispatchStatus = (
+    result: ConnectorIngestResult,
+    status: DispatchStatus,
+  ): Effect.Effect<void, LocalConnectorHostError> => {
+    if (result.disposition !== "accepted" && result.disposition !== "duplicate") {
+      return Effect.void;
+    }
+    return runTransaction(
+      database,
+      "dispatchAccepted.status",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          UPDATE bot_connector_inbound_events
+          SET dispatch_status = ${status}
+          WHERE platform = ${result.route.platform}
+            AND account_id = ${result.route.accountId}
+            AND event_id = ${result.message.eventId}
+        `;
+      }),
+    );
+  };
+
   const dispatchAccepted = Effect.fn("LocalConnectorHostService.dispatchAccepted")(function* (
     account: ConnectorAccountRecord,
-    result: ConnectorIngestResult,
+    ingest: IngestOutcome,
+    holdDeferred: boolean,
   ) {
-    if (result.disposition !== "accepted") return result;
-    const withoutWork = () => acceptedResult(result.eventKey, result.message, result.route, false);
+    const { result, dispatchStatus } = ingest;
+    if (!isInboundMessageIngest(result)) {
+      return { result, deferred: false } satisfies DispatchAcceptedOutcome;
+    }
+    const retryingDeferred = result.disposition === "duplicate" && dispatchStatus === "deferred";
+    if (result.disposition === "duplicate" && !retryingDeferred) {
+      return { result, deferred: false } satisfies DispatchAcceptedOutcome;
+    }
+    const withoutWork = (): ConnectorIngestResult =>
+      result.disposition === "duplicate"
+        ? result
+        : acceptedResult(result.eventKey, result.message, result.route, false);
     const dispatcher = options.dispatchInboundEvent;
-    if (dispatcher === undefined) return withoutWork();
+    if (dispatcher === undefined) return { result: withoutWork(), deferred: false };
     const outcome = yield* dispatcher({
       account,
       message: result.message,
@@ -1000,7 +1139,26 @@ const makeService = (
             }).pipe(Effect.as(Option.none<ConnectorDispatchOutcome>())),
       ),
     );
-    if (Option.isNone(outcome) || !outcome.value.dispatched) return withoutWork();
+    if (Option.isNone(outcome)) {
+      yield* persistDispatchStatus(result, "declined");
+      return { result: withoutWork(), deferred: false } satisfies DispatchAcceptedOutcome;
+    }
+    if (!outcome.value.dispatched) {
+      const deferred = holdDeferred && outcome.value.retryable === true;
+      yield* persistDispatchStatus(result, deferred ? "deferred" : "declined");
+      if (deferred) {
+        yield* Effect.logWarning(
+          "Connector inbound event stays queued until the bot accepts work",
+          {
+            accountId: account.accountId,
+            eventKey: result.eventKey,
+            reason: outcome.value.reason,
+          },
+        );
+      }
+      return { result: withoutWork(), deferred } satisfies DispatchAcceptedOutcome;
+    }
+    yield* persistDispatchStatus(result, "dispatched");
     const replyText = outcome.value.replyText?.trim();
     if (replyText !== undefined && replyText.length > 0) {
       // The reply route is the inbound event's origin, so a duplicate event can never produce
@@ -1030,7 +1188,10 @@ const makeService = (
         });
       }
     }
-    return acceptedResult(result.eventKey, result.message, result.route, true);
+    return {
+      result: acceptedResult(result.eventKey, result.message, result.route, true),
+      deferred: false,
+    } satisfies DispatchAcceptedOutcome;
   });
 
   const pollTelegramOnce: LocalConnectorHostShape["pollTelegramOnce"] = Effect.fn(
@@ -1089,21 +1250,25 @@ const makeService = (
         }),
     });
     const events: Array<ConnectorIngestResult> = [];
+    let deferredUpdateId: number | undefined;
     for (const update of pollResult.updates) {
       const event = update.event;
       if (event === undefined) continue;
-      const result = yield* runTransaction(
+      const ingest = yield* runTransaction(
         database,
         "pollTelegramOnce.ingest",
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const fresh = yield* loadAccountEntry(sql, accountId);
           if (fresh === undefined || fresh.account.status !== "paired") {
-            return rejectedResult(
-              "rejected_unpaired",
-              connectorEventKey(event),
-              "account_not_paired",
-            );
+            return {
+              result: rejectedResult(
+                "rejected_unpaired",
+                connectorEventKey(event),
+                "account_not_paired",
+              ),
+              dispatchStatus: undefined,
+            } satisfies IngestOutcome;
           }
           return yield* ingestEventInTransaction(
             sql,
@@ -1115,18 +1280,36 @@ const makeService = (
           );
         }),
       );
-      events.push(yield* dispatchAccepted(account, result));
+      const dispatch = yield* dispatchAccepted(account, ingest, true);
+      events.push(dispatch.result);
+      if (dispatch.deferred) {
+        deferredUpdateId =
+          deferredUpdateId === undefined
+            ? update.updateId
+            : Math.min(deferredUpdateId, update.updateId);
+      }
     }
     let lastUpdateId = cursor;
     const maxUpdateId = pollResult.lastUpdateId;
-    if (maxUpdateId !== undefined && (lastUpdateId === null || maxUpdateId > lastUpdateId)) {
-      lastUpdateId = maxUpdateId;
+    // A retryable refusal keeps the update in Telegram's queue: stop the cursor one update
+    // short of it so the next poll redelivers it instead of confirming it as consumed.
+    const confirmedUpdateId =
+      maxUpdateId === undefined
+        ? undefined
+        : deferredUpdateId === undefined
+          ? maxUpdateId
+          : Math.min(maxUpdateId, deferredUpdateId - 1);
+    if (
+      confirmedUpdateId !== undefined &&
+      (lastUpdateId === null || confirmedUpdateId > lastUpdateId)
+    ) {
+      lastUpdateId = confirmedUpdateId;
       yield* runTransaction(
         database,
         "pollTelegramOnce.cursorWrite",
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          yield* writeCursorValue(sql, "telegram", accountId, maxUpdateId, nowIso);
+          yield* writeCursorValue(sql, "telegram", accountId, confirmedUpdateId, nowIso);
         }),
       );
     }
@@ -1211,107 +1394,131 @@ const makeService = (
   const handleLarkEvent: LocalConnectorHostShape["handleLarkEvent"] = Effect.fn(
     "LocalConnectorHostService.handleLarkEvent",
   )(function* (accountId: string, rawEnvelope: unknown) {
-    const entry = yield* loadEntry(accountId);
-    const account = entry?.account;
-    if (entry === undefined || account === undefined || account.status !== "paired") {
-      const normalized = normalizeLarkEvent(rawEnvelope, { accountId });
-      const eventKey = connectorEventKey({
-        platform: "lark",
-        accountId,
-        eventId: normalized?.eventId ?? "unknown",
-      });
-      return rejectedResult(
-        "rejected_unpaired",
-        eventKey,
-        entry === undefined ? "account_not_paired" : "account_inactive",
-      );
-    }
-    const nowIso = yield* currentNow();
-    const normalized = normalizeLarkEvent(rawEnvelope, {
-      ...larkNormalizationOptions(account),
-      receivedAt: nowIso,
-    });
-    if (normalized === undefined) {
-      return rejectedResult(
-        "rejected_unauthorized",
-        connectorEventKey({ platform: "lark", accountId, eventId: "invalid" }),
-        "invalid_lark_event",
-      );
-    }
-    if (normalized.event === undefined) {
-      return rejectedResult(
-        "rejected_unauthorized",
-        connectorEventKey({ platform: "lark", accountId, eventId: normalized.eventId }),
-        normalized.ignoredReason ?? "ignored_lark_event",
-      );
-    }
-    const event = normalized.event;
-    const pairingCodeMatched = normalized.pairingCodeMatched;
-    const ingested = yield* runTransaction(
-      database,
-      "handleLarkEvent.ingest",
+    return yield* withMaintenanceWrite(
       Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const fresh = yield* loadAccountEntry(sql, accountId);
-        if (fresh === undefined || fresh.account.status !== "paired") {
+        const entry = yield* loadEntry(accountId);
+        const account = entry?.account;
+        if (entry === undefined || account === undefined || account.status !== "paired") {
+          const normalized = normalizeLarkEvent(rawEnvelope, { accountId });
+          const eventKey = connectorEventKey({
+            platform: "lark",
+            accountId,
+            eventId: normalized?.eventId ?? "unknown",
+          });
           return rejectedResult(
             "rejected_unpaired",
-            connectorEventKey(event),
-            "account_not_paired",
+            eventKey,
+            entry === undefined ? "account_not_paired" : "account_inactive",
           );
         }
-        return yield* ingestEventInTransaction(
-          sql,
-          fresh.account,
-          fresh.rawConfig,
-          event,
-          pairingCodeMatched,
-          nowIso,
+        const nowIso = yield* currentNow();
+        const normalized = normalizeLarkEvent(rawEnvelope, {
+          ...larkNormalizationOptions(account),
+          receivedAt: nowIso,
+        });
+        if (normalized === undefined) {
+          return rejectedResult(
+            "rejected_unauthorized",
+            connectorEventKey({ platform: "lark", accountId, eventId: "invalid" }),
+            "invalid_lark_event",
+          );
+        }
+        if (normalized.event === undefined) {
+          return rejectedResult(
+            "rejected_unauthorized",
+            connectorEventKey({ platform: "lark", accountId, eventId: normalized.eventId }),
+            normalized.ignoredReason ?? "ignored_lark_event",
+          );
+        }
+        const event = normalized.event;
+        const pairingCodeMatched = normalized.pairingCodeMatched;
+        const ingested = yield* runTransaction(
+          database,
+          "handleLarkEvent.ingest",
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const fresh = yield* loadAccountEntry(sql, accountId);
+            if (fresh === undefined || fresh.account.status !== "paired") {
+              return {
+                result: rejectedResult(
+                  "rejected_unpaired",
+                  connectorEventKey(event),
+                  "account_not_paired",
+                ),
+                dispatchStatus: undefined,
+              } satisfies IngestOutcome;
+            }
+            return yield* ingestEventInTransaction(
+              sql,
+              fresh.account,
+              fresh.rawConfig,
+              event,
+              pairingCodeMatched,
+              nowIso,
+            );
+          }),
         );
+        // Lark delivers events by webhook, so a refusal has no queue to re-read later.
+        return (yield* dispatchAccepted(account, ingested, false)).result;
       }),
     );
-    return yield* dispatchAccepted(account, ingested);
   });
 
   const ingestLarkWebhook: LocalConnectorHostShape["ingestLarkWebhook"] = Effect.fn(
     "LocalConnectorHostService.ingestLarkWebhook",
   )(function* (input: IngestLarkWebhookInput) {
-    const entry = yield* loadEntry(input.accountId);
-    const configuredToken =
-      entry === undefined ? undefined : readOptionalString(entry.rawConfig, "verificationToken");
-    const verification = verifyLarkWebhookEnvelope(input.payload, {
-      verificationToken: input.verificationToken ?? configuredToken,
-    });
-    if (verification.kind === "challenge") {
-      return {
-        kind: "challenge",
-        challenge: verification.challenge,
-        botWorkCreated: false,
-      } satisfies LarkWebhookIngestResult;
-    }
-    if (verification.kind === "event") {
-      const ingest = yield* handleLarkEvent(input.accountId, verification.envelope);
-      return {
-        kind: "event",
-        ingest,
-        botWorkCreated: ingest.botWorkCreated,
-      } satisfies LarkWebhookIngestResult;
-    }
-    return {
-      kind: "rejected",
-      eventKey: connectorEventKey({
-        platform: "lark",
-        accountId: input.accountId,
-        eventId: "unverified",
+    return yield* withMaintenanceWrite(
+      Effect.gen(function* () {
+        const entry = yield* loadEntry(input.accountId);
+        if (entry === undefined) {
+          // An unknown account must not be able to probe or echo a URL challenge.
+          return yield* new LocalConnectorHostError({
+            operation: "ingestLarkWebhook",
+            detail: `Account ${input.accountId} was not found.`,
+          });
+        }
+        const configuredToken = readOptionalString(entry.rawConfig, "verificationToken");
+        const callerToken =
+          typeof input.verificationToken === "string" && input.verificationToken.trim().length > 0
+            ? input.verificationToken.trim()
+            : undefined;
+        // A configured token always wins: a caller can never weaken or skip verification.
+        const expectedToken = configuredToken ?? callerToken;
+        const verification = verifyLarkWebhookEnvelope(input.payload, {
+          verificationToken: expectedToken,
+        });
+        if (verification.kind === "challenge") {
+          return {
+            kind: "challenge",
+            challenge: verification.challenge,
+            botWorkCreated: false,
+          } satisfies LarkWebhookIngestResult;
+        }
+        if (verification.kind === "event") {
+          const ingest = yield* handleLarkEvent(input.accountId, verification.envelope);
+          return {
+            kind: "event",
+            ingest,
+            botWorkCreated: ingest.botWorkCreated,
+          } satisfies LarkWebhookIngestResult;
+        }
+        return {
+          kind: "rejected",
+          eventKey: connectorEventKey({
+            platform: "lark",
+            accountId: input.accountId,
+            eventId: "unverified",
+          }),
+          reason: verification.reason,
+          botWorkCreated: false,
+        } satisfies LarkWebhookIngestResult;
       }),
-      reason: verification.reason,
-      botWorkCreated: false,
-    } satisfies LarkWebhookIngestResult;
+    );
   });
 
-  const sendReply: LocalConnectorHostShape["sendReply"] = Effect.fn(
-    "LocalConnectorHostService.sendReply",
-  )(function* (input: SendConnectorReplyInput) {
+  const sendReplyUnlocked = Effect.fn("LocalConnectorHostService.sendReply")(function* (
+    input: SendConnectorReplyInput,
+  ) {
     if (input.body.trim().length === 0) {
       return yield* new LocalConnectorHostError({
         operation: "sendReply",
@@ -1624,6 +1831,9 @@ const makeService = (
     } satisfies ConnectorOutboundAttemptResult;
   });
 
+  const sendReply: LocalConnectorHostShape["sendReply"] = (input) =>
+    withMaintenanceWrite(sendReplyUnlocked(input));
+
   const getOutboundRecord: LocalConnectorHostShape["getOutboundRecord"] = (intentId) =>
     runTransaction(
       database,
@@ -1709,7 +1919,8 @@ export const makeLocalConnectorHost = Effect.fn("LocalConnectorHostService.make"
   options: LocalConnectorHostOptions = {},
 ) {
   yield* database.transaction(initLocalConnectorHostSchema).pipe(Effect.orDie);
-  return makeService(database, options);
+  const maintenanceGateAtMake = yield* Effect.serviceOption(BotMaintenanceGate);
+  return makeService(database, options, maintenanceGateAtMake);
 });
 
 export const layerWithOptions = (

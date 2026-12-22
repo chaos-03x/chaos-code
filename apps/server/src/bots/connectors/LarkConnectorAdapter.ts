@@ -93,9 +93,14 @@ export const verifyLarkWebhookEnvelope = (
   const root = asRecord(payload);
   if (root === undefined) return { kind: "rejected", reason: "unsupported_payload" };
   const header = asRecord(root.header);
-  const expectedToken = options.verificationToken;
-  if (expectedToken !== undefined && expectedToken.length > 0) {
-    const actualToken = asString(root.token) ?? asString(header?.token);
+  const expectedToken = options.verificationToken?.trim();
+  if (expectedToken !== undefined) {
+    // An explicitly blank token is a broken configuration, not "no verification";
+    // failing closed keeps it from silently accepting every callback.
+    if (expectedToken.length === 0) {
+      return { kind: "rejected", reason: "verification_token_mismatch" };
+    }
+    const actualToken = (asString(root.token) ?? asString(header?.token))?.trim();
     if (actualToken !== expectedToken)
       return { kind: "rejected", reason: "verification_token_mismatch" };
   }
@@ -146,9 +151,9 @@ const larkProviderDetail = (value: unknown): string | undefined => {
 export const createHttpLarkTransport = (
   options: HttpLarkTransportOptions,
 ): LarkConnectorTransport => {
-  const appId = options.appId;
-  const appSecret = options.appSecret;
-  if (appId.trim().length === 0 || appSecret.trim().length === 0) {
+  const appId = options.appId.trim();
+  const appSecret = options.appSecret.trim();
+  if (appId.length === 0 || appSecret.length === 0) {
     throw larkTransportError("tenantAccessToken", "an app id and app secret are required");
   }
   const secrets = [appSecret];
@@ -250,7 +255,10 @@ export const createHttpLarkTransport = (
     sendMessage: async (input) => {
       const token = await tenantAccessToken();
       const content = JSON.stringify({ text: input.text });
-      const replyTarget = input.replyToMessageId ?? input.messageId;
+      // A blank reply target would otherwise drop the reply to a top-level send in the chat.
+      const replyTarget = input.replyToMessageId?.trim() || input.messageId.trim();
+      const replyInThread =
+        input.threadId !== undefined || input.topicId !== undefined || input.rootId !== undefined;
       if (replyTarget.length > 0) {
         const payload = await call(
           "sendMessage",
@@ -258,9 +266,7 @@ export const createHttpLarkTransport = (
           {
             msg_type: "text",
             content,
-            ...(input.threadId !== undefined || input.topicId !== undefined
-              ? { reply_in_thread: true }
-              : {}),
+            ...(replyInThread ? { reply_in_thread: true } : {}),
             ...(input.uuid !== undefined ? { uuid: input.uuid } : {}),
           },
           token,
