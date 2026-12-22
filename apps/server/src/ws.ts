@@ -3469,6 +3469,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         }
       });
 
+      const registerLocalCoordinator = Effect.fn("ws.registerLocalCoordinator")(function* (
+        botId: string,
+      ) {
+        const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
+        yield* botCoordinatorSwitch
+          .registerCoordinator(botId, String(currentEnvironmentId), { initialEpoch: 1 })
+          .pipe(
+            Effect.asVoid,
+            Effect.catchTags({
+              BotSwitchConflictError: () => Effect.void,
+            }),
+          );
+      });
+
       const botHandlers = BotOnlyWsRpcGroup.of({
         [WS_METHODS.botList]: () =>
           botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
@@ -3478,38 +3492,43 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ).pipe(Effect.map(([bot, homeChat]) => ({ bot, homeChat }))),
         [WS_METHODS.botCreate]: (input) =>
           botWrite(
-            input.templateId === undefined
-              ? bots.createBotBlank({
-                  name: input.name ?? "New bot",
-                  ...(input.clientRequestId === undefined
-                    ? {}
-                    : { clientRequestId: input.clientRequestId }),
-                  ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                  ...(input.defaultMachine === undefined
-                    ? {}
-                    : { defaultMachine: input.defaultMachine }),
-                  ...(input.projectIds === undefined
-                    ? {}
-                    : {
-                        projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                      }),
-                })
-              : bots.createBotFromTemplate({
-                  templateId: input.templateId,
-                  ...(input.name === undefined ? {} : { name: input.name }),
-                  ...(input.clientRequestId === undefined
-                    ? {}
-                    : { clientRequestId: input.clientRequestId }),
-                  ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                  ...(input.defaultMachine === undefined
-                    ? {}
-                    : { defaultMachine: input.defaultMachine }),
-                  ...(input.projectIds === undefined
-                    ? {}
-                    : {
-                        projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                      }),
-                }),
+            Effect.gen(function* () {
+              const created =
+                input.templateId === undefined
+                  ? yield* bots.createBotBlank({
+                      name: input.name ?? "New bot",
+                      ...(input.clientRequestId === undefined
+                        ? {}
+                        : { clientRequestId: input.clientRequestId }),
+                      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                      ...(input.defaultMachine === undefined
+                        ? {}
+                        : { defaultMachine: input.defaultMachine }),
+                      ...(input.projectIds === undefined
+                        ? {}
+                        : {
+                            projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                          }),
+                    })
+                  : yield* bots.createBotFromTemplate({
+                      templateId: input.templateId,
+                      ...(input.name === undefined ? {} : { name: input.name }),
+                      ...(input.clientRequestId === undefined
+                        ? {}
+                        : { clientRequestId: input.clientRequestId }),
+                      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                      ...(input.defaultMachine === undefined
+                        ? {}
+                        : { defaultMachine: input.defaultMachine }),
+                      ...(input.projectIds === undefined
+                        ? {}
+                        : {
+                            projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                          }),
+                    });
+              yield* registerLocalCoordinator(created.bot.botId);
+              return created;
+            }),
           ).pipe(
             Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
           ),
@@ -3536,13 +3555,17 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ),
         [WS_METHODS.botCopy]: (input) =>
           botWrite(
-            bots.copyBot({
-              sourceBotId: input.sourceBotId,
-              name: input.name,
-              includeMemory: input.includeMemory,
-              ...(input.clientRequestId === undefined
-                ? {}
-                : { clientRequestId: input.clientRequestId }),
+            Effect.gen(function* () {
+              const copied = yield* bots.copyBot({
+                sourceBotId: input.sourceBotId,
+                name: input.name,
+                includeMemory: input.includeMemory,
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+              });
+              yield* registerLocalCoordinator(copied.bot.botId);
+              return copied;
             }),
           ).pipe(
             Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
@@ -4042,13 +4065,24 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                           ),
                         { concurrency: "unbounded" },
                       ).pipe(Effect.map((results) => results.every(Boolean)));
+                const identity = yield* Effect.serviceOption(
+                  ServerEnvironment.ServerEnvironmentIdentity,
+                );
+                const authValid = Option.isSome(identity)
+                  ? yield* identity.value.getEnvironmentId.pipe(
+                      Effect.map(
+                        (environmentId) => String(environmentId) === String(currentEnvironmentId),
+                      ),
+                      Effect.orElseSucceed(() => false),
+                    )
+                  : false;
                 probe = {
                   connected: true,
                   modelAvailable,
                   repoMapped,
                   requiredTools: [],
                   availableTools: [],
-                  authValid: true,
+                  authValid,
                 };
               } else {
                 const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
@@ -4057,23 +4091,16 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     String(candidate.environmentId) === String(input.targetEnvironmentId),
                 );
                 const connected = link !== undefined && link.status === "reachable";
-                probe = connected
-                  ? {
-                      connected: true,
-                      modelAvailable: true,
-                      repoMapped: true,
-                      requiredTools: [],
-                      availableTools: [],
-                      authValid: true,
-                    }
-                  : {
-                      connected: false,
-                      modelAvailable: false,
-                      repoMapped: false,
-                      requiredTools: [],
-                      availableTools: [],
-                      authValid: false,
-                    };
+                // Remote model/repo capability probing is not implemented yet; report it honestly
+                // instead of returning a false-green preflight from the local link table alone.
+                probe = {
+                  connected,
+                  modelAvailable: false,
+                  repoMapped: false,
+                  requiredTools: [],
+                  availableTools: [],
+                  authValid: connected,
+                };
               }
               return yield* botCoordinatorSwitch
                 .preflight(input.botId, input.targetEnvironmentId, probe)

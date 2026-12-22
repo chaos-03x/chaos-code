@@ -1598,6 +1598,72 @@ describe("pooled bot RPC client transport", () => {
     expect(closed).toEqual([1, 2]);
   });
 
+  it("drains in-flight callers before closing an evicted client", async () => {
+    let opened = 0;
+    const closed: Array<number> = [];
+    let releaseB!: () => void;
+    const bGate = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    let startedB!: () => void;
+    const bStarted = new Promise<void>((resolve) => {
+      startedB = resolve;
+    });
+    const pool = createBotRpcClientPool<
+      { readonly url: string },
+      { readonly connection: number },
+      string,
+      string
+    >({
+      resolveConnection: async () => ({
+        ok: true,
+        connection: { url: "wss://environment.test/ws" },
+        wsUrl: "wss://environment.test/ws",
+        authKey: "bearer-a",
+      }),
+      openClient: async () => {
+        opened += 1;
+        const connection = opened;
+        return {
+          rpcClient: { connection },
+          scope: `scope-${connection}`,
+          close: async () => {
+            closed.push(connection);
+          },
+        };
+      },
+      classifyFailure: (error) => (error instanceof Error ? error.message : String(error)),
+      isTransportFailure: (error) => error instanceof Error && error.message === "socket closed",
+    });
+
+    const callerA = pool.run(ENVIRONMENT_ID, async () => {
+      await bStarted;
+      throw new Error("socket closed");
+    });
+    const callerB = pool.run(ENVIRONMENT_ID, async (client) => {
+      startedB();
+      await bGate;
+      return client.connection;
+    });
+    await bStarted;
+
+    expect(await callerA).toEqual({ ok: false, error: "socket closed" });
+    expect(opened).toBe(1);
+    expect(closed).toEqual([]);
+
+    const callerC = await pool.run(ENVIRONMENT_ID, async (client) => client.connection);
+    expect(callerC).toEqual({ ok: true, value: 2 });
+    expect(opened).toBe(2);
+    expect(closed).toEqual([]);
+
+    releaseB();
+    expect(await callerB).toEqual({ ok: true, value: 1 });
+    expect(closed).toEqual([1]);
+
+    await pool.dispose();
+    expect(closed).toEqual([1, 2]);
+  });
+
   it("closes all pooled scopes on disposal and evicts replaced URLs and credentials", async () => {
     let opened = 0;
     let current = { url: "wss://environment.test/ws", authKey: "bearer-a" };

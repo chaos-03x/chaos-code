@@ -742,6 +742,75 @@ describe("pooled mobile bot RPC transport", () => {
     expect(closed).toEqual([1, 2]);
   });
 
+  it("drains in-flight callers before closing an evicted client", async () => {
+    let opened = 0;
+    const closed: Array<number> = [];
+    let releaseB!: () => void;
+    const bGate = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    let startedB!: () => void;
+    const bStarted = new Promise<void>((resolve) => {
+      startedB = resolve;
+    });
+    const pool = createBotRpcClientPool<
+      { readonly socketUrl: string },
+      { readonly connection: number },
+      ReturnType<typeof toBotRpcFailure>,
+      string
+    >({
+      resolveConnection: async () => ({
+        ok: true,
+        connection: { socketUrl: "wss://remote.example.test/ws" },
+        wsUrl: "wss://remote.example.test/ws",
+        authKey: "bearer-a",
+      }),
+      openClient: async () => {
+        opened += 1;
+        const connection = opened;
+        return {
+          rpcClient: { connection },
+          scope: `scope-${connection}`,
+          close: async () => {
+            closed.push(connection);
+          },
+        };
+      },
+      classifyFailure: toBotRpcFailure,
+      isTransportFailure: (error) => error instanceof Error && error.message === "socket closed",
+    });
+
+    const callerA = pool.run(ENVIRONMENT_ID, async () => {
+      await bStarted;
+      throw new Error("socket closed");
+    });
+    const callerB = pool.run(ENVIRONMENT_ID, async (client) => {
+      startedB();
+      await bGate;
+      return client.connection;
+    });
+    await bStarted;
+
+    expect(await callerA).toEqual({
+      ok: false,
+      error: { message: "socket closed", disabled: false, conflict: null },
+    });
+    expect(opened).toBe(1);
+    expect(closed).toEqual([]);
+
+    const callerC = await pool.run(ENVIRONMENT_ID, async (client) => client.connection);
+    expect(callerC).toEqual({ ok: true, value: 2 });
+    expect(opened).toBe(2);
+    expect(closed).toEqual([]);
+
+    releaseB();
+    expect(await callerB).toEqual({ ok: true, value: 1 });
+    expect(closed).toEqual([1]);
+
+    await pool.dispose();
+    expect(closed).toEqual([1, 2]);
+  });
+
   it("normalizes ephemeral authorization parameters out of the pooled socket URL", () => {
     expect(
       normalizeBotRpcSocketUrl(

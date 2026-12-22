@@ -848,6 +848,46 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
   let actionsCompleted = 0;
   let actionsRejected = 0;
 
+  const missingCoordinatorRows = yield* database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<ActiveCoordinatorRow>`
+          SELECT bot_id, active_epoch
+          FROM bots
+          WHERE status = 'active'
+            AND bot_id NOT IN (SELECT bot_id FROM bot_coordinator_state)
+          ORDER BY bot_id ASC
+        `,
+      ),
+    )
+    .pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Bot background driver could not read unregistered bots", {
+          cause,
+        }).pipe(Effect.as([] as ReadonlyArray<ActiveCoordinatorRow>)),
+      ),
+    );
+  for (const row of missingCoordinatorRows) {
+    const epoch = Number(row.active_epoch);
+    const initialEpoch = Number.isInteger(epoch) && epoch >= 1 ? epoch : 1;
+    yield* coordinator
+      .registerCoordinator(row.bot_id, String(currentEnvironmentId), { initialEpoch })
+      .pipe(
+        Effect.asVoid,
+        Effect.catchTags({
+          BotSwitchConflictError: () => Effect.void,
+        }),
+        Effect.catch((cause) =>
+          Effect.logWarning("Bot background driver could not register a local coordinator", {
+            botId: row.bot_id,
+            cause,
+          }),
+        ),
+      );
+  }
+
   const committedRows = yield* database
     .transaction(
       Effect.flatMap(

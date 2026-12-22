@@ -463,6 +463,8 @@ interface PooledBotRpcEntry<TClient, TScope> {
   readonly close: () => Promise<void>;
   lastUsedAt: number;
   refCount: number;
+  evicted: boolean;
+  closed: boolean;
 }
 
 interface PendingBotRpcEntry<TClient, TScope> {
@@ -475,10 +477,6 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
 ): BotRpcClientPool<TClient, TFailure> {
   const entries = new Map<EnvironmentId, Map<string, PendingBotRpcEntry<TClient, TScope>>>();
 
-  const closePending = (pending: PendingBotRpcEntry<TClient, TScope>): void => {
-    void pending.promise.then((entry) => entry.close()).catch(() => {});
-  };
-
   const removeEntry = (
     environmentId: EnvironmentId,
     wsUrl: string,
@@ -490,6 +488,12 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
     if (environmentEntries.size === 0) entries.delete(environmentId);
   };
 
+  const closeEntry = async (entry: PooledBotRpcEntry<TClient, TScope>): Promise<void> => {
+    if (entry.closed) return;
+    entry.closed = true;
+    await entry.close();
+  };
+
   const evict = async (
     environmentId: EnvironmentId,
     wsUrl: string,
@@ -498,7 +502,10 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
     removeEntry(environmentId, wsUrl, expected);
     try {
       const entry = await expected.promise;
-      await entry.close();
+      entry.evicted = true;
+      if (entry.refCount === 0) {
+        await closeEntry(entry);
+      }
     } catch {
       // A failed open has no live scope to close.
     }
@@ -521,14 +528,12 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
     }
     for (const [existingUrl, existingPending] of Array.from(environmentEntries)) {
       if (existingUrl !== wsUrl) {
-        environmentEntries.delete(existingUrl);
-        closePending(existingPending);
+        void evict(environmentId, existingUrl, existingPending);
       }
     }
     let pending = environmentEntries.get(wsUrl);
     if (pending !== undefined && pending.authKey !== authKey) {
-      environmentEntries.delete(wsUrl);
-      closePending(pending);
+      void evict(environmentId, wsUrl, pending);
       pending = undefined;
     }
     if (pending === undefined) {
@@ -544,13 +549,16 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
           rpcClient: opened.rpcClient,
           lastUsedAt: Date.now(),
           refCount: 0,
+          evicted: false,
+          closed: false,
           close: () => {
             closePromise ??= Promise.resolve().then(() => opened.close());
             return closePromise;
           },
         };
         if (entries.get(environmentId)?.get(wsUrl) !== created) {
-          await entry.close().catch(() => {});
+          entry.evicted = true;
+          await closeEntry(entry).catch(() => {});
         }
         return entry;
       })();
@@ -579,6 +587,9 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
     } finally {
       entry.refCount -= 1;
       entry.lastUsedAt = Date.now();
+      if (entry.evicted && entry.refCount === 0) {
+        await closeEntry(entry).catch(() => {});
+      }
     }
   };
 
@@ -588,9 +599,16 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
     );
     entries.clear();
     const settled = await Promise.allSettled(pendingEntries.map((pending) => pending.promise));
-    await Promise.allSettled(
-      settled.flatMap((result) => (result.status === "fulfilled" ? [result.value.close()] : [])),
-    );
+    const closes: Array<Promise<void>> = [];
+    for (const result of settled) {
+      if (result.status !== "fulfilled") continue;
+      const entry = result.value;
+      entry.evicted = true;
+      if (entry.refCount === 0 && !entry.closed) {
+        closes.push(closeEntry(entry));
+      }
+    }
+    await Promise.allSettled(closes);
   };
 
   return { run, dispose };

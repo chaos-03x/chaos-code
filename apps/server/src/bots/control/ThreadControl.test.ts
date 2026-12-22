@@ -866,6 +866,88 @@ it.live(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live(
+  "internal agent and system composer dispatches pass through bot-managed threads while user takes over",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-thread-control-internal-" });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const projectId = ProjectId.make("project:thread-control-internal");
+        const threadId = ThreadId.make("thread:control:internal-dispatch");
+        yield* createThreadWithActiveRun({
+          projectId,
+          threadId,
+          commandPrefix: "internal",
+          title: "Internal dispatch",
+        });
+        yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+        const botSend = yield* threads
+          .sendToThread({
+            projectId,
+            threadId,
+            commandId: CommandId.make("internal:bot:1"),
+            messageId: MessageId.make("internal:bot:msg:1"),
+            text: "Queued bot command",
+            attachments: [],
+            mode: "queue",
+            createdBy: "agent",
+            creationSource: "mcp",
+            botControl: { botId: "bot-1", bindingId: "binding-1", expectedControlVersion: 1 },
+          })
+          .pipe(Effect.timeoutOption("20 seconds"));
+        expect(Option.isSome(botSend)).toBe(true);
+        if (Option.isNone(botSend)) return;
+
+        for (const createdBy of ["agent", "system"] as const) {
+          const dispatched = yield* threads
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`internal:${createdBy}:1`),
+              threadId,
+              messageId: MessageId.make(`internal:${createdBy}:msg:1`),
+              text: `Internal ${createdBy} dispatch`,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy,
+              creationSource: "server",
+            })
+            .pipe(Effect.timeoutOption("20 seconds"));
+          expect(Option.isSome(dispatched)).toBe(true);
+          if (Option.isNone(dispatched)) return;
+        }
+        const stillManaged = yield* store.getState(environmentId, threadId);
+        expect(stillManaged.state).toBe("bot_managed");
+        expect(stillManaged.controlVersion).toBe(1);
+
+        const composer = yield* threads
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("internal:user:1"),
+            threadId,
+            messageId: MessageId.make("internal:user:msg:1"),
+            text: "User types in composer",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.timeoutOption("20 seconds"));
+        expect(Option.isSome(composer)).toBe(true);
+        if (Option.isNone(composer)) return;
+
+        const afterTakeover = yield* store.getState(environmentId, threadId);
+        expect(afterTakeover.state).toBe("user_taken_over");
+        expect(afterTakeover.controlVersion).toBe(2);
+        const guards = yield* store.listQueuedCommandGuards(environmentId, threadId);
+        expect(guards.map((row) => row.status)).toEqual(["quarantined"]);
+      }).pipe(Effect.provide(integrationLayer(stateDir)));
+      yield* fs.remove(stateDir, { recursive: true, force: true });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("starts an internal agent-authored queued run on a bot-managed thread", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

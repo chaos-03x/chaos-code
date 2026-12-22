@@ -940,9 +940,11 @@ const make = Effect.gen(function* () {
 
   // Composer sends arrive here rather than sendToThread, so they must pass the same thread
   // control gate: a user send takes over a bot-managed thread and quarantines its queued work.
+  // Internal server dispatches (agent/system) pass through and let the Orchestrator's queued-run
+  // guard decide whether they may start.
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const raw = rawDispatch(command);
-    if (command.type !== "message.dispatch") return raw;
+    if (command.type !== "message.dispatch" || command.createdBy !== "user") return raw;
     return Effect.gen(function* () {
       const controlGuard = Option.getOrUndefined(
         yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),

@@ -12,9 +12,11 @@ import {
   ThreadId,
   WS_METHODS,
   type AuthEnvironmentScope,
+  type PeerLinkSummary,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -861,6 +863,7 @@ interface BotTestHarnessOptions {
   readonly sendCalls?: Array<Record<string, unknown>> | undefined;
   readonly timelinePosition?: number | undefined;
   readonly wiredAutomation?: boolean | undefined;
+  readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
 }
 
 const expectFailureTag = (exit: Exit.Exit<unknown, unknown>, tag: string, field?: string): void => {
@@ -910,6 +913,12 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
       getDescriptor: Effect.succeed({ environmentId: currentEnvironmentId } as never),
     }),
   );
+  const serverEnvironmentIdentityLayer = Layer.succeed(
+    ServerEnvironment.ServerEnvironmentIdentity,
+    ServerEnvironment.ServerEnvironmentIdentity.of({
+      getEnvironmentId: Effect.succeed(currentEnvironmentId),
+    }),
+  );
   const providerInstances = {
     listInstances: Effect.succeed([
       {
@@ -929,7 +938,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     get: () => Effect.succeedNone,
   } as unknown as ProjectStore.ProjectStoreV2["Service"];
   const peerLinks = {
-    list: Effect.succeed([]),
+    list: Effect.succeed(options.peerLinksList ?? []),
     get: () => Effect.succeedNone,
   } as unknown as PeerLinks.PeerLinks["Service"];
   const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
@@ -950,6 +959,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   return Layer.mergeAll(
     automationLayer,
     serverEnvironmentLayer,
+    serverEnvironmentIdentityLayer,
     threadManagementLayer,
     Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, providerInstances),
     Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
@@ -1164,6 +1174,102 @@ it.effect("returns ok false from bots.switch.preflight for an unknown target env
   ),
 );
 
+it.effect("never returns a false-green preflight for a reachable remote link", () => {
+  const remoteEnvironmentId = EnvironmentId.make("env-reachable-remote");
+  return withBotWsClient(
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Preflight Bot" });
+        const report = yield* client[WS_METHODS.botSwitchPreflight]({
+          botId: created.bot.botId,
+          targetEnvironmentId: remoteEnvironmentId,
+        });
+        assert.isFalse(report.ok);
+      }),
+    {
+      peerLinksList: [
+        {
+          environmentId: remoteEnvironmentId,
+          label: "Remote",
+          urls: ["https://remote.example"],
+          access: "auto",
+          linkedAt: DateTime.makeUnsafe(0),
+          expiresAt: DateTime.makeUnsafe(1),
+          lastReachedAt: null,
+          lastError: null,
+          status: "reachable",
+        },
+      ],
+    },
+  );
+});
+
+it.effect("auto-registers local coordinators on bot creation and background ticks", () =>
+  withBotWsClient(
+    [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Auto Coordinator Bot" });
+        const status = yield* client[WS_METHODS.botSwitchStatus]({ botId: created.bot.botId });
+        assert.isNotNull(status);
+        if (status === null) return;
+        assert.equal(status.activeMachineId, String(environmentId));
+        assert.equal(status.activeEpoch, 1);
+        assert.equal(status.status, "active");
+        decodeWire(WS_METHODS.botSwitchStatus, status);
+
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const actionId = "action-auto-coordinator-drain";
+        yield* outbox.enqueueWithBusinessEffect(
+          {
+            actionId,
+            idempotencyKey: "idem-auto-coordinator-drain",
+            targetEnvironmentId: environmentId,
+            targetThreadId: "thread:auto-coordinator-bound",
+            commandType: "thread.send",
+            payload: { text: "Drain automatically" },
+            botId: created.bot.botId,
+            botEpoch: 1,
+          },
+          Effect.void,
+        );
+        const firstTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(firstTick.actionsCompleted, 1);
+        const drained = yield* outbox.get(actionId);
+        assert.equal(Option.getOrUndefined(drained)?.status, "completed");
+
+        const bots = yield* BotService.BotService;
+        const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+        const legacy = yield* bots.createBotBlank({ name: "Pre-existing Bot" });
+        assert.isTrue(Option.isNone(yield* coordinator.getCoordinatorState(legacy.bot.botId)));
+        const legacyActionId = "action-legacy-coordinator-drain";
+        yield* outbox.enqueueWithBusinessEffect(
+          {
+            actionId: legacyActionId,
+            idempotencyKey: "idem-legacy-coordinator-drain",
+            targetEnvironmentId: environmentId,
+            targetThreadId: "thread:legacy-coordinator-bound",
+            commandType: "thread.send",
+            payload: { text: "Drain after auto-registration" },
+            botId: legacy.bot.botId,
+            botEpoch: 1,
+          },
+          Effect.void,
+        );
+        const secondTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        const legacyState = yield* coordinator.getCoordinatorState(legacy.bot.botId);
+        assert.equal(Option.getOrUndefined(legacyState)?.status, "active");
+        assert.equal(Option.getOrUndefined(legacyState)?.activeMachineId, String(environmentId));
+        assert.equal(Option.getOrUndefined(legacyState)?.activeEpoch, 1);
+        assert.isAtLeast(secondTick.actionsCompleted, 1);
+        const legacyDrained = yield* outbox.get(legacyActionId);
+        assert.equal(Option.getOrUndefined(legacyDrained)?.status, "completed");
+      }),
+    { wiredAutomation: false },
+  ),
+);
+
 it.effect("fails automation runs honestly without a dispatcher", () =>
   withBotRuntimeHarness(
     () =>
@@ -1256,59 +1362,61 @@ it.effect("dispatches a wired automation into the chat's bound thread", () =>
 );
 
 it.effect("drains pending outbox actions and completes a committed coordinator switch", () =>
-  withBotRuntimeHarness((_stateDir) =>
-    Effect.gen(function* () {
-      const bots = yield* BotService.BotService;
-      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
-      const outbox = yield* BotActionOutbox.BotActionOutbox;
-      const { bot } = yield* bots.createBotBlank({ name: "Background Driver Bot" });
-      yield* coordinator.registerCoordinator(bot.botId, "machine-other", { initialEpoch: 1 });
-      const targetMachineId = String(environmentId);
-      const initiated = yield* coordinator.initiateSwitch(bot.botId, targetMachineId, {
-        switchId: "switch-background-1",
-        expectedEpoch: 1,
-        sourceOffline: false,
-      });
-      assert.equal(initiated.status, "initiated");
-      const committed = yield* coordinator.commitSwitch(
-        bot.botId,
-        "switch-background-1",
-        targetMachineId,
-      );
-      assert.equal(committed.status, "committed");
-      assert.equal(committed.newEpoch, 2);
-      const before = yield* coordinator.getCoordinatorState(bot.botId);
-      assert.equal(Option.getOrUndefined(before)?.status, "recovering");
+  withBotRuntimeHarness(
+    (_stateDir) =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const { bot } = yield* bots.createBotBlank({ name: "Background Driver Bot" });
+        yield* coordinator.registerCoordinator(bot.botId, "machine-other", { initialEpoch: 1 });
+        const targetMachineId = String(environmentId);
+        const initiated = yield* coordinator.initiateSwitch(bot.botId, targetMachineId, {
+          switchId: "switch-background-1",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        assert.equal(initiated.status, "initiated");
+        const committed = yield* coordinator.commitSwitch(
+          bot.botId,
+          "switch-background-1",
+          targetMachineId,
+        );
+        assert.equal(committed.status, "committed");
+        assert.equal(committed.newEpoch, 2);
+        const before = yield* coordinator.getCoordinatorState(bot.botId);
+        assert.equal(Option.getOrUndefined(before)?.status, "recovering");
 
-      const actionId = "action-background-drain";
-      yield* outbox.enqueueWithBusinessEffect(
-        {
-          actionId,
-          idempotencyKey: "idem-background-drain",
-          targetEnvironmentId: environmentId,
-          targetThreadId: "thread:outbox-bound",
-          commandType: "thread.send",
-          payload: { text: "Drain this queued message" },
-          botId: bot.botId,
-          botEpoch: 2,
-        },
-        Effect.void,
-      );
-      const result = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
-      assert.isAtLeast(result.switchesCompleted, 1);
-      const actionAfter = Option.getOrUndefined(yield* outbox.get(actionId));
-      assert.isAtLeast(
-        result.actionsCompleted,
-        1,
-        `action=${actionAfter?.status ?? "missing"}:${actionAfter?.lastError ?? ""}`,
-      );
-      const after = yield* coordinator.getCoordinatorState(bot.botId);
-      assert.equal(Option.getOrUndefined(after)?.status, "active");
-      assert.equal(Option.getOrUndefined(after)?.activeEpoch, 2);
-      assert.isNull(Option.getOrUndefined(after)?.pendingSwitchId ?? null);
-      const drained = yield* outbox.get(actionId);
-      assert.equal(Option.getOrUndefined(drained)?.status, "completed");
-    }),
+        const actionId = "action-background-drain";
+        yield* outbox.enqueueWithBusinessEffect(
+          {
+            actionId,
+            idempotencyKey: "idem-background-drain",
+            targetEnvironmentId: environmentId,
+            targetThreadId: "thread:outbox-bound",
+            commandType: "thread.send",
+            payload: { text: "Drain this queued message" },
+            botId: bot.botId,
+            botEpoch: 2,
+          },
+          Effect.void,
+        );
+        const result = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(result.switchesCompleted, 1);
+        const actionAfter = Option.getOrUndefined(yield* outbox.get(actionId));
+        assert.isAtLeast(
+          result.actionsCompleted,
+          1,
+          `action=${actionAfter?.status ?? "missing"}:${actionAfter?.lastError ?? ""}`,
+        );
+        const after = yield* coordinator.getCoordinatorState(bot.botId);
+        assert.equal(Option.getOrUndefined(after)?.status, "active");
+        assert.equal(Option.getOrUndefined(after)?.activeEpoch, 2);
+        assert.isNull(Option.getOrUndefined(after)?.pendingSwitchId ?? null);
+        const drained = yield* outbox.get(actionId);
+        assert.equal(Option.getOrUndefined(drained)?.status, "completed");
+      }),
+    { wiredAutomation: false },
   ),
 );
 
