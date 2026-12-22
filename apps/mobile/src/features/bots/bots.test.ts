@@ -31,15 +31,28 @@ import {
   botActionTraceChain,
   botAutomationPromptFromView,
   botAutomationSummaryFromView,
+  botBackupSummary,
+  botBackupVerificationSummary,
   botChatThreadState,
   botConnectorAccountSummaryFromView,
+  botCoordinatorStateFromSwitch,
   botCreateInputFromDraft,
   botErrorMessage,
+  botGroupMessageIntentKey,
+  botGroupThreadsForGroup,
   botHomeChatFromViews,
+  botImportApplySummary,
   botItemSummaryFromView,
+  botImportPlanSummary,
+  botPreflightFailureReasons,
   botSideChatsFromViews,
   botSoulSeed,
   botSummaryFromRecord,
+  botSwitchCommitReady,
+  botSwitchGateAfterPreflight,
+  botSwitchGateAfterSwitch,
+  botSwitchInitiateBlockedReason,
+  botSwitchPreflightSatisfied,
   botVersionConflict,
   botWaitAnswerIntentKey,
   botWaitAnswerNotice,
@@ -52,11 +65,22 @@ import {
   BOT_WAIT_ANSWER_OPERATION,
   buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
+  buildBotBackupCreatePayload,
+  buildBotBackupVerifyPayload,
   buildBotChatEnsureReadyRequest,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotGroupCreatePayload,
+  buildBotGroupMessagePayload,
+  buildBotGroupRunStopPayload,
+  buildBotGroupThreadPayload,
   buildBotHandoffThreadPayload,
+  buildBotImportApplyPayload,
+  buildBotImportPlanPayload,
+  buildBotSwitchCommitPayload,
+  buildBotSwitchInitiatePayload,
+  buildBotSwitchPreflightPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   frozenBotActions,
@@ -72,6 +96,8 @@ import {
   upsertBotAutomationSummary,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
+  upsertBotGroupThreadView,
+  upsertBotGroupView,
   type BotConnectorAccountViewLike,
   type BotWorkerViewLike,
 } from "./botLogic";
@@ -1481,5 +1507,495 @@ describe("bot recovery RPC wiring", () => {
     expect(screen).toContain("Pauses background ticks, saves a rollback copy");
     expect(screen).toContain("Confirm maintenance restore");
     expect(screen).toContain("onRestore={home.restoreBackup}");
+  });
+});
+
+describe("multi-bot group chat helpers", () => {
+  it("builds the exact bots.groups.create payload and trims duplicate members", () => {
+    expect(
+      buildBotGroupCreatePayload({
+        name: " Release room ",
+        memberBotIds: [` ${BOT_ID} `, "bot-2", BOT_ID, "  "],
+        description: " Ships together ",
+        maxBotHopDepth: 2,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        name: "Release room",
+        memberBotIds: [String(BOT_ID), "bot-2"],
+        description: "Ships together",
+        maxBotHopDepth: 2,
+      },
+    });
+    // A room with no member can never answer, so it is not created.
+    expect(buildBotGroupCreatePayload({ name: "Room", memberBotIds: [" ", ""] })).toEqual({
+      ok: false,
+      message: "Add at least one bot to the group.",
+    });
+    expect(buildBotGroupCreatePayload({ name: "  ", memberBotIds: ["bot-2"] })).toEqual({
+      ok: false,
+      message: "Enter a group room name.",
+    });
+    const defaults = buildBotGroupCreatePayload({ name: "Room", memberBotIds: ["bot-2"] });
+    expect(defaults).toEqual({ ok: true, value: { name: "Room", memberBotIds: ["bot-2"] } });
+    expect(
+      buildBotGroupCreatePayload({ name: "Room", memberBotIds: ["bot-2"], maxBotHopDepth: -1 }),
+    ).toEqual({ ok: true, value: { name: "Room", memberBotIds: ["bot-2"] } });
+  });
+
+  it("builds the exact bots.groups.thread.new payload", () => {
+    expect(buildBotGroupThreadPayload({ groupId: " group-1 ", title: " Ship it " })).toEqual({
+      ok: true,
+      value: { groupId: "group-1", title: "Ship it" },
+    });
+    expect(buildBotGroupThreadPayload({ groupId: "group-1" })).toEqual({
+      ok: true,
+      value: { groupId: "group-1" },
+    });
+    expect(buildBotGroupThreadPayload({ groupId: " " })).toEqual({
+      ok: false,
+      message: "Choose a group room.",
+    });
+  });
+
+  it("sends group messages as the owner with a stable per-intent request id", () => {
+    const intent = { groupId: " group-1 ", threadId: " thread-1 ", text: " @alpha build " };
+    const first = buildBotGroupMessagePayload(intent);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.value.senderKind).toBe("user");
+    expect(first.value.senderId).toBe("user");
+    expect(first.value.text).toBe("@alpha build");
+    expect(first.value.groupId).toBe("group-1");
+    expect(first.value.threadId).toBe("thread-1");
+    // The same text is one intent, so its request id replays instead of reposting.
+    const replay = buildBotGroupMessagePayload(intent);
+    expect(replay.ok && replay.value.clientRequestId).toBe(first.value.clientRequestId);
+    const edited = buildBotGroupMessagePayload({ ...intent, text: "@alpha ship instead" });
+    expect(edited.ok && edited.value.clientRequestId).not.toBe(first.value.clientRequestId);
+    expect(botGroupMessageIntentKey(intent)).toBe("group-1:thread-1:@alpha build");
+    const explicit = buildBotGroupMessagePayload({ ...intent, clientRequestId: "request-1" });
+    expect(explicit.ok && explicit.value.clientRequestId).toBe("request-1");
+    expect(buildBotGroupMessagePayload({ ...intent, text: "  " })).toEqual({
+      ok: false,
+      message: "Enter a group message.",
+    });
+    expect(buildBotGroupMessagePayload({ ...intent, threadId: "" })).toEqual({
+      ok: false,
+      message: "Choose a group thread.",
+    });
+    expect(buildBotGroupMessagePayload({ ...intent, groupId: "" })).toEqual({
+      ok: false,
+      message: "Choose a group room.",
+    });
+  });
+
+  it("builds the exact bots.groups.run.stop payload", () => {
+    expect(buildBotGroupRunStopPayload({ groupId: " group-1 ", threadId: " thread-1 " })).toEqual({
+      ok: true,
+      value: { groupId: "group-1", threadId: "thread-1" },
+    });
+    expect(buildBotGroupRunStopPayload({ groupId: "group-1", threadId: " " })).toEqual({
+      ok: false,
+      message: "Choose a group thread.",
+    });
+    expect(buildBotGroupRunStopPayload({ groupId: "", threadId: "thread-1" })).toEqual({
+      ok: false,
+      message: "Choose a group room.",
+    });
+  });
+
+  it("keeps one group and thread row per id, and filters threads by room", () => {
+    const group = {
+      id: "group-1",
+      name: "Room",
+      replyMode: { kind: "mentions" as const },
+      scope: "group_room" as const,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    };
+    expect(upsertBotGroupView([], group)).toEqual([group]);
+    expect(upsertBotGroupView([group], { ...group, name: "Renamed" })[0]?.name).toBe("Renamed");
+    expect(upsertBotGroupView([group], group)).toHaveLength(1);
+
+    const thread = {
+      id: "group-thread-1",
+      groupId: "group-1",
+      title: "Ship it",
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    };
+    const other = { ...thread, id: "group-thread-2", groupId: "group-2" };
+    expect(upsertBotGroupThreadView([], thread)).toEqual([thread]);
+    expect(upsertBotGroupThreadView([thread], { ...thread, title: "Renamed" })[0]?.title).toBe(
+      "Renamed",
+    );
+    expect(botGroupThreadsForGroup([thread, other], "group-1")).toEqual([thread]);
+    expect(botGroupThreadsForGroup([thread, other], " group-1 ")).toEqual([thread]);
+    expect(botGroupThreadsForGroup([thread, other], "")).toEqual([]);
+  });
+
+  it("never offers a send-as-bot control and calls the real group RPCs", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    for (const source of [hook, screen]) {
+      expect(source).not.toContain('senderKind: "bot"');
+      expect(source).not.toContain("As bot");
+    }
+    expect(hook).toContain("const botGroupMessages = createBotIdempotencyRegistry();");
+    expect(hook).toContain("botGroupMessages.clientRequestIdFor(");
+    expect(hook).toContain("botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);");
+    expect(hook).toContain('senderKind: "user"');
+    expect(hook).toContain("client[BOT_WS_METHODS.groupsCreate](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.groupsThreadNew](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.groupsMessageSend](");
+    expect(hook).toContain("client[BOT_WS_METHODS.groupsRunStop](payload.value)");
+    expect(screen).toContain("onSend={home.sendGroupMessage}");
+    expect(screen).toContain("onStop={home.stopGroupRun}");
+    expect(screen).toContain("Group messages always come from you");
+  });
+});
+
+describe("coordinator switch gate", () => {
+  const okReport = {
+    ok: true,
+    botId: String(BOT_ID),
+    targetMachineId: "environment:b",
+    requiredTools: ["git"],
+    checkedAt: "2026-12-22T00:00:00.000Z",
+  };
+  const failedReport = { ...okReport, ok: false, requiredTools: [] };
+  const init = { preflight: null, switch: null };
+
+  it("names the requirement set when a failed report carries no per-check verdict", () => {
+    expect(botPreflightFailureReasons(okReport)).toEqual([]);
+    expect(botPreflightFailureReasons(failedReport)).toEqual([
+      "connectivity",
+      "model",
+      "repo_mapping",
+      "auth",
+    ]);
+    expect(botPreflightFailureReasons({ ...failedReport, requiredTools: ["git", "gh"] })).toEqual([
+      "tool:git",
+      "tool:gh",
+    ]);
+  });
+
+  it("only unlocks initiate for a passing preflight of the exact target", () => {
+    expect(botSwitchPreflightSatisfied(init, "environment:b")).toBe(false);
+    const passed = botSwitchGateAfterPreflight(init, " environment:b ", okReport);
+    expect(passed.preflight?.targetEnvironmentId).toBe("environment:b");
+    expect(botSwitchPreflightSatisfied(passed, "environment:b")).toBe(true);
+    expect(botSwitchPreflightSatisfied(passed, " environment:b ")).toBe(true);
+    expect(botSwitchPreflightSatisfied(passed, "environment:c")).toBe(false);
+    expect(botSwitchPreflightSatisfied(passed, "")).toBe(false);
+    const failed = botSwitchGateAfterPreflight(init, "environment:b", failedReport);
+    expect(botSwitchPreflightSatisfied(failed, "environment:b")).toBe(false);
+  });
+
+  it("drops a pending switch when the target changes, and blocks a stale epoch", () => {
+    const switchRecord = {
+      switchId: "switch-1",
+      botId: String(BOT_ID),
+      fromMachineId: "environment:a",
+      toMachineId: "environment:b",
+      expectedEpoch: 3,
+      newEpoch: null,
+      sourceOffline: false,
+      status: "initiated" as const,
+    };
+    const passed = botSwitchGateAfterPreflight(init, "environment:b", okReport);
+    const withSwitch = botSwitchGateAfterSwitch(passed, switchRecord);
+    expect(botSwitchCommitReady(withSwitch)).toBe(true);
+    expect(botSwitchCommitReady(passed)).toBe(false);
+    expect(
+      botSwitchCommitReady(
+        botSwitchGateAfterSwitch(withSwitch, { ...switchRecord, status: "committed" }),
+      ),
+    ).toBe(false);
+
+    const retargeted = botSwitchGateAfterPreflight(withSwitch, "environment:c", okReport);
+    expect(retargeted.switch).toBeNull();
+    expect(botSwitchPreflightSatisfied(retargeted, "environment:b")).toBe(false);
+
+    expect(botSwitchInitiateBlockedReason(init, { targetEnvironmentId: "" }, 3)).toBe(
+      "Enter the machine to switch to.",
+    );
+    expect(botSwitchInitiateBlockedReason(init, { targetEnvironmentId: "environment:b" }, 3)).toBe(
+      "Run a passing preflight for this target machine first.",
+    );
+    expect(
+      botSwitchInitiateBlockedReason(passed, { targetEnvironmentId: "environment:b" }, 3),
+    ).toBeNull();
+    expect(
+      botSwitchInitiateBlockedReason(
+        passed,
+        { targetEnvironmentId: "environment:b", expectedEpoch: 2 },
+        3,
+      ),
+    ).toBe("The coordinator epoch changed. Run preflight again.");
+    expect(
+      botSwitchInitiateBlockedReason(
+        passed,
+        { targetEnvironmentId: "environment:b", expectedEpoch: 3 },
+        3,
+      ),
+    ).toBeNull();
+  });
+
+  it("derives the coordinator header fields from a switch record", () => {
+    const switchRecord = {
+      switchId: "switch-1",
+      botId: String(BOT_ID),
+      fromMachineId: "environment:a",
+      toMachineId: "environment:b",
+      expectedEpoch: 3,
+      newEpoch: 4,
+      sourceOffline: true,
+      status: "committed" as const,
+    };
+    expect(botCoordinatorStateFromSwitch({ activeEpoch: 3 }, switchRecord)).toEqual({
+      activeMachineId: "environment:b",
+      activeEpoch: 4,
+      status: "active",
+      pendingSwitchId: null,
+    });
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 3 },
+        {
+          ...switchRecord,
+          status: "initiated",
+          newEpoch: null,
+        },
+      ),
+    ).toEqual({
+      activeMachineId: "environment:a",
+      activeEpoch: 3,
+      status: "paused_switching",
+      pendingSwitchId: "switch-1",
+    });
+    expect(
+      botCoordinatorStateFromSwitch(
+        { activeEpoch: 3 },
+        {
+          ...switchRecord,
+          status: "failed",
+          newEpoch: null,
+        },
+      ),
+    ).toEqual({
+      activeMachineId: "environment:a",
+      activeEpoch: 3,
+      status: "active",
+      pendingSwitchId: null,
+    });
+  });
+
+  it("builds the exact switch payloads", () => {
+    expect(
+      buildBotSwitchPreflightPayload({
+        botId: String(BOT_ID),
+        targetEnvironmentId: " environment:b ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, targetEnvironmentId: EnvironmentId.make("environment:b") },
+    });
+    expect(
+      buildBotSwitchPreflightPayload({ botId: "", targetEnvironmentId: "environment:b" }),
+    ).toEqual({
+      ok: false,
+      message: "No bot is selected.",
+    });
+    expect(
+      buildBotSwitchPreflightPayload({ botId: String(BOT_ID), targetEnvironmentId: " " }),
+    ).toEqual({
+      ok: false,
+      message: "Enter the machine to switch to.",
+    });
+    expect(
+      buildBotSwitchInitiatePayload({
+        botId: String(BOT_ID),
+        targetEnvironmentId: "environment:b",
+        reason: " laptop offline ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        targetEnvironmentId: EnvironmentId.make("environment:b"),
+        reason: "laptop offline",
+      },
+    });
+    expect(buildBotSwitchCommitPayload({ switchId: " switch-1 " })).toEqual({
+      ok: true,
+      value: { switchId: "switch-1" },
+    });
+    expect(buildBotSwitchCommitPayload({ switchId: " " })).toEqual({
+      ok: false,
+      message: "Choose a pending switch to commit.",
+    });
+  });
+
+  it("wires preflight, initiate and commit through the real switch RPCs", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchPreflight](payload.value)");
+    expect(hook).toContain(
+      "botSwitchGateAfterPreflight(current, targetEnvironmentId, result.value)",
+    );
+    expect(hook).toContain("botSwitchInitiateBlockedReason(");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchInitiate](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.switchCommit](payload.value)");
+    expect(hook).toContain("botCoordinatorStateFromSwitch(current, result.value)");
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("label={gt`Preflight`}");
+    expect(screen).toContain("label={gt`Initiate switch`}");
+    expect(screen).toContain("label={gt`Commit switch`}");
+    expect(screen).toContain("disabled={busy !== null || !canInitiate}");
+    expect(screen).toContain("botPreflightFailureReasons(preflight.report)");
+    expect(screen).toContain("onPreflight={home.runSwitchPreflight}");
+    expect(screen).toContain("onCommit={home.commitSwitch}");
+  });
+});
+
+describe("backup create/verify and import plan/apply", () => {
+  const manifest = {
+    format: "t3-bot-backup" as const,
+    manifestVersion: 1,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    db: { path: "statev2.sqlite", sha256: "a".repeat(64), bytes: 4096, schemaVersion: 12 },
+    blobs: [
+      { sha256: "b".repeat(64), bytes: 10 },
+      { sha256: "c".repeat(64), bytes: 20 },
+    ],
+    manifestDigest: "d".repeat(64),
+  };
+
+  it("summarizes a backup manifest with its digest, blob count and bytes", () => {
+    expect(botBackupSummary(manifest)).toEqual({
+      manifestDigest: "d".repeat(64),
+      manifestVersion: 1,
+      schemaVersion: 12,
+      blobCount: 2,
+      totalBytes: 4126,
+      createdAt: "2026-12-22T00:00:00.000Z",
+    });
+    expect(
+      botBackupVerificationSummary({
+        backupDir: "/backups/one",
+        manifest,
+        dbPath: "/backups/one/statev2.sqlite",
+      }),
+    ).toEqual({
+      manifestDigest: "d".repeat(64),
+      manifestVersion: 1,
+      schemaVersion: 12,
+      blobCount: 2,
+      totalBytes: 4126,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      backupDir: "/backups/one",
+      dbPath: "/backups/one/statev2.sqlite",
+      verified: true,
+    });
+  });
+
+  it("builds the exact backup and import payloads", () => {
+    expect(buildBotBackupCreatePayload({ outputDir: " /backups/one " })).toEqual({
+      ok: true,
+      value: { outputDir: "/backups/one" },
+    });
+    expect(buildBotBackupCreatePayload({ outputDir: "  " })).toEqual({
+      ok: false,
+      message: "Enter a backup directory.",
+    });
+    expect(buildBotBackupVerifyPayload({ backupDir: " /backups/one " })).toEqual({
+      ok: true,
+      value: { backupDir: "/backups/one" },
+    });
+    expect(buildBotBackupVerifyPayload({ backupDir: "" })).toEqual({
+      ok: false,
+      message: "Enter a backup directory.",
+    });
+    expect(buildBotImportPlanPayload({ sourceDir: " /bots/alpha " })).toEqual({
+      ok: true,
+      value: { sourceDir: "/bots/alpha" },
+    });
+    expect(buildBotImportPlanPayload({ sourceDir: " " })).toEqual({
+      ok: false,
+      message: "Enter a bot directory to import from.",
+    });
+    expect(
+      buildBotImportApplyPayload({ sourceDir: " /bots/alpha ", botId: ` ${BOT_ID} ` }),
+    ).toEqual({ ok: true, value: { sourceDir: "/bots/alpha", botId: BOT_ID } });
+    expect(buildBotImportApplyPayload({ sourceDir: "/bots/alpha", dryRun: true })).toEqual({
+      ok: true,
+      value: { sourceDir: "/bots/alpha", dryRun: true },
+    });
+  });
+
+  it("summarizes an import plan and an apply result", () => {
+    expect(
+      botImportPlanSummary({
+        sourceDir: "/bots/alpha",
+        scannedAt: "2026-12-22T00:00:00.000Z",
+        items: [
+          { id: "soul", kind: "soul" },
+          { id: "memory", kind: "memory" },
+          { id: "skill-1", kind: "skill" },
+          { id: "schedule-1", kind: "schedule" },
+        ],
+        excluded: [{ path: "statev2.sqlite", category: "chat_history" }],
+        warnings: ["memory topic skipped"],
+      }),
+    ).toEqual({
+      sourceDir: "/bots/alpha",
+      scannedAt: "2026-12-22T00:00:00.000Z",
+      itemCount: 4,
+      scheduleCount: 1,
+      fileCount: 3,
+      excludedCount: 1,
+      warningCount: 1,
+      kinds: ["soul", "memory", "skill", "schedule"],
+    });
+    expect(
+      botImportApplySummary({
+        botId: String(BOT_ID),
+        applied: [
+          { id: "soul", kind: "soul", status: "imported" },
+          { id: "memory", kind: "memory", status: "updated" },
+        ],
+        skipped: [{ id: "skill-1", kind: "skill", reason: "already_present" }],
+        warnings: ["schedule disabled"],
+      }),
+    ).toEqual({
+      botId: String(BOT_ID),
+      appliedCount: 1,
+      updatedCount: 1,
+      skippedCount: 1,
+      warningCount: 1,
+    });
+  });
+
+  it("wires backup create/verify and import plan/apply through the real RPCs", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("client[BOT_WS_METHODS.backupCreate](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.backupVerify](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.importPlan](payload.value)");
+    expect(hook).toContain("client[BOT_WS_METHODS.importApply](payload.value)");
+    expect(hook).toContain("setBackupManifest(result.value)");
+    expect(hook).toContain("setBackupVerification(result.value)");
+    expect(hook).toContain("setImportPlan(result.value)");
+    expect(hook).toContain("setImportApplyResult(result.value)");
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("label={gt`Create backup`}");
+    expect(screen).toContain("label={gt`Verify backup`}");
+    expect(screen).toContain("label={gt`Preview import plan`}");
+    expect(screen).toContain("label={gt`Apply import`}");
+    expect(screen).toContain("onPlan={home.planImport}");
+    expect(screen).toContain("onApply={home.applyImport}");
   });
 });

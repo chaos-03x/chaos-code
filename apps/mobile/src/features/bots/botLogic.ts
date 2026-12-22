@@ -34,6 +34,17 @@ const BOT_WAIT_ALREADY_ANSWERED = msg("Already answered on another device");
 const BOT_ACTION_REQUIRED = msg("Choose an action to recheck.");
 const BOT_CHAT_REQUIRED = msg("Choose a chat to prepare.");
 const BOT_NOT_SELECTED = msg("No bot is selected.");
+const BOT_GROUP_NAME_REQUIRED = msg("Enter a group room name.");
+const BOT_GROUP_MEMBERS_REQUIRED = msg("Add at least one bot to the group.");
+const BOT_GROUP_REQUIRED = msg("Choose a group room.");
+const BOT_GROUP_THREAD_REQUIRED = msg("Choose a group thread.");
+const BOT_GROUP_MESSAGE_REQUIRED = msg("Enter a group message.");
+const BOT_SWITCH_TARGET_REQUIRED = msg("Enter the machine to switch to.");
+const BOT_SWITCH_PREFLIGHT_REQUIRED = msg("Run a passing preflight for this target machine first.");
+const BOT_SWITCH_EPOCH_CHANGED = msg("The coordinator epoch changed. Run preflight again.");
+const BOT_SWITCH_ID_REQUIRED = msg("Choose a pending switch to commit.");
+const BOT_BACKUP_DIR_REQUIRED = msg("Enter a backup directory.");
+const BOT_IMPORT_DIR_REQUIRED = msg("Enter a bot directory to import from.");
 
 export const BOT_MEMORY_FILES = ["MEMORY.md", "SOUL.md"] as const;
 export type BotMemoryFileName = (typeof BOT_MEMORY_FILES)[number];
@@ -955,6 +966,557 @@ export function upsertBotConnectorAccount<
   );
   if (index === -1) return [...rows, next];
   return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+/** Group rooms: the owner sends as `user`; a bot sender is never offered from a client. */
+export const BOT_GROUP_MESSAGE_OPERATION = "bots.groups.message.send";
+export const BOT_GROUP_SENDER_ID = "user";
+
+export interface BotGroupCreateDraftInput {
+  readonly name: string;
+  readonly memberBotIds: ReadonlyArray<string>;
+  readonly description?: string | null | undefined;
+  readonly maxBotHopDepth?: number | null | undefined;
+}
+
+export interface BotGroupCreatePayload {
+  readonly name: string;
+  readonly memberBotIds: string[];
+  readonly description?: string;
+  readonly maxBotHopDepth?: number;
+}
+
+export function buildBotGroupCreatePayload(
+  input: BotGroupCreateDraftInput,
+): BotFormValidation<BotGroupCreatePayload> {
+  const name = input.name.trim();
+  if (name.length === 0) return { ok: false, message: mSource(BOT_GROUP_NAME_REQUIRED) };
+  const memberBotIds = Array.from(
+    new Set(input.memberBotIds.map((botId) => botId.trim()).filter((botId) => botId.length > 0)),
+  );
+  // A room with no bot can never answer, so ask for a member instead of creating a dead room.
+  if (memberBotIds.length === 0) {
+    return { ok: false, message: mSource(BOT_GROUP_MEMBERS_REQUIRED) };
+  }
+  const description = trimmedOrNull(input.description);
+  const maxBotHopDepth =
+    typeof input.maxBotHopDepth === "number" &&
+    Number.isInteger(input.maxBotHopDepth) &&
+    input.maxBotHopDepth >= 0
+      ? input.maxBotHopDepth
+      : null;
+  return {
+    ok: true,
+    value: {
+      name,
+      memberBotIds,
+      ...(description === null ? {} : { description }),
+      ...(maxBotHopDepth === null ? {} : { maxBotHopDepth }),
+    },
+  };
+}
+
+export interface BotGroupThreadDraftInput {
+  readonly groupId: string;
+  readonly title?: string | null | undefined;
+}
+
+export interface BotGroupThreadPayload {
+  readonly groupId: string;
+  readonly title?: string;
+}
+
+export function buildBotGroupThreadPayload(
+  input: BotGroupThreadDraftInput,
+): BotFormValidation<BotGroupThreadPayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  const title = trimmedOrNull(input.title);
+  return { ok: true, value: { groupId, ...(title === null ? {} : { title }) } };
+}
+
+export interface BotGroupMessageDraftInput {
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly text: string;
+  readonly senderId?: string | null | undefined;
+  /** Minted once per message by the idempotency registry so a retry replays instead of reposting. */
+  readonly clientRequestId?: string | null | undefined;
+}
+
+export interface BotGroupMessagePayload {
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly senderKind: "user";
+  readonly senderId: string;
+  readonly text: string;
+  readonly clientRequestId: string;
+}
+
+/** One request id per group message intent: a retried send keeps its id, edited text gets a new one. */
+export function botGroupMessageIntentKey(input: {
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly text: string;
+}): string {
+  return `${input.groupId.trim()}:${input.threadId.trim()}:${input.text.trim()}`;
+}
+
+export function buildBotGroupMessagePayload(
+  input: BotGroupMessageDraftInput,
+): BotFormValidation<BotGroupMessagePayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  const threadId = input.threadId.trim();
+  if (threadId.length === 0) return { ok: false, message: mSource(BOT_GROUP_THREAD_REQUIRED) };
+  const text = input.text.trim();
+  if (text.length === 0) return { ok: false, message: mSource(BOT_GROUP_MESSAGE_REQUIRED) };
+  return {
+    ok: true,
+    value: {
+      groupId,
+      threadId,
+      senderKind: "user",
+      senderId: trimmedOrNull(input.senderId) ?? BOT_GROUP_SENDER_ID,
+      text,
+      clientRequestId:
+        trimmedOrNull(input.clientRequestId) ??
+        botRequestId("bot-group-message", [groupId, threadId, text]),
+    },
+  };
+}
+
+export interface BotGroupRunStopPayload {
+  readonly groupId: string;
+  readonly threadId: string;
+}
+
+export function buildBotGroupRunStopPayload(
+  input: BotGroupRunStopPayload,
+): BotFormValidation<BotGroupRunStopPayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  const threadId = input.threadId.trim();
+  if (threadId.length === 0) return { ok: false, message: mSource(BOT_GROUP_THREAD_REQUIRED) };
+  return { ok: true, value: { groupId, threadId } };
+}
+
+export function upsertBotGroupView<T extends { readonly id: string }>(
+  rows: ReadonlyArray<T>,
+  next: T,
+): T[] {
+  const index = rows.findIndex((row) => row.id === next.id);
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+export function upsertBotGroupThreadView<T extends { readonly id: string }>(
+  rows: ReadonlyArray<T>,
+  next: T,
+): T[] {
+  const index = rows.findIndex((row) => row.id === next.id);
+  if (index === -1) return [...rows, next];
+  return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+export function botGroupThreadsForGroup<T extends { readonly groupId: string }>(
+  threads: ReadonlyArray<T>,
+  groupId: string,
+): T[] {
+  const trimmed = groupId.trim();
+  return trimmed.length === 0 ? [] : threads.filter((thread) => thread.groupId === trimmed);
+}
+
+export type BotCoordinatorSwitchStatus = "initiated" | "committed" | "ready" | "failed";
+
+export interface BotPreflightReportLike {
+  readonly ok: boolean;
+  readonly botId: string;
+  readonly targetMachineId: string;
+  readonly requiredTools: ReadonlyArray<string>;
+  readonly checkedAt: string;
+}
+
+export interface BotCoordinatorSwitchLike {
+  readonly switchId: string;
+  readonly botId: string;
+  readonly fromMachineId: string;
+  readonly toMachineId: string;
+  readonly expectedEpoch: number;
+  readonly newEpoch: number | null;
+  readonly sourceOffline: boolean;
+  readonly status: BotCoordinatorSwitchStatus;
+}
+
+/** A passing preflight is only valid for the machine it checked, so both ride together. */
+export interface BotSwitchGateState {
+  readonly preflight: {
+    readonly targetEnvironmentId: string;
+    readonly report: BotPreflightReportLike;
+  } | null;
+  readonly switch: BotCoordinatorSwitchLike | null;
+}
+
+export const BOT_PREFLIGHT_REQUIREMENTS = [
+  "connectivity",
+  "model",
+  "repo_mapping",
+  "auth",
+] as const;
+
+/**
+ * A failed report carries no per-check verdict: the wire collapses connectivity, model, repo
+ * mapping, tool and auth failures into `ok: false`, so name that requirement set instead of
+ * inventing a reason. Required tools are the one failure it can name outright.
+ */
+export function botPreflightFailureReasons(report: BotPreflightReportLike): string[] {
+  if (report.ok) return [];
+  const missingTools = report.requiredTools.map((tool) => `tool:${tool}`);
+  return missingTools.length > 0 ? missingTools : [...BOT_PREFLIGHT_REQUIREMENTS];
+}
+
+/** A preflight for another target, or a failed one, never unlocks an initiate. */
+export function botSwitchPreflightSatisfied(
+  gate: BotSwitchGateState,
+  targetEnvironmentId: string,
+): boolean {
+  const target = targetEnvironmentId.trim();
+  if (target.length === 0 || gate.preflight === null) return false;
+  return gate.preflight.targetEnvironmentId === target && gate.preflight.report.ok;
+}
+
+/** A fresh target drops the old verdict, so a stale pass cannot carry over to it. */
+export function botSwitchGateAfterPreflight(
+  gate: BotSwitchGateState,
+  targetEnvironmentId: string,
+  report: BotPreflightReportLike,
+): BotSwitchGateState {
+  const target = targetEnvironmentId.trim();
+  const sameTarget = target.length > 0 && gate.preflight?.targetEnvironmentId === target;
+  return {
+    preflight: target.length === 0 ? null : { targetEnvironmentId: target, report },
+    switch: sameTarget ? gate.switch : null,
+  };
+}
+
+export interface BotSwitchInitiateInput {
+  readonly targetEnvironmentId: string;
+  readonly expectedEpoch?: number | null | undefined;
+}
+
+/**
+ * The initiate gate: a passing preflight for this exact target, plus an epoch still matching the
+ * one the owner saw. The server re-checks both; this only keeps an impossible tap off the wire.
+ */
+export function botSwitchInitiateBlockedReason(
+  gate: BotSwitchGateState,
+  input: BotSwitchInitiateInput,
+  activeEpoch: number | null,
+): string | null {
+  const target = input.targetEnvironmentId.trim();
+  if (target.length === 0) return mSource(BOT_SWITCH_TARGET_REQUIRED);
+  if (!botSwitchPreflightSatisfied(gate, target)) {
+    return mSource(BOT_SWITCH_PREFLIGHT_REQUIRED);
+  }
+  const expectedEpoch = input.expectedEpoch;
+  if (
+    typeof expectedEpoch === "number" &&
+    Number.isInteger(expectedEpoch) &&
+    activeEpoch !== null &&
+    expectedEpoch !== activeEpoch
+  ) {
+    return mSource(BOT_SWITCH_EPOCH_CHANGED);
+  }
+  return null;
+}
+
+export function botSwitchGateAfterSwitch(
+  gate: BotSwitchGateState,
+  next: BotCoordinatorSwitchLike,
+): BotSwitchGateState {
+  return { preflight: gate.preflight, switch: next };
+}
+
+/** Only an initiated switch can be committed; a committed or failed one cannot. */
+export function botSwitchCommitReady(gate: BotSwitchGateState): boolean {
+  return gate.switch !== null && gate.switch.status === "initiated";
+}
+
+export interface BotCoordinatorStateFields {
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status: "active" | "paused_switching" | "recovering";
+  readonly pendingSwitchId: string | null;
+}
+
+/**
+ * The coordinator header fields a switch record implies. A committed switch moves the machine;
+ * an initiated one parks the coordinator until commit; a failed one frees it again.
+ */
+export function botCoordinatorStateFromSwitch(
+  current: { readonly activeEpoch: number },
+  next: BotCoordinatorSwitchLike,
+): BotCoordinatorStateFields | null {
+  switch (next.status) {
+    case "committed":
+      return {
+        activeMachineId: next.toMachineId,
+        activeEpoch: next.newEpoch ?? current.activeEpoch,
+        status: "active",
+        pendingSwitchId: null,
+      };
+    case "initiated":
+    case "ready":
+      return {
+        activeMachineId: next.fromMachineId,
+        activeEpoch: current.activeEpoch,
+        status: "paused_switching",
+        pendingSwitchId: next.switchId,
+      };
+    case "failed":
+      return {
+        activeMachineId: next.fromMachineId,
+        activeEpoch: current.activeEpoch,
+        status: "active",
+        pendingSwitchId: null,
+      };
+  }
+}
+
+export interface BotSwitchPreflightDraftInput {
+  readonly botId: string;
+  readonly targetEnvironmentId: string;
+}
+
+export interface BotSwitchPreflightPayload {
+  readonly botId: BotId;
+  readonly targetEnvironmentId: EnvironmentId;
+}
+
+export function buildBotSwitchPreflightPayload(
+  input: BotSwitchPreflightDraftInput,
+): BotFormValidation<BotSwitchPreflightPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const targetEnvironmentId = input.targetEnvironmentId.trim();
+  if (targetEnvironmentId.length === 0) {
+    return { ok: false, message: mSource(BOT_SWITCH_TARGET_REQUIRED) };
+  }
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      targetEnvironmentId: EnvironmentId.make(targetEnvironmentId),
+    },
+  };
+}
+
+export interface BotSwitchInitiatePayload {
+  readonly botId: BotId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly reason?: string;
+}
+
+export function buildBotSwitchInitiatePayload(
+  input: BotSwitchPreflightDraftInput & { readonly reason?: string | null | undefined },
+): BotFormValidation<BotSwitchInitiatePayload> {
+  const preflight = buildBotSwitchPreflightPayload(input);
+  if (!preflight.ok) return preflight;
+  const reason = trimmedOrNull(input.reason);
+  return {
+    ok: true,
+    value: { ...preflight.value, ...(reason === null ? {} : { reason }) },
+  };
+}
+
+export interface BotSwitchCommitPayload {
+  readonly switchId: string;
+}
+
+export function buildBotSwitchCommitPayload(input: {
+  readonly switchId: string;
+}): BotFormValidation<BotSwitchCommitPayload> {
+  const switchId = input.switchId.trim();
+  if (switchId.length === 0) return { ok: false, message: mSource(BOT_SWITCH_ID_REQUIRED) };
+  return { ok: true, value: { switchId } };
+}
+
+export interface BotBackupManifestLike {
+  readonly format: "t3-bot-backup";
+  readonly manifestVersion: number;
+  readonly createdAt: string;
+  readonly db: {
+    readonly path: string;
+    readonly sha256: string;
+    readonly bytes: number;
+    readonly schemaVersion: number;
+  };
+  readonly blobs: ReadonlyArray<{ readonly sha256: string; readonly bytes: number }>;
+  readonly manifestDigest: string;
+}
+
+export interface BotBackupSummary {
+  readonly manifestDigest: string;
+  readonly manifestVersion: number;
+  readonly schemaVersion: number;
+  readonly blobCount: number;
+  readonly totalBytes: number;
+  readonly createdAt: string;
+}
+
+export function botBackupSummary(manifest: BotBackupManifestLike): BotBackupSummary {
+  const blobBytes = manifest.blobs.reduce((total, blob) => total + blob.bytes, 0);
+  return {
+    manifestDigest: manifest.manifestDigest,
+    manifestVersion: manifest.manifestVersion,
+    schemaVersion: manifest.db.schemaVersion,
+    blobCount: manifest.blobs.length,
+    totalBytes: manifest.db.bytes + blobBytes,
+    createdAt: manifest.createdAt,
+  };
+}
+
+export interface BotBackupVerificationLike {
+  readonly backupDir: string;
+  readonly manifest: BotBackupManifestLike;
+  readonly dbPath: string;
+}
+
+export interface BotBackupVerificationSummary extends BotBackupSummary {
+  readonly backupDir: string;
+  readonly dbPath: string;
+  /** The verification only returns after every digest and byte count matched. */
+  readonly verified: true;
+}
+
+export function botBackupVerificationSummary(
+  verification: BotBackupVerificationLike,
+): BotBackupVerificationSummary {
+  return {
+    ...botBackupSummary(verification.manifest),
+    backupDir: verification.backupDir,
+    dbPath: verification.dbPath,
+    verified: true,
+  };
+}
+
+export interface BotImportPlanLike {
+  readonly sourceDir: string;
+  readonly scannedAt: string;
+  readonly items: ReadonlyArray<{ readonly id: string; readonly kind: string }>;
+  readonly excluded: ReadonlyArray<{ readonly path: string; readonly category: string }>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface BotImportPlanSummary {
+  readonly sourceDir: string;
+  readonly scannedAt: string;
+  readonly itemCount: number;
+  readonly scheduleCount: number;
+  readonly fileCount: number;
+  readonly excludedCount: number;
+  readonly warningCount: number;
+  readonly kinds: string[];
+}
+
+const BOT_IMPORT_FILE_KINDS = ["soul", "memory", "memory_topic", "skill"] as const;
+
+export function botImportPlanSummary(plan: BotImportPlanLike): BotImportPlanSummary {
+  const scheduleCount = plan.items.filter((item) => item.kind === "schedule").length;
+  const kinds = Array.from(new Set(plan.items.map((item) => item.kind)));
+  return {
+    sourceDir: plan.sourceDir,
+    scannedAt: plan.scannedAt,
+    itemCount: plan.items.length,
+    scheduleCount,
+    fileCount: plan.items.filter((item) =>
+      BOT_IMPORT_FILE_KINDS.includes(item.kind as (typeof BOT_IMPORT_FILE_KINDS)[number]),
+    ).length,
+    excludedCount: plan.excluded.length,
+    warningCount: plan.warnings.length,
+    kinds,
+  };
+}
+
+export interface BotImportApplyResultLike {
+  readonly botId: string;
+  readonly applied: ReadonlyArray<{
+    readonly id: string;
+    readonly kind: string;
+    readonly status: string;
+  }>;
+  readonly skipped: ReadonlyArray<{
+    readonly id: string;
+    readonly kind: string;
+    readonly reason: string;
+  }>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface BotImportApplySummary {
+  readonly botId: string;
+  readonly appliedCount: number;
+  readonly updatedCount: number;
+  readonly skippedCount: number;
+  readonly warningCount: number;
+}
+
+export function botImportApplySummary(result: BotImportApplyResultLike): BotImportApplySummary {
+  return {
+    botId: result.botId,
+    appliedCount: result.applied.filter((item) => item.status === "imported").length,
+    updatedCount: result.applied.filter((item) => item.status === "updated").length,
+    skippedCount: result.skipped.length,
+    warningCount: result.warnings.length,
+  };
+}
+
+export function buildBotBackupCreatePayload(input: {
+  readonly outputDir: string;
+}): BotFormValidation<{ readonly outputDir: string }> {
+  const outputDir = input.outputDir.trim();
+  if (outputDir.length === 0) return { ok: false, message: mSource(BOT_BACKUP_DIR_REQUIRED) };
+  return { ok: true, value: { outputDir } };
+}
+
+export function buildBotBackupVerifyPayload(input: {
+  readonly backupDir: string;
+}): BotFormValidation<{ readonly backupDir: string }> {
+  const backupDir = input.backupDir.trim();
+  if (backupDir.length === 0) return { ok: false, message: mSource(BOT_BACKUP_DIR_REQUIRED) };
+  return { ok: true, value: { backupDir } };
+}
+
+export function buildBotImportPlanPayload(input: {
+  readonly sourceDir: string;
+}): BotFormValidation<{ readonly sourceDir: string }> {
+  const sourceDir = input.sourceDir.trim();
+  if (sourceDir.length === 0) return { ok: false, message: mSource(BOT_IMPORT_DIR_REQUIRED) };
+  return { ok: true, value: { sourceDir } };
+}
+
+export interface BotImportApplyPayload {
+  readonly sourceDir: string;
+  readonly botId?: BotId;
+  readonly dryRun?: boolean;
+}
+
+export function buildBotImportApplyPayload(input: {
+  readonly sourceDir: string;
+  readonly botId?: string | null | undefined;
+  readonly dryRun?: boolean | undefined;
+}): BotFormValidation<BotImportApplyPayload> {
+  const plan = buildBotImportPlanPayload(input);
+  if (!plan.ok) return plan;
+  const botId = trimmedOrNull(input.botId);
+  return {
+    ok: true,
+    value: {
+      ...plan.value,
+      ...(botId === null ? {} : { botId: BotId.make(botId) }),
+      ...(input.dryRun === undefined ? {} : { dryRun: input.dryRun }),
+    },
+  };
 }
 
 export function botSoulSeed(input: {

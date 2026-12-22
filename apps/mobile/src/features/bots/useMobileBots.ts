@@ -74,14 +74,31 @@ import {
   botWorkerKey,
   botWorkerSummaryFromView,
   botCreateInputFromDraft,
+  BOT_GROUP_MESSAGE_OPERATION,
   BOT_WAIT_ANSWER_OPERATION,
+  botCoordinatorStateFromSwitch,
+  botGroupMessageIntentKey,
+  botSwitchGateAfterPreflight,
+  botSwitchGateAfterSwitch,
+  botSwitchInitiateBlockedReason,
   buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
+  buildBotBackupCreatePayload,
+  buildBotBackupVerifyPayload,
   buildBotChatEnsureReadyRequest,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotGroupCreatePayload,
+  buildBotGroupMessagePayload,
+  buildBotGroupRunStopPayload,
+  buildBotGroupThreadPayload,
   buildBotHandoffThreadPayload,
+  buildBotImportApplyPayload,
+  buildBotImportPlanPayload,
+  buildBotSwitchCommitPayload,
+  buildBotSwitchInitiatePayload,
+  buildBotSwitchPreflightPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   isBotsDisabledError,
@@ -89,10 +106,14 @@ import {
   upsertBotActionTrace,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
+  upsertBotGroupThreadView,
+  upsertBotGroupView,
   type BotAutomationDraftInput,
   type BotConnectorAccountSummary,
   type BotConnectorConnectDraftInput,
   type BotRpcFailure,
+  type BotGroupCreateDraftInput,
+  type BotSwitchGateState,
   type BotVersionConflict,
   type BotWaitDecisionInput,
   type MobileBotWorkerSummary,
@@ -249,6 +270,39 @@ type BotChatEnsureReadyResult = Effect.Success<
 type BotBackupRestoreResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupRestore]>
 >;
+type BotGroupsCreateResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsCreate]>
+>;
+type BotGroupsThreadNewResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsThreadNew]>
+>;
+type BotGroupsMessageSendResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMessageSend]>
+>;
+type BotGroupsRunStopResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsRunStop]>
+>;
+type BotSwitchPreflightResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchPreflight]>
+>;
+type BotSwitchInitiateResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchInitiate]>
+>;
+type BotSwitchCommitResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchCommit]>
+>;
+type BotBackupCreateResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupCreate]>
+>;
+type BotBackupVerifyResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupVerify]>
+>;
+type BotImportPlanResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.importPlan]>
+>;
+type BotImportApplyResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.importApply]>
+>;
 
 export type BotRecordView = BotGetResult["bot"];
 export type BotChatView = BotGetResult["homeChat"];
@@ -265,7 +319,16 @@ export type BotHandoffResultView = BotHandoffThreadResult;
 export type BotAutomationView = BotAutomationsListResult["automations"][number];
 export type BotConnectorAccountView = BotConnectorsListResult["accounts"][number];
 export type BotGroupView = BotGroupsListResult["groups"][number];
+export type BotGroupThreadView = BotGroupsThreadNewResult["thread"];
+export type BotGroupRouteView = BotGroupsMessageSendResult;
+export type BotGroupRunStopView = BotGroupsRunStopResult;
+export type BotPreflightReportView = BotSwitchPreflightResult;
+export type BotCoordinatorSwitchView = BotSwitchInitiateResult;
 export type BotCoordinatorStateView = NonNullable<BotSwitchStatusResult>;
+export type BotBackupManifestView = BotBackupCreateResult;
+export type BotBackupVerificationView = BotBackupVerifyResult;
+export type BotImportPlanView = BotImportPlanResult;
+export type BotImportApplyResultView = BotImportApplyResult;
 
 export type BotCallResult<A> =
   | { readonly ok: true; readonly value: A }
@@ -466,6 +529,9 @@ const botHomeGuard = createBotEnvironmentController();
 const botCreateRequests = createBotIdempotencyRegistry();
 // One answer per wait intent: a retried tap replays the first decision instead of answering twice.
 const botWaitAnswers = createBotIdempotencyRegistry();
+// One request id per group message intent: a retried send replays instead of posting twice.
+// The wire schema has no `clientRequestId` yet, so the id guards the retry locally.
+const botGroupMessages = createBotIdempotencyRegistry();
 
 /** Starts a bot-list read and returns the token its result must present before applying. */
 export function beginBotListRequest(environmentId: EnvironmentId): BotRequestToken {
@@ -498,6 +564,10 @@ export function acceptBotHomeResult(token: BotRequestToken): boolean {
 
 function noEnvironmentFailure(): BotRpcFailure {
   return { message: mSource(msg("No environment is connected.")), disabled: false, conflict: null };
+}
+
+function validationFailure(message: string): { readonly ok: false; readonly error: BotRpcFailure } {
+  return { ok: false, error: { message, disabled: false, conflict: null } };
 }
 
 async function runBotEffect<A, E>(
@@ -745,6 +815,19 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     ReadonlyArray<BotConnectorAccountSummary>
   >([]);
   const [groups, setGroups] = useState<ReadonlyArray<BotGroupView>>([]);
+  const [groupThreads, setGroupThreads] = useState<ReadonlyArray<BotGroupThreadView>>([]);
+  const [groupRoute, setGroupRoute] = useState<BotGroupRouteView | null>(null);
+  const [groupRunStop, setGroupRunStop] = useState<BotGroupRunStopView | null>(null);
+  const [switchGate, setSwitchGate] = useState<BotSwitchGateState>({
+    preflight: null,
+    switch: null,
+  });
+  const [backupManifest, setBackupManifest] = useState<BotBackupManifestView | null>(null);
+  const [backupVerification, setBackupVerification] = useState<BotBackupVerificationView | null>(
+    null,
+  );
+  const [importPlan, setImportPlan] = useState<BotImportPlanView | null>(null);
+  const [importApplyResult, setImportApplyResult] = useState<BotImportApplyResultView | null>(null);
   const [coordinatorStatus, setCoordinatorStatus] = useState<BotCoordinatorStateView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1296,6 +1379,224 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     return result;
   };
 
+  const createGroup = async (
+    input: BotGroupCreateDraftInput,
+  ): Promise<BotCallResult<BotGroupsCreateResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotGroupCreatePayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsCreate](payload.value),
+    );
+    if (result.ok) {
+      setGroups((current) => upsertBotGroupView(current, result.value.group));
+      refresh();
+    }
+    return result;
+  };
+
+  const createGroupThread = async (input: {
+    readonly groupId: string;
+    readonly title?: string | null | undefined;
+  }): Promise<BotCallResult<BotGroupsThreadNewResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotGroupThreadPayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsThreadNew](payload.value),
+    );
+    if (result.ok) {
+      setGroupThreads((current) => upsertBotGroupThreadView(current, result.value.thread));
+      setGroupRoute(null);
+      setGroupRunStop(null);
+    }
+    return result;
+  };
+
+  /** The owner is the only sender a client may name; `senderKind: "user"` is not a parameter. */
+  const sendGroupMessage = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
+    if (environmentId === null) return null;
+    const intentKey = botGroupMessageIntentKey(input);
+    const clientRequestId = botGroupMessages.clientRequestIdFor(
+      BOT_GROUP_MESSAGE_OPERATION,
+      intentKey,
+    );
+    const payload = buildBotGroupMessagePayload({ ...input, clientRequestId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMessageSend]({
+        groupId: payload.value.groupId,
+        threadId: payload.value.threadId,
+        senderKind: "user",
+        senderId: payload.value.senderId,
+        text: payload.value.text,
+      }),
+    );
+    if (result.ok) {
+      // The server accepted this text; the next send of it is a new intent, not a replay.
+      botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
+      setGroupRoute(result.value);
+      setGroupRunStop(null);
+    }
+    return result;
+  };
+
+  const stopGroupRun = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }): Promise<BotCallResult<BotGroupsRunStopResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotGroupRunStopPayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsRunStop](payload.value),
+    );
+    if (result.ok) {
+      setGroupRunStop(result.value);
+      refresh();
+    }
+    return result;
+  };
+
+  const runSwitchPreflight = async (
+    targetEnvironmentId: string,
+  ): Promise<BotCallResult<BotSwitchPreflightResult> | null> => {
+    if (botId === null) return null;
+    const payload = buildBotSwitchPreflightPayload({ botId: String(botId), targetEnvironmentId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchPreflight](payload.value),
+    );
+    if (result.ok) {
+      setSwitchGate((current) =>
+        botSwitchGateAfterPreflight(current, targetEnvironmentId, result.value),
+      );
+    }
+    return result;
+  };
+
+  const initiateSwitch = async (input: {
+    readonly targetEnvironmentId: string;
+    readonly expectedEpoch?: number | null | undefined;
+  }): Promise<BotCallResult<BotSwitchInitiateResult> | null> => {
+    if (botId === null) return null;
+    const blocked = botSwitchInitiateBlockedReason(
+      switchGate,
+      input,
+      coordinatorStatus?.activeEpoch ?? null,
+    );
+    if (blocked !== null) return validationFailure(blocked);
+    const payload = buildBotSwitchInitiatePayload({
+      botId: String(botId),
+      targetEnvironmentId: input.targetEnvironmentId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchInitiate](payload.value),
+    );
+    if (result.ok) {
+      setSwitchGate((current) => botSwitchGateAfterSwitch(current, result.value));
+      setCoordinatorStatus((current) => {
+        if (current === null) return current;
+        const next = botCoordinatorStateFromSwitch(current, result.value);
+        return next === null ? current : { ...current, ...next };
+      });
+    }
+    return result;
+  };
+
+  const commitSwitch = async (
+    switchId: string,
+  ): Promise<BotCallResult<BotSwitchCommitResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotSwitchCommitPayload({ switchId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.switchCommit](payload.value),
+    );
+    if (result.ok) {
+      setSwitchGate((current) => botSwitchGateAfterSwitch(current, result.value));
+      setCoordinatorStatus((current) => {
+        if (current === null) return current;
+        const next = botCoordinatorStateFromSwitch(current, result.value);
+        return next === null ? current : { ...current, ...next };
+      });
+      refresh();
+    }
+    return result;
+  };
+
+  const createBackup = async (
+    outputDir: string,
+  ): Promise<BotCallResult<BotBackupCreateResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotBackupCreatePayload({ outputDir });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.backupCreate](payload.value),
+    );
+    if (result.ok) {
+      setBackupManifest(result.value);
+      setBackupVerification(null);
+    }
+    return result;
+  };
+
+  const verifyBackup = async (
+    backupDir: string,
+  ): Promise<BotCallResult<BotBackupVerifyResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotBackupVerifyPayload({ backupDir });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.backupVerify](payload.value),
+    );
+    if (result.ok) setBackupVerification(result.value);
+    return result;
+  };
+
+  /** The plan reads the source directory only; the import target is chosen by `applyImport`. */
+  const planImport = async (input: {
+    readonly sourceDir: string;
+    readonly botId?: string | null | undefined;
+  }): Promise<BotCallResult<BotImportPlanResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotImportPlanPayload({ sourceDir: input.sourceDir });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.importPlan](payload.value),
+    );
+    if (result.ok) {
+      setImportPlan(result.value);
+      setImportApplyResult(null);
+    }
+    return result;
+  };
+
+  const applyImport = async (input: {
+    readonly sourceDir: string;
+    readonly botId?: string | null | undefined;
+  }): Promise<BotCallResult<BotImportApplyResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotImportApplyPayload({
+      sourceDir: input.sourceDir,
+      botId: input.botId ?? (botId === null ? null : String(botId)),
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.importApply](payload.value),
+    );
+    if (result.ok) {
+      setImportApplyResult(result.value);
+      refresh();
+    }
+    return result;
+  };
+
   const connectConnector = async (
     input: BotConnectorConnectDraftInput,
   ): Promise<BotCallResult<BotConnectorsConnectResult> | null> => {
@@ -1362,6 +1663,14 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     automations,
     connectorAccounts,
     groups,
+    groupThreads,
+    groupRoute,
+    groupRunStop,
+    switchGate,
+    backupManifest,
+    backupVerification,
+    importPlan,
+    importApplyResult,
     coordinatorStatus,
     loading: environmentId === null || botId === null ? false : loading,
     error: environmentId === null || botId === null ? null : error,
@@ -1386,6 +1695,17 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     upsertAutomation,
     setAutomationEnabled,
     runAutomationNow,
+    createGroup,
+    createGroupThread,
+    sendGroupMessage,
+    stopGroupRun,
+    runSwitchPreflight,
+    initiateSwitch,
+    commitSwitch,
+    createBackup,
+    verifyBackup,
+    planImport,
+    applyImport,
     restoreBackup,
     connectConnector,
     disconnectConnector,

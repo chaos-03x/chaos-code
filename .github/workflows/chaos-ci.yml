@@ -1,0 +1,251 @@
+name: Chaos CI
+
+# Public-repository CI: every runner is a GitHub-hosted runner and no secret is
+# used anywhere. Linux verifies Node 26 (the repo's engines requirement) on
+# every push and pull request; Android and macOS work is dispatch-only so an
+# ordinary run stays cheap, because the macOS minutes are ~6.7x a Linux minute.
+#
+# `.repos/` is a vendored tree of orphaned gitlinks with no .gitmodules entry,
+# so checkout fetches the commit and sparse-checkouts everything except it.
+# That is the same shape desktop-macos-preview.yml uses.
+
+on:
+  push:
+    branches:
+      - chaos
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_android:
+        description: Build the unsigned Android debug APK
+        required: false
+        default: true
+        type: boolean
+      run_macos_jobs:
+        description: Run the macOS mobile lint and desktop bundle jobs
+        required: false
+        default: false
+        type: boolean
+      build_ios_simulator:
+        description: Also build the iOS app for the simulator (macOS job only)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  node26-verify:
+    name: Node 26 verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Report toolchain
+        run: node --version && vp --version
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Check bots across contracts, server, web and mobile
+        run: >-
+          vp exec effect-tsgo vp check
+          packages/contracts/src/bots.ts
+          packages/contracts/src/rpc.ts
+          packages/client-runtime/src/bots
+          apps/server/src/bots
+          apps/web/src/components/bots
+          apps/mobile/src/features/bots
+
+      - name: Test bots across contracts, server, web and mobile
+        run: >-
+          vp test run
+          apps/server/src/bots/
+          apps/server/src/mcp/BotMcpToolkit.integration.test.ts
+          packages/client-runtime/src/bots/
+          apps/web/src/components/bots/
+          apps/mobile/src/features/bots/
+          apps/mobile/src/reactCompilerCoverage.test.ts
+
+      # These read `StatementSync.stat`, which only Node 26 exposes.
+      - name: Test upstream orchestration on Node 26
+        run: >-
+          vp test run
+          apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
+          apps/server/src/orchestration-v2/ProjectionStore.test.ts
+
+      - name: Build the desktop, server and web bundles
+        run: vp run build:desktop:bundle
+
+  android-debug-apk:
+    name: Android debug APK
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_android == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform tools
+        run: sdkmanager --install "platform-tools"
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Prebuild the Android project
+        working-directory: apps/mobile
+        env:
+          APP_VARIANT: development
+          EXPO_NO_GIT_STATUS: "1"
+        run: npx expo prebuild --clean --platform android
+
+      # A debug APK is signed with the checked-in debug keystore, so this needs no secret.
+      - name: Assemble the unsigned debug APK
+        working-directory: apps/mobile/android
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload the debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-android-debug-apk
+          path: apps/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-mobile-lint-and-desktop:
+    name: macOS mobile lint and desktop bundle
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true }}
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Install mobile native static analysis tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in swiftlint ktlint detekt; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "$tool is already installed"
+            else
+              brew install "$tool"
+            fi
+          done
+
+      - name: Lint mobile native sources
+        run: vp run lint:mobile
+
+      - name: Build the desktop, server and web bundles
+        run: vp run build:desktop:bundle
+
+      # Best effort on a public runner: packaging stages Electron and the native
+      # runtime, which the bundle build above does not. It is unsigned, so it
+      # needs no Apple secret, and a failure here does not hide a bundle failure.
+      - name: Package an unsigned macOS app directory
+        continue-on-error: true
+        env:
+          T3CODE_DESKTOP_SIGNED: "false"
+        run: >-
+          node scripts/build-desktop-artifact.ts
+          --platform mac
+          --target dir
+          --arch arm64
+          --output-dir dist-unsigned-desktop
+
+      - name: Prebuild the iOS project
+        if: ${{ inputs.build_ios_simulator == true }}
+        working-directory: apps/mobile
+        env:
+          APP_VARIANT: development
+          EXPO_NO_GIT_STATUS: "1"
+        run: npx expo prebuild --clean --platform ios
+
+      - name: Build the iOS app for the simulator without signing
+        if: ${{ inputs.build_ios_simulator == true }}
+        working-directory: apps/mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          workspace="$(ls -d ios/*.xcworkspace | head -n 1)"
+          scheme="$(xcodebuild -list -workspace "$workspace" -json | jq -r '.workspace.schemes[0]')"
+          echo "Building $scheme from $workspace"
+          xcodebuild \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

@@ -20,7 +20,13 @@ import {
   BOT_MEMORY_FILES,
   botActionTraceChain,
   botAutomationPromptFromView,
+  botBackupSummary,
+  botBackupVerificationSummary,
   botChatThreadState,
+  botGroupThreadsForGroup,
+  botImportApplySummary,
+  botPreflightFailureReasons,
+  botSwitchPreflightSatisfied,
   botWaitAnswerNotice,
   botWaitVersion,
   deviceTimeZone,
@@ -29,6 +35,7 @@ import {
   type BotActionStatus,
   type BotConnectorAccountSummary,
   type BotMemoryFileName,
+  type BotSwitchGateState,
   type BotWaitDecisionKind,
   type MobileBotWorkerSummary,
 } from "./botLogic";
@@ -36,6 +43,9 @@ import {
   useBotHome,
   useBotMemory,
   type BotAutomationView,
+  type BotGroupRouteView,
+  type BotGroupRunStopView,
+  type BotGroupThreadView,
   type BotChatView,
   type BotCommentView,
   type BotCoordinatorStateView,
@@ -1771,19 +1781,322 @@ function ConnectorsCard(props: {
   );
 }
 
-function CoordinatorCard(props: {
-  readonly status: BotCoordinatorStateView | null;
+function GroupsCard(props: {
   readonly groups: ReadonlyArray<BotGroupView>;
+  readonly threads: ReadonlyArray<BotGroupThreadView>;
+  readonly route: BotGroupRouteView | null;
+  readonly runStop: BotGroupRunStopView | null;
+  readonly selectedGroupId: string | null;
+  readonly onSelectGroup: (groupId: string) => void;
+  readonly onCreate: MobileBotHomeReturn["createGroup"];
+  readonly onNewThread: MobileBotHomeReturn["createGroupThread"];
+  readonly onSend: MobileBotHomeReturn["sendGroupMessage"];
+  readonly onStop: MobileBotHomeReturn["stopGroupRun"];
 }) {
   const gt = useGT();
+  const [name, setName] = useState("");
+  const [members, setMembers] = useState("");
+  const [threadTitle, setThreadTitle] = useState("");
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const selectedGroup = props.groups.find((group) => group.id === props.selectedGroupId) ?? null;
+  const threads = botGroupThreadsForGroup(props.threads, selectedGroup?.id ?? "");
+  const thread =
+    threads.find((candidate) => candidate.id === selectedThreadId) ?? threads[0] ?? null;
+
+  const createGroup = async () => {
+    setBusy("group");
+    setError(null);
+    setNotice(null);
+    const result = await props.onCreate({
+      name,
+      memberBotIds: members.split(","),
+    });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setName("");
+    setMembers("");
+    setNotice(gt`Created group ${{ name: result.value.group.name }}.`);
+  };
+
+  const createThread = async () => {
+    if (selectedGroup === null) return;
+    setBusy("thread");
+    setError(null);
+    setNotice(null);
+    const result = await props.onNewThread({ groupId: selectedGroup.id, title: threadTitle });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setThreadTitle("");
+    setSelectedThreadId(result.value.thread.id);
+    setNotice(gt`New group thread ${{ title: result.value.thread.title }}.`);
+  };
+
+  const send = async () => {
+    if (selectedGroup === null || thread === null) return;
+    setBusy("send");
+    setError(null);
+    setNotice(null);
+    const result = await props.onSend({
+      groupId: selectedGroup.id,
+      threadId: thread.id,
+      text: message,
+    });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setMessage("");
+    setNotice(
+      gt`Sent as the owner · ${{ targets: result.value.targets.length }} targets · hop ${{ hop: result.value.hopDepth }} → ${{ nextHop: result.value.nextHopDepth }}${{ looped: result.value.loopStopped ? " · loop stopped" : "" }}`,
+    );
+  };
+
+  const stop = async () => {
+    if (selectedGroup === null || thread === null) return;
+    setBusy("stop");
+    setError(null);
+    setNotice(null);
+    const result = await props.onStop({ groupId: selectedGroup.id, threadId: thread.id });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      gt`Stopped ${{ cancelled: result.value.cancelledTurns }} of turn ${{ generation: result.value.turnGeneration }}.`,
+    );
+  };
+
   return (
     <BotCard
-      title={gt`Coordinator & groups`}
-      subtitle={gt`Which machine owns this bot, and its group rooms`}
+      title={gt`Group rooms`}
+      subtitle={gt`Multi-bot rooms where the owner talks to several bots at once`}
     >
+      {props.groups.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">{gt`No group rooms yet.`}</Text>
+      ) : (
+        <View className="flex-row flex-wrap gap-2">
+          {props.groups.map((group) => (
+            <Chip
+              key={group.id}
+              size="small"
+              label={group.name}
+              selected={group.id === selectedGroup?.id}
+              disabled={busy !== null}
+              onPress={() => {
+                props.onSelectGroup(group.id);
+                setSelectedThreadId(null);
+                setMessage("");
+                setError(null);
+                setNotice(null);
+              }}
+            />
+          ))}
+        </View>
+      )}
+      {selectedGroup === null ? null : (
+        <View className="gap-2 rounded-xl border border-border-subtle p-3">
+          <Text numberOfLines={1} className="font-t3-medium text-foreground">
+            {selectedGroup.name}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Replies: ${{ mode: selectedGroup.replyMode.kind }}`}
+          </Text>
+          {threads.length === 0 ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt`No thread yet. Create one to start talking to this room.`}
+            </Text>
+          ) : (
+            <View className="flex-row flex-wrap gap-2">
+              {threads.map((candidate) => (
+                <Chip
+                  key={candidate.id}
+                  size="small"
+                  label={candidate.title}
+                  selected={candidate.id === thread?.id}
+                  disabled={busy !== null}
+                  onPress={() => {
+                    setSelectedThreadId(candidate.id);
+                    setMessage("");
+                    setError(null);
+                    setNotice(null);
+                  }}
+                />
+              ))}
+            </View>
+          )}
+          <AppTextInput
+            accessibilityLabel={gt`New group thread title`}
+            placeholder={gt`New thread title`}
+            value={threadTitle}
+            onChangeText={setThreadTitle}
+          />
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              label={gt`Create thread`}
+              icon="plus"
+              size="compact"
+              tone="secondary"
+              loading={busy === "thread"}
+              disabled={busy !== null}
+              onPress={() => void createThread()}
+            />
+            <Button
+              label={gt`Stop run`}
+              size="compact"
+              tone="danger"
+              loading={busy === "stop"}
+              disabled={busy !== null || thread === null}
+              onPress={() => void stop()}
+            />
+          </View>
+          <AppTextInput
+            accessibilityLabel={gt`Group message`}
+            placeholder={gt`@handle asks one bot; no mention asks every member`}
+            multiline
+            value={message}
+            onChangeText={setMessage}
+          />
+          <Button
+            label={gt`Send as owner`}
+            size="compact"
+            loading={busy === "send"}
+            disabled={busy !== null || thread === null || message.trim().length === 0}
+            onPress={() => void send()}
+          />
+          <Text className="text-xs text-foreground-muted">
+            {gt`Group messages always come from you; a client never sends as a bot.`}
+          </Text>
+        </View>
+      )}
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {gt`New group room`}
+        </Text>
+        <AppTextInput
+          accessibilityLabel={gt`Group room name`}
+          placeholder={gt`Room name`}
+          value={name}
+          onChangeText={setName}
+        />
+        <AppTextInput
+          accessibilityLabel={gt`Group member bot IDs`}
+          placeholder={gt`Member bot IDs, comma separated`}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={members}
+          onChangeText={setMembers}
+        />
+        <Button
+          label={gt`Create group`}
+          icon="plus"
+          size="compact"
+          loading={busy === "group"}
+          disabled={busy !== null}
+          onPress={() => void createGroup()}
+        />
+      </View>
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+      {props.runStop === null ? null : (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Last stop: ${{ cancelled: props.runStop.cancelledTurns }} turns cancelled in generation ${{ generation: props.runStop.turnGeneration }}.`}
+        </Text>
+      )}
+    </BotCard>
+  );
+}
+
+function CoordinatorCard(props: {
+  readonly status: BotCoordinatorStateView | null;
+  readonly gate: BotSwitchGateState;
+  readonly onPreflight: MobileBotHomeReturn["runSwitchPreflight"];
+  readonly onInitiate: MobileBotHomeReturn["initiateSwitch"];
+  readonly onCommit: MobileBotHomeReturn["commitSwitch"];
+}) {
+  const gt = useGT();
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const preflight = props.gate.preflight;
+  const pendingSwitch = props.gate.switch;
+  const canInitiate = botSwitchPreflightSatisfied(props.gate, target);
+
+  const runPreflight = async () => {
+    setBusy("preflight");
+    setError(null);
+    setNotice(null);
+    const result = await props.onPreflight(target);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      result.value.ok
+        ? gt`Preflight passed for ${{ target: result.value.targetMachineId }}.`
+        : gt`Preflight failed for ${{ target: result.value.targetMachineId }}.`,
+    );
+  };
+
+  const initiate = async () => {
+    setBusy("initiate");
+    setError(null);
+    setNotice(null);
+    const result = await props.onInitiate({
+      targetEnvironmentId: target.trim(),
+      expectedEpoch: props.status?.activeEpoch ?? null,
+    });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(gt`Switch ${{ id: result.value.switchId }} is ${{ status: result.value.status }}.`);
+  };
+
+  const commit = async () => {
+    if (pendingSwitch === null) return;
+    setBusy("commit");
+    setError(null);
+    setNotice(null);
+    const result = await props.onCommit(pendingSwitch.switchId);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(
+      gt`Committed ${{ id: result.value.switchId }} · now on ${{ machine: result.value.toMachineId }}.`,
+    );
+  };
+
+  return (
+    <BotCard title={gt`Coordinator`} subtitle={gt`Which machine owns this bot, and how to move it`}>
       {props.status === null ? (
         <Text className="text-sm text-foreground-muted">
-          {gt`No coordinator switch state is recorded for this bot.`}
+          {gt`No coordinator state is recorded for this bot.`}
         </Text>
       ) : (
         <View className="gap-1 rounded-xl bg-subtle p-3">
@@ -1800,22 +2113,275 @@ function CoordinatorCard(props: {
           )}
         </View>
       )}
-      {props.groups.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">{gt`No group rooms yet.`}</Text>
-      ) : (
-        <View className="gap-2">
-          {props.groups.map((group) => (
-            <View key={group.id} className="rounded-xl border border-border-subtle p-3">
-              <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                {group.name}
-              </Text>
-              <Text selectable className="text-xs text-foreground-muted">
-                {gt`Replies: ${{ mode: group.replyMode.kind }}`}
-              </Text>
-            </View>
-          ))}
+      <AppTextInput
+        accessibilityLabel={gt`Target machine`}
+        placeholder={gt`Target machine (environment ID)`}
+        autoCapitalize="none"
+        autoCorrect={false}
+        value={target}
+        onChangeText={(value) => {
+          setTarget(value);
+          setError(null);
+          setNotice(null);
+        }}
+      />
+      <View className="flex-row flex-wrap gap-2">
+        <Button
+          label={gt`Preflight`}
+          size="compact"
+          tone="secondary"
+          loading={busy === "preflight"}
+          disabled={busy !== null || target.trim().length === 0}
+          onPress={() => void runPreflight()}
+        />
+        <Button
+          label={gt`Initiate switch`}
+          size="compact"
+          loading={busy === "initiate"}
+          disabled={busy !== null || !canInitiate}
+          onPress={() => void initiate()}
+        />
+        {pendingSwitch !== null && pendingSwitch.status === "initiated" ? (
+          <Button
+            label={gt`Commit switch`}
+            size="compact"
+            tone="danger"
+            loading={busy === "commit"}
+            disabled={busy !== null}
+            onPress={() => void commit()}
+          />
+        ) : null}
+      </View>
+      {canInitiate ? null : (
+        <Text className="text-xs text-foreground-muted">
+          {gt`Run a passing preflight for this target before initiating the switch.`}
+        </Text>
+      )}
+      {preflight === null ? null : (
+        <View className="gap-1 rounded-xl border border-border-subtle p-3">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {gt`Preflight for ${{ target: preflight.targetEnvironmentId }}`}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {preflight.report.ok
+              ? gt`Passed · ${{ tools: preflight.report.requiredTools.length }} required tools · ${{ checkedAt: formatMoment(preflight.report.checkedAt) ?? preflight.report.checkedAt }}`
+              : gt`Failed · checked ${{ checkedAt: formatMoment(preflight.report.checkedAt) ?? preflight.report.checkedAt }}`}
+          </Text>
+          {preflight.report.ok
+            ? null
+            : botPreflightFailureReasons(preflight.report).map((reason) => (
+                <Text key={reason} selectable className="text-xs text-foreground-muted">
+                  {reason}
+                </Text>
+              ))}
         </View>
       )}
+      {pendingSwitch === null ? null : (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Switch ${{ id: pendingSwitch.switchId }} · ${{ status: pendingSwitch.status }} · ${{ from: pendingSwitch.fromMachineId }} → ${{ to: pendingSwitch.toMachineId }}`}
+        </Text>
+      )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+    </BotCard>
+  );
+}
+
+function BackupAndImportCard(props: {
+  readonly manifest: MobileBotHomeReturn["backupManifest"];
+  readonly verification: MobileBotHomeReturn["backupVerification"];
+  readonly plan: MobileBotHomeReturn["importPlan"];
+  readonly applyResult: MobileBotHomeReturn["importApplyResult"];
+  readonly onCreate: MobileBotHomeReturn["createBackup"];
+  readonly onVerify: MobileBotHomeReturn["verifyBackup"];
+  readonly onPlan: MobileBotHomeReturn["planImport"];
+  readonly onApply: MobileBotHomeReturn["applyImport"];
+}) {
+  const gt = useGT();
+  const [outputDir, setOutputDir] = useState("");
+  const [verifyDir, setVerifyDir] = useState("");
+  const [sourceDir, setSourceDir] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const create = async () => {
+    setBusy("create");
+    setError(null);
+    setNotice(null);
+    const result = await props.onCreate(outputDir);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    const summary = botBackupSummary(result.value);
+    setNotice(
+      gt`Wrote backup ${{ digest: summary.manifestDigest.slice(0, 12) }} · ${{ blobs: summary.blobCount }} blobs · ${{ bytes: summary.totalBytes }} bytes.`,
+    );
+  };
+
+  const verify = async () => {
+    setBusy("verify");
+    setError(null);
+    setNotice(null);
+    const result = await props.onVerify(verifyDir);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    const summary = botBackupVerificationSummary(result.value);
+    setNotice(
+      gt`Verified ${{ digest: summary.manifestDigest.slice(0, 12) }} · ${{ blobs: summary.blobCount }} blobs · schema v${{ schema: summary.schemaVersion }}.`,
+    );
+  };
+
+  const planImport = async () => {
+    setBusy("plan");
+    setError(null);
+    setNotice(null);
+    const result = await props.onPlan({ sourceDir });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(gt`Read the import plan; nothing was written.`);
+  };
+
+  const applyImport = async () => {
+    setBusy("apply");
+    setError(null);
+    setNotice(null);
+    const result = await props.onApply({ sourceDir });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    const summary = botImportApplySummary(result.value);
+    setNotice(
+      gt`Imported ${{ imported: summary.appliedCount }} · updated ${{ updated: summary.updatedCount }} · skipped ${{ skipped: summary.skippedCount }}.`,
+    );
+  };
+
+  return (
+    <BotCard
+      title={gt`Backup & import`}
+      subtitle={gt`Write and verify a backup, then preview an import before applying it`}
+    >
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {gt`Create backup`}
+        </Text>
+        <AppTextInput
+          accessibilityLabel={gt`Backup output directory`}
+          placeholder={gt`Output directory`}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={outputDir}
+          onChangeText={setOutputDir}
+        />
+        <Button
+          label={gt`Create backup`}
+          size="compact"
+          loading={busy === "create"}
+          disabled={busy !== null || outputDir.trim().length === 0}
+          onPress={() => void create()}
+        />
+        {props.manifest === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Manifest ${{ digest: props.manifest.manifestDigest.slice(0, 12) }} · ${{ blobs: props.manifest.blobs.length }} blobs · ${{ bytes: props.manifest.db.bytes }} db bytes`}
+          </Text>
+        )}
+      </View>
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {gt`Verify backup`}
+        </Text>
+        <AppTextInput
+          accessibilityLabel={gt`Backup directory to verify`}
+          placeholder={gt`Backup directory`}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={verifyDir}
+          onChangeText={setVerifyDir}
+        />
+        <Button
+          label={gt`Verify backup`}
+          size="compact"
+          tone="secondary"
+          loading={busy === "verify"}
+          disabled={busy !== null || verifyDir.trim().length === 0}
+          onPress={() => void verify()}
+        />
+        {props.verification === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Verified · ${{ digest: props.verification.manifest.manifestDigest.slice(0, 12) }} · ${{ files: props.verification.manifest.blobs.length + 1 }} files · schema v${{ schema: props.verification.manifest.db.schemaVersion }}`}
+          </Text>
+        )}
+      </View>
+      <View className="gap-2 rounded-xl bg-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {gt`Import plan`}
+        </Text>
+        <AppTextInput
+          accessibilityLabel={gt`Bot directory to import`}
+          placeholder={gt`Source bot directory`}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={sourceDir}
+          onChangeText={setSourceDir}
+        />
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            label={gt`Preview import plan`}
+            size="compact"
+            tone="secondary"
+            loading={busy === "plan"}
+            disabled={busy !== null || sourceDir.trim().length === 0}
+            onPress={() => void planImport()}
+          />
+          {props.plan === null ? null : (
+            <Button
+              label={gt`Apply import`}
+              size="compact"
+              loading={busy === "apply"}
+              disabled={busy !== null}
+              onPress={() => void applyImport()}
+            />
+          )}
+        </View>
+        {props.plan === null ? null : (
+          <View className="gap-1">
+            <Text selectable className="text-xs text-foreground-muted">
+              {gt`${{ items: props.plan.items.length }} items · ${{ schedules: props.plan.items.filter((item) => item.kind === "schedule").length }} schedules · ${{ excluded: props.plan.excluded.length }} skipped · ${{ warnings: props.plan.warnings.length }} warnings`}
+            </Text>
+            {props.plan.items.slice(0, 5).map((item) => (
+              <Text key={item.id} selectable className="text-xs text-foreground-muted">
+                {gt`${{ kind: item.kind }} · ${{ id: item.id }}`}
+              </Text>
+            ))}
+            {props.plan.warnings.map((warning) => (
+              <Text key={warning} selectable className="text-xs text-foreground-muted">
+                {warning}
+              </Text>
+            ))}
+          </View>
+        )}
+        {props.applyResult === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Applied ${{ applied: props.applyResult.applied.length }} · skipped ${{ skipped: props.applyResult.skipped.length }} · ${{ warnings: props.applyResult.warnings.length }} warnings`}
+          </Text>
+        )}
+      </View>
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
     </BotCard>
   );
 }
@@ -1908,6 +2474,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   const botId = params.botId;
   const home = useBotHome(environmentId, botId);
   const [memoryPath, setMemoryPath] = useState<BotMemoryFileName>("SOUL.md");
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const memory = useBotMemory(environmentId, botId, memoryPath);
 
   const refreshAll = () => {
@@ -2007,7 +2574,35 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   onConnect={home.connectConnector}
                   onDisconnect={home.disconnectConnector}
                 />
-                <CoordinatorCard status={home.coordinatorStatus} groups={home.groups} />
+                <CoordinatorCard
+                  status={home.coordinatorStatus}
+                  gate={home.switchGate}
+                  onPreflight={home.runSwitchPreflight}
+                  onInitiate={home.initiateSwitch}
+                  onCommit={home.commitSwitch}
+                />
+                <GroupsCard
+                  groups={home.groups}
+                  threads={home.groupThreads}
+                  route={home.groupRoute}
+                  runStop={home.groupRunStop}
+                  selectedGroupId={selectedGroupId}
+                  onSelectGroup={setSelectedGroupId}
+                  onCreate={home.createGroup}
+                  onNewThread={home.createGroupThread}
+                  onSend={home.sendGroupMessage}
+                  onStop={home.stopGroupRun}
+                />
+                <BackupAndImportCard
+                  manifest={home.backupManifest}
+                  verification={home.backupVerification}
+                  plan={home.importPlan}
+                  applyResult={home.importApplyResult}
+                  onCreate={home.createBackup}
+                  onVerify={home.verifyBackup}
+                  onPlan={home.planImport}
+                  onApply={home.applyImport}
+                />
                 <MaintenanceRestoreCard onRestore={home.restoreBackup} />
               </>
             )}
