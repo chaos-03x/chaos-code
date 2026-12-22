@@ -8,6 +8,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -37,11 +38,14 @@ import {
 } from "./LocalConnectorContracts.ts";
 import {
   normalizeLarkEvent,
+  createHttpLarkTransport,
+  verifyLarkWebhookEnvelope,
   type LarkConnectorTransport,
   type LarkNormalizationOptions,
 } from "./LarkConnectorAdapter.ts";
 import {
   TelegramConnectorAdapter,
+  createHttpTelegramTransport,
   type TelegramConnectorTransport,
   type TelegramNormalizationOptions,
 } from "./TelegramConnectorAdapter.ts";
@@ -89,6 +93,43 @@ export interface ConnectConnectorAccountInput {
   readonly botUsername?: string | undefined;
   readonly botOpenId?: string | undefined;
 }
+
+/** What a dispatcher reports after it tried to turn an inbound event into bot work. */
+export interface ConnectorDispatchOutcome {
+  /** True only when bot work was actually created for the event. */
+  readonly dispatched: boolean;
+  readonly reason?: string | undefined;
+  /** Answer text the connector host sends back to the origin topic, when there is one. */
+  readonly replyText?: string | undefined;
+}
+
+export interface ConnectorBackgroundTickResult {
+  readonly accountsPolled: number;
+  readonly accountsSkipped: number;
+  readonly accountsFailed: number;
+  readonly eventsAccepted: number;
+  readonly eventsDispatched: number;
+}
+
+export interface IngestLarkWebhookInput {
+  readonly accountId: string;
+  readonly payload: unknown;
+  readonly verificationToken?: string | undefined;
+}
+
+export type LarkWebhookIngestResult =
+  | { readonly kind: "challenge"; readonly challenge: string; readonly botWorkCreated: false }
+  | {
+      readonly kind: "event";
+      readonly ingest: ConnectorIngestResult;
+      readonly botWorkCreated: boolean;
+    }
+  | {
+      readonly kind: "rejected";
+      readonly eventKey: string;
+      readonly reason: string;
+      readonly botWorkCreated: false;
+    };
 
 export interface ListConnectorAccountsFilter {
   readonly botId?: string | undefined;
@@ -265,6 +306,21 @@ const asOutboundStatus = (value: string): ConnectorOutboundStatus => {
   throw new Error(`Unknown connector outbound status: ${value}`);
 };
 
+const CONNECTOR_CREDENTIAL_CONFIG_KEYS = ["botToken", "appSecret", "tenantAccessToken"] as const;
+
+/** Account views never carry connector credentials; transports read them from the raw config. */
+const redactConnectorConfig = (
+  config: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> => {
+  let redacted: Record<string, unknown> | undefined;
+  for (const key of CONNECTOR_CREDENTIAL_CONFIG_KEYS) {
+    if (!(key in config)) continue;
+    redacted ??= { ...config };
+    delete redacted[key];
+  }
+  return redacted ?? config;
+};
+
 const rowToAccount = (row: AccountRow): ConnectorAccountRecord => ({
   accountId: row.account_id,
   botId: row.bot_id,
@@ -272,10 +328,21 @@ const rowToAccount = (row: AccountRow): ConnectorAccountRecord => ({
   externalAccountId: row.external_account_id,
   displayName: row.display_name,
   status: asAccountStatus(row.status),
-  config: parseJsonRecord(row.config_json),
+  config: redactConnectorConfig(parseJsonRecord(row.config_json)),
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   revokedAt: row.revoked_at,
+});
+
+/** The account plus its unredacted config, for transports that must reach the platform. */
+interface ConnectorAccountEntry {
+  readonly account: ConnectorAccountRecord;
+  readonly rawConfig: Readonly<Record<string, unknown>>;
+}
+
+const rowToAccountEntry = (row: AccountRow): ConnectorAccountEntry => ({
+  account: rowToAccount(row),
+  rawConfig: parseJsonRecord(row.config_json),
 });
 
 const rowToOutboundIntent = (row: OutboundRow): ConnectorOutboundIntent => ({
@@ -310,6 +377,36 @@ const readOptionalStringArray = (
   const value = config[key];
   if (!Array.isArray(value)) return undefined;
   return value.filter((entry): entry is string => typeof entry === "string");
+};
+
+interface TelegramHttpCredentials {
+  readonly botToken: string;
+  readonly apiBaseUrl?: string | undefined;
+}
+
+const telegramHttpCredentials = (
+  config: Readonly<Record<string, unknown>>,
+): TelegramHttpCredentials | undefined => {
+  const botToken = readOptionalString(config, "botToken");
+  if (botToken === undefined) return undefined;
+  const apiBaseUrl = readOptionalString(config, "apiBaseUrl");
+  return { botToken, ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}) };
+};
+
+interface LarkHttpCredentials {
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly apiBaseUrl?: string | undefined;
+}
+
+const larkHttpCredentials = (
+  config: Readonly<Record<string, unknown>>,
+): LarkHttpCredentials | undefined => {
+  const appId = readOptionalString(config, "appId");
+  const appSecret = readOptionalString(config, "appSecret");
+  if (appId === undefined || appSecret === undefined) return undefined;
+  const apiBaseUrl = readOptionalString(config, "apiBaseUrl");
+  return { appId, appSecret, ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}) };
 };
 
 const telegramNormalizationOptions = (
@@ -360,14 +457,13 @@ const acceptedResult = (
   message: ConnectorExternalMessage,
   route: ConnectorReplyRoute,
   botWorkCreated: boolean,
-): ConnectorIngestResult =>
-  ({
-    disposition: "accepted",
-    eventKey,
-    message,
-    route,
-    botWorkCreated,
-  }) as unknown as ConnectorIngestResult;
+): ConnectorIngestResult => ({
+  disposition: "accepted",
+  eventKey,
+  message,
+  route,
+  botWorkCreated,
+});
 
 const currentNow = Effect.fn("LocalConnectorHostService.now")(function* () {
   return DateTime.formatIso(yield* DateTime.now);
@@ -391,14 +487,23 @@ const runTransaction = <A, E>(
     ),
   );
 
-const loadAccount = (sql: SqlClient.SqlClient, accountId: string) =>
+const loadAccountEntry = (
+  sql: SqlClient.SqlClient,
+  accountId: string,
+): Effect.Effect<ConnectorAccountEntry | undefined, SqlError.SqlError> =>
   sql<AccountRow>`
     SELECT account_id, bot_id, platform, external_account_id, display_name, status,
            config_json, created_at, updated_at, revoked_at
     FROM connector_accounts
     WHERE account_id = ${accountId}
     LIMIT 1
-  `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : rowToAccount(rows[0]))));
+  `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : rowToAccountEntry(rows[0]))));
+
+const loadAccount = (
+  sql: SqlClient.SqlClient,
+  accountId: string,
+): Effect.Effect<ConnectorAccountRecord | undefined, SqlError.SqlError> =>
+  loadAccountEntry(sql, accountId).pipe(Effect.map((entry) => entry?.account));
 
 const loadCursorValue = (
   sql: SqlClient.SqlClient,
@@ -437,6 +542,7 @@ const writeCursorValue = (
 interface SendPreflightDispatch {
   readonly kind: "dispatch";
   readonly account: ConnectorAccountRecord;
+  readonly rawConfig: Readonly<Record<string, unknown>>;
   readonly record: ConnectorOutboundRecord;
   readonly intentId: string;
   readonly finalBody: string;
@@ -495,6 +601,7 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
   function* (
     sql: SqlClient.SqlClient,
     account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
     event: ConnectorInboundEvent,
     pairingCodeMatched: boolean,
     nowIso: string,
@@ -519,14 +626,16 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
       } satisfies ConnectorIngestResult;
     }
 
-    const pairingCode = readOptionalString(account.config, "pairingCode");
-    const ownerExternalId = readOptionalString(account.config, "ownerExternalId");
+    const pairingCode = readOptionalString(rawConfig, "pairingCode");
+    const ownerExternalId = readOptionalString(rawConfig, "ownerExternalId");
     if (pairingCode !== undefined && ownerExternalId === undefined) {
       if (!pairingCodeMatched) {
         return rejectedResult("rejected_unpaired", eventKey, "sender_not_paired");
       }
+      // Pairing rewrites the stored config, so it must spread the unredacted copy or the
+      // account's transport credentials would disappear.
       const nextConfig: Record<string, unknown> = {
-        ...account.config,
+        ...rawConfig,
         ownerExternalId: event.sender.senderId,
       };
       delete nextConfig.pairingCode;
@@ -553,22 +662,6 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
   },
 );
 
-const pickTelegramTransport = (
-  options: LocalConnectorHostOptions,
-  account: ConnectorAccountRecord,
-): TelegramConnectorTransport | undefined =>
-  typeof options.telegramTransport === "function"
-    ? options.telegramTransport(account)
-    : options.telegramTransport;
-
-const pickLarkTransport = (
-  options: LocalConnectorHostOptions,
-  account: ConnectorAccountRecord,
-): LarkConnectorTransport | undefined =>
-  typeof options.larkTransport === "function"
-    ? options.larkTransport(account)
-    : options.larkTransport;
-
 export interface LocalConnectorHostShape {
   readonly connectAccount: (
     input: ConnectConnectorAccountInput,
@@ -588,10 +681,19 @@ export interface LocalConnectorHostShape {
   readonly pollTelegramOnce: (
     accountId: string,
   ) => Effect.Effect<TelegramPollOnceResult, LocalConnectorHostError>;
+  /** Polls every Telegram account with a live transport, isolating failures per account. */
+  readonly runConnectorBackgroundTick: () => Effect.Effect<
+    ConnectorBackgroundTickResult,
+    LocalConnectorHostError
+  >;
   readonly handleLarkEvent: (
     accountId: string,
     rawEnvelope: unknown,
   ) => Effect.Effect<ConnectorIngestResult, LocalConnectorHostError>;
+  /** Verifies and ingests a Lark callback: a URL challenge, or a verified event. */
+  readonly ingestLarkWebhook: (
+    input: IngestLarkWebhookInput,
+  ) => Effect.Effect<LarkWebhookIngestResult, LocalConnectorHostError>;
   readonly sendReply: (
     input: SendConnectorReplyInput,
   ) => Effect.Effect<ConnectorOutboundAttemptResult, LocalConnectorHostError>;
@@ -626,7 +728,7 @@ export interface LocalConnectorHostOptions {
         readonly account: ConnectorAccountRecord;
         readonly message: ConnectorExternalMessage;
         readonly route: ConnectorReplyRoute;
-      }) => Effect.Effect<boolean, LocalConnectorHostError>)
+      }) => Effect.Effect<ConnectorDispatchOutcome, LocalConnectorHostError>)
     | undefined;
   readonly sendTimeoutMs?: number | undefined;
 }
@@ -643,6 +745,63 @@ const makeService = (
   database: BotPersistence.BotDatabase["Service"],
   options: LocalConnectorHostOptions,
 ): LocalConnectorHostShape => {
+  // Lark keeps its tenant token inside the transport, so one transport per account is reused
+  // until its stored credentials change.
+  const larkTransports = new Map<
+    string,
+    { readonly credentials: LarkHttpCredentials; readonly transport: LarkConnectorTransport }
+  >();
+
+  const resolveTelegramTransport = (
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): TelegramConnectorTransport | undefined => {
+    const injected =
+      typeof options.telegramTransport === "function"
+        ? options.telegramTransport(account)
+        : options.telegramTransport;
+    if (injected !== undefined) return injected;
+    const credentials = telegramHttpCredentials(rawConfig);
+    return credentials === undefined ? undefined : createHttpTelegramTransport(credentials);
+  };
+
+  const resolveLarkTransport = (
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): LarkConnectorTransport | undefined => {
+    const injected =
+      typeof options.larkTransport === "function"
+        ? options.larkTransport(account)
+        : options.larkTransport;
+    if (injected !== undefined) return injected;
+    const credentials = larkHttpCredentials(rawConfig);
+    if (credentials === undefined) return undefined;
+    const cached = larkTransports.get(account.accountId);
+    if (
+      cached !== undefined &&
+      cached.credentials.appId === credentials.appId &&
+      cached.credentials.appSecret === credentials.appSecret &&
+      cached.credentials.apiBaseUrl === credentials.apiBaseUrl
+    ) {
+      return cached.transport;
+    }
+    const transport = createHttpLarkTransport(credentials);
+    if (account.accountId.length > 0) {
+      larkTransports.set(account.accountId, { credentials, transport });
+    }
+    return transport;
+  };
+
+  const loadEntry = (accountId: string) =>
+    runTransaction(
+      database,
+      "loadAccountEntry",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* loadAccountEntry(sql, accountId);
+      }),
+    );
+
   const connectAccount: LocalConnectorHostShape["connectAccount"] = Effect.fn(
     "LocalConnectorHostService.connectAccount",
   )(function* (input) {
@@ -676,8 +835,8 @@ const makeService = (
         };
         const hasLiveTransport =
           input.platform === "telegram"
-            ? pickTelegramTransport(options, provisionalAccount) !== undefined
-            : pickLarkTransport(options, provisionalAccount) !== undefined;
+            ? resolveTelegramTransport(provisionalAccount, mergedConfig) !== undefined
+            : resolveLarkTransport(provisionalAccount, mergedConfig) !== undefined;
         const nextStatus: ConnectorAccountStatus = hasLiveTransport ? "paired" : "configured";
 
         const byIdRows =
@@ -822,37 +981,69 @@ const makeService = (
     result: ConnectorIngestResult,
   ) {
     if (result.disposition !== "accepted") return result;
+    const withoutWork = () => acceptedResult(result.eventKey, result.message, result.route, false);
     const dispatcher = options.dispatchInboundEvent;
-    if (dispatcher === undefined) return result;
-    const outcome = yield* Effect.exit(
-      dispatcher({
-        account,
-        message: result.message,
-        route: result.route,
-      }),
+    if (dispatcher === undefined) return withoutWork();
+    const outcome = yield* dispatcher({
+      account,
+      message: result.message,
+      route: result.route,
+    }).pipe(
+      Effect.asSome,
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Connector inbound event dispatch failed", {
+              accountId: account.accountId,
+              eventKey: result.eventKey,
+              cause,
+            }).pipe(Effect.as(Option.none<ConnectorDispatchOutcome>())),
+      ),
     );
-    if (Exit.isFailure(outcome)) {
-      yield* Effect.logWarning("Connector inbound event dispatch failed", {
-        accountId: account.accountId,
-        eventKey: result.eventKey,
-        cause: outcome.cause,
-      });
-      return result;
+    if (Option.isNone(outcome) || !outcome.value.dispatched) return withoutWork();
+    const replyText = outcome.value.replyText?.trim();
+    if (replyText !== undefined && replyText.length > 0) {
+      // The reply route is the inbound event's origin, so a duplicate event can never produce
+      // a second outbound message: sendReply dedupes on the same event-derived intent id.
+      const reply = yield* sendReply({
+        inboundEventId: result.message.eventId,
+        platform: result.route.platform,
+        accountId: result.route.accountId,
+        body: replyText,
+      }).pipe(
+        Effect.asSome,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Connector host could not deliver a bot reply", {
+                accountId: account.accountId,
+                eventKey: result.eventKey,
+                cause,
+              }).pipe(Effect.as(Option.none())),
+        ),
+      );
+      if (Option.isSome(reply) && !reply.value.dispatched) {
+        yield* Effect.logWarning("Connector bot reply was not sent", {
+          accountId: account.accountId,
+          eventKey: result.eventKey,
+          reason: reply.value.reason,
+        });
+      }
     }
-    if (outcome.value !== true) return result;
     return acceptedResult(result.eventKey, result.message, result.route, true);
   });
 
   const pollTelegramOnce: LocalConnectorHostShape["pollTelegramOnce"] = Effect.fn(
     "LocalConnectorHostService.pollTelegramOnce",
   )(function* (accountId: string) {
-    const account = yield* getAccount(accountId);
-    if (account === undefined) {
+    const entry = yield* loadEntry(accountId);
+    if (entry === undefined) {
       return yield* new LocalConnectorHostError({
         operation: "pollTelegramOnce",
         detail: `Account ${accountId} was not found.`,
       });
     }
+    const account = entry.account;
     const cursor = yield* runTransaction(
       database,
       "pollTelegramOnce.cursor",
@@ -871,11 +1062,11 @@ const makeService = (
         nextOffset: cursor === null ? undefined : cursor + 1,
       } satisfies TelegramPollOnceResult;
     }
-    const transport = pickTelegramTransport(options, account);
+    const transport = resolveTelegramTransport(account, entry.rawConfig);
     if (transport === undefined) {
       return yield* new LocalConnectorHostError({
         operation: "pollTelegramOnce",
-        detail: `No Telegram transport injected for account ${accountId}.`,
+        detail: `No Telegram transport is available for account ${accountId}.`,
       });
     }
     const nowIso = yield* currentNow();
@@ -906,8 +1097,8 @@ const makeService = (
         "pollTelegramOnce.ingest",
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          const freshAccount = yield* loadAccount(sql, accountId);
-          if (freshAccount === undefined || freshAccount.status !== "paired") {
+          const fresh = yield* loadAccountEntry(sql, accountId);
+          if (fresh === undefined || fresh.account.status !== "paired") {
             return rejectedResult(
               "rejected_unpaired",
               connectorEventKey(event),
@@ -916,7 +1107,8 @@ const makeService = (
           }
           return yield* ingestEventInTransaction(
             sql,
-            freshAccount,
+            fresh.account,
+            fresh.rawConfig,
             event,
             update.pairingCodeMatched,
             nowIso,
@@ -948,11 +1140,80 @@ const makeService = (
     } satisfies TelegramPollOnceResult;
   });
 
+  const runConnectorBackgroundTick: LocalConnectorHostShape["runConnectorBackgroundTick"] =
+    Effect.fn("LocalConnectorHostService.runConnectorBackgroundTick")(function* () {
+      const accounts = yield* listAccounts({ platform: "telegram" });
+      if (options.dispatchInboundEvent === undefined) {
+        // Polling would advance the cursor and mark events seen with nobody to handle them.
+        return {
+          accountsPolled: 0,
+          accountsSkipped: accounts.length,
+          accountsFailed: 0,
+          eventsAccepted: 0,
+          eventsDispatched: 0,
+        };
+      }
+      let accountsPolled = 0;
+      let accountsSkipped = 0;
+      let accountsFailed = 0;
+      let eventsAccepted = 0;
+      let eventsDispatched = 0;
+      for (const listed of accounts) {
+        const entry = yield* loadEntry(listed.accountId);
+        if (
+          entry === undefined ||
+          (entry.account.status !== "paired" && entry.account.status !== "configured")
+        ) {
+          accountsSkipped += 1;
+          continue;
+        }
+        const transport = resolveTelegramTransport(entry.account, entry.rawConfig);
+        if (transport === undefined) {
+          accountsSkipped += 1;
+          continue;
+        }
+        if (entry.account.status === "configured") {
+          // Credentials can arrive after the account row was written; polling it is honest
+          // only once a transport exists, so the row becomes paired at the same moment.
+          yield* runTransaction(
+            database,
+            "runConnectorBackgroundTick.promote",
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const nowIso = yield* currentNow();
+              yield* sql`
+                UPDATE connector_accounts
+                SET status = 'paired', updated_at = ${nowIso}
+                WHERE account_id = ${entry.account.accountId} AND status = 'configured'
+              `;
+            }),
+          );
+        }
+        accountsPolled += 1;
+        const outcome = yield* pollTelegramOnce(entry.account.accountId).pipe(Effect.exit);
+        if (Exit.isFailure(outcome)) {
+          accountsFailed += 1;
+          yield* Effect.logWarning("Connector host could not poll a Telegram account", {
+            accountId: entry.account.accountId,
+            cause: outcome.cause,
+          });
+          continue;
+        }
+        for (const event of outcome.value.events) {
+          if (event.disposition !== "accepted") continue;
+          eventsAccepted += 1;
+          if (event.botWorkCreated) eventsDispatched += 1;
+        }
+      }
+      return { accountsPolled, accountsSkipped, accountsFailed, eventsAccepted, eventsDispatched };
+    });
+
   const handleLarkEvent: LocalConnectorHostShape["handleLarkEvent"] = Effect.fn(
     "LocalConnectorHostService.handleLarkEvent",
   )(function* (accountId: string, rawEnvelope: unknown) {
-    const account = yield* getAccount(accountId);
-    if (account === undefined || account.status !== "paired") {
+    const entry = yield* loadEntry(accountId);
+    const account = entry?.account;
+    if (entry === undefined || account === undefined || account.status !== "paired") {
       const normalized = normalizeLarkEvent(rawEnvelope, { accountId });
       const eventKey = connectorEventKey({
         platform: "lark",
@@ -962,7 +1223,7 @@ const makeService = (
       return rejectedResult(
         "rejected_unpaired",
         eventKey,
-        account === undefined ? "account_not_paired" : "account_inactive",
+        entry === undefined ? "account_not_paired" : "account_inactive",
       );
     }
     const nowIso = yield* currentNow();
@@ -991,8 +1252,8 @@ const makeService = (
       "handleLarkEvent.ingest",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const freshAccount = yield* loadAccount(sql, accountId);
-        if (freshAccount === undefined || freshAccount.status !== "paired") {
+        const fresh = yield* loadAccountEntry(sql, accountId);
+        if (fresh === undefined || fresh.account.status !== "paired") {
           return rejectedResult(
             "rejected_unpaired",
             connectorEventKey(event),
@@ -1001,7 +1262,8 @@ const makeService = (
         }
         return yield* ingestEventInTransaction(
           sql,
-          freshAccount,
+          fresh.account,
+          fresh.rawConfig,
           event,
           pairingCodeMatched,
           nowIso,
@@ -1009,6 +1271,42 @@ const makeService = (
       }),
     );
     return yield* dispatchAccepted(account, ingested);
+  });
+
+  const ingestLarkWebhook: LocalConnectorHostShape["ingestLarkWebhook"] = Effect.fn(
+    "LocalConnectorHostService.ingestLarkWebhook",
+  )(function* (input: IngestLarkWebhookInput) {
+    const entry = yield* loadEntry(input.accountId);
+    const configuredToken =
+      entry === undefined ? undefined : readOptionalString(entry.rawConfig, "verificationToken");
+    const verification = verifyLarkWebhookEnvelope(input.payload, {
+      verificationToken: input.verificationToken ?? configuredToken,
+    });
+    if (verification.kind === "challenge") {
+      return {
+        kind: "challenge",
+        challenge: verification.challenge,
+        botWorkCreated: false,
+      } satisfies LarkWebhookIngestResult;
+    }
+    if (verification.kind === "event") {
+      const ingest = yield* handleLarkEvent(input.accountId, verification.envelope);
+      return {
+        kind: "event",
+        ingest,
+        botWorkCreated: ingest.botWorkCreated,
+      } satisfies LarkWebhookIngestResult;
+    }
+    return {
+      kind: "rejected",
+      eventKey: connectorEventKey({
+        platform: "lark",
+        accountId: input.accountId,
+        eventId: "unverified",
+      }),
+      reason: verification.reason,
+      botWorkCreated: false,
+    } satisfies LarkWebhookIngestResult;
   });
 
   const sendReply: LocalConnectorHostShape["sendReply"] = Effect.fn(
@@ -1039,13 +1337,14 @@ const makeService = (
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const nowIso = yield* currentNow();
-        const account = yield* loadAccount(sql, input.accountId);
-        if (account === undefined) {
+        const entry = yield* loadAccountEntry(sql, input.accountId);
+        if (entry === undefined) {
           return yield* new LocalConnectorHostError({
             operation: "sendReply",
             detail: `Account ${input.accountId} was not found.`,
           });
         }
+        const account = entry.account;
         if (account.platform !== input.platform) {
           return yield* new LocalConnectorHostError({
             operation: "sendReply",
@@ -1097,6 +1396,7 @@ const makeService = (
             return {
               kind: "dispatch",
               account,
+              rawConfig: entry.rawConfig,
               record: rowToOutboundRecord(row),
               intentId,
               finalBody,
@@ -1157,6 +1457,7 @@ const makeService = (
         return {
           kind: "dispatch",
           account,
+          rawConfig: entry.rawConfig,
           record: rowToOutboundRecord(row),
           intentId,
           finalBody,
@@ -1166,13 +1467,14 @@ const makeService = (
     if (preflight.kind === "blocked") return preflight.result;
 
     const account = preflight.account;
+    const rawConfig = preflight.rawConfig;
     const origin = preflight.record.intent.origin;
     const platform = preflight.record.intent.platform;
     const bodyToSend = preflight.finalBody;
     const dispatch: (() => Promise<unknown>) | undefined =
       platform === "telegram"
         ? (() => {
-            const transport = pickTelegramTransport(options, account);
+            const transport = resolveTelegramTransport(account, rawConfig);
             if (transport === undefined) return undefined;
             return () =>
               transport.sendMessage({
@@ -1185,13 +1487,14 @@ const makeService = (
               });
           })()
         : (() => {
-            const transport = pickLarkTransport(options, account);
+            const transport = resolveLarkTransport(account, rawConfig);
             if (transport === undefined) return undefined;
             return () =>
               transport.sendMessage({
                 accountId: account.accountId,
                 chatId: origin.chatId,
                 messageId: origin.messageId,
+                replyToMessageId: origin.messageId,
                 ...(origin.rootId !== undefined ? { rootId: origin.rootId } : {}),
                 ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
                 ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
@@ -1387,13 +1690,27 @@ const makeService = (
     listAccounts,
     getAccount,
     pollTelegramOnce,
+    runConnectorBackgroundTick,
     handleLarkEvent,
+    ingestLarkWebhook,
     sendReply,
     getOutboundRecord,
     listInboundEvents,
     getCursor,
   });
 };
+
+/**
+ * Builds the service without a layer, so a caller that already holds the bot database can add
+ * a dispatcher of its own (the runtime's background tick does exactly that).
+ */
+export const makeLocalConnectorHost = Effect.fn("LocalConnectorHostService.make")(function* (
+  database: BotPersistence.BotDatabase["Service"],
+  options: LocalConnectorHostOptions = {},
+) {
+  yield* database.transaction(initLocalConnectorHostSchema).pipe(Effect.orDie);
+  return makeService(database, options);
+});
 
 export const layerWithOptions = (
   options: LocalConnectorHostOptions = {},
@@ -1402,8 +1719,7 @@ export const layerWithOptions = (
     LocalConnectorHostService,
     Effect.gen(function* () {
       const database = yield* BotPersistence.BotDatabase;
-      yield* database.transaction(initLocalConnectorHostSchema).pipe(Effect.orDie);
-      return makeService(database, options);
+      return yield* makeLocalConnectorHost(database, options);
     }),
   );
 

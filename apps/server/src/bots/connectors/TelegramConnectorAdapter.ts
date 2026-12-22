@@ -5,6 +5,7 @@
  * adapted to transport-injectable local connector contracts.
  */
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 
 import {
   sanitizeExternalText,
@@ -31,12 +32,179 @@ export interface TelegramOutboundMessage {
 
 export interface TelegramSendMessageResult {
   readonly messageId?: string | undefined;
+  /** Provider-side message id, when the transport reports one. */
+  readonly externalMessageId?: string | undefined;
+  /** Provider-side send time, when the transport reports one. */
+  readonly sentAt?: string | undefined;
 }
 
 export interface TelegramConnectorTransport {
   readonly pollUpdates: (input: TelegramPollUpdatesInput) => Promise<ReadonlyArray<unknown>>;
   readonly sendMessage: (input: TelegramOutboundMessage) => Promise<TelegramSendMessageResult>;
 }
+
+export const DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org";
+
+const DEFAULT_TELEGRAM_TIMEOUT_MS = 30_000;
+const TELEGRAM_ERROR_DETAIL_LIMIT = 200;
+
+export class TelegramTransportError extends Schema.TaggedError<TelegramTransportError>()(
+  "TelegramTransportError",
+  {
+    operation: Schema.Literals(["pollUpdates", "sendMessage"]),
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Telegram ${this.operation} failed: ${this.detail}`;
+  }
+}
+
+const telegramTransportError = (
+  operation: "pollUpdates" | "sendMessage",
+  detail: string,
+): TelegramTransportError => new TelegramTransportError({ operation, detail });
+
+export interface HttpTelegramTransportOptions {
+  readonly botToken: string;
+  readonly apiBaseUrl?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+/** Never let a Bot API URL, which carries the bot token, survive into an error message. */
+const redactTelegramToken = (value: string, botToken: string): string =>
+  botToken.length === 0
+    ? value
+    : value
+        .split(botToken)
+        .join("[redacted]")
+        .split(encodeURIComponent(botToken))
+        .join("[redacted]");
+
+const describeTelegramFailure = (cause: unknown, botToken: string): string => {
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  const detail = sanitizeExternalText(raw).slice(0, TELEGRAM_ERROR_DETAIL_LIMIT);
+  return redactTelegramToken(detail.length === 0 ? "network request failed" : detail, botToken);
+};
+
+const parseJsonResponse = (text: string): unknown => {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+
+const providerDetail = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const detail = sanitizeExternalText(value).slice(0, TELEGRAM_ERROR_DETAIL_LIMIT).trim();
+  return detail.length === 0 ? undefined : detail;
+};
+
+/** Telegram ids arrive as JSON numbers in production and as strings in fixtures. */
+const telegramId = (value: string): number | string =>
+  /^-?\d+$/.test(value) ? Number(value) : value;
+
+/**
+ * Real Telegram Bot API transport. The token lives only in the request URL, so every error is
+ * scrubbed before it can reach a log or an RPC error.
+ */
+export const createHttpTelegramTransport = (
+  options: HttpTelegramTransportOptions,
+): TelegramConnectorTransport => {
+  const botToken = options.botToken;
+  if (botToken.trim().length === 0) {
+    throw telegramTransportError("pollUpdates", "a bot token is required");
+  }
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_TELEGRAM_API_BASE_URL).replace(/\/+$/, "");
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TELEGRAM_TIMEOUT_MS;
+  const call = async (
+    operation: "pollUpdates" | "sendMessage",
+    method: string,
+    body: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${apiBaseUrl}/bot${botToken}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (cause) {
+      throw telegramTransportError(operation, describeTelegramFailure(cause, botToken));
+    }
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (cause) {
+      throw telegramTransportError(operation, describeTelegramFailure(cause, botToken));
+    }
+    const payload = asRecord(parseJsonResponse(text));
+    if (!response.ok) {
+      const detail = providerDetail(payload?.description);
+      throw telegramTransportError(
+        operation,
+        redactTelegramToken(
+          `HTTP ${response.status}${detail === undefined ? "" : `: ${detail}`}`,
+          botToken,
+        ),
+      );
+    }
+    if (payload === undefined || payload.ok !== true) {
+      const detail = providerDetail(payload?.description);
+      throw telegramTransportError(
+        operation,
+        redactTelegramToken(
+          detail === undefined ? "the Bot API rejected the request" : detail,
+          botToken,
+        ),
+      );
+    }
+    return payload.result;
+  };
+
+  return {
+    pollUpdates: async (input) => {
+      const result = await call("pollUpdates", "getUpdates", {
+        offset: input.offset ?? 0,
+        limit: input.limit ?? 100,
+        // Ticks drive polling, so a getUpdates call never holds a long poll open.
+        timeout: 0,
+      });
+      if (!Array.isArray(result)) {
+        throw telegramTransportError("pollUpdates", "the Bot API returned no update list");
+      }
+      return result;
+    },
+    sendMessage: async (input) => {
+      const messageThreadId = input.topicId ?? input.threadId;
+      const result = await call("sendMessage", "sendMessage", {
+        chat_id: input.chatId,
+        text: input.text,
+        ...(messageThreadId !== undefined
+          ? { message_thread_id: telegramId(messageThreadId) }
+          : {}),
+        ...(input.replyToMessageId.length > 0
+          ? { reply_to_message_id: telegramId(input.replyToMessageId) }
+          : {}),
+      });
+      const message = asRecord(result);
+      const messageId = asString(message?.message_id);
+      if (messageId === undefined) {
+        throw telegramTransportError("sendMessage", "the Bot API returned no message id");
+      }
+      const date = asNumber(message?.date);
+      return {
+        messageId,
+        externalMessageId: messageId,
+        sentAt: isoFromEpochSeconds(date),
+      };
+    },
+  };
+};
 
 export interface TelegramNormalizationOptions {
   readonly accountId: string;

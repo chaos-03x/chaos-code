@@ -138,7 +138,8 @@ export const ConnectorIngestResult = Schema.Union([
     eventKey: Schema.String,
     message: ConnectorExternalMessage,
     route: ConnectorReplyRoute,
-    botWorkCreated: Schema.Literal(true),
+    /** True only when a dispatcher actually created bot work for this event. */
+    botWorkCreated: Schema.Boolean,
   }),
   Schema.Struct({
     disposition: Schema.Literal("duplicate"),

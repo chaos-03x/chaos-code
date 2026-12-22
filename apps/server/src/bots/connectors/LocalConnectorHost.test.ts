@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the connector transports are proven against real node:http servers on loopback
+import * as NodeHttp from "node:http";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -8,12 +11,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { ConnectorIngestResult } from "./LocalConnectorContracts.ts";
+import type { ConnectorExternalMessage, ConnectorIngestResult } from "./LocalConnectorContracts.ts";
 import {
-  larkPairingCodeMatches,
+  createHttpLarkTransport,
   LarkConnectorAdapter,
+  larkPairingCodeMatches,
   type LarkConnectorTransport,
   type LarkOutboundMessage,
   type LarkSendMessageResult,
@@ -21,10 +26,13 @@ import {
 import {
   layerWithOptions,
   LocalConnectorHostService,
+  LocalConnectorHostError,
   OWNER_APPROVAL_NOTICE_HEADING,
+  type ConnectorDispatchOutcome,
   type LocalConnectorHostOptions,
 } from "./LocalConnectorHostService.ts";
 import {
+  createHttpTelegramTransport,
   telegramPairingCodeMatches,
   type TelegramConnectorTransport,
   type TelegramOutboundMessage,
@@ -35,8 +43,8 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 
 const withTempDir = <A, E>(
-  use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
-): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
+): Effect.Effect<A, E | PlatformError.PlatformError, Scope.Scope> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-local-connectors-" });
@@ -965,6 +973,623 @@ describe("local connector host service", () => {
         );
         assert.strictEqual(result.accepted.botWorkCreated, false);
         assert.strictEqual(result.poll.events[0]?.botWorkCreated, false);
+      }),
+    ),
+  );
+});
+
+interface RecordedHttpRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly body: unknown;
+}
+
+interface MockHttpReply {
+  readonly status?: number;
+  readonly body?: unknown;
+  /** Leaves the request unanswered so only the transport's own timeout ends it. */
+  readonly hang?: boolean;
+}
+
+interface MockHttpServer {
+  readonly baseUrl: string;
+  readonly requests: ReadonlyArray<RecordedHttpRequest>;
+  readonly close: () => Promise<void>;
+}
+
+const parseRequestBody = (raw: string): unknown => {
+  if (raw.length === 0) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+};
+
+const startMockHttpServer = (handler: (request: RecordedHttpRequest) => MockHttpReply) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<MockHttpServer>((resolve) => {
+          const requests: Array<RecordedHttpRequest> = [];
+          const server = NodeHttp.createServer((request, response) => {
+            let raw = "";
+            request.on("data", (chunk) => {
+              raw += chunk;
+            });
+            request.on("end", () => {
+              const recorded: RecordedHttpRequest = {
+                method: request.method ?? "GET",
+                path: request.url ?? "/",
+                body: parseRequestBody(raw),
+              };
+              requests.push(recorded);
+              const reply = handler(recorded);
+              if (reply.hang === true) return;
+              response.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+              response.end(JSON.stringify(reply.body ?? {}));
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            resolve({
+              baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+              requests,
+              close: () =>
+                new Promise<void>((done) => {
+                  server.closeAllConnections();
+                  server.close(() => done());
+                }),
+            });
+          });
+        }),
+    ),
+    (mock) => Effect.promise(mock.close).pipe(Effect.ignore),
+  );
+
+const telegramApiHandler =
+  (options: {
+    readonly botToken: string;
+    readonly updates: ReadonlyArray<unknown>;
+    readonly pollStatus?: number;
+    readonly sendStatus?: number;
+    readonly hangSend?: boolean;
+  }) =>
+  (request: RecordedHttpRequest): MockHttpReply => {
+    if (request.path === `/bot${options.botToken}/getUpdates`) {
+      const status = options.pollStatus ?? 200;
+      return status === 200
+        ? { body: { ok: true, result: options.updates } }
+        : { status, body: { ok: false, description: "mock getUpdates failure" } };
+    }
+    if (request.path === `/bot${options.botToken}/sendMessage`) {
+      if (options.hangSend === true) return { hang: true };
+      const status = options.sendStatus ?? 200;
+      return status === 200
+        ? { body: { ok: true, result: { message_id: 9001, date: 1767225600 } } }
+        : { status, body: { ok: false, description: "mock sendMessage failure" } };
+    }
+    return { status: 404, body: { ok: false, description: "unexpected Telegram path" } };
+  };
+
+const larkApiHandler = (request: RecordedHttpRequest): MockHttpReply => {
+  if (request.path === "/open-apis/auth/v3/tenant_access_token/internal") {
+    return { body: { code: 0, msg: "ok", tenant_access_token: "t-mock-token", expire: 7200 } };
+  }
+  if (request.path.startsWith("/open-apis/im/v1/messages/") && request.path.endsWith("/reply")) {
+    return { body: { code: 0, msg: "ok", data: { message_id: "om_sent_reply" } } };
+  }
+  return { status: 404, body: { code: 404, msg: "unexpected Lark path" } };
+};
+
+const larkEnvelopeWithToken = (envelope: ReturnType<typeof larkGroupEnvelope>, token: string) => ({
+  ...envelope,
+  header: { ...envelope.header, token },
+});
+
+const sendRequestsTo = (mock: MockHttpServer, botToken: string) =>
+  mock.requests.filter((request) => request.path === `/bot${botToken}/sendMessage`);
+
+const prettyErrorOf = (exit: Exit.Exit<unknown, unknown>): string =>
+  Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "";
+
+describe("local connector HTTP transports", () => {
+  it.effect("keeps an account configured when its config carries no credentials", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-http-configured");
+            const service = yield* LocalConnectorHostService;
+            const account = yield* service.connectAccount({
+              accountId: "tg-configured-http",
+              botId: "bot-http-configured",
+              platform: "telegram",
+              externalAccountId: "tg-configured-http",
+              config: { apiBaseUrl: "http://127.0.0.1:9" },
+            });
+            const tick = yield* service.runConnectorBackgroundTick();
+            const after = yield* service.getAccount("tg-configured-http");
+            return { account, tick, after };
+          }),
+        );
+        assert.strictEqual(result.account.status, "configured");
+        assert.strictEqual(result.after?.status, "configured");
+        assert.strictEqual(result.tick.accountsPolled, 0);
+        assert.strictEqual(result.tick.accountsSkipped, 1);
+      }),
+    ),
+  );
+
+  it.effect("polls Telegram over HTTP, dispatches and replies to the exact origin topic", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botToken = "tg-http-token-0001";
+        const server = yield* startMockHttpServer(
+          telegramApiHandler({
+            botToken,
+            updates: [telegramDmUpdate, telegramGroupTopicUpdate],
+          }),
+        );
+        const dispatched: Array<ConnectorExternalMessage> = [];
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            dispatchInboundEvent: ({ message }) =>
+              Effect.sync(() => {
+                dispatched.push(message);
+                return { dispatched: true as const, replyText: `answer-${message.eventId}` };
+              }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-http");
+            const service = yield* LocalConnectorHostService;
+            const account = yield* service.connectAccount({
+              accountId: "tg-http-account",
+              botId: "bot-tg-http",
+              platform: "telegram",
+              externalAccountId: "tg-bot-http",
+              ownerExternalId: "777",
+              botUsername: "fixture_bot",
+              config: { botToken, apiBaseUrl: server.baseUrl },
+            });
+            const poll = yield* service.pollTelegramOnce("tg-http-account");
+            return { account, poll };
+          }),
+        );
+
+        assert.strictEqual(result.account.status, "paired");
+        assert.isTrue(result.poll.attempted);
+        assert.strictEqual(result.poll.events.length, 2);
+        for (const event of result.poll.events) {
+          assert.strictEqual(event.disposition, "accepted");
+          assert.strictEqual(event.botWorkCreated, true);
+        }
+        assert.strictEqual(dispatched.length, 2);
+        assert.strictEqual(dispatched[0]?.origin.chatId, "500");
+        assert.strictEqual(dispatched[1]?.origin.topicId, "77");
+
+        const getUpdates = server.requests[0];
+        assert.strictEqual(getUpdates?.path, `/bot${botToken}/getUpdates`);
+        assert.deepStrictEqual(getUpdates?.body, { offset: 0, limit: 100, timeout: 0 });
+
+        const sends = sendRequestsTo(server, botToken);
+        assert.strictEqual(sends.length, 2);
+        const dmBody = sends[0]?.body as Record<string, unknown>;
+        assert.strictEqual(dmBody.chat_id, "500");
+        assert.isUndefined(dmBody.message_thread_id);
+        assert.strictEqual(dmBody.reply_to_message_id, 101);
+        assert.strictEqual(dmBody.text, "answer-1001");
+        const topicBody = sends[1]?.body as Record<string, unknown>;
+        assert.strictEqual(topicBody.chat_id, "-100123");
+        assert.strictEqual(topicBody.message_thread_id, 77);
+        assert.strictEqual(topicBody.reply_to_message_id, 102);
+        assert.strictEqual(topicBody.text, "answer-1002");
+      }),
+    ),
+  );
+
+  it.effect("reports botWorkCreated false when the dispatcher declines or fails", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botToken = "tg-http-token-0002";
+        const declined = {
+          ...telegramDmUpdate,
+          update_id: 1101,
+          message: { ...telegramDmUpdate.message, message_id: 201, text: "declined" },
+        };
+        const failing = {
+          ...telegramDmUpdate,
+          update_id: 1102,
+          message: { ...telegramDmUpdate.message, message_id: 202, text: "failing" },
+        };
+        const accepted = {
+          ...telegramDmUpdate,
+          update_id: 1103,
+          message: { ...telegramDmUpdate.message, message_id: 203, text: "accepted" },
+        };
+        const server = yield* startMockHttpServer(
+          telegramApiHandler({ botToken, updates: [declined, failing, accepted] }),
+        );
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            dispatchInboundEvent: ({
+              message,
+            }): Effect.Effect<ConnectorDispatchOutcome, LocalConnectorHostError> => {
+              if (message.eventId === "1101") {
+                return Effect.succeed({ dispatched: false, reason: "bot_paused" });
+              }
+              if (message.eventId === "1102") {
+                return Effect.fail(
+                  new LocalConnectorHostError({
+                    operation: "testdispatch",
+                    detail: "planner crashed",
+                  }),
+                );
+              }
+              return Effect.succeed({ dispatched: true, replyText: "accepted reply" });
+            },
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-honest");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-honest-account",
+              botId: "bot-tg-honest",
+              platform: "telegram",
+              externalAccountId: "tg-bot-honest",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: server.baseUrl },
+            });
+            return yield* service.pollTelegramOnce("tg-honest-account");
+          }),
+        );
+
+        assert.deepStrictEqual(
+          result.events.map((event) => event.botWorkCreated),
+          [false, false, true],
+        );
+        assert.strictEqual(sendRequestsTo(server, botToken).length, 1);
+      }),
+    ),
+  );
+
+  it.effect("deduplicates a redelivered Telegram update without extra dispatch or send", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botToken = "tg-http-token-0003";
+        const server = yield* startMockHttpServer(
+          telegramApiHandler({ botToken, updates: [telegramDmUpdate] }),
+        );
+        const dispatches: Array<string> = [];
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            dispatchInboundEvent: ({ message }) =>
+              Effect.sync(() => {
+                dispatches.push(message.eventId);
+                return { dispatched: true as const, replyText: "only once" };
+              }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-dedupe");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-dedupe-account",
+              botId: "bot-tg-dedupe",
+              platform: "telegram",
+              externalAccountId: "tg-bot-dedupe",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: server.baseUrl },
+            });
+            const first = yield* service.pollTelegramOnce("tg-dedupe-account");
+            const second = yield* service.pollTelegramOnce("tg-dedupe-account");
+            return { first, second };
+          }),
+        );
+
+        assert.strictEqual(result.first.events[0]?.botWorkCreated, true);
+        assert.strictEqual(result.second.events[0]?.disposition, "duplicate");
+        assert.strictEqual(result.second.events[0]?.botWorkCreated, false);
+        assert.deepStrictEqual(dispatches, ["1001"]);
+        assert.strictEqual(sendRequestsTo(server, botToken).length, 1);
+      }),
+    ),
+  );
+
+  it.effect("background tick polls each Telegram account and isolates a failing one", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const goodToken = "tg-http-good-token";
+        const server = yield* startMockHttpServer((request) => {
+          if (request.path === `/bot${goodToken}/getUpdates`) {
+            return { body: { ok: true, result: [telegramDmUpdate] } };
+          }
+          if (request.path === "/botbroken-token/getUpdates") {
+            return { status: 500, body: { ok: false, description: "mock outage" } };
+          }
+          return { status: 404, body: { ok: false, description: "unexpected" } };
+        });
+        const dispatches: Array<string> = [];
+        const tick = yield* withHostStore(
+          stateDir,
+          {
+            dispatchInboundEvent: ({ message }) =>
+              Effect.sync(() => {
+                dispatches.push(message.eventId);
+                return { dispatched: true as const };
+              }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-tick");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-tick-good",
+              botId: "bot-tg-tick",
+              platform: "telegram",
+              externalAccountId: "tg-tick-good",
+              ownerExternalId: "777",
+              config: { botToken: goodToken, apiBaseUrl: server.baseUrl },
+            });
+            yield* service.connectAccount({
+              accountId: "tg-tick-broken",
+              botId: "bot-tg-tick",
+              platform: "telegram",
+              externalAccountId: "tg-tick-broken",
+              ownerExternalId: "777",
+              config: { botToken: "broken-token", apiBaseUrl: server.baseUrl },
+            });
+            return yield* service.runConnectorBackgroundTick();
+          }),
+        );
+
+        assert.strictEqual(tick.accountsPolled, 2);
+        assert.strictEqual(tick.accountsFailed, 1);
+        assert.strictEqual(tick.eventsAccepted, 1);
+        assert.strictEqual(tick.eventsDispatched, 1);
+        assert.deepStrictEqual(dispatches, ["1001"]);
+      }),
+    ),
+  );
+
+  it.effect("acquires a Lark tenant token, dispatches webhooks and replies in the thread", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const server = yield* startMockHttpServer(larkApiHandler);
+        const dispatches: Array<string> = [];
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            dispatchInboundEvent: ({ message }) =>
+              Effect.sync(() => {
+                dispatches.push(message.eventId);
+                return { dispatched: true as const, replyText: `lark answer ${message.eventId}` };
+              }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-http");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "lark-http-account",
+              botId: "bot-lark-http",
+              platform: "lark",
+              externalAccountId: "cli_lark_http",
+              ownerExternalId: "ou_owner",
+              botOpenId: "ou_bot",
+              config: {
+                appId: "cli_app_http",
+                appSecret: "lark-secret-http",
+                apiBaseUrl: server.baseUrl,
+              },
+            });
+            const firstEnvelope = larkGroupEnvelope("lark-http-event-1", "om_http_1");
+            const verified = yield* service.ingestLarkWebhook({
+              accountId: "lark-http-account",
+              payload: larkEnvelopeWithToken(firstEnvelope, "verify-token-1"),
+              verificationToken: "verify-token-1",
+            });
+            const second = yield* service.ingestLarkWebhook({
+              accountId: "lark-http-account",
+              payload: larkGroupEnvelope("lark-http-event-2", "om_http_2"),
+            });
+            const duplicate = yield* service.ingestLarkWebhook({
+              accountId: "lark-http-account",
+              payload: larkEnvelopeWithToken(firstEnvelope, "verify-token-1"),
+              verificationToken: "verify-token-1",
+            });
+            const challenge = yield* service.ingestLarkWebhook({
+              accountId: "lark-http-account",
+              payload: { type: "url_verification", challenge: "challenge-123", token: "vt-9" },
+              verificationToken: "vt-9",
+            });
+            const rejected = yield* service.ingestLarkWebhook({
+              accountId: "lark-http-account",
+              payload: { type: "url_verification", challenge: "challenge-456", token: "wrong" },
+              verificationToken: "vt-9",
+            });
+            return { verified, second, duplicate, challenge, rejected };
+          }),
+        );
+
+        assert.strictEqual(result.verified.kind, "event");
+        if (result.verified.kind !== "event") throw new Error("expected an event ingest");
+        assert.strictEqual(result.verified.ingest.disposition, "accepted");
+        assert.strictEqual(result.verified.botWorkCreated, true);
+        assert.strictEqual(result.second.kind, "event");
+        assert.strictEqual(result.duplicate.kind, "event");
+        if (result.duplicate.kind !== "event") throw new Error("expected an event ingest");
+        assert.strictEqual(result.duplicate.ingest.disposition, "duplicate");
+        assert.strictEqual(result.duplicate.botWorkCreated, false);
+        assert.deepStrictEqual(dispatches, ["lark-http-event-1", "lark-http-event-2"]);
+        assert.deepStrictEqual(result.challenge, {
+          kind: "challenge",
+          challenge: "challenge-123",
+          botWorkCreated: false,
+        });
+        assert.strictEqual(result.rejected.kind, "rejected");
+        if (result.rejected.kind !== "rejected") throw new Error("expected a rejection");
+        assert.strictEqual(result.rejected.reason, "verification_token_mismatch");
+
+        const tokenRequests = server.requests.filter(
+          (request) => request.path === "/open-apis/auth/v3/tenant_access_token/internal",
+        );
+        assert.strictEqual(tokenRequests.length, 1);
+        const replies = server.requests.filter(
+          (request) => request.path.endsWith("/reply") && request.path.includes("/im/v1/messages/"),
+        );
+        assert.deepStrictEqual(
+          replies.map((request) => request.path),
+          [
+            "/open-apis/im/v1/messages/om_http_1/reply",
+            "/open-apis/im/v1/messages/om_http_2/reply",
+          ],
+        );
+        const firstReply = replies[0]?.body as Record<string, unknown>;
+        assert.strictEqual(firstReply.msg_type, "text");
+        assert.strictEqual(firstReply.reply_in_thread, true);
+        assert.deepStrictEqual(JSON.parse(String(firstReply.content)), {
+          text: "lark answer lark-http-event-1",
+        });
+      }),
+    ),
+  );
+
+  it.live("freezes an unanswered outbound send and never repeats it", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botToken = "tg-http-hang-token";
+        const server = yield* startMockHttpServer(
+          telegramApiHandler({ botToken, updates: [telegramDmUpdate], hangSend: true }),
+        );
+        const result = yield* withHostStore(
+          stateDir,
+          { sendTimeoutMs: 25 },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-hang");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-hang-account",
+              botId: "bot-tg-hang",
+              platform: "telegram",
+              externalAccountId: "tg-bot-hang",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: server.baseUrl },
+            });
+            const poll = yield* service.pollTelegramOnce("tg-hang-account");
+            requireAccepted(poll.events[0]!);
+            const first = yield* service.sendReply({
+              inboundEventId: "1001",
+              platform: "telegram",
+              accountId: "tg-hang-account",
+              body: "reply with no answer",
+            });
+            const retry = yield* service.sendReply({
+              inboundEventId: "1001",
+              platform: "telegram",
+              accountId: "tg-hang-account",
+              body: "reply with no answer",
+            });
+            const record = yield* service.getOutboundRecord("reply:telegram:tg-hang-account:1001");
+            return { first, retry, record };
+          }),
+        );
+
+        assert.strictEqual(result.first.intent.status, "frozen_unknown");
+        assert.strictEqual(result.first.reason, "frozen_unknown");
+        assert.strictEqual(result.retry.reason, "frozen_unknown");
+        assert.strictEqual(result.record?.intent.status, "frozen_unknown");
+        assert.strictEqual(result.record?.attemptCount, 1);
+        assert.strictEqual(sendRequestsTo(server, botToken).length, 1);
+      }),
+    ),
+  );
+
+  it.effect("keeps connector credentials out of account views and failures", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const botToken = "tg-secret-never-logged";
+        const appSecret = "lark-secret-never-logged";
+        const server = yield* startMockHttpServer(
+          telegramApiHandler({
+            botToken,
+            updates: [],
+            pollStatus: 500,
+          }),
+        );
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-secret-a");
+            yield* seedBot("bot-secret-b");
+            const service = yield* LocalConnectorHostService;
+            const account = yield* service.connectAccount({
+              accountId: "tg-secret-account",
+              botId: "bot-secret-a",
+              platform: "telegram",
+              externalAccountId: "tg-secret-account",
+              ownerExternalId: "777",
+              config: { botToken, appSecret, apiBaseUrl: server.baseUrl },
+            });
+            const listed = yield* service.listAccounts({ botId: "bot-secret-a" });
+            const fetched = yield* service.getAccount("tg-secret-account");
+            const conflict = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "tg-secret-account",
+                botId: "bot-secret-b",
+                platform: "telegram",
+                externalAccountId: "tg-secret-other",
+                config: { botToken },
+              }),
+            );
+            const pollFailure = yield* Effect.exit(service.pollTelegramOnce("tg-secret-account"));
+            return { account, listed, fetched, conflict, pollFailure };
+          }),
+        );
+
+        assert.isUndefined(result.account.config.botToken);
+        assert.isUndefined(result.account.config.appSecret);
+        assert.isUndefined(result.fetched?.config.botToken);
+        assert.isUndefined(result.fetched?.config.appSecret);
+        assert.isUndefined(result.listed[0]?.config.botToken);
+        const conflictText = prettyErrorOf(result.conflict);
+        assert.include(conflictText.toLowerCase(), "conflict");
+        assert.notInclude(conflictText, botToken);
+        const pollText = prettyErrorOf(result.pollFailure);
+        assert.include(pollText, "Telegram");
+        assert.notInclude(pollText, botToken);
+
+        const leakyFetch = (async () => {
+          throw new Error(`cannot reach https://api.telegram.org/bot${botToken}/getUpdates`);
+        }) as unknown as typeof fetch;
+        const leakyTelegram = createHttpTelegramTransport({
+          botToken,
+          fetchImpl: leakyFetch,
+        });
+        const telegramExit = yield* Effect.exit(
+          Effect.promise(() => leakyTelegram.pollUpdates({ accountId: "tg-secret-account" })),
+        );
+        assert.notInclude(prettyErrorOf(telegramExit), botToken);
+
+        const leakyLark = createHttpLarkTransport({
+          appId: "cli_app_secret",
+          appSecret,
+          fetchImpl: leakyFetch,
+        });
+        const larkExit = yield* Effect.exit(
+          Effect.promise(() =>
+            leakyLark.sendMessage({
+              accountId: "lark-secret-account",
+              chatId: "oc_secret",
+              messageId: "om_secret",
+              text: "hello",
+            }),
+          ),
+        );
+        assert.notInclude(prettyErrorOf(larkExit), appSecret);
+        assert.include(prettyErrorOf(larkExit), "Lark");
       }),
     ),
   );

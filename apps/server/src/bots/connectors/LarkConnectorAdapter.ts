@@ -5,6 +5,7 @@
  * adapted to transport-injectable local connector contracts.
  */
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 
 import {
   sanitizeExternalText,
@@ -18,6 +19,8 @@ export interface LarkOutboundMessage {
   readonly accountId: string;
   readonly chatId: string;
   readonly messageId: string;
+  /** Message that a reply must stay attached to; falls back to `messageId`. */
+  readonly replyToMessageId?: string | undefined;
   readonly rootId?: string | undefined;
   readonly threadId?: string | undefined;
   readonly topicId?: string | undefined;
@@ -27,6 +30,10 @@ export interface LarkOutboundMessage {
 
 export interface LarkSendMessageResult {
   readonly messageId?: string | undefined;
+  /** Provider-side message id, when the transport reports one. */
+  readonly externalMessageId?: string | undefined;
+  /** Provider-side send time, when the transport reports one. */
+  readonly sentAt?: string | undefined;
 }
 
 export interface LarkConnectorTransport {
@@ -34,6 +41,249 @@ export interface LarkConnectorTransport {
   /** Registers the inbound event callback and returns an unsubscribe function. */
   readonly onEvent: (handler: (rawEnvelope: unknown) => void | Promise<void>) => () => void;
 }
+
+export const DEFAULT_LARK_API_BASE_URL = "https://open.feishu.cn";
+
+const DEFAULT_LARK_TIMEOUT_MS = 30_000;
+const LARK_ERROR_DETAIL_LIMIT = 200;
+const LARK_TOKEN_REFRESH_MARGIN_MS = 60_000;
+const DEFAULT_LARK_TOKEN_TTL_SECONDS = 7_200;
+
+export class LarkTransportError extends Schema.TaggedError<LarkTransportError>()(
+  "LarkTransportError",
+  {
+    operation: Schema.Literals(["tenantAccessToken", "sendMessage"]),
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Lark ${this.operation} failed: ${this.detail}`;
+  }
+}
+
+const larkTransportError = (
+  operation: "tenantAccessToken" | "sendMessage",
+  detail: string,
+): LarkTransportError => new LarkTransportError({ operation, detail });
+
+export interface HttpLarkTransportOptions {
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly apiBaseUrl?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export type LarkWebhookVerification =
+  | { readonly kind: "challenge"; readonly challenge: string }
+  | { readonly kind: "event"; readonly envelope: unknown }
+  | {
+      readonly kind: "rejected";
+      readonly reason: "verification_token_mismatch" | "unsupported_payload";
+    };
+
+/**
+ * Verifies a Lark callback before anything else reads it. A challenge must answer with the
+ * challenge string; a v2 event envelope carries its verification token in `header.token`.
+ */
+export const verifyLarkWebhookEnvelope = (
+  payload: unknown,
+  options: { readonly verificationToken?: string | undefined } = {},
+): LarkWebhookVerification => {
+  const root = asRecord(payload);
+  if (root === undefined) return { kind: "rejected", reason: "unsupported_payload" };
+  const header = asRecord(root.header);
+  const expectedToken = options.verificationToken;
+  if (expectedToken !== undefined && expectedToken.length > 0) {
+    const actualToken = asString(root.token) ?? asString(header?.token);
+    if (actualToken !== expectedToken)
+      return { kind: "rejected", reason: "verification_token_mismatch" };
+  }
+  const event = asRecord(root.event);
+  const challenge = asString(root.challenge);
+  const isUrlVerification = asString(root.type) === "url_verification";
+  if (
+    challenge !== undefined &&
+    (isUrlVerification || (event === undefined && header === undefined))
+  ) {
+    return { kind: "challenge", challenge };
+  }
+  if (asString(header?.event_id) !== undefined || asString(event?.event_id) !== undefined) {
+    return { kind: "event", envelope: payload };
+  }
+  return { kind: "rejected", reason: "unsupported_payload" };
+};
+
+const redactLarkSecrets = (value: string, secrets: ReadonlyArray<string>): string =>
+  secrets.reduce(
+    (text, secret) =>
+      secret.length === 0
+        ? text
+        : text
+            .split(secret)
+            .join("[redacted]")
+            .split(encodeURIComponent(secret))
+            .join("[redacted]"),
+    value,
+  );
+
+const describeLarkFailure = (cause: unknown, secrets: ReadonlyArray<string>): string => {
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  const detail = sanitizeExternalText(raw).slice(0, LARK_ERROR_DETAIL_LIMIT);
+  return redactLarkSecrets(detail.length === 0 ? "network request failed" : detail, secrets);
+};
+
+const larkProviderDetail = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const detail = sanitizeExternalText(value).slice(0, LARK_ERROR_DETAIL_LIMIT).trim();
+  return detail.length === 0 ? undefined : detail;
+};
+
+/**
+ * Real Feishu / Lark Open API transport. The tenant access token is cached until shortly
+ * before it expires; neither the app secret nor the token is ever put into an error message.
+ */
+export const createHttpLarkTransport = (
+  options: HttpLarkTransportOptions,
+): LarkConnectorTransport => {
+  const appId = options.appId;
+  const appSecret = options.appSecret;
+  if (appId.trim().length === 0 || appSecret.trim().length === 0) {
+    throw larkTransportError("tenantAccessToken", "an app id and app secret are required");
+  }
+  const secrets = [appSecret];
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_LARK_API_BASE_URL).replace(/\/+$/, "");
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LARK_TIMEOUT_MS;
+  let cachedToken:
+    | { readonly token: string; readonly issuedAtMs: number; readonly ttlMs: number }
+    | undefined;
+
+  const call = async (
+    operation: "tenantAccessToken" | "sendMessage",
+    path: string,
+    body: Readonly<Record<string, unknown>>,
+    token?: string,
+  ): Promise<RawRecord> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${apiBaseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (cause) {
+      throw larkTransportError(operation, describeLarkFailure(cause, secrets));
+    }
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (cause) {
+      throw larkTransportError(operation, describeLarkFailure(cause, secrets));
+    }
+    const payload = parseJsonRecord(text);
+    if (payload === undefined) {
+      throw larkTransportError(
+        operation,
+        response.ok ? "the Open API returned no JSON body" : `HTTP ${response.status}`,
+      );
+    }
+    const code = typeof payload.code === "number" ? payload.code : asString(payload.code);
+    if (!response.ok || (code !== undefined && String(code) !== "0")) {
+      const detail = larkProviderDetail(payload.msg);
+      throw larkTransportError(
+        operation,
+        redactLarkSecrets(
+          `HTTP ${response.status}${code === undefined ? "" : ` code ${String(code)}`}${detail === undefined ? "" : `: ${detail}`}`,
+          secrets,
+        ),
+      );
+    }
+    return payload;
+  };
+
+  const tenantAccessToken = async (): Promise<string> => {
+    // Token expiry tracks elapsed time, so a monotonic clock is enough and immune to clock changes.
+    const nowMs = performance.now();
+    if (
+      cachedToken !== undefined &&
+      nowMs - cachedToken.issuedAtMs < cachedToken.ttlMs - LARK_TOKEN_REFRESH_MARGIN_MS
+    ) {
+      return cachedToken.token;
+    }
+    const payload = await call(
+      "tenantAccessToken",
+      "/open-apis/auth/v3/tenant_access_token/internal",
+      {
+        app_id: appId,
+        app_secret: appSecret,
+      },
+    );
+    const token = asString(payload.tenant_access_token);
+    if (token === undefined || token.length === 0) {
+      throw larkTransportError("tenantAccessToken", "the Open API returned no tenant access token");
+    }
+    const ttlSeconds =
+      typeof payload.expire === "number" && payload.expire > 0
+        ? payload.expire
+        : DEFAULT_LARK_TOKEN_TTL_SECONDS;
+    cachedToken = { token, issuedAtMs: nowMs, ttlMs: ttlSeconds * 1000 };
+    if (!secrets.includes(token)) secrets.push(token);
+    return token;
+  };
+
+  const readSentMessageId = (payload: RawRecord): string => {
+    const messageId = asString(asRecord(payload.data)?.message_id);
+    if (messageId === undefined || messageId.length === 0) {
+      throw larkTransportError("sendMessage", "the Open API returned no message id");
+    }
+    return messageId;
+  };
+
+  return {
+    // HTTP webhook mode receives events through the host service, not a subscription.
+    onEvent: () => () => {},
+    sendMessage: async (input) => {
+      const token = await tenantAccessToken();
+      const content = JSON.stringify({ text: input.text });
+      const replyTarget = input.replyToMessageId ?? input.messageId;
+      if (replyTarget.length > 0) {
+        const payload = await call(
+          "sendMessage",
+          `/open-apis/im/v1/messages/${encodeURIComponent(replyTarget)}/reply`,
+          {
+            msg_type: "text",
+            content,
+            ...(input.threadId !== undefined || input.topicId !== undefined
+              ? { reply_in_thread: true }
+              : {}),
+            ...(input.uuid !== undefined ? { uuid: input.uuid } : {}),
+          },
+          token,
+        );
+        const messageId = readSentMessageId(payload);
+        return { messageId, externalMessageId: messageId };
+      }
+      const payload = await call(
+        "sendMessage",
+        "/open-apis/im/v1/messages?receive_id_type=chat_id",
+        {
+          receive_id: input.chatId,
+          msg_type: "text",
+          content,
+          ...(input.uuid !== undefined ? { uuid: input.uuid } : {}),
+        },
+        token,
+      );
+      const messageId = readSentMessageId(payload);
+      return { messageId, externalMessageId: messageId };
+    },
+  };
+};
 
 export interface LarkNormalizationOptions {
   readonly accountId: string;
