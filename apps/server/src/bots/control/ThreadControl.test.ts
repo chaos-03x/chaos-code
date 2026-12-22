@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -43,13 +44,31 @@ const botDatabaseLayer = (stateDir: string) =>
 const storeLayer = (stateDir: string) =>
   ThreadControlStore.layer.pipe(Layer.provideMerge(botDatabaseLayer(stateDir)));
 
+const seedBotRow = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotPersistence.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql`
+            INSERT OR IGNORE INTO bots (bot_id, name, created_at, updated_at)
+            VALUES (${botId}, ${botId}, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+          `,
+      ),
+    );
+  }).pipe(Effect.orDie);
+
 const withThreadControlStore = <A, E>(
   use: Effect.Effect<A, E, ThreadControlStore.ThreadControlStore>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-thread-control-" });
-    return yield* use.pipe(
+    return yield* Effect.gen(function* () {
+      yield* seedBotRow("bot-1");
+      return yield* use;
+    }).pipe(
       Effect.provide(storeLayer(stateDir)),
       Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
@@ -262,6 +281,7 @@ it.effect(
       const evidence = yield* Effect.gen(function* () {
         const store = yield* ThreadControlStore.ThreadControlStore;
         const db = yield* BotPersistence.BotDatabase;
+        yield* seedBotRow("bot-1");
         const reopened = yield* store.getState(environmentId, threadId);
         expect(reopened.state).toBe("user_taken_over");
         expect(reopened.controlVersion).toBe(2);
@@ -399,6 +419,54 @@ it.effect("starts guard-less internal agent runs on a bot-managed thread", () =>
         ).toBe(true);
       }),
     ),
+  ),
+);
+
+it.effect("handBackToBot requires the pre-takeover owner and an existing bot", () =>
+  withThreadControlStore(
+    Effect.gen(function* () {
+      const store = yield* ThreadControlStore.ThreadControlStore;
+      const threadId = ThreadId.make("thread:handback-owner");
+      yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+      const taken = yield* store.takeOverByUser(environmentId, threadId);
+      expect(taken.state).toBe("user_taken_over");
+      expect(taken.controlVersion).toBe(2);
+
+      const wrongBot = yield* Effect.flip(
+        store.handBackToBot(environmentId, threadId, "bot-2", "binding-1", 2),
+      );
+      expect(wrongBot._tag).toBe("ThreadControlInvalidTransitionError");
+      const wrongBinding = yield* Effect.flip(
+        store.handBackToBot(environmentId, threadId, "bot-1", "binding-2", 2),
+      );
+      expect(wrongBinding._tag).toBe("ThreadControlInvalidTransitionError");
+      const unchanged = yield* store.getState(environmentId, threadId);
+      expect(unchanged.state).toBe("user_taken_over");
+      expect(unchanged.controlVersion).toBe(2);
+
+      const missingThread = ThreadId.make("thread:handback-missing-bot");
+      yield* store.bindToBot(environmentId, missingThread, "bot-missing", "binding-missing", 0);
+      yield* store.takeOverByUser(environmentId, missingThread);
+      const missingBot = yield* Effect.flip(
+        store.handBackToBot(environmentId, missingThread, "bot-missing", "binding-missing", 2),
+      );
+      expect(missingBot._tag).toBe("ThreadControlInvalidTransitionError");
+      const missingState = yield* store.getState(environmentId, missingThread);
+      expect(missingState.state).toBe("user_taken_over");
+      expect(missingState.controlVersion).toBe(2);
+
+      const handedBack = yield* store.handBackToBot(
+        environmentId,
+        threadId,
+        "bot-1",
+        "binding-1",
+        2,
+      );
+      expect(handedBack.state).toBe("bot_managed");
+      expect(handedBack.botId).toBe("bot-1");
+      expect(handedBack.bindingId).toBe("binding-1");
+      expect(handedBack.controlVersion).toBe(3);
+    }),
   ),
 );
 
@@ -702,6 +770,102 @@ it.live("a bot send and a user takeover send never deadlock on the shared thread
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live(
+  "composer message.dispatch takes over a bot-managed thread and quarantines queued bot work",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-thread-control-composer-" });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const store = yield* ThreadControlStore.ThreadControlStore;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const projectId = ProjectId.make("project:thread-control-composer");
+        const threadId = ThreadId.make("thread:control:composer");
+        yield* createThreadWithActiveRun({
+          projectId,
+          threadId,
+          commandPrefix: "composer",
+          title: "Composer takeover",
+        });
+        yield* store.bindToBot(environmentId, threadId, "bot-1", "binding-1", 0);
+        const botMessageId = MessageId.make("composer:bot:msg:1");
+        const botSend = yield* threads
+          .sendToThread({
+            projectId,
+            threadId,
+            commandId: CommandId.make("composer:bot:1"),
+            messageId: botMessageId,
+            text: "Queued bot command",
+            attachments: [],
+            mode: "queue",
+            createdBy: "agent",
+            creationSource: "mcp",
+            botControl: { botId: "bot-1", bindingId: "binding-1", expectedControlVersion: 1 },
+          })
+          .pipe(Effect.timeoutOption("20 seconds"));
+        expect(Option.isSome(botSend)).toBe(true);
+        if (Option.isNone(botSend)) return;
+        expect(botSend.value.delivery).toBe("queued");
+
+        const composer = yield* threads
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("composer:user:1"),
+            threadId,
+            messageId: MessageId.make("composer:user:msg:1"),
+            text: "User types in composer",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.timeoutOption("20 seconds"));
+        // A timeout means the send deadlocked on the shared ThreadCommandExecutor.
+        expect(Option.isSome(composer)).toBe(true);
+        if (Option.isNone(composer)) return;
+
+        const afterTakeover = yield* store.getState(environmentId, threadId);
+        expect(afterTakeover.state).toBe("user_taken_over");
+        expect(afterTakeover.controlVersion).toBe(2);
+        const guards = yield* store.listQueuedCommandGuards(environmentId, threadId);
+        expect(guards.map((row) => row.status)).toEqual(["quarantined"]);
+        const directGuard = yield* ThreadControlStore.makeThreadControlGuard({
+          store,
+          environmentId,
+        });
+        expect(
+          yield* directGuard.canStartQueuedRun({
+            threadId,
+            runId: botSend.value.run.id,
+            messageId: botMessageId,
+            createdBy: "agent",
+          }),
+        ).toBe(false);
+
+        const activeProjection = yield* orchestrator.getThreadProjection(threadId);
+        const activeRun = activeProjection.runs.find((run) => run.status === "running")!;
+        const completedAt = yield* DateTime.now;
+        yield* projections.apply({
+          id: EventId.make("composer:active-completed"),
+          type: "run.updated",
+          threadId,
+          runId: activeRun.id,
+          occurredAt: completedAt,
+          payload: { ...activeRun, status: "completed", completedAt },
+        });
+        yield* orchestrator.resumeQueuedRuns.pipe(Effect.timeoutOption("20 seconds"));
+        yield* orchestrator.resumeQueuedRuns.pipe(Effect.timeoutOption("20 seconds"));
+        const afterResume = yield* orchestrator.getThreadProjection(threadId);
+        const botRun = afterResume.runs.find((run) => run.id === botSend.value.run.id);
+        expect(botRun?.status).toBe("queued");
+        expect(botRun?.queueHeld).toBe(true);
+      }).pipe(Effect.provide(integrationLayer(stateDir)));
+      yield* fs.remove(stateDir, { recursive: true, force: true });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("starts an internal agent-authored queued run on a bot-managed thread", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -858,6 +1022,7 @@ const hookScenario = Effect.fn("ThreadControlTest.hookScenario")(function* () {
   const projectId = ProjectId.make("project:thread-control-int");
   const threadId = ThreadId.make("thread:control:integration");
 
+  yield* seedBotRow("bot-1");
   yield* createThreadWithActiveRun({
     projectId,
     threadId,

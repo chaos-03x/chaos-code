@@ -138,6 +138,7 @@ export interface ThreadControlSendGateInput {
   readonly commandId: CommandId;
   readonly createdBy: OrchestrationV2Actor;
   readonly messageId: MessageId;
+  readonly queued?: boolean | undefined;
   readonly botControl?: ThreadControlBotOrigin | undefined;
 }
 
@@ -506,6 +507,39 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
             state: current.state,
             operation: "handBackToBot",
           });
+        }
+        // Handback only returns a taken-over thread to the bot that owned it; switching bots is
+        // an explicit transfer while bot-managed, not an implicit change on handback.
+        if (
+          current.botId === null ||
+          current.botId !== botId ||
+          current.bindingId === null ||
+          current.bindingId !== bindingId
+        ) {
+          return yield* new ThreadControlInvalidTransitionError({
+            environmentId,
+            threadId,
+            state: current.state,
+            operation: "handBackToBot",
+          });
+        }
+        const botsTables = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master
+          WHERE type = 'table' AND name = 'bots'
+          LIMIT 1
+        `;
+        if (botsTables[0] !== undefined) {
+          const botRows = yield* sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM bots WHERE bot_id = ${botId} LIMIT 1
+          `;
+          if (botRows[0] === undefined) {
+            return yield* new ThreadControlInvalidTransitionError({
+              environmentId,
+              threadId,
+              state: current.state,
+              operation: "handBackToBot",
+            });
+          }
         }
         if (current.controlVersion !== expectedVersion) {
           return yield* new ThreadControlVersionConflictError({

@@ -149,7 +149,7 @@ describe("BotAutomationService", () => {
       withTempDir((stateDir) =>
         withServices(
           stateDir,
-          {},
+          { dispatch: () => Effect.void },
           Effect.gen(function* () {
             const repository = yield* BotRepository.BotRepository;
             const service = yield* BotAutomationService.BotAutomationService;
@@ -259,7 +259,7 @@ describe("BotAutomationService", () => {
       withTempDir((stateDir) =>
         withServices(
           stateDir,
-          {},
+          { dispatch: () => Effect.void },
           Effect.gen(function* () {
             const repository = yield* BotRepository.BotRepository;
             const service = yield* BotAutomationService.BotAutomationService;
@@ -425,6 +425,38 @@ describe("BotAutomationService", () => {
   );
 
   it.effect(
+    "records a failed run instead of a dispatched run when no dispatcher is configured",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "No Dispatch Bot" });
+            yield* createAutomation(service, {
+              automationId: "no-dispatcher",
+              botId: bot.botId,
+              name: "No dispatcher",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Try to run" },
+            });
+            const run = yield* service.runNow("no-dispatcher", { nowMillis: BASE });
+            assert.equal(run.status, "failed");
+            assert.isFalse(run.modelWoken);
+            assert.equal(run.deliveryStatus, "failed");
+            assert.equal(run.errorCode, "dispatcher_missing");
+            assert.equal(
+              run.errorMessage,
+              "No automation dispatcher is configured on this server.",
+            );
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "A05: deleted explicit target fails, system waits fall back to Home Chat, and a left group rejects",
     () =>
       withTempDir((stateDir) =>
@@ -519,7 +551,7 @@ describe("BotAutomationService", () => {
       withTempDir((stateDir) =>
         withServices(
           stateDir,
-          {},
+          { dispatch: () => Effect.void },
           Effect.gen(function* () {
             const repository = yield* BotRepository.BotRepository;
             const service = yield* BotAutomationService.BotAutomationService;
@@ -926,7 +958,7 @@ describe("BotAutomationService", () => {
       withTempDir((stateDir) =>
         withServices(
           stateDir,
-          {},
+          { dispatch: () => Effect.void },
           Effect.gen(function* () {
             const repository = yield* BotRepository.BotRepository;
             const service = yield* BotAutomationService.BotAutomationService;

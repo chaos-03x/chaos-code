@@ -56,6 +56,7 @@ export const BOT_AUTOMATION_RUN_STATUSES = [
   "skipped_sleep",
   "coalesced",
   "dispatch_failed",
+  "failed",
   "cancelled",
   "frozen_unknown",
 ] as const;
@@ -110,10 +111,12 @@ export class BotAutomationConnectorMissingError extends Schema.TaggedError<BotAu
 
 export class BotAutomationDispatchError extends Schema.TaggedError<BotAutomationDispatchError>()(
   "BotAutomationDispatchError",
-  {},
+  {
+    reason: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
-    return "The automation could not be dispatched.";
+    return this.reason ?? "The automation could not be dispatched.";
   }
 }
 
@@ -1141,6 +1144,29 @@ const markRunDispatchFailed = Effect.fn("BotAutomationService.markRunDispatchFai
   return rows[0] === undefined ? null : rowToRun(rows[0]);
 });
 
+const markRunFailed = Effect.fn("BotAutomationService.markRunFailed")(function* (
+  sql: SqlClient.SqlClient,
+  runId: string,
+  errorCode: string,
+  errorMessage: string,
+  nowIso: string,
+) {
+  const rows = yield* sql<RunRow>`
+    UPDATE bot_automation_runs
+    SET
+      status = 'failed',
+      model_woken = 0,
+      delivery_status = 'failed',
+      error_code = ${errorCode},
+      error_message = ${errorMessage},
+      finished_at = ${nowIso},
+      updated_at = ${nowIso}
+    WHERE run_id = ${runId}
+    RETURNING *
+  `;
+  return rows[0] === undefined ? null : rowToRun(rows[0]);
+});
+
 const markRunTerminal = Effect.fn("BotAutomationService.markRunTerminal")(function* (
   sql: SqlClient.SqlClient,
   runId: string,
@@ -1398,7 +1424,8 @@ const toCardRunStatus = (status: BotAutomationRunStatus): AutomationCardRunStatu
     case "skipped_unavailable":
     case "skipped_needs_interactive_auth":
     case "dispatch_failed":
-      return status;
+    case "failed":
+      return "dispatch_failed";
     case "frozen_unknown":
       return "dispatch_failed";
     case "skipped_expired":
@@ -1414,7 +1441,7 @@ const toCardRunStatus = (status: BotAutomationRunStatus): AutomationCardRunStatu
 };
 
 const isCardFailedStatus = (status: BotAutomationRunStatus): boolean =>
-  status === "dispatch_failed" || status === "frozen_unknown";
+  status === "dispatch_failed" || status === "failed" || status === "frozen_unknown";
 
 const isInFlightStatus = (status: BotAutomationRunStatus): boolean =>
   status === "pending" || status === "dispatching" || status === "dispatched";
@@ -1742,25 +1769,61 @@ export const layerWithOptions = (
           }
         }
         const wakeBot = config.wakeBot ?? true;
-        if (wakeBot && options.dispatch !== undefined) {
+        const dispatch = options.dispatch;
+        if (wakeBot && dispatch === undefined) {
+          const failed = yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              markRunFailed(
+                sql,
+                runId,
+                "dispatcher_missing",
+                "No automation dispatcher is configured on this server.",
+                nowIso,
+              ),
+            ),
+          );
+          if (isWaitAutomation(automation)) {
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`UPDATE automations SET enabled = 0, status = 'archived', updated_at = ${nowIso} WHERE automation_id = ${automation.automationId}`,
+              ),
+            );
+            yield* rememberItemEnded(
+              run.itemId,
+              "Wait could not start: no dispatcher is configured.",
+            );
+          }
+          return failed ?? run;
+        }
+        if (wakeBot && dispatch !== undefined) {
           const timeoutMs =
             config.dispatchTimeoutMs ?? options.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
-          const hookAttempt = yield* options
-            .dispatch({
-              automation,
-              run,
-              executionChatId: routed.chatId,
-              deliveryChatId,
-              wakeBot,
-              targetDestination: routed.destination,
-            })
-            .pipe(Effect.exit, Effect.timeoutOption(timeoutMs));
+          const hookAttempt = yield* dispatch({
+            automation,
+            run,
+            executionChatId: routed.chatId,
+            deliveryChatId,
+            wakeBot,
+            targetDestination: routed.destination,
+          }).pipe(Effect.exit, Effect.timeoutOption(timeoutMs));
           const hookOutcome: "ok" | "failed" | "timeout" = Option.isNone(hookAttempt)
             ? "timeout"
             : Exit.isSuccess(hookAttempt.value)
               ? "ok"
               : "failed";
           if (hookOutcome === "timeout" || hookOutcome === "failed") {
+            const failure =
+              Option.isNone(hookAttempt) || Exit.isSuccess(hookAttempt.value)
+                ? undefined
+                : Option.getOrUndefined(Cause.findErrorOption(hookAttempt.value.cause));
+            const failureReason =
+              failure !== undefined &&
+              typeof failure.message === "string" &&
+              failure.message.length > 0
+                ? failure.message
+                : undefined;
             const failed = yield* withSql(
               Effect.flatMap(SqlClient.SqlClient, (sql) =>
                 markRunDispatchFailed(
@@ -1769,7 +1832,7 @@ export const layerWithOptions = (
                   hookOutcome === "timeout" ? "dispatch_timeout" : "dispatch_error",
                   hookOutcome === "timeout"
                     ? "The automation did not start within its time limit."
-                    : "The automation could not start.",
+                    : (failureReason ?? "The automation could not start."),
                   nowIso,
                 ),
               ),

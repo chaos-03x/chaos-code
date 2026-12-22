@@ -25,6 +25,7 @@ import {
   type MailRouteFailureCode,
   type MailRouteResult,
 } from "../domain/mailRouting.ts";
+import { upsertBotSessionBindingWithSql } from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotService from "../runtime/BotService.ts";
@@ -1067,6 +1068,13 @@ const make = Effect.gen(function* () {
               updated_at = ${nowIso}
             WHERE handoff_id = ${handoffId}
           `;
+          // The moved thread now belongs to the bot: a pending binding lets its first turn pin
+          // the provider session its MCP calls present. An already-pinned binding is kept.
+          yield* upsertBotSessionBindingWithSql(sql, {
+            botId,
+            environmentId: input.sourceEnvironmentId,
+            threadId: input.sourceThreadId,
+          });
         }),
       );
 
@@ -1188,6 +1196,13 @@ const make = Effect.gen(function* () {
           bindingId,
           currentControl.controlVersion,
         );
+        // The worker thread acts through the bot's tools: write its pending binding now so its
+        // first MCP call can pin the provider session it actually runs in.
+        yield* upsertBotSessionBindingWithSql(sql, {
+          botId: normalized.botId,
+          environmentId: normalized.workerEnvironmentId,
+          threadId: normalized.workerThreadId,
+        });
 
         const action: BotActionOutbox.BotOutboxActionInput = {
           actionId: outboxActionId,

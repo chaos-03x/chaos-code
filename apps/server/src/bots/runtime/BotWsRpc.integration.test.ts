@@ -1,5 +1,18 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { BotWsRpcGroup, EnvironmentId, ThreadId, WS_METHODS } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  BotWsRpcGroup,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  WS_METHODS,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -9,7 +22,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as RpcTest from "effect/rpc/RpcTest";
+import { RpcGroup } from "effect/rpc";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -27,6 +43,13 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
+import * as Ws from "../../ws.ts";
 import * as BotService from "./BotService.ts";
 
 const environmentId = EnvironmentId.make("environment:bots-ws-test");
@@ -254,6 +277,8 @@ it.effect("tracks items, comments, waits and the bot's needs-you summary", () =>
 it.effect("binds, takes over and hands a thread back to the bot", () =>
   withRuntime(() =>
     Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      yield* repository.createBot({ botId: "bot-1", name: "Control Bot" });
       const store = yield* ThreadControlStore.ThreadControlStore;
       const threadId = ThreadId.make("thread:bots-ws-test");
 
@@ -480,10 +505,9 @@ const withAutomationRuntime = <A, E>(
     const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
       Layer.orDie,
     );
-    const layer = BotAutomationService.layer.pipe(
-      Layer.provideMerge(Scheduler.layer),
-      Layer.provideMerge(runtime),
-    );
+    const layer = BotAutomationService.layerWithOptions({
+      dispatch: () => Effect.void,
+    }).pipe(Layer.provideMerge(Scheduler.layer), Layer.provideMerge(runtime));
     return yield* use(stateDir).pipe(
       Effect.provide(layer),
       Effect.ensuring(
@@ -830,4 +854,505 @@ it.effect("creates and verifies a backup and plans and applies a read-only impor
       });
     }),
   ),
+);
+
+interface BotTestHarnessOptions {
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly sendCalls?: Array<Record<string, unknown>> | undefined;
+  readonly timelinePosition?: number | undefined;
+  readonly wiredAutomation?: boolean | undefined;
+}
+
+const expectFailureTag = (exit: Exit.Exit<unknown, unknown>, tag: string, field?: string): void => {
+  assert.isTrue(Exit.isFailure(exit));
+  if (!Exit.isFailure(exit)) return;
+  const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as
+    | { readonly _tag?: string; readonly field?: string }
+    | undefined;
+  assert.equal(error?._tag, tag);
+  if (field !== undefined) assert.equal(error?.field, field);
+};
+
+const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {}) => {
+  const currentEnvironmentId = options.environmentId ?? environmentId;
+  const sendCalls = options.sendCalls ?? [];
+  const timelinePosition = options.timelinePosition ?? 7;
+  const threadManagement = {
+    getTimelinePage: () =>
+      Effect.succeed({
+        items: timelinePosition > 0 ? [{ position: timelinePosition }] : [],
+        totalItems: timelinePosition > 0 ? 1 : 0,
+        hasMore: false,
+        hasEarlier: false,
+      }),
+    getThreadShell: (threadId: ThreadId) =>
+      Effect.succeed({ id: threadId, projectId: ProjectId.make("project:bots-ws-test") }),
+    sendToThread: (input: unknown) =>
+      Effect.sync(() => {
+        sendCalls.push(input as Record<string, unknown>);
+        return {
+          dispatch: {},
+          message: { id: "message:bots-ws-test" },
+          run: { id: "run:bots-ws-test" },
+          turnItem: null,
+          delivery: "started",
+        };
+      }),
+  } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+  const threadManagementLayer = Layer.succeed(
+    ThreadManagementService.ThreadManagementService,
+    threadManagement,
+  );
+  const serverEnvironmentLayer = Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(currentEnvironmentId),
+      getDescriptor: Effect.succeed({ environmentId: currentEnvironmentId } as never),
+    }),
+  );
+  const providerInstances = {
+    listInstances: Effect.succeed([
+      {
+        enabled: true,
+        snapshot: {
+          getSnapshot: Effect.succeed({
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+          }),
+        },
+      },
+    ]),
+  } as unknown as ProviderInstanceRegistry.ProviderInstanceRegistry["Service"];
+  const projectStore = {
+    get: () => Effect.succeedNone,
+  } as unknown as ProjectStore.ProjectStoreV2["Service"];
+  const peerLinks = {
+    list: Effect.succeed([]),
+    get: () => Effect.succeedNone,
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+    Layer.orDie,
+  );
+  const automationLayer =
+    options.wiredAutomation === false
+      ? BotAutomationService.layerWithOptions().pipe(
+          Layer.provideMerge(Scheduler.layer),
+          Layer.provideMerge(runtimeLayer),
+        )
+      : BotRuntimeLayer.layerServerIntegrations.pipe(
+          Layer.provide(Scheduler.layer),
+          Layer.provideMerge(serverEnvironmentLayer),
+          Layer.provideMerge(threadManagementLayer),
+          Layer.provideMerge(runtimeLayer),
+        );
+  return Layer.mergeAll(
+    automationLayer,
+    serverEnvironmentLayer,
+    threadManagementLayer,
+    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, providerInstances),
+    Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
+    Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+    NodeCrypto.layerSecureRandom,
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
+  );
+};
+
+type BotHarnessServices = Layer.Success<ReturnType<typeof makeBotBaseLayer>> | Path.Path;
+
+type BotWsClient = Effect.Success<
+  ReturnType<typeof RpcTest.makeClient<RpcGroup.Rpcs<typeof Ws.BotOnlyWsRpcGroup>, false>>
+>;
+
+const withBotRuntimeHarness = <A, E>(
+  use: (stateDir: string) => Effect.Effect<A, E, BotHarnessServices>,
+  options: BotTestHarnessOptions = {},
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-ws-rpc-integration-" });
+    const baseLayer = makeBotBaseLayer(stateDir, options);
+    return yield* use(stateDir).pipe(
+      Effect.provide(baseLayer),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const withBotWsClient = <A, E>(
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  use: (context: {
+    readonly client: BotWsClient;
+    readonly stateDir: string;
+    readonly sendCalls: Array<Record<string, unknown>>;
+  }) => Effect.Effect<A, E, BotHarnessServices>,
+  options: BotTestHarnessOptions = {},
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-ws-rpc-ws-" });
+    const sendCalls = options.sendCalls ?? [];
+    const baseLayer = makeBotBaseLayer(stateDir, { ...options, sendCalls });
+    const session = {
+      sessionId: AuthSessionId.make(`bots-ws-${scopes.join("-") || "none"}`),
+      subject: "bots-ws-integration",
+      method: "browser-session-cookie" as const,
+      scopes: [...scopes],
+    };
+    const middlewareLayer = RpcInstrumentation.makeRpcInstrumentationLayer({
+      userAgent: undefined,
+      surface: undefined,
+    });
+    const appLayer = Ws.layerBotOnlyWsRpc(session).pipe(
+      Layer.provideMerge(baseLayer),
+      Layer.provideMerge(middlewareLayer),
+    );
+    return yield* Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
+      return yield* use({ client, stateDir, sendCalls });
+    }).pipe(
+      Effect.provide(appLayer),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+      Effect.scoped,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+it.effect("enforces bot and filesystem scopes over real ws.ts handlers", () =>
+  Effect.gen(function* () {
+    yield* withBotWsClient([], ({ client }) =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(client[WS_METHODS.botList]({}));
+        expectFailureTag(exit, "EnvironmentAuthorizationError");
+      }),
+    );
+    yield* withBotWsClient([AuthOrchestrationReadScope], ({ client }) =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(client[WS_METHODS.botCreate]({ name: "Nope" }));
+        expectFailureTag(exit, "EnvironmentAuthorizationError");
+      }),
+    );
+    const orchestrationOnlyScopes = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+    ] as const;
+    yield* withBotWsClient(orchestrationOnlyScopes, ({ client, stateDir }) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const backupDir = path.join(stateDir, "backup-denied");
+        const sourceDir = path.join(stateDir, "import-denied");
+        const createExit = yield* Effect.exit(
+          client[WS_METHODS.botBackupCreate]({ outputDir: backupDir }),
+        );
+        expectFailureTag(createExit, "EnvironmentAuthorizationError");
+        const verifyExit = yield* Effect.exit(client[WS_METHODS.botBackupVerify]({ backupDir }));
+        expectFailureTag(verifyExit, "EnvironmentAuthorizationError");
+        const planExit = yield* Effect.exit(client[WS_METHODS.botImportPlan]({ sourceDir }));
+        expectFailureTag(planExit, "EnvironmentAuthorizationError");
+        const applyExit = yield* Effect.exit(
+          client[WS_METHODS.botImportApply]({ sourceDir, dryRun: true }),
+        );
+        expectFailureTag(applyExit, "EnvironmentAuthorizationError");
+      }),
+    );
+    yield* withBotWsClient(
+      [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ],
+      ({ client, stateDir }) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const backupDir = path.join(stateDir, "backup-allowed");
+          const manifest = yield* client[WS_METHODS.botBackupCreate]({ outputDir: backupDir });
+          assert.equal(manifest.format, "t3-bot-backup");
+          const verified = yield* client[WS_METHODS.botBackupVerify]({ backupDir });
+          assert.equal(verified.manifest.manifestDigest, manifest.manifestDigest);
+          const traversalExit = yield* Effect.exit(
+            client[WS_METHODS.botBackupVerify]({ backupDir: `${stateDir}/../escape` }),
+          );
+          expectFailureTag(traversalExit, "BotValidationError", "backupDir");
+        }),
+    );
+  }),
+);
+
+it.effect("rejects forged item comment and group message authorship over ws.ts", () =>
+  withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({ name: "Authorship Bot" });
+      const item = yield* client[WS_METHODS.botItemCreate]({
+        botId: created.bot.botId,
+        title: "Authored item",
+      });
+      for (const authorKind of ["system", "bot"] as const) {
+        const exit = yield* Effect.exit(
+          client[WS_METHODS.botItemCommentAdd]({
+            itemId: item.item.itemId,
+            authorKind,
+            body: "Forged comment",
+          }),
+        );
+        expectFailureTag(exit, "BotValidationError", "authorKind");
+      }
+      const ownerComment = yield* client[WS_METHODS.botItemCommentAdd]({
+        itemId: item.item.itemId,
+        authorKind: "owner",
+        body: "Owner comment",
+      });
+      assert.equal(ownerComment.comment.authorKind, "owner");
+
+      const group = yield* client[WS_METHODS.botGroupsCreate]({
+        name: "Authorship Room",
+        memberBotIds: [created.bot.botId],
+      });
+      const thread = yield* client[WS_METHODS.botGroupsThreadNew]({
+        groupId: group.group.id,
+        title: "Topic",
+      });
+      const forged = yield* Effect.exit(
+        client[WS_METHODS.botGroupsMessageSend]({
+          groupId: group.group.id,
+          threadId: thread.thread.id,
+          senderKind: "bot",
+          senderId: created.bot.botId,
+          text: "Forged group message",
+        }),
+      );
+      expectFailureTag(forged, "BotValidationError", "senderKind");
+      const sent = yield* client[WS_METHODS.botGroupsMessageSend]({
+        groupId: group.group.id,
+        threadId: thread.thread.id,
+        senderKind: "user",
+        senderId: "owner-1",
+        text: "User group message",
+      });
+      assert.isFalse(sent.replayed);
+    }),
+  ),
+);
+
+it.effect("returns ok false from bots.switch.preflight for an unknown target environment", () =>
+  withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({ name: "Preflight Bot" });
+      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator(created.bot.botId, environmentId, {
+        initialEpoch: 1,
+      });
+      const report = yield* client[WS_METHODS.botSwitchPreflight]({
+        botId: created.bot.botId,
+        targetEnvironmentId: EnvironmentId.make("env-unknown-remote"),
+      });
+      assert.isFalse(report.ok);
+    }),
+  ),
+);
+
+it.effect("fails automation runs honestly without a dispatcher", () =>
+  withBotRuntimeHarness(
+    () =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const automations = yield* BotAutomationService.BotAutomationService;
+        const { bot } = yield* bots.createBotBlank({ name: "Unwired Automation Bot" });
+        yield* automations.saveAutomation({
+          automationId: "unwired-auto",
+          botId: bot.botId,
+          name: "Unwired",
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+          config: { prompt: "Should not dispatch", wakeBot: true },
+        });
+        const run = yield* automations.runNow("unwired-auto");
+        assert.equal(run.status, "failed");
+        assert.isFalse(run.modelWoken);
+        assert.equal(run.deliveryStatus, "failed");
+        assert.equal(run.errorMessage, "No automation dispatcher is configured on this server.");
+      }),
+    { wiredAutomation: false },
+  ),
+);
+
+it.effect("dispatches a wired automation into the chat's bound thread", () =>
+  withBotRuntimeHarness(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const automations = yield* BotAutomationService.BotAutomationService;
+      const repository = yield* BotRepository.BotRepository;
+      const database = yield* BotDatabase.BotDatabase;
+      const controlStore = yield* ThreadControlStore.ThreadControlStore;
+      const { bot, homeChat } = yield* bots.createBotBlank({ name: "Wired Automation Bot" });
+      const threadId = ThreadId.make("thread:automation-bound");
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            INSERT INTO bot_session_bindings (
+              bot_id, session_id, created_at, environment_id, thread_id,
+              provider_instance_id, provider_session_id, epoch
+            ) VALUES (
+              ${bot.botId}, ${homeChat.chatId}, ${"2026-01-01T00:00:00.000Z"},
+              ${environmentId}, ${threadId}, ${"codex"}, ${"provider-session-1"}, 1
+            )
+          `,
+        ),
+      );
+      yield* automations.saveAutomation({
+        automationId: "wired-auto",
+        botId: bot.botId,
+        name: "Wired",
+        schedule: "0 9 * * *",
+        timeZone: "UTC",
+        config: { prompt: "Check the inbox", wakeBot: true },
+      });
+      const run = yield* automations.runNow("wired-auto");
+      assert.equal(
+        run.status,
+        "dispatched",
+        `run failed: ${run.errorCode ?? "none"}: ${run.errorMessage ?? "none"}`,
+      );
+      assert.isTrue(run.modelWoken);
+      const control = yield* controlStore.getState(environmentId, threadId);
+      assert.equal(control.state, "bot_managed");
+      assert.equal(control.botId, bot.botId);
+
+      const side = yield* repository.createChat({ botId: bot.botId, kind: "side" });
+      yield* automations.saveAutomation({
+        automationId: "unbound-auto",
+        botId: bot.botId,
+        name: "Unbound",
+        schedule: "0 9 * * *",
+        timeZone: "UTC",
+        config: {
+          prompt: "Cannot wake here",
+          wakeBot: true,
+          executionChatId: side.chatId,
+          targetKind: "user-named",
+          resultsTo: "none",
+        },
+      });
+      const unboundRun = yield* automations.runNow("unbound-auto");
+      assert.equal(unboundRun.status, "dispatch_failed");
+      assert.isFalse(unboundRun.modelWoken);
+      assert.match(unboundRun.errorMessage ?? "", /no bound T3 thread/i);
+    }),
+  ),
+);
+
+it.effect("drains pending outbox actions and completes a committed coordinator switch", () =>
+  withBotRuntimeHarness((_stateDir) =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const { bot } = yield* bots.createBotBlank({ name: "Background Driver Bot" });
+      yield* coordinator.registerCoordinator(bot.botId, "machine-other", { initialEpoch: 1 });
+      const targetMachineId = String(environmentId);
+      const initiated = yield* coordinator.initiateSwitch(bot.botId, targetMachineId, {
+        switchId: "switch-background-1",
+        expectedEpoch: 1,
+        sourceOffline: false,
+      });
+      assert.equal(initiated.status, "initiated");
+      const committed = yield* coordinator.commitSwitch(
+        bot.botId,
+        "switch-background-1",
+        targetMachineId,
+      );
+      assert.equal(committed.status, "committed");
+      assert.equal(committed.newEpoch, 2);
+      const before = yield* coordinator.getCoordinatorState(bot.botId);
+      assert.equal(Option.getOrUndefined(before)?.status, "recovering");
+
+      const actionId = "action-background-drain";
+      yield* outbox.enqueueWithBusinessEffect(
+        {
+          actionId,
+          idempotencyKey: "idem-background-drain",
+          targetEnvironmentId: environmentId,
+          targetThreadId: "thread:outbox-bound",
+          commandType: "thread.send",
+          payload: { text: "Drain this queued message" },
+          botId: bot.botId,
+          botEpoch: 2,
+        },
+        Effect.void,
+      );
+      const result = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+      assert.isAtLeast(result.switchesCompleted, 1);
+      const actionAfter = Option.getOrUndefined(yield* outbox.get(actionId));
+      assert.isAtLeast(
+        result.actionsCompleted,
+        1,
+        `action=${actionAfter?.status ?? "missing"}:${actionAfter?.lastError ?? ""}`,
+      );
+      const after = yield* coordinator.getCoordinatorState(bot.botId);
+      assert.equal(Option.getOrUndefined(after)?.status, "active");
+      assert.equal(Option.getOrUndefined(after)?.activeEpoch, 2);
+      assert.isNull(Option.getOrUndefined(after)?.pendingSwitchId ?? null);
+      const drained = yield* outbox.get(actionId);
+      assert.equal(Option.getOrUndefined(drained)?.status, "completed");
+    }),
+  ),
+);
+
+it.effect(
+  "handoff uses the real timeline position, validates targetChatId, and queues notify",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const { bot, homeChat } = yield* bots.createBotBlank({ name: "Handoff WS Bot" });
+        const invalidTarget = yield* Effect.exit(
+          client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "handoff-invalid-chat",
+            botId: bot.botId,
+            environmentId,
+            threadId: ThreadId.make("thread:handoff-source"),
+            targetChatId: "chat-does-not-exist",
+          }),
+        );
+        expectFailureTag(invalidTarget, "BotNotFoundError");
+
+        const result = yield* client[WS_METHODS.botHandoffThread]({
+          clientRequestId: "handoff-valid-chat",
+          botId: bot.botId,
+          environmentId,
+          threadId: ThreadId.make("thread:handoff-source"),
+          targetChatId: homeChat.chatId,
+          goal: "Finish the exercise",
+        });
+        assert.equal(result.replayed, false);
+        const actionId = `handoff-notify:${result.handoffId}`;
+        const queued = yield* outbox.get(actionId);
+        const action = Option.getOrUndefined(queued);
+        assert.isDefined(action);
+        assert.equal(action?.commandType, "handoff.notify");
+        assert.equal(action?.status, "pending");
+        assert.equal(action?.targetEnvironmentId, environmentId);
+        const payload = JSON.parse(action?.payloadJson ?? "{}") as {
+          readonly messagePosition?: number;
+          readonly sourceThreadId?: string;
+        };
+        assert.equal(payload.messagePosition, 7);
+        assert.equal(payload.sourceThreadId, "thread:handoff-source");
+      }),
+    ),
 );

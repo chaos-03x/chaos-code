@@ -924,7 +924,7 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+  const rawDispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
@@ -936,6 +936,41 @@ const make = Effect.gen(function* () {
         return response;
       }),
     );
+  };
+
+  // Composer sends arrive here rather than sendToThread, so they must pass the same thread
+  // control gate: a user send takes over a bot-managed thread and quarantines its queued work.
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    const raw = rawDispatch(command);
+    if (command.type !== "message.dispatch") return raw;
+    return Effect.gen(function* () {
+      const controlGuard = Option.getOrUndefined(
+        yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
+      );
+      if (controlGuard === undefined) return yield* raw;
+      return yield* controlGuard
+        .gateSend(
+          {
+            threadId: command.threadId,
+            commandId: command.commandId,
+            createdBy: command.createdBy,
+            messageId: command.messageId,
+            queued: command.dispatchMode.type === "queue_after_active",
+          },
+          raw,
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            ThreadControlStore.isThreadControlError(cause)
+              ? new Orchestrator.OrchestratorCommandRejectedError({
+                  commandId: command.commandId,
+                  commandType: "message.dispatch",
+                  cause: cause.message,
+                })
+              : cause,
+          ),
+        );
+    });
   };
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -1077,7 +1112,7 @@ const make = Effect.gen(function* () {
     const controlGuard = Option.getOrUndefined(
       yield* Effect.serviceOption(ThreadControlStore.ThreadControlGuard),
     );
-    const rawDispatch = dispatch({
+    const dispatchEffect = rawDispatch({
       type: "message.dispatch",
       commandId: input.commandId,
       threadId: input.threadId,
@@ -1097,7 +1132,7 @@ const make = Effect.gen(function* () {
       creationSource: input.creationSource,
     });
     const dispatched = yield* controlGuard === undefined
-      ? rawDispatch
+      ? dispatchEffect
       : controlGuard
           .gateSend(
             {
@@ -1107,7 +1142,7 @@ const make = Effect.gen(function* () {
               messageId: input.messageId,
               botControl: input.botControl,
             },
-            rawDispatch,
+            dispatchEffect,
           )
           .pipe(
             Effect.mapError((cause) =>

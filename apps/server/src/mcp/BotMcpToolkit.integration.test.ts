@@ -10,8 +10,10 @@ import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
+import * as BotService from "../bots/runtime/BotService.ts";
 import * as BotSchema from "../bots/store/BotSchema.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
@@ -1575,6 +1577,75 @@ it.effect("keeps MCP memory in the read-only snapshot across an A to B coordinat
       expect(stat.mode & 0o777).toBe(0o444);
     }),
   ),
+);
+
+it.effect(
+  "a handed-off thread reaches bot MCP tools without a manual binding and pins its first session",
+  () =>
+    withRuntimeDir((_stateDir) =>
+      Effect.gen(function* () {
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const bots = yield* BotService.BotService;
+        const created = yield* bots.createBotBlank({ name: "Handoff MCP Bot" });
+        const botId = created.bot.botId;
+        const handoffThreadId = ThreadId.make("thread-handoff-mcp");
+        const handoffProviderSessionId = "session-handoff-mcp";
+        const result = yield* handoff.handOffThread({
+          sourceEnvironmentId: environmentId,
+          sourceThreadId: handoffThreadId,
+          messagePosition: 2,
+          target: { kind: "existing", botId },
+          goal: "Pick up the handed-off work",
+          clientRequestId: "handoff-mcp-e2e",
+          notifyBot: async () => handoffProviderSessionId,
+        });
+        expect(result.replayed).toBe(false);
+
+        const handoffScope = threadScope(handoffThreadId, handoffProviderSessionId);
+        const written = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "handoff-write", path: memoryPath, content: "from handoff" },
+          handoffScope,
+        );
+        expect(written.isError).toBe(false);
+        expect(written.structuredContent).toMatchObject({
+          botId,
+          path: memoryPath,
+          revision: 1,
+          content: "from handoff",
+          epoch: 1,
+          replayed: false,
+        });
+
+        const spoofedScope = threadScope(handoffThreadId, "session-someone-else");
+        const spoofed = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "handoff-spoof", path: memoryPath, content: "stolen" },
+          spoofedScope,
+        );
+        expect(spoofed.isError).toBe(true);
+        expect(declaredFailure(spoofed)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        const pinnedRead = yield* callTool("bot_memory_read", { path: memoryPath }, handoffScope);
+        expect(pinnedRead.isError).toBe(false);
+        expect(pinnedRead.structuredContent).toMatchObject({
+          botId,
+          revision: 1,
+          content: "from handoff",
+        });
+
+        yield* setActiveEpoch(botId, 2);
+        const stale = yield* callTool("bot_memory_read", { path: memoryPath }, handoffScope);
+        expect(stale.isError).toBe(true);
+        expect(declaredFailure(stale)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+      }),
+    ),
 );
 
 it.effect("initializes memory tools on the V1 BotDatabase scaffold", () =>
