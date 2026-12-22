@@ -44,13 +44,13 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Scope from "effect/Scope";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 import { useEffect, useState } from "react";
 
-import { connectionAtomRuntime } from "../../connection/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   botAutomationSummaryFromView,
@@ -84,38 +84,66 @@ import {
   type BotVersionConflict,
 } from "./botLogic";
 
+type ConnectionRuntimeModule = typeof import("../../connection/runtime");
+let connectionRuntimeModule: Promise<ConnectionRuntimeModule> | null = null;
+const loadConnectionRuntime = (): Promise<ConnectionRuntimeModule> =>
+  (connectionRuntimeModule ??= import("../../connection/runtime"));
+
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
 const SOCKET_PING_TIMEOUT = "15 seconds";
 
-const openBotRpcClient = Effect.fn("openBotRpcClient")(function* (environmentId: EnvironmentId) {
-  const authorized = yield* freshBotSocketAuthorization(environmentId);
-  const webSocketConstructor = yield* Socket.WebSocketConstructor;
-  const protocolContext = yield* Layer.build(
-    Layer.effect(
-      RpcClient.Protocol,
-      RpcClient.makeProtocolSocket({
-        pingTimeout: SOCKET_PING_TIMEOUT,
-        retryTransientErrors: false,
-        retryPolicy: Schedule.recurs(0),
-      }),
-    ).pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Socket.layerWebSocket(authorized.socketUrl, {
-            openTimeout: SOCKET_OPEN_TIMEOUT,
-            ...(authorized.socketHeaders === undefined
-              ? {}
-              : { headers: authorized.socketHeaders }),
-          }).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor))),
-          RpcSerialization.layerJson,
+interface MobileBotSocketAuthorization {
+  readonly socketUrl: string;
+  readonly socketHeaders?: Readonly<Record<string, string>>;
+}
+
+const botProtocolLayer = (authorized: MobileBotSocketAuthorization) =>
+  Layer.effect(
+    RpcClient.Protocol,
+    RpcClient.makeProtocolSocket({
+      pingTimeout: SOCKET_PING_TIMEOUT,
+      retryTransientErrors: false,
+      retryPolicy: Schedule.recurs(0),
+    }),
+  ).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.unwrap(
+          Effect.map(Socket.WebSocketConstructor, (webSocketConstructor) =>
+            Socket.layerWebSocket(authorized.socketUrl, {
+              openTimeout: SOCKET_OPEN_TIMEOUT,
+              ...(authorized.socketHeaders === undefined
+                ? {}
+                : { headers: authorized.socketHeaders }),
+            }).pipe(
+              Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)),
+            ),
+          ),
         ),
+        RpcSerialization.layerJson,
       ),
     ),
   );
-  return yield* RpcClient.make(BotWsRpcGroup).pipe(Effect.provide(protocolContext));
+
+const openBotRpcClient = Effect.fn("openBotRpcClient")(function* (
+  authorized: MobileBotSocketAuthorization,
+) {
+  const scope = yield* Scope.make("sequential");
+  return yield* Effect.gen(function* () {
+    const protocolContext = yield* Layer.buildWithScope(botProtocolLayer(authorized), scope);
+    const client = yield* RpcClient.make(BotWsRpcGroup).pipe(
+      Effect.provide(protocolContext),
+      Scope.provide(scope),
+    );
+    return { rpcClient: client, scope };
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Scope.close(scope, Exit.void).pipe(Effect.ignore, Effect.andThen(Effect.failCause(cause))),
+    ),
+  );
 });
 
-type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>;
+type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>["rpcClient"];
 type BotGetResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.get]>>;
 type BotCreateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.create]>>;
 type BotTemplatesResult = Effect.Success<
@@ -348,6 +376,284 @@ const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(fun
   }
 });
 
+const BOT_RPC_TRANSPORT_FAILURE_TAGS = new Set([
+  "RpcClientError",
+  "SocketError",
+  "SocketReadError",
+  "SocketWriteError",
+  "SocketOpenError",
+  "SocketUpgradeError",
+  "SocketCloseError",
+  "HttpClientError",
+]);
+
+export function isBotRpcTransportFailure(error: unknown): boolean {
+  const visit = (value: unknown, depth: number): boolean => {
+    if (depth > 4 || typeof value !== "object" || value === null) return false;
+    const record = value as Readonly<Record<string, unknown>>;
+    const tag = typeof record._tag === "string" ? record._tag : undefined;
+    if (tag !== undefined && BOT_RPC_TRANSPORT_FAILURE_TAGS.has(tag)) return true;
+    return visit(record.reason, depth + 1) || visit(record.cause, depth + 1);
+  };
+  return visit(error, 0);
+}
+
+export function normalizeBotRpcSocketUrl(socketUrl: string): string {
+  const url = new URL(socketUrl);
+  url.searchParams.delete("wsTicket");
+  url.searchParams.delete("dpop");
+  url.searchParams.sort();
+  return url.toString();
+}
+
+function socketHeadersKey(headers: Readonly<Record<string, string>> | undefined): string {
+  if (headers === undefined) return "";
+  return Object.keys(headers)
+    .sort()
+    .map((key) => `${key}:${headers[key] ?? ""}`)
+    .join("\n");
+}
+
+export type BotRpcClientPoolResult<A, TFailure> =
+  | { readonly ok: true; readonly value: A }
+  | { readonly ok: false; readonly error: TFailure };
+
+export interface BotRpcPooledClient<TClient, TScope = unknown> {
+  readonly rpcClient: TClient;
+  readonly scope?: TScope;
+  readonly close: () => Promise<void>;
+}
+
+export interface BotRpcResolvedConnection<TConnection> {
+  readonly connection: TConnection;
+  readonly wsUrl: string;
+  readonly authKey?: string;
+}
+
+export type BotRpcConnectionResolution<TConnection, TFailure> =
+  | ({ readonly ok: true } & BotRpcResolvedConnection<TConnection>)
+  | { readonly ok: false; readonly error: TFailure };
+
+export interface BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope = unknown> {
+  readonly resolveConnection: (
+    environmentId: EnvironmentId,
+  ) => Promise<BotRpcConnectionResolution<TConnection, TFailure>>;
+  readonly openClient: (
+    environmentId: EnvironmentId,
+    connection: TConnection,
+  ) => Promise<BotRpcPooledClient<TClient, TScope>>;
+  readonly classifyFailure: (error: unknown) => TFailure;
+  readonly isTransportFailure: (error: unknown) => boolean;
+}
+
+export interface BotRpcClientPool<TClient, TFailure> {
+  readonly run: <A>(
+    environmentId: EnvironmentId,
+    use: (client: TClient) => Promise<A>,
+  ) => Promise<BotRpcClientPoolResult<A, TFailure>>;
+  readonly dispose: () => Promise<void>;
+}
+
+interface PooledBotRpcEntry<TClient, TScope> {
+  readonly environmentId: EnvironmentId;
+  readonly wsUrl: string;
+  readonly authKey: string | undefined;
+  readonly scope: TScope | undefined;
+  readonly rpcClient: TClient;
+  readonly close: () => Promise<void>;
+  lastUsedAt: number;
+  refCount: number;
+}
+
+interface PendingBotRpcEntry<TClient, TScope> {
+  readonly authKey: string | undefined;
+  readonly promise: Promise<PooledBotRpcEntry<TClient, TScope>>;
+}
+
+export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = unknown>(
+  options: BotRpcClientPoolOptions<TConnection, TClient, TFailure, TScope>,
+): BotRpcClientPool<TClient, TFailure> {
+  const entries = new Map<EnvironmentId, Map<string, PendingBotRpcEntry<TClient, TScope>>>();
+
+  const closePending = (pending: PendingBotRpcEntry<TClient, TScope>): void => {
+    void pending.promise.then((entry) => entry.close()).catch(() => {});
+  };
+
+  const removeEntry = (
+    environmentId: EnvironmentId,
+    wsUrl: string,
+    expected: PendingBotRpcEntry<TClient, TScope>,
+  ): void => {
+    const environmentEntries = entries.get(environmentId);
+    if (environmentEntries?.get(wsUrl) !== expected) return;
+    environmentEntries.delete(wsUrl);
+    if (environmentEntries.size === 0) entries.delete(environmentId);
+  };
+
+  const evict = async (
+    environmentId: EnvironmentId,
+    wsUrl: string,
+    expected: PendingBotRpcEntry<TClient, TScope>,
+  ): Promise<void> => {
+    removeEntry(environmentId, wsUrl, expected);
+    try {
+      const entry = await expected.promise;
+      await entry.close();
+    } catch {
+      // A failed open has no live scope to close.
+    }
+  };
+
+  const run: BotRpcClientPool<TClient, TFailure>["run"] = async (environmentId, use) => {
+    let resolved: BotRpcConnectionResolution<TConnection, TFailure>;
+    try {
+      resolved = await options.resolveConnection(environmentId);
+    } catch (error) {
+      return { ok: false, error: options.classifyFailure(error) };
+    }
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const { connection, wsUrl, authKey } = resolved;
+
+    let environmentEntries = entries.get(environmentId);
+    if (environmentEntries === undefined) {
+      environmentEntries = new Map();
+      entries.set(environmentId, environmentEntries);
+    }
+    for (const [existingUrl, existingPending] of Array.from(environmentEntries)) {
+      if (existingUrl !== wsUrl) {
+        environmentEntries.delete(existingUrl);
+        closePending(existingPending);
+      }
+    }
+    let pending = environmentEntries.get(wsUrl);
+    if (pending !== undefined && pending.authKey !== authKey) {
+      environmentEntries.delete(wsUrl);
+      closePending(pending);
+      pending = undefined;
+    }
+    if (pending === undefined) {
+      let created!: PendingBotRpcEntry<TClient, TScope>;
+      const promise = (async () => {
+        const opened = await options.openClient(environmentId, connection);
+        let closePromise: Promise<void> | null = null;
+        const entry: PooledBotRpcEntry<TClient, TScope> = {
+          environmentId,
+          wsUrl,
+          authKey,
+          scope: opened.scope,
+          rpcClient: opened.rpcClient,
+          lastUsedAt: Date.now(),
+          refCount: 0,
+          close: () => {
+            closePromise ??= Promise.resolve().then(() => opened.close());
+            return closePromise;
+          },
+        };
+        if (entries.get(environmentId)?.get(wsUrl) !== created) {
+          await entry.close().catch(() => {});
+        }
+        return entry;
+      })();
+      created = { authKey, promise };
+      environmentEntries.set(wsUrl, created);
+      pending = created;
+    }
+
+    let entry: PooledBotRpcEntry<TClient, TScope>;
+    try {
+      entry = await pending.promise;
+    } catch (error) {
+      removeEntry(environmentId, wsUrl, pending);
+      return { ok: false, error: options.classifyFailure(error) };
+    }
+
+    entry.refCount += 1;
+    try {
+      const value = await use(entry.rpcClient);
+      return { ok: true, value };
+    } catch (error) {
+      if (options.isTransportFailure(error)) {
+        await evict(environmentId, wsUrl, pending);
+      }
+      return { ok: false, error: options.classifyFailure(error) };
+    } finally {
+      entry.refCount -= 1;
+      entry.lastUsedAt = Date.now();
+    }
+  };
+
+  const dispose: BotRpcClientPool<TClient, TFailure>["dispose"] = async () => {
+    const pendingEntries = Array.from(entries.values()).flatMap((environmentEntries) =>
+      Array.from(environmentEntries.values()),
+    );
+    entries.clear();
+    const settled = await Promise.allSettled(pendingEntries.map((pending) => pending.promise));
+    await Promise.allSettled(
+      settled.flatMap((result) => (result.status === "fulfilled" ? [result.value.close()] : [])),
+    );
+  };
+
+  return { run, dispose };
+}
+
+async function resolveMobileBotRpcConnection(
+  environmentId: EnvironmentId,
+): Promise<BotRpcConnectionResolution<MobileBotSocketAuthorization, BotRpcFailure>> {
+  const program = Effect.gen(function* () {
+    const authorized = yield* freshBotSocketAuthorization(environmentId);
+    const socketHeaders = authorized.socketHeaders;
+    return {
+      ok: true as const,
+      connection: {
+        socketUrl: authorized.socketUrl,
+        ...(socketHeaders === undefined ? {} : { socketHeaders }),
+      },
+      wsUrl: normalizeBotRpcSocketUrl(authorized.socketUrl),
+      authKey: socketHeadersKey(socketHeaders),
+    };
+  });
+  const { connectionAtomRuntime } = await loadConnectionRuntime();
+  const exit = await Effect.runPromiseExit(
+    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(program),
+  );
+  return Exit.isSuccess(exit)
+    ? exit.value
+    : { ok: false, error: toBotRpcFailure(Cause.squash(exit.cause)) };
+}
+
+async function openMobileBotRpcClient(
+  _environmentId: EnvironmentId,
+  authorized: MobileBotSocketAuthorization,
+): Promise<BotRpcPooledClient<BotRpcClient, Scope.Closeable>> {
+  const { connectionAtomRuntime } = await loadConnectionRuntime();
+  const exit = await Effect.runPromiseExit(
+    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(openBotRpcClient(authorized)),
+  );
+  if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+  const { rpcClient, scope } = exit.value;
+  return {
+    rpcClient,
+    scope,
+    close: async () => {
+      await Effect.runPromiseExit(
+        provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(Scope.close(scope, Exit.void)),
+      );
+    },
+  };
+}
+
+const mobileBotRpcPool = createBotRpcClientPool<
+  MobileBotSocketAuthorization,
+  BotRpcClient,
+  BotRpcFailure,
+  Scope.Closeable
+>({
+  resolveConnection: resolveMobileBotRpcConnection,
+  openClient: openMobileBotRpcClient,
+  classifyFailure: toBotRpcFailure,
+  isTransportFailure: isBotRpcTransportFailure,
+});
+
 function runBotAction<A, E>(
   environmentId: EnvironmentId | null,
   use: (client: BotRpcClient) => Effect.Effect<A, E, never>,
@@ -362,19 +668,14 @@ function runBotAction<A, E>(
       },
     });
   }
-  const program = Effect.scoped(
-    Effect.gen(function* () {
-      const client = yield* openBotRpcClient(environmentId);
-      return yield* use(client);
-    }),
-  );
-  return Effect.runPromiseExit(
-    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(program),
-  ).then((exit) =>
-    Exit.isSuccess(exit)
-      ? { ok: true as const, value: exit.value }
-      : { ok: false as const, error: toBotRpcFailure(Cause.squash(exit.cause)) },
-  );
+  return mobileBotRpcPool.run(environmentId, async (client) => {
+    const { connectionAtomRuntime } = await loadConnectionRuntime();
+    const exit = await Effect.runPromiseExit(
+      provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(use(client)),
+    );
+    if (Exit.isSuccess(exit)) return exit.value;
+    throw Cause.squash(exit.cause);
+  });
 }
 
 function seedBotSoul(

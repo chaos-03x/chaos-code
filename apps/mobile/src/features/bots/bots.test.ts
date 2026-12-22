@@ -57,6 +57,7 @@ import {
   upsertBotConnectorAccount,
   type BotConnectorAccountViewLike,
 } from "./botLogic";
+import { createBotRpcClientPool, normalizeBotRpcSocketUrl } from "./useMobileBots";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
@@ -674,5 +675,82 @@ describe("bot navigation param normalization", () => {
         environments: [environments[2]!],
       }),
     ).toBeNull();
+  });
+});
+
+describe("pooled mobile bot RPC transport", () => {
+  it("shares one connection across concurrent and sequential calls and recovers after a transport failure", async () => {
+    let opened = 0;
+    const closed: Array<number> = [];
+    const pool = createBotRpcClientPool<
+      { readonly socketUrl: string },
+      { readonly connection: number },
+      ReturnType<typeof toBotRpcFailure>,
+      string
+    >({
+      resolveConnection: async () => ({
+        ok: true,
+        connection: { socketUrl: "wss://remote.example.test/ws" },
+        wsUrl: "wss://remote.example.test/ws",
+        authKey: "bearer-a",
+      }),
+      openClient: async () => {
+        opened += 1;
+        const connection = opened;
+        return {
+          rpcClient: { connection },
+          scope: `scope-${connection}`,
+          close: async () => {
+            closed.push(connection);
+          },
+        };
+      },
+      classifyFailure: toBotRpcFailure,
+      isTransportFailure: (error) => error instanceof Error && error.message === "socket closed",
+    });
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        pool.run(ENVIRONMENT_ID, async (client) => client.connection),
+      ),
+    );
+    const sequential = await pool.run(ENVIRONMENT_ID, async (client) => client.connection);
+    expect(concurrent).toEqual([
+      { ok: true, value: 1 },
+      { ok: true, value: 1 },
+      { ok: true, value: 1 },
+      { ok: true, value: 1 },
+      { ok: true, value: 1 },
+    ]);
+    expect(sequential).toEqual({ ok: true, value: 1 });
+    expect(opened).toBe(1);
+    expect(closed).toEqual([]);
+
+    const failed = await pool.run(ENVIRONMENT_ID, async () => {
+      throw new Error("socket closed");
+    });
+    expect(failed).toEqual({
+      ok: false,
+      error: { message: "socket closed", disabled: false, conflict: null },
+    });
+    expect(closed).toEqual([1]);
+
+    const recovered = await pool.run(ENVIRONMENT_ID, async (client) => client.connection);
+    expect(recovered).toEqual({ ok: true, value: 2 });
+    expect(opened).toBe(2);
+    await pool.dispose();
+    expect(closed).toEqual([1, 2]);
+  });
+
+  it("normalizes ephemeral authorization parameters out of the pooled socket URL", () => {
+    expect(
+      normalizeBotRpcSocketUrl(
+        "wss://remote.example.test/ws?wsTicket=one&dpop=proof-a&connectionMethod=direct",
+      ),
+    ).toBe(
+      normalizeBotRpcSocketUrl(
+        "wss://remote.example.test/ws?connectionMethod=direct&wsTicket=two&dpop=proof-b",
+      ),
+    );
   });
 });
