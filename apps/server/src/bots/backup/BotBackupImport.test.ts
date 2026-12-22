@@ -7,9 +7,11 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -67,6 +69,25 @@ const botLayerWithHomeSnapshotFor = (stateDir: string, blobDir: string) => {
       ),
     ),
     BotHomeSnapshot.layer(blobDir),
+  ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
+};
+
+const botLayerWithImportSnapshotFor = (stateDir: string, blobDir: string) => {
+  const dbPath = NodePath.join(stateDir, "bots.sqlite");
+  const sqlite = NodeSqliteClient.layer({ filename: dbPath });
+  const snapshot = BotHomeSnapshot.layer(blobDir);
+  return Layer.mergeAll(
+    BotRepository.layer.pipe(
+      Layer.provide(
+        BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir,
+          dbPath,
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }),
+      ),
+    ),
+    snapshot,
+    BotImport.layer.pipe(Layer.provide(snapshot)),
   ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
 };
 
@@ -884,6 +905,59 @@ it.effect(
         );
         assert.equal(failed._tag, "BotBackupError");
         assert.include(failed.message.toLowerCase(), "blob");
+      }),
+    ),
+);
+
+it.effect(
+  "an import service built with the home snapshot layer mirrors files from a fiber without the snapshot service",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "layer-source");
+        const stateDir = path.join(root, "layer-state");
+        const blobDir = path.join(root, "layer-blobs");
+        yield* attempt(() => NodeFSP.mkdir(stateDir, { recursive: true }));
+        yield* writeImportFixture(sourceDir);
+        const plan = yield* BotImport.planImport(sourceDir);
+        const fileItems = plan.items.filter(
+          (item): item is BotImport.BotImportFileItem => item.kind !== "schedule",
+        );
+        assert.isTrue(fileItems.length > 0);
+
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            const built = yield* Layer.build(botLayerWithImportSnapshotFor(stateDir, blobDir));
+            const importService = Context.get(built, BotImport.BotImportService);
+            const repo = Context.get(built, BotRepository.BotRepository);
+            yield* repo.createBot({ botId: "bot-layer-import", name: "Layer Import" });
+
+            // This fiber never sees a BotHomeSnapshot, so only the store captured while the
+            // layer was built can mirror the imported files.
+            assert.isTrue(
+              Option.isNone(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot)),
+            );
+            const result = yield* importService.applyImportPlan(plan, {
+              botId: "bot-layer-import",
+              selectedIds: fileItems.map((item) => item.id),
+              botRepo: repo,
+            });
+            assert.deepEqual(
+              result.applied.map((item) => item.status),
+              fileItems.map(() => "imported"),
+            );
+
+            const snapshot = Context.get(built, BotHomeSnapshot.BotHomeSnapshot);
+            for (const item of fileItems) {
+              const stored = Option.getOrThrow(
+                yield* snapshot.readFile("bot-layer-import", item.targetPath),
+              );
+              assert.equal(stored.content, item.content);
+              assert.equal(stored.sha256, sha256Bytes(new TextEncoder().encode(item.content)));
+            }
+          }),
+        );
       }),
     ),
 );

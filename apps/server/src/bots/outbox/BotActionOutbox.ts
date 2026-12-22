@@ -1223,15 +1223,37 @@ export const reject = (
           if (TERMINAL_STATUSES.has(status)) {
             return yield* illegalTransition(row.action_id, status, "reject");
           }
+          // A target that accepted the action owns it; it may never come back as rejected.
+          if (status === "accepted") {
+            return yield* illegalTransition(row.action_id, status, "reject");
+          }
+          const statusHoldsLease = status === "claimed" || status === "dispatched_unknown";
+          const leaseId = options?.leaseId ?? null;
+          // A supplied lease must be the live holder of a leased status, so a stale worker
+          // cannot reject a reclaimed pending row or another worker's claim.
+          if (leaseId !== null && (!statusHoldsLease || row.lease_id !== leaseId)) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${leaseId} does not hold the ${status} action (current lease ${row.lease_id ?? "<none>"})`,
+            });
+          }
+          if (statusHoldsLease && row.lease_id !== null && leaseId !== row.lease_id) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${leaseId ?? "<none>"} does not hold the ${status} action (current lease ${row.lease_id})`,
+            });
+          }
           if (
-            (status === "claimed" || status === "dispatched_unknown") &&
-            row.lease_id !== null &&
-            !(options?.leaseId !== undefined && options.leaseId === row.lease_id)
+            status === "claimed" &&
+            row.lease_expires_at !== null &&
+            row.lease_expires_at <= nowIso
           ) {
             return yield* new BotOutboxConflictError({
               actionId,
               idempotencyKey: row.idempotency_key ?? "",
-              reason: `lease ${options?.leaseId ?? "<none>"} does not hold the ${status} action (current lease ${row.lease_id})`,
+              reason: "Outbox claim lease has expired",
             });
           }
           return yield* writeTransition(

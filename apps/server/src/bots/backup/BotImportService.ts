@@ -698,7 +698,25 @@ export class BotImportService extends Context.Service<BotImportService, BotImpor
   "t3/bots/backup/BotImportService",
 ) {}
 
-export const layer: Layer.Layer<BotImportService> = Layer.succeed(
+/**
+ * BotService and BotAutomationService capture the snapshot store when they are built, so one
+ * built here already sees the store even when the caller's fiber does not.
+ */
+export const layer: Layer.Layer<BotImportService> = Layer.effect(
   BotImportService,
-  BotImportService.of({ planImport, applyImportPlan }),
+  Effect.gen(function* () {
+    const capturedSnapshot = Option.getOrUndefined(
+      yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
+    );
+    const applyWithCapturedSnapshot = Effect.fnUntraced(function* (
+      plan: BotImportPlan,
+      options: ApplyBotImportOptions,
+    ) {
+      return yield* applyImportPlan(plan, {
+        ...options,
+        homeSnapshot: options.homeSnapshot ?? capturedSnapshot,
+      });
+    });
+    return BotImportService.of({ planImport, applyImportPlan: applyWithCapturedSnapshot });
+  }),
 );

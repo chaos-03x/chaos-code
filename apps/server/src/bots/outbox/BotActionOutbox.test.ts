@@ -1423,3 +1423,133 @@ it.effect("fences stale, omitted and expired leases on markDispatchedUnknown and
     }),
   ),
 );
+
+it.effect("reject refuses accepted actions and any lease that no longer holds the row", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const reclaimedAction = makeAction({
+        actionId: "action-reject-reclaimed",
+        idempotencyKey: "key-reject-reclaimed",
+      });
+      const acceptedAction = makeAction({
+        actionId: "action-reject-accepted",
+        idempotencyKey: "key-reject-accepted",
+      });
+      const expiredAction = makeAction({
+        actionId: "action-reject-expired-lease",
+        idempotencyKey: "key-reject-expired-lease",
+      });
+
+      let reclaimedTag = "";
+      let reclaimedReason = "";
+      let acceptedWithLeaseTag = "";
+      let acceptedWithoutLeaseTag = "";
+      let expiredTag = "";
+      let expiredReason = "";
+
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+
+          // Worker 1's lease lapses and the row returns to pending; its stale reject must not
+          // take the row back from the queue.
+          yield* outbox.enqueueWithBusinessEffect(reclaimedAction, insertBusiness("item-fence-5"));
+          const firstClaim = yield* outbox.claimPending(reclaimedAction.actionId, 1, {
+            leaseId: "lease-1",
+            leaseDurationMs: 60_000,
+          });
+          const firstExpiry = DateTime.makeUnsafe(firstClaim[0]!.leaseExpiresAt!);
+          const reclaimed = yield* outbox.reclaimExpiredClaims(
+            DateTime.formatIso(DateTime.add(firstExpiry, { milliseconds: 1_000 })),
+          );
+          assert.lengthOf(reclaimed, 1);
+          assert.equal(reclaimed[0]?.status, "pending");
+          assert.isNull(reclaimed[0]?.leaseId);
+          const staleReject = yield* Effect.flip(
+            outbox.reject(reclaimedAction.actionId, "worker 1 gave up", { leaseId: "lease-1" }),
+          );
+          reclaimedTag = staleReject._tag;
+          if (staleReject._tag === "BotOutboxConflictError") reclaimedReason = staleReject.reason;
+
+          // Once the target accepted the action, no worker may reject it again.
+          yield* outbox.enqueueWithBusinessEffect(acceptedAction, insertBusiness("item-fence-6"));
+          const acceptedClaim = yield* outbox.claimPending(acceptedAction.actionId, 1, {
+            leaseId: "lease-1",
+            leaseDurationMs: 60_000,
+          });
+          const acceptedExpiry = DateTime.makeUnsafe(acceptedClaim[0]!.leaseExpiresAt!);
+          assert.lengthOf(
+            yield* outbox.reclaimExpiredClaims(
+              DateTime.formatIso(DateTime.add(acceptedExpiry, { milliseconds: 1_000 })),
+            ),
+            1,
+          );
+          const reclaimedByWorkerTwo = yield* outbox.claimPending(acceptedAction.actionId, 1, {
+            leaseId: "lease-2",
+            leaseDurationMs: 60_000,
+          });
+          assert.equal(reclaimedByWorkerTwo[0]?.leaseId, "lease-2");
+          const accepted = yield* outbox.reconcileWithTargetReceipt(
+            acceptedAction.actionId,
+            "env-A",
+            () =>
+              Effect.succeed({
+                state: "found" as const,
+                receipt: {
+                  commandId: acceptedAction.actionId,
+                  commandType: acceptedAction.commandType,
+                  targetThreadId: "thread-A",
+                  receiptSequence: 42,
+                  status: "accepted" as const,
+                },
+              }),
+          );
+          assert.equal(accepted.status, "accepted");
+          const acceptedWithLease = yield* Effect.flip(
+            outbox.reject(acceptedAction.actionId, "too late", { leaseId: "lease-1" }),
+          );
+          acceptedWithLeaseTag = acceptedWithLease._tag;
+          const acceptedWithoutLease = yield* Effect.flip(
+            outbox.reject(acceptedAction.actionId, "too late"),
+          );
+          acceptedWithoutLeaseTag = acceptedWithoutLease._tag;
+
+          // A lease that expired before any reclaim pass still cannot reject its row.
+          yield* outbox.enqueueWithBusinessEffect(expiredAction, insertBusiness("item-fence-7"));
+          const expiredClaim = yield* outbox.claimPending(expiredAction.actionId, 1, {
+            leaseId: "lease-expired",
+            leaseDurationMs: 0,
+          });
+          assert.equal(expiredClaim[0]?.leaseId, "lease-expired");
+          const expiredReject = yield* Effect.flip(
+            outbox.reject(expiredAction.actionId, "lease lapsed", { leaseId: "lease-expired" }),
+          );
+          expiredTag = expiredReject._tag;
+          if (expiredReject._tag === "BotOutboxConflictError") expiredReason = expiredReject.reason;
+        }),
+      );
+
+      assert.equal(reclaimedTag, "BotOutboxConflictError");
+      assert.match(reclaimedReason, /does not hold the pending action/);
+      const reclaimedRow = yield* getAction(filename, reclaimedAction.actionId);
+      assert.equal(reclaimedRow.status, "pending");
+      assert.isNull(reclaimedRow.leaseId);
+      assert.isNull(reclaimedRow.lastError);
+
+      assert.equal(acceptedWithLeaseTag, "BotOutboxIllegalTransitionError");
+      assert.equal(acceptedWithoutLeaseTag, "BotOutboxIllegalTransitionError");
+      const acceptedRow = yield* getAction(filename, acceptedAction.actionId);
+      assert.equal(acceptedRow.status, "accepted");
+      assert.equal(acceptedRow.receiptSequence, 42);
+      assert.isNull(acceptedRow.lastError);
+
+      assert.equal(expiredTag, "BotOutboxConflictError");
+      assert.match(expiredReason, /expired/i);
+      const expiredRow = yield* getAction(filename, expiredAction.actionId);
+      assert.equal(expiredRow.status, "claimed");
+      assert.equal(expiredRow.leaseId, "lease-expired");
+    }),
+  ),
+);
