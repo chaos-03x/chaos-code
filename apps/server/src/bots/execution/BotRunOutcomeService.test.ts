@@ -3,6 +3,8 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
@@ -98,13 +100,84 @@ describe("extractSettledRunOutcome", () => {
         { id: "u-1", role: "user", runId: "run-1", text: "Question" },
         { id: "t-1", role: "tool", runId: "run-1", text: "Tool output" },
         { id: "o-1", role: "assistant", runId: "run-other", text: "Other run" },
-        { id: "s-1", role: "assistant", runId: "run-1", text: "Still streaming", streaming: true },
       ],
     });
     assert.deepStrictEqual(
       BotRunOutcomeService.extractSettledRunOutcome(wrongMessages, { runId: "run-1" }),
       { kind: "missing_reply", runId: "run-1" },
     );
+    const streamingOnly = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [
+        { id: "s-1", role: "assistant", runId: "run-1", text: "Still streaming", streaming: true },
+      ],
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(streamingOnly, { runId: "run-1" }),
+      { kind: "pending" },
+    );
+    const streamingAlongsideFinal = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [
+        { id: "a-1", role: "assistant", runId: "run-1", text: "Final part" },
+        { id: "s-1", role: "assistant", runId: "run-1", text: "Flushing", streaming: true },
+      ],
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(streamingAlongsideFinal, { runId: "run-1" }),
+      { kind: "pending" },
+    );
+  });
+
+  it("keeps a stale runId from stealing another run that matches the user message", () => {
+    const stale = projection({
+      runs: [
+        { id: "run-new", status: "completed", userMessageId: "um-1" },
+        { id: "run-stale", status: "completed" },
+      ],
+      messages: [
+        { id: "a-new", role: "assistant", runId: "run-new", text: "New answer" },
+        { id: "a-old", role: "assistant", runId: "run-stale", text: "Old answer" },
+      ],
+    });
+    const result = BotRunOutcomeService.extractSettledRunOutcome(stale, {
+      runId: "run-stale",
+      userMessageId: "um-1",
+    });
+    assert.equal(result.kind, "settled");
+    if (result.kind === "settled") {
+      assert.equal(result.runId, "run-stale");
+      assert.equal(result.finalText, "Old answer");
+    }
+    const staleMissing = projection({
+      runs: [{ id: "run-new", status: "completed", userMessageId: "um-1" }],
+      messages: [{ id: "a-new", role: "assistant", runId: "run-new", text: "New answer" }],
+    });
+    assert.deepStrictEqual(
+      BotRunOutcomeService.extractSettledRunOutcome(staleMissing, {
+        runId: "run-stale",
+        userMessageId: "um-1",
+      }),
+      { kind: "missing_run" },
+    );
+  });
+
+  it("normalizes NO_REPLY per assistant message before joining the final text", () => {
+    const mixed = projection({
+      runs: [{ id: "run-1", status: "completed" }],
+      messages: [
+        { id: "a-1", role: "assistant", runId: "run-1", text: "A" },
+        { id: "a-2", role: "assistant", runId: "run-1", text: "NO_REPLY" },
+        { id: "a-3", role: "assistant", runId: "run-1", text: "B" },
+      ],
+    });
+    const result = BotRunOutcomeService.extractSettledRunOutcome(mixed, { runId: "run-1" });
+    assert.equal(result.kind, "settled");
+    if (result.kind === "settled") {
+      assert.equal(result.finalText, "A\n\nB");
+      assert.isFalse(result.quiet);
+      assert.notInclude(result.finalText, "NO_REPLY");
+    }
   });
 
   it("joins settled assistant replies from the matched run and strips quiet markers", () => {
@@ -329,9 +402,14 @@ describe("BotRunOutcomeService", () => {
                 ],
               }),
             );
-          yield* service.reconcileOutcomes({ environmentId: ENV, readProjection });
           yield* service.reconcileOutcomes({
             environmentId: ENV,
+            missingGraceMs: 0,
+            readProjection,
+          });
+          yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            missingGraceMs: 0,
             readProjection,
             deliverers: { group: () => Effect.succeed({ status: "delivered" }) },
           });
@@ -401,6 +479,7 @@ describe("BotRunOutcomeService", () => {
           const threadReads: Array<string> = [];
           const result = yield* service.reconcileOutcomes({
             environmentId: ENV,
+            missingGraceMs: 0,
             readProjection: (environmentId, threadId) => {
               threadReads.push(`${environmentId}/${threadId}`);
               return Effect.succeed(
@@ -505,6 +584,120 @@ describe("BotRunOutcomeService", () => {
   );
 
   it.effect(
+    "reconcileOutcomes holds missing_run and missing_reply during the grace window, then fails them",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const missingRun = yield* registerOutcome(service, {
+            commandId: "cmd-grace-missing-run",
+            runId: "run-404",
+          });
+          const missingReply = yield* registerOutcome(service, {
+            commandId: "cmd-grace-missing-reply",
+            runId: "run-completed-no-reply",
+          });
+          const createdMs = Math.max(
+            Date.parse(missingRun.createdAt),
+            Date.parse(missingReply.createdAt),
+          );
+          const readProjection = () =>
+            Effect.succeed(
+              projection({
+                runs: [{ id: "run-completed-no-reply", status: "completed" }],
+                messages: [],
+              }),
+            );
+          const held = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            nowMillis: createdMs + 1_000,
+            missingGraceMs: 15_000,
+            readProjection,
+          });
+          assert.equal(held.failed, 0);
+          assert.equal(held.pending, 2);
+          assert.equal((yield* service.getOutcome(missingRun.outcomeId))?.status, "pending");
+          assert.equal((yield* service.getOutcome(missingReply.outcomeId))?.status, "pending");
+
+          const elapsed = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            nowMillis: createdMs + 16_000,
+            missingGraceMs: 15_000,
+            readProjection,
+          });
+          assert.equal(elapsed.failed, 2);
+          assert.equal(
+            (yield* service.getOutcome(missingRun.outcomeId))?.errorCode,
+            "run_not_found",
+          );
+          assert.equal(
+            (yield* service.getOutcome(missingReply.outcomeId))?.errorCode,
+            "missing_run_assistant_reply",
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "reconcileOutcomes serializes concurrent deliverers so one reply is delivered once",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const row = yield* registerOutcome(service, {
+            commandId: "cmd-concurrent-deliver",
+            consumerKind: "connector",
+            runId: "run-concurrent",
+          });
+          const replyProjection = projection({
+            runs: [{ id: "run-concurrent", status: "completed" }],
+            messages: [
+              { id: "a-concurrent", role: "assistant", runId: "run-concurrent", text: "Once" },
+            ],
+          });
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          let calls = 0;
+          const deliverer = (): Effect.Effect<BotRunOutcomeService.BotRunOutcomeDeliverResult> =>
+            Effect.gen(function* () {
+              calls += 1;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return { status: "delivered" as const };
+            });
+          const first = yield* service
+            .reconcileOutcomes({
+              environmentId: ENV,
+              readProjection: () => Effect.succeed(replyProjection),
+              deliverers: { connector: deliverer },
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(started);
+          const second = yield* service
+            .reconcileOutcomes({
+              environmentId: ENV,
+              readProjection: () => Effect.succeed(replyProjection),
+              deliverers: { connector: deliverer },
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          assert.equal(calls, 1);
+          yield* Deferred.succeed(release, undefined);
+          const [firstResult, secondResult] = yield* Effect.all([
+            Fiber.join(first),
+            Fiber.join(second),
+          ]);
+          assert.equal(calls, 1);
+          assert.equal(firstResult.delivered, 1);
+          assert.equal(secondResult.delivered, 0);
+          assert.equal((yield* service.getOutcome(row.outcomeId))?.status, "delivered");
+        }),
+      ),
+  );
+
+  it.effect(
     "reconcileOutcomes delivers, retries, and permanently fails through consumer deliverers",
     () =>
       withOutcomeEnv(() =>
@@ -566,6 +759,7 @@ describe("BotRunOutcomeService", () => {
           });
           const settling = yield* service.reconcileOutcomes({
             environmentId: ENV,
+            missingGraceMs: 0,
             readProjection: () => Effect.succeed(replyProjection),
           });
           assert.equal(settling.settled, 6);
@@ -733,6 +927,7 @@ describe("BotRunOutcomeService", () => {
           assert.deepStrictEqual(yield* columnsOf("bot_group_member_chats"), [
             "group_id",
             "group_thread_id",
+            "machine_id",
             "bot_id",
             "chat_id",
             "created_at",

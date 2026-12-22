@@ -1147,6 +1147,96 @@ it.effect(
               },
               Effect.void,
             );
+            const database = yield* BotDatabase.BotDatabase;
+            const groups = yield* BotGroupService.BotGroupService;
+            const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+            const restoreGroup = yield* groups.createGroup({
+              name: "Restore Freeze Room",
+              members: [{ botId }],
+            });
+            yield* groups.sendMessage({
+              groupId: restoreGroup.id,
+              senderKind: "user",
+              text: `@${botId} frozen room`,
+              clientRequestId: "restore-freeze-room-msg",
+            });
+            const registerRestoreOutcome = (input: {
+              readonly outcomeId: string;
+              readonly consumerKind: "connector" | "group";
+              readonly consumerRef: Record<string, unknown>;
+            }) =>
+              runOutcomes.registerPending({
+                outcomeId: input.outcomeId,
+                botId,
+                environmentId: String(environmentId),
+                threadId: String(created.homeChat.threadId),
+                commandId: `cmd-${input.outcomeId}`,
+                userMessageId: `msg-${input.outcomeId}`,
+                runId: `run-${input.outcomeId}`,
+                consumerKind: input.consumerKind,
+                consumerRef: input.consumerRef,
+              });
+            const frozenOutcomeIds = [
+              "outcome-restore-connector-pending",
+              "outcome-restore-connector-settled",
+              "outcome-restore-group-pending",
+              "outcome-restore-group-settled",
+            ] as const;
+            yield* registerRestoreOutcome({
+              outcomeId: "outcome-restore-connector-pending",
+              consumerKind: "connector",
+              consumerRef: {
+                platform: "telegram",
+                accountId: "acct-restore",
+                inboundEventId: "evt-restore-pending",
+              },
+            });
+            yield* registerRestoreOutcome({
+              outcomeId: "outcome-restore-connector-settled",
+              consumerKind: "connector",
+              consumerRef: {
+                platform: "telegram",
+                accountId: "acct-restore",
+                inboundEventId: "evt-restore-settled",
+              },
+            });
+            yield* registerRestoreOutcome({
+              outcomeId: "outcome-restore-group-pending",
+              consumerKind: "group",
+              consumerRef: {
+                groupId: restoreGroup.id,
+                turnId: "turn-restore-pending",
+                botId,
+                generation: 0,
+                machineId: "local",
+              },
+            });
+            yield* registerRestoreOutcome({
+              outcomeId: "outcome-restore-group-settled",
+              consumerKind: "group",
+              consumerRef: {
+                groupId: restoreGroup.id,
+                turnId: "turn-restore-settled",
+                botId,
+                generation: 0,
+                machineId: "local",
+              },
+            });
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`
+                  UPDATE bot_run_outcomes
+                  SET status = 'settled', final_text = 'Frozen before backup', quiet = 0,
+                      settled_at = '2026-01-01T00:00:00.000Z'
+                  WHERE outcome_id IN (
+                    'outcome-restore-connector-settled',
+                    'outcome-restore-group-settled'
+                  )
+                `,
+              ),
+            );
             const backupBefore = yield* home.exportSnapshotManifest(botId);
             const backedUpFile = backupBefore.files.find((file) => file.path === "MEMORY.md");
             assert.equal(
@@ -1218,6 +1308,29 @@ it.effect(
               listed.bots.map((bot) => bot.botId),
               [botId],
             );
+            const restoredOutcomes = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly outcome_id: string;
+                    readonly status: string;
+                    readonly error_code: string | null;
+                    readonly error_message: string | null;
+                  }>`
+                    SELECT outcome_id, status, error_code, error_message
+                    FROM bot_run_outcomes
+                    WHERE outcome_id LIKE 'outcome-restore-%'
+                    ORDER BY outcome_id ASC
+                  `,
+              ),
+            );
+            assert.lengthOf(restoredOutcomes, frozenOutcomeIds.length);
+            for (const outcome of restoredOutcomes) {
+              assert.equal(outcome.status, "cancelled");
+              assert.equal(outcome.error_code, "frozen_after_restore");
+              assert.equal(outcome.error_message, "Frozen after backup restore");
+            }
 
             // Restored in-flight outbox rows are frozen, and the later row did not survive the restore.
             const frozen = Option.getOrUndefined(yield* outbox.get(pendingActionId));
@@ -1226,11 +1339,27 @@ it.effect(
             assert.include(frozen?.lastError ?? "", "Frozen after backup restore");
             assert.isTrue(Option.isNone(yield* outbox.get(laterActionId)));
 
-            // A background tick must not auto-replay old-epoch outbound actions.
+            // A background tick must not auto-replay old-epoch outbound actions or settled outcomes.
             const sendsBeforeTick = sendCalls.length;
+            const groupMessagesBeforeTick = yield* groups.listMessages(restoreGroup.id);
             const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
             assert.equal(sendCalls.length, sendsBeforeTick);
             assert.equal(tick.actionsCompleted, 0);
+            assert.equal(tick.runOutcomes.delivered, 0);
+            assert.lengthOf(
+              yield* groups.listMessages(restoreGroup.id),
+              groupMessagesBeforeTick.length,
+            );
+            const restoredIntents = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_connector_outbound_intents
+                  `,
+              ),
+            );
+            assert.equal(Number(restoredIntents[0]?.count ?? 0), 0);
             assert.equal(
               Option.getOrUndefined(yield* outbox.get(pendingActionId))?.status,
               "frozen_unknown",
@@ -1378,6 +1507,10 @@ interface BotTestHarnessOptions {
         >
       >
     | undefined;
+  /** Thread ids whose shell lookup returns null, simulating a deleted target thread. */
+  readonly missingThreadShells?: ReadonlyArray<string> | undefined;
+  /** When set, sendToThread fails with this message instead of succeeding. */
+  readonly sendToThreadError?: string | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -1490,6 +1623,9 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
             hasEarlier: false,
           }),
         getThreadShell: (threadId: ThreadId) => {
+          if (options.missingThreadShells?.includes(String(threadId))) {
+            return Effect.succeed(null);
+          }
           const scripted = options.nativeRuns?.[String(threadId)];
           const busy =
             scripted !== undefined &&
@@ -1535,6 +1671,12 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
           }),
         sendToThread: (input: { readonly commandId: string; readonly threadId: ThreadId }) =>
           Effect.gen(function* () {
+            if (options.sendToThreadError !== undefined) {
+              return yield* Effect.fail({
+                _tag: "TestSendToThreadError" as const,
+                message: options.sendToThreadError,
+              });
+            }
             sendCalls.push(input as unknown as Record<string, unknown>);
             yield* receipts.insertIfAbsent({
               commandId: input.commandId as never,
@@ -4729,6 +4871,7 @@ const withLoopbackTelegramServer = <A, E>(
     readonly requests: ReadonlyArray<RecordedLoopbackRequest>;
     readonly sends: () => ReadonlyArray<RecordedLoopbackRequest>;
   }) => Effect.Effect<A, E>,
+  options: { readonly sendStatus?: number } = {},
 ): Effect.Effect<A, E> =>
   Effect.gen(function* () {
     const requests: Array<RecordedLoopbackRequest> = [];
@@ -4758,6 +4901,13 @@ const withLoopbackTelegramServer = <A, E>(
                 return;
               }
               if (path === `/bot${botToken}/sendMessage`) {
+                if (options.sendStatus !== undefined && options.sendStatus !== 200) {
+                  response.writeHead(options.sendStatus);
+                  response.end(
+                    JSON.stringify({ ok: false, description: "mock sendMessage failure" }),
+                  );
+                  return;
+                }
                 response.writeHead(200);
                 response.end(
                   JSON.stringify({ ok: true, result: { message_id: 9100, date: 1767225600 } }),
@@ -4820,7 +4970,7 @@ it.effect(
     > = {};
     return withBotWsClient(
       stage2Scopes,
-      ({ client }) =>
+      ({ client, sendCalls }) =>
         Effect.gen(function* () {
           const created = yield* client[WS_METHODS.botCreate]({ name: "Automation Outcome Bot" });
           const botId = created.bot.botId;
@@ -4849,6 +4999,10 @@ it.effect(
           assert.equal(run.nativeRunId, "run:bots-ws-test");
           assert.equal(run.nativeCommandId, `bot-automation:${run.runId}`);
           assert.equal(run.nativeUserMessageId, `bot-automation-message:${run.runId}`);
+          const automationSend = sendCalls.find(
+            (call) => call["commandId"] === `bot-automation:${run.runId}`,
+          );
+          assert.equal(automationSend?.["mode"], "queue");
           const pending = yield* runOutcomes.getByCommand(
             `bot-automation:${run.runId}`,
             "automation",
@@ -4992,7 +5146,7 @@ it.effect(
     > = {};
     return withBotWsClient(
       stage2Scopes,
-      ({ client }) =>
+      ({ client, sendCalls }) =>
         Effect.gen(function* () {
           const created = yield* client[WS_METHODS.botCreate]({ name: "Isolation Bot" });
           const botId = created.bot.botId;
@@ -5017,6 +5171,13 @@ it.effect(
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const turnA = (yield* groups.getTurnState(groupA.id)).turns[0];
           const turnB = (yield* groups.getTurnState(groupB.id)).turns[0];
+          const groupSends = sendCalls.filter(
+            (call) =>
+              typeof call["commandId"] === "string" &&
+              call["commandId"].startsWith("bot-group-turn:"),
+          );
+          assert.lengthOf(groupSends, 2);
+          assert.isTrue(groupSends.every((call) => call["mode"] === "queue"));
           const threadA = turnA?.dispatchedThreadId ?? "";
           const threadB = turnB?.dispatchedThreadId ?? "";
           assert.equal(turnA?.status, "dispatched");
@@ -5345,6 +5506,7 @@ it.effect(
             const sent = sendCalls.find((call) => call["threadId"] === threadId);
             assert.equal(sent?.["commandId"], "bot-connector:telegram:tg-r2-account:1001");
             assert.equal(sent?.["messageId"], "bot-connector-message:telegram:tg-r2-account:1001");
+            assert.equal(sent?.["mode"], "queue");
             const pending = yield* runOutcomes.getByCommand(
               "bot-connector:telegram:tg-r2-account:1001",
               "connector",
@@ -5585,4 +5747,347 @@ it.effect(
         }),
       { wiredAutomation: false },
     ),
+);
+
+it.effect("R2 P0-1: reconcile skips outcomes until the bot is the active local coordinator", () => {
+  const projections: Record<
+    string,
+    { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+  > = {};
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Coordinator Gate Bot" });
+        const botId = created.bot.botId;
+        const threadId = String(created.homeChat.threadId);
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        const database = yield* BotDatabase.BotDatabase;
+        const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const outcome = yield* runOutcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId,
+          commandId: "cmd-coordinator-gate",
+          userMessageId: "msg-coordinator-gate",
+          runId: "run-coordinator-gate",
+          consumerKind: "group",
+          consumerRef: {
+            groupId: "missing-gate-group",
+            turnId: "turn-gate",
+            botId,
+            generation: 0,
+            machineId: "local",
+          },
+        });
+        projections[threadId] = {
+          runs: [{ id: "run-coordinator-gate", status: "completed" }],
+          messages: [
+            {
+              id: "assistant-coordinator-gate",
+              role: "assistant",
+              runId: "run-coordinator-gate",
+              text: "Gate reply",
+              streaming: false,
+            },
+          ],
+        };
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE bot_coordinator_state SET status = 'recovering' WHERE bot_id = ${botId}`,
+          ),
+        );
+        const recoveringTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.equal(recoveringTick.runOutcomes.delivered, 0);
+        assert.equal(recoveringTick.runOutcomes.settled, 0);
+        assert.equal((yield* runOutcomes.getOutcome(outcome.outcomeId))?.status, "pending");
+
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+                UPDATE bot_coordinator_state
+                SET status = 'active', active_machine_id = ${String(environmentId)}
+                WHERE bot_id = ${botId}
+              `,
+          ),
+        );
+        const activeTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(activeTick.runOutcomes.settled + activeTick.runOutcomes.failed, 1);
+        const after = yield* runOutcomes.getOutcome(outcome.outcomeId);
+        assert.equal(after?.status, "failed");
+        assert.equal(after?.errorCode, "group_not_found");
+        assert.isNotNull(after?.deliveredAt);
+      }),
+    { wiredAutomation: true, nativeProjections: projections },
+  );
+});
+
+it.effect(
+  "R2 P1-6: a missing thread shell settles a bot outbox action as rejected, never frozen",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Missing Shell Bot" });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const actionId = "action-missing-thread-shell";
+          yield* outbox.enqueueWithBusinessEffect(
+            {
+              actionId,
+              idempotencyKey: "idem-missing-thread-shell",
+              targetEnvironmentId: environmentId,
+              targetThreadId: "thread:missing-shell",
+              commandType: "thread.send",
+              payload: { text: "hello missing thread" },
+              botId: created.bot.botId,
+              botEpoch: created.bot.activeEpoch,
+            },
+            Effect.void,
+          );
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const action = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(action.status, "rejected");
+          assert.include(action.lastError ?? "", "was not found");
+          assert.isAtLeast(tick.actionsRejected, 1);
+          assert.lengthOf(yield* outbox.listByStatus("frozen_unknown"), 0);
+        }),
+      { wiredAutomation: false, missingThreadShells: ["thread:missing-shell"] },
+    ),
+);
+
+it.effect(
+  "R2 P2-1: consumer outcomes register before sendBotThreadTurn even when the send fails",
+  () => {
+    const botToken = "tg-r2-register-token";
+    const update = {
+      update_id: 1201,
+      message: {
+        message_id: 301,
+        date: 1767225600,
+        chat: { id: 500, type: "private" },
+        from: { id: 777, is_bot: false, first_name: "Maya", username: "maya" },
+        text: "register before send",
+      },
+    };
+    return withLoopbackTelegramServer(botToken, [update], (mock) =>
+      withBotWsClient(
+        stage2Scopes,
+        ({ client }) =>
+          Effect.gen(function* () {
+            const created = yield* client[WS_METHODS.botCreate]({ name: "Register First Bot" });
+            const botId = created.bot.botId;
+            yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            const database = yield* BotDatabase.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const conversation = yield* BotConversationRuntime.BotConversationService;
+            const turnContext = yield* BotTurnContextService.BotTurnContextService;
+            const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+            const threadControl = yield* ThreadControlStore.ThreadControlStore;
+            const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+            const groups = yield* BotGroupService.BotGroupService;
+            const automations = yield* BotAutomationService.BotAutomationService;
+
+            // Automation: dispatch fails at sendToThread after the outcome row exists.
+            yield* automations.saveAutomation({
+              automationId: "r2-register-auto",
+              botId,
+              name: "Register Auto",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { prompt: "Register first", wakeBot: true },
+            });
+            const automationRun = yield* automations.runNow("r2-register-auto");
+            assert.equal(automationRun.status, "dispatch_failed");
+            const automationOutcome = yield* runOutcomes.getByCommand(
+              `bot-automation:${automationRun.runId}`,
+              "automation",
+            );
+            assert.equal(automationOutcome?.status, "pending");
+            assert.isNull(automationOutcome?.runId);
+            assert.equal(
+              automationOutcome?.userMessageId,
+              `bot-automation-message:${automationRun.runId}`,
+            );
+
+            // Group: the turn fails, yet the pre-registered row retains its user message id.
+            const group = yield* groups.createGroup({
+              name: "Register Room",
+              members: [{ botId }],
+            });
+            yield* groups.sendMessage({
+              groupId: group.id,
+              senderKind: "user",
+              text: `@${botId} register group`,
+              clientRequestId: "r2-register-group-msg",
+            });
+            yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            const groupTurn = (yield* groups.getTurnState(group.id)).turns[0];
+            assert.equal(groupTurn?.status, "failed");
+            const groupOutcome = yield* runOutcomes.getByCommand(
+              `bot-group-turn:${groupTurn?.turnId ?? ""}`,
+              "group",
+            );
+            assert.equal(groupOutcome?.status, "pending");
+            assert.isNull(groupOutcome?.runId);
+            assert.equal(
+              groupOutcome?.userMessageId,
+              `bot-group-turn-message:${groupTurn?.turnId ?? ""}`,
+            );
+
+            // Connector: dispatch is declined because the send failed, but the outcome exists.
+            const wiredHost = yield* LocalConnectorHostService.makeLocalConnectorHost(database, {
+              dispatchInboundEvent: makeConnectorDispatcher({
+                currentEnvironmentId: environmentId,
+                database,
+                repository,
+                conversation,
+                turnContext,
+                threadManagement,
+                threadControl,
+                runOutcomes,
+              }),
+            });
+            yield* wiredHost.connectAccount({
+              accountId: "tg-r2-register-account",
+              botId,
+              platform: "telegram",
+              externalAccountId: "tg-r2-register-bot",
+              ownerExternalId: "777",
+              config: { botToken, apiBaseUrl: mock.baseUrl },
+            });
+            const poll = yield* wiredHost.pollTelegramOnce("tg-r2-register-account");
+            const pollEvent = poll.events[0];
+            assert.equal(pollEvent?.disposition, "accepted");
+            const eventId =
+              pollEvent?.disposition === "accepted" ? pollEvent.message.eventId : "1201";
+            const connectorOutcome = yield* runOutcomes.getByCommand(
+              `bot-connector:telegram:tg-r2-register-account:${eventId}`,
+              "connector",
+            );
+            assert.equal(connectorOutcome?.status, "pending");
+            assert.isNull(connectorOutcome?.runId);
+            assert.equal(
+              connectorOutcome?.userMessageId,
+              `bot-connector-message:telegram:tg-r2-register-account:${eventId}`,
+            );
+          }),
+        {
+          wiredAutomation: true,
+          sendToThreadError: "target thread refused the send",
+        },
+      ),
+    );
+  },
+);
+
+it.effect(
+  "R2 P2-2: connector reply_failed/reply_unknown outcomes settle permanently instead of spinning",
+  () => {
+    const botToken = "tg-r2-fail-reply-token";
+    const update = {
+      update_id: 1301,
+      message: {
+        message_id: 401,
+        date: 1767225600,
+        chat: { id: 500, type: "private" },
+        from: { id: 777, is_bot: false, first_name: "Maya", username: "maya" },
+        text: "connector fail reply",
+      },
+    };
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    return withLoopbackTelegramServer(
+      botToken,
+      [update],
+      (mock) =>
+        withBotWsClient(
+          stage2Scopes,
+          ({ client }) =>
+            Effect.gen(function* () {
+              const created = yield* client[WS_METHODS.botCreate]({ name: "Connector Fail Bot" });
+              const botId = created.bot.botId;
+              const threadId = String(created.homeChat.threadId);
+              yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+              const database = yield* BotDatabase.BotDatabase;
+              const repository = yield* BotRepository.BotRepository;
+              const conversation = yield* BotConversationRuntime.BotConversationService;
+              const turnContext = yield* BotTurnContextService.BotTurnContextService;
+              const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+              const threadControl = yield* ThreadControlStore.ThreadControlStore;
+              const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+              const wiredHost = yield* LocalConnectorHostService.makeLocalConnectorHost(database, {
+                dispatchInboundEvent: makeConnectorDispatcher({
+                  currentEnvironmentId: environmentId,
+                  database,
+                  repository,
+                  conversation,
+                  turnContext,
+                  threadManagement,
+                  threadControl,
+                  runOutcomes,
+                }),
+              });
+              yield* wiredHost.connectAccount({
+                accountId: "tg-r2-fail-account",
+                botId,
+                platform: "telegram",
+                externalAccountId: "tg-r2-fail-bot",
+                ownerExternalId: "777",
+                config: { botToken, apiBaseUrl: mock.baseUrl },
+              });
+              const poll = yield* wiredHost.pollTelegramOnce("tg-r2-fail-account");
+              const pollEvent = poll.events[0];
+              assert.equal(pollEvent?.disposition, "accepted");
+              const eventId =
+                pollEvent?.disposition === "accepted" ? pollEvent.message.eventId : "1301";
+              projections[threadId] = {
+                runs: [
+                  {
+                    id: "run:bots-ws-test",
+                    status: "completed",
+                    userMessageId: `bot-connector-message:telegram:tg-r2-fail-account:${eventId}`,
+                  },
+                ],
+                messages: [
+                  {
+                    id: `bot-connector-message:telegram:tg-r2-fail-account:${eventId}`,
+                    role: "user",
+                    runId: "run:bots-ws-test",
+                    text: "connector fail reply",
+                    streaming: false,
+                  },
+                  {
+                    id: "message:r2-connector-fail-reply",
+                    role: "assistant",
+                    runId: "run:bots-ws-test",
+                    text: "This reply will fail",
+                    streaming: false,
+                  },
+                ],
+              };
+              yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+              const outcome = yield* runOutcomes.getByCommand(
+                `bot-connector:telegram:tg-r2-fail-account:${eventId}`,
+                "connector",
+              );
+              assert.equal(outcome?.status, "failed");
+              assert.equal(outcome?.errorCode, "reply_unknown");
+              assert.isNotNull(outcome?.deliveredAt);
+              assert.lengthOf(mock.sends(), 1);
+              yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+              assert.lengthOf(mock.sends(), 1);
+            }),
+          { wiredAutomation: true, nativeProjections: projections },
+        ),
+      { sendStatus: 500 },
+    );
+  },
 );

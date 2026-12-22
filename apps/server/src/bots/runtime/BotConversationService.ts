@@ -21,6 +21,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
@@ -34,6 +35,7 @@ import {
 } from "../core/BotCoreTypes.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { ensureBotGroupMemberChatsMachineIdSchema } from "../store/BotSchema.ts";
 import { botTemplate } from "../catalog/botTemplates.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
@@ -107,6 +109,7 @@ export interface BotGroupChatLookupInput {
   readonly botId: string;
   readonly groupId: string;
   readonly groupThreadId: string;
+  readonly machineId?: string | undefined;
 }
 
 export interface BotGroupChatReadyInput extends BotGroupChatLookupInput {
@@ -372,6 +375,32 @@ const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
   const bots = yield* BotService.BotService;
   const database = yield* BotDatabase.BotDatabase;
+  if (database.enabled) {
+    yield* database
+      .transaction(Effect.flatMap(SqlClient.SqlClient, ensureBotGroupMemberChatsMachineIdSchema))
+      .pipe(Effect.orDie);
+  }
+
+  // One ensureChatReady launch at a time per chat, so two callers never launch competing threads.
+  const chatReadyLocks = new Map<string, Semaphore.Semaphore>();
+  const withChatReadyLock = Effect.fn("BotConversationService.withChatReadyLock")(function* <
+    A,
+    E,
+    R,
+  >(chatId: string, effect: Effect.Effect<A, E, R>) {
+    let lock = chatReadyLocks.get(chatId);
+    if (lock === undefined) {
+      const fresh = yield* Semaphore.make(1);
+      const existing = chatReadyLocks.get(chatId);
+      if (existing === undefined) {
+        chatReadyLocks.set(chatId, fresh);
+        lock = fresh;
+      } else {
+        lock = existing;
+      }
+    }
+    return yield* lock.withPermits(1)(effect);
+  });
 
   const run = <A, E>(operation: string, effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
     database.transaction(effect).pipe(Effect.mapError((cause) => storageError(operation, cause)));
@@ -578,19 +607,57 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  type MarkReadyResult =
+    | { readonly kind: "ready" }
+    | { readonly kind: "conflict"; readonly winning: ChatBindingRow };
+
   const markReady = (input: {
     readonly chat: BotRepository.ChatRecord;
     readonly generation: number;
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly modelSelection: ModelSelection | undefined;
-  }) =>
+  }): Effect.Effect<
+    MarkReadyResult,
+    BotRepository.BotRepositoryStorageError | BotRepository.BotRepositoryDomainError
+  > =>
     run(
       "markChatBindingReady",
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
         Effect.gen(function* () {
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const operationId = bindingOperationId(input.chat.chatId, input.generation);
+          const currentRows = yield* sql<ChatBindingRow>`
+            SELECT
+              chat_id,
+              generation,
+              bot_id,
+              environment_id,
+              thread_id,
+              status,
+              operation_id,
+              is_current,
+              failure_json,
+              created_at,
+              updated_at
+            FROM chat_bindings
+            WHERE chat_id = ${input.chat.chatId}
+              AND is_current = 1
+              AND status = 'ready'
+              AND trim(thread_id) <> ''
+            LIMIT 1
+          `;
+          const current = currentRows[0];
+          if (current !== undefined && current.thread_id !== String(input.threadId)) {
+            yield* sql`
+              UPDATE chat_bindings
+              SET status = 'superseded', is_current = 0, updated_at = ${nowIso}
+              WHERE chat_id = ${input.chat.chatId}
+                AND generation = ${input.generation}
+                AND status = 'preparing'
+            `;
+            return { kind: "conflict" as const, winning: current };
+          }
           yield* sql`
             UPDATE chat_bindings
             SET is_current = 0, updated_at = ${nowIso}
@@ -662,6 +729,7 @@ const make = Effect.gen(function* () {
             input.generation,
             nowIso,
           );
+          return { kind: "ready" as const };
         }),
       ),
     );
@@ -845,13 +913,19 @@ const make = Effect.gen(function* () {
         preferredModelSelection,
       });
       if (outcome.ok) {
-        yield* markReady({
+        const ready = yield* markReady({
           chat: input.chat,
           generation: input.generation,
           environmentId: outcome.environmentId,
           threadId: outcome.threadId,
           modelSelection: preferredModelSelection,
         });
+        if (ready.kind === "conflict") {
+          yield* compensateOrphanChatThread({
+            chatId: input.chat.chatId,
+            threadId: outcome.threadId,
+          });
+        }
       } else {
         yield* markFailed({
           chat: input.chat,
@@ -977,34 +1051,39 @@ const make = Effect.gen(function* () {
   const ensureChatReady: BotConversationService["Service"]["ensureChatReady"] = Effect.fn(
     "BotConversationService.ensureChatReady",
   )(function* (botId, chatId) {
-    const bot = yield* repository.getBot(botId);
-    const chats = yield* repository.listChats(botId);
-    const chat = chats.find((candidate) => candidate.chatId === chatId);
-    if (chat === undefined) {
-      return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
-    }
-    if (chat.status !== "open") {
-      return yield* new BotRepository.BotValidationError({
-        field: "chatId",
-        reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
-      });
-    }
-    const existing = yield* readBindingRow(chatId);
-    if (
-      existing !== undefined &&
-      existing.status === "ready" &&
-      existing.is_current === 1 &&
-      existing.thread_id.trim().length > 0
-    ) {
-      return viewFor(chat, existing);
-    }
-    const generation = nextGenerationFor(existing);
-    return yield* ensureChatThreadReady({
-      bot,
-      chat,
-      generation,
-      preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
-    });
+    return yield* withChatReadyLock(
+      chatId,
+      Effect.gen(function* () {
+        const bot = yield* repository.getBot(botId);
+        const chats = yield* repository.listChats(botId);
+        const chat = chats.find((candidate) => candidate.chatId === chatId);
+        if (chat === undefined) {
+          return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
+        }
+        if (chat.status !== "open") {
+          return yield* new BotRepository.BotValidationError({
+            field: "chatId",
+            reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
+          });
+        }
+        const existing = yield* readBindingRow(chatId);
+        if (
+          existing !== undefined &&
+          existing.status === "ready" &&
+          existing.is_current === 1 &&
+          existing.thread_id.trim().length > 0
+        ) {
+          return viewFor(chat, existing);
+        }
+        const generation = nextGenerationFor(existing);
+        return yield* ensureChatThreadReady({
+          bot,
+          chat,
+          generation,
+          preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
+        });
+      }),
+    );
   });
 
   const compensateOrphanChatThread = Effect.fn("BotConversationService.compensateOrphanChatThread")(
@@ -1230,6 +1309,7 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const bot = yield* repository.getBot(input.botId);
     const title = trimOrNull(input.title) ?? `Group ${input.groupId}`;
+    const machineId = input.machineId ?? "";
     const resolvedChatId = yield* run(
       "ensureGroupChatReady",
       Effect.gen(function* () {
@@ -1239,6 +1319,7 @@ const make = Effect.gen(function* () {
             FROM bot_group_member_chats
             WHERE group_id = ${input.groupId}
               AND group_thread_id = ${input.groupThreadId}
+              AND machine_id = ${machineId}
               AND bot_id = ${input.botId}
             LIMIT 1
           `;
@@ -1251,6 +1332,7 @@ const make = Effect.gen(function* () {
           kind: "group",
           groupId: input.groupId,
           groupThreadId: input.groupThreadId,
+          machineId,
           memberActive: true,
         };
         yield* sql`
@@ -1288,6 +1370,7 @@ const make = Effect.gen(function* () {
             INSERT OR IGNORE INTO bot_group_member_chats (
               group_id,
               group_thread_id,
+              machine_id,
               bot_id,
               chat_id,
               created_at,
@@ -1295,6 +1378,7 @@ const make = Effect.gen(function* () {
             ) VALUES (
               ${input.groupId},
               ${input.groupThreadId},
+              ${machineId},
               ${input.botId},
               ${candidateChatId},
               ${nowIso},
@@ -1306,6 +1390,7 @@ const make = Effect.gen(function* () {
             FROM bot_group_member_chats
             WHERE group_id = ${input.groupId}
               AND group_thread_id = ${input.groupThreadId}
+              AND machine_id = ${machineId}
               AND bot_id = ${input.botId}
             LIMIT 1
           `;
@@ -1328,6 +1413,7 @@ const make = Effect.gen(function* () {
   const getGroupChatView: BotConversationService["Service"]["getGroupChatView"] = Effect.fn(
     "BotConversationService.getGroupChatView",
   )(function* (input) {
+    const machineId = input.machineId ?? "";
     const rows = yield* run(
       "getGroupChatView",
       Effect.flatMap(
@@ -1338,6 +1424,7 @@ const make = Effect.gen(function* () {
           FROM bot_group_member_chats
           WHERE group_id = ${input.groupId}
             AND group_thread_id = ${input.groupThreadId}
+            AND machine_id = ${machineId}
             AND bot_id = ${input.botId}
           LIMIT 1
         `,

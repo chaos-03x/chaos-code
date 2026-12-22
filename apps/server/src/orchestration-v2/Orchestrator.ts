@@ -20231,16 +20231,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
-    if (run.status !== "completed" || onTurnCompleted === undefined) return;
+    if (onTurnCompleted === undefined) return;
     const userMessage = records.messages.find((message) => message.id === run.userMessageId);
-    const ownerTurn =
+    const ownerMessageTurn =
       userMessage !== undefined &&
       userMessage.createdBy === "user" &&
       userMessage.scheduledTaskId === undefined &&
       userMessage.notification === undefined &&
       userMessage.delegatedCompletion === undefined &&
       !isSlashCommandMessage(userMessage);
-    if (!ownerTurn) return;
+    const ownerTurn = run.status === "completed" && ownerMessageTurn;
     const hasAssistantReply = records.turnItems.some(
       (item) =>
         item.type === "assistant_message" &&
@@ -20256,6 +20256,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId,
       runId: run.id,
       status: run.status,
+      ownerTurn,
       hasAssistantReply,
     }).pipe(
       Effect.catchCauseIf(

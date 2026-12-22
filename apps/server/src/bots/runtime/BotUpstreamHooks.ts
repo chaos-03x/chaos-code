@@ -46,6 +46,8 @@ export interface BotTurnCompletedInput {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly status: string;
+  /** True only for a completed run answering a real owner user turn. */
+  readonly ownerTurn: boolean;
   readonly hasAssistantReply: boolean;
 }
 

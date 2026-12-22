@@ -842,6 +842,13 @@ const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
            frozen_at = COALESCE(frozen_at, ${at}),
            updated_at = ${at}
        WHERE status = 'pending'`,
+    freezeRunOutcomes: `UPDATE ${schema}bot_run_outcomes
+       SET status = 'cancelled',
+           error_code = 'frozen_after_restore',
+           error_message = 'Frozen after backup restore',
+           updated_at = ${at}
+       WHERE status IN ('pending', 'settled')
+          OR (status = 'failed' AND delivered_at IS NULL)`,
   };
 };
 
@@ -876,6 +883,7 @@ const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => 
       }
       if (hasTable("bot_automation_runs")) db.exec(statements.freezeAutomationRuns);
       if (hasTable("bot_connector_outbound_intents")) db.exec(statements.freezeConnectorIntents);
+      if (hasTable("bot_run_outcomes")) db.exec(statements.freezeRunOutcomes);
       if (hasTable("bot_coordinator_state") && hasTable("bots")) {
         for (const statement of statements.reconfirmCoordinator) db.exec(statement);
       }
@@ -953,6 +961,9 @@ const freezeRestoredInFlightStateWithSql = Effect.fn(
   }
   if (yield* mainTableExistsWithSql(sql, "bot_connector_outbound_intents")) {
     yield* sql.unsafe(statements.freezeConnectorIntents);
+  }
+  if (yield* mainTableExistsWithSql(sql, "bot_run_outcomes")) {
+    yield* sql.unsafe(statements.freezeRunOutcomes);
   }
   if (
     (yield* mainTableExistsWithSql(sql, "bot_coordinator_state")) &&

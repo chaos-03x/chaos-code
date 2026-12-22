@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
@@ -633,6 +634,108 @@ it.effect("a non-retryable pre-send failure rejects the action instead of freezi
         assert.deepEqual(yield* outbox.listByStatus("frozen_unknown"), []);
         assert.deepEqual(yield* outbox.listByStatus("dispatched_unknown"), []);
       }),
+  ),
+);
+
+it.effect("releasePreSendFailure refuses an expired lease and keeps attempt_number stable", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const { outbox } = yield* makeHarness({ dispatchReceipt: false });
+      const action = makeAction({
+        actionId: "action-release-lease",
+        idempotencyKey: "idem-release-lease",
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const claimed = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: "lease-release-1",
+        leaseDurationMs: 60_000,
+      });
+      assert.equal(claimed[0]?.attemptNumber, 1);
+      yield* outbox.markDispatchedUnknown(action.actionId, { leaseId: "lease-release-1" });
+      const released = yield* outbox.releasePreSendFailure({
+        actionId: action.actionId,
+        leaseId: "lease-release-1",
+        errorMessage: "retry once",
+      });
+      assert.equal(released.status, "pending");
+      assert.equal(released.attemptNumber, 1);
+
+      // Claim, mark dispatched and move the lease into the past before releasing.
+      const secondClaim = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: "lease-release-expired",
+        leaseDurationMs: 60_000,
+      });
+      assert.equal(secondClaim[0]?.attemptNumber, 2);
+      yield* outbox.markDispatchedUnknown(action.actionId, {
+        leaseId: "lease-release-expired",
+      });
+      const database = yield* BotPersistence.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`
+            UPDATE bot_outbox_actions
+            SET lease_expires_at = '1969-01-01T00:00:00.000Z'
+            WHERE action_id = ${action.actionId}
+          `,
+        ),
+      );
+      const expired = yield* Effect.flip(
+        outbox.releasePreSendFailure({
+          actionId: action.actionId,
+          leaseId: "lease-release-expired",
+          errorMessage: "late release",
+        }),
+      );
+      assert.equal(expired._tag, "BotOutboxConflictError");
+      if (expired._tag === "BotOutboxConflictError") {
+        assert.include(expired.reason, "Outbox claim lease has expired");
+      }
+      const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+      assert.equal(stored.status, "dispatched_unknown");
+      assert.equal(stored.attemptNumber, 2);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);
+
+it.effect("releasePreSendFailure stops retrying at the cap and rejects the action", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const { outbox } = yield* makeHarness({ dispatchReceipt: false });
+      const action = makeAction({
+        actionId: "action-release-cap",
+        idempotencyKey: "idem-release-cap",
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const maxAttempts = BotActionOutbox.BOT_OUTBOX_MAX_PRE_SEND_ATTEMPTS;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: `lease-cap-${attempt}`,
+          leaseDurationMs: 60_000,
+        });
+        assert.equal(claimed[0]?.attemptNumber, attempt);
+        yield* outbox.markDispatchedUnknown(action.actionId, {
+          leaseId: `lease-cap-${attempt}`,
+        });
+        const released = yield* outbox.releasePreSendFailure({
+          actionId: action.actionId,
+          leaseId: `lease-cap-${attempt}`,
+          errorMessage: `retry ${attempt}`,
+        });
+        if (attempt < maxAttempts) {
+          assert.equal(released.status, "pending");
+          assert.equal(released.attemptNumber, attempt);
+        } else {
+          assert.equal(released.status, "rejected");
+          assert.equal(released.attemptNumber, maxAttempts);
+        }
+      }
+      assert.deepEqual(yield* outbox.listByStatus("pending"), []);
+      const rejected = yield* outbox.listByStatus("rejected");
+      assert.lengthOf(rejected, 1);
+      assert.equal(rejected[0]?.actionId, action.actionId);
+    }).pipe(Effect.provide(outboxLayer(files))),
   ),
 );
 

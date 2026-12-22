@@ -411,6 +411,27 @@ const errorMessageOf = (cause: unknown): string => {
   return String(cause);
 };
 
+const isDeterministicTargetRejection = (cause: unknown): boolean => {
+  let current: unknown = cause;
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (typeof current !== "object" || current === null) return false;
+    const record = current as { readonly _tag?: unknown; readonly cause?: unknown };
+    const tag = typeof record._tag === "string" ? record._tag : "";
+    if (
+      tag === "BotOrchestrationControlRejectedError" ||
+      tag === "ThreadManagementThreadArchivedError" ||
+      tag === "ThreadManagementThreadNotFoundError" ||
+      tag === "ThreadManagementRunOutputRejectedError" ||
+      tag === "ThreadControlDispatchRejectedError"
+    ) {
+      return true;
+    }
+    if (!("cause" in record)) return false;
+    current = record.cause;
+  }
+  return false;
+};
+
 export const chatSessionIdOf = (chat: BotRepository.ChatRecord): string =>
   typeof chat.metadata.sessionId === "string" && chat.metadata.sessionId.length > 0
     ? chat.metadata.sessionId
@@ -580,6 +601,38 @@ export const makeBotConnectorInboundDispatcher = (
       .join("\n\n");
     const commandId = `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
     const userMessageId = `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
+    const outcomeConsumerRef = {
+      platform: input.message.platform,
+      accountId: input.account.accountId,
+      inboundEventId: input.message.eventId,
+    };
+    const registered = yield* runOutcomes
+      .registerPending({
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId: bound.value.threadId,
+        commandId,
+        userMessageId,
+        runId: null,
+        consumerKind: "connector",
+        consumerRef: outcomeConsumerRef,
+      })
+      .pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Connector inbound dispatch could not register its run outcome", {
+                botId: bot.botId,
+                accountId: input.account.accountId,
+                eventId: input.message.eventId,
+                cause,
+              }).pipe(Effect.as(false)),
+        ),
+      );
+    if (!registered) {
+      return refuse("The connector run outcome could not be registered.");
+    }
     const sent = yield* sendBotThreadTurn(
       { threadManagement, threadControl, conversation: botConversation },
       {
@@ -589,7 +642,7 @@ export const makeBotConnectorInboundDispatcher = (
         text,
         commandId,
         messageId: userMessageId,
-        mode: "auto",
+        mode: "queue",
         createdBy: "agent",
       },
     ).pipe(
@@ -607,33 +660,31 @@ export const makeBotConnectorInboundDispatcher = (
       return refuse(`Thread ${bound.value.threadId} refused the connector turn.`);
     }
     const runId = sent.run?.id ? String(sent.run.id) : null;
-    yield* runOutcomes
-      .registerPending({
-        botId: bot.botId,
-        environmentId: String(currentEnvironmentId),
-        threadId: bound.value.threadId,
-        commandId,
-        userMessageId,
-        runId,
-        consumerKind: "connector",
-        consumerRef: {
-          platform: input.message.platform,
-          accountId: input.account.accountId,
-          inboundEventId: input.message.eventId,
-        },
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Connector inbound dispatch could not register its run outcome", {
-                botId: bot.botId,
-                accountId: input.account.accountId,
-                eventId: input.message.eventId,
-                cause,
-              }),
-        ),
-      );
+    if (runId !== null) {
+      yield* runOutcomes
+        .registerPending({
+          botId: bot.botId,
+          environmentId: String(currentEnvironmentId),
+          threadId: bound.value.threadId,
+          commandId,
+          userMessageId,
+          runId,
+          consumerKind: "connector",
+          consumerRef: outcomeConsumerRef,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Connector inbound dispatch could not enrich its run outcome", {
+                  botId: bot.botId,
+                  accountId: input.account.accountId,
+                  eventId: input.message.eventId,
+                  cause,
+                }),
+          ),
+        );
+    }
     return {
       dispatched: true,
       nativeRun: {
@@ -1111,7 +1162,14 @@ const makeBotRunOutcomeDeliverers = (
     ) {
       return { status: "delivered" as const };
     }
-    return { status: "retry" as const, errorCode: result.status };
+    if (result.status === "reply_pending") {
+      return { status: "retry" as const, errorCode: result.status };
+    }
+    return {
+      status: "permanent_failure" as const,
+      errorCode: result.status,
+      errorMessage: `Connector reply ended in ${result.status}.`,
+    };
   }),
   group: Effect.fn("BotRuntimeLayer.deliverGroupOutcome")(function* (
     outcome: BotRunOutcomeService.BotRunOutcomeRecord,
@@ -1141,47 +1199,65 @@ const makeBotRunOutcomeDeliverers = (
       return { status: "retry" as const, errorCode: "group_service_unavailable" };
     }
     if (outcome.status === "settled") {
-      if (outcome.quiet) {
-        yield* botGroups.settleQuietBotTurn({
+      return yield* Effect.gen(function* () {
+        if (outcome.quiet) {
+          yield* botGroups.settleQuietBotTurn({
+            groupId,
+            threadId,
+            turnId,
+            botId,
+            machineId,
+            generation,
+          });
+          return { status: "delivered" as const };
+        }
+        const text = (outcome.finalText ?? "").trim();
+        if (text.length === 0) {
+          yield* botGroups.settleQuietBotTurn({
+            groupId,
+            threadId,
+            turnId,
+            botId,
+            machineId,
+            generation,
+          });
+          return { status: "delivered" as const };
+        }
+        const recorded = yield* botGroups.recordBotReply({
           groupId,
           threadId,
-          turnId,
           botId,
           machineId,
-          generation,
-        });
-        return { status: "delivered" as const };
-      }
-      const text = (outcome.finalText ?? "").trim();
-      if (text.length === 0) {
-        yield* botGroups.settleQuietBotTurn({
-          groupId,
-          threadId,
           turnId,
-          botId,
-          machineId,
-          generation,
+          turnGeneration: generation,
+          clientRequestId: `group-turn:${turnId}`,
+          text,
         });
-        return { status: "delivered" as const };
-      }
-      const recorded = yield* botGroups.recordBotReply({
-        groupId,
-        threadId,
-        botId,
-        machineId,
-        turnGeneration: generation,
-        clientRequestId: `group-turn:${turnId}`,
-        text,
-      });
-      if (recorded.ok) return { status: "delivered" as const };
-      if (recorded.error === "stale_turn_generation" || recorded.error === "member_left_group") {
-        return { status: "delivered" as const };
-      }
-      return {
-        status: "permanent_failure" as const,
-        errorCode: `group_${recorded.error}`,
-        errorMessage: `Group reply was refused: ${recorded.error}`,
-      };
+        if (recorded.ok) return { status: "delivered" as const };
+        if (recorded.error === "stale_turn_generation" || recorded.error === "member_left_group") {
+          return { status: "delivered" as const };
+        }
+        return {
+          status: "permanent_failure" as const,
+          errorCode: `group_${recorded.error}`,
+          errorMessage: `Group reply was refused: ${recorded.error}`,
+        };
+      }).pipe(
+        Effect.catchTags({
+          BotGroupNotFoundError: (error) =>
+            Effect.succeed({
+              status: "permanent_failure" as const,
+              errorCode: "group_not_found",
+              errorMessage: error.message,
+            }),
+          BotGroupThreadNotFoundError: (error) =>
+            Effect.succeed({
+              status: "permanent_failure" as const,
+              errorCode: "group_thread_not_found",
+              errorMessage: error.message,
+            }),
+        }),
+      );
     }
     // A failed native run is settled onto the group turn by its checker; the outcome itself
     // is recorded delivered so it is never retried after the turn has failed.
@@ -1214,6 +1290,34 @@ const readBotThreadProjection = (
     ),
   );
 };
+
+const isBotActiveCoordinatorOnEnvironment = (
+  database: BotPersistence.BotDatabase["Service"],
+  botId: string,
+  environmentId: string,
+): Effect.Effect<boolean> =>
+  database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly status: string; readonly active_machine_id: string }>`
+            SELECT status, active_machine_id
+            FROM bot_coordinator_state
+            WHERE bot_id = ${botId}
+            LIMIT 1
+          `,
+      ),
+    )
+    .pipe(
+      Effect.map((rows) => {
+        const row = rows[0];
+        return (
+          row !== undefined && row.status === "active" && row.active_machine_id === environmentId
+        );
+      }),
+      Effect.orElseSucceed(() => false),
+    );
 
 export const layerBotTurnContextHook: Layer.Layer<
   BotUpstreamHooks.BotTurnContextHook,
@@ -1359,7 +1463,7 @@ export const layerBotTurnContextHook: Layer.Layer<
     const onTurnCompleted = Effect.fn("BotRuntimeLayer.onBotTurnCompleted")(function* (
       input: BotUpstreamHooks.BotTurnCompletedInput,
     ) {
-      if (input.status === "completed" && input.hasAssistantReply) {
+      if (input.status === "completed" && input.ownerTurn && input.hasAssistantReply) {
         yield* conversation.markKickoffDeliveredForHomeThread(input.environmentId, input.threadId);
       }
       const runOutcomes = yield* Effect.serviceOption(BotRunOutcomeService.BotRunOutcomeService);
@@ -1388,6 +1492,8 @@ export const layerBotTurnContextHook: Layer.Layer<
               envId,
               threadId,
             ),
+          canReconcileBot: (botId) =>
+            isBotActiveCoordinatorOnEnvironment(database, botId, environmentId),
           deliverers: makeBotRunOutcomeDeliverers({
             ...(automations === undefined ? {} : { automations }),
             ...(connectorHost === undefined ? {} : { connectorHost }),
@@ -2448,6 +2554,7 @@ const makeBotGroupTurnExecutor = (
         botId: bot.botId,
         groupId: turn.group.id,
         groupThreadId: turn.threadId ?? "",
+        machineId: turn.turn.machineId,
       })
       .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
     if (
@@ -2464,6 +2571,27 @@ const makeBotGroupTurnExecutor = (
     const threadId = String(groupChat.threadId);
     const commandId = `bot-group-turn:${turn.turn.turnId}`;
     const userMessageId = `bot-group-turn-message:${turn.turn.turnId}`;
+    const outcomeInput = {
+      botId: bot.botId,
+      environmentId: String(services.environmentId),
+      threadId,
+      commandId,
+      userMessageId,
+      consumerKind: "group" as const,
+      consumerRef: {
+        groupId: turn.group.id,
+        threadId: turn.threadId,
+        turnId: turn.turn.turnId,
+        botId: turn.turn.botId,
+        machineId: turn.turn.machineId,
+        generation: turn.turn.generation,
+      },
+    };
+    if (services.runOutcomes !== undefined) {
+      yield* services.runOutcomes
+        .registerPending({ ...outcomeInput, runId: null })
+        .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    }
     const sent = yield* sendBotThreadTurn(
       {
         threadManagement: services.threadManagement,
@@ -2477,7 +2605,7 @@ const makeBotGroupTurnExecutor = (
         text: botGroupTurnPrompt(turn),
         commandId,
         messageId: userMessageId,
-        mode: "auto",
+        mode: "queue",
         createdBy: "agent",
         // A group turn answers in the room member's own conversation thread. If that binding
         // is gone mid-flight, refuse instead of silently binding whatever thread it now points at.
@@ -2485,36 +2613,18 @@ const makeBotGroupTurnExecutor = (
       },
     ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
     const runId = sent.run?.id ? String(sent.run.id) : null;
-    if (services.runOutcomes !== undefined) {
-      yield* services.runOutcomes
-        .registerPending({
-          botId: bot.botId,
-          environmentId: String(services.environmentId),
-          threadId,
-          commandId,
-          userMessageId,
-          runId,
-          consumerKind: "group",
-          consumerRef: {
-            groupId: turn.group.id,
-            threadId: turn.threadId,
-            turnId: turn.turn.turnId,
-            botId: turn.turn.botId,
-            machineId: turn.turn.machineId,
-            generation: turn.turn.generation,
-          },
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning("Bot group turn could not register its run outcome", {
-                  groupId: turn.group.id,
-                  turnId: turn.turn.turnId,
-                  cause,
-                }),
-          ),
-        );
+    if (services.runOutcomes !== undefined && runId !== null) {
+      yield* services.runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot group turn could not enrich its run outcome", {
+                groupId: turn.group.id,
+                turnId: turn.turn.turnId,
+                cause,
+              }),
+        ),
+      );
     }
     return {
       status: "dispatched_async" as const,
@@ -2546,11 +2656,23 @@ const makeBotGroupDispatchedTurnChecker = (
     const projection = yield* services.threadManagement
       .getThreadProjection(ThreadId.make(threadId))
       .pipe(
-        Effect.map((value) => ({ runs: value.runs, messages: value.messages })),
+        Effect.map((value) =>
+          value === null || value === undefined
+            ? null
+            : { runs: value.runs, messages: value.messages },
+        ),
         Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot group turn checker could not read the dispatched thread", {
+                threadId,
+                cause,
+              }).pipe(Effect.as(null)),
         ),
       );
+    if (projection === null) {
+      return { status: "failed" as const, error: "dispatched_thread_projection_unavailable" };
+    }
     const extraction = BotRunOutcomeService.extractSettledRunOutcome(projection, {
       runId: turn.turn.dispatchedRunId ?? null,
       userMessageId: `${BOT_GROUP_TURN_MESSAGE_PREFIX}${turn.turn.turnId}`,
@@ -2924,19 +3046,33 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         };
       }
       const dispatchNativeDecision = Effect.fnUntraced(function* (commandId: string) {
-        const dispatchError = (reason: string) =>
-          new BotExecutionService.BotExecutionDispatchError({ reason });
+        const dispatchError = (
+          reason: string,
+          disposition: BotExecutionService.BotExecutionDispatchDisposition = "ambiguous_transport",
+          retryable?: boolean,
+        ) =>
+          new BotExecutionService.BotExecutionDispatchError({
+            reason,
+            disposition,
+            ...(retryable === undefined ? {} : { retryable }),
+          });
         let inputAnswers: Record<string, unknown> | undefined;
         if (decision.kind === "answer") {
           const text = decision.text?.trim() ?? "";
           if (text.length === 0) {
             return yield* dispatchError(
               `The decision for request ${origin.requestId} carries no answer text.`,
+              "pre_send_failed",
+              false,
             );
           }
           const projection = yield* threadService
             .getThreadProjection(origin.threadId)
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+            .pipe(
+              Effect.mapError((cause) =>
+                dispatchError(errorMessageOf(cause), "pre_send_failed", false),
+              ),
+            );
           const question = projection.turnItems.find(
             (item) =>
               item.type === "user_input_request" &&
@@ -2945,6 +3081,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           if (question === undefined || question.type !== "user_input_request") {
             return yield* dispatchError(
               `The question for request ${origin.requestId} was not found.`,
+              "pre_send_failed",
+              false,
             );
           }
           inputAnswers = Object.fromEntries(question.questions.map((entry) => [entry.id, text]));
@@ -2964,7 +3102,14 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
             createdBy: "system",
             creationSource: "server",
           })
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          .pipe(
+            Effect.mapError((cause) =>
+              dispatchError(
+                errorMessageOf(cause),
+                isDeterministicTargetRejection(cause) ? "target_rejected" : "ambiguous_transport",
+              ),
+            ),
+          );
         return {};
       });
       return {
@@ -3056,13 +3201,29 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           resolveTarget: resolveOutboxTarget,
           dispatch: Effect.fn("BotRuntimeLayer.dispatchOutboxAction")(function* (input) {
             const threadId = ThreadId.make(input.targetThreadId);
-            const dispatchError = (reason: string) =>
-              new BotExecutionService.BotExecutionDispatchError({ reason });
+            const dispatchError = (
+              reason: string,
+              disposition: BotExecutionService.BotExecutionDispatchDisposition = "ambiguous_transport",
+              retryable?: boolean,
+            ) =>
+              new BotExecutionService.BotExecutionDispatchError({
+                reason,
+                disposition,
+                ...(retryable === undefined ? {} : { retryable }),
+              });
             const shell = yield* threadManagement
               .getThreadShell(threadId)
-              .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+              .pipe(
+                Effect.mapError((cause) =>
+                  dispatchError(errorMessageOf(cause), "pre_send_failed", true),
+                ),
+              );
             if (shell === null) {
-              return yield* dispatchError(`Thread ${input.targetThreadId} was not found.`);
+              return yield* dispatchError(
+                `Thread ${input.targetThreadId} was not found.`,
+                "pre_send_failed",
+                false,
+              );
             }
             const sent = yield* threadManagement
               .sendToThread({
@@ -3081,7 +3242,16 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                   ? {}
                   : { botControl: input.botControl }),
               })
-              .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+              .pipe(
+                Effect.mapError((cause) =>
+                  dispatchError(
+                    errorMessageOf(cause),
+                    isDeterministicTargetRejection(cause)
+                      ? "target_rejected"
+                      : "ambiguous_transport",
+                  ),
+                ),
+              );
             return { runId: String(sent.run.id) };
           }),
         }).drainLocalOutbox(nowIso);
@@ -3120,6 +3290,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               envId,
               threadId,
             ),
+          canReconcileBot: (botId) =>
+            isBotActiveCoordinatorOnEnvironment(database, botId, String(currentEnvironmentId)),
           deliverers: makeBotRunOutcomeDeliverers({
             ...(automations === undefined ? {} : { automations }),
             ...(connectorHost === undefined ? {} : { connectorHost }),
@@ -3321,6 +3493,22 @@ export const layerServerIntegrations: Layer.Layer<
             .join("\n\n");
           const commandId = `bot-automation:${input.run.runId}`;
           const userMessageId = `bot-automation-message:${input.run.runId}`;
+          const outcomeInput = {
+            botId: bot.botId,
+            environmentId: String(currentEnvironmentId),
+            threadId: bound.value.threadId,
+            commandId,
+            userMessageId,
+            consumerKind: "automation" as const,
+            consumerRef: {
+              automationRunId: input.run.runId,
+              automationId: input.automation.automationId,
+              wakeBot: input.wakeBot,
+            },
+          };
+          yield* runOutcomes
+            .registerPending({ ...outcomeInput, runId: null })
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           const sent = yield* sendBotThreadTurn(
             { threadManagement, threadControl, conversation: botConversation },
             {
@@ -3330,28 +3518,25 @@ export const layerServerIntegrations: Layer.Layer<
               text,
               commandId,
               messageId: userMessageId,
-              mode: "auto",
+              mode: "queue",
               createdBy: "agent",
               allowInitialBind: true,
             },
           ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           const runId = sent.run?.id ? String(sent.run.id) : null;
-          yield* runOutcomes
-            .registerPending({
-              botId: bot.botId,
-              environmentId: String(currentEnvironmentId),
-              threadId: bound.value.threadId,
-              commandId,
-              userMessageId,
-              runId,
-              consumerKind: "automation",
-              consumerRef: {
-                automationRunId: input.run.runId,
-                automationId: input.automation.automationId,
-                wakeBot: input.wakeBot,
-              },
-            })
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          if (runId !== null) {
+            yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Bot automation dispatch could not enrich its run outcome", {
+                      botId: bot.botId,
+                      automationRunId: input.run.runId,
+                      cause,
+                    }),
+              ),
+            );
+          }
           return {
             environmentId: String(currentEnvironmentId),
             threadId: bound.value.threadId,

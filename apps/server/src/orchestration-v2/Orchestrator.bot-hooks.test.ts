@@ -84,7 +84,12 @@ const threadOf = (threadId: ThreadId): OrchestrationV2AppThread => ({
   deletedAt: null,
 });
 
-const runOf = (threadId: ThreadId, runId: RunId, messageId: MessageId): OrchestrationV2Run => ({
+const runOf = (
+  threadId: ThreadId,
+  runId: RunId,
+  messageId: MessageId,
+  status: OrchestrationV2Run["status"] = "completed",
+): OrchestrationV2Run => ({
   id: runId,
   threadId,
   ordinal: 1,
@@ -94,7 +99,7 @@ const runOf = (threadId: ThreadId, runId: RunId, messageId: MessageId): Orchestr
   userMessageId: messageId,
   rootNodeId: null,
   activeAttemptId: null,
-  status: "completed",
+  status,
   requestedAt: now,
   startedAt: now,
   completedAt: now,
@@ -108,6 +113,8 @@ const terminalEvents = (input: {
   readonly messageId: MessageId;
   readonly userText: string | null;
   readonly assistantText: string | null;
+  readonly runStatus?: OrchestrationV2Run["status"];
+  readonly userCreatedBy?: "user" | "agent" | "system";
 }): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const events: Array<OrchestrationV2DomainEvent> = [
     {
@@ -134,7 +141,7 @@ const terminalEvents = (input: {
         text: input.userText,
         attachments: [],
         streaming: false,
-        createdBy: "user",
+        createdBy: input.userCreatedBy ?? "user",
         creationSource: "web",
         createdAt: now,
         updatedAt: now,
@@ -177,7 +184,7 @@ const terminalEvents = (input: {
     threadId: input.threadId,
     runId: input.runId,
     occurredAt: now,
-    payload: runOf(input.threadId, input.runId, input.messageId),
+    payload: runOf(input.threadId, input.runId, input.messageId, input.runStatus),
   });
   return events;
 };
@@ -217,6 +224,7 @@ it.effect("a NO_REPLY reply does not count as a bot assistant reply", () =>
       const quiet = yield* Queue.take(completed);
       assert.equal(quiet.threadId, quietThread);
       assert.equal(quiet.runId, quietRun);
+      assert.isTrue(quiet.ownerTurn);
       assert.isFalse(quiet.hasAssistantReply);
 
       const substantiveThread = ThreadId.make("thread:bot-substantive");
@@ -233,6 +241,7 @@ it.effect("a NO_REPLY reply does not count as a bot assistant reply", () =>
       const substantive = yield* Queue.take(completed);
       assert.equal(substantive.threadId, substantiveThread);
       assert.equal(substantive.runId, substantiveRun);
+      assert.isTrue(substantive.ownerTurn);
       assert.isTrue(substantive.hasAssistantReply);
     }).pipe(Effect.provide(hookLayer(hook)), Effect.scoped);
   }),
@@ -258,6 +267,11 @@ it.effect(
             assistantText: "Cleared.",
           }),
         });
+        const slashCompletion = yield* Queue.take(completed);
+        assert.equal(slashCompletion.threadId, clearThread);
+        assert.isFalse(slashCompletion.ownerTurn);
+        assert.isTrue(slashCompletion.hasAssistantReply);
+
         const pathThread = ThreadId.make("thread:bot-path");
         const pathRun = RunId.make("run:bot-path");
         yield* sink.write({
@@ -272,7 +286,8 @@ it.effect(
         const pathCompletion = yield* Queue.take(completed);
         assert.equal(pathCompletion.threadId, pathThread);
         assert.equal(pathCompletion.runId, pathRun);
-        assert.equal(yield* Queue.size(completed), 0);
+        assert.isTrue(pathCompletion.ownerTurn);
+        assert.isTrue(pathCompletion.hasAssistantReply);
 
         const missingMessageThread = ThreadId.make("thread:bot-missing-message");
         yield* sink.write({
@@ -284,20 +299,58 @@ it.effect(
             assistantText: "No user message.",
           }),
         });
-        const nextThread = ThreadId.make("thread:bot-after-missing");
-        const nextRun = RunId.make("run:bot-after-missing");
+        const missingCompletion = yield* Queue.take(completed);
+        assert.equal(missingCompletion.threadId, missingMessageThread);
+        assert.isFalse(missingCompletion.ownerTurn);
+        assert.equal(yield* Queue.size(completed), 0);
+      }).pipe(Effect.provide(hookLayer(hook)), Effect.scoped);
+    }),
+);
+
+it.effect(
+  "agent-created and failed bot runs still reach onTurnCompleted with ownerTurn false",
+  () =>
+    Effect.gen(function* () {
+      const completed = yield* Queue.unbounded<BotUpstreamHooks.BotTurnCompletedInput>();
+      const hook = baseHook({
+        onTurnCompleted: (input) => Queue.offer(completed, input).pipe(Effect.asVoid),
+      });
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const agentThread = ThreadId.make("thread:bot-agent-run");
         yield* sink.write({
           events: terminalEvents({
-            threadId: nextThread,
-            runId: nextRun,
-            messageId: MessageId.make("message:bot-after-missing"),
-            userText: "Continue",
-            assistantText: "Done.",
+            threadId: agentThread,
+            runId: RunId.make("run:bot-agent"),
+            messageId: MessageId.make("message:bot-agent"),
+            userText: "Automation prompt",
+            userCreatedBy: "agent",
+            assistantText: "Agent finished.",
           }),
         });
-        const nextCompletion = yield* Queue.take(completed);
-        assert.equal(nextCompletion.threadId, nextThread);
-        assert.equal(nextCompletion.runId, nextRun);
+        const agentCompletion = yield* Queue.take(completed);
+        assert.equal(agentCompletion.threadId, agentThread);
+        assert.equal(agentCompletion.status, "completed");
+        assert.isFalse(agentCompletion.ownerTurn);
+        assert.isTrue(agentCompletion.hasAssistantReply);
+
+        const failedThread = ThreadId.make("thread:bot-failed-run");
+        yield* sink.write({
+          events: terminalEvents({
+            threadId: failedThread,
+            runId: RunId.make("run:bot-failed"),
+            messageId: MessageId.make("message:bot-failed"),
+            userText: "Owner prompt",
+            assistantText: null,
+            runStatus: "failed",
+          }),
+        });
+        const failedCompletion = yield* Queue.take(completed);
+        assert.equal(failedCompletion.threadId, failedThread);
+        assert.equal(failedCompletion.status, "failed");
+        assert.isFalse(failedCompletion.ownerTurn);
+        assert.isFalse(failedCompletion.hasAssistantReply);
+        assert.equal(yield* Queue.size(completed), 0);
       }).pipe(Effect.provide(hookLayer(hook)), Effect.scoped);
     }),
 );

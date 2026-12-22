@@ -395,6 +395,8 @@ export interface RecordBotReplyInput {
    */
   readonly machineId?: string | undefined;
   readonly turnGeneration: number;
+  /** Anchors the reply to one exact in-flight turn; omitted keeps the first matching turn. */
+  readonly turnId?: string | undefined;
   readonly text: string;
   readonly clientRequestId: string;
 }
@@ -1443,10 +1445,55 @@ export const layerWithOptions = (
         );
       });
 
+      const tableExistsOnSql = (sql: SqlClient.SqlClient, table: string) =>
+        sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${table} LIMIT 1
+        `.pipe(Effect.map((rows) => rows.length > 0));
+
       const deleteGroup = Effect.fn("BotGroupService.deleteGroup")(function* (groupId: string) {
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const nowIso = yield* currentIso;
+            if (yield* tableExistsOnSql(sql, "bot_group_member_chats")) {
+              const chats = yield* sql<{ readonly chat_id: string }>`
+                SELECT DISTINCT chat_id FROM bot_group_member_chats WHERE group_id = ${groupId}
+              `;
+              const hasChats = yield* tableExistsOnSql(sql, "chats");
+              const hasBindings = yield* tableExistsOnSql(sql, "chat_bindings");
+              for (const memberChat of chats) {
+                if (hasChats) {
+                  yield* sql`
+                    UPDATE chats
+                    SET
+                      status = 'closed',
+                      closed_at = COALESCE(closed_at, ${nowIso}),
+                      updated_at = ${nowIso}
+                    WHERE chat_id = ${memberChat.chat_id}
+                  `;
+                }
+                if (hasBindings) {
+                  yield* sql`
+                    UPDATE chat_bindings
+                    SET status = 'closed', is_current = 0, updated_at = ${nowIso}
+                    WHERE chat_id = ${memberChat.chat_id}
+                  `;
+                }
+              }
+            }
+            if (yield* tableExistsOnSql(sql, "bot_run_outcomes")) {
+              yield* sql`
+                UPDATE bot_run_outcomes
+                SET
+                  status = 'cancelled',
+                  error_code = 'group_deleted',
+                  error_message = 'The group was deleted',
+                  updated_at = ${nowIso}
+                WHERE consumer_kind = 'group'
+                  AND status IN ('pending', 'settled')
+                  AND json_extract(consumer_ref_json, '$.groupId') = ${groupId}
+              `;
+            }
             const rows = yield* sql<{ readonly group_id: string }>`
               DELETE FROM bot_groups WHERE group_id = ${groupId} RETURNING group_id
             `;
@@ -1908,6 +1955,7 @@ export const layerWithOptions = (
             const turnIndex = state.turns.findIndex(
               (turn) =>
                 IN_FLIGHT_TURN_STATUSES.has(turn.status) &&
+                (input.turnId === undefined || turn.turnId === input.turnId) &&
                 turn.generation === input.turnGeneration &&
                 turn.botId === input.botId &&
                 turn.machineId === sender.machineId &&
@@ -2237,6 +2285,7 @@ export const layerWithOptions = (
             threadId: candidate.threadKey === "" ? null : candidate.threadKey,
             botId: turn.botId,
             machineId: turn.machineId,
+            turnId: turn.turnId,
             turnGeneration: turn.generation,
             clientRequestId: `group-turn:${turn.turnId}`,
             text,
@@ -2346,6 +2395,7 @@ export const layerWithOptions = (
               threadId: candidate.threadKey === "" ? null : candidate.threadKey,
               botId: turn.botId,
               machineId: turn.machineId,
+              turnId: turn.turnId,
               turnGeneration: turn.generation,
               clientRequestId: `group-turn:${turn.turnId}`,
               text: execution.text,

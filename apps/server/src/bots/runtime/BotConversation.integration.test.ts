@@ -5,12 +5,15 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProjectId,
   RunId,
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -26,8 +29,10 @@ import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotSchema from "../store/BotSchema.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotConversationService from "./BotConversationService.ts";
@@ -37,6 +42,7 @@ import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -148,6 +154,78 @@ const layerConversationRuntime = (stateDir: string) => {
 
 type ConversationServices = Layer.Success<ReturnType<typeof layerConversationRuntime>>;
 
+const scriptedConversationLayer = (
+  stateDir: string,
+  script: {
+    readonly launched: Array<string>;
+    readonly deleted: Array<string>;
+    readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
+  },
+) => {
+  const database = BotDatabase.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+  const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+  const botService = BotService.layer.pipe(Layer.provideMerge(repository));
+  const launchLayer = Layer.succeed(
+    ThreadLaunchService.ThreadLaunchService,
+    ThreadLaunchService.ThreadLaunchService.of({
+      launch: (
+        input: Parameters<ThreadLaunchService.ThreadLaunchService["Service"]["launch"]>[0],
+      ) =>
+        Effect.gen(function* () {
+          script.launched.push(String(input.commandId));
+          const threadId = yield* script.onLaunch(String(input.commandId));
+          return { threadId, projection: {} as never, resumed: false };
+        }),
+      checkWorktreeBase: () => Effect.void,
+      isNonGitProject: () => Effect.succeed(false),
+      childWorktreeRepositories: () => Effect.undefined,
+      resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+      retryPreparation: () => Effect.die(new Error("unused in scripted conversation")),
+      prepareRun: () => Effect.void,
+    } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
+  );
+  const foldersLayer = Layer.succeed(
+    ManagedProjectFolders.ManagedProjectFolders,
+    ManagedProjectFolders.ManagedProjectFolders.of({
+      scratchRoot: Effect.succeedSome("/tmp/bot-conversation-scratch"),
+      settledScratchRoot: Effect.succeedSome("/tmp/bot-conversation-scratch"),
+      ensureScratchProject: Effect.succeed({
+        projectId: ProjectId.make("project:bot-conversation-test"),
+      }),
+      isScratchProject: () => Effect.succeed(true),
+      folderForThread: () => Effect.succeedNone,
+      namedProjectsRoot: "/tmp/bot-conversation-projects",
+      createNamedProject: () => Effect.die(new Error("unused in scripted conversation")),
+    }),
+  );
+  const threadManagementLayer = Layer.succeed(
+    ThreadManagementService.ThreadManagementService,
+    ThreadManagementService.ThreadManagementService.of({
+      dispatch: (
+        command: Parameters<
+          ThreadManagementService.ThreadManagementService["Service"]["dispatch"]
+        >[0],
+      ) =>
+        Effect.sync(() => {
+          const threadId = "threadId" in command ? String(command.threadId) : "";
+          script.deleted.push(`${command.type}:${threadId}`);
+          return { sequence: 1, storedEvents: [] };
+        }),
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+  );
+  return BotConversationService.layer.pipe(
+    Layer.provideMerge(botService),
+    Layer.provideMerge(repository),
+    Layer.provideMerge(database),
+    Layer.provideMerge(launchLayer),
+    Layer.provideMerge(foldersLayer),
+    Layer.provideMerge(threadManagementLayer),
+    Layer.provideMerge(ProviderRegistryMock.layer([provider])),
+  );
+};
+
 const cleanupStateDir = (stateDir: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -164,6 +242,27 @@ const withConversationRuntime = <A, E>(
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-conversation-" });
     return yield* use(stateDir).pipe(
       Effect.provide(layerConversationRuntime(stateDir).pipe(Layer.orDie)),
+      Effect.ensuring(cleanupStateDir(stateDir)),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+type ScriptedConversationServices = Layer.Success<ReturnType<typeof scriptedConversationLayer>>;
+
+const withScriptedConversation = <A, E>(
+  script: {
+    readonly launched: Array<string>;
+    readonly deleted: Array<string>;
+    readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
+  },
+  use: (stateDir: string) => Effect.Effect<A, E, ScriptedConversationServices>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-conversation-scripted-" });
+    return yield* use(stateDir).pipe(
+      Effect.provide(scriptedConversationLayer(stateDir, script).pipe(Layer.orDie)),
       Effect.ensuring(cleanupStateDir(stateDir)),
       Effect.provideService(Path.Path, path),
     );
@@ -421,6 +520,7 @@ it.live(
           threadId: homeThreadId,
           runId: RunId.make("run-second"),
           status: "completed",
+          ownerTurn: true,
           hasAssistantReply: true,
         });
         assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "delivered");
@@ -486,6 +586,7 @@ it.live(
           threadId: homeThreadId,
           runId: RunId.make("run-compaction-first"),
           status: "completed",
+          ownerTurn: true,
           hasAssistantReply: true,
         });
         assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
@@ -596,6 +697,7 @@ it.live("first run rides Home turns and ends only after a completed Home reply",
           threadId: homeThreadId,
           runId: RunId.make(rejected.runId),
           status: rejected.status,
+          ownerTurn: rejected.status === "completed",
           hasAssistantReply: rejected.hasAssistantReply,
         });
         assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
@@ -645,6 +747,7 @@ it.live("first run rides Home turns and ends only after a completed Home reply",
           threadId: sideThreadId,
           runId: RunId.make("run-side"),
           status: "completed",
+          ownerTurn: true,
           hasAssistantReply: true,
         });
         assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
@@ -655,6 +758,7 @@ it.live("first run rides Home turns and ends only after a completed Home reply",
         threadId: homeThreadId,
         runId: RunId.make("run-home-done"),
         status: "completed",
+        ownerTurn: true,
         hasAssistantReply: true,
       });
       assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
@@ -1582,6 +1686,286 @@ it.live("ensureGroupChatReady is idempotent for the same group thread and bot", 
       assert.equal(third.chat.title, "First title");
     }),
   ),
+);
+
+it.live("ensureGroupChatReady scopes the same bot id per machine", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const database = yield* BotDatabase.BotDatabase;
+      const created = yield* conversation.createBot({ name: "Machine scoped group bot" });
+      const botId = created.bot.botId;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            INSERT INTO bot_groups (
+              group_id, name, reply_mode_json, scope, created_at, updated_at
+            ) VALUES (
+              'group-machine', 'Machine', '{"kind":"mentions"}', 'group_room',
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+            )
+          `,
+        ),
+      );
+      const machineA = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-machine",
+        groupThreadId: "topic-1",
+        machineId: "machine-a",
+        title: "Machine A room",
+      });
+      const machineB = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-machine",
+        groupThreadId: "topic-1",
+        machineId: "machine-b",
+        title: "Machine B room",
+      });
+      const legacy = yield* conversation.ensureGroupChatReady({
+        botId,
+        groupId: "group-machine",
+        groupThreadId: "topic-1",
+      });
+      assert.equal(machineA.locationState, "ready");
+      assert.equal(machineB.locationState, "ready");
+      assert.equal(legacy.locationState, "ready");
+      assert.notEqual(machineA.chat.chatId, machineB.chat.chatId);
+      assert.notEqual(machineA.threadId, machineB.threadId);
+      assert.notEqual(machineA.chat.chatId, legacy.chat.chatId);
+      assert.equal(
+        (yield* conversation.getGroupChatView({
+          botId,
+          groupId: "group-machine",
+          groupThreadId: "topic-1",
+          machineId: "machine-a",
+        }))?.chat.chatId,
+        machineA.chat.chatId,
+      );
+      assert.equal(
+        (yield* conversation.getGroupChatView({
+          botId,
+          groupId: "group-machine",
+          groupThreadId: "topic-1",
+          machineId: "machine-b",
+        }))?.chat.chatId,
+        machineB.chat.chatId,
+      );
+      const rows = yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly machine_id: string; readonly chat_id: string }>`
+              SELECT machine_id, chat_id FROM bot_group_member_chats
+              WHERE group_id = 'group-machine'
+              ORDER BY machine_id ASC
+            `,
+        ),
+      );
+      assert.deepStrictEqual(
+        rows.map((row) => row.machine_id),
+        ["", "machine-a", "machine-b"],
+      );
+    }),
+  ),
+);
+
+it.live("concurrent ensureChatReady reuses one launched thread per chat", () =>
+  Effect.gen(function* () {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    let launchCount = 0;
+    const onLaunch = () =>
+      Effect.sync(() => {
+        launchCount += 1;
+        return ThreadId.make(`thread:scripted-${launchCount}`);
+      });
+    yield* withScriptedConversation({ launched, deleted, onLaunch }, () =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const database = yield* BotDatabase.BotDatabase;
+        const created = yield* conversation.createBot({ name: "Concurrent launch bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chat.chatId;
+        assert.lengthOf(launched, 1);
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+            UPDATE chat_bindings
+            SET status = 'superseded', is_current = 0
+            WHERE chat_id = ${chatId}
+          `,
+          ),
+        );
+        // Two concurrent callers must share one launch, not mint competing threads.
+        const results = yield* Effect.all(
+          [
+            conversation.ensureChatReady(botId, chatId),
+            conversation.ensureChatReady(botId, chatId),
+          ],
+          { concurrency: 2 },
+        );
+        assert.lengthOf(launched, 2);
+        assert.deepEqual(deleted, []);
+        assert.equal(results[0]?.locationState, "ready");
+        assert.equal(results[1]?.locationState, "ready");
+        assert.equal(String(results[0]?.threadId), "thread:scripted-2");
+        assert.equal(results[0]?.threadId, results[1]?.threadId);
+        const bindings = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly status: string; readonly is_current: number }>`
+                SELECT status, is_current FROM chat_bindings WHERE chat_id = ${chatId}
+              `,
+          ),
+        );
+        assert.equal(
+          bindings.filter((row) => row.status === "ready" && Number(row.is_current) === 1).length,
+          1,
+        );
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("markReady compensates an orphan launch when a competing ready binding wins", () =>
+  Effect.gen(function* () {
+    const launchEntered = yield* Deferred.make<void>();
+    const releaseLaunch = yield* Deferred.make<void>();
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    let launchCount = 0;
+    yield* withScriptedConversation(
+      {
+        launched,
+        deleted,
+        onLaunch: () =>
+          Effect.gen(function* () {
+            launchCount += 1;
+            if (launchCount === 1) return ThreadId.make("thread:conflict-home");
+            yield* Deferred.succeed(launchEntered, undefined);
+            yield* Deferred.await(releaseLaunch);
+            return ThreadId.make("thread:orphan-launch");
+          }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const database = yield* BotDatabase.BotDatabase;
+          const created = yield* conversation.createBot({ name: "Conflict bot" });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chat.chatId;
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              UPDATE chat_bindings
+              SET status = 'superseded', is_current = 0
+              WHERE chat_id = ${chatId}
+            `,
+            ),
+          );
+          const pending = yield* conversation
+            .ensureChatReady(botId, chatId)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(launchEntered);
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              UPDATE chat_bindings
+              SET
+                status = 'ready',
+                is_current = 1,
+                thread_id = 'thread:competing-winner',
+                environment_id = ${String(environmentId)},
+                operation_id = 'op-winning',
+                updated_at = '2026-01-01T00:00:00.000Z'
+              WHERE chat_id = ${chatId} AND generation = 2
+            `,
+            ),
+          );
+          yield* Deferred.succeed(releaseLaunch, undefined);
+          const view = yield* Fiber.join(pending);
+          assert.equal(String(view.threadId), "thread:competing-winner");
+          assert.include(deleted, "thread.delete:thread:orphan-launch");
+        }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live(
+  "non-owner terminal turn completion reconciles outcomes without consuming the Home kickoff",
+  () =>
+    withConversationRuntime(() =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const outcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const database = yield* BotDatabase.BotDatabase;
+        const created = yield* conversation.createBot({ name: "Hook Reconcile Bot" });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+
+        const outcome = yield* outcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId: String(homeThreadId),
+          commandId: "cmd-non-owner-hook",
+          userMessageId: "msg-non-owner-hook",
+          runId: "run-non-owner-hook",
+          consumerKind: "group",
+          consumerRef: {
+            groupId: "missing-hook-group",
+            turnId: "turn-non-owner-hook",
+            botId,
+            generation: 0,
+            machineId: "local",
+          },
+        });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              UPDATE bot_run_outcomes
+              SET status = 'settled', final_text = 'Non-owner reply', quiet = 0,
+                  settled_at = '2026-01-01T00:00:00.000Z'
+              WHERE outcome_id = ${outcome.outcomeId}
+            `,
+          ),
+        );
+
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make("run-agent-completed"),
+          status: "completed",
+          ownerTurn: false,
+          hasAssistantReply: true,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make("run-agent-failed"),
+          status: "failed",
+          ownerTurn: false,
+          hasAssistantReply: false,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+        const after = yield* outcomes.getOutcome(outcome.outcomeId);
+        assert.equal(after?.status, "failed");
+        assert.equal(after?.errorCode, "group_not_found");
+        assert.isNotNull(after?.deliveredAt);
+      }),
+    ),
 );
 
 it("caps remembered provider sessions per thread by evicting the oldest entry", () => {

@@ -3615,6 +3615,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           Effect.fail(
             new BotExecutionService.BotExecutionDispatchError({
               reason: "A bot RPC never dispatches outbox actions.",
+              disposition: "target_rejected",
             }),
           ),
       });

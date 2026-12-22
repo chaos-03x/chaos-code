@@ -1839,3 +1839,97 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "P0-1 offline restore freezes pending and settled run outcomes before the restored epoch can run",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "outcome-freeze-state");
+        const blobDir = path.join(root, "outcome-freeze-blobs");
+        const backupDir = path.join(root, "outcome-freeze-backup");
+        const restoredStateDir = path.join(root, "outcome-freeze-restored");
+        const nowIso = "2026-01-01T00:00:00.000Z";
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-outcome-freeze", name: "Outcome Freeze" });
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const rows = [
+                  ["outcome-freeze-pending", "pending", null],
+                  ["outcome-freeze-settled", "settled", null],
+                  ["outcome-freeze-failed-undelivered", "failed", null],
+                  ["outcome-freeze-failed-delivered", "failed", nowIso],
+                ] as const;
+                for (const [outcomeId, status, deliveredAt] of rows) {
+                  yield* sql`
+                    INSERT INTO bot_run_outcomes (
+                      outcome_id, bot_id, environment_id, thread_id, command_id,
+                      consumer_kind, consumer_ref_json, status, final_text, quiet,
+                      created_at, updated_at, delivered_at
+                    ) VALUES (
+                      ${outcomeId}, 'bot-outcome-freeze', 'env-old', 'thread-old', ${`cmd-${outcomeId}`},
+                      'group', '{"groupId":"group-old"}', ${status}, NULL, 0,
+                      ${nowIso}, ${nowIso}, ${deliveredAt}
+                    )
+                  `;
+                }
+              }),
+            ),
+          );
+          yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(restoredStateDir, "bots.sqlite"),
+          targetBlobDir: path.join(restoredStateDir, "home-blobs"),
+        });
+
+        const outcomes = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly outcome_id: string;
+                  readonly status: string;
+                  readonly error_code: string | null;
+                  readonly error_message: string | null;
+                  readonly delivered_at: string | null;
+                }>`
+                SELECT outcome_id, status, error_code, error_message, delivered_at
+                FROM bot_run_outcomes
+                ORDER BY outcome_id ASC
+              `,
+            ),
+          );
+        }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
+
+        for (const id of [
+          "outcome-freeze-pending",
+          "outcome-freeze-settled",
+          "outcome-freeze-failed-undelivered",
+        ]) {
+          const row = outcomes.find((candidate) => candidate.outcome_id === id);
+          assert.equal(row?.status, "cancelled");
+          assert.equal(row?.error_code, "frozen_after_restore");
+          assert.equal(row?.error_message, "Frozen after backup restore");
+        }
+        const delivered = outcomes.find(
+          (candidate) => candidate.outcome_id === "outcome-freeze-failed-delivered",
+        );
+        assert.equal(delivered?.status, "failed");
+        assert.equal(delivered?.delivered_at, nowIso);
+      }),
+    ),
+);

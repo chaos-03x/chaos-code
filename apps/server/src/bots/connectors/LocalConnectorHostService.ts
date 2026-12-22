@@ -16,6 +16,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -1130,6 +1131,16 @@ const makeService = (
           WHERE platform = ${result.route.platform}
             AND account_id = ${result.route.accountId}
             AND event_id = ${result.message.eventId}
+            AND (
+              dispatch_status IS NULL
+              OR dispatch_status NOT IN (
+                'replied',
+                'completed_quiet',
+                'run_failed',
+                'reply_failed',
+                'reply_unknown'
+              )
+            )
         `;
       }),
     );
@@ -1567,8 +1578,7 @@ const makeService = (
       }
       finalBody = `${input.body}\n\n${buildOwnerApprovalNotice(approvalUrl)}`;
     }
-    const intentId =
-      input.intentId ?? `reply:${input.platform}:${input.accountId}:${input.inboundEventId}`;
+    const intentId = replyIntentIdOf(input);
     const preflight = yield* runTransaction(
       database,
       "sendReply.preflight",
@@ -1862,8 +1872,36 @@ const makeService = (
     } satisfies ConnectorOutboundAttemptResult;
   });
 
+  // One in-flight reply per intent: a concurrent caller waits and sees the settled intent
+  // instead of misreading a live pending attempt as frozen.
+  const sendReplyLocks = new Map<string, Semaphore.Semaphore>();
+  const replyIntentIdOf = (input: {
+    readonly intentId?: string | undefined;
+    readonly platform: string;
+    readonly accountId: string;
+    readonly inboundEventId: string;
+  }) => input.intentId ?? `reply:${input.platform}:${input.accountId}:${input.inboundEventId}`;
+  const withSendReplyLock = Effect.fn("LocalConnectorHostService.withSendReplyLock")(function* <
+    A,
+    E,
+    R,
+  >(intentId: string, effect: Effect.Effect<A, E, R>) {
+    let lock = sendReplyLocks.get(intentId);
+    if (lock === undefined) {
+      const fresh = yield* Semaphore.make(1);
+      const existing = sendReplyLocks.get(intentId);
+      if (existing === undefined) {
+        sendReplyLocks.set(intentId, fresh);
+        lock = fresh;
+      } else {
+        lock = existing;
+      }
+    }
+    return yield* lock.withPermits(1)(effect);
+  });
+
   const sendReply: LocalConnectorHostShape["sendReply"] = (input) =>
-    withMaintenanceWrite(sendReplyUnlocked(input));
+    withSendReplyLock(replyIntentIdOf(input), withMaintenanceWrite(sendReplyUnlocked(input)));
 
   const updateInboundDispatchStatus = (
     platform: ConnectorPlatform,

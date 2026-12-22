@@ -996,6 +996,22 @@ it.effect(
           LEGACY_V4_MIGRATIONS,
           Effect.gen(function* () {
             const db = yield* BotPersistence.BotDatabase;
+            // A genuine pre-V5 table predates the six native automation columns.
+            const v5AutomationColumns = [
+              "native_environment_id",
+              "native_thread_id",
+              "native_run_id",
+              "native_command_id",
+              "native_user_message_id",
+              "execution_status",
+            ];
+            yield* db.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.forEach(v5AutomationColumns, (column) =>
+                  sql.unsafe(`ALTER TABLE bot_automation_runs DROP COLUMN ${column}`),
+                ),
+              ),
+            );
             return {
               health: yield* db.health,
               tables: yield* db.transaction(tableNames),
@@ -1007,6 +1023,16 @@ it.effect(
         assert.equal(before.health.schemaVersion, 4);
         assert.notInclude(before.tables, "bot_run_outcomes");
         assert.notInclude(before.tables, "bot_group_member_chats");
+        for (const column of [
+          "native_environment_id",
+          "native_thread_id",
+          "native_run_id",
+          "native_command_id",
+          "native_user_message_id",
+          "execution_status",
+        ]) {
+          assert.notInclude(before.automationRunColumns, column);
+        }
 
         const upgraded = yield* openWith(
           stateDir,
@@ -1018,6 +1044,7 @@ it.effect(
               reapplied: yield* db.migrate,
               tables: yield* db.transaction(tableNames),
               automationRunColumns: yield* db.transaction(columnNames("bot_automation_runs")),
+              groupMemberChatColumns: yield* db.transaction(columnNames("bot_group_member_chats")),
               checks: yield* db.transaction(integrityCheck),
             };
           }),
@@ -1037,6 +1064,120 @@ it.effect(
         ]) {
           assert.include(upgraded.automationRunColumns, column);
         }
+        assert.include(upgraded.groupMemberChatColumns, "machine_id");
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+      }),
+    ),
+);
+
+it.effect(
+  "rebuilds an early v5 bot_group_member_chats table to add machine_id and preserve rows",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* openWith(
+          stateDir,
+          LEGACY_V4_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            yield* db.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  const now = "2026-01-01T00:00:00.000Z";
+                  yield* sql`
+                  INSERT INTO bots (bot_id, name, created_at, updated_at)
+                  VALUES ('bot-early-v5', 'Early V5', ${now}, ${now})
+                `;
+                  yield* sql`
+                  INSERT INTO chats (
+                    chat_id, bot_id, kind, title, status, metadata_json,
+                    created_epoch, created_at, updated_at
+                  ) VALUES (
+                    'chat-early-v5', 'bot-early-v5', 'group', 'Early V5', 'open', '{}',
+                    1, ${now}, ${now}
+                  )
+                `;
+                  yield* sql`
+                  INSERT INTO bot_groups (
+                    group_id, name, reply_mode_json, scope, created_at, updated_at
+                  ) VALUES (
+                    'group-early-v5', 'Early V5', '{"kind":"mentions"}', 'group_room',
+                    ${now}, ${now}
+                  )
+                `;
+                  yield* sql`
+                  CREATE TABLE bot_group_member_chats (
+                    group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+                    group_thread_id TEXT NOT NULL,
+                    bot_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, group_thread_id, bot_id)
+                  )
+                `;
+                  yield* sql`
+                  INSERT INTO bot_group_member_chats (
+                    group_id, group_thread_id, bot_id, chat_id, created_at, updated_at
+                  ) VALUES (
+                    'group-early-v5', 'thread-early-v5', 'bot-early-v5', 'chat-early-v5',
+                    ${now}, ${now}
+                  )
+                `;
+                }),
+              ),
+            );
+          }),
+        );
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            return {
+              health: yield* db.health,
+              columns: yield* db.transaction(columnNames("bot_group_member_chats")),
+              primaryKey: yield* db.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  sql<{ readonly name: string }>`
+                    SELECT name FROM pragma_table_info('bot_group_member_chats')
+                    WHERE pk > 0 ORDER BY pk
+                  `.pipe(Effect.map((rows) => rows.map((row) => row.name))),
+                ),
+              ),
+              rows: yield* db.transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{ readonly machine_id: string; readonly chat_id: string }>`
+                    SELECT machine_id, chat_id FROM bot_group_member_chats
+                  `,
+                ),
+              ),
+              checks: yield* db.transaction(integrityCheck),
+            };
+          }),
+        );
+        assert.isTrue(upgraded.health.ok);
+        assert.equal(upgraded.health.schemaVersion, 5);
+        assert.deepStrictEqual(upgraded.columns, [
+          "bot_id",
+          "chat_id",
+          "created_at",
+          "group_id",
+          "group_thread_id",
+          "machine_id",
+          "updated_at",
+        ]);
+        assert.deepStrictEqual(upgraded.primaryKey, [
+          "group_id",
+          "group_thread_id",
+          "machine_id",
+          "bot_id",
+        ]);
+        assert.deepStrictEqual(upgraded.rows, [{ machine_id: "", chat_id: "chat-early-v5" }]);
         assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
         assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
       }),

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
@@ -127,17 +128,17 @@ export function extractSettledRunOutcome(
   }
   const wantedRunId = trimmedOrNull(locator.runId);
   const wantedUserMessageId = trimmedOrNull(locator.userMessageId);
-  const matched = projection.runs.find((run) => {
-    if (wantedRunId !== null && String(run.id) === wantedRunId) {
-      return true;
-    }
-    return (
-      wantedUserMessageId !== null &&
-      run.userMessageId !== null &&
-      run.userMessageId !== undefined &&
-      String(run.userMessageId) === wantedUserMessageId
-    );
-  });
+  const matched =
+    wantedRunId !== null
+      ? projection.runs.find((run) => String(run.id) === wantedRunId)
+      : wantedUserMessageId !== null
+        ? projection.runs.find(
+            (run) =>
+              run.userMessageId !== null &&
+              run.userMessageId !== undefined &&
+              String(run.userMessageId) === wantedUserMessageId,
+          )
+        : undefined;
   if (matched === undefined) {
     return { kind: "missing_run" };
   }
@@ -149,6 +150,17 @@ export function extractSettledRunOutcome(
   }
   if (normalizedStatus !== "completed") {
     return { kind: "run_failed", runId: matchedId, runStatus };
+  }
+  const streamingReply = projection.messages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.streaming === true &&
+      message.runId !== null &&
+      message.runId !== undefined &&
+      String(message.runId) === matchedId,
+  );
+  if (streamingReply) {
+    return { kind: "pending" };
   }
   const replies = projection.messages.filter(
     (message) =>
@@ -165,8 +177,12 @@ export function extractSettledRunOutcome(
     .map((message) => (typeof message.text === "string" ? message.text : ""))
     .filter((text) => text.trim().length > 0);
   const rawText = texts.join("\n\n");
-  const quiet = isQuietBotResult(rawText) || quietBotResultText(rawText).trim().length === 0;
-  const finalText = quiet ? "" : quietBotResultText(rawText).trim();
+  const deliverable = texts
+    .filter((text) => !isQuietBotResult(text))
+    .map((text) => quietBotResultText(text).trim())
+    .filter((text) => text.length > 0);
+  const quiet = deliverable.length === 0;
+  const finalText = quiet ? "" : deliverable.join("\n\n");
   return { kind: "settled", runId: matchedId, rawText, finalText, quiet };
 }
 
@@ -216,6 +232,11 @@ export interface ReconcileBotRunOutcomesInput {
     | Partial<Record<BotRunOutcomeConsumerKind, BotRunOutcomeDeliverer>>
     | undefined;
   readonly limit?: number | undefined;
+  /** Grace window before a missing run or reply is treated as a permanent failure. */
+  readonly missingGraceMs?: number | undefined;
+  readonly nowMillis?: number | undefined;
+  /** Skips every outcome for a bot this environment may not reconcile (e.g. not active coordinator). */
+  readonly canReconcileBot?: ((botId: string) => Effect.Effect<boolean, never>) | undefined;
 }
 
 export interface ReconcileBotRunOutcomesResult {
@@ -369,9 +390,10 @@ const runDeliverer = (
     ),
   );
 
-const makeBotRunOutcomeService = (
+const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function* (
   database: BotPersistence.BotDatabase["Service"],
-): BotRunOutcomeServiceShape => {
+): Effect.fn.Return<BotRunOutcomeServiceShape> {
+  const reconcileLock = yield* Semaphore.make(1);
   const runDb = Effect.fn("BotRunOutcomeService.runDb")(function* <A, E>(
     operation: string,
     effect: Effect.Effect<A, E, SqlClient.SqlClient>,
@@ -539,10 +561,12 @@ const makeBotRunOutcomeService = (
     );
   });
 
-  const reconcileOutcomes: BotRunOutcomeServiceShape["reconcileOutcomes"] = Effect.fn(
-    "BotRunOutcomeService.reconcileOutcomes",
-  )(function* (input) {
+  const reconcileOutcomesUnlocked = Effect.fn("BotRunOutcomeService.reconcileOutcomes")(function* (
+    input: ReconcileBotRunOutcomesInput,
+  ) {
     const candidateLimit = Math.max(1, Math.min(input.limit ?? 100, 1000));
+    const graceMs = input.missingGraceMs ?? 15_000;
+    const clockNowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
     const candidates = yield* runDb(
       "reconcileOutcomes.scan",
       Effect.gen(function* () {
@@ -586,6 +610,13 @@ const makeBotRunOutcomeService = (
     let retriedCount = 0;
 
     for (const candidate of candidates) {
+      if (input.canReconcileBot !== undefined) {
+        const canReconcileBot = input.canReconcileBot;
+        const allowed = yield* Effect.suspend(() => canReconcileBot(candidate.bot_id)).pipe(
+          Effect.catchCause(() => Effect.succeed(false)),
+        );
+        if (!allowed) continue;
+      }
       let row = rowToOutcome(candidate);
       const nowIso = DateTime.formatIso(yield* DateTime.now);
 
@@ -596,6 +627,13 @@ const makeBotRunOutcomeService = (
           userMessageId: row.userMessageId,
         });
         if (extraction.kind === "pending") {
+          pendingCount += 1;
+          continue;
+        }
+        if (
+          (extraction.kind === "missing_run" || extraction.kind === "missing_reply") &&
+          clockNowMillis - Date.parse(row.createdAt) < graceMs
+        ) {
           pendingCount += 1;
           continue;
         }
@@ -792,6 +830,9 @@ const makeBotRunOutcomeService = (
     } satisfies ReconcileBotRunOutcomesResult;
   });
 
+  const reconcileOutcomes: BotRunOutcomeServiceShape["reconcileOutcomes"] = (input) =>
+    reconcileLock.withPermits(1)(reconcileOutcomesUnlocked(input));
+
   return {
     registerPending,
     getOutcome,
@@ -800,7 +841,7 @@ const makeBotRunOutcomeService = (
     markCancelledForBot,
     reconcileOutcomes,
   };
-};
+});
 
 export const initBotRunOutcomeSchema: Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> =
   Effect.gen(function* () {
@@ -864,6 +905,6 @@ export const layer: Layer.Layer<BotRunOutcomeService, never, BotPersistence.BotD
     Effect.gen(function* () {
       const database = yield* BotPersistence.BotDatabase;
       yield* database.transaction(initBotRunOutcomeSchema).pipe(Effect.orDie);
-      return makeBotRunOutcomeService(database);
+      return yield* makeBotRunOutcomeService(database);
     }),
   );

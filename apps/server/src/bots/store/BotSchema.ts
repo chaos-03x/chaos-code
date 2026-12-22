@@ -1348,6 +1348,43 @@ export const BOT_V4_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
 ];
 
 /**
+ * Early V5 databases created `bot_group_member_chats` before `machine_id` joined its primary key.
+ * Rebuilds that table in place so one bot id on two machines never shares a group chat.
+ */
+export const ensureBotGroupMemberChatsMachineIdSchema = Effect.fn(
+  "BotSchema.ensureBotGroupMemberChatsMachineIdSchema",
+)(function* (sql: SqlClient.SqlClient) {
+  const columns = yield* tableColumns(sql, "bot_group_member_chats");
+  if (columns.size === 0 || columns.has("machine_id")) return;
+  yield* sql`DROP INDEX IF EXISTS bot_group_member_chats_chat_uidx`;
+  yield* sql`ALTER TABLE bot_group_member_chats RENAME TO bot_group_member_chats_legacy`;
+  yield* sql`
+    CREATE TABLE bot_group_member_chats (
+      group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
+      group_thread_id TEXT NOT NULL,
+      machine_id TEXT NOT NULL DEFAULT '',
+      bot_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (group_id, group_thread_id, machine_id, bot_id)
+    )
+  `;
+  yield* sql`
+    INSERT INTO bot_group_member_chats (
+      group_id, group_thread_id, machine_id, bot_id, chat_id, created_at, updated_at
+    )
+    SELECT group_id, group_thread_id, '', bot_id, chat_id, created_at, updated_at
+    FROM bot_group_member_chats_legacy
+  `;
+  yield* sql`DROP TABLE bot_group_member_chats_legacy`;
+  yield* sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS bot_group_member_chats_chat_uidx
+    ON bot_group_member_chats (chat_id)
+  `;
+});
+
+/**
  * Every consumer that waits on a bot turn (group room, automation, connector, first run and the
  * proactive passes) records the same run identity and the same settled reply here, so one
  * projection read at reconcile time decides for all of them instead of each re-deriving it.
@@ -1409,13 +1446,15 @@ export const BOT_SCHEMA_MIGRATIONS_V5: BotPersistence.BotMigration = {
       CREATE TABLE IF NOT EXISTS bot_group_member_chats (
         group_id TEXT NOT NULL REFERENCES bot_groups(group_id) ON DELETE CASCADE,
         group_thread_id TEXT NOT NULL,
+        machine_id TEXT NOT NULL DEFAULT '',
         bot_id TEXT NOT NULL,
         chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        PRIMARY KEY (group_id, group_thread_id, bot_id)
+        PRIMARY KEY (group_id, group_thread_id, machine_id, bot_id)
       )
     `;
+    yield* ensureBotGroupMemberChatsMachineIdSchema(sql);
     yield* sql`
       CREATE UNIQUE INDEX IF NOT EXISTS bot_group_member_chats_chat_uidx
       ON bot_group_member_chats (chat_id)

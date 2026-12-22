@@ -1398,6 +1398,9 @@ export interface ReleasePreSendFailureInput {
   readonly errorMessage?: string | null | undefined;
 }
 
+/** A pre-send retry loop stops here instead of requeueing an action forever. */
+export const BOT_OUTBOX_MAX_PRE_SEND_ATTEMPTS = 5;
+
 /**
  * Returns an action to `pending` when the caller can prove nothing reached the wire. This is the
  * one deliberate exit from `dispatched_unknown`, so it only accepts that status under the live
@@ -1426,13 +1429,44 @@ export const releasePreSendFailure = (
               reason: `lease ${leaseId ?? "<none>"} does not hold the dispatched action (current lease ${row.lease_id})`,
             });
           }
+          if (row.lease_expires_at === null || row.lease_expires_at <= nowIso) {
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: "Outbox claim lease has expired",
+            });
+          }
+          if (Number(row.attempt_number) >= BOT_OUTBOX_MAX_PRE_SEND_ATTEMPTS) {
+            const rejectedRows = yield* sql<OutboxRow>`
+              UPDATE bot_outbox_actions
+              SET
+                status = 'rejected',
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                last_error = ${input.errorMessage ?? null},
+                updated_at = ${nowIso}
+              WHERE action_id = ${input.actionId}
+                AND status = 'dispatched_unknown'
+                ${leaseId === null ? sql`` : sql`AND lease_id = ${leaseId}`}
+              RETURNING *
+            `;
+            const rejected = rejectedRows[0];
+            if (rejected === undefined) {
+              const current = rowToAction(yield* requireRow(sql, input.actionId));
+              return yield* new BotOutboxConflictError({
+                actionId: input.actionId,
+                idempotencyKey: current.idempotencyKey,
+                reason: `status changed concurrently from dispatched_unknown to ${current.status}`,
+              });
+            }
+            return rowToAction(rejected);
+          }
           const updatedRows = yield* sql<OutboxRow>`
             UPDATE bot_outbox_actions
             SET
               status = 'pending',
               lease_id = NULL,
               lease_expires_at = NULL,
-              attempt_number = attempt_number + 1,
               last_error = ${input.errorMessage ?? null},
               updated_at = ${nowIso}
             WHERE action_id = ${input.actionId}

@@ -43,6 +43,7 @@ import {
   type TelegramSendMessageResult,
 } from "./TelegramConnectorAdapter.ts";
 import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
+import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 
@@ -72,6 +73,29 @@ const withHostStore = <A, E>(
   use: Effect.Effect<A, E, BotPersistence.BotDatabase | LocalConnectorHostService>,
 ): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
   use.pipe(Effect.provide(hostLayer(stateDir, options)));
+
+const hostWithOutcomesLayer = (stateDir: string, options: LocalConnectorHostOptions) => {
+  const database = BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+  return Layer.mergeAll(
+    layerWithOptions(options).pipe(Layer.provide(database)),
+    BotRunOutcomeService.layer.pipe(Layer.provide(database)),
+  ).pipe(Layer.provideMerge(database));
+};
+
+const withHostAndOutcomes = <A, E>(
+  stateDir: string,
+  options: LocalConnectorHostOptions,
+  use: Effect.Effect<
+    A,
+    E,
+    | BotPersistence.BotDatabase
+    | LocalConnectorHostService
+    | BotRunOutcomeService.BotRunOutcomeService
+  >,
+): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
+  use.pipe(Effect.provide(hostWithOutcomesLayer(stateDir, options)));
 
 const gatedHostLayer = (stateDir: string, options: LocalConnectorHostOptions) =>
   hostLayer(stateDir, options).pipe(Layer.provideMerge(layerBotMaintenanceGate));
@@ -1383,7 +1407,9 @@ const parseRequestBody = (raw: string): unknown => {
   }
 };
 
-const startMockHttpServer = (handler: (request: RecordedHttpRequest) => MockHttpReply) =>
+const startMockHttpServer = (
+  handler: (request: RecordedHttpRequest) => MockHttpReply | Promise<MockHttpReply>,
+) =>
   Effect.acquireRelease(
     Effect.promise(
       () =>
@@ -1401,10 +1427,11 @@ const startMockHttpServer = (handler: (request: RecordedHttpRequest) => MockHttp
                 body: parseRequestBody(raw),
               };
               requests.push(recorded);
-              const reply = handler(recorded);
-              if (reply.hang === true) return;
-              response.writeHead(reply.status ?? 200, { "content-type": "application/json" });
-              response.end(JSON.stringify(reply.body ?? {}));
+              void Promise.resolve(handler(recorded)).then((reply) => {
+                if (reply.hang === true) return;
+                response.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+                response.end(JSON.stringify(reply.body ?? {}));
+              });
             });
           });
           server.listen(0, "127.0.0.1", () => {
@@ -2317,6 +2344,320 @@ describe("local connector HTTP transports", () => {
           assert.strictEqual(result.statusAfterReply, "replied");
           assert.deepStrictEqual(result.duplicate, { delivered: true, status: "replied" });
           assert.strictEqual(result.repliesAfterDuplicate, 1);
+        }),
+      ),
+  );
+
+  it.effect("a late dispatched write never overwrites a terminal reply dispatch_status", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeTelegramMock();
+        mock.setUpdates([telegramDmUpdate]);
+        let databaseRef: BotPersistence.BotDatabase["Service"] | undefined;
+        yield* withHostStore(
+          stateDir,
+          {
+            telegramTransport: mock.transport,
+            dispatchInboundEvent: (input) => {
+              const database = databaseRef;
+              if (database === undefined) {
+                return Effect.succeed({ dispatched: false, reason: "database not ready" });
+              }
+              return database
+                .transaction(
+                  Effect.flatMap(
+                    SqlClient.SqlClient,
+                    (sql) =>
+                      sql`
+                      UPDATE bot_connector_inbound_events
+                      SET dispatch_status = 'replied'
+                      WHERE platform = 'telegram'
+                        AND account_id = 'tg-guard-account'
+                        AND event_id = ${input.message.eventId}
+                    `,
+                  ),
+                )
+                .pipe(Effect.orDie, Effect.as({ dispatched: true as const }));
+            },
+          },
+          Effect.gen(function* () {
+            databaseRef = yield* BotPersistence.BotDatabase;
+            yield* seedBot("bot-tg-guard");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-guard-account",
+              botId: "bot-tg-guard",
+              platform: "telegram",
+              externalAccountId: "tg-bot-guard",
+              ownerExternalId: "777",
+            });
+            const poll = yield* service.pollTelegramOnce("tg-guard-account");
+            requireAccepted(poll.events[0]!);
+            assert.strictEqual(
+              yield* inboundDispatchStatus("telegram", "tg-guard-account", "1001"),
+              "replied",
+            );
+          }),
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "concurrent reply deliveries for one intent wait on the lock and send once without freezing",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const botToken = "tg-http-lock-token";
+          let markSendStarted!: () => void;
+          const sendStarted = new Promise<void>((resolve) => {
+            markSendStarted = resolve;
+          });
+          let releaseSend!: () => void;
+          const sendGate = new Promise<void>((resolve) => {
+            releaseSend = resolve;
+          });
+          let sendRequests = 0;
+          const server = yield* startMockHttpServer(async (request) => {
+            if (request.path === `/bot${botToken}/sendMessage`) {
+              sendRequests += 1;
+              markSendStarted();
+              await sendGate;
+            }
+            return telegramApiHandler({ botToken, updates: [telegramDmUpdate] })(request);
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: true as const }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-http-lock");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "tg-http-lock-account",
+                botId: "bot-http-lock",
+                platform: "telegram",
+                externalAccountId: "tg-http-lock-bot",
+                ownerExternalId: "777",
+                config: { botToken, apiBaseUrl: server.baseUrl },
+              });
+              const poll = yield* service.pollTelegramOnce("tg-http-lock-account");
+              const accepted = requireAccepted(poll.events[0]!);
+              const replyInput = {
+                platform: "telegram" as const,
+                accountId: "tg-http-lock-account",
+                inboundEventId: accepted.message.eventId,
+                finalText: "lock reply",
+                quiet: false,
+                failed: false,
+              };
+              const first = yield* service
+                .handleBotRunOutcomeReply(replyInput)
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Effect.promise(() => sendStarted);
+              const second = yield* service
+                .handleBotRunOutcomeReply(replyInput)
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
+              const midFlightSends = sendRequests;
+              yield* Effect.sync(() => releaseSend());
+              const joined = yield* Effect.all([Fiber.join(first), Fiber.join(second)]).pipe(
+                Effect.timeoutOption("20 seconds"),
+              );
+              if (Option.isNone(joined)) {
+                return { midFlightSends, status: null, replies: [] as Array<string> };
+              }
+              const [firstResult, secondResult] = joined.value;
+              return {
+                midFlightSends,
+                status: yield* inboundDispatchStatus(
+                  "telegram",
+                  "tg-http-lock-account",
+                  accepted.message.eventId,
+                ),
+                replies: [firstResult.status, secondResult.status],
+              };
+            }),
+          );
+          assert.strictEqual(result.midFlightSends, 1);
+          assert.strictEqual(result.status, "replied");
+          assert.deepStrictEqual(result.replies, ["replied", "replied"]);
+          assert.strictEqual(sendRequests, 1);
+        }),
+      ),
+  );
+
+  it.effect(
+    "two parallel reconcileOutcomes calls deliver one connector reply over delayed HTTP without freezing",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const botToken = "tg-http-reconcile-token";
+          let markSendStarted!: () => void;
+          const sendStarted = new Promise<void>((resolve) => {
+            markSendStarted = resolve;
+          });
+          let releaseSend!: () => void;
+          const sendGate = new Promise<void>((resolve) => {
+            releaseSend = resolve;
+          });
+          let sendRequests = 0;
+          const server = yield* startMockHttpServer(async (request) => {
+            if (request.path === `/bot${botToken}/sendMessage`) {
+              sendRequests += 1;
+              markSendStarted();
+              await sendGate;
+            }
+            return telegramApiHandler({ botToken, updates: [telegramDmUpdate] })(request);
+          });
+          const result = yield* withHostAndOutcomes(
+            stateDir,
+            {
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: true as const }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-http-reconcile");
+              const service = yield* LocalConnectorHostService;
+              const outcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+              yield* service.connectAccount({
+                accountId: "tg-http-reconcile-account",
+                botId: "bot-http-reconcile",
+                platform: "telegram",
+                externalAccountId: "tg-http-reconcile-bot",
+                ownerExternalId: "777",
+                config: { botToken, apiBaseUrl: server.baseUrl },
+              });
+              const poll = yield* service.pollTelegramOnce("tg-http-reconcile-account");
+              const accepted = requireAccepted(poll.events[0]!);
+              const row = yield* outcomes.registerPending({
+                botId: "bot-http-reconcile",
+                environmentId: "env-http-reconcile",
+                threadId: "thread-http-reconcile",
+                commandId: "cmd-http-reconcile",
+                userMessageId: "msg-http-reconcile",
+                runId: "run-http-reconcile",
+                consumerKind: "connector",
+                consumerRef: {
+                  platform: "telegram",
+                  accountId: "tg-http-reconcile-account",
+                  inboundEventId: accepted.message.eventId,
+                },
+              });
+              const readProjection = () =>
+                Effect.succeed({
+                  runs: [{ id: "run-http-reconcile", status: "completed" }],
+                  messages: [
+                    {
+                      id: "assistant-http-reconcile",
+                      role: "assistant",
+                      runId: "run-http-reconcile",
+                      text: "Delivered once",
+                    },
+                  ],
+                });
+              const connectorDeliverer = (outcome: BotRunOutcomeService.BotRunOutcomeRecord) =>
+                Effect.gen(function* () {
+                  const platform =
+                    outcome.consumerRef.platform === "telegram"
+                      ? ("telegram" as const)
+                      : outcome.consumerRef.platform === "lark"
+                        ? ("lark" as const)
+                        : null;
+                  const accountId =
+                    typeof outcome.consumerRef.accountId === "string"
+                      ? outcome.consumerRef.accountId
+                      : "";
+                  const inboundEventId =
+                    typeof outcome.consumerRef.inboundEventId === "string"
+                      ? outcome.consumerRef.inboundEventId
+                      : "";
+                  if (platform === null) {
+                    return {
+                      status: "permanent_failure" as const,
+                      errorCode: "missing_connector_ref",
+                    };
+                  }
+                  const response = yield* service.handleBotRunOutcomeReply({
+                    platform,
+                    accountId,
+                    inboundEventId,
+                    finalText: outcome.finalText ?? "",
+                    quiet: outcome.quiet,
+                    failed: outcome.status === "failed",
+                    errorCode: outcome.errorCode,
+                  });
+                  if (
+                    response.status === "replied" ||
+                    response.status === "completed_quiet" ||
+                    response.status === "run_failed"
+                  ) {
+                    return { status: "delivered" as const };
+                  }
+                  if (response.status === "reply_pending") {
+                    return { status: "retry" as const, errorCode: response.status };
+                  }
+                  return {
+                    status: "permanent_failure" as const,
+                    errorCode: response.status,
+                  };
+                });
+              const first = yield* outcomes
+                .reconcileOutcomes({
+                  environmentId: "env-http-reconcile",
+                  readProjection,
+                  deliverers: { connector: connectorDeliverer },
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Effect.promise(() => sendStarted);
+              const second = yield* outcomes
+                .reconcileOutcomes({
+                  environmentId: "env-http-reconcile",
+                  readProjection,
+                  deliverers: { connector: connectorDeliverer },
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
+              const midFlightSends = sendRequests;
+              yield* Effect.sync(() => releaseSend());
+              const joined = yield* Effect.all([Fiber.join(first), Fiber.join(second)]).pipe(
+                Effect.timeoutOption("20 seconds"),
+              );
+              assert.isDefined(joined);
+              const storedOutcome = yield* outcomes.getOutcome(row.outcomeId);
+              const intent = yield* service.getOutboundRecord(
+                `reply:telegram:tg-http-reconcile-account:${accepted.message.eventId}`,
+              );
+              const dispatchStatus = yield* inboundDispatchStatus(
+                "telegram",
+                "tg-http-reconcile-account",
+                accepted.message.eventId,
+              );
+              return {
+                midFlightSends,
+                joined,
+                outcomeStatus: storedOutcome?.status,
+                outcomeError: storedOutcome?.errorCode,
+                intentStatus: intent?.intent.status,
+                dispatchStatus,
+              };
+            }),
+          );
+          assert.strictEqual(result.midFlightSends, 1);
+          assert.isTrue(Option.isSome(result.joined));
+          if (Option.isNone(result.joined)) return;
+          const [firstResult, secondResult] = result.joined.value;
+          assert.strictEqual(firstResult.delivered, 1);
+          assert.strictEqual(secondResult.delivered, 0);
+          assert.strictEqual(result.outcomeStatus, "delivered");
+          assert.isNull(result.outcomeError);
+          assert.strictEqual(result.intentStatus, "sent");
+          assert.strictEqual(result.dispatchStatus, "replied");
+          assert.strictEqual(sendRequests, 1);
         }),
       ),
   );
