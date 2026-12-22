@@ -196,6 +196,7 @@ import * as BotRepository from "./bots/store/BotRepository.ts";
 import * as BotService from "./bots/runtime/BotService.ts";
 import * as ThreadControlStore from "./bots/control/ThreadControlStore.ts";
 import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
+import * as BotHomeSnapshot from "./bots/sync/BotHomeSnapshot.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
@@ -3569,6 +3570,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const botGroups = yield* BotGroupService.BotGroupService;
       const botHandoff = yield* BotHandoffService.BotHandoffService;
       const botCoordinatorSwitch = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+      const botHomeSnapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
       const botDatabase = yield* BotPersistence.BotDatabase;
       const botOutbox = yield* BotActionOutbox.BotActionOutbox;
       const random = yield* SecureRandom.SecureRandom;
@@ -4594,22 +4596,32 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   authValid,
                 };
               } else {
-                const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
-                const link = links.find(
-                  (candidate) =>
-                    String(candidate.environmentId) === String(input.targetEnvironmentId),
-                );
-                const connected = link !== undefined && link.status === "reachable";
-                // Remote model/repo capability probing is not implemented yet; report it honestly
-                // instead of returning a false-green preflight from the local link table alone.
-                probe = {
-                  connected,
-                  modelAvailable: false,
-                  repoMapped: false,
+                const peerProbe = yield* botCoordinatorSwitch.probePeerTarget({
+                  botId: input.botId,
+                  targetMachineId: input.targetEnvironmentId,
                   requiredTools: [],
-                  availableTools: [],
-                  authValid: connected,
-                };
+                  requiredRepoPaths: [],
+                });
+                if (Option.isSome(peerProbe)) {
+                  probe = peerProbe.value;
+                } else {
+                  // No transport is configured for this machine, so no live capability probe is
+                  // possible. Report that honestly instead of a false-green local link read.
+                  const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+                  const link = links.find(
+                    (candidate) =>
+                      String(candidate.environmentId) === String(input.targetEnvironmentId),
+                  );
+                  const connected = link !== undefined && link.status === "reachable";
+                  probe = {
+                    connected,
+                    modelAvailable: false,
+                    repoMapped: false,
+                    requiredTools: [],
+                    availableTools: [],
+                    authValid: connected,
+                  };
+                }
               }
               return yield* botCoordinatorSwitch
                 .preflight(input.botId, input.targetEnvironmentId, probe)
@@ -4666,6 +4678,81 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 input.switchId,
                 existing.value.toMachineId,
               );
+            }),
+          ),
+        [WS_METHODS.botSwitchMove]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const switchId = yield* random.uuidV4().pipe(Effect.orDie);
+              const result = yield* botCoordinatorSwitch.moveBot({
+                botId: input.botId,
+                targetMachineId: input.targetEnvironmentId,
+                switchId,
+                homeSnapshot: botHomeSnapshot,
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+                ...(input.expectedEpoch === undefined
+                  ? {}
+                  : { expectedEpoch: input.expectedEpoch }),
+                ...(input.sourceOffline === undefined
+                  ? {}
+                  : { sourceOffline: input.sourceOffline }),
+                ...(input.requiredTools === undefined
+                  ? {}
+                  : { requiredTools: input.requiredTools }),
+                ...(input.requiredRepoPaths === undefined
+                  ? {}
+                  : { requiredRepoPaths: input.requiredRepoPaths }),
+              });
+              return {
+                replayed: result.replayed,
+                botId: BotId.make(result.botId),
+                switchId: result.switchId,
+                fromMachineId: result.fromMachineId,
+                toMachineId: result.toMachineId,
+                expectedEpoch: result.expectedEpoch,
+                newEpoch: result.newEpoch,
+                snapshotDigest: result.snapshotDigest,
+                materializedDir: result.materializedDir,
+                verifiedFiles: result.verifiedFiles,
+                revokedSource: result.revokedSource,
+                state: {
+                  botId: BotId.make(result.state.botId),
+                  activeMachineId: result.state.activeMachineId,
+                  activeEpoch: result.state.activeEpoch,
+                  status: result.state.status,
+                  pendingSwitchId: result.state.pendingSwitchId,
+                  updatedAt: result.state.updatedAt,
+                },
+              };
+            }),
+          ),
+        [WS_METHODS.botSwitchCancel]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const existing = yield* botCoordinatorSwitch.getSwitch(input.switchId);
+              if (Option.isNone(existing)) {
+                return yield* new BotCoordinatorSwitch.BotSwitchNotFoundError({
+                  switchId: input.switchId,
+                });
+              }
+              if (existing.value.botId !== input.botId) {
+                return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
+                  botId: input.botId,
+                  switchId: input.switchId,
+                  reason: `switch belongs to bot ${existing.value.botId}`,
+                });
+              }
+              return yield* botCoordinatorSwitch.cancelSwitch(input.botId, input.switchId);
+            }),
+          ),
+        [WS_METHODS.botSwitchReconfirm]: (input) =>
+          botWrite(
+            botCoordinatorSwitch.reconfirmCoordinator({
+              botId: input.botId,
+              machineId: input.targetEnvironmentId,
+              ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
             }),
           ),
         [WS_METHODS.botBackupCreate]: (input) =>

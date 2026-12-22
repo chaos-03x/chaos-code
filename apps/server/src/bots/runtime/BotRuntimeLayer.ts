@@ -107,6 +107,8 @@ export interface BotRuntimeLayerOptions {
   /** Holds `bots.sqlite` and the bot home blobs. Must stay outside the T3 userdata directory. */
   readonly stateDir: string;
   readonly disabled: boolean;
+  /** The machine-to-machine link `bots.switch.move` uses; absent keeps remote moves refused. */
+  readonly peerTransport?: BotCoordinatorSwitch.BotSwitchPeerTransport;
 }
 
 export const isBotsDisabled = (env: Readonly<Record<string, string | undefined>>): boolean =>
@@ -229,6 +231,12 @@ export const toBotRpcError = (error: {
         message,
         ...(botId === undefined ? {} : { botId }),
         ...(typeof record.reason === "string" ? { code: record.reason } : {}),
+      });
+    case "BotSwitchPeerError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "peer_transport",
       });
     case "BotIdempotencyConflictError":
     case "BotHandoffIdempotencyConflictError":
@@ -1251,6 +1259,18 @@ const layerBotHomeSnapshotDisabled = Layer.succeed(
           manifestDigest: BotHomeSnapshot.computeManifestDigest({ botId, version: 0, files: [] }),
         }),
     ),
+    exportSnapshotBundle: Effect.fn("BotRuntimeLayer.disabledExportSnapshotBundle")(
+      (botId: string) =>
+        Effect.succeed({
+          manifest: {
+            botId,
+            version: 0,
+            files: [],
+            manifestDigest: BotHomeSnapshot.computeManifestDigest({ botId, version: 0, files: [] }),
+          },
+          blobs: {},
+        }),
+    ),
     fetchBlob: Effect.fn("BotRuntimeLayer.disabledFetchBlob")((sha256: string) =>
       Effect.fail(
         new BotHomeSnapshot.BotHomeDigestMismatchError({
@@ -1416,7 +1436,9 @@ const layerEnabledRuntime = (
       });
       // Storage schemas run after the shared database has migrated its tables.
       const layerStorage = Layer.mergeAll(
-        BotCoordinatorSwitch.layer,
+        BotCoordinatorSwitch.layerWithOptions(
+          options.peerTransport === undefined ? {} : { peerTransport: options.peerTransport },
+        ),
         BotActionOutbox.layer,
         BotHomeSnapshot.layer(`${stateDir}/${BOT_HOME_BLOBS_DIRNAME}`),
       ).pipe(Layer.provide(layerDatabase));

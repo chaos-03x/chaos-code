@@ -362,3 +362,85 @@ it.effect("commitFile updates authoritative bot_home_files without version drift
     }),
   ),
 );
+
+it.effect(
+  "exports a verified bundle and a receiver materializes it only after its own digest checks",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repo = yield* BotRepository.BotRepository;
+        const home = yield* Home.BotHomeSnapshot;
+        const bot = yield* repo.createBot({ botId: "bot-bundle", name: "Bundle" });
+        const binary = new Uint8Array([0, 255, 128, 1, 254]);
+        yield* home.syncFile(bot.botId, "SOUL.md", "# Soul\n");
+        yield* home.syncFile(bot.botId, "assets/bin.dat", binary);
+
+        const bundle = yield* home.exportSnapshotBundle(bot.botId);
+        const soulEntry = bundle.manifest.files.find((entry) => entry.path === "SOUL.md");
+        const binaryEntry = bundle.manifest.files.find((entry) => entry.path === "assets/bin.dat");
+        assert.isDefined(soulEntry);
+        assert.isDefined(binaryEntry);
+        assert.isTrue(bundle.blobs[soulEntry?.sha256 ?? ""]?.startsWith("utf8:"));
+        assert.isTrue(bundle.blobs[binaryEntry?.sha256 ?? ""]?.startsWith("base64:"));
+        const decodedBinary =
+          Home.decodeSnapshotBlobPayload(bundle.blobs[binaryEntry?.sha256 ?? ""] ?? "") ??
+          new Uint8Array();
+        assert.deepStrictEqual([...decodedBinary], [...binary]);
+
+        const received = yield* Home.receiveSnapshotBundle({
+          stateDir: path.join(env.root, "peer-b"),
+          botId: bot.botId,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+        });
+        assert.equal(received.snapshotDigest, bundle.manifest.manifestDigest);
+        assert.equal(received.verifiedFiles, 2);
+        assert.deepStrictEqual(
+          [...(yield* fs.readFile(path.join(received.materializedDir, "assets", "bin.dat")))],
+          [...binary],
+        );
+        assert.equal(
+          yield* fs.readFileString(path.join(received.materializedDir, "SOUL.md")),
+          "# Soul\n",
+        );
+        assert.equal((yield* fs.lstat(received.materializedDir)).mode & 0o777, 0o555);
+
+        const liedManifest = { ...bundle.manifest, manifestDigest: "0".repeat(64) };
+        const manifestMismatch = yield* Effect.flip(
+          Home.receiveSnapshotBundle({
+            stateDir: path.join(env.root, "peer-lying-manifest"),
+            botId: bot.botId,
+            manifest: liedManifest,
+            blobs: bundle.blobs,
+          }),
+        );
+        assert.equal(manifestMismatch._tag, "BotHomeDigestMismatchError");
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(env.root, "peer-lying-manifest", "snapshots", bot.botId, "current"),
+          ),
+        );
+
+        const tamperedBlobs = {
+          ...bundle.blobs,
+          [soulEntry?.sha256 ?? ""]: "utf8:# Tampered\n",
+        };
+        const blobMismatch = yield* Effect.flip(
+          Home.receiveSnapshotBundle({
+            stateDir: path.join(env.root, "peer-tampered-blob"),
+            botId: bot.botId,
+            manifest: bundle.manifest,
+            blobs: tamperedBlobs,
+          }),
+        );
+        assert.equal(blobMismatch._tag, "BotHomeDigestMismatchError");
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(env.root, "peer-tampered-blob", "snapshots", bot.botId, "current"),
+          ),
+        );
+      }),
+    ),
+);

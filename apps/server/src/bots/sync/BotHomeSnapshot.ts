@@ -1,4 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- synchronous SHA-256 blob hashing is shared with the on-disk content-addressed store.
+// oxlint-disable effecttsgo/node-builtin-import -- synchronous SHA-256 blob hashing is shared with the on-disk content-addressed store, and bundle payloads are base64.
+import * as NodeBuffer from "node:buffer";
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
@@ -14,8 +15,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import { BotEpochStaleError } from "./BotCoordinatorSwitch.ts";
+import { BotSwitchPeerError, type PreflightChecks } from "./BotCoordinatorSwitch.ts";
 
 export { BotEpochStaleError };
+export { BotSwitchPeerError };
 
 export const SNAPSHOT_MANIFEST_SCHEMA_VERSION = 1;
 
@@ -112,6 +115,156 @@ export interface MaterializedBotHomeSnapshot {
   readonly currentPath: string;
   readonly files: ReadonlyArray<string>;
 }
+
+/**
+ * A snapshot bundle is the manifest plus every blob it references, so another machine can verify
+ * and materialize the Home without access to this machine's blob store. Payloads are prefixed
+ * (`utf8:` or `base64:`) so text stays readable and binary survives transfer byte for byte.
+ */
+export interface BotHomeSnapshotBundle {
+  readonly manifest: BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+}
+
+export interface ReceiveBotHomeSnapshotInput {
+  /** The receiving machine's own data directory; blobs and snapshots are written below it. */
+  readonly stateDir: string;
+  readonly botId: string;
+  readonly manifest: BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+}
+
+export interface ReceivedBotHomeSnapshot {
+  readonly botId: string;
+  readonly version: number;
+  /** Recomputed here from the received files; never copied from the sender's manifest. */
+  readonly snapshotDigest: string;
+  readonly materializedDir: string;
+  readonly currentPath: string;
+  readonly verifiedFiles: number;
+}
+
+export interface BotSwitchPeerProbeInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly sourceEpoch: number;
+  readonly requiredTools: ReadonlyArray<string>;
+  readonly requiredRepoPaths: ReadonlyArray<string>;
+}
+
+export interface BotSwitchPeerProbeCapabilities {
+  readonly modelAvailable: boolean;
+  readonly repoMapped: boolean;
+  readonly availableTools: ReadonlyArray<string>;
+  readonly authValid: boolean;
+}
+
+export interface BotSwitchPeerSnapshotTransferInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedNewEpoch: number;
+  readonly manifest: BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+}
+
+export interface BotSwitchPeerSnapshotTransfer {
+  readonly snapshotDigest: string;
+  readonly materializedDir: string;
+  readonly verifiedFiles: number;
+}
+
+/**
+ * Where a receiving machine puts a transferred home: either an explicit receiver, or its own
+ * data directory, which then verifies and materializes the bundle itself.
+ */
+export type BotSwitchPeerSnapshotTarget =
+  | { readonly stateDir: string }
+  | {
+      readonly receiveAndMaterialize: (
+        input: BotSwitchPeerSnapshotTransferInput,
+      ) => Effect.Effect<
+        BotSwitchPeerSnapshotTransfer,
+        BotSwitchPeerError,
+        FileSystem.FileSystem | Path.Path
+      >;
+    };
+
+export interface BotSwitchPeerHttpHandlerOptions {
+  readonly machineId: string;
+  readonly snapshotTarget: BotSwitchPeerSnapshotTarget;
+  readonly probeLocalCapabilities: (
+    input: BotSwitchPeerProbeInput,
+  ) => Effect.Effect<BotSwitchPeerProbeCapabilities, BotSwitchPeerError>;
+  readonly revokeLocalCoordinator?: (input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly supersededByEpoch: number;
+  }) => Effect.Effect<void, BotSwitchPeerError>;
+  readonly authToken?: string;
+}
+
+export interface BotSwitchPeerHttpRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  /** The request body as received; the handler decodes its own JSON. */
+  readonly body: string;
+}
+
+export interface BotSwitchPeerHttpResponse {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+export type BotSwitchPeerHttpHandler = (
+  request: BotSwitchPeerHttpRequest,
+) => Effect.Effect<BotSwitchPeerHttpResponse, never, FileSystem.FileSystem | Path.Path>;
+
+export const BOT_SWITCH_PROBE_PATH = "/bot-switch/probe";
+export const BOT_SWITCH_TRANSFER_PATH = "/bot-switch/transfer-snapshot";
+export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
+
+export const SNAPSHOT_BLOB_UTF8_PREFIX = "utf8:";
+export const SNAPSHOT_BLOB_BASE64_PREFIX = "base64:";
+
+const BASE64_PAYLOAD_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+const decodeUtf8Exactly = (bytes: Uint8Array): string | null => {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const roundTrip = new TextEncoder().encode(text);
+    if (roundTrip.byteLength !== bytes.byteLength) return null;
+    for (let index = 0; index < bytes.byteLength; index += 1) {
+      if (roundTrip[index] !== bytes[index]) return null;
+    }
+    return text;
+  } catch {
+    return null;
+  }
+};
+
+export const encodeSnapshotBlobPayload = (bytes: Uint8Array): string => {
+  const text = decodeUtf8Exactly(bytes);
+  if (text !== null) return `${SNAPSHOT_BLOB_UTF8_PREFIX}${text}`;
+  return `${SNAPSHOT_BLOB_BASE64_PREFIX}${NodeBuffer.Buffer.from(bytes).toString("base64")}`;
+};
+
+/** Null when the payload is malformed; callers compare the bytes against the manifest digest. */
+export const decodeSnapshotBlobPayload = (payload: string): Uint8Array | null => {
+  if (payload.startsWith(SNAPSHOT_BLOB_UTF8_PREFIX)) {
+    return new TextEncoder().encode(payload.slice(SNAPSHOT_BLOB_UTF8_PREFIX.length));
+  }
+  const data = payload.startsWith(SNAPSHOT_BLOB_BASE64_PREFIX)
+    ? payload.slice(SNAPSHOT_BLOB_BASE64_PREFIX.length)
+    : payload;
+  if (!BASE64_PAYLOAD_PATTERN.test(data)) return null;
+  try {
+    return new Uint8Array(NodeBuffer.Buffer.from(data, "base64"));
+  } catch {
+    return null;
+  }
+};
 
 export const sha256Hex = (bytes: Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
@@ -237,6 +390,16 @@ export interface BotHomeSnapshotShape {
     botId: string,
   ) => Effect.Effect<
     BotHomeSnapshotManifest,
+    | BotHomeConflictUnresolvedError
+    | BotHomeDigestMismatchError
+    | SqlError.SqlError
+    | PlatformError.PlatformError
+  >;
+  /** The manifest plus every referenced blob, verified against its digest before leaving. */
+  readonly exportSnapshotBundle: (
+    botId: string,
+  ) => Effect.Effect<
+    BotHomeSnapshotBundle,
     | BotHomeConflictUnresolvedError
     | BotHomeDigestMismatchError
     | SqlError.SqlError
@@ -709,6 +872,45 @@ const runExportSnapshotManifest = Effect.fn("BotHomeSnapshot.runExportSnapshotMa
   );
 });
 
+const runExportSnapshotBundle = Effect.fn("BotHomeSnapshot.runExportSnapshotBundle")(function* (
+  sql: SqlClient.SqlClient,
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  blobDir: string,
+  botId: string,
+) {
+  const manifest = yield* runExportSnapshotManifest(sql, fs, path, blobDir, botId);
+  const declaredBytes = new Map<string, number>();
+  for (const file of manifest.files) {
+    const existing = declaredBytes.get(file.sha256);
+    if (existing !== undefined && existing !== file.bytes) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: file.path,
+        expected: file.sha256,
+        actual: sha256Hex(new TextEncoder().encode(file.path)),
+        reason: "manifest_blob_size_conflict",
+      });
+    }
+    declaredBytes.set(file.sha256, file.bytes);
+  }
+  const blobs: Record<string, string> = {};
+  for (const [sha256, bytes] of declaredBytes) {
+    const content = yield* runFetchBlob(fs, path, blobDir, sha256);
+    if (content.byteLength !== bytes) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: sha256,
+        expected: sha256,
+        actual: sha256Hex(content),
+        reason: "export_blob_size_mismatch",
+      });
+    }
+    blobs[sha256] = encodeSnapshotBlobPayload(content);
+  }
+  return { manifest, blobs } satisfies BotHomeSnapshotBundle;
+});
+
 const runFetchBlob = Effect.fn("BotHomeSnapshot.runFetchBlob")(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
@@ -1031,6 +1233,341 @@ export const materializeReadOnlySnapshot = Effect.fn("BotHomeSnapshot.materializ
   },
 );
 
+/**
+ * Verifies a transferred bundle against its own bytes before using any of it: the manifest digest
+ * is recomputed here, every blob is checked against its SHA-256 and declared size, then the tree is
+ * materialized read-only below `stateDir` and read back file by file. The sender's digest is never
+ * trusted, and a failure leaves no `current` link pointing at a broken snapshot.
+ */
+export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotBundle")(function* (
+  input: ReceiveBotHomeSnapshotInput,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stateDir = path.resolve(input.stateDir);
+  const botId = input.botId;
+  if (input.manifest.botId !== botId) {
+    return yield* new BotHomeDigestMismatchError({
+      botId,
+      path: "<manifest>",
+      expected: botId,
+      actual: input.manifest.botId,
+      reason: "manifest_bot_mismatch",
+    });
+  }
+  const computedDigest = computeManifestDigest({
+    botId: input.manifest.botId,
+    version: input.manifest.version,
+    files: input.manifest.files,
+  });
+  if (computedDigest !== input.manifest.manifestDigest) {
+    return yield* new BotHomeDigestMismatchError({
+      botId,
+      path: "<manifest>",
+      expected: computedDigest,
+      actual: input.manifest.manifestDigest,
+      reason: "manifest_digest_mismatch",
+    });
+  }
+  const declaredBytes = new Map<string, number>();
+  const seenPaths = new Set<string>();
+  for (const entry of input.manifest.files) {
+    yield* validateBotHomePath(entry.path);
+    if (!/^[0-9a-f]{64}$/.test(entry.sha256)) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: entry.path,
+        expected: "lowercase_sha256",
+        actual: entry.sha256,
+        reason: "invalid_manifest_digest",
+      });
+    }
+    if (seenPaths.has(entry.path)) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: entry.path,
+        expected: "unique_path",
+        actual: "duplicate",
+        reason: "duplicate_manifest_path",
+      });
+    }
+    seenPaths.add(entry.path);
+    const existing = declaredBytes.get(entry.sha256);
+    if (existing !== undefined && existing !== entry.bytes) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: entry.path,
+        expected: entry.sha256,
+        actual: `${entry.bytes} bytes`,
+        reason: "manifest_blob_size_conflict",
+      });
+    }
+    declaredBytes.set(entry.sha256, entry.bytes);
+  }
+
+  for (const [sha256, bytes] of declaredBytes) {
+    const payload = input.blobs[sha256];
+    if (payload === undefined) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: sha256,
+        expected: sha256,
+        actual: "",
+        reason: "missing_blob",
+      });
+    }
+    const content = decodeSnapshotBlobPayload(payload);
+    if (content === null) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: sha256,
+        expected: sha256,
+        actual: "",
+        reason: "malformed_blob_payload",
+      });
+    }
+    const actual = sha256Hex(content);
+    if (actual !== sha256 || content.byteLength !== bytes) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: sha256,
+        expected: sha256,
+        actual,
+        reason:
+          content.byteLength !== bytes ? "received_blob_size_mismatch" : "received_blob_mismatch",
+      });
+    }
+    yield* writeBlobAtomic(fs, path, stateDir, botId, sha256, content);
+  }
+
+  const materialized = yield* materializeReadOnlySnapshot(
+    path.join(stateDir, "snapshots", botId),
+    input.manifest,
+    (sha256: string) => runFetchBlob(fs, path, stateDir, sha256),
+  );
+
+  for (const entry of input.manifest.files) {
+    const bytes = yield* fs.readFile(path.join(materialized.snapshotDir, ...entry.path.split("/")));
+    const actual = sha256Hex(bytes);
+    if (bytes.byteLength !== entry.bytes || actual !== entry.sha256) {
+      return yield* new BotHomeDigestMismatchError({
+        botId,
+        path: entry.path,
+        expected: entry.sha256,
+        actual,
+        reason: "materialized_digest_mismatch",
+      });
+    }
+  }
+
+  return {
+    botId,
+    version: input.manifest.version,
+    snapshotDigest: computedDigest,
+    materializedDir: materialized.snapshotDir,
+    currentPath: materialized.currentPath,
+    verifiedFiles: input.manifest.files.length,
+  } satisfies ReceivedBotHomeSnapshot;
+});
+
+const SnapshotFilePayloadSchema = Schema.Struct({
+  path: Schema.String,
+  sha256: Schema.String,
+  bytes: Schema.Int,
+  revision: Schema.Int,
+});
+
+const SnapshotManifestPayloadSchema = Schema.Struct({
+  botId: Schema.String,
+  version: Schema.Int,
+  files: Schema.Array(SnapshotFilePayloadSchema),
+  manifestDigest: Schema.String,
+});
+
+const ProbeRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  sourceEpoch: Schema.Int,
+  requiredTools: Schema.optionalKey(Schema.Array(Schema.String)),
+  requiredRepoPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+
+const TransferRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  switchId: Schema.String,
+  expectedNewEpoch: Schema.Int,
+  manifest: SnapshotManifestPayloadSchema,
+  blobs: Schema.Record(Schema.String, Schema.String),
+});
+
+const RevokeRequestPayloadSchema = Schema.Struct({
+  machineId: Schema.String,
+  botId: Schema.String,
+  supersededByEpoch: Schema.Int,
+});
+
+const decodeProbeRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ProbeRequestPayloadSchema),
+);
+const decodeTransferRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(TransferRequestPayloadSchema),
+);
+const decodeRevokeRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(RevokeRequestPayloadSchema),
+);
+
+const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
+  status,
+  body,
+});
+
+const peerHttpFailure = (
+  error:
+    | BotHomeDigestMismatchError
+    | BotHomeInvalidPathError
+    | BotHomeConflictUnresolvedError
+    | BotSwitchPeerError
+    | PlatformError.PlatformError,
+): BotSwitchPeerHttpResponse => {
+  switch (error._tag) {
+    case "BotHomeDigestMismatchError":
+      return peerHttpResponse(409, {
+        error: "digest_mismatch",
+        reason: error.reason,
+        path: error.path,
+        message: error.message,
+      });
+    case "BotHomeInvalidPathError":
+      return peerHttpResponse(400, { error: "invalid_path", message: error.message });
+    case "BotHomeConflictUnresolvedError":
+      return peerHttpResponse(409, {
+        error: "home_conflict_unresolved",
+        paths: error.paths,
+        message: error.message,
+      });
+    case "BotSwitchPeerError":
+      return peerHttpResponse(400, {
+        error: "peer_error",
+        reason: error.reason,
+        message: error.message,
+      });
+    default:
+      return peerHttpResponse(500, {
+        error: "storage",
+        message: "The snapshot could not be stored.",
+      });
+  }
+};
+
+/**
+ * The receiving half of the cross-machine protocol, as a framework-free request handler: the
+ * server wiring reads the body, calls this, and writes `status`/`body` back as JSON.
+ */
+export const createBotSwitchPeerHttpHandler = (
+  options: BotSwitchPeerHttpHandlerOptions,
+): BotSwitchPeerHttpHandler => {
+  const authorized = (headers: Readonly<Record<string, string | undefined>>): boolean => {
+    if (options.authToken === undefined) return true;
+    return (
+      headers["authorization"] === `Bearer ${options.authToken}` ||
+      headers["x-bot-switch-token"] === options.authToken
+    );
+  };
+  const handle = Effect.fnUntraced(function* (request: BotSwitchPeerHttpRequest) {
+    if (!authorized(request.headers)) {
+      return peerHttpResponse(401, { error: "unauthorized" });
+    }
+    if (request.method !== "POST") {
+      return peerHttpResponse(405, { error: "method_not_allowed" });
+    }
+    const pathname = request.path.split("?")[0] ?? request.path;
+
+    if (pathname === BOT_SWITCH_PROBE_PATH) {
+      const input = decodeProbeRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      if (input.value.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const capabilities = yield* options.probeLocalCapabilities({
+        targetMachineId: input.value.targetMachineId,
+        botId: input.value.botId,
+        sourceEpoch: input.value.sourceEpoch,
+        requiredTools: input.value.requiredTools ?? [],
+        requiredRepoPaths: input.value.requiredRepoPaths ?? [],
+      });
+      const checks: PreflightChecks = {
+        connected: true,
+        modelAvailable: capabilities.modelAvailable,
+        repoMapped: capabilities.repoMapped,
+        requiredTools: input.value.requiredTools ?? [],
+        availableTools: capabilities.availableTools,
+        authValid: capabilities.authValid,
+        unresolvedHomeConflicts: [],
+      };
+      return peerHttpResponse(200, checks);
+    }
+
+    if (pathname === BOT_SWITCH_TRANSFER_PATH) {
+      const input = decodeTransferRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      if (input.value.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      if (
+        !Number.isInteger(input.value.expectedNewEpoch) ||
+        input.value.expectedNewEpoch < 1 ||
+        input.value.switchId.trim().length === 0
+      ) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      if ("receiveAndMaterialize" in options.snapshotTarget) {
+        const result = yield* options.snapshotTarget.receiveAndMaterialize({
+          targetMachineId: input.value.targetMachineId,
+          botId: input.value.botId,
+          switchId: input.value.switchId,
+          expectedNewEpoch: input.value.expectedNewEpoch,
+          manifest: input.value.manifest,
+          blobs: input.value.blobs,
+        });
+        return peerHttpResponse(200, result);
+      }
+      const received = yield* receiveSnapshotBundle({
+        stateDir: options.snapshotTarget.stateDir,
+        botId: input.value.botId,
+        manifest: input.value.manifest,
+        blobs: input.value.blobs,
+      });
+      return peerHttpResponse(200, {
+        snapshotDigest: received.snapshotDigest,
+        materializedDir: received.materializedDir,
+        verifiedFiles: received.verifiedFiles,
+      } satisfies BotSwitchPeerSnapshotTransfer);
+    }
+
+    if (pathname === BOT_SWITCH_REVOKE_PATH) {
+      const input = decodeRevokeRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      if (input.value.machineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      if (options.revokeLocalCoordinator !== undefined) {
+        yield* options.revokeLocalCoordinator({
+          machineId: input.value.machineId,
+          botId: input.value.botId,
+          supersededByEpoch: input.value.supersededByEpoch,
+        });
+      }
+      return peerHttpResponse(200, { revoked: true });
+    }
+
+    return peerHttpResponse(404, { error: "not_found" });
+  });
+
+  return (request) =>
+    handle(request).pipe(Effect.catch((error) => Effect.succeed(peerHttpFailure(error))));
+};
+
 export const layer = (
   blobDir: string,
 ): Layer.Layer<
@@ -1067,6 +1604,9 @@ export const layer = (
         ),
         exportSnapshotManifest: Effect.fn("BotHomeSnapshot.exportSnapshotManifest")(
           (botId: string) => runExportSnapshotManifest(sql, fs, path, root, botId),
+        ),
+        exportSnapshotBundle: Effect.fn("BotHomeSnapshot.exportSnapshotBundle")((botId: string) =>
+          runExportSnapshotBundle(sql, fs, path, root, botId),
         ),
         fetchBlob: Effect.fn("BotHomeSnapshot.fetchBlob")((sha256: string) =>
           runFetchBlob(fs, path, root, sha256),

@@ -439,7 +439,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 58);
+    assert.equal(tags.length, 61);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1946,6 +1946,70 @@ it.effect("replays an explicitly keyed group message instead of posting it twice
       assert.equal(messages[0]?.text, "Only once");
     }),
   ),
+);
+
+it.effect(
+  "reconfirms a recovering coordinator over bots.switch.reconfirm and refuses an active bot",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Reconfirm Bot" });
+        const botId = created.bot.botId;
+        const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+        const target = EnvironmentId.make("env-reconfirm-target");
+        yield* coordinator.preflight(botId, target, {
+          connected: true,
+          modelAvailable: true,
+          repoMapped: true,
+          requiredTools: [],
+          availableTools: [],
+          authValid: true,
+        });
+        yield* coordinator.initiateSwitch(botId, target, {
+          switchId: "switch-reconfirm-ws",
+          expectedEpoch: 1,
+          sourceOffline: false,
+        });
+        yield* coordinator.commitSwitch(botId, "switch-reconfirm-ws", target);
+        assert.equal(
+          Option.getOrThrow(yield* coordinator.getCoordinatorState(botId)).status,
+          "recovering",
+        );
+
+        const revived = yield* client[WS_METHODS.botSwitchReconfirm]({
+          botId,
+          targetEnvironmentId: target,
+          expectedEpoch: 2,
+        });
+        assert.equal(revived.status, "active");
+        assert.equal(revived.activeMachineId, String(target));
+        assert.equal(revived.activeEpoch, 3);
+        assert.isNull(revived.pendingSwitchId);
+        decodeWire(WS_METHODS.botSwitchReconfirm, revived);
+
+        const hijack = yield* Effect.exit(
+          client[WS_METHODS.botSwitchReconfirm]({ botId, targetEnvironmentId: target }),
+        );
+        expectFailureTag(hijack, "BotConflictError");
+        assert.equal(
+          Option.getOrThrow(yield* coordinator.getCoordinatorState(botId)).activeEpoch,
+          3,
+        );
+
+        const moveWithoutTransport = yield* Effect.exit(
+          client[WS_METHODS.botSwitchMove]({
+            botId,
+            targetEnvironmentId: EnvironmentId.make("env-no-transport"),
+            clientRequestId: "move-without-transport",
+          }),
+        );
+        expectFailureTag(moveWithoutTransport, "BotConflictError");
+        const cancelUnknown = yield* Effect.exit(
+          client[WS_METHODS.botSwitchCancel]({ botId, switchId: "switch-missing" }),
+        );
+        expectFailureTag(cancelUnknown, "BotNotFoundError");
+      }),
+    ),
 );
 
 it.effect("returns ok false from bots.switch.preflight for an unknown target environment", () =>

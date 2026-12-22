@@ -783,6 +783,9 @@ export const WS_METHODS = {
   botSwitchPreflight: "bots.switch.preflight",
   botSwitchInitiate: "bots.switch.initiate",
   botSwitchCommit: "bots.switch.commit",
+  botSwitchMove: "bots.switch.move",
+  botSwitchCancel: "bots.switch.cancel",
+  botSwitchReconfirm: "bots.switch.reconfirm",
   botBackupCreate: "bots.backup.create",
   botBackupVerify: "bots.backup.verify",
   botBackupRestore: "bots.backup.restore",
@@ -3633,6 +3636,22 @@ const BotPreflightReportView = Schema.Struct({
   checkedAt: IsoDateTime,
 });
 
+/** What one completed `bots.switch.move` did, including the digest the target machine computed. */
+const BotSwitchMoveResultView = Schema.Struct({
+  replayed: Schema.Boolean,
+  botId: BotId,
+  switchId: TrimmedNonEmptyString,
+  fromMachineId: TrimmedNonEmptyString,
+  toMachineId: TrimmedNonEmptyString,
+  expectedEpoch: PositiveInt,
+  newEpoch: PositiveInt,
+  snapshotDigest: TrimmedNonEmptyString,
+  materializedDir: Schema.String,
+  verifiedFiles: NonNegativeInt,
+  revokedSource: Schema.Boolean,
+  state: BotCoordinatorStateView,
+});
+
 const BotBackupManifestView = Schema.Struct({
   format: Schema.Literal("t3-bot-backup"),
   manifestVersion: NonNegativeInt,
@@ -3915,6 +3934,28 @@ const BotSwitchCommitInput = Schema.Struct({
   switchId: TrimmedNonEmptyString,
 });
 
+const BotSwitchMoveInput = Schema.Struct({
+  botId: BotId,
+  targetEnvironmentId: EnvironmentId,
+  /** Same key + same request replays the stored result instead of moving again. */
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+  expectedEpoch: Schema.optionalKey(PositiveInt),
+  sourceOffline: Schema.optionalKey(Schema.Boolean),
+  requiredTools: Schema.optionalKey(Schema.Array(Schema.String)),
+  requiredRepoPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+
+const BotSwitchCancelInput = Schema.Struct({
+  botId: BotId,
+  switchId: TrimmedNonEmptyString,
+});
+
+const BotSwitchReconfirmInput = Schema.Struct({
+  botId: BotId,
+  targetEnvironmentId: EnvironmentId,
+  expectedEpoch: Schema.optionalKey(PositiveInt),
+});
+
 const BotBackupCreateInput = Schema.Struct({
   outputDir: TrimmedNonEmptyString,
 });
@@ -4106,6 +4147,24 @@ const WsBotSwitchCommitRpc = Rpc.make(WS_METHODS.botSwitchCommit, {
   error: BotRpcFailure,
 });
 
+const WsBotSwitchMoveRpc = Rpc.make(WS_METHODS.botSwitchMove, {
+  payload: BotSwitchMoveInput,
+  success: BotSwitchMoveResultView,
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchCancelRpc = Rpc.make(WS_METHODS.botSwitchCancel, {
+  payload: BotSwitchCancelInput,
+  success: BotCoordinatorSwitchView,
+  error: BotRpcFailure,
+});
+
+const WsBotSwitchReconfirmRpc = Rpc.make(WS_METHODS.botSwitchReconfirm, {
+  payload: BotSwitchReconfirmInput,
+  success: BotCoordinatorStateView,
+  error: BotRpcFailure,
+});
+
 const WsBotBackupCreateRpc = Rpc.make(WS_METHODS.botBackupCreate, {
   payload: BotBackupCreateInput,
   success: BotBackupManifestView,
@@ -4195,6 +4254,9 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotSwitchPreflightRpc,
   WsBotSwitchInitiateRpc,
   WsBotSwitchCommitRpc,
+  WsBotSwitchMoveRpc,
+  WsBotSwitchCancelRpc,
+  WsBotSwitchReconfirmRpc,
   WsBotBackupCreateRpc,
   WsBotBackupVerifyRpc,
   WsBotBackupRestoreRpc,
