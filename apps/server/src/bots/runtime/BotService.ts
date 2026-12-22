@@ -162,6 +162,7 @@ const DEFAULT_TIME_ZONE = "UTC";
 const BOT_SOUL_PATH = "SOUL.md";
 const BOT_MEMORY_PATH = "MEMORY.md";
 const BOT_CREATE_OPERATION = "bots.create";
+const BOT_COPY_OPERATION = "bots.copy";
 
 interface CreationIdentity {
   readonly callerNamespace: string;
@@ -191,12 +192,13 @@ const normalizeProjectBindings = (
   }));
 
 const createIdentity = (
+  operation: string,
   callerNamespace: string | undefined,
   clientRequestId: string | undefined,
   payload: unknown,
 ): CreationIdentity => ({
   callerNamespace: trimOrNull(callerNamespace) ?? "service",
-  operation: BOT_CREATE_OPERATION,
+  operation,
   clientRequestId: trimOrNull(clientRequestId) ?? undefined,
   digest: computeCanonicalPayloadDigest(payload),
 });
@@ -313,15 +315,18 @@ const resolveCustomTemplate = Effect.fn("BotService.resolveCustomTemplate")(func
 
 const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
+  const homeSnapshot = Option.getOrUndefined(
+    yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
+  );
 
   const syncHomeFile = Effect.fn("BotService.syncHomeFile")(function* (
     botId: string,
     path: string,
     content: string,
   ) {
-    const snapshot = Option.getOrUndefined(
-      yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
-    );
+    const snapshot =
+      homeSnapshot ??
+      Option.getOrUndefined(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot));
     if (snapshot === undefined) return;
     yield* snapshot.syncFile(botId, path, content).pipe(
       Effect.mapError(
@@ -497,25 +502,30 @@ const make = Effect.gen(function* () {
   const createBotBlank: BotService["Service"]["createBotBlank"] = Effect.fn(
     "BotService.createBotBlank",
   )(function* (input) {
-    const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
-      operation: BOT_CREATE_OPERATION,
-      kind: "blank",
-      name: input.name.trim(),
-      templateId: null,
-      customTemplateId: null,
-      mascot: trimOrNull(input.mascot),
-      description: null,
-      modelSelection: null,
-      projectBindings: normalizeProjectBindings(input.projectBindings),
-      defaultMachine: trimOrNull(input.defaultMachine),
-      activeEpoch: input.activeEpoch ?? 1,
-      timeZone: null,
-      seedSchedules: [],
-      soulContent: null,
-      memoryContent: null,
-      setup: null,
-      explicitBotId: trimOrNull(input.botId),
-    });
+    const identity = createIdentity(
+      BOT_CREATE_OPERATION,
+      input.callerNamespace,
+      input.clientRequestId,
+      {
+        operation: BOT_CREATE_OPERATION,
+        kind: "blank",
+        name: input.name.trim(),
+        templateId: null,
+        customTemplateId: null,
+        mascot: trimOrNull(input.mascot),
+        description: null,
+        modelSelection: null,
+        projectBindings: normalizeProjectBindings(input.projectBindings),
+        defaultMachine: trimOrNull(input.defaultMachine),
+        activeEpoch: input.activeEpoch ?? 1,
+        timeZone: null,
+        seedSchedules: [],
+        soulContent: null,
+        memoryContent: null,
+        setup: null,
+        explicitBotId: trimOrNull(input.botId),
+      },
+    );
     return yield* repository.transaction(
       "createBotBlank",
       Effect.gen(function* () {
@@ -562,29 +572,34 @@ const make = Effect.gen(function* () {
       events: template.events,
       skills: template.skills,
     };
-    const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
-      operation: BOT_CREATE_OPERATION,
-      kind: "template",
-      templateId: template.id,
-      customTemplateId: null,
-      name: (input.name ?? template.name).trim(),
-      mascot: trimOrNull(input.mascot ?? template.mascot),
-      description: null,
-      modelSelection: null,
-      projectBindings: normalizeProjectBindings(input.projectBindings),
-      defaultMachine: trimOrNull(input.defaultMachine),
-      timeZone,
-      seedSchedules: template.schedules,
-      skills: template.skills.map((skill) => ({
-        name: skill,
-        path: skillPath(skill),
-        content: BOT_TEMPLATE_SKILL_TEXT[skill],
-      })),
-      soulContent: null,
-      memoryContent: null,
-      setup,
-      explicitBotId: trimOrNull(input.botId),
-    });
+    const identity = createIdentity(
+      BOT_CREATE_OPERATION,
+      input.callerNamespace,
+      input.clientRequestId,
+      {
+        operation: BOT_CREATE_OPERATION,
+        kind: "template",
+        templateId: template.id,
+        customTemplateId: null,
+        name: (input.name ?? template.name).trim(),
+        mascot: trimOrNull(input.mascot ?? template.mascot),
+        description: null,
+        modelSelection: null,
+        projectBindings: normalizeProjectBindings(input.projectBindings),
+        defaultMachine: trimOrNull(input.defaultMachine),
+        timeZone,
+        seedSchedules: template.schedules,
+        skills: template.skills.map((skill) => ({
+          name: skill,
+          path: skillPath(skill),
+          content: BOT_TEMPLATE_SKILL_TEXT[skill],
+        })),
+        soulContent: null,
+        memoryContent: null,
+        setup,
+        explicitBotId: trimOrNull(input.botId),
+      },
+    );
     const requestClientRequestId = (suffix: string): string | undefined =>
       identity.clientRequestId === undefined ? undefined : `${identity.clientRequestId}:${suffix}`;
     return yield* repository.transaction(
@@ -647,29 +662,34 @@ const make = Effect.gen(function* () {
       const definition = yield* resolveCustomTemplate(record);
       const timeZone = normalizeTimeZone(input.timeZone);
       const skillPaths = definition.skills.map((skill) => skillPath(skill.name));
-      const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
-        operation: BOT_CREATE_OPERATION,
-        kind: "custom-template",
-        templateId: record.templateId,
-        customTemplateId: record.templateId,
-        name: (input.name ?? record.name).trim(),
-        mascot: trimOrNull(input.mascot ?? record.mascot ?? undefined),
-        description: record.description,
-        modelSelection: null,
-        projectBindings: normalizeProjectBindings(input.projectBindings),
-        defaultMachine: trimOrNull(input.defaultMachine),
-        timeZone,
-        seedSchedules: definition.schedules,
-        skills: definition.skills.map((skill) => ({
-          name: skill.name,
-          path: skillPath(skill.name),
-          content: skill.content,
-        })),
-        soulContent: definition.soul ?? null,
-        memoryContent: definition.memory ?? null,
-        setup: definition.setup ?? null,
-        explicitBotId: trimOrNull(input.botId),
-      });
+      const identity = createIdentity(
+        BOT_CREATE_OPERATION,
+        input.callerNamespace,
+        input.clientRequestId,
+        {
+          operation: BOT_CREATE_OPERATION,
+          kind: "custom-template",
+          templateId: record.templateId,
+          customTemplateId: record.templateId,
+          name: (input.name ?? record.name).trim(),
+          mascot: trimOrNull(input.mascot ?? record.mascot ?? undefined),
+          description: record.description,
+          modelSelection: null,
+          projectBindings: normalizeProjectBindings(input.projectBindings),
+          defaultMachine: trimOrNull(input.defaultMachine),
+          timeZone,
+          seedSchedules: definition.schedules,
+          skills: definition.skills.map((skill) => ({
+            name: skill.name,
+            path: skillPath(skill.name),
+            content: skill.content,
+          })),
+          soulContent: definition.soul ?? null,
+          memoryContent: definition.memory ?? null,
+          setup: definition.setup ?? null,
+          explicitBotId: trimOrNull(input.botId),
+        },
+      );
       const requestClientRequestId = (suffix: string): string | undefined =>
         identity.clientRequestId === undefined
           ? undefined
@@ -741,26 +761,31 @@ const make = Effect.gen(function* () {
 
   const copyBot: BotService["Service"]["copyBot"] = Effect.fn("BotService.copyBot")(
     function* (input) {
-      const identity = createIdentity(input.callerNamespace, input.clientRequestId, {
-        operation: BOT_CREATE_OPERATION,
-        kind: "copy",
-        sourceBotId: input.sourceBotId.trim(),
-        name: input.name.trim(),
-        includeMemory: input.includeMemory,
-        projectBindings:
-          input.projectBindings === undefined
-            ? { kind: "inherit" }
-            : { kind: "set", value: normalizeProjectBindings(input.projectBindings) },
-        defaultMachine:
-          input.defaultMachine === undefined
-            ? { kind: "inherit" }
-            : { kind: "set", value: trimOrNull(input.defaultMachine) },
-        mascot:
-          input.mascot === undefined
-            ? { kind: "inherit" }
-            : { kind: "set", value: trimOrNull(input.mascot) },
-        explicitBotId: trimOrNull(input.botId),
-      });
+      const identity = createIdentity(
+        BOT_COPY_OPERATION,
+        input.callerNamespace,
+        input.clientRequestId,
+        {
+          operation: BOT_COPY_OPERATION,
+          kind: "copy",
+          sourceBotId: input.sourceBotId.trim(),
+          name: input.name.trim(),
+          includeMemory: input.includeMemory,
+          projectBindings:
+            input.projectBindings === undefined
+              ? { kind: "inherit" }
+              : { kind: "set", value: normalizeProjectBindings(input.projectBindings) },
+          defaultMachine:
+            input.defaultMachine === undefined
+              ? { kind: "inherit" }
+              : { kind: "set", value: trimOrNull(input.defaultMachine) },
+          mascot:
+            input.mascot === undefined
+              ? { kind: "inherit" }
+              : { kind: "set", value: trimOrNull(input.mascot) },
+          explicitBotId: trimOrNull(input.botId),
+        },
+      );
       const requestClientRequestId = (suffix: string): string | undefined =>
         identity.clientRequestId === undefined
           ? undefined

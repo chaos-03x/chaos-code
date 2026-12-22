@@ -743,3 +743,67 @@ it.effect("upgrades a v1 database through v2 to v3 without trusting pending plac
     }),
   ),
 );
+
+it.effect(
+  "marks bindings with a pending provider session or empty provider instance as needs_rebuild",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* openWith(
+          stateDir,
+          LEGACY_V2_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            yield* db.transaction(seedLegacyBot("bot-rebuild"));
+            yield* db.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const createdAt = "2026-01-01T00:00:00.000Z";
+                yield* sql`
+                ALTER TABLE bot_session_bindings ADD COLUMN binding_id TEXT NOT NULL DEFAULT ''
+              `;
+                yield* sql`
+                INSERT INTO bot_session_bindings (
+                  bot_id, session_id, created_at, environment_id, thread_id,
+                  provider_instance_id, provider_session_id, epoch, binding_id
+                ) VALUES
+                  ('bot-rebuild', 'session-ready-pending-prefix', ${createdAt}, 'env-1', 'thread-pending-prefix', 'codex', 'pending:abc', 1, 'binding-a'),
+                  ('bot-rebuild', 'session-ready-no-instance', ${createdAt}, 'env-1', 'thread-no-instance', '', 'provider-session-2', 1, 'binding-b'),
+                  ('bot-rebuild', 'session-ready-complete', ${createdAt}, 'env-1', 'thread-complete', 'codex', 'provider-session-3', 1, 'binding-c')
+              `;
+              }),
+            );
+          }),
+        );
+
+        const upgraded = yield* openWith(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+          Effect.gen(function* () {
+            const db = yield* BotPersistence.BotDatabase;
+            const rows = yield* db.transaction(
+              sqlRows<{
+                readonly thread_id: string;
+                readonly provider_instance_id: string;
+                readonly provider_session_id: string;
+                readonly status: string;
+              }>`
+                SELECT thread_id, provider_instance_id, provider_session_id, status
+                FROM bot_session_bindings
+                ORDER BY thread_id
+              `,
+            );
+            return { rows, checks: yield* db.transaction(integrityCheck) };
+          }),
+        );
+
+        assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+        const byThread = new Map(upgraded.rows.map((row) => [row.thread_id, row]));
+        assert.equal(byThread.get("thread-pending-prefix")?.status, "needs_rebuild");
+        assert.equal(byThread.get("thread-pending-prefix")?.provider_session_id, "");
+        assert.equal(byThread.get("thread-no-instance")?.status, "needs_rebuild");
+        assert.equal(byThread.get("thread-no-instance")?.provider_session_id, "provider-session-2");
+        assert.equal(byThread.get("thread-complete")?.status, "active");
+      }),
+    ),
+);

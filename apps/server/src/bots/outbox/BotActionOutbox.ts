@@ -848,6 +848,13 @@ export const markDispatchedUnknown = (
         Effect.gen(function* () {
           const row = yield* requireRow(sql, actionId);
           if (row.status === "dispatched_unknown") {
+            if (row.lease_id !== null && (leaseId === undefined || row.lease_id !== leaseId)) {
+              return yield* new BotOutboxConflictError({
+                actionId,
+                idempotencyKey: row.idempotency_key ?? "",
+                reason: `lease ${leaseId ?? "<none>"} does not hold the dispatched action (current lease ${row.lease_id})`,
+              });
+            }
             return { kind: "ok" as const, action: rowToAction(row) };
           }
           if (row.status !== "claimed") {
@@ -857,11 +864,18 @@ export const markDispatchedUnknown = (
               "markDispatchedUnknown",
             );
           }
-          if (leaseId !== undefined && row.lease_id !== leaseId) {
+          if (row.lease_id !== null && (leaseId === undefined || row.lease_id !== leaseId)) {
             return yield* new BotOutboxConflictError({
               actionId,
               idempotencyKey: row.idempotency_key ?? "",
-              reason: `lease ${leaseId} does not hold the claimed action (current lease ${row.lease_id ?? "<none>"})`,
+              reason: `lease ${leaseId ?? "<none>"} does not hold the claimed action (current lease ${row.lease_id})`,
+            });
+          }
+          if (row.lease_expires_at !== null && row.lease_expires_at <= nowIso) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: "Outbox claim lease has expired",
             });
           }
           const eligibility = yield* checkControlEligibility(sql, {
@@ -1195,6 +1209,7 @@ export const cancel = (
 export const reject = (
   actionId: string,
   reason?: string | null,
+  options?: { readonly leaseId?: string | null | undefined },
 ): Effect.Effect<BotOutboxAction, BotOutboxError, SqlClient.SqlClient> =>
   catchStorageErrors(
     "reject",
@@ -1207,6 +1222,17 @@ export const reject = (
           const status = asStatus(row.status);
           if (TERMINAL_STATUSES.has(status)) {
             return yield* illegalTransition(row.action_id, status, "reject");
+          }
+          if (
+            (status === "claimed" || status === "dispatched_unknown") &&
+            row.lease_id !== null &&
+            !(options?.leaseId !== undefined && options.leaseId === row.lease_id)
+          ) {
+            return yield* new BotOutboxConflictError({
+              actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${options?.leaseId ?? "<none>"} does not hold the ${status} action (current lease ${row.lease_id})`,
+            });
           }
           return yield* writeTransition(
             sql,
@@ -1257,6 +1283,7 @@ export interface BotActionOutboxShape {
   readonly reject: (
     actionId: string,
     reason?: string | null,
+    options?: { readonly leaseId?: string | null | undefined },
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
 }
 
@@ -1318,8 +1345,12 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
       cancel: Effect.fnUntraced(function* (actionId: string, reason?: string | null) {
         return yield* run(cancel(actionId, reason));
       }),
-      reject: Effect.fnUntraced(function* (actionId: string, reason?: string | null) {
-        return yield* run(reject(actionId, reason));
+      reject: Effect.fnUntraced(function* (
+        actionId: string,
+        reason?: string | null,
+        options?: { readonly leaseId?: string | null | undefined },
+      ) {
+        return yield* run(reject(actionId, reason, options));
       }),
     });
   }),

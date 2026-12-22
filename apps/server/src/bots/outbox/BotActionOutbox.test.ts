@@ -365,8 +365,10 @@ it.effect("reconciles a target-accepted action after a lost ack without resendin
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
           yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
-          yield* outbox.claimPending(action.actionId, 1);
-          yield* outbox.markDispatchedUnknown(action.actionId);
+          const claimed = yield* outbox.claimPending(action.actionId, 1);
+          yield* outbox.markDispatchedUnknown(action.actionId, {
+            leaseId: claimed[0]?.leaseId ?? undefined,
+          });
         }),
       );
       yield* withSqlite(
@@ -478,8 +480,10 @@ it.effect("freezes an offline or inconclusive reconciliation while other actions
           const outbox = yield* Outbox.BotActionOutbox;
           yield* outbox.enqueueWithBusinessEffect(first, insertBusiness("item-1"));
           yield* outbox.enqueueWithBusinessEffect(second, insertBusiness("item-2"));
-          yield* outbox.claimPending(first.actionId, 1);
-          yield* outbox.markDispatchedUnknown(first.actionId);
+          const claimedFirst = yield* outbox.claimPending(first.actionId, 1);
+          yield* outbox.markDispatchedUnknown(first.actionId, {
+            leaseId: claimedFirst[0]?.leaseId ?? undefined,
+          });
         }),
       );
 
@@ -508,7 +512,9 @@ it.effect("freezes an offline or inconclusive reconciliation while other actions
         filename,
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
-          yield* outbox.markDispatchedUnknown(second.actionId);
+          yield* outbox.markDispatchedUnknown(second.actionId, {
+            leaseId: claimedOther[0]?.leaseId ?? undefined,
+          });
           return yield* outbox.reconcileWithTargetReceipt(second.actionId, "env-A", () =>
             Effect.succeed({ state: "unknown" as const, reason: "target unreachable" }),
           );
@@ -531,8 +537,10 @@ it.effect("refuses to reconcile an unresolved action against a different environ
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
           yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
-          yield* outbox.claimPending(action.actionId, 1);
-          yield* outbox.markDispatchedUnknown(action.actionId);
+          const claimed = yield* outbox.claimPending(action.actionId, 1);
+          yield* outbox.markDispatchedUnknown(action.actionId, {
+            leaseId: claimed[0]?.leaseId ?? undefined,
+          });
         }),
       );
 
@@ -593,8 +601,10 @@ it.effect(
             assert.equal(cancelled.lastError, "user cancelled");
 
             yield* outbox.enqueueWithBusinessEffect(completedAction, insertBusiness("item-2"));
-            yield* outbox.claimPending(completedAction.actionId, 1);
-            yield* outbox.markDispatchedUnknown(completedAction.actionId);
+            const claimedCompleted = yield* outbox.claimPending(completedAction.actionId, 1);
+            yield* outbox.markDispatchedUnknown(completedAction.actionId, {
+              leaseId: claimedCompleted[0]?.leaseId ?? undefined,
+            });
             yield* outbox.reconcileWithTargetReceipt(completedAction.actionId, "env-A", () =>
               Effect.succeed({
                 state: "found" as const,
@@ -870,8 +880,10 @@ it.effect("cancel refuses accepted and dispatched_unknown actions without mutati
           const outbox = yield* Outbox.BotActionOutbox;
           for (const action of [acceptedAction, unknownAction]) {
             yield* outbox.enqueueWithBusinessEffect(action, insertBusiness(action.actionId));
-            yield* outbox.claimPending(action.actionId, 1);
-            yield* outbox.markDispatchedUnknown(action.actionId);
+            const claimed = yield* outbox.claimPending(action.actionId, 1);
+            yield* outbox.markDispatchedUnknown(action.actionId, {
+              leaseId: claimed[0]?.leaseId ?? undefined,
+            });
           }
           yield* outbox.reconcileWithTargetReceipt(acceptedAction.actionId, "env-A", () =>
             Effect.succeed({
@@ -936,8 +948,10 @@ it.effect("replays only safe confirmed absence from claimed and freezes mismatch
           yield* outbox.claimPending(replayable.actionId, 1);
           for (const action of [unsafe, mismatched]) {
             yield* outbox.enqueueWithBusinessEffect(action, insertBusiness(action.actionId));
-            yield* outbox.claimPending(action.actionId, 1);
-            yield* outbox.markDispatchedUnknown(action.actionId);
+            const claimed = yield* outbox.claimPending(action.actionId, 1);
+            yield* outbox.markDispatchedUnknown(action.actionId, {
+              leaseId: claimed[0]?.leaseId ?? undefined,
+            });
           }
           const replayed = yield* outbox.reconcileWithTargetReceipt(
             replayable.actionId,
@@ -1003,8 +1017,10 @@ it.effect("dispatched_unknown cannot bounce back to pending", () =>
         Effect.gen(function* () {
           const outbox = yield* Outbox.BotActionOutbox;
           yield* outbox.enqueueWithBusinessEffect(action, insertBusiness("item-1"));
-          yield* outbox.claimPending(action.actionId, 1);
-          yield* outbox.markDispatchedUnknown(action.actionId);
+          const claimed = yield* outbox.claimPending(action.actionId, 1);
+          yield* outbox.markDispatchedUnknown(action.actionId, {
+            leaseId: claimed[0]?.leaseId ?? undefined,
+          });
           const error = yield* Effect.flip(
             outbox.reconcileWithTargetReceipt(action.actionId, "env-A", () =>
               Effect.succeed({
@@ -1239,6 +1255,171 @@ it.effect("a claimed work action is cancelled before delivery if its control is 
       assert.match(stored.lastError ?? "", /user_taken_over|not bot_managed/i);
       assert.equal(stored.controlVersion, 1);
       assert.equal(stored.bindingId, "b1");
+    }),
+  ),
+);
+
+it.effect("fences stale, omitted and expired leases on markDispatchedUnknown and reject", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+
+      const dispatchedAction = makeAction({
+        actionId: "action-fence-stale-unknown",
+        idempotencyKey: "key-fence-stale-unknown",
+      });
+      const omittedAction = makeAction({
+        actionId: "action-fence-omitted-lease",
+        idempotencyKey: "key-fence-omitted-lease",
+      });
+      const expiredAction = makeAction({
+        actionId: "action-fence-expired-lease",
+        idempotencyKey: "key-fence-expired-lease",
+      });
+      const rejectAction = makeAction({
+        actionId: "action-fence-stale-reject",
+        idempotencyKey: "key-fence-stale-reject",
+      });
+
+      let staleLeaseResult = "";
+      let idempotentRetryStatus = "";
+      let omittedStatus = "";
+      let omittedRejectTag = "";
+      let expiredLeaseReason = "";
+      let expiredStatusBeforeReclaim = "";
+      let staleRejectTag = "";
+      let workerTwoStatus = "";
+      let workerTwoLeaseId: string | null = null;
+      let workerTwoLastError: string | null = null;
+
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+
+          // Worker 1 claims and dispatches; after its lease expires Worker 2 reclaims and
+          // dispatches the same action. Worker 1 must not be treated as an idempotent retry.
+          yield* outbox.enqueueWithBusinessEffect(dispatchedAction, insertBusiness("item-fence-1"));
+          const workerOne = yield* outbox.claimPending(dispatchedAction.actionId, 1, {
+            leaseId: "lease-1",
+            leaseDurationMs: 60_000,
+          });
+          const workerOneExpiry = DateTime.makeUnsafe(workerOne[0]!.leaseExpiresAt!);
+          const afterExpiry = DateTime.formatIso(
+            DateTime.add(workerOneExpiry, { milliseconds: 1_000 }),
+          );
+          assert.lengthOf(yield* outbox.reclaimExpiredClaims(afterExpiry), 1);
+          const workerTwo = yield* outbox.claimPending(dispatchedAction.actionId, 1, {
+            leaseId: "lease-2",
+            leaseDurationMs: 60_000,
+          });
+          assert.equal(workerTwo[0]?.leaseId, "lease-2");
+          const workerTwoDispatched = yield* outbox.markDispatchedUnknown(
+            dispatchedAction.actionId,
+            { leaseId: "lease-2" },
+          );
+          assert.equal(workerTwoDispatched.status, "dispatched_unknown");
+          assert.equal(workerTwoDispatched.leaseId, "lease-2");
+
+          const staleWorker = yield* Effect.flip(
+            outbox.markDispatchedUnknown(dispatchedAction.actionId, { leaseId: "lease-1" }),
+          );
+          staleLeaseResult = staleWorker._tag;
+          const omittedOnDispatched = yield* Effect.flip(
+            outbox.markDispatchedUnknown(dispatchedAction.actionId),
+          );
+          assert.equal(omittedOnDispatched._tag, "BotOutboxConflictError");
+          const idempotentRetry = yield* outbox.markDispatchedUnknown(dispatchedAction.actionId, {
+            leaseId: "lease-2",
+          });
+          idempotentRetryStatus = idempotentRetry.status;
+
+          // A leased claimed row cannot be advanced or rejected without its lease id.
+          yield* outbox.enqueueWithBusinessEffect(omittedAction, insertBusiness("item-fence-2"));
+          const omittedClaim = yield* outbox.claimPending(omittedAction.actionId, 1, {
+            leaseId: "lease-omitted",
+            leaseDurationMs: 60_000,
+          });
+          assert.equal(omittedClaim[0]?.leaseId, "lease-omitted");
+          const omittedDispatch = yield* Effect.flip(
+            outbox.markDispatchedUnknown(omittedAction.actionId),
+          );
+          assert.equal(omittedDispatch._tag, "BotOutboxConflictError");
+          const omittedReject = yield* Effect.flip(outbox.reject(omittedAction.actionId, "boom"));
+          omittedRejectTag = omittedReject._tag;
+          const stillClaimed = Option.getOrThrow(yield* outbox.get(omittedAction.actionId));
+          omittedStatus = stillClaimed.status;
+          assert.equal(stillClaimed.leaseId, "lease-omitted");
+          const matchingReject = yield* outbox.reject(omittedAction.actionId, "boom", {
+            leaseId: "lease-omitted",
+          });
+          assert.equal(matchingReject.status, "rejected");
+
+          // An expired lease fails before the next reclaim pass picks the row up.
+          yield* outbox.enqueueWithBusinessEffect(expiredAction, insertBusiness("item-fence-3"));
+          const expiredClaim = yield* outbox.claimPending(expiredAction.actionId, 1, {
+            leaseId: "lease-expired",
+            leaseDurationMs: 0,
+          });
+          assert.equal(expiredClaim[0]?.leaseId, "lease-expired");
+          const expiredFailure = yield* Effect.flip(
+            outbox.markDispatchedUnknown(expiredAction.actionId, { leaseId: "lease-expired" }),
+          );
+          assert.equal(expiredFailure._tag, "BotOutboxConflictError");
+          if (expiredFailure._tag === "BotOutboxConflictError") {
+            expiredLeaseReason = expiredFailure.reason;
+          }
+          expiredStatusBeforeReclaim = Option.getOrThrow(
+            yield* outbox.get(expiredAction.actionId),
+          ).status;
+          const reclaimedExpired = yield* outbox.reclaimExpiredClaims(
+            DateTime.formatIso(yield* DateTime.now),
+          );
+          assert.lengthOf(reclaimedExpired, 1);
+          assert.equal(reclaimedExpired[0]?.actionId, expiredAction.actionId);
+          assert.equal(reclaimedExpired[0]?.status, "pending");
+
+          // Worker 1 cannot reject Worker 2's reclaimed claim.
+          yield* outbox.enqueueWithBusinessEffect(rejectAction, insertBusiness("item-fence-4"));
+          const rejectWorkerOne = yield* outbox.claimPending(rejectAction.actionId, 1, {
+            leaseId: "lease-1",
+            leaseDurationMs: 60_000,
+          });
+          const rejectExpiry = DateTime.makeUnsafe(rejectWorkerOne[0]!.leaseExpiresAt!);
+          const rejectAfterExpiry = DateTime.formatIso(
+            DateTime.add(rejectExpiry, { milliseconds: 1_000 }),
+          );
+          assert.lengthOf(yield* outbox.reclaimExpiredClaims(rejectAfterExpiry), 1);
+          const rejectWorkerTwo = yield* outbox.claimPending(rejectAction.actionId, 1, {
+            leaseId: "lease-2",
+            leaseDurationMs: 60_000,
+          });
+          assert.equal(rejectWorkerTwo[0]?.leaseId, "lease-2");
+          const staleReject = yield* Effect.flip(
+            outbox.reject(rejectAction.actionId, "boom", { leaseId: "lease-1" }),
+          );
+          staleRejectTag = staleReject._tag;
+          const keptClaim = Option.getOrThrow(yield* outbox.get(rejectAction.actionId));
+          workerTwoStatus = keptClaim.status;
+          workerTwoLeaseId = keptClaim.leaseId;
+          workerTwoLastError = keptClaim.lastError;
+        }),
+      );
+
+      assert.equal(staleLeaseResult, "BotOutboxConflictError");
+      assert.equal(idempotentRetryStatus, "dispatched_unknown");
+      assert.equal(omittedRejectTag, "BotOutboxConflictError");
+      assert.equal(omittedStatus, "claimed");
+      assert.match(expiredLeaseReason, /expired/i);
+      assert.equal(expiredStatusBeforeReclaim, "claimed");
+      assert.equal(staleRejectTag, "BotOutboxConflictError");
+      assert.equal(workerTwoStatus, "claimed");
+      assert.equal(workerTwoLeaseId, "lease-2");
+      assert.equal(workerTwoLastError, null);
+
+      const dispatchedRow = yield* getAction(filename, dispatchedAction.actionId);
+      assert.equal(dispatchedRow.status, "dispatched_unknown");
+      assert.equal(dispatchedRow.leaseId, "lease-2");
     }),
   ),
 );

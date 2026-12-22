@@ -1215,6 +1215,7 @@ const make = Effect.gen(function* () {
           botId: normalized.botId,
           botEpoch: normalized.botEpoch,
           controlVersion: bound.controlVersion,
+          bindingId,
         };
 
         const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(

@@ -7,9 +7,11 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { isKnownTimeZone, isValidAutomationSchedule } from "../automations/scheduleParsing.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import type * as BotRepositoryStore from "../store/BotRepository.ts";
 
 export const BOT_IMPORT_REQUEST_PREFIX = "bot-import:";
@@ -119,6 +121,8 @@ export interface ApplyBotImportOptions {
   readonly selectedIds: ReadonlyArray<string> | ReadonlySet<string>;
   readonly botRepo: BotRepositoryStore.BotRepository["Service"];
   readonly timeZone?: string | undefined;
+  /** Standalone callers inject the snapshot store; otherwise the fiber context is used. */
+  readonly homeSnapshot?: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined;
 }
 
 export interface ApplyBotImportResult {
@@ -505,6 +509,31 @@ const mapImportError =
       ? cause
       : new BotImportError({ operation, detail: errorMessage(cause) });
 
+/**
+ * Imported files land in the authoritative `bot_home_files` table, so mirror each one into the
+ * read-only snapshot blobs here; otherwise a backup or export taken straight after an import
+ * would have no blob to read. Without a snapshot store this is a no-op.
+ */
+const syncImportedFile = (
+  snapshot: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined,
+  botId: string,
+  path: string,
+  content: string,
+): Effect.Effect<void, BotImportError> =>
+  snapshot === undefined
+    ? Effect.void
+    : snapshot.syncFile(botId, path, content).pipe(
+        Effect.asVoid,
+        Effect.mapError(
+          (cause) =>
+            new BotImportError({
+              operation: "applyImportPlan",
+              detail: `The bot home snapshot store could not store the imported file: ${errorMessage(cause)}`,
+              path,
+            }),
+        ),
+      );
+
 export const planImport = Effect.fn("BotImportService.planImport")(function* (sourceDir: string) {
   const scannedAt = DateTime.formatIso(yield* DateTime.now);
   return yield* Effect.tryPromise({
@@ -525,6 +554,9 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
     });
   }
   const selectedIds = new Set(options.selectedIds);
+  const homeSnapshot =
+    options.homeSnapshot ??
+    Option.getOrUndefined(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot));
   const applied: Array<BotImportAppliedItem> = [];
   const skipped: Array<BotImportSkippedItem> = [];
   const warnings: Array<string> = [];
@@ -588,12 +620,13 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
 
     const current = yield* options.botRepo.readHomeFile(botId, item.targetPath);
     if (current.content === null) {
-      yield* options.botRepo.writeHomeFile({
+      const written = yield* options.botRepo.writeHomeFile({
         botId,
         path: item.targetPath,
         content: item.content,
         clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}`,
       });
+      yield* syncImportedFile(homeSnapshot, botId, item.targetPath, written.content);
       applied.push({
         id: item.id,
         kind: item.kind,
@@ -638,13 +671,14 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
       });
       continue;
     }
-    yield* options.botRepo.writeHomeFile({
+    const updated = yield* options.botRepo.writeHomeFile({
       botId,
       path: item.targetPath,
       content: item.content,
       baseVersion: current.revision,
       clientRequestId: `${BOT_IMPORT_REQUEST_PREFIX}${item.id}:${item.sha256}:${current.revision + 1}`,
     });
+    yield* syncImportedFile(homeSnapshot, botId, item.targetPath, updated.content);
     applied.push({
       id: item.id,
       kind: item.kind,

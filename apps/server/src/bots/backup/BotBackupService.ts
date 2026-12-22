@@ -573,7 +573,7 @@ const createBackupImpl = async (
     await fsyncFile(stagingDb);
     const snapshot = new NodeSqlite.DatabaseSync(stagingDb, { readOnly: true });
     let schemaVersion = 0;
-    let referencedBlobs: ReadonlyArray<string>;
+    let blobRefs: ReadonlyArray<SnapshotBlobRef>;
     try {
       schemaVersion = readSchemaVersion(snapshot, "createBackup");
       const integrity = snapshot.prepare("PRAGMA integrity_check").get()?.integrity_check;
@@ -584,7 +584,7 @@ const createBackupImpl = async (
           path: stagingDb,
         });
       }
-      referencedBlobs = collectSnapshotBlobRefs(snapshot, blobDir);
+      blobRefs = collectSnapshotBlobRefs(snapshot, blobDir);
     } finally {
       snapshot.close();
     }
@@ -592,29 +592,41 @@ const createBackupImpl = async (
     const dbDigest = sha256Bytes(dbBytes);
 
     const blobs: Array<BotBackupBlobEntry> = [];
-    for (const sha256 of referencedBlobs) {
-      const sourceBlob = NodePath.join(blobDir, "blobs", sha256);
-      let bytes: Uint8Array;
+    for (const ref of blobRefs) {
+      const sourceBlob = NodePath.join(blobDir, "blobs", ref.sha256);
+      let bytes: Uint8Array | null = null;
       try {
         bytes = await NodeFSP.readFile(sourceBlob);
       } catch (cause) {
-        throw new BotBackupError({
-          operation: "createBackup",
-          detail: `Referenced blob ${sha256} is missing or unreadable: ${errorMessage(cause)}`,
-          path: sourceBlob,
-        });
+        const materializable =
+          !ref.requiredOnDisk && ref.authoritativeContent !== null && isNotFoundError(cause);
+        if (!materializable) {
+          throw new BotBackupError({
+            operation: "createBackup",
+            detail: `Referenced blob ${ref.sha256} is missing or unreadable: ${errorMessage(cause)}`,
+            path: sourceBlob,
+          });
+        }
+      }
+      if (bytes === null) {
+        // The database still holds this exact text, so a home file written before its blob was
+        // materialized must not break a backup; the staged blob is byte-identical by construction.
+        bytes = new TextEncoder().encode(ref.authoritativeContent ?? "");
       }
       const actualDigest = sha256Bytes(bytes);
-      if (actualDigest !== sha256) {
+      if (actualDigest !== ref.sha256) {
         throw new BotBackupError({
           operation: "createBackup",
-          detail: `Referenced blob ${sha256} failed digest verification.`,
+          detail:
+            ref.authoritativeContent === null
+              ? `Referenced blob ${ref.sha256} failed digest verification.`
+              : `Authoritative content for blob ${ref.sha256} failed digest verification.`,
           path: sourceBlob,
         });
       }
-      const targetBlob = NodePath.join(stagingDir, "blobs", sha256);
+      const targetBlob = NodePath.join(stagingDir, "blobs", ref.sha256);
       await writeFileAtomic(targetBlob, bytes, 0o444);
-      blobs.push({ sha256, bytes: bytes.byteLength });
+      blobs.push({ sha256: ref.sha256, bytes: bytes.byteLength });
     }
 
     const payload: Omit<BotBackupManifest, "manifestDigest"> = {
@@ -668,11 +680,29 @@ const createBackupImpl = async (
   }
 };
 
+interface SnapshotBlobRef {
+  readonly sha256: string;
+  /** Only authoritative `bot_home_files.content` can materialize a blob missing from disk. */
+  readonly authoritativeContent: string | null;
+  /** Snapshot rows and already-materialized blobs must exist and verify, or the backup fails. */
+  readonly requiredOnDisk: boolean;
+}
+
 const collectSnapshotBlobRefs = (
   snapshot: NodeSqlite.DatabaseSync,
   blobDir: string,
-): ReadonlyArray<string> => {
-  const refs = new Set<string>();
+): ReadonlyArray<SnapshotBlobRef> => {
+  const refs = new Map<string, SnapshotBlobRef>();
+  const requireOnDisk = (sha256: string): void => {
+    const existing = refs.get(sha256);
+    if (existing === undefined) {
+      refs.set(sha256, { sha256, authoritativeContent: null, requiredOnDisk: true });
+      return;
+    }
+    if (!existing.requiredOnDisk) {
+      refs.set(sha256, { ...existing, requiredOnDisk: true });
+    }
+  };
   const snapshotTable = snapshot
     .prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_home_snapshot_files'",
@@ -688,8 +718,17 @@ const collectSnapshotBlobRefs = (
           detail: `Snapshot references an invalid blob digest ${String(row.sha256)}.`,
         });
       }
-      refs.add(row.sha256);
+      requireOnDisk(row.sha256);
     }
+  }
+  try {
+    for (const entry of NodeFS.readdirSync(NodePath.join(blobDir, "blobs"), {
+      withFileTypes: true,
+    })) {
+      if (entry.isFile() && SHA256_PATTERN.test(entry.name)) requireOnDisk(entry.name);
+    }
+  } catch (cause) {
+    if (!isNotFoundError(cause)) throw cause;
   }
   const homeFilesTable = snapshot
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_home_files'")
@@ -698,20 +737,15 @@ const collectSnapshotBlobRefs = (
     const rows = snapshot.prepare("SELECT content FROM bot_home_files").all();
     for (const row of rows) {
       if (typeof row.content !== "string") continue;
-      const bytes = new TextEncoder().encode(row.content);
-      refs.add(sha256Bytes(bytes));
+      const sha256 = sha256Bytes(new TextEncoder().encode(row.content));
+      if (!refs.has(sha256)) {
+        refs.set(sha256, { sha256, authoritativeContent: row.content, requiredOnDisk: false });
+      }
     }
   }
-  try {
-    for (const entry of NodeFS.readdirSync(NodePath.join(blobDir, "blobs"), {
-      withFileTypes: true,
-    })) {
-      if (entry.isFile() && SHA256_PATTERN.test(entry.name)) refs.add(entry.name);
-    }
-  } catch (cause) {
-    if (!isNotFoundError(cause)) throw cause;
-  }
-  return [...refs].toSorted();
+  return [...refs.values()].toSorted((left, right) =>
+    left.sha256 < right.sha256 ? -1 : left.sha256 > right.sha256 ? 1 : 0,
+  );
 };
 
 const verifyRestoredTarget = async (

@@ -71,6 +71,7 @@ interface OutboxCheckRow {
   readonly bot_id: string;
   readonly bot_epoch: number;
   readonly control_version: number | null;
+  readonly binding_id: string | null;
   readonly status: string;
 }
 
@@ -92,6 +93,7 @@ const outboxRowsForKey = (idempotencyKey: string) =>
             bot_id,
             bot_epoch,
             control_version,
+            binding_id,
             status
           FROM bot_outbox_actions
           WHERE idempotency_key = ${idempotencyKey}
@@ -398,6 +400,8 @@ describe("BotHandoffService", () => {
             assert.equal(outboxRows[0]?.bot_id, bot.botId);
             assert.equal(outboxRows[0]?.bot_epoch, bot.activeEpoch);
             assert.equal(outboxRows[0]?.control_version, 1);
+            assert.isNotNull(outboxRows[0]?.binding_id);
+            assert.equal(outboxRows[0]?.binding_id, dispatched.bindingId);
             assert.equal(outboxRows[0]?.status, "pending");
 
             const replay = yield* handoff.dispatchWorkerForItem(dispatchInput);

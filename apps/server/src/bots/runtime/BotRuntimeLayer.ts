@@ -439,11 +439,14 @@ export interface SendBotThreadTurnInput {
   readonly mode?: "auto" | "queue" | "steer" | "restart";
   readonly createdBy?: "user" | "agent" | "system";
   readonly bindingId?: string | undefined;
+  readonly expectedControlVersion?: number | null | undefined;
+  readonly allowInitialBind?: boolean | undefined;
 }
 
 /**
- * Sends a bot turn to a T3 thread after verifying it still controls the thread. A user-owned
- * thread is bound to the bot at the current control version; takeover by the user is refused.
+ * Sends a bot turn to a T3 thread after verifying it still controls the thread. A caller that
+ * carries control credentials must match the live binding exactly; only an explicit initial bind
+ * may bind a user-owned thread. Takeover by the user is always refused.
  */
 export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(function* (
   services: BotThreadTurnServices,
@@ -458,10 +461,39 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
   const control = yield* services.threadControl
     .getState(input.environmentId, threadId)
     .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+  const expectedControlVersion = input.expectedControlVersion ?? null;
+  const requestedBindingId = input.bindingId ?? null;
+  const requiresLiveCredentials =
+    expectedControlVersion !== null ||
+    requestedBindingId !== null ||
+    input.allowInitialBind === false;
   let bindingId: string;
-  let expectedControlVersion: number;
+  let controlVersion: number;
   let newlyBoundVersion: number | null = null;
-  if (control.state === "user_taken_over") {
+  if (requiresLiveCredentials) {
+    if (control.state !== "bot_managed" || control.botId !== input.botId) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} is ${control.state} for ${control.botId ?? "no bot"}, not bot_managed for ${input.botId}.`,
+      );
+    }
+    if (expectedControlVersion !== null && control.controlVersion !== expectedControlVersion) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} is at control version ${control.controlVersion}, not expected ${expectedControlVersion}.`,
+      );
+    }
+    if (requestedBindingId !== null && control.bindingId !== requestedBindingId) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} is bound to ${control.bindingId ?? "<none>"}, not expected ${requestedBindingId}.`,
+      );
+    }
+    if (control.bindingId === null) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} has no control binding for bot ${input.botId}.`,
+      );
+    }
+    bindingId = requestedBindingId ?? control.bindingId;
+    controlVersion = expectedControlVersion ?? control.controlVersion;
+  } else if (control.state === "user_taken_over") {
     return yield* dispatchError(
       `Thread ${input.threadId} is taken over by the user; refusing to send.`,
     );
@@ -477,13 +509,18 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
       );
     }
     bindingId = control.bindingId;
-    expectedControlVersion = control.controlVersion;
+    controlVersion = control.controlVersion;
   } else {
-    bindingId = input.bindingId ?? NodeCrypto.randomUUID();
+    if (input.allowInitialBind !== true) {
+      return yield* dispatchError(
+        `Thread ${input.threadId} is user_owned; refusing to bind without an initial-bind request.`,
+      );
+    }
+    bindingId = NodeCrypto.randomUUID();
     const bound = yield* services.threadControl
       .bindToBot(input.environmentId, threadId, input.botId, bindingId, control.controlVersion)
       .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-    expectedControlVersion = bound.controlVersion;
+    controlVersion = bound.controlVersion;
     newlyBoundVersion = bound.controlVersion;
   }
   const shell = yield* services.threadManagement
@@ -511,7 +548,7 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
       botControl: {
         botId: input.botId,
         bindingId,
-        expectedControlVersion,
+        expectedControlVersion: controlVersion,
       },
     })
     .pipe(
@@ -1017,7 +1054,7 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
   });
 
   const rejectAction = (action: BotActionOutbox.BotOutboxAction, reason: string) =>
-    outbox.reject(action.actionId, reason).pipe(
+    outbox.reject(action.actionId, reason, { leaseId: action.leaseId }).pipe(
       Effect.tap(() =>
         Effect.sync(() => {
           actionsRejected += 1;
@@ -1076,6 +1113,9 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
           messageId: `outbox-message:${action.actionId}`,
           mode: "auto",
           createdBy: "system",
+          expectedControlVersion: action.controlVersion,
+          bindingId: action.bindingId ?? undefined,
+          allowInitialBind: action.controlVersion === null && action.bindingId === null,
         },
       ).pipe(Effect.exit);
       if (Exit.isFailure(sent)) {
@@ -1134,6 +1174,9 @@ export const runBotBackgroundTick = Effect.fn("BotRuntimeLayer.runBotBackgroundT
         messageId: `outbox-message:${action.actionId}`,
         mode: "auto",
         createdBy: "system",
+        expectedControlVersion: action.controlVersion,
+        bindingId: action.bindingId ?? undefined,
+        allowInitialBind: action.controlVersion === null && action.bindingId === null,
       },
     ).pipe(Effect.exit);
     if (Exit.isFailure(sent)) {
@@ -1305,7 +1348,7 @@ export const layerServerIntegrations: Layer.Layer<
               messageId: `bot-automation-message:${input.run.runId}`,
               mode: "auto",
               createdBy: "agent",
-              bindingId: `automation:${input.run.runId}`,
+              allowInitialBind: true,
             },
           );
           yield* turnContext.markFirstRunCompleted(sessionId).pipe(Effect.ignore);

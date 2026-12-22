@@ -34,6 +34,7 @@ import {
 } from "../domain/mailRouting.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import {
   latestAutomationOccurrenceAtOrBefore,
   nextAutomationOccurrenceAfter,
@@ -227,6 +228,13 @@ export const initBotAutomationSchema = Effect.fn("BotAutomationService.initBotAu
         bot_id TEXT PRIMARY KEY,
         resumed_at TEXT NOT NULL,
         paused_at TEXT,
+        updated_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_automation_bot_pause_watermarks (
+        bot_id TEXT PRIMARY KEY,
+        paused_watermark_ms INTEGER NOT NULL,
         updated_at TEXT NOT NULL
       )
     `;
@@ -1267,20 +1275,6 @@ const automationResumeFloorMs = (config: BotAutomationConfig): number | undefine
   return undefined;
 };
 
-const maxDefined = (...values: ReadonlyArray<number | null | undefined>): number | undefined => {
-  let result: number | undefined;
-  for (const value of values) {
-    if (
-      typeof value === "number" &&
-      Number.isFinite(value) &&
-      (result === undefined || value > result)
-    ) {
-      result = value;
-    }
-  }
-  return result;
-};
-
 const resolveBotExecutionEligibility = Effect.fn(
   "BotAutomationService.resolveBotExecutionEligibility",
 )(function* (sql: SqlClient.SqlClient, botId: string, localMachineId: string | undefined) {
@@ -1362,14 +1356,56 @@ const resolveBotExecutionEligibility = Effect.fn(
   } satisfies BotExecutionEligibility;
 });
 
-const getBotResumeFloorMs = Effect.fn("BotAutomationService.getBotResumeFloorMs")(function* (
+/**
+ * A bot's paused window has two ends that matter for scheduling: the wall-clock resume time
+ * recorded by the `bots` status trigger, and the furthest `tick(nowMillis)` this machine saw the
+ * bot paused. The second closes the gap where the trigger's `updated_at` is earlier than the
+ * paused window a tick already observed with a simulated, future or skewed clock.
+ */
+interface BotResumeBoundary {
+  readonly resumeFloorMs: number | null;
+  readonly pausedThroughMs: number | null;
+}
+
+const getBotResumeBoundary = Effect.fn("BotAutomationService.getBotResumeBoundary")(function* (
   sql: SqlClient.SqlClient,
   botId: string,
 ) {
-  const rows = yield* sql<{ readonly resumed_at: string | null }>`
+  const pauseRows = yield* sql<{ readonly resumed_at: string | null }>`
     SELECT resumed_at FROM bot_automation_bot_pauses WHERE bot_id = ${botId} LIMIT 1
   `;
-  return millisFromIso(rows[0]?.resumed_at);
+  const watermarkRows = yield* sql<{ readonly paused_watermark_ms: number | null }>`
+    SELECT paused_watermark_ms FROM bot_automation_bot_pause_watermarks
+    WHERE bot_id = ${botId}
+    LIMIT 1
+  `;
+  const watermark = Number(watermarkRows[0]?.paused_watermark_ms);
+  return {
+    resumeFloorMs: millisFromIso(pauseRows[0]?.resumed_at),
+    pausedThroughMs: Number.isFinite(watermark) ? watermark : null,
+  } satisfies BotResumeBoundary;
+});
+
+/** Occurrences strictly before a resume are missed; occurrences inside an observed pause never run. */
+const isBeforeResumeBoundary = (scheduledMs: number, boundary: BotResumeBoundary): boolean =>
+  (boundary.resumeFloorMs !== null && scheduledMs < boundary.resumeFloorMs) ||
+  (boundary.pausedThroughMs !== null && scheduledMs <= boundary.pausedThroughMs);
+
+const recordBotPauseWatermark = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  nowMillis: number,
+  nowIso: string,
+) {
+  yield* sql`
+    INSERT INTO bot_automation_bot_pause_watermarks (bot_id, paused_watermark_ms, updated_at)
+    VALUES (${botId}, ${nowMillis}, ${nowIso})
+    ON CONFLICT(bot_id) DO UPDATE SET
+      paused_watermark_ms = excluded.paused_watermark_ms,
+      updated_at = excluded.updated_at
+    WHERE excluded.paused_watermark_ms >
+      bot_automation_bot_pause_watermarks.paused_watermark_ms
+  `;
 });
 
 const isConnectorPairedSql = Effect.fn("BotAutomationService.isConnectorPaired")(function* (
@@ -1762,6 +1798,31 @@ export const layerWithOptions = (
         Effect.flatMap(SqlClient.SqlClient, (sql) => initBotAutomationSchema(sql)),
       ).pipe(Effect.orDie);
 
+      // Tidy-up writes authoritative memory, so the read-only snapshot store must see the same
+      // bytes or a later export and backup would miss them. Captured here, resolved again per
+      // call so a runtime that builds this service before the snapshot layer still finds it.
+      const injectedSnapshot = yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot);
+
+      const syncHomeFile = Effect.fn("BotAutomationService.syncHomeFile")(function* (
+        botId: string,
+        path: string,
+        content: string,
+      ) {
+        const snapshot =
+          Option.getOrUndefined(injectedSnapshot) ??
+          Option.getOrUndefined(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot));
+        if (snapshot === undefined) return;
+        yield* snapshot.syncFile(botId, path, content).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotRepository.BotRepositoryStorageError({
+                operation: "syncHomeFile",
+                cause,
+              }),
+          ),
+        );
+      });
+
       const getEligibility = Effect.fnUntraced(function* (botId: string) {
         return yield* withSql(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -1946,15 +2007,16 @@ export const layerWithOptions = (
               return { claimed: false as const, run: failed ?? currentRun };
             }
             if (currentRun.trigger !== "manual") {
-              const floorMs = maxDefined(
-                automationResumeFloorMs(readConfig(automation.config)),
-                yield* getBotResumeFloorMs(sql, automation.botId),
-              );
+              const floorMs = automationResumeFloorMs(readConfig(automation.config));
+              const boundary = yield* getBotResumeBoundary(sql, automation.botId);
               const scheduledMs =
                 millisFromIso(currentRun.scheduledFor) ??
                 millisFromIso(currentRun.createdAt) ??
                 nowMillis;
-              if (floorMs !== undefined && scheduledMs < floorMs) {
+              if (
+                (floorMs !== undefined && scheduledMs < floorMs) ||
+                isBeforeResumeBoundary(scheduledMs, boundary)
+              ) {
                 const failed = yield* markRunTerminal(
                   sql,
                   runId,
@@ -2317,6 +2379,20 @@ export const layerWithOptions = (
       ) {
         const nowIso = isoFromMillis(nowMillis);
         const bots = yield* repository.listBots();
+        // A tick is the only place a simulated or skewed clock can be observed directly, so it
+        // records how far each paused bot's window reached before the bot comes back.
+        const pausedBots = bots.filter((bot) => bot.status !== "active");
+        if (pausedBots.length > 0) {
+          yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.forEach(
+                pausedBots,
+                (bot) => recordBotPauseWatermark(sql, bot.botId, nowMillis, nowIso),
+                { discard: true },
+              ),
+            ),
+          );
+        }
         const automations: Array<BotRepository.AutomationRecord> = [];
         for (const bot of bots) {
           const listed = yield* repository.listAutomations(bot.botId).pipe(
@@ -2340,7 +2416,7 @@ export const layerWithOptions = (
             const touched = new Set<string>();
             const toDispatch: Array<{ readonly automationId: string; readonly runId: string }> = [];
             const eligibilityByBot = new Map<string, BotExecutionEligibility>();
-            const botFloorByBot = new Map<string, number | null>();
+            const botBoundaryByBot = new Map<string, BotResumeBoundary>();
             const getEligibilityFor = Effect.fn("BotAutomationService.tick.eligibilityFor")(
               function* (botId: string) {
                 const cached = eligibilityByBot.get(botId);
@@ -2356,16 +2432,17 @@ export const layerWithOptions = (
                 return eligibility;
               },
             );
-            const getBotFloorFor = Effect.fn("BotAutomationService.tick.botFloorFor")(function* (
-              botId: string,
-            ) {
-              if (botFloorByBot.has(botId)) {
-                return botFloorByBot.get(botId) ?? null;
-              }
-              const floor = yield* getBotResumeFloorMs(sql, botId);
-              botFloorByBot.set(botId, floor);
-              return floor;
-            });
+            const getBotBoundaryFor = Effect.fn("BotAutomationService.tick.botBoundaryFor")(
+              function* (botId: string) {
+                const cached = botBoundaryByBot.get(botId);
+                if (cached !== undefined) {
+                  return cached;
+                }
+                const boundary = yield* getBotResumeBoundary(sql, botId);
+                botBoundaryByBot.set(botId, boundary);
+                return boundary;
+              },
+            );
             const pendingRows = yield* sql<RunRow>`
               SELECT * FROM bot_automation_runs
               WHERE status = 'pending'
@@ -2437,15 +2514,17 @@ export const layerWithOptions = (
                 continue;
               }
               const config = readConfig(automation.config);
-              const floorMs = maxDefined(
-                automationResumeFloorMs(config),
-                yield* getBotFloorFor(automation.botId),
-              );
+              const floorMs = automationResumeFloorMs(config);
+              const boundary = yield* getBotBoundaryFor(automation.botId);
               const catchUpWindowMs =
                 config.catchUpWindowMs ?? options.catchUpWindowMs ?? DEFAULT_CATCH_UP_WINDOW_MS;
               const scheduledMs =
                 millisFromIso(run.scheduledFor) ?? millisFromIso(run.createdAt) ?? nowMillis;
-              if (run.trigger !== "manual" && floorMs !== undefined && scheduledMs < floorMs) {
+              if (
+                run.trigger !== "manual" &&
+                ((floorMs !== undefined && scheduledMs < floorMs) ||
+                  isBeforeResumeBoundary(scheduledMs, boundary))
+              ) {
                 yield* markRunTerminal(
                   sql,
                   run.runId,
@@ -2521,10 +2600,8 @@ export const layerWithOptions = (
                   return;
                 }
                 const config = readConfig(automation.config);
-                const floorMs = maxDefined(
-                  automationResumeFloorMs(config),
-                  yield* getBotFloorFor(automation.botId),
-                );
+                const floorMs = automationResumeFloorMs(config);
+                const boundary = yield* getBotBoundaryFor(automation.botId);
                 if (isWaitAutomation(automation)) {
                   const by = config.once?.by;
                   if (typeof by !== "number" || by > nowMillis) {
@@ -2549,7 +2626,10 @@ export const layerWithOptions = (
                   if (alreadyEnded) {
                     return;
                   }
-                  if (floorMs !== undefined && by < floorMs) {
+                  if (
+                    (floorMs !== undefined && by < floorMs) ||
+                    isBeforeResumeBoundary(by, boundary)
+                  ) {
                     const skipped = yield* insertRun(sql, {
                       automationId: automation.automationId,
                       botId: automation.botId,
@@ -2622,7 +2702,10 @@ export const layerWithOptions = (
                 if (latest === null) {
                   return;
                 }
-                if (floorMs !== undefined && latest < floorMs) {
+                if (
+                  (floorMs !== undefined && latest < floorMs) ||
+                  isBeforeResumeBoundary(latest, boundary)
+                ) {
                   return;
                 }
                 const dedupeKey = `scheduled:${latest}`;
@@ -2791,20 +2874,25 @@ export const layerWithOptions = (
             }
           }
           const nextStatus: BotRepository.AutomationStatus = input.status ?? "active";
-          if (existing !== null && existing.status !== "active" && nextStatus === "active") {
+          const nextEnabled = input.enabled ?? nextStatus === "active";
+          const wasActive = existing !== null && existing.enabled && existing.status === "active";
+          const nextIsActive = nextEnabled && nextStatus === "active";
+          if (existing !== null && !wasActive && nextIsActive) {
+            // Re-enabling an automation that stayed `status: 'active'` must move the resume floor
+            // too, or the tick backfills everything that came due while it was disabled.
             const nowMillis = yield* nowMillisEffect;
             const previousFloor = automationResumeFloorMs(readConfig(existingConfig));
             config.resumedAt = nowMillis;
             config.executableAfterMs =
               previousFloor === undefined ? nowMillis : Math.max(previousFloor, nowMillis);
             delete config.pausedAt;
-          } else if (existing !== null && existing.status === "active" && nextStatus !== "active") {
+          } else if (existing !== null && wasActive && !nextIsActive) {
             const nowMillis = yield* nowMillisEffect;
             if (typeof config.pausedAt !== "number") {
               config.pausedAt = nowMillis;
             }
             delete config.resumedAt;
-          } else if (existing === null && nextStatus !== "active") {
+          } else if (existing === null && !nextIsActive) {
             const nowMillis = yield* nowMillisEffect;
             if (typeof config.pausedAt !== "number") {
               config.pausedAt = nowMillis;
@@ -3265,69 +3353,29 @@ export const layerWithOptions = (
                 };
               }
               if (!isAutomationActive(automation)) {
-                const skipped = yield* insertRun(sql, {
-                  automationId: automation.automationId,
-                  botId: automation.botId,
-                  trigger: "event",
-                  dedupeKey,
-                  status: "skipped_closed",
-                  scheduledFor: nowIso,
-                  wakeBot: config.wakeBot ?? true,
-                  itemId: config.itemId ?? config.once?.itemId ?? null,
-                  context: { ...payload, eventKind },
-                  eventSource: source,
-                  eventId,
-                  prKey: prKey ?? null,
-                  headSha: headSha ?? null,
-                  eventKind,
-                  errorCode: "automation_not_active",
-                  errorMessage: "The automation is paused or archived.",
-                  epoch: activeEpoch,
-                  createdAt: nowIso,
-                  finishedAt: nowIso,
-                });
+                // An ineligible event must not write a run row: the dedupe key is per event, so a
+                // skipped row would burn it and the redelivered event could never run later.
                 return {
                   result: {
                     accepted: false,
                     deduplicated: false,
                     coalesced: false,
                     reason: "automation_not_active",
-                    run: skipped.run,
-                    eventRun: skipped.run,
+                    run: null,
+                    eventRun: null,
                   } satisfies RecordExternalEventResult,
                   dispatchRunId: null,
                 };
               }
               if (!eligibility.eligible) {
-                const skipped = yield* insertRun(sql, {
-                  automationId: automation.automationId,
-                  botId: automation.botId,
-                  trigger: "event",
-                  dedupeKey,
-                  status: "skipped_closed",
-                  scheduledFor: nowIso,
-                  wakeBot: config.wakeBot ?? true,
-                  itemId: config.itemId ?? config.once?.itemId ?? null,
-                  context: { ...payload, eventKind, skipReason: eligibility.reason },
-                  eventSource: source,
-                  eventId,
-                  prKey: prKey ?? null,
-                  headSha: headSha ?? null,
-                  eventKind,
-                  errorCode: eligibility.reason,
-                  errorMessage: "The bot is not executable for this event.",
-                  epoch: activeEpoch,
-                  createdAt: nowIso,
-                  finishedAt: nowIso,
-                });
                 return {
                   result: {
                     accepted: false,
                     deduplicated: false,
                     coalesced: false,
                     reason: eligibility.reason,
-                    run: skipped.run,
-                    eventRun: skipped.run,
+                    run: null,
+                    eventRun: null,
                   } satisfies RecordExternalEventResult,
                   dispatchRunId: null,
                 };
@@ -3905,6 +3953,7 @@ export const layerWithOptions = (
             ? {}
             : { clientRequestId: input.clientRequestId }),
         });
+        yield* syncHomeFile(botId, path, written.content);
         const diff = memoryDiff(before.content, input.content);
         const nowMillis = yield* nowMillisEffect;
         const nowIso = isoFromMillis(nowMillis);
@@ -3965,6 +4014,7 @@ export const layerWithOptions = (
               ? {}
               : { clientRequestId: undoOptions.clientRequestId }),
           });
+          yield* syncHomeFile(botId, undo.path, undo.content);
           const previous = beforeFile.content;
           const diff = memoryDiff(previous, undo.content);
           const nowMillis = yield* nowMillisEffect;

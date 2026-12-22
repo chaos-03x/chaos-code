@@ -1219,8 +1219,10 @@ export const BOT_SCHEMA_MIGRATIONS_V3: BotPersistence.BotMigration = {
       WHERE status <> 'needs_rebuild'
         AND (
           trim(COALESCE(environment_id, '')) = ''
+          OR trim(COALESCE(provider_instance_id, '')) = ''
           OR trim(COALESCE(provider_session_id, '')) = ''
           OR trim(provider_session_id) = 'pending'
+          OR provider_session_id LIKE 'pending:%'
           OR provider_session_id LIKE '%:pending'
           OR session_id LIKE 'pending:%'
           OR session_id LIKE '%:pending'

@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as BotBackup from "./BotBackupService.ts";
 import * as BotImport from "./BotImportService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 
@@ -50,6 +52,23 @@ const botLayerFor = (stateDir: string) =>
       ),
     ),
   );
+
+const botLayerWithHomeSnapshotFor = (stateDir: string, blobDir: string) => {
+  const dbPath = NodePath.join(stateDir, "bots.sqlite");
+  const sqlite = NodeSqliteClient.layer({ filename: dbPath });
+  return Layer.mergeAll(
+    BotRepository.layer.pipe(
+      Layer.provide(
+        BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir,
+          dbPath,
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }),
+      ),
+    ),
+    BotHomeSnapshot.layer(blobDir),
+  ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
+};
 
 const withTempRoot = <A, E>(
   use: (root: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
@@ -713,6 +732,158 @@ it.effect(
         );
         assert.equal(outcome.automationsAfterSecond.length, 2);
         assert.isFalse(outcome.automationsAfterSecond.some((automation) => automation.enabled));
+      }),
+    ),
+);
+
+it.effect(
+  "an import mirrored into the home snapshot backs up, verifies, and restores with the exact imported bytes",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const sourceDir = path.join(root, "import-source");
+        const stateDir = path.join(root, "import-state");
+        const blobDir = path.join(root, "import-blobs");
+        const backupDir = path.join(root, "import-backup");
+        yield* attempt(() => NodeFSP.mkdir(stateDir, { recursive: true }));
+        yield* writeImportFixture(sourceDir);
+        const plan = yield* BotImport.planImport(sourceDir);
+        const fileItems = plan.items.filter(
+          (item): item is BotImport.BotImportFileItem => item.kind !== "schedule",
+        );
+
+        const applied = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-import-backup", name: "Imported Backup" });
+          const result = yield* BotImport.applyImportPlan(plan, {
+            botId: "bot-import-backup",
+            selectedIds: fileItems.map((item) => item.id),
+            botRepo: repo,
+          });
+          // Straight after the import, with no extra repair pass, the backup must already have
+          // every blob it needs.
+          const manifest = yield* BotBackup.createBackup({
+            sourceDbPath: path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+          return { result, manifest };
+        }).pipe(Effect.provide(botLayerWithHomeSnapshotFor(stateDir, blobDir)));
+
+        assert.equal(
+          applied.result.applied.filter((item) => item.status === "imported").length,
+          fileItems.length,
+        );
+        const verified = yield* BotBackup.verifyBackup(backupDir);
+        assert.equal(verified.manifest.manifestDigest, applied.manifest.manifestDigest);
+        assert.equal(verified.manifest.blobs.length, fileItems.length);
+
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(root, "import-restore", "bots.sqlite"),
+          targetBlobDir: path.join(root, "import-restore", "home-blobs"),
+        });
+        assert.equal(restored.restoredBlobs, fileItems.length);
+        for (const item of fileItems) {
+          const sha = sha256Bytes(new TextEncoder().encode(item.content));
+          assert.equal(
+            yield* readFileOrNull(path.join(restored.targetBlobDir, "blobs", sha)),
+            item.content,
+          );
+        }
+        const restoredFiles = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          const files: Array<string | null> = [];
+          for (const item of fileItems) {
+            const file = yield* repo.readHomeFile("bot-import-backup", item.targetPath);
+            files.push(file.content);
+          }
+          return files;
+        }).pipe(Effect.provide(botLayerFor(path.join(root, "import-restore"))));
+        assert.deepStrictEqual(
+          restoredFiles,
+          fileItems.map((item) => item.content),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "backup materializes blobs from authoritative bot_home_files content and fails closed when a snapshot blob is missing",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "fallback-state");
+        const blobDir = path.join(root, "fallback-blobs");
+        const backupDir = path.join(root, "fallback-backup");
+        const dbPath = path.join(stateDir, "bots.sqlite");
+        const soul = "# Soul\nAuthoritative only.\n";
+        const memory = "# Memory\nNever mirrored.\n";
+        yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({ botId: "bot-fallback", name: "Fallback Bot" });
+          yield* repo.writeHomeFile({ botId: "bot-fallback", path: "SOUL.md", content: soul });
+          yield* repo.writeHomeFile({ botId: "bot-fallback", path: "MEMORY.md", content: memory });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const soulSha = sha256Bytes(new TextEncoder().encode(soul));
+        const memorySha = sha256Bytes(new TextEncoder().encode(memory));
+        const created = yield* BotBackup.createBackup({
+          sourceDbPath: dbPath,
+          blobDir,
+          backupDir,
+        });
+        assert.deepStrictEqual(
+          created.blobs.map((blob) => blob.sha256).toSorted(),
+          [soulSha, memorySha].toSorted(),
+        );
+        const verified = yield* BotBackup.verifyBackup(backupDir);
+        assert.equal(verified.manifest.blobs.length, 2);
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(root, "fallback-restore", "bots.sqlite"),
+          targetBlobDir: path.join(root, "fallback-restore", "home-blobs"),
+        });
+        assert.equal(
+          yield* readFileOrNull(path.join(restored.targetBlobDir, "blobs", soulSha)),
+          soul,
+        );
+        assert.equal(
+          yield* readFileOrNull(path.join(restored.targetBlobDir, "blobs", memorySha)),
+          memory,
+        );
+
+        const missingSha = sha256Bytes(new TextEncoder().encode("never written anywhere"));
+        yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          const db = yield* BotPersistence.BotDatabase;
+          yield* repo.createBot({ botId: "bot-stale-snapshot", name: "Stale Snapshot Bot" });
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_home_snapshot_files (
+                  bot_id, path, revision, sha256, bytes, updated_at
+                ) VALUES (
+                  'bot-stale-snapshot', 'SOUL.md', 1, ${missingSha}, 4,
+                  '2026-01-01T00:00:00.000Z'
+                )
+              `,
+            ),
+          );
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+        const failed = yield* Effect.flip(
+          BotBackup.createBackup({
+            sourceDbPath: dbPath,
+            blobDir,
+            backupDir: path.join(root, "fallback-backup-failed"),
+          }),
+        );
+        assert.equal(failed._tag, "BotBackupError");
+        assert.include(failed.message.toLowerCase(), "blob");
       }),
     ),
 );

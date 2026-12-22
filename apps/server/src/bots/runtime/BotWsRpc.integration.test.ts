@@ -1667,3 +1667,197 @@ it.effect.each([false, true] as const)(
       }),
     ),
 );
+
+it.effect(
+  "stage 0 adversarial P0-1: stale control credentials never forge a send or re-bind a user_owned thread",
+  () =>
+    Effect.gen(function* () {
+      const sendCalls: Array<Record<string, unknown>> = [];
+      yield* withBotRuntimeHarness(
+        () =>
+          Effect.gen(function* () {
+            const bots = yield* BotService.BotService;
+            const outbox = yield* BotActionOutbox.BotActionOutbox;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+            const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+            const { bot } = yield* bots.createBotBlank({ name: "Stale Credentials Bot" });
+            const threadId = ThreadId.make("thread:adversarial-control");
+            const bound = yield* control.bindToBot(
+              environmentId,
+              threadId,
+              bot.botId,
+              "binding-1",
+              0,
+            );
+            assert.equal(bound.state, "bot_managed");
+            assert.equal(bound.controlVersion, 1);
+            assert.equal(bound.bindingId, "binding-1");
+
+            const staleActionId = "action-adversarial-stale";
+            yield* outbox.enqueueWithBusinessEffect(
+              {
+                actionId: staleActionId,
+                idempotencyKey: "idem-adversarial-stale",
+                targetEnvironmentId: environmentId,
+                targetThreadId: threadId,
+                commandType: "thread.send",
+                payload: { text: "Stale work" },
+                botId: bot.botId,
+                botEpoch: bot.activeEpoch,
+                controlVersion: 1,
+                bindingId: "binding-1",
+              },
+              Effect.void,
+            );
+            const claimed = yield* outbox.claimPending(staleActionId, bot.activeEpoch, {
+              leaseId: "lease-adversarial",
+            });
+            assert.equal(claimed[0]?.leaseId, "lease-adversarial");
+            yield* outbox.markDispatchedUnknown(staleActionId, { leaseId: "lease-adversarial" });
+
+            const takenOver = yield* control.takeOverByUser(environmentId, threadId);
+            assert.equal(takenOver.state, "user_taken_over");
+            assert.equal(takenOver.controlVersion, 2);
+            const handedBack = yield* control.handBackToBot(
+              environmentId,
+              threadId,
+              bot.botId,
+              "binding-1",
+              2,
+            );
+            assert.equal(handedBack.state, "bot_managed");
+            assert.equal(handedBack.controlVersion, 3);
+
+            const staleSend = yield* Effect.exit(
+              BotRuntimeLayer.sendBotThreadTurn(
+                { threadManagement, threadControl: control },
+                {
+                  environmentId,
+                  botId: bot.botId,
+                  threadId,
+                  text: "Forged send from stale control",
+                  commandId: "outbox:action-adversarial-stale",
+                  messageId: "outbox-message:action-adversarial-stale",
+                  mode: "auto",
+                  createdBy: "system",
+                  expectedControlVersion: 1,
+                  bindingId: "binding-1",
+                },
+              ),
+            );
+            assert.isTrue(Exit.isFailure(staleSend));
+            assert.lengthOf(sendCalls, 0);
+
+            const rejected = yield* outbox.reject(staleActionId, "stale control credentials", {
+              leaseId: "lease-adversarial",
+            });
+            assert.equal(rejected.status, "rejected");
+
+            // A pending action carrying the pre-handback credentials is cancelled at claim time.
+            const pendingActionId = "action-adversarial-pending";
+            yield* outbox.enqueueWithBusinessEffect(
+              {
+                actionId: pendingActionId,
+                idempotencyKey: "idem-adversarial-pending",
+                targetEnvironmentId: environmentId,
+                targetThreadId: threadId,
+                commandType: "thread.send",
+                payload: { text: "Stale pending work" },
+                botId: bot.botId,
+                botEpoch: bot.activeEpoch,
+                controlVersion: 1,
+                bindingId: "binding-1",
+              },
+              Effect.void,
+            );
+            const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            assert.equal(tick.actionsCompleted, 0);
+            assert.lengthOf(sendCalls, 0);
+            const pendingRow = Option.getOrThrow(yield* outbox.get(pendingActionId));
+            assert.equal(pendingRow.status, "cancelled");
+            assert.match(pendingRow.lastError ?? "", /Stale/);
+
+            // Releasing the thread to the user must never be undone by a stale send.
+            const released = yield* control.releaseToUser(
+              environmentId,
+              threadId,
+              handedBack.controlVersion,
+            );
+            assert.equal(released.state, "user_owned");
+            assert.equal(released.controlVersion, 4);
+            const rebind = yield* Effect.exit(
+              BotRuntimeLayer.sendBotThreadTurn(
+                { threadManagement, threadControl: control },
+                {
+                  environmentId,
+                  botId: bot.botId,
+                  threadId,
+                  text: "Rebind attempt",
+                  commandId: "outbox:rebind-attempt",
+                  messageId: "outbox-message:rebind-attempt",
+                  mode: "auto",
+                  createdBy: "system",
+                  expectedControlVersion: 1,
+                  allowInitialBind: false,
+                },
+              ),
+            );
+            assert.isTrue(Exit.isFailure(rebind));
+            assert.lengthOf(sendCalls, 0);
+            const afterRebind = yield* control.getState(environmentId, threadId);
+            assert.equal(afterRebind.state, "user_owned");
+            assert.equal(afterRebind.controlVersion, 4);
+
+            // Even without credentials, a user_owned thread is only bound on an explicit initial bind.
+            const guarded = yield* Effect.exit(
+              BotRuntimeLayer.sendBotThreadTurn(
+                { threadManagement, threadControl: control },
+                {
+                  environmentId,
+                  botId: bot.botId,
+                  threadId,
+                  text: "Guarded send",
+                  commandId: "outbox:guarded-send",
+                  messageId: "outbox-message:guarded-send",
+                  mode: "auto",
+                  createdBy: "system",
+                  allowInitialBind: false,
+                },
+              ),
+            );
+            assert.isTrue(Exit.isFailure(guarded));
+            assert.lengthOf(sendCalls, 0);
+            assert.equal((yield* control.getState(environmentId, threadId)).state, "user_owned");
+          }),
+        { sendCalls, wiredAutomation: false },
+      );
+    }),
+);
+
+it.effect(
+  "stage 0 adversarial P2-3: bots.switch.preflight requires orchestration operate scope",
+  () =>
+    Effect.gen(function* () {
+      yield* withBotWsClient([AuthOrchestrationReadScope], ({ client }) =>
+        Effect.gen(function* () {
+          const exit = yield* Effect.exit(
+            client[WS_METHODS.botSwitchPreflight]({
+              botId: "bot-preflight-read-only",
+              targetEnvironmentId: EnvironmentId.make("env-preflight-target"),
+            }),
+          );
+          expectFailureTag(exit, "EnvironmentAuthorizationError");
+        }),
+      );
+      yield* withBotWsClient([AuthOrchestrationOperateScope], ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Preflight Scope Bot" });
+          const report = yield* client[WS_METHODS.botSwitchPreflight]({
+            botId: created.bot.botId,
+            targetEnvironmentId: EnvironmentId.make("env-preflight-target"),
+          });
+          assert.isFalse(report.ok);
+        }),
+      );
+    }),
+);

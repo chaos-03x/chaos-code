@@ -3862,7 +3862,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                       messageId: `handoff-message:${notification.handoffId}`,
                       mode: "auto",
                       createdBy: "agent",
-                      bindingId: `handoff:${notification.handoffId}`,
+                      allowInitialBind: true,
                     },
                   );
                   return sent.run.id;
@@ -4032,7 +4032,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             Effect.map((state) => (Option.isSome(state) ? state.value : null)),
           ),
         [WS_METHODS.botSwitchPreflight]: (input) =>
-          botRead(
+          botWrite(
             Effect.gen(function* () {
               const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
               const bot = yield* botRepository.getBot(input.botId);

@@ -1,9 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -12,6 +15,7 @@ import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotService from "./BotService.ts";
 import * as BotTurnContextService from "./BotTurnContextService.ts";
 
@@ -542,6 +546,124 @@ it.effect("getBotNow excludes passive external waits from Needs-you count", () =
       }),
     ),
   ),
+);
+
+it.effect(
+  "copyBot records its own bot_requests operation and never collides with bots.create",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const db = yield* BotPersistence.BotDatabase;
+
+          const created = yield* bots.createBotBlank({
+            name: "Original",
+            clientRequestId: "shared-key",
+            callerNamespace: "desktop",
+          });
+          const copied = yield* bots.copyBot({
+            sourceBotId: created.bot.botId,
+            name: "Copy",
+            includeMemory: false,
+            clientRequestId: "shared-key",
+            callerNamespace: "desktop",
+          });
+          assert.notEqual(copied.bot.botId, created.bot.botId);
+          assert.equal(copied.bot.name, "Copy");
+
+          const requests = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly operation: string }>`
+              SELECT operation
+              FROM bot_requests
+              WHERE caller_namespace = 'desktop'
+                AND client_request_id = 'shared-key'
+              ORDER BY operation
+            `,
+            ),
+          );
+          assert.deepStrictEqual(
+            requests.map((row) => row.operation),
+            ["bots.copy", "bots.create"],
+          );
+
+          const replayedCopy = yield* bots.copyBot({
+            sourceBotId: created.bot.botId,
+            name: "Copy",
+            includeMemory: false,
+            clientRequestId: "shared-key",
+            callerNamespace: "desktop",
+          });
+          assert.equal(replayedCopy.bot.botId, copied.bot.botId);
+          assert.equal((yield* repository.listBots()).length, 2);
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "captures BotHomeSnapshot at layer construction so home writes sync without call-time context",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const dbPath = `${stateDir}/bots.sqlite`;
+        const sqlClient = NodeSqliteClient.layer({ filename: dbPath });
+        const database = BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir,
+          dbPath,
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }).pipe(Layer.provideMerge(sqlClient));
+        const repository = BotRepository.layer.pipe(Layer.provide(database));
+        const snapshot = BotHomeSnapshot.layer(`${stateDir}/home`).pipe(Layer.provide(database));
+        const withSnapshot = BotService.layer.pipe(
+          Layer.provideMerge(repository),
+          Layer.provideMerge(snapshot),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const context = yield* Layer.build(withSnapshot);
+            let createdBotId = "";
+            const serviceOnlyLayer = Layer.mergeAll(
+              Layer.succeed(BotService.BotService, Context.get(context, BotService.BotService)),
+              Layer.succeed(
+                BotRepository.BotRepository,
+                Context.get(context, BotRepository.BotRepository),
+              ),
+            );
+            yield* Effect.gen(function* () {
+              assert.isTrue(
+                Option.isNone(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot)),
+              );
+              const bots = yield* BotService.BotService;
+              const created = yield* bots.createBotBlank({ name: "Snapshot Capture Bot" });
+              createdBotId = created.bot.botId;
+              yield* bots.writeHomeFile({
+                botId: created.bot.botId,
+                path: "MEMORY.md",
+                content: "captured at construction",
+              });
+            }).pipe(Effect.provide(serviceOnlyLayer));
+
+            const snapshotService = Context.get(context, BotHomeSnapshot.BotHomeSnapshot);
+            const manifest = yield* snapshotService.exportSnapshotManifest(createdBotId);
+            assert.deepStrictEqual(
+              manifest.files.map((file) => file.path),
+              ["MEMORY.md"],
+            );
+            const synced = yield* snapshotService.readFile(createdBotId, "MEMORY.md");
+            assert.isTrue(Option.isSome(synced));
+            if (Option.isSome(synced)) {
+              assert.equal(synced.value.content, "captured at construction");
+            }
+          }),
+        );
+      }),
+    ),
 );
 
 it.effect("handOffThreadToBot restores on notify failure unless the owner moved concurrently", () =>

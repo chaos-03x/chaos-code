@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { EnvironmentId } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -8,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
@@ -18,6 +20,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 
@@ -51,6 +54,28 @@ const harnessLayer = (
   const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
   const dependencies = Layer.merge(repository, schedulerLayer);
   return BotAutomationService.layerWithOptions(options).pipe(Layer.provideMerge(dependencies));
+};
+
+const harnessLayerWithHomeSnapshot = (
+  stateDir: string,
+  blobDir: string,
+  options: BotAutomationService.BotAutomationServiceOptions = {},
+  schedulerLayer: Layer.Layer<Scheduler.Scheduler> = Scheduler.layer,
+) => {
+  const dbPath = `${stateDir}/bots.sqlite`;
+  const sqlite = NodeSqliteClient.layer({ filename: dbPath });
+  const database = BotPersistence.layerBotDatabaseFromSqlClient({
+    stateDir,
+    dbPath,
+    migrations: BotSchema.BOT_FULL_MIGRATIONS,
+  });
+  const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+  const dependencies = Layer.mergeAll(repository, BotHomeSnapshot.layer(blobDir), schedulerLayer);
+  return BotAutomationService.layerWithOptions(options).pipe(
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(sqlite),
+    Layer.provide(NodeServices.layer),
+  );
 };
 
 const withServices = <A, E>(
@@ -1887,6 +1912,272 @@ describe("BotAutomationService", () => {
           assert.lengthOf(yield* service.listRuns("pending-pause"), 1);
           assert.deepStrictEqual(dispatches, ["remote-auto"]);
         }),
+      );
+    }),
+  );
+
+  it.effect(
+    "re-enabling an automation that stayed active advances the resume floor instead of backfilling",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const dtstart = at("2027-01-01T00:00:00.000Z");
+            const d1 = at("2027-01-01T09:00:00.000Z");
+            const enableAt = at("2027-01-01T12:00:00.000Z");
+            const d2 = at("2027-01-02T09:00:00.000Z");
+            yield* TestClock.adjust(Duration.millis(dtstart));
+            const bot = yield* repository.createBot({ name: "Re-enable Bot" });
+            const input: BotAutomationService.SaveAutomationInput = {
+              automationId: "reenable-daily",
+              botId: bot.botId,
+              name: "Re-enable daily",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              enabled: false,
+              status: "active",
+              config: { wakeBot: false, dtstart, prompt: "Daily note" },
+            };
+            yield* createAutomation(service, input);
+
+            yield* TestClock.adjust(Duration.millis(enableAt - dtstart));
+            const reenabled = yield* createAutomation(service, { ...input, enabled: true });
+            assert.equal(reenabled.status, "active");
+            assert.isTrue(reenabled.enabled);
+            assert.equal(reenabled.config.resumedAt, enableAt);
+            assert.equal(reenabled.config.executableAfterMs, enableAt);
+            assert.isUndefined(reenabled.config.pausedAt);
+
+            yield* service.tick(d1);
+            yield* service.tick(enableAt);
+            assert.lengthOf(yield* service.listRuns("reenable-daily"), 0);
+
+            yield* service.tick(d2);
+            const runs = yield* service.listRuns("reenable-daily");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-02T09:00:00.000Z");
+            assert.equal(runs[0]?.status, "completed");
+            assert.equal(runs[0]?.deliveryStatus, "noted");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "a tick observed while the bot was paused suppresses that paused window even when the resume timestamp is stale",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const dtstart = at("2027-01-01T00:00:00.000Z");
+            const d1 = at("2027-01-01T09:00:00.000Z");
+            const d2 = at("2027-01-02T09:00:00.000Z");
+            yield* TestClock.adjust(Duration.millis(dtstart));
+            const bot = yield* repository.createBot({ name: "Paused Watermark Bot" });
+            yield* createAutomation(service, {
+              automationId: "watermark-daily",
+              botId: bot.botId,
+              name: "Watermark daily",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { wakeBot: false, dtstart, prompt: "Daily note" },
+            });
+            yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+
+            yield* service.tick(d1);
+            assert.lengthOf(yield* service.listRuns("watermark-daily"), 0);
+
+            // No updated_at bump here: the resume trigger copies the stale value, which is
+            // exactly the skewed-clock case the paused watermark has to cover.
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`UPDATE bots SET status = 'active' WHERE bot_id = ${bot.botId}`,
+              ),
+            );
+            yield* service.tick(d1 + 1_000);
+            assert.lengthOf(yield* service.listRuns("watermark-daily"), 0);
+
+            yield* service.tick(d2);
+            const runs = yield* service.listRuns("watermark-daily");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.scheduledFor, "2027-01-02T09:00:00.000Z");
+            assert.equal(runs[0]?.deliveryStatus, "noted");
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "recordExternalEvent writes no run and burns no dedupe key while the bot is paused",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Paused Event Bot" });
+            yield* service.linkConnectorAccount({
+              botId: bot.botId,
+              platform: "slack",
+              externalAccountId: "T1",
+            });
+            yield* createAutomation(service, {
+              automationId: "paused-event",
+              botId: bot.botId,
+              kind: "event",
+              name: "Paused event",
+              eventSource: "slack",
+              eventName: "mentioned",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Answer it" },
+            });
+            yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+
+            const blocked = yield* service.recordExternalEvent("paused-event", {
+              source: "slack",
+              eventId: "evt-100",
+              payload: { threadKey: "T1" },
+            });
+            assert.isFalse(blocked.accepted);
+            assert.isFalse(blocked.deduplicated);
+            assert.equal(blocked.reason, "bot_paused");
+            assert.isNull(blocked.run);
+            assert.isNull(blocked.eventRun);
+            assert.lengthOf(yield* service.listRuns("paused-event"), 0);
+
+            yield* repository.updateBot({ botId: bot.botId, status: "active" });
+            const replayed = yield* service.recordExternalEvent("paused-event", {
+              source: "slack",
+              eventId: "evt-100",
+              payload: { threadKey: "T1" },
+            });
+            assert.isTrue(replayed.accepted);
+            assert.isFalse(replayed.deduplicated);
+            assert.equal(replayed.run?.status, "dispatched");
+            assert.lengthOf(yield* service.listRuns("paused-event"), 1);
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect(
+    "recordExternalEvent writes no run while the coordinator is switching and replays cleanly after it returns",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          { localMachineId: "machine-local", dispatch: () => Effect.void },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Switching Event Bot" });
+            yield* service.linkConnectorAccount({
+              botId: bot.botId,
+              platform: "slack",
+              externalAccountId: "T1",
+            });
+            yield* createAutomation(service, {
+              automationId: "switch-event",
+              botId: bot.botId,
+              kind: "event",
+              name: "Switch event",
+              eventSource: "slack",
+              eventName: "mentioned",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Answer it" },
+            });
+            yield* upsertCoordinatorState(bot.botId, "machine-local", 1, "paused_switching");
+
+            const blocked = yield* service.recordExternalEvent("switch-event", {
+              source: "slack",
+              eventId: "evt-200",
+              payload: { threadKey: "T1" },
+            });
+            assert.isFalse(blocked.accepted);
+            assert.isFalse(blocked.deduplicated);
+            assert.equal(blocked.reason, "coordinator_paused_switching");
+            assert.isNull(blocked.run);
+            assert.lengthOf(yield* service.listRuns("switch-event"), 0);
+
+            yield* upsertCoordinatorState(bot.botId, "machine-local", 1, "active");
+            const replayed = yield* service.recordExternalEvent("switch-event", {
+              source: "slack",
+              eventId: "evt-200",
+              payload: { threadKey: "T1" },
+            });
+            assert.isTrue(replayed.accepted);
+            assert.isFalse(replayed.deduplicated);
+            assert.isNull(replayed.reason);
+            assert.equal(replayed.run?.status, "dispatched");
+            assert.lengthOf(yield* service.listRuns("switch-event"), 1);
+          }),
+          silentSchedulerLayer,
+        ),
+      ),
+  );
+
+  it.effect("tidy-up and its undo synchronize MEMORY.md into the home snapshot for export", () =>
+    withTempDir((stateDir) => {
+      const blobDir = `${stateDir}/home-blobs`;
+      return Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const service = yield* BotAutomationService.BotAutomationService;
+        const home = yield* BotHomeSnapshot.BotHomeSnapshot;
+        const bot = yield* repository.createBot({ name: "Tidy Bot" });
+        const original = "# Memory\nOwner likes tea.\n";
+        const revised = "# Memory\nOwner likes coffee.\n";
+        yield* repository.writeHomeFile({
+          botId: bot.botId,
+          path: "MEMORY.md",
+          content: original,
+        });
+
+        const tidy = yield* service.runTidyUp(bot.botId, { content: revised });
+        assert.equal(tidy.path, "MEMORY.md");
+        assert.equal(tidy.previousContent, original);
+        const revisedSha = BotHomeSnapshot.sha256Hex(new TextEncoder().encode(revised));
+        const synced = Option.getOrThrow(yield* home.readFile(bot.botId, "MEMORY.md"));
+        assert.equal(synced.content, revised);
+        assert.equal(synced.sha256, revisedSha);
+
+        const manifest = yield* home.exportSnapshotManifest(bot.botId);
+        assert.deepStrictEqual(
+          manifest.files.map((file) => file.path),
+          ["MEMORY.md"],
+        );
+        assert.equal(manifest.files[0]?.sha256, revisedSha);
+
+        const revisions = yield* repository.listMemoryRevisions(bot.botId, {
+          path: "MEMORY.md",
+        });
+        const originalRevision = revisions.find((revision) => revision.content === original);
+        assert.isDefined(originalRevision);
+        const undo = yield* service.undoTidyUp(bot.botId, originalRevision?.revision ?? 0);
+        assert.equal(undo.undo.path, "MEMORY.md");
+        const restored = Option.getOrThrow(yield* home.readFile(bot.botId, "MEMORY.md"));
+        assert.equal(restored.content, original);
+        const originalSha = BotHomeSnapshot.sha256Hex(new TextEncoder().encode(original));
+        assert.equal(restored.sha256, originalSha);
+        const blob = yield* home.fetchBlob(originalSha);
+        assert.equal(new TextDecoder().decode(blob), original);
+        const exportedAgain = yield* home.exportSnapshotManifest(bot.botId);
+        assert.equal(exportedAgain.files[0]?.sha256, originalSha);
+      }).pipe(
+        Effect.provide(harnessLayerWithHomeSnapshot(stateDir, blobDir, {}, silentSchedulerLayer)),
       );
     }),
   );
