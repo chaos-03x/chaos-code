@@ -36,6 +36,18 @@ import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
+export type BotKickoffSource = "template" | "handoff_goal" | "handoff_no_goal" | "blank";
+
+/** The creation-time facts a Bot conversation needs beside the bot row itself. */
+export interface BotConversationSeed {
+  readonly environmentId?: string | undefined;
+  readonly timeZone?: string | undefined;
+  readonly goal?: string | null | undefined;
+  readonly soulContent?: string | null | undefined;
+  readonly kickoffSource?: BotKickoffSource | undefined;
+  readonly modelSelection?: unknown;
+}
+
 export interface CreateBotBlankInput {
   readonly name: string;
   readonly clientRequestId?: string | undefined;
@@ -45,6 +57,7 @@ export interface CreateBotBlankInput {
   readonly defaultMachine?: string | null | undefined;
   readonly mascot?: string | null | undefined;
   readonly activeEpoch?: number | undefined;
+  readonly conversation?: BotConversationSeed | undefined;
 }
 
 export interface SeedScheduleInput {
@@ -69,6 +82,7 @@ export interface CreateBotFromTemplateInput {
   readonly mascot?: string | null | undefined;
   readonly timeZone?: string | undefined;
   readonly onSeedSchedule?: SeedScheduleHook | undefined;
+  readonly conversation?: BotConversationSeed | undefined;
 }
 
 export interface BotCustomSkillDefinition {
@@ -104,6 +118,7 @@ export interface CreateBotFromCustomTemplateInput {
   readonly mascot?: string | null | undefined;
   readonly timeZone?: string | undefined;
   readonly onSeedSchedule?: SeedScheduleHook | undefined;
+  readonly conversation?: BotConversationSeed | undefined;
 }
 
 export interface CopyBotInput {
@@ -181,6 +196,10 @@ const trimOrNull = (value: string | null | undefined): string | null => {
   const trimmed = value.trim();
   return trimmed.length === 0 ? null : trimmed;
 };
+
+/** The deterministic launch command a chat's native binding uses from its first generation. */
+export const conversationBindingCommandId = (chatId: string, generation: number): string =>
+  `command:bot:chat-open:${chatId}:g${generation}`;
 
 const normalizeProjectBindings = (
   bindings: ReadonlyArray<BotRepository.BotProjectBinding> | undefined,
@@ -318,6 +337,12 @@ const make = Effect.gen(function* () {
   const homeSnapshot = Option.getOrUndefined(
     yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
   );
+
+  const runCreateTransaction = <A, E>(
+    operation: string,
+    effect: Effect.Effect<A, E>,
+  ): Effect.Effect<A, E | BotRepository.BotRepositoryError> =>
+    repository.transaction(operation, effect);
 
   const syncHomeFile = Effect.fn("BotService.syncHomeFile")(function* (
     botId: string,
@@ -514,19 +539,25 @@ const make = Effect.gen(function* () {
         customTemplateId: null,
         mascot: trimOrNull(input.mascot),
         description: null,
-        modelSelection: null,
+        modelSelection: input.conversation?.modelSelection ?? null,
         projectBindings: normalizeProjectBindings(input.projectBindings),
         defaultMachine: trimOrNull(input.defaultMachine),
         activeEpoch: input.activeEpoch ?? 1,
-        timeZone: null,
+        timeZone: trimOrNull(input.conversation?.timeZone),
         seedSchedules: [],
-        soulContent: null,
+        soulContent: trimOrNull(input.conversation?.soulContent),
+        ...(trimOrNull(input.conversation?.goal) === null
+          ? {}
+          : { goal: trimOrNull(input.conversation?.goal) }),
+        ...((input.conversation?.kickoffSource ?? "blank") === "blank"
+          ? {}
+          : { kickoffSource: input.conversation?.kickoffSource ?? "blank" }),
         memoryContent: null,
         setup: null,
         explicitBotId: trimOrNull(input.botId),
       },
     );
-    return yield* repository.transaction(
+    return yield* runCreateTransaction(
       "createBotBlank",
       Effect.gen(function* () {
         const replay = yield* lookupCreationReplay(identity, []);
@@ -556,7 +587,7 @@ const make = Effect.gen(function* () {
         reason: `unknown template ${input.templateId}`,
       });
     }
-    const timeZone = normalizeTimeZone(input.timeZone);
+    const timeZone = normalizeTimeZone(input.conversation?.timeZone ?? input.timeZone);
     const skillPaths = template.skills.map(skillPath);
     const setup = {
       templateId: template.id,
@@ -584,7 +615,7 @@ const make = Effect.gen(function* () {
         name: (input.name ?? template.name).trim(),
         mascot: trimOrNull(input.mascot ?? template.mascot),
         description: null,
-        modelSelection: null,
+        modelSelection: input.conversation?.modelSelection ?? null,
         projectBindings: normalizeProjectBindings(input.projectBindings),
         defaultMachine: trimOrNull(input.defaultMachine),
         timeZone,
@@ -594,7 +625,13 @@ const make = Effect.gen(function* () {
           path: skillPath(skill),
           content: BOT_TEMPLATE_SKILL_TEXT[skill],
         })),
-        soulContent: null,
+        soulContent: trimOrNull(input.conversation?.soulContent),
+        ...(trimOrNull(input.conversation?.goal) === null
+          ? {}
+          : { goal: trimOrNull(input.conversation?.goal) }),
+        ...((input.conversation?.kickoffSource ?? "template") === "template"
+          ? {}
+          : { kickoffSource: input.conversation?.kickoffSource ?? "template" }),
         memoryContent: null,
         setup,
         explicitBotId: trimOrNull(input.botId),
@@ -602,7 +639,7 @@ const make = Effect.gen(function* () {
     );
     const requestClientRequestId = (suffix: string): string | undefined =>
       identity.clientRequestId === undefined ? undefined : `${identity.clientRequestId}:${suffix}`;
-    return yield* repository.transaction(
+    return yield* runCreateTransaction(
       "createBotFromTemplate",
       Effect.gen(function* () {
         const replay = yield* lookupCreationReplay(identity, skillPaths);
@@ -660,7 +697,7 @@ const make = Effect.gen(function* () {
         });
       }
       const definition = yield* resolveCustomTemplate(record);
-      const timeZone = normalizeTimeZone(input.timeZone);
+      const timeZone = normalizeTimeZone(input.conversation?.timeZone ?? input.timeZone);
       const skillPaths = definition.skills.map((skill) => skillPath(skill.name));
       const identity = createIdentity(
         BOT_CREATE_OPERATION,
@@ -674,7 +711,7 @@ const make = Effect.gen(function* () {
           name: (input.name ?? record.name).trim(),
           mascot: trimOrNull(input.mascot ?? record.mascot ?? undefined),
           description: record.description,
-          modelSelection: null,
+          modelSelection: input.conversation?.modelSelection ?? null,
           projectBindings: normalizeProjectBindings(input.projectBindings),
           defaultMachine: trimOrNull(input.defaultMachine),
           timeZone,
@@ -684,7 +721,13 @@ const make = Effect.gen(function* () {
             path: skillPath(skill.name),
             content: skill.content,
           })),
-          soulContent: definition.soul ?? null,
+          soulContent: trimOrNull(input.conversation?.soulContent) ?? definition.soul ?? null,
+          ...(trimOrNull(input.conversation?.goal) === null
+            ? {}
+            : { goal: trimOrNull(input.conversation?.goal) }),
+          ...((input.conversation?.kickoffSource ?? "template") === "template"
+            ? {}
+            : { kickoffSource: input.conversation?.kickoffSource ?? "template" }),
           memoryContent: definition.memory ?? null,
           setup: definition.setup ?? null,
           explicitBotId: trimOrNull(input.botId),
@@ -694,7 +737,7 @@ const make = Effect.gen(function* () {
         identity.clientRequestId === undefined
           ? undefined
           : `${identity.clientRequestId}:${suffix}`;
-      return yield* repository.transaction(
+      return yield* runCreateTransaction(
         "createBotFromCustomTemplate",
         Effect.gen(function* () {
           const replay = yield* lookupCreationReplay(identity, skillPaths);

@@ -12,6 +12,8 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  ProviderInstanceId,
+  ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -24,6 +26,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -49,8 +52,10 @@ import * as BotSchema from "../store/BotSchema.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotConversationService from "./BotConversationService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotTurnContextService from "./BotTurnContextService.ts";
+import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 
 /** Set to `1` to run the server with bot persistence off; no bot database file is opened. */
 export const BOT_DISABLED_ENV_VAR = "CHAOS_BOTS_DISABLED";
@@ -63,6 +68,7 @@ export type BotRuntimeServices =
   | BotRepository.BotRepository
   | BotTurnContextService.BotTurnContextService
   | BotService.BotService
+  | BotConversationService.BotConversationService
   | BotCoordinatorSwitch.BotCoordinatorSwitch
   | BotActionOutbox.BotActionOutbox
   | BotHomeSnapshot.BotHomeSnapshot
@@ -371,43 +377,44 @@ interface BoundThreadRow {
 }
 
 /**
- * Finds the T3 thread a bot chat is bound to. Chats may record the thread directly in
- * metadata, through their latest chat run, or through the session binding table.
+ * Finds the T3 thread a bot chat is bound to. The chat's current `chat_bindings` row is
+ * authoritative; metadata and the session binding ledger are legacy fallbacks.
  */
 export const resolveBoundBotThread = Effect.fn("BotRuntimeLayer.resolveBoundBotThread")(function* (
   database: BotPersistence.BotDatabase["Service"],
   botId: string,
   chat: BotRepository.ChatRecord,
 ): Effect.fn.Return<Option.Option<BoundBotThread>, never> {
-  for (const key of ["threadId", "t3ThreadId"] as const) {
-    const metadataThreadId = chat.metadata[key];
-    if (typeof metadataThreadId === "string" && metadataThreadId.length > 0) {
-      return Option.some({ threadId: metadataThreadId });
-    }
-  }
   const sessionId = chatSessionIdOf(chat);
   const rows = yield* database
     .transaction(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const chatRunRows = yield* sql<BoundThreadRow>`
+        const bindingRows = yield* sql<BoundThreadRow>`
             SELECT thread_id, environment_id
-            FROM chat_runs
+            FROM chat_bindings
             WHERE chat_id = ${chat.chatId}
-              AND bot_id = ${botId}
-              AND thread_id IS NOT NULL
+              AND is_current = 1
+              AND status = 'ready'
               AND thread_id <> ''
-            ORDER BY created_at DESC
+            ORDER BY generation DESC
             LIMIT 1
           `;
-        const chatRun = chatRunRows[0];
-        if (chatRun !== undefined) return [chatRun];
+        const binding = bindingRows[0];
+        if (binding !== undefined) return [binding];
+        for (const key of ["threadId", "t3ThreadId"] as const) {
+          const metadataThreadId = chat.metadata[key];
+          if (typeof metadataThreadId === "string" && metadataThreadId.length > 0) {
+            return [{ thread_id: metadataThreadId, environment_id: null }];
+          }
+        }
         return yield* sql<BoundThreadRow>`
             SELECT thread_id, environment_id
             FROM bot_session_bindings
             WHERE bot_id = ${botId}
               AND (session_id = ${sessionId} OR provider_session_id = ${sessionId})
               AND thread_id <> ''
+              AND status = 'active'
             ORDER BY created_at DESC
             LIMIT 1
           `;
@@ -423,6 +430,432 @@ export const resolveBoundBotThread = Effect.fn("BotRuntimeLayer.resolveBoundBotT
       : { environmentId: row.environment_id }),
   });
 });
+
+const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name = ${table}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const readActiveBotEpochWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+    const rows = yield* sql<{ readonly active_epoch: number }>`
+      SELECT active_epoch FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+    `;
+    if (rows[0] !== undefined) return Number(rows[0].active_epoch);
+  }
+  const rows = yield* sql<{ readonly active_epoch: number | null }>`
+    SELECT active_epoch FROM bots WHERE bot_id = ${botId} LIMIT 1
+  `;
+  const epoch = rows[0]?.active_epoch;
+  return epoch === undefined || epoch === null ? null : Number(epoch);
+});
+
+type UpstreamThreadRole =
+  | {
+      readonly kind: "conversation";
+      readonly botId: string;
+      readonly chatId: string;
+      readonly generation: number;
+    }
+  | {
+      readonly kind: "work";
+      readonly state: "bot_managed" | "user_taken_over";
+      readonly botId: string;
+      readonly bindingId: string;
+      readonly controlVersion: number;
+    };
+
+const readUpstreamThreadRole = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): Effect.fn.Return<Option.Option<UpstreamThreadRole>, SqlError.SqlError> {
+  if (yield* tableExistsWithSql(sql, "chat_bindings")) {
+    const conversationRows = yield* sql<{
+      readonly chat_id: string;
+      readonly bot_id: string;
+      readonly generation: number;
+    }>`
+      SELECT chat_id, bot_id, generation
+      FROM chat_bindings
+      WHERE environment_id = ${environmentId}
+        AND thread_id = ${threadId}
+        AND is_current = 1
+        AND status = 'ready'
+      LIMIT 1
+    `;
+    const conversation = conversationRows[0];
+    if (conversation !== undefined) {
+      return Option.some({
+        kind: "conversation" as const,
+        botId: conversation.bot_id,
+        chatId: conversation.chat_id,
+        generation: Number(conversation.generation),
+      });
+    }
+  }
+  if (yield* tableExistsWithSql(sql, "bot_thread_control")) {
+    const controlRows = yield* sql<{
+      readonly state: string;
+      readonly bot_id: string | null;
+      readonly binding_id: string | null;
+      readonly control_version: number;
+    }>`
+      SELECT state, bot_id, binding_id, control_version
+      FROM bot_thread_control
+      WHERE environment_id = ${environmentId} AND thread_id = ${threadId}
+      LIMIT 1
+    `;
+    const control = controlRows[0];
+    if (
+      control !== undefined &&
+      (control.state === "bot_managed" || control.state === "user_taken_over") &&
+      control.bot_id !== null &&
+      control.binding_id !== null
+    ) {
+      return Option.some({
+        kind: "work" as const,
+        state: control.state,
+        botId: control.bot_id,
+        bindingId: control.binding_id,
+        controlVersion: Number(control.control_version),
+      });
+    }
+  }
+  return Option.none();
+});
+
+const hasActiveSessionBindingWithSql = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly activeEpoch: number;
+    readonly role: "conversation" | "work";
+    readonly bindingId?: string | undefined;
+    readonly controlVersion?: number | undefined;
+  },
+) =>
+  (input.role === "work"
+    ? sql<{ readonly status: string }>`
+        SELECT status
+        FROM bot_session_bindings
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND provider_instance_id = ${input.providerInstanceId}
+          AND provider_session_id = ${input.providerSessionId}
+          AND status = 'active'
+          AND revoked_at IS NULL
+          AND bot_epoch = ${input.activeEpoch}
+          AND role_kind = 'work'
+          AND binding_id = ${input.bindingId ?? ""}
+          AND control_version = ${input.controlVersion ?? 0}
+        LIMIT 1
+      `
+    : sql<{ readonly status: string }>`
+        SELECT status
+        FROM bot_session_bindings
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND provider_instance_id = ${input.providerInstanceId}
+          AND provider_session_id = ${input.providerSessionId}
+          AND status = 'active'
+          AND revoked_at IS NULL
+          AND bot_epoch = ${input.activeEpoch}
+          AND role_kind = 'conversation'
+        LIMIT 1
+      `
+  ).pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const fetchMaterializedBotHome = Effect.fnUntraced(function* (input: {
+  readonly botId: string;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly snapshot: BotHomeSnapshot.BotHomeSnapshot["Service"];
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+  readonly cache: Ref.Ref<ReadonlyMap<string, { readonly digest: string; readonly path: string }>>;
+}) {
+  const manifest = yield* input.snapshot.exportSnapshotManifest(input.botId);
+  const cached = (yield* Ref.get(input.cache)).get(input.botId);
+  if (cached !== undefined && cached.digest === manifest.manifestDigest) return cached.path;
+  const targetDir = input.path.join(
+    input.database.stateDir ?? input.snapshot.blobDir,
+    "runtime-home",
+    input.botId,
+  );
+  const materialized = yield* BotHomeSnapshot.materializeReadOnlySnapshot(
+    targetDir,
+    manifest,
+    input.snapshot.fetchBlob,
+  ).pipe(
+    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+    Effect.provideService(Path.Path, input.path),
+  );
+  yield* Ref.update(input.cache, (current) =>
+    new Map(current).set(input.botId, {
+      digest: manifest.manifestDigest,
+      path: materialized.currentPath,
+    }),
+  );
+  return materialized.currentPath;
+});
+
+export const layerBotTurnContextHook: Layer.Layer<
+  BotUpstreamHooks.BotTurnContextHook,
+  never,
+  BotRuntimeServices | ServerEnvironment.ServerEnvironment | FileSystem.FileSystem | Path.Path
+> = Layer.effect(
+  BotUpstreamHooks.BotTurnContextHook,
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const repository = yield* BotRepository.BotRepository;
+    const turnContext = yield* BotTurnContextService.BotTurnContextService;
+    const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+    const environment = yield* ServerEnvironment.ServerEnvironment;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const environmentId = yield* environment.getEnvironmentId;
+    const homeCache = yield* Ref.make<
+      ReadonlyMap<string, { readonly digest: string; readonly path: string }>
+    >(new Map());
+
+    const resolveTurnContext = Effect.fn("BotRuntimeLayer.resolveBotTurnContext")(function* (
+      input: BotUpstreamHooks.BotTurnContextHookInput,
+    ) {
+      const role = yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            readUpstreamThreadRole(sql, environmentId, input.threadId),
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => Option.none<UpstreamThreadRole>()));
+      if (Option.isNone(role)) return null;
+      const threadRole = role.value;
+      if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
+
+      const bot = yield* repository.getBot(threadRole.botId);
+      const kickoff = yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) => {
+            if (threadRole.kind === "conversation") {
+              return sql<{
+                readonly kickoff_status: string | null;
+                readonly kickoff_source: string | null;
+                readonly template_id: string | null;
+                readonly metadata_json: string | null;
+              }>`
+                  SELECT
+                    b.kickoff_status,
+                    b.kickoff_source,
+                    b.template_id,
+                    c.metadata_json
+                  FROM bots AS b
+                  LEFT JOIN chats AS c ON c.chat_id = ${threadRole.chatId}
+                  WHERE b.bot_id = ${threadRole.botId}
+                  LIMIT 1
+                `;
+            }
+            return sql<{
+              readonly kickoff_status: string | null;
+              readonly kickoff_source: string | null;
+              readonly template_id: string | null;
+              readonly metadata_json: string | null;
+            }>`
+                SELECT
+                  kickoff_status,
+                  kickoff_source,
+                  template_id,
+                  NULL AS metadata_json
+                FROM bots
+                WHERE bot_id = ${threadRole.botId}
+                LIMIT 1
+              `;
+          }),
+        )
+        .pipe(Effect.orElseSucceed(() => []));
+      const kickoffRow = kickoff[0];
+      const metadata = parsePayloadObject(kickoffRow?.metadata_json ?? "{}") ?? {};
+      const goal = typeof metadata.goal === "string" ? metadata.goal : null;
+      const kickoffPending =
+        threadRole.kind === "conversation" && kickoffRow?.kickoff_status === "pending";
+      const homeDirPath = yield* fetchMaterializedBotHome({
+        botId: bot.botId,
+        database,
+        snapshot,
+        fileSystem,
+        path,
+        cache: homeCache,
+      }).pipe(Effect.orElseSucceed(() => null));
+      const built = yield* turnContext.buildTurnContext({
+        botId: bot.botId,
+        sessionId: String(input.providerSessionId),
+        isFreshSession: input.isFreshSession,
+        homeDirPath,
+        kickoff: {
+          pending: kickoffPending,
+          source: kickoffRow?.kickoff_source ?? null,
+          templateId: kickoffRow?.template_id ?? null,
+          goal,
+        },
+      });
+      if (kickoffPending && built.text !== null) {
+        const deliveredAt = DateTime.formatIso(yield* DateTime.now);
+        yield* database
+          .transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  UPDATE bots
+                  SET kickoff_status = 'delivered', updated_at = ${deliveredAt}
+                  WHERE bot_id = ${bot.botId} AND kickoff_status = 'pending'
+                `,
+            ),
+          )
+          .pipe(Effect.ignore);
+      }
+      return built.text;
+    });
+
+    return BotUpstreamHooks.BotTurnContextHook.of({
+      resolveTurnContext: Effect.fn("BotUpstreamHooks.BotTurnContextHook.resolveTurnContext")(
+        (input: BotUpstreamHooks.BotTurnContextHookInput) =>
+          resolveTurnContext(input).pipe(Effect.orElseSucceed(() => null)),
+      ),
+    });
+  }),
+);
+
+export const layerBotMcpIdentityHook: Layer.Layer<
+  BotUpstreamHooks.BotMcpIdentityHook,
+  never,
+  BotRuntimeServices | ServerEnvironment.ServerEnvironment
+> = Layer.effect(
+  BotUpstreamHooks.BotMcpIdentityHook,
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const environment = yield* ServerEnvironment.ServerEnvironment;
+    const environmentId = yield* environment.getEnvironmentId;
+
+    const readRole = (threadId: ThreadId) =>
+      database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            readUpstreamThreadRole(sql, environmentId, threadId),
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => Option.none<UpstreamThreadRole>()));
+
+    const isSessionBindingValid = Effect.fn("BotRuntimeLayer.isBotSessionBindingValid")(function* (
+      input: BotUpstreamHooks.BotMcpIdentitySessionInput,
+    ) {
+      const role = yield* readRole(input.threadId);
+      if (Option.isNone(role)) return true;
+      const threadRole = role.value;
+      if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return false;
+      return yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
+              if (activeEpoch === null) return false;
+              return yield* hasActiveSessionBindingWithSql(sql, {
+                botId: threadRole.botId,
+                environmentId,
+                threadId: input.threadId,
+                providerInstanceId: input.providerInstanceId,
+                providerSessionId: input.providerSessionId,
+                activeEpoch,
+                role: threadRole.kind,
+                ...(threadRole.kind === "work"
+                  ? {
+                      bindingId: threadRole.bindingId,
+                      controlVersion: threadRole.controlVersion,
+                    }
+                  : {}),
+              });
+            }),
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => true));
+    });
+
+    const onSessionPrepared = Effect.fn("BotRuntimeLayer.onBotSessionPrepared")(function* (
+      input: BotUpstreamHooks.BotMcpIdentitySessionInput,
+    ) {
+      const role = yield* readRole(input.threadId);
+      if (Option.isNone(role)) return;
+      const threadRole = role.value;
+      if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return;
+      yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
+              if (activeEpoch === null) return;
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId: threadRole.botId,
+                environmentId: String(environmentId),
+                threadId: String(input.threadId),
+                providerInstanceId: String(input.providerInstanceId),
+                providerSessionId: String(input.providerSessionId),
+                bindingId:
+                  threadRole.kind === "conversation"
+                    ? `chat:${threadRole.chatId}:g${threadRole.generation}`
+                    : threadRole.bindingId,
+                botEpoch: activeEpoch,
+                roleKind: threadRole.kind,
+                controlVersion: threadRole.kind === "work" ? threadRole.controlVersion : 0,
+              });
+            }),
+          ),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Effect.logWarning("Could not issue a bot session binding at runtime", {
+                  threadId: input.threadId,
+                  cause,
+                }),
+          ),
+        );
+    });
+
+    return BotUpstreamHooks.BotMcpIdentityHook.of({
+      isSessionBindingValid: Effect.fn("BotUpstreamHooks.BotMcpIdentityHook.isSessionBindingValid")(
+        (input: BotUpstreamHooks.BotMcpIdentitySessionInput) =>
+          isSessionBindingValid(input).pipe(Effect.orElseSucceed(() => true)),
+      ),
+      onSessionPrepared: Effect.fn("BotUpstreamHooks.BotMcpIdentityHook.onSessionPrepared")(
+        (input: BotUpstreamHooks.BotMcpIdentitySessionInput) =>
+          onSessionPrepared(input).pipe(Effect.ignore),
+      ),
+    });
+  }),
+);
+
+export const layerBotUpstreamHooks: Layer.Layer<
+  BotUpstreamHooks.BotTurnContextHook | BotUpstreamHooks.BotMcpIdentityHook,
+  never,
+  BotRuntimeServices | ServerEnvironment.ServerEnvironment | FileSystem.FileSystem | Path.Path
+> = Layer.unwrap(
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    if (!database.enabled) return BotUpstreamHooks.layerBotUpstreamHooksNoop;
+    return Layer.merge(layerBotTurnContextHook, layerBotMcpIdentityHook);
+  }),
+);
 
 export interface BotThreadTurnServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
@@ -645,6 +1078,15 @@ const disabledBotMcpService = Layer.succeed(
   ),
 );
 
+const disabledBotConversationService = Layer.succeed(
+  BotConversationService.BotConversationService,
+  BotConversationService.BotConversationService.of(
+    unavailableServiceShape<
+      Parameters<typeof BotConversationService.BotConversationService.of>[0]
+    >(),
+  ),
+);
+
 const disabledBotHandoffService = Layer.succeed(
   BotHandoffService.BotHandoffService,
   BotHandoffService.BotHandoffService.of(
@@ -740,10 +1182,15 @@ const layerEnabledRuntime = (
       // Bot MCP memory writes mirror into the snapshot store, so the snapshot service must be
       // in context when the MCP service is built.
       const layerMcpService = BotMcpService.layer.pipe(Layer.provide(layerStorage));
+      // Chat creation records its bot through BotService before launching the native thread.
+      const layerConversationService = BotConversationService.layer.pipe(
+        Layer.provide(BotService.layer),
+      );
 
       const layerServices = Layer.mergeAll(
         BotTurnContextService.layer,
         BotService.layer,
+        layerConversationService,
         ThreadControlStore.layer,
         layerOutboxSchema,
         layerMcpService,
@@ -781,6 +1228,7 @@ const layerDisabledRuntime = (): Layer.Layer<
   return Layer.mergeAll(
     BotTurnContextService.layer,
     BotService.layer,
+    disabledBotConversationService,
     disabledThreadControlStore,
     layerOutboxSchema,
     disabledBotMcpService,

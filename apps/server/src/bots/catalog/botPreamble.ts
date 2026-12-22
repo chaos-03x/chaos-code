@@ -127,7 +127,20 @@ export type BotPreambleInput = {
   readonly memory: string | null;
   /** Append the first-run rules while a new bot's Home Chat turn is still in first run. */
   readonly firstRun?: boolean | undefined;
+  /** The materialized read-only Bot Home directory, when this environment has one. */
+  readonly homeDirPath?: string | null | undefined;
 };
+
+const botHomeLocation = (homeDirPath: string | null | undefined): string =>
+  [
+    "Your Bot Home files (SOUL.md, MEMORY.md and skills/) are separate from the project working directory and are not in your current folder.",
+    homeDirPath === null || homeDirPath === undefined || homeDirPath.length === 0
+      ? null
+      : `A read-only copy of Bot Home is at ${homeDirPath}.`,
+    "Read and write those files only through the bot_memory_read and bot_memory_write MCP tools.",
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" ");
 
 export function buildBotPreamble(
   input: BotPreambleInput,
@@ -135,7 +148,7 @@ export function buildBotPreamble(
 ): string {
   const soul = input.soul?.trim() ?? "";
   return [
-    `You are ${input.name}, a bot that runs in Chaos Code (T3 Code). Your home is the current folder.`,
+    `You are ${input.name}, a bot that runs in Chaos Code (T3 Code). ${botHomeLocation(input.homeDirPath)}`,
     block,
     ...(input.firstRun ? [BOT_FIRST_RUN_RULES] : []),
     `## SOUL.md\n\n${soul || "(empty)"}`,

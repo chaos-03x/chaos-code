@@ -169,6 +169,7 @@ import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.t
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
+import * as BotConversationService from "./bots/runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
 import * as BotAutomationService from "./bots/automations/BotAutomationService.ts";
 import * as BotBackupService from "./bots/backup/BotBackupService.ts";
@@ -3393,6 +3394,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const path = yield* Path.Path;
       const botRepository = yield* BotRepository.BotRepository;
       const bots = yield* BotService.BotService;
+      const botConversation = yield* BotConversationService.BotConversationService;
       const threadControl = yield* ThreadControlStore.ThreadControlStore;
       const botAutomation = yield* BotAutomationService.BotAutomationService;
       const botBackup = yield* BotBackupService.BotBackupService;
@@ -3471,6 +3473,14 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         }
       });
 
+      const toBotChatView = (view: BotConversationService.BotChatLocationView) => ({
+        ...view.chat,
+        environmentId: view.environmentId,
+        threadId: view.threadId,
+        ...(view.generation === null ? {} : { generation: view.generation }),
+        ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
+      });
+
       const registerLocalCoordinator = Effect.fn("ws.registerLocalCoordinator")(function* (
         botId: string,
       ) {
@@ -3490,51 +3500,44 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
         [WS_METHODS.botGet]: (input) =>
           botRead(
-            Effect.all([botRepository.getBot(input.botId), bots.openOrGetHomeChat(input.botId)]),
-          ).pipe(Effect.map(([bot, homeChat]) => ({ bot, homeChat }))),
+            Effect.gen(function* () {
+              const bot = yield* botRepository.getBot(input.botId);
+              const homeChat = yield* bots.openOrGetHomeChat(input.botId);
+              const view = yield* botConversation.getChatView(homeChat.chatId);
+              return { bot, homeChat: toBotChatView(view) };
+            }),
+          ),
         [WS_METHODS.botCreate]: (input) =>
           botWrite(
             Effect.gen(function* () {
-              const created =
-                input.templateId === undefined
-                  ? yield* bots.createBotBlank({
-                      name: input.name ?? "New bot",
-                      callerNamespace: botCallerNamespace,
-                      ...(input.clientRequestId === undefined
-                        ? {}
-                        : { clientRequestId: input.clientRequestId }),
-                      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                      ...(input.defaultMachine === undefined
-                        ? {}
-                        : { defaultMachine: input.defaultMachine }),
-                      ...(input.projectIds === undefined
-                        ? {}
-                        : {
-                            projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                          }),
-                    })
-                  : yield* bots.createBotFromTemplate({
-                      templateId: input.templateId,
-                      callerNamespace: botCallerNamespace,
-                      ...(input.name === undefined ? {} : { name: input.name }),
-                      ...(input.clientRequestId === undefined
-                        ? {}
-                        : { clientRequestId: input.clientRequestId }),
-                      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-                      ...(input.defaultMachine === undefined
-                        ? {}
-                        : { defaultMachine: input.defaultMachine }),
-                      ...(input.projectIds === undefined
-                        ? {}
-                        : {
-                            projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                          }),
-                    });
+              const created = yield* botConversation.createBot({
+                callerNamespace: botCallerNamespace,
+                ...(input.name === undefined ? {} : { name: input.name }),
+                ...(input.templateId === undefined ? {} : { templateId: input.templateId }),
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+                ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                ...(input.defaultMachine === undefined
+                  ? {}
+                  : { defaultMachine: input.defaultMachine }),
+                ...(input.projectIds === undefined ? {} : { projectIds: input.projectIds }),
+                ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
+                ...(input.goal === undefined ? {} : { goal: input.goal }),
+                ...(input.soulContent === undefined ? {} : { soulContent: input.soulContent }),
+                ...(input.preferredEnvironmentId === undefined
+                  ? {}
+                  : { preferredEnvironmentId: input.preferredEnvironmentId }),
+              });
               yield* registerLocalCoordinator(created.bot.botId);
               return created;
             }),
           ).pipe(
-            Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
+            Effect.map(({ bot, homeChat, skills }) => ({
+              bot,
+              homeChat: toBotChatView(homeChat),
+              skills: [...skills],
+            })),
           ),
         [WS_METHODS.botUpdate]: (input) =>
           botWrite(
@@ -3569,11 +3572,14 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   ? {}
                   : { clientRequestId: input.clientRequestId }),
               });
+              const view = yield* botConversation.getChatView(copied.homeChat.chatId);
               yield* registerLocalCoordinator(copied.bot.botId);
-              return copied;
+              return {
+                bot: copied.bot,
+                homeChat: toBotChatView(view),
+                skills: [...copied.skills],
+              };
             }),
-          ).pipe(
-            Effect.map(({ bot, homeChat, skills }) => ({ bot, homeChat, skills: [...skills] })),
           ),
         [WS_METHODS.botTemplatesList]: () =>
           botRead(bots.listTemplates()).pipe(
@@ -3591,33 +3597,35 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             })),
           ),
         [WS_METHODS.botHomeChatOpen]: (input) =>
-          botWrite(bots.openOrGetHomeChat(input.botId)).pipe(Effect.map((chat) => ({ chat }))),
+          botWrite(botConversation.openHomeChat(input.botId)).pipe(
+            Effect.map((view) => ({ chat: toBotChatView(view) })),
+          ),
         [WS_METHODS.botHomeChatReset]: (input) =>
           botWrite(
-            bots.resetHomeChat(
-              input.botId,
-              input.chatId === undefined ? {} : { chatId: input.chatId },
-            ),
+            botConversation.resetHomeChat({
+              botId: input.botId,
+              ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+            }),
           ).pipe(
             Effect.map(({ archivedChat, homeChat }) => ({
-              chat: homeChat,
-              archivedChatId: archivedChat === null ? null : archivedChat.chatId,
+              chat: toBotChatView(homeChat),
+              archivedChatId: archivedChat === null ? null : archivedChat.chat.chatId,
             })),
           ),
         [WS_METHODS.botSideChatOpen]: (input) =>
-          botWrite(bots.openSideChat(input.botId, input.title)).pipe(
-            Effect.map((chat) => ({ chat })),
+          botWrite(botConversation.openSideChat({ botId: input.botId, title: input.title })).pipe(
+            Effect.map((view) => ({ chat: toBotChatView(view) })),
           ),
         [WS_METHODS.botSideChatClose]: (input) =>
           botWrite(
-            bots.closeSideChat({
+            botConversation.closeSideChat({
               botId: input.botId,
               chatId: input.chatId,
               ...(input.reason === undefined ? {} : { reason: input.reason }),
             }),
           ).pipe(
             Effect.map(({ chat, handover }) => ({
-              chat,
+              chat: toBotChatView(chat),
               handedOver: handover.ok && handover.handedOver,
             })),
           ),
@@ -3757,11 +3765,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ),
         [WS_METHODS.botChatsList]: (input) =>
           botRead(
-            botRepository.listChats(input.botId, {
+            botConversation.listChatsWithLocations(input.botId, {
               ...(input.kind === undefined ? {} : { kind: input.kind }),
               ...(input.status === undefined ? {} : { status: input.status }),
             }),
-          ).pipe(Effect.map((chats) => ({ chats }))),
+          ).pipe(Effect.map((views) => ({ chats: views.map(toBotChatView) }))),
         [WS_METHODS.botItemCommentsList]: (input) =>
           botRead(botRepository.listItemComments(input.itemId)).pipe(
             Effect.map((comments) => ({ comments })),

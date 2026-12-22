@@ -45,6 +45,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -1649,6 +1650,7 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      const botTurnContextHook = yield* Effect.serviceOption(BotUpstreamHooks.BotTurnContextHook);
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
@@ -2954,6 +2956,19 @@ export const layer: Layer.Layer<
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
       const { sameNativeThread, handoffUsage, deliveredItemIds, acceptedAttempts, budget } =
         handoffContext;
+      // Bot chats get their identity from the bot runtime; an ordinary thread has no hook or a null answer.
+      const botTurnContext = Option.isSome(botTurnContextHook)
+        ? yield* botTurnContextHook.value
+            .resolveTurnContext({
+              threadId: projection.thread.id,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              providerSessionId,
+              providerThreadId: loadedProviderThread.id,
+              isFreshSession: !sameNativeThread,
+            })
+            .pipe(Effect.orElseSucceed(() => null))
+        : null;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       // A provider switch hands history over as text only, so files from a request another
       // provider thread never answered (e.g. a voice note that hit a usage limit) ride on this
@@ -3035,6 +3050,7 @@ export const layer: Layer.Layer<
         retryHandoff.handoffs.length > 0 ||
         pendingAttachments(retryHandoff).length > 0 ||
         sideChatHandoffForThread(loadedProviderThread) !== undefined ||
+        (botTurnContext !== null && botTurnContext.length > 0) ||
         turnContext !== "" ||
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
@@ -3333,7 +3349,7 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          const context = [delivery.context, sideChatContext, botTurnContext ?? "", turnContext]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;

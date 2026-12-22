@@ -2874,6 +2874,11 @@ const BotChatView = Schema.Struct({
   status: Schema.Literals(["open", "archived", "closed"]),
   parentChatId: Schema.NullOr(Schema.String),
   createdEpoch: PositiveInt,
+  /** The environment and native thread this chat is bound to, when one exists. */
+  environmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+  threadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  generation: Schema.optionalKey(Schema.Int),
+  locationState: Schema.optionalKey(Schema.Literals(["preparing", "ready", "failed", "closed"])),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   archivedAt: Schema.NullOr(IsoDateTime),

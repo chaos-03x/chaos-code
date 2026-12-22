@@ -288,9 +288,9 @@ describe("Bot preamble builder", () => {
 
     const first = buildBotPreamble(input);
     expect(buildBotPreamble(input)).toBe(first);
-    expect(first).toContain(
-      "You are Catalog Bot, a bot that runs in Chaos Code (T3 Code). Your home is the current folder.",
-    );
+    expect(first).toContain("You are Catalog Bot, a bot that runs in Chaos Code (T3 Code).");
+    expect(first).toContain("Bot Home files");
+    expect(first).toContain("separate from the project working directory");
     expect(first).toContain("Your name is Catalog Bot.");
     expect(first).toContain("## SOUL.md\n\n# Bot soul");
     expect(first).toContain("## MEMORY.md");
@@ -305,6 +305,9 @@ describe("Bot preamble builder", () => {
     expect(first).toContain("NO_REPLY");
     expect(first).not.toContain("## First run");
     expect(first).not.toContain(BOT_FIRST_RUN_RULES);
+
+    const located = buildBotPreamble({ ...input, homeDirPath: "/tmp/bot-home" });
+    expect(located).toContain("A read-only copy of Bot Home is at /tmp/bot-home.");
 
     const active = buildBotPreamble({ ...input, firstRun: true });
     expect(active).toBe(buildBotPreamble({ ...input, firstRun: true }));

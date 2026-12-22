@@ -5,7 +5,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { botRulesBlock, buildBotPreamble } from "../catalog/botPreamble.ts";
+import { botRulesBlock, buildBotPreamble, quotedBotMemory } from "../catalog/botPreamble.ts";
+import { BOT_CREATED_KICKOFF, botTemplate, botTemplateKickoff } from "../catalog/botTemplates.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 
 export const BOT_TURN_SOUL_PATH = "SOUL.md";
@@ -13,9 +14,38 @@ export const BOT_TURN_MEMORY_PATH = "MEMORY.md";
 
 export type BotTurnFileChange = "SOUL.md" | "MEMORY.md";
 
+export type BotTurnKickoffSource = "template" | "handoff_goal" | "handoff_no_goal" | "blank";
+
+export interface BotTurnKickoff {
+  readonly pending: boolean;
+  readonly source: BotTurnKickoffSource | string | null;
+  readonly templateId?: string | null | undefined;
+  readonly goal?: string | null | undefined;
+}
+
 export interface BotTurnContextInput {
   readonly agent?: string | undefined;
   readonly firstRun?: boolean | undefined;
+  readonly homeDirPath?: string | null | undefined;
+}
+
+export interface BotTurnContextBuildInput {
+  readonly botId: string;
+  readonly sessionId: string;
+  readonly isFreshSession: boolean;
+  readonly agent?: string | undefined;
+  readonly homeDirPath?: string | null | undefined;
+  readonly kickoff?: BotTurnKickoff | undefined;
+}
+
+export interface BotTurnContextBuildResult {
+  readonly text: string | null;
+  readonly preamble: string;
+  readonly changeNote: string | null;
+  readonly freshSession: boolean;
+  readonly compacted: boolean;
+  readonly kickoffIncluded: boolean;
+  readonly changedPaths: ReadonlyArray<BotTurnFileChange>;
 }
 
 export interface BotTurnContextTracker {
@@ -54,6 +84,9 @@ export class BotTurnContextService extends Context.Service<
       BotRepository.BotRepositoryError,
       BotRepository.BotRepository
     >;
+    readonly buildTurnContext: (
+      input: BotTurnContextBuildInput,
+    ) => Effect.Effect<BotTurnContextBuildResult, BotRepository.BotRepositoryError>;
     readonly markFirstRunCompleted: (sessionId: string) => Effect.Effect<void>;
     readonly markCompacted: (sessionId: string) => Effect.Effect<void>;
   }
@@ -84,18 +117,51 @@ const buildChangeNote = (
   return notes.length === 0 ? null : notes.join("\n\n");
 };
 
+const changedHomeContent = (
+  changedPaths: ReadonlyArray<BotTurnFileChange>,
+  soul: string | null,
+  memory: string | null,
+): string =>
+  [
+    changedPaths.includes("SOUL.md") ? `## SOUL.md\n\n${soul?.trim() || "(empty)"}` : null,
+    changedPaths.includes("MEMORY.md") ? `## MEMORY.md\n\n${quotedBotMemory(memory)}` : null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join("\n\n");
+
+const buildKickoffText = (kickoff: BotTurnKickoff): string => {
+  const goal = kickoff.goal?.trim() ?? "";
+  switch (kickoff.source) {
+    case "template": {
+      const template = kickoff.templateId ? botTemplate(kickoff.templateId) : null;
+      return template === null ? BOT_CREATED_KICKOFF : botTemplateKickoff(template);
+    }
+    case "handoff_goal":
+      return goal.length === 0
+        ? `${BOT_CREATED_KICKOFF} Your owner handed you this work; ask one short question about what to start on.`
+        : `${BOT_CREATED_KICKOFF} Your owner handed you this work. Goal: ${goal}. Continue from the handoff and report the outcome in this chat.`;
+    case "handoff_no_goal":
+      return `${BOT_CREATED_KICKOFF} Your owner handed you a workspace without a goal; ask one short question about what to start on.`;
+    default:
+      return BOT_CREATED_KICKOFF;
+  }
+};
+
 const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
   const trackers = new Map<string, BotTurnContextTracker>();
 
-  const prepareTurnContext: BotTurnContextService["Service"]["prepareTurnContext"] = Effect.fn(
-    "BotTurnContextService.prepareTurnContext",
-  )(function* (botId, sessionId, input = {}) {
+  const loadContext = Effect.fn("BotTurnContextService.loadContext")(function* (botId: string) {
     const bot = yield* repository.getBot(botId);
     const soulFile = yield* repository.readHomeFile(botId, BOT_TURN_SOUL_PATH);
     const memoryFile = yield* repository.readHomeFile(botId, BOT_TURN_MEMORY_PATH);
-    const soul = soulFile.content;
-    const memory = memoryFile.content;
+    return { bot, soul: soulFile.content, memory: memoryFile.content };
+  });
+
+  const prepareTurnContext: BotTurnContextService["Service"]["prepareTurnContext"] = Effect.fn(
+    "BotTurnContextService.prepareTurnContext",
+  )(function* (botId, sessionId, input = {}) {
+    const { bot, soul, memory } = yield* loadContext(botId);
     const soulDigest = digest(soul);
     const memoryDigest = digest(memory);
     const rulesDigest = digest(botRulesBlock(input.agent));
@@ -126,6 +192,7 @@ const make = Effect.gen(function* () {
         soul,
         memory,
         firstRun: firstRunActive,
+        homeDirPath: input.homeDirPath,
       },
       rulesBlock,
     );
@@ -157,6 +224,72 @@ const make = Effect.gen(function* () {
     } satisfies BotTurnContext;
   });
 
+  const buildTurnContext: BotTurnContextService["Service"]["buildTurnContext"] = Effect.fn(
+    "BotTurnContextService.buildTurnContext",
+  )(function* (input) {
+    const { bot, soul, memory } = yield* loadContext(input.botId);
+    const soulDigest = digest(soul);
+    const memoryDigest = digest(memory);
+    const rulesDigest = digest(botRulesBlock(input.agent));
+
+    const existing = trackers.get(input.sessionId);
+    const compacted =
+      existing !== undefined &&
+      existing.compactionGen > 0 &&
+      existing.soulDigest === EMPTY_COMPACTED_DIGEST &&
+      existing.memoryDigest === EMPTY_COMPACTED_DIGEST;
+    // An unknown session after a restart gets the full identity again rather than a bare turn.
+    const freshSession = input.isFreshSession || existing === undefined || compacted;
+
+    const changedPaths: BotTurnFileChange[] = [];
+    if (existing === undefined || compacted) {
+      // The full preamble is the baseline; a compacted turn repeats it below.
+    } else {
+      if (existing.soulDigest !== soulDigest) changedPaths.push(BOT_TURN_SOUL_PATH);
+      if (existing.memoryDigest !== memoryDigest) changedPaths.push(BOT_TURN_MEMORY_PATH);
+    }
+
+    const kickoffPending = input.kickoff?.pending === true;
+    const kickoffText = kickoffPending && input.kickoff ? buildKickoffText(input.kickoff) : null;
+    const preamble = buildBotPreamble(
+      {
+        name: bot.name,
+        agent: input.agent,
+        soul,
+        memory,
+        firstRun: kickoffPending,
+        homeDirPath: input.homeDirPath,
+      },
+      botRulesBlock(input.agent),
+    );
+    const changeNote = buildChangeNote(changedPaths, compacted);
+    const parts = freshSession
+      ? [kickoffText, preamble]
+      : [kickoffText, changeNote, changedHomeContent(changedPaths, soul, memory) || null];
+    const text = parts
+      .filter((part): part is string => part !== null && part.trim().length > 0)
+      .join("\n\n");
+
+    trackers.set(input.sessionId, {
+      botId: input.botId,
+      soulDigest,
+      memoryDigest,
+      rulesDigest,
+      compactionGen: existing?.compactionGen ?? 0,
+      firstRunActive: kickoffPending,
+    });
+
+    return {
+      text: text.length === 0 ? null : text,
+      preamble,
+      changeNote,
+      freshSession,
+      compacted,
+      kickoffIncluded: kickoffText !== null,
+      changedPaths,
+    } satisfies BotTurnContextBuildResult;
+  });
+
   const markFirstRunCompleted: BotTurnContextService["Service"]["markFirstRunCompleted"] = (
     sessionId,
   ) =>
@@ -180,6 +313,7 @@ const make = Effect.gen(function* () {
 
   return BotTurnContextService.of({
     prepareTurnContext,
+    buildTurnContext,
     markFirstRunCompleted,
     markCompacted,
   });

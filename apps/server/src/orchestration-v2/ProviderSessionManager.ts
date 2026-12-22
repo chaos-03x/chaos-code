@@ -47,6 +47,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import { normalizeModelMetricLabel } from "../observability/Attributes.ts";
 import {
   providerSessionsTotal,
@@ -849,6 +850,9 @@ export const layerWithOptions = (
         mcpPrepareLock.withLock(
           threadId,
           Effect.gen(function* () {
+            const botMcpIdentityHook = yield* Effect.serviceOption(
+              BotUpstreamHooks.BotMcpIdentityHook,
+            );
             // Live providers build MCP clients once; reuse credentials across workspace handoffs.
             const {
               mcpProject,
@@ -901,7 +905,16 @@ export const layerWithOptions = (
                 (Option.isNone(backgroundWait) ||
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                 // A credential issued while the lineage read failed is replaced once it works.
-                (resolved.thread.subagent === true) === subagent
+                (resolved.thread.subagent === true) === subagent &&
+                // A revoked runtime binding (takeover, handback, epoch switch) rotates the credential.
+                (Option.isNone(botMcpIdentityHook) ||
+                  (yield* botMcpIdentityHook.value
+                    .isSessionBindingValid({
+                      threadId,
+                      providerInstanceId,
+                      providerSessionId: ProviderSessionId.make(existing.providerSessionId),
+                    })
+                    .pipe(Effect.orElseSucceed(() => true))))
               ) {
                 // The credential stays; the user's tools are re-read on
                 // every prepare so a reopened process picks up an edit. Routing reads the
@@ -926,6 +939,15 @@ export const layerWithOptions = (
                     ),
                   ),
                 );
+                if (Option.isSome(botMcpIdentityHook)) {
+                  yield* botMcpIdentityHook.value
+                    .onSessionPrepared({
+                      threadId,
+                      providerInstanceId,
+                      providerSessionId: ProviderSessionId.make(existing.providerSessionId),
+                    })
+                    .pipe(Effect.ignore);
+                }
                 return { mcpCredentialId: existing.providerSessionId, issued: false };
               }
               dropMcpCredentialReservation(threadId, existing.providerSessionId);
@@ -966,6 +988,15 @@ export const layerWithOptions = (
                 ),
             });
             reserveMcpCredential(threadId, credential.config.providerSessionId);
+            if (Option.isSome(botMcpIdentityHook)) {
+              yield* botMcpIdentityHook.value
+                .onSessionPrepared({
+                  threadId,
+                  providerInstanceId,
+                  providerSessionId: ProviderSessionId.make(credential.config.providerSessionId),
+                })
+                .pipe(Effect.ignore);
+            }
             return { mcpCredentialId: credential.config.providerSessionId, issued: true };
           }),
         );

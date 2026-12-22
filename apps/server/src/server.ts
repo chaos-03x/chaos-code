@@ -709,6 +709,9 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  // Optional bot seams read the same bot runtime the WebSocket and MCP handlers use; the
+  // disabled runtime serves no-ops so ordinary installs never open a bot database.
+  Layer.provideMerge(BotRuntimeLayer.layerBotUpstreamHooks),
   Layer.provide(
     WorkflowForge.layer.pipe(
       Layer.provide(layerIssueService),

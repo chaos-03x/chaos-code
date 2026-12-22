@@ -94,6 +94,7 @@ import { BotToolkit } from "./toolkits/bots/tools.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -1667,15 +1668,22 @@ const layerHomeWidgetToolkit = Layer.unwrap(
 );
 
 // Registered only when a live bot database is provided; without one the toolkit is empty,
-// so the agent context budget for ordinary T3 installs is unchanged.
+// so the agent context budget for ordinary T3 installs is unchanged. The server's existing
+// BotMcpService wins so MCP tools and WS share the same database and snapshot services.
 export const layerBotToolkit = Layer.unwrap(
-  Effect.map(Effect.serviceOption(BotDatabase.BotDatabase), (database) =>
-    Option.isSome(database) && database.value.enabled
-      ? servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
-          Layer.provide(BotMcpService.layerFromDatabase(database.value)),
-        )
-      : Layer.empty,
-  ),
+  Effect.gen(function* () {
+    const database = yield* Effect.serviceOption(BotDatabase.BotDatabase);
+    if (Option.isNone(database) || !database.value.enabled) return Layer.empty;
+    const existing = yield* Effect.serviceOption(BotMcpService.BotMcpService);
+    const mcpService = Option.isSome(existing)
+      ? Layer.succeed(BotMcpService.BotMcpService, existing.value)
+      : Layer.unwrap(
+          Effect.map(Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot), (snapshot) =>
+            BotMcpService.layerFromDatabase(database.value, Option.getOrUndefined(snapshot)),
+          ),
+        );
+    return servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(Layer.provide(mcpService));
+  }),
 );
 
 export const layerProjectRegistration = servedToolkitRegistration(

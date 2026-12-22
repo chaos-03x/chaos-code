@@ -9,6 +9,9 @@ import {
   BotWsRpcGroup,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
   ThreadId,
   WS_METHODS,
   type AuthEnvironmentScope,
@@ -48,6 +51,9 @@ import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -871,7 +877,65 @@ interface BotTestHarnessOptions {
   readonly timelinePosition?: number | undefined;
   readonly wiredAutomation?: boolean | undefined;
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
+  readonly nativeConversation?: boolean | undefined;
 }
+
+const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
+  instanceId: ProviderInstanceId.make("codex"),
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  models: [
+    {
+      slug: "gpt-5",
+      name: "GPT-5",
+      isCustom: false,
+      isDefault: true,
+      capabilities: null,
+    },
+  ],
+  slashCommands: [],
+  skills: [],
+});
+
+const layerNativeConversation = Layer.mergeAll(
+  ProviderRegistryMock.layer([nativeConversationProvider]),
+  Layer.succeed(
+    ThreadLaunchService.ThreadLaunchService,
+    ThreadLaunchService.ThreadLaunchService.of({
+      launch: () =>
+        Effect.succeed({
+          threadId: ThreadId.make("thread:bot-ws-native"),
+          projection: {} as never,
+          resumed: false,
+        }),
+      checkWorktreeBase: () => Effect.void,
+      isNonGitProject: () => Effect.succeed(false),
+      childWorktreeRepositories: () => Effect.undefined,
+      resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+      retryPreparation: () => Effect.die("unused in the bot WS harness"),
+      prepareRun: () => Effect.void,
+    }),
+  ),
+  Layer.succeed(
+    ManagedProjectFolders.ManagedProjectFolders,
+    ManagedProjectFolders.ManagedProjectFolders.of({
+      scratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
+      settledScratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
+      ensureScratchProject: Effect.succeed({
+        projectId: ProjectId.make("project:bot-ws-native"),
+      }),
+      isScratchProject: () => Effect.succeed(true),
+      folderForThread: () => Effect.succeedNone,
+      namedProjectsRoot: "/tmp/bot-ws-projects",
+      createNamedProject: () => Effect.die("unused in the bot WS harness"),
+    }),
+  ),
+);
 
 const expectFailureTag = (exit: Exit.Exit<unknown, unknown>, tag: string, field?: string): void => {
   assert.isTrue(Exit.isFailure(exit));
@@ -973,6 +1037,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
     NodeCrypto.layerSecureRandom,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
+    ...(options.nativeConversation === true ? [layerNativeConversation] : []),
   );
 };
 
@@ -1540,6 +1605,44 @@ it.effect("stage 0 regression C01: same create request replays the same bot and 
       const { bots } = yield* client[WS_METHODS.botList]({});
       assert.lengthOf(bots, 1);
     }),
+  ),
+);
+
+it.effect("bots.create binds the Home chat to its launched native thread over WS", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Native WS bot",
+          clientRequestId: "native-ws",
+        });
+        assert.equal(created.homeChat.locationState, "ready");
+        assert.equal(String(created.homeChat.threadId), "thread:bot-ws-native");
+        assert.equal(String(created.homeChat.environmentId), String(environmentId));
+        const database = yield* BotDatabase.BotDatabase;
+        const rows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly status: string;
+                readonly is_current: number;
+                readonly thread_id: string;
+              }>`
+                SELECT status, is_current, thread_id
+                FROM chat_bindings
+                WHERE chat_id = ${created.homeChat.chatId}
+                ORDER BY generation DESC
+                LIMIT 1
+              `,
+          ),
+        );
+        assert.equal(rows[0]?.status, "ready");
+        assert.equal(rows[0]?.is_current, 1);
+        assert.equal(rows[0]?.thread_id, "thread:bot-ws-native");
+      }),
+    { nativeConversation: true },
   ),
 );
 

@@ -66,6 +66,14 @@ export const BotCreateInput = Schema.Struct({
   templateId: Schema.optionalKey(TrimmedNonEmptyString),
   projectIds: Schema.optionalKey(Schema.Array(ProjectId)),
   defaultMachine: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  /** IANA time zone of the device that created the bot; omitted legacy callers get UTC. */
+  timeZone: Schema.optionalKey(TrimmedNonEmptyString),
+  /** An optional first goal, carried into the first-run kickoff and the Home chat. */
+  goal: Schema.optionalKey(Schema.String),
+  /** Optional initial SOUL.md content, written once during creation. */
+  soulContent: Schema.optionalKey(Schema.String),
+  /** Preferred execution environment; this server opens the chat when it is the local one. */
+  preferredEnvironmentId: Schema.optionalKey(EnvironmentId),
   clientRequestId: Schema.optionalKey(BotClientRequestId),
 });
 export type BotCreateInput = typeof BotCreateInput.Type;
@@ -102,6 +110,12 @@ export const BotChatRecord = Schema.Struct({
   lastReadAt: Schema.NullOr(IsoDateTime),
   archivedAt: Schema.NullOr(IsoDateTime),
   closedAt: Schema.NullOr(IsoDateTime),
+  /** The current native T3 thread, when this chat has been bound. Optional for old rows. */
+  environmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+  threadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  /** Native binding generation of the current (or newest) thread. */
+  generation: Schema.optionalKey(Schema.Int),
+  locationState: Schema.optionalKey(Schema.Literals(["preparing", "ready", "failed", "closed"])),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
