@@ -3452,6 +3452,23 @@ export const layer: Layer.Layer<
                   ),
                 { discard: true },
               );
+              // The bot preamble only counts as delivered once the provider accepted the turn.
+              if (
+                Option.isSome(botTurnContextHook) &&
+                !slashCommand &&
+                botTurnContext !== null &&
+                botTurnContext.length > 0
+              ) {
+                yield* botTurnContextHook.value
+                  .onTurnContextDelivered({
+                    threadId: projection.thread.id,
+                    runId: run.id,
+                    providerInstanceId: run.providerInstanceId,
+                    providerSessionId,
+                    providerThreadId: targetThread.id,
+                  })
+                  .pipe(Effect.ignore);
+              }
             }),
           );
         },

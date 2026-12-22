@@ -779,3 +779,178 @@ it.effect(
       }),
     ),
 );
+
+it.effect("halts the cursor before an interrupted segment of the same thread", () =>
+  withCrossMachineEnv((_env) =>
+    Effect.gen(function* () {
+      const mirror = yield* Mirror.BotChatHistoryMirror;
+      const chatId = yield* seedHostBot;
+
+      const note = new TextEncoder().encode("gap note\n");
+      const noteSha = sha256Hex(note);
+      const scope = {
+        chatId: chatId,
+        generation: 1,
+        environmentId: "env-gap",
+        threadId: "thread-gap-1",
+      };
+      const withAttachment: Mirror.RemoteChatEvent = {
+        originEventId: "ev-10",
+        originSeq: 10,
+        role: "tool",
+        text: "wrote the gap note",
+        attachments: [{ sha256: noteSha, bytes: note.byteLength, name: "gap.txt" }],
+        status: "complete",
+        occurredAt: FIXED_TIMESTAMP,
+      };
+      const laterEvent: Mirror.RemoteChatEvent = {
+        originEventId: "ev-11",
+        originSeq: 11,
+        role: "assistant",
+        text: "answer after the gap",
+        status: "complete",
+        occurredAt: FIXED_TIMESTAMP,
+      };
+
+      // ev-10's bytes are absent, so it lands interrupted while ev-11 is complete. The
+      // watermark must not jump over the message H cannot rebuild yet.
+      const withoutBytes = yield* mirror.ingestRemoteEvents({
+        ...scope,
+        events: [withAttachment, laterEvent],
+      });
+      assert.equal(withoutBytes.inserted, 2);
+      assert.isTrue(
+        Options.isNone(withoutBytes.cursor),
+        "cursor stays empty while seq 10 is interrupted",
+      );
+      const pending = yield* mirror.readChatHistory({ chatId: chatId, generation: 1 });
+      assert.deepStrictEqual(
+        pending.map((segment) => [segment.originSeq, segment.status]),
+        [
+          [10, "interrupted"],
+          [11, "complete"],
+        ],
+      );
+
+      const withBytes = yield* mirror.ingestRemoteEvents({
+        ...scope,
+        events: [withAttachment],
+        attachments: [{ sha256: noteSha, bytes: note }],
+      });
+      assert.equal(withBytes.upgraded, 1);
+      const cursor = requireCursor(withBytes.cursor);
+      assert.equal(cursor.lastOriginSeq, 11);
+      assert.equal(cursor.lastOriginEventId, "ev-11");
+    }),
+  ),
+);
+
+it.effect("rejects an attachment byte count that disagrees with the uploaded bytes", () =>
+  withCrossMachineEnv((_env) =>
+    Effect.gen(function* () {
+      const mirror = yield* Mirror.BotChatHistoryMirror;
+      const db = yield* BotPersistence.BotDatabase;
+      const chatId = yield* seedHostBot;
+
+      const hello = new TextEncoder().encode("hello");
+      const helloSha = sha256Hex(hello);
+      const scope = {
+        chatId: chatId,
+        generation: 1,
+        environmentId: "env-bytes",
+        threadId: "thread-bytes-1",
+      };
+
+      const failure = yield* Effect.flip(
+        mirror.ingestRemoteEvents({
+          ...scope,
+          events: [
+            {
+              originEventId: "ev-12",
+              originSeq: 12,
+              role: "user",
+              text: "hello",
+              attachments: [{ sha256: helloSha, bytes: 999999 }],
+              status: "complete",
+              occurredAt: FIXED_TIMESTAMP,
+            },
+          ],
+          attachments: [{ sha256: helloSha, bytes: hello }],
+        }),
+      );
+      assert.equal(failure._tag, "BotChatHistoryAttachmentError");
+      assert.equal(yield* countHistoryRows(db, "bot_chat_history_segments"), 0);
+      assert.isTrue(Options.isNone(yield* mirror.getCursor(scope)));
+    }),
+  ),
+);
+
+it.effect("rejects a tampered on-disk blob instead of completing the next segment", () =>
+  withCrossMachineEnv((_env) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const mirror = yield* Mirror.BotChatHistoryMirror;
+      const chatId = yield* seedHostBot;
+
+      const hello = new TextEncoder().encode("hello");
+      const helloSha = sha256Hex(hello);
+      const scope = {
+        chatId: chatId,
+        generation: 1,
+        environmentId: "env-tamper",
+        threadId: "thread-tamper-1",
+      };
+      const ref: Mirror.RemoteChatAttachmentRef = { sha256: helloSha, bytes: hello.byteLength };
+
+      const stored = yield* mirror.ingestRemoteEvents({
+        ...scope,
+        events: [
+          {
+            originEventId: "ev-12",
+            originSeq: 12,
+            role: "user",
+            text: "hello",
+            attachments: [ref],
+            status: "complete",
+            occurredAt: FIXED_TIMESTAMP,
+          },
+        ],
+        attachments: [{ sha256: helloSha, bytes: hello }],
+      });
+      assert.equal(requireCursor(stored.cursor).lastOriginSeq, 12);
+
+      const blobPath = path.join(mirror.attachmentDir, helloSha);
+      assert.isTrue(yield* fs.exists(blobPath), "host stored the attachment blob");
+      yield* fs.chmod(blobPath, 0o600);
+      yield* fs.writeFile(blobPath, new TextEncoder().encode("tampered"));
+
+      // ev-13 reuses the address without re-uploading the bytes, so only the on-disk copy
+      // backs it. A tampered copy must fail the batch, never complete ev-13 or move the cursor.
+      const tampered = yield* Effect.flip(
+        mirror.ingestRemoteEvents({
+          ...scope,
+          events: [
+            {
+              originEventId: "ev-13",
+              originSeq: 13,
+              role: "assistant",
+              text: "still here?",
+              attachments: [ref],
+              status: "complete",
+              occurredAt: FIXED_TIMESTAMP,
+            },
+          ],
+        }),
+      );
+      assert.equal(tampered._tag, "BotChatHistoryAttachmentError");
+
+      const history = yield* mirror.readChatHistory({ chatId: chatId, generation: 1 });
+      assert.deepStrictEqual(
+        history.map((segment) => segment.originEventId),
+        ["ev-12"],
+      );
+      assert.equal(requireCursor(yield* mirror.getCursor(scope)).lastOriginSeq, 12);
+    }),
+  ),
+);

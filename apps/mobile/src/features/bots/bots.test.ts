@@ -12,6 +12,8 @@ import {
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
+// Reads the hook source to assert loading is only cleared for a current answer.
+import * as NodeFS from "node:fs";
 import {
   applyBotSnapshotUpdate,
   buildBotCreateDraft,
@@ -899,6 +901,50 @@ describe("bot request guards", () => {
     const current = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
     beginBotHomeRequest(ENVIRONMENT_ID, BotId.make("bot-2"));
     expect(acceptBotHomeResult(current)).toBe(false);
+  });
+
+  it("rejects a Bot 1 -> Bot 2 -> Bot 1 answer that arrives before the newer one", () => {
+    const firstBotOne = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    beginBotHomeRequest(ENVIRONMENT_ID, BotId.make("bot-2"));
+    const secondBotOne = beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+
+    // The first read arrives before the second resolves; it must not land on the re-selected bot.
+    expect(acceptBotHomeResult(firstBotOne)).toBe(false);
+    expect(acceptBotHomeResult(secondBotOne)).toBe(true);
+  });
+});
+
+describe("mobile bot loading state", () => {
+  const hookSource = (): string =>
+    NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+
+  const effectBody = (source: string, tokenLine: string): string => {
+    const start = source.indexOf(tokenLine);
+    expect(start).toBeGreaterThan(-1);
+    const end = source.indexOf("return () => {", start);
+    expect(end).toBeGreaterThan(start);
+    return source.slice(start, end);
+  };
+
+  // The hook needs a React renderer this project only wires for `*.test.tsx`, so the ordering the
+  // fix depends on is asserted at the source: a stale answer returns before clearing `loading`.
+  it("clears loading only after an answer passes the environment guard", () => {
+    const source = hookSource();
+
+    const listEffect = effectBody(source, "const token = beginBotListRequest(environmentId);");
+    const listAccepted = listEffect.indexOf("acceptBotListResult(token)");
+    const listLoading = listEffect.indexOf("setLoading(false)");
+    expect(listAccepted).toBeGreaterThan(-1);
+    expect(listLoading).toBeGreaterThan(listAccepted);
+
+    const homeEffect = effectBody(
+      source,
+      "const token = beginBotHomeRequest(environmentId, botId);",
+    );
+    const homeAccepted = homeEffect.indexOf("acceptBotHomeResult(token)");
+    const homeLoading = homeEffect.indexOf("setLoading(false)");
+    expect(homeAccepted).toBeGreaterThan(-1);
+    expect(homeLoading).toBeGreaterThan(homeAccepted);
   });
 });
 

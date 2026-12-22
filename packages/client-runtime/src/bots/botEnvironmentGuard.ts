@@ -104,6 +104,7 @@ export function createBotEnvironmentController(): BotEnvironmentController {
   let latestAppliedGlobalSeq = 0;
 
   const appliedSeqByKey = new Map<string, number>();
+  const latestIssuedSeqByKey = new Map<string, number>();
   const versionByResource = new Map<string, ResourceMark>();
   const deletedKeys = new Set<string>();
 
@@ -119,6 +120,13 @@ export function createBotEnvironmentController(): BotEnvironmentController {
     environmentId = next;
     selectedBotId = null;
     botSelectionSeq += 1;
+    // Sync state is environment-scoped: env-A's cursor or tombstone must not drop env-B's first
+    // changes or prune env-B's live records.
+    latestAppliedGlobalSeq = 0;
+    appliedSeqByKey.clear();
+    latestIssuedSeqByKey.clear();
+    versionByResource.clear();
+    deletedKeys.clear();
     return { environmentId, epoch };
   };
 
@@ -130,6 +138,7 @@ export function createBotEnvironmentController(): BotEnvironmentController {
 
   const beginRequest = (input: BotBeginRequestInput): BotRequestToken => {
     requestSeq += 1;
+    if (input.resourceKey !== undefined) latestIssuedSeqByKey.set(input.resourceKey, requestSeq);
     return {
       environmentId: input.environmentId,
       epoch,
@@ -144,8 +153,13 @@ export function createBotEnvironmentController(): BotEnvironmentController {
     if (environmentId === null) return false;
     if (token.environmentId !== environmentId) return false;
     if (token.epoch !== epoch) return false;
+    // A bot-scoped answer only applies to the selection that asked for it, so leaving a bot and
+    // coming back cannot let the first attempt land on the second.
+    if (token.botId !== undefined && token.selectionSeq !== botSelectionSeq) return false;
     if (token.botId !== undefined && token.botId !== selectedBotId) return false;
     if (token.resourceKey !== undefined) {
+      const latestIssued = latestIssuedSeqByKey.get(token.resourceKey);
+      if (latestIssued !== undefined && token.requestSeq < latestIssued) return false;
       const applied = appliedSeqByKey.get(token.resourceKey);
       if (applied !== undefined && token.requestSeq < applied) return false;
     }

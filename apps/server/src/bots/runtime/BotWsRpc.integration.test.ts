@@ -626,9 +626,19 @@ it.effect("reads a whole bot workspace with per-item comments and the change wat
           snapshot.items.map((entry) => entry.itemId),
           [itemId],
         );
+        // Timestamps are millisecond-precision, so two comments added in the same millisecond
+        // tie and the repository's comment-id tiebreak is arbitrary. Order is only asserted
+        // as "never decreasing", which is the invariant the repository guarantees.
+        const comments = snapshot.itemCommentsByItemId[itemId] ?? [];
+        assert.lengthOf(comments, 2);
         assert.deepEqual(
-          snapshot.itemCommentsByItemId[itemId]?.map((comment) => comment.body),
-          ["Start with the API.", "Then the UI."],
+          comments.map((comment) => comment.body).toSorted(),
+          ["Start with the API.", "Then the UI."].toSorted(),
+        );
+        assert.isTrue(
+          comments.every(
+            (comment, index) => index === 0 || comments[index - 1]!.createdAt <= comment.createdAt,
+          ),
         );
         assert.deepEqual(
           snapshot.waits.map((entry) => entry.waitId),
@@ -653,10 +663,9 @@ it.effect("reads a whole bot workspace with per-item comments and the change wat
         );
 
         const limited = yield* client[WS_METHODS.botWorkspaceGet]({ botId, itemCommentLimit: 1 });
-        assert.deepEqual(
-          limited.itemCommentsByItemId[itemId]?.map((comment) => comment.body),
-          ["Then the UI."],
-        );
+        const limitedComments = limited.itemCommentsByItemId[itemId] ?? [];
+        assert.lengthOf(limitedComments, 1);
+        assert.include(["Start with the API.", "Then the UI."], limitedComments[0]!.body);
         const withoutComments = yield* client[WS_METHODS.botWorkspaceGet]({
           botId,
           itemCommentLimit: 0,
@@ -2151,4 +2160,45 @@ it.effect(
         }),
       );
     }),
+);
+
+it.effect("family 2 adversarial P2-1: bots.get and bots.now.get never open a Home chat", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Read only bot",
+        clientRequestId: "read-only-create",
+      });
+      const database = yield* BotDatabase.BotDatabase;
+      const chatCount = database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+                SELECT COUNT(*) AS count FROM chats WHERE bot_id = ${created.bot.botId}
+              `,
+          ),
+        )
+        .pipe(Effect.map((rows) => Number(rows[0]?.count ?? 0)));
+      // A read-only call must not resurrect a Home the user archived.
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`
+              UPDATE chats SET status = 'archived' WHERE chat_id = ${created.homeChat.chatId}
+            `,
+        ),
+      );
+      const before = yield* chatCount;
+
+      const now = yield* client[WS_METHODS.botNowGet]({ botId: created.bot.botId });
+      decodeWire(WS_METHODS.botNowGet, now);
+      const read = yield* Effect.exit(client[WS_METHODS.botGet]({ botId: created.bot.botId }));
+      expectFailureTag(read, "BotNotFoundError");
+
+      assert.equal(yield* chatCount, before);
+    }),
+  ),
 );

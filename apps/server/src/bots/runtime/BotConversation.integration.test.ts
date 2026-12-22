@@ -21,9 +21,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
+import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
@@ -372,6 +374,29 @@ it.live(
           injected,
           (yield* Path.Path).join(stateDir, "runtime-home", created.bot.botId),
         );
+        // Resolving is a read: the kickoff stays outstanding until the provider accepts a turn.
+        assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "pending");
+        const retried = yield* turnContext.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make("run-first"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-first"),
+          isFreshSession: true,
+        });
+        assert.isString(retried);
+        if (retried === null) return;
+        assert.include(retried, BOT_CREATED_KICKOFF);
+        assert.include(retried, "## SOUL.md");
+        assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "pending");
+
+        yield* turnContext.onTurnContextDelivered({
+          threadId: homeThreadId,
+          runId: RunId.make("run-first"),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("provider-thread-first"),
+        });
         assert.equal((yield* botRow(created.bot.botId))?.kickoff_status, "delivered");
 
         const delta = yield* turnContext.resolveTurnContext({
@@ -551,6 +576,243 @@ it.live("ordinary T3 threads stay outside bot identity and turn context", () =>
       assert.isNull(injected);
       const role = yield* conversation.resolveThreadRole(environmentId, ordinaryThreadId);
       assert.equal(role.kind, "ordinary");
+    }),
+  ),
+);
+
+it.live("a paused bot and a mid-switch coordinator never issue an MCP binding", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const identity = yield* BotUpstreamHooks.BotMcpIdentityHook;
+      const repository = yield* BotRepository.BotRepository;
+      const coordinator = yield* BotCoordinatorSwitch.BotCoordinatorSwitch;
+
+      const created = yield* conversation.createBot({ name: "Paused identity bot" });
+      const homeThreadId = created.homeChat.threadId;
+      if (homeThreadId === null) return;
+      const valid = (providerSessionId: ProviderSessionId) =>
+        identity.isSessionBindingValid({
+          threadId: homeThreadId,
+          providerInstanceId,
+          providerSessionId,
+        });
+
+      const activeSession = ProviderSessionId.make("session-identity-active");
+      yield* identity.onSessionPrepared({
+        threadId: homeThreadId,
+        providerInstanceId,
+        providerSessionId: activeSession,
+      });
+      assert.lengthOf(yield* sessionBindingRows(homeThreadId), 1);
+      assert.isTrue(yield* valid(activeSession));
+
+      yield* repository.updateBot({ botId: created.bot.botId, status: "paused" });
+      const pausedSession = ProviderSessionId.make("session-identity-paused");
+      yield* identity.onSessionPrepared({
+        threadId: homeThreadId,
+        providerInstanceId,
+        providerSessionId: pausedSession,
+      });
+      assert.lengthOf(yield* sessionBindingRows(homeThreadId), 1);
+      // The stale credential is invalidated once; the rotated session must not rotate again.
+      assert.isFalse(yield* valid(activeSession));
+      assert.isTrue(yield* valid(pausedSession));
+
+      yield* repository.updateBot({ botId: created.bot.botId, status: "active" });
+      yield* coordinator.registerCoordinator(created.bot.botId, String(environmentId), {
+        initialEpoch: 1,
+      });
+      const coordinatedSession = ProviderSessionId.make("session-identity-coordinated");
+      yield* identity.onSessionPrepared({
+        threadId: homeThreadId,
+        providerInstanceId,
+        providerSessionId: coordinatedSession,
+      });
+      assert.lengthOf(yield* sessionBindingRows(homeThreadId), 2);
+      assert.isTrue(yield* valid(coordinatedSession));
+
+      const database = yield* BotDatabase.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            UPDATE bot_coordinator_state
+            SET status = 'paused_switching'
+            WHERE bot_id = ${created.bot.botId}
+          `,
+        ),
+      );
+      const switchingSession = ProviderSessionId.make("session-identity-switching");
+      yield* identity.onSessionPrepared({
+        threadId: homeThreadId,
+        providerInstanceId,
+        providerSessionId: switchingSession,
+      });
+      assert.lengthOf(yield* sessionBindingRows(homeThreadId), 2);
+      assert.isFalse(yield* valid(coordinatedSession));
+      assert.isTrue(yield* valid(switchingSession));
+    }),
+  ),
+);
+
+it.live("a taken-over work thread invalidates a stale session at most once", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const identity = yield* BotUpstreamHooks.BotMcpIdentityHook;
+      const control = yield* ThreadControlStore.ThreadControlStore;
+
+      const { bot } = yield* conversation.createBot({ name: "Taken over identity bot" });
+      const threadId = ThreadId.make("thread:taken-over-identity");
+      const valid = (providerSessionId: ProviderSessionId) =>
+        identity.isSessionBindingValid({ threadId, providerInstanceId, providerSessionId });
+
+      yield* control.bindToBot(environmentId, threadId, bot.botId, "binding-1", 0);
+      const original = ProviderSessionId.make("session-taken-over-original");
+      yield* identity.onSessionPrepared({
+        threadId,
+        providerInstanceId,
+        providerSessionId: original,
+      });
+      assert.lengthOf(yield* sessionBindingRows(threadId), 1);
+      assert.isTrue(yield* valid(original));
+
+      yield* control.takeOverByUser(environmentId, threadId);
+      assert.isFalse(yield* valid(original));
+
+      const rotated = ProviderSessionId.make("session-taken-over-rotated");
+      assert.isTrue(yield* valid(rotated));
+      // A user's later turns reuse the rotated session instead of rotating on every turn.
+      assert.isTrue(yield* valid(rotated));
+      yield* identity.onSessionPrepared({
+        threadId,
+        providerInstanceId,
+        providerSessionId: rotated,
+      });
+      assert.lengthOf(yield* sessionBindingRows(threadId), 1);
+    }),
+  ),
+);
+
+it.live("a custom template accepts a soul override and replays without a conflict", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const bots = yield* BotService.BotService;
+      const repository = yield* BotRepository.BotRepository;
+
+      yield* repository.saveCustomTemplate({
+        templateId: "custom-soul-template",
+        name: "Custom soul template",
+        template: {
+          soul: "# Template soul",
+          skills: [{ name: "review", content: "# Review checklist" }],
+          schedules: [],
+        },
+      });
+      const request = {
+        templateId: "custom-soul-template",
+        name: "Custom soul bot",
+        soulContent: "# Owner soul",
+        clientRequestId: "custom-soul-create",
+      };
+      const first = yield* conversation.createBot(request);
+      assert.equal((yield* bots.readHomeFile(first.bot.botId, "SOUL.md")).content, "# Owner soul");
+      const firstBindings = yield* bindingRows(first.homeChat.chat.chatId);
+      assert.equal(firstBindings[0]?.status, "ready");
+      assert.equal(firstBindings[0]?.is_current, 1);
+
+      const replay = yield* conversation.createBot(request);
+      assert.equal(replay.bot.botId, first.bot.botId);
+      assert.equal(replay.homeChat.chat.chatId, first.homeChat.chat.chatId);
+      assert.equal((yield* bots.readHomeFile(first.bot.botId, "SOUL.md")).content, "# Owner soul");
+      assert.equal(
+        (yield* repository.readHomeFile(first.bot.botId, "skills/review/SKILL.md")).content,
+        "# Review checklist",
+      );
+    }),
+  ),
+);
+
+it.live("replaying bots.create never rolls a newer SOUL.md back", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const bots = yield* BotService.BotService;
+      const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+      const request = {
+        name: "Soul replay bot",
+        soulContent: "v1",
+        clientRequestId: "soul-replay",
+      };
+
+      const created = yield* conversation.createBot(request);
+      yield* bots.writeHomeFile({ botId: created.bot.botId, path: "SOUL.md", content: "v2" });
+      const expectedSha = BotHomeSnapshot.sha256Hex(new TextEncoder().encode("v2"));
+      const before = yield* snapshot.exportSnapshotManifest(created.bot.botId);
+      assert.equal(before.files.find((file) => file.path === "SOUL.md")?.sha256, expectedSha);
+
+      const replay = yield* conversation.createBot(request);
+      assert.equal(replay.bot.botId, created.bot.botId);
+      assert.equal((yield* bots.readHomeFile(created.bot.botId, "SOUL.md")).content, "v2");
+      const after = yield* snapshot.exportSnapshotManifest(created.bot.botId);
+      assert.equal(after.files.find((file) => file.path === "SOUL.md")?.sha256, expectedSha);
+      const synced = yield* snapshot.readFile(created.bot.botId, "SOUL.md");
+      assert.equal(Option.getOrUndefined(synced)?.content, "v2");
+
+      // Replaying the creation's own SOUL write returns its stored revision; it must not sync
+      // that older content into the snapshot either.
+      const replayedWrite = yield* bots.writeHomeFile({
+        botId: created.bot.botId,
+        path: "SOUL.md",
+        content: "v1",
+        clientRequestId: "soul-replay:soul",
+      });
+      assert.isTrue(replayedWrite.replayed);
+      const afterWriteReplay = yield* snapshot.exportSnapshotManifest(created.bot.botId);
+      assert.equal(
+        afterWriteReplay.files.find((file) => file.path === "SOUL.md")?.sha256,
+        expectedSha,
+      );
+    }),
+  ),
+);
+
+it.live("home reset supersedes a failed old Home binding", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const created = yield* conversation.createBot({ name: "Failed reset bot" });
+      const chatId = created.homeChat.chat.chatId;
+
+      const database = yield* BotDatabase.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            UPDATE chat_bindings
+            SET
+              status = 'failed',
+              is_current = 0,
+              thread_id = '',
+              failure_json = ${JSON.stringify({
+                code: "unknown_outcome",
+                message: "The bot chat could not be opened.",
+                retryable: true,
+              })}
+            WHERE chat_id = ${chatId}
+          `,
+        ),
+      );
+
+      const reset = yield* conversation.resetHomeChat({ botId: created.bot.botId });
+      const oldBindings = yield* bindingRows(chatId);
+      assert.equal(oldBindings[0]?.status, "superseded");
+      assert.equal(oldBindings[0]?.is_current, 0);
+      assert.equal(reset.archivedChat?.chat.chatId, chatId);
+      assert.equal(reset.archivedChat?.chat.status, "archived");
+      assert.equal(reset.homeChat.locationState, "ready");
     }),
   ),
 );

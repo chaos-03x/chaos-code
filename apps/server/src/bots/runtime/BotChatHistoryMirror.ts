@@ -399,14 +399,69 @@ const storeAttachmentBlob = Effect.fn("BotChatHistoryMirror.storeAttachmentBlob"
   }
 });
 
-const attachmentAvailable = (
+/** `null` means the blob is absent (`ENOENT`) here, which keeps the segment interrupted. */
+const storedAttachmentByteCount = Effect.fn("BotChatHistoryMirror.storedAttachmentByteCount")(
+  function* (deps: MirrorDeps, sha256: string) {
+    const bytes = yield* deps.fs
+      .readFile(deps.path.join(deps.attachmentDir, sha256))
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+    if (bytes === null) return null;
+    const actual = sha256Hex(bytes);
+    if (actual !== sha256) {
+      return yield* new BotChatHistoryAttachmentError({
+        sha256,
+        expected: sha256,
+        actual,
+        reason: "stored_blob_tampered",
+      });
+    }
+    return bytes.byteLength;
+  },
+);
+
+interface AttachmentCheck {
+  readonly provided: ReadonlyMap<string, Uint8Array>;
+  readonly storedByteCounts: Map<string, number>;
+}
+
+/**
+ * True only when H can rebuild the ref byte for byte. A blob whose digest or length disagrees
+ * with the ref is corruption, never a reason to complete the segment or move the watermark.
+ */
+const attachmentVerified = Effect.fn("BotChatHistoryMirror.attachmentVerified")(function* (
   deps: MirrorDeps,
-  provided: ReadonlyMap<string, Uint8Array>,
-  sha256: string,
-) =>
-  provided.has(sha256)
-    ? Effect.succeed(true)
-    : deps.fs.exists(deps.path.join(deps.attachmentDir, sha256));
+  check: AttachmentCheck,
+  ref: RemoteChatAttachmentRef,
+) {
+  const providedBytes = check.provided.get(ref.sha256);
+  if (providedBytes !== undefined) {
+    if (providedBytes.byteLength !== ref.bytes) {
+      return yield* new BotChatHistoryAttachmentError({
+        sha256: ref.sha256,
+        expected: `${ref.bytes} bytes`,
+        actual: `${providedBytes.byteLength} bytes`,
+        reason: "payload_size_mismatch",
+      });
+    }
+    return true;
+  }
+  let storedBytes = check.storedByteCounts.get(ref.sha256);
+  if (storedBytes === undefined) {
+    const onDisk = yield* storedAttachmentByteCount(deps, ref.sha256);
+    if (onDisk === null) return false;
+    storedBytes = onDisk;
+    check.storedByteCounts.set(ref.sha256, storedBytes);
+  }
+  if (storedBytes !== ref.bytes) {
+    return yield* new BotChatHistoryAttachmentError({
+      sha256: ref.sha256,
+      expected: `${ref.bytes} bytes`,
+      actual: `${storedBytes} bytes`,
+      reason: "stored_size_mismatch",
+    });
+  }
+  return true;
+});
 
 const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents")(function* (
   deps: MirrorDeps,
@@ -420,6 +475,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
     yield* storeAttachmentBlob(deps, digest, attachment.bytes);
     provided.set(digest, attachment.bytes);
   }
+  const attachmentCheck: AttachmentCheck = { provided, storedByteCounts: new Map() };
 
   const prepared: Array<{
     readonly event: RemoteChatEvent;
@@ -429,9 +485,11 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
   for (const [index, event] of input.events.entries()) {
     yield* validateRemoteEvent(index, event);
     const refs = event.attachments ?? [];
+    // Every ref is verified, not just the first missing one: a tampered blob fails the batch
+    // even when another ref already keeps the segment interrupted.
     let attachmentsReady = true;
     for (const ref of refs) {
-      if (!(yield* attachmentAvailable(deps, provided, ref.sha256))) attachmentsReady = false;
+      if (!(yield* attachmentVerified(deps, attachmentCheck, ref))) attachmentsReady = false;
     }
     // A segment whose attachment bytes are not on H yet stays interrupted, so the saved
     // watermark never claims a message H cannot fully rebuild.
@@ -528,9 +586,19 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
         duplicates += 1;
       }
 
-      // The source environment numbers every thread from one global sequence, so another
-      // thread's numbering leaves gaps here. The watermark is the highest saved complete
-      // segment of this thread; a gap is normal and never a missing message of this thread.
+      // Another thread's numbering leaves gaps here, so a gap is never a missing message. An
+      // interrupted segment of this thread is: the watermark stops before the earliest one
+      // instead of jumping past a message H cannot rebuild yet.
+      const incomplete = yield* sql<{ readonly min_incomplete_seq: number | null }>`
+        SELECT MIN(origin_seq) AS min_incomplete_seq
+        FROM bot_chat_history_segments
+        WHERE chat_id = ${input.chatId}
+          AND generation = ${input.generation}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND status <> 'complete'
+      `;
+      const minIncompleteSeq = incomplete[0]?.min_incomplete_seq ?? null;
       const maxComplete = yield* sql<{
         readonly origin_seq: number;
         readonly origin_event_id: string;
@@ -542,6 +610,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
           AND environment_id = ${input.environmentId}
           AND thread_id = ${input.threadId}
           AND status = 'complete'
+          AND (${minIncompleteSeq} IS NULL OR origin_seq < ${minIncompleteSeq})
         ORDER BY origin_seq DESC, origin_event_id DESC
         LIMIT 1
       `;

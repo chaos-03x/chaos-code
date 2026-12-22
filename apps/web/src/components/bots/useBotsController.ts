@@ -2623,11 +2623,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const idempotency = createBotIdempotencyRegistry();
   /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
   const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
-  /**
-   * The newest begun request per resource, so an answer that a newer request already superseded
-   * cannot land: `canApplyResult` alone lets the oldest of two in-flight reads win.
-   */
-  const latestRequestByKey = new Map<string, BotRequestToken>();
 
   const beginRequest = (
     environmentId: EnvironmentId,
@@ -2642,21 +2637,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     if (botId !== undefined && environmentGuard.state().selectedBotId !== botId) {
       environmentGuard.selectBot(botId);
     }
-    const token = environmentGuard.beginRequest({
+    return environmentGuard.beginRequest({
       environmentId,
       resourceKey,
       ...(botId === undefined ? {} : { botId }),
     });
-    latestRequestByKey.set(resourceKey, token);
-    return token;
   };
 
   /** Whether this answer still describes what the user is looking at. */
-  const canApply = (token: BotRequestToken): boolean => {
-    if (!environmentGuard.canApplyResult(token)) return false;
-    if (token.resourceKey === undefined) return true;
-    return latestRequestByKey.get(token.resourceKey) === token;
-  };
+  const canApply = (token: BotRequestToken): boolean => environmentGuard.canApplyResult(token);
 
   const markFailure = (failure: BotFailureInfo, environmentId?: EnvironmentId): void => {
     const target = environmentId ?? get().controller.environmentId;
@@ -2959,7 +2948,6 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     environmentId: null,
     setEnvironment: (environmentId) => {
       readRequests.clear();
-      latestRequestByKey.clear();
       // A new epoch even when the id repeats, so an answer for A->B->A cannot land on the new A.
       environmentGuard.selectEnvironment(environmentId);
       const current = get();

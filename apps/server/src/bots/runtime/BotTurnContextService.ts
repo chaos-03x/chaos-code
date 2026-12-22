@@ -46,9 +46,12 @@ export interface BotTurnContextBuildResult {
   readonly compacted: boolean;
   readonly kickoffIncluded: boolean;
   readonly changedPaths: ReadonlyArray<BotTurnFileChange>;
+  /** The session baseline to commit once the provider accepted the turn. */
+  readonly tracker: BotTurnContextTracker;
 }
 
 export interface BotTurnContextTracker {
+  readonly sessionId: string;
   readonly botId: string;
   readonly soulDigest: string;
   readonly memoryDigest: string;
@@ -87,6 +90,7 @@ export class BotTurnContextService extends Context.Service<
     readonly buildTurnContext: (
       input: BotTurnContextBuildInput,
     ) => Effect.Effect<BotTurnContextBuildResult, BotRepository.BotRepositoryError>;
+    readonly commitTurnContext: (tracker: BotTurnContextTracker) => Effect.Effect<void>;
     readonly markFirstRunCompleted: (sessionId: string) => Effect.Effect<void>;
     readonly markCompacted: (sessionId: string) => Effect.Effect<void>;
   }
@@ -200,6 +204,7 @@ const make = Effect.gen(function* () {
     const compactionGen = existing?.compactionGen ?? 0;
 
     trackers.set(sessionId, {
+      sessionId,
       botId,
       soulDigest,
       memoryDigest,
@@ -270,14 +275,15 @@ const make = Effect.gen(function* () {
       .filter((part): part is string => part !== null && part.trim().length > 0)
       .join("\n\n");
 
-    trackers.set(input.sessionId, {
+    const tracker: BotTurnContextTracker = {
+      sessionId: input.sessionId,
       botId: input.botId,
       soulDigest,
       memoryDigest,
       rulesDigest,
       compactionGen: existing?.compactionGen ?? 0,
       firstRunActive: kickoffPending,
-    });
+    };
 
     return {
       text: text.length === 0 ? null : text,
@@ -287,8 +293,18 @@ const make = Effect.gen(function* () {
       compacted,
       kickoffIncluded: kickoffText !== null,
       changedPaths,
+      tracker,
     } satisfies BotTurnContextBuildResult;
   });
+
+  /**
+   * The provider accepted the turn, so its baseline becomes the delta comparison for the next
+   * one. Resolving a turn never commits: a rejected turn must repeat the same context.
+   */
+  const commitTurnContext: BotTurnContextService["Service"]["commitTurnContext"] = (tracker) =>
+    Effect.sync(() => {
+      trackers.set(tracker.sessionId, tracker);
+    });
 
   const markFirstRunCompleted: BotTurnContextService["Service"]["markFirstRunCompleted"] = (
     sessionId,
@@ -314,6 +330,7 @@ const make = Effect.gen(function* () {
   return BotTurnContextService.of({
     prepareTurnContext,
     buildTurnContext,
+    commitTurnContext,
     markFirstRunCompleted,
     markCompacted,
   });

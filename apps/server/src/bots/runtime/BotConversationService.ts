@@ -149,13 +149,6 @@ export class BotConversationService extends Context.Service<
 const DEFAULT_BOT_NAME = "New bot";
 const HOME_CHAT_TITLE = "Home";
 
-const DEFAULT_TIME_ZONE = "UTC";
-
-const normalizeTimeZone = (timeZone: string | undefined): string => {
-  const trimmed = timeZone?.trim();
-  return trimmed === undefined || trimmed.length === 0 ? DEFAULT_TIME_ZONE : trimmed;
-};
-
 const trimOrNull = (value: string | null | undefined): string | null => {
   if (value === undefined || value === null) return null;
   const trimmed = value.trim();
@@ -775,94 +768,6 @@ const make = Effect.gen(function* () {
     } satisfies LaunchOutcome;
   });
 
-  const seedConversation = Effect.fn("BotConversationService.seedConversation")(function* (input: {
-    readonly botId: string;
-    readonly homeChatId: string;
-    readonly templateId: string | null;
-    readonly conversation: {
-      readonly timeZone: string;
-      readonly goal: string | null;
-      readonly soulContent: string | null;
-      readonly kickoffSource: BotService.BotKickoffSource;
-      readonly modelSelection: ModelSelection | undefined;
-    };
-    readonly clientRequestId: string | undefined;
-  }) {
-    if (input.conversation.soulContent !== null) {
-      const existingSoul = yield* bots.readHomeFile(input.botId, "SOUL.md");
-      if ((existingSoul.content ?? "") !== input.conversation.soulContent) {
-        yield* bots.writeHomeFile({
-          botId: input.botId,
-          path: "SOUL.md",
-          content: input.conversation.soulContent,
-          ...(input.clientRequestId === undefined
-            ? {}
-            : { clientRequestId: `${input.clientRequestId}:soul` }),
-        });
-      }
-    }
-    yield* run(
-      "seedConversation",
-      Effect.flatMap(SqlClient.SqlClient, (sql) =>
-        Effect.gen(function* () {
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          yield* sql`
-            UPDATE bots
-            SET
-              default_time_zone = COALESCE(default_time_zone, ${input.conversation.timeZone}),
-              kickoff_source = COALESCE(kickoff_source, ${input.conversation.kickoffSource}),
-              kickoff_status = COALESCE(kickoff_status, 'pending'),
-              updated_at = ${nowIso}
-            WHERE bot_id = ${input.botId}
-          `;
-          const chatRows = yield* sql<{ readonly metadata_json: string }>`
-            SELECT metadata_json FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
-          `;
-          const metadata = {
-            ...parseMetadata(chatRows[0]?.metadata_json),
-            ...(input.conversation.goal === null ? {} : { goal: input.conversation.goal }),
-            ...(input.conversation.modelSelection === undefined
-              ? {}
-              : { modelSelection: input.conversation.modelSelection }),
-          };
-          yield* sql`
-            UPDATE chats
-            SET metadata_json = ${encodeJson(metadata)}, updated_at = ${nowIso}
-            WHERE chat_id = ${input.homeChatId}
-          `;
-          yield* sql`
-            INSERT INTO chat_bindings (
-              chat_id,
-              generation,
-              bot_id,
-              environment_id,
-              thread_id,
-              status,
-              operation_id,
-              is_current,
-              failure_json,
-              created_at,
-              updated_at
-            ) VALUES (
-              ${input.homeChatId},
-              1,
-              ${input.botId},
-              '',
-              '',
-              'preparing',
-              ${bindingOperationId(input.homeChatId, 1)},
-              0,
-              NULL,
-              ${nowIso},
-              ${nowIso}
-            )
-            ON CONFLICT (chat_id, generation) DO NOTHING
-          `;
-        }),
-      ),
-    );
-  });
-
   const ensureChatThreadReady = Effect.fn("BotConversationService.ensureChatThreadReady")(
     function* (input: {
       readonly bot: BotRepository.BotRecord;
@@ -924,7 +829,6 @@ const make = Effect.gen(function* () {
       (input.projectIds === undefined
         ? undefined
         : input.projectIds.map((projectId) => ({ projectId })));
-    const timeZone = normalizeTimeZone(input.timeZone);
     const goal = trimOrNull(input.goal);
     const templateId = trimOrNull(input.templateId);
     const common = {
@@ -939,7 +843,7 @@ const make = Effect.gen(function* () {
         environmentId: String(environmentId),
         timeZone: input.timeZone,
         goal,
-        soulContent: input.soulContent ?? null,
+        soulContent: trimOrNull(input.soulContent),
         modelSelection: input.modelSelection,
       },
     } satisfies Partial<BotService.CreateBotBlankInput>;
@@ -978,21 +882,6 @@ const make = Effect.gen(function* () {
         conversation: { ...common.conversation, kickoffSource: "template" },
       });
     }
-
-    yield* seedConversation({
-      botId: created.bot.botId,
-      homeChatId: created.homeChat.chatId,
-      templateId,
-      conversation: {
-        timeZone,
-        goal,
-        soulContent: trimOrNull(input.soulContent),
-        kickoffSource:
-          templateId === null ? (goal === null ? "blank" : "handoff_goal") : "template",
-        modelSelection: input.modelSelection,
-      },
-      clientRequestId: input.clientRequestId,
-    });
 
     const refreshedChats = yield* repository.listChats(created.bot.botId);
     const homeChatRecord =
@@ -1084,7 +973,8 @@ const make = Effect.gen(function* () {
             yield* sql`
               UPDATE chat_bindings
               SET status = 'superseded', is_current = 0, updated_at = ${nowIso}
-              WHERE chat_id = ${currentHome.chatId} AND is_current = 1
+              WHERE chat_id = ${currentHome.chatId}
+                AND status NOT IN ('closed', 'superseded')
             `;
             yield* appendChatChange(
               sql,

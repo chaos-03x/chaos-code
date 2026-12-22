@@ -25,10 +25,19 @@ export interface BotTurnContextHookInput {
   readonly isFreshSession: boolean;
 }
 
+export interface BotTurnContextDeliveredInput {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly providerThreadId: ProviderThreadId;
+}
+
 export class BotTurnContextHook extends Context.Service<
   BotTurnContextHook,
   {
     readonly resolveTurnContext: (input: BotTurnContextHookInput) => Effect.Effect<string | null>;
+    readonly onTurnContextDelivered: (input: BotTurnContextDeliveredInput) => Effect.Effect<void>;
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotTurnContextHook") {}
 
@@ -51,6 +60,9 @@ export const layerBotTurnContextHookNoop: Layer.Layer<BotTurnContextHook> = Laye
   BotTurnContextHook.of({
     resolveTurnContext: Effect.fn("BotTurnContextHook.resolveTurnContext")(() =>
       Effect.succeed(null),
+    ),
+    onTurnContextDelivered: Effect.fn("BotTurnContextHook.onTurnContextDelivered")(
+      () => Effect.void,
     ),
   }),
 );

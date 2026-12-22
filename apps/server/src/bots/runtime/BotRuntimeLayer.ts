@@ -438,20 +438,33 @@ const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
     LIMIT 1
   `.pipe(Effect.map((rows) => rows[0] !== undefined));
 
+/**
+ * The bot's MCP credentials are only meaningful while this machine actively coordinates it.
+ * A paused/archived bot, or a coordinator mid-switch, must never look active: the helper
+ * returns `null` so callers stop issuing and start invalidating bindings.
+ */
 const readActiveBotEpochWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   botId: string,
 ) {
-  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
-    const rows = yield* sql<{ readonly active_epoch: number }>`
-      SELECT active_epoch FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
-    `;
-    if (rows[0] !== undefined) return Number(rows[0].active_epoch);
-  }
-  const rows = yield* sql<{ readonly active_epoch: number | null }>`
-    SELECT active_epoch FROM bots WHERE bot_id = ${botId} LIMIT 1
+  const botRows = yield* sql<{ readonly active_epoch: number | null; readonly status: string }>`
+    SELECT active_epoch, status FROM bots WHERE bot_id = ${botId} LIMIT 1
   `;
-  const epoch = rows[0]?.active_epoch;
+  const bot = botRows[0];
+  if (bot === undefined || bot.status !== "active") return null;
+  if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+    const coordinatorRows = yield* sql<{
+      readonly active_epoch: number;
+      readonly status: string;
+    }>`
+      SELECT active_epoch, status FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+    `;
+    const coordinator = coordinatorRows[0];
+    if (coordinator !== undefined) {
+      return coordinator.status === "active" ? Number(coordinator.active_epoch) : null;
+    }
+  }
+  const epoch = bot.active_epoch;
   return epoch === undefined || epoch === null ? null : Number(epoch);
 });
 
@@ -577,17 +590,63 @@ const hasActiveSessionBindingWithSql = (
       `
   ).pipe(Effect.map((rows) => rows[0] !== undefined));
 
+const hasActiveSessionBindingForSessionWithSql = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerSessionId: ProviderSessionId;
+  },
+) =>
+  sql<{ readonly status: string }>`
+    SELECT status
+    FROM bot_session_bindings
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.environmentId}
+      AND thread_id = ${input.threadId}
+      AND provider_instance_id = ${input.providerInstanceId}
+      AND provider_session_id = ${input.providerSessionId}
+      AND status = 'active'
+      AND revoked_at IS NULL
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const hasSessionBindingForSessionWithSql = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly providerSessionId: ProviderSessionId;
+  },
+) =>
+  sql<{ readonly status: string }>`
+    SELECT status
+    FROM bot_session_bindings
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.environmentId}
+      AND thread_id = ${input.threadId}
+      AND provider_instance_id = ${input.providerInstanceId}
+      AND provider_session_id = ${input.providerSessionId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+/**
+ * Materializes the bot home from its snapshot, verifying the on-disk tree every time. A cached
+ * path is not proof the files are still there: a read-only tree can be deleted or tampered with
+ * between turns, and the model must never be pointed at a home that no longer matches.
+ */
 const fetchMaterializedBotHome = Effect.fnUntraced(function* (input: {
   readonly botId: string;
   readonly database: BotPersistence.BotDatabase["Service"];
   readonly snapshot: BotHomeSnapshot.BotHomeSnapshot["Service"];
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
-  readonly cache: Ref.Ref<ReadonlyMap<string, { readonly digest: string; readonly path: string }>>;
 }) {
   const manifest = yield* input.snapshot.exportSnapshotManifest(input.botId);
-  const cached = (yield* Ref.get(input.cache)).get(input.botId);
-  if (cached !== undefined && cached.digest === manifest.manifestDigest) return cached.path;
   const targetDir = input.path.join(
     input.database.stateDir ?? input.snapshot.blobDir,
     "runtime-home",
@@ -601,14 +660,15 @@ const fetchMaterializedBotHome = Effect.fnUntraced(function* (input: {
     Effect.provideService(FileSystem.FileSystem, input.fileSystem),
     Effect.provideService(Path.Path, input.path),
   );
-  yield* Ref.update(input.cache, (current) =>
-    new Map(current).set(input.botId, {
-      digest: manifest.manifestDigest,
-      path: materialized.currentPath,
-    }),
-  );
   return materialized.currentPath;
 });
+
+interface PendingTurnContext {
+  readonly deliversKickoff: boolean;
+  readonly tracker: BotTurnContextService.BotTurnContextTracker;
+}
+
+const PENDING_TURN_CONTEXT_LIMIT = 64;
 
 export const layerBotTurnContextHook: Layer.Layer<
   BotUpstreamHooks.BotTurnContextHook,
@@ -625,9 +685,23 @@ export const layerBotTurnContextHook: Layer.Layer<
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const environmentId = yield* environment.getEnvironmentId;
-    const homeCache = yield* Ref.make<
-      ReadonlyMap<string, { readonly digest: string; readonly path: string }>
-    >(new Map());
+    // Resolving a turn must not commit anything. The baseline and the kickoff flag travel here
+    // until the provider accepts the turn, then `onTurnContextDelivered` commits both.
+    const pendingTurnContexts = yield* Ref.make<ReadonlyMap<string, PendingTurnContext>>(new Map());
+
+    const rememberPendingTurnContext = (runId: string, pending: PendingTurnContext) =>
+      Ref.update(pendingTurnContexts, (current) => {
+        const next = new Map(current);
+        next.delete(runId);
+        next.set(runId, pending);
+        // An abandoned start never delivers. Keep the ledger bounded instead of growing forever.
+        while (next.size > PENDING_TURN_CONTEXT_LIMIT) {
+          const oldest = next.keys().next().value;
+          if (oldest === undefined) break;
+          next.delete(oldest);
+        }
+        return next;
+      });
 
     const resolveTurnContext = Effect.fn("BotRuntimeLayer.resolveBotTurnContext")(function* (
       input: BotUpstreamHooks.BotTurnContextHookInput,
@@ -694,7 +768,6 @@ export const layerBotTurnContextHook: Layer.Layer<
         snapshot,
         fileSystem,
         path,
-        cache: homeCache,
       }).pipe(Effect.orElseSucceed(() => null));
       const built = yield* turnContext.buildTurnContext({
         botId: bot.botId,
@@ -708,7 +781,26 @@ export const layerBotTurnContextHook: Layer.Layer<
           goal,
         },
       });
-      if (kickoffPending && built.text !== null) {
+      yield* rememberPendingTurnContext(String(input.runId), {
+        deliversKickoff: kickoffPending && built.text !== null,
+        tracker: built.tracker,
+      });
+      return built.text;
+    });
+
+    const onTurnContextDelivered = Effect.fn("BotRuntimeLayer.onBotTurnContextDelivered")(
+      function* (input: BotUpstreamHooks.BotTurnContextDeliveredInput) {
+        const key = String(input.runId);
+        const pending = (yield* Ref.get(pendingTurnContexts)).get(key);
+        if (pending === undefined) return;
+        yield* Ref.update(pendingTurnContexts, (current) => {
+          if (!current.has(key)) return current;
+          const next = new Map(current);
+          next.delete(key);
+          return next;
+        });
+        yield* turnContext.commitTurnContext(pending.tracker);
+        if (!pending.deliversKickoff) return;
         const deliveredAt = DateTime.formatIso(yield* DateTime.now);
         yield* database
           .transaction(
@@ -718,19 +810,23 @@ export const layerBotTurnContextHook: Layer.Layer<
                 sql`
                   UPDATE bots
                   SET kickoff_status = 'delivered', updated_at = ${deliveredAt}
-                  WHERE bot_id = ${bot.botId} AND kickoff_status = 'pending'
+                  WHERE bot_id = ${pending.tracker.botId} AND kickoff_status = 'pending'
                 `,
             ),
           )
           .pipe(Effect.ignore);
-      }
-      return built.text;
-    });
+      },
+    );
 
     return BotUpstreamHooks.BotTurnContextHook.of({
       resolveTurnContext: Effect.fn("BotUpstreamHooks.BotTurnContextHook.resolveTurnContext")(
         (input: BotUpstreamHooks.BotTurnContextHookInput) =>
           resolveTurnContext(input).pipe(Effect.orElseSucceed(() => null)),
+      ),
+      onTurnContextDelivered: Effect.fn(
+        "BotUpstreamHooks.BotTurnContextHook.onTurnContextDelivered",
+      )((input: BotUpstreamHooks.BotTurnContextDeliveredInput) =>
+        onTurnContextDelivered(input).pipe(Effect.ignore),
       ),
     });
   }),
@@ -756,19 +852,51 @@ export const layerBotMcpIdentityHook: Layer.Layer<
         )
         .pipe(Effect.orElseSucceed(() => Option.none<UpstreamThreadRole>()));
 
+    const bindingQuery = (input: BotUpstreamHooks.BotMcpIdentitySessionInput) => ({
+      environmentId,
+      threadId: input.threadId,
+      providerInstanceId: input.providerInstanceId,
+      providerSessionId: input.providerSessionId,
+    });
+
     const isSessionBindingValid = Effect.fn("BotRuntimeLayer.isBotSessionBindingValid")(function* (
       input: BotUpstreamHooks.BotMcpIdentitySessionInput,
     ) {
       const role = yield* readRole(input.threadId);
       if (Option.isNone(role)) return true;
       const threadRole = role.value;
-      if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return false;
+      // A taken-over work thread keeps no bot credentials. Invalidate a credential only while the
+      // session still has a binding row here: the replacement session gets none, so a user's turn
+      // does not rotate the MCP identity on every single turn.
+      if (threadRole.kind === "work" && threadRole.state !== "bot_managed") {
+        return yield* database
+          .transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              hasSessionBindingForSessionWithSql(sql, {
+                botId: threadRole.botId,
+                ...bindingQuery(input),
+              }),
+            ),
+          )
+          .pipe(
+            Effect.map((bound) => !bound),
+            Effect.orElseSucceed(() => true),
+          );
+      }
       return yield* database
         .transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
             Effect.gen(function* () {
               const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
-              if (activeEpoch === null) return false;
+              // A paused, archived or mid-switch bot issues nothing. An active credential left
+              // behind is invalidated once; once rotated, the fresh session has no row and stays
+              // valid instead of rotating forever.
+              if (activeEpoch === null) {
+                return !(yield* hasActiveSessionBindingForSessionWithSql(sql, {
+                  botId: threadRole.botId,
+                  ...bindingQuery(input),
+                }));
+              }
               return yield* hasActiveSessionBindingWithSql(sql, {
                 botId: threadRole.botId,
                 environmentId,
@@ -802,6 +930,7 @@ export const layerBotMcpIdentityHook: Layer.Layer<
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
             Effect.gen(function* () {
               const activeEpoch = yield* readActiveBotEpochWithSql(sql, threadRole.botId);
+              // A paused, archived or mid-switch bot never gets an active MCP binding.
               if (activeEpoch === null) return;
               yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
                 botId: threadRole.botId,

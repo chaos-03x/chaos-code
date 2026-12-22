@@ -599,8 +599,8 @@ export function useMobileBots(environmentId: EnvironmentId | null) {
     setLoading(true);
     void runBotAction(environmentId, (client) => client[BOT_WS_METHODS.list]({})).then((result) => {
       if (cancelled) return;
-      setLoading(false);
       if (!acceptBotListResult(token)) return;
+      setLoading(false);
       if (!result.ok) {
         setDisabled(result.error.disabled);
         setError(result.error.message);
@@ -732,8 +732,8 @@ export function useBotHome(environmentId: EnvironmentId | null, botId: BotId | n
     setLoading(true);
     void loadBotHomeWorkspace(environmentId, botId).then((result) => {
       if (cancelled) return;
-      setLoading(false);
       if (!acceptBotHomeResult(token)) return;
+      setLoading(false);
       if (!result.ok) {
         setDisabled(result.error.disabled);
         setError(result.error.message);

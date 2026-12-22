@@ -48,6 +48,20 @@ export function normalizeBotRpcSocketUrl(socketUrl: string): string {
   return url.toString();
 }
 
+/**
+ * A call whose socket was still opening when the pool disposed. Its `use` never ran, so a caller
+ * can treat it as a cancelled read rather than a transport failure worth retrying.
+ */
+// oxlint-disable-next-line effecttsgo/extends-native-error -- plain pool code outside the Effect runtime; thrown and caught in `run`, then classified before any caller sees it.
+export class BotRpcPoolDisposedError extends Error {
+  readonly _tag = "BotRpcPoolDisposedError" as const;
+
+  constructor() {
+    super("The bot RPC pool was disposed before the connection opened.");
+    this.name = "BotRpcPoolDisposedError";
+  }
+}
+
 export type BotRpcClientPoolResult<A, TFailure> =
   | { readonly ok: true; readonly value: A }
   | { readonly ok: false; readonly error: TFailure };
@@ -116,6 +130,8 @@ interface PendingBotRpcEntry<TClient, TScope> {
   readonly promise: Promise<PooledBotRpcEntry<TClient, TScope>>;
   /** Set once the open resolved, so an eviction of an idle entry closes it synchronously. */
   entry?: PooledBotRpcEntry<TClient, TScope> | undefined;
+  /** Callers that attached while the socket opened; they become the entry's first `refCount`. */
+  waiters: number;
 }
 
 export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = unknown>(
@@ -123,6 +139,12 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
 ): BotRpcClientPool<TClient, TFailure, TScope> {
   const entries = new Map<EnvironmentId, Map<string, PendingBotRpcEntry<TClient, TScope>>>();
   const liveEntries = new Set<PooledBotRpcEntry<TClient, TScope>>();
+  let disposed = false;
+
+  const disposedFailure = (): BotRpcClientPoolResult<never, TFailure> => ({
+    ok: false,
+    error: options.classifyFailure(new BotRpcPoolDisposedError()),
+  });
 
   const removeEntry = (
     environmentId: EnvironmentId,
@@ -169,6 +191,7 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
   };
 
   const run: BotRpcClientPool<TClient, TFailure, TScope>["run"] = async (environmentId, use) => {
+    if (disposed) return disposedFailure();
     let resolved: BotRpcConnectionResolution<TConnection, TFailure>;
     try {
       resolved = await options.resolveConnection(environmentId);
@@ -176,6 +199,8 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
       return { ok: false, error: options.classifyFailure(error) };
     }
     if (!resolved.ok) return { ok: false, error: resolved.error };
+    // `dispose()` may have run while the connection was resolving; no new socket may open.
+    if (disposed) return disposedFailure();
     const { connection, authKey } = resolved;
     const wsUrl = normalizeBotRpcSocketUrl(resolved.wsUrl);
 
@@ -215,28 +240,49 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
             return closePromise;
           },
         };
+        if (disposed) {
+          // The pool closed while this socket opened: close it once and fail the callers that
+          // attached, so nobody runs `use` on a client `dispose()` already dropped.
+          await closeEntry(entry).catch(() => {});
+          throw new BotRpcPoolDisposedError();
+        }
+        // A caller that attached before the open resolved now holds this entry, so an eviction
+        // during the open drains it instead of closing it under that caller.
+        entry.refCount = created.waiters;
         liveEntries.add(entry);
         created.entry = entry;
         if (entries.get(environmentId)?.get(wsUrl) !== created) {
+          // Rotated to another URL or credentials mid-open: the attached callers still finish on
+          // the open client, and the last one to leave closes it exactly once.
           entry.evicted = true;
-          await closeEntry(entry).catch(() => {});
+          if (entry.refCount === 0) await closeEntry(entry).catch(() => {});
         }
         return entry;
       })();
-      created = { authKey, promise };
+      created = { authKey, promise, waiters: 0 };
       environmentEntries.set(wsUrl, created);
       pending = created;
     }
 
     let entry: PooledBotRpcEntry<TClient, TScope>;
-    try {
-      entry = await pending.promise;
-    } catch (error) {
-      removeEntry(environmentId, wsUrl, pending);
-      return { ok: false, error: options.classifyFailure(error) };
+    const settledEntry = pending.entry;
+    if (settledEntry !== undefined) {
+      // Never hand a closed socket to `use`; an eviction wins over a caller that arrived late.
+      if (settledEntry.closed) return disposedFailure();
+      // Count the caller synchronously so a concurrent eviction cannot close the entry first.
+      settledEntry.refCount += 1;
+      entry = settledEntry;
+    } else {
+      pending.waiters += 1;
+      try {
+        entry = await pending.promise;
+      } catch (error) {
+        pending.waiters -= 1;
+        removeEntry(environmentId, wsUrl, pending);
+        return { ok: false, error: options.classifyFailure(error) };
+      }
     }
 
-    entry.refCount += 1;
     try {
       const value = await use(entry.rpcClient);
       return { ok: true, value };
@@ -256,6 +302,7 @@ export function createBotRpcClientPool<TConnection, TClient, TFailure, TScope = 
   };
 
   const dispose: BotRpcClientPool<TClient, TFailure, TScope>["dispose"] = async () => {
+    disposed = true;
     const pendingEntries = Array.from(entries.values()).flatMap((environmentEntries) =>
       Array.from(environmentEntries.values()),
     );

@@ -41,9 +41,14 @@ export async function pollBotChanges(
   })) as BotChangesListView;
 }
 
-/** The cursor for the next poll; a truncated page still reports the current watermark. */
+/**
+ * The cursor for the next poll: the last delivered change, so a truncated page does not skip the
+ * changes between its end and `latestSeq`. `0` asks the caller to reload the snapshot.
+ */
 export function nextBotChangesCursor(result: BotChangesListView): number {
-  return result.latestSeq;
+  if (result.resetRequired) return 0;
+  const last = result.changes[result.changes.length - 1];
+  return last === undefined ? result.latestSeq : last.seq;
 }
 
 /** A cursor ahead of the database means it was restored or replaced; re-pull the snapshot. */

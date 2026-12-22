@@ -1,6 +1,7 @@
 import {
   BotId,
   EnvironmentId,
+  type BotChangesListView,
   type BotResourceChangeView,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
@@ -27,6 +28,22 @@ const otherEnvironmentId = EnvironmentId.make("environment:bot-runtime-other");
 const botOne = BotId.make("bot-1");
 const botTwo = BotId.make("bot-2");
 const T0 = "2026-12-22T00:00:00.000Z";
+
+const resourceChange = (input: {
+  readonly seq: number;
+  readonly resourceKind?: string;
+  readonly resourceId: string;
+  readonly version?: number;
+  readonly deleted?: boolean;
+}): BotResourceChangeView => ({
+  seq: input.seq,
+  resourceKind: input.resourceKind ?? "bot",
+  resourceId: input.resourceId,
+  botId: BotId.make(input.resourceId),
+  version: input.version ?? 1,
+  deleted: input.deleted ?? false,
+  createdAt: T0,
+});
 
 type TestConnection = Record<string, never>;
 type TestClient = { readonly id: number };
@@ -279,6 +296,98 @@ describe("createBotRpcClientPool", () => {
     await pool.dispose();
     expect(closed).toEqual([1]);
   });
+
+  it("never runs use on a socket that finished opening after dispose", async () => {
+    const gate = deferred<void>();
+    const opened: number[] = [];
+    const closed: number[] = [];
+    const used: number[] = [];
+    const pool = createBotRpcClientPool<TestConnection, TestClient, TestFailure>({
+      resolveConnection: async () => ({
+        ok: true,
+        connection: {},
+        wsUrl: "wss://bots.test/ws?wsTicket=ticket-1",
+        authKey: "authorization: one",
+      }),
+      openClient: async () => {
+        await gate.promise;
+        const id = opened.length + 1;
+        opened.push(id);
+        return { rpcClient: { id }, close: async () => void closed.push(id) };
+      },
+      classifyFailure: (error) => ({
+        message: error instanceof Error ? error.message : String(error),
+      }),
+      isTransportFailure: isBotRpcTransportFailure,
+    });
+
+    const call = pool.run(environmentId, async (client) => {
+      used.push(client.id);
+      return client.id;
+    });
+    await flush();
+    expect(opened).toEqual([]);
+
+    const disposal = pool.dispose();
+    gate.resolve();
+    const disposedCall = await call;
+    await disposal;
+
+    expect(disposedCall.ok).toBe(false);
+    expect(disposedCall.ok ? null : disposedCall.error.message).toContain("disposed");
+    expect(used).toEqual([]);
+    expect(opened).toEqual([1]);
+    expect(closed).toEqual([1]);
+    expect(pool.inspect()).toEqual([]);
+  });
+
+  it("drains a socket a URL change evicted while it was still opening", async () => {
+    const gate = deferred<void>();
+    const opened: number[] = [];
+    const closed: number[] = [];
+    let socketUrl = "wss://bots.test/one";
+    const usedWhileClosed: boolean[] = [];
+    const pool = createBotRpcClientPool<TestConnection, TestClient, TestFailure>({
+      resolveConnection: async () => ({
+        ok: true,
+        connection: {},
+        wsUrl: socketUrl,
+        authKey: "authorization: one",
+      }),
+      openClient: async () => {
+        const id = opened.length + 1;
+        opened.push(id);
+        if (id === 1) await gate.promise;
+        return { rpcClient: { id }, close: async () => void closed.push(id) };
+      },
+      classifyFailure: (error) => ({
+        message: error instanceof Error ? error.message : String(error),
+      }),
+      isTransportFailure: isBotRpcTransportFailure,
+    });
+
+    const first = pool.run(environmentId, async (client) => {
+      usedWhileClosed.push(closed.includes(client.id));
+      return client.id;
+    });
+    await flush();
+    expect(opened).toEqual([1]);
+
+    socketUrl = "wss://bots.test/two";
+    const second = pool.run(environmentId, async (client) => client.id);
+    expect(await second).toEqual({ ok: true, value: 2 });
+    // The evicted entry stays open for the caller that attached before its open resolved.
+    expect(closed).toEqual([]);
+
+    gate.resolve();
+    expect(await first).toEqual({ ok: true, value: 1 });
+    expect(usedWhileClosed).toEqual([false]);
+    // The last caller to leave an evicted entry closes it exactly once.
+    expect(closed).toEqual([1]);
+
+    await pool.dispose();
+    expect(closed).toEqual([1, 2]);
+  });
 });
 
 describe("createBotEnvironmentController", () => {
@@ -360,26 +469,57 @@ describe("createBotEnvironmentController", () => {
     expect(controller.state().selectedBotId).toBe(botOne);
   });
 
-  it("prunes a deleted bot and refuses to resurrect it from a stale snapshot", () => {
+  it("rejects a Bot 1 -> Bot 2 -> Bot 1 answer that arrives before the newer one", () => {
     const controller = createBotEnvironmentController();
-    const change = (input: {
-      readonly seq: number;
-      readonly resourceKind?: string;
-      readonly resourceId: string;
-      readonly version?: number;
-      readonly deleted?: boolean;
-    }): BotResourceChangeView => ({
-      seq: input.seq,
-      resourceKind: input.resourceKind ?? "bot",
-      resourceId: input.resourceId,
-      botId: BotId.make(input.resourceId),
-      version: input.version ?? 1,
-      deleted: input.deleted ?? false,
-      createdAt: T0,
+    controller.selectEnvironment(environmentId);
+    controller.selectBot(botOne);
+    const firstBotOne = controller.beginRequest({
+      environmentId,
+      botId: botOne,
+      resourceKey: "workspace:bot-1",
+    });
+    controller.selectBot(botTwo);
+    controller.selectBot(botOne);
+    const secondBotOne = controller.beginRequest({
+      environmentId,
+      botId: botOne,
+      resourceKey: "workspace:bot-1",
     });
 
+    // The first read arrives before the second resolves; it must not land on the re-selected bot.
+    expect(controller.canApplyResult(firstBotOne)).toBe(false);
+    expect(controller.canApplyResult(secondBotOne)).toBe(true);
+    expect(controller.markApplied(secondBotOne)).toBe(true);
+  });
+
+  it("resets the environment-scoped cursor and tombstones when the environment changes", () => {
+    const controller = createBotEnvironmentController();
+    controller.selectEnvironment(environmentId);
+    const fromFirstEnvironment = controller.applyBotChanges([
+      resourceChange({ seq: 500, resourceId: "bot-shared-id", deleted: true }),
+    ]);
+    expect(fromFirstEnvironment.latestSeq).toBe(500);
+    expect(controller.isDeleted("bot", "bot-shared-id")).toBe(true);
+
+    controller.selectEnvironment(otherEnvironmentId);
+    expect(controller.latestSeq()).toBe(0);
+
+    // The second environment's first change is not behind environment A's 500, and A's tombstone
+    // must not prune the same bot id, which is a different record in this environment.
+    const fromSecondEnvironment = controller.applyBotChanges([
+      resourceChange({ seq: 12, resourceId: "bot-shared-id" }),
+    ]);
+    expect(fromSecondEnvironment.applied).toHaveLength(1);
+    expect(fromSecondEnvironment.latestSeq).toBe(12);
+    const snapshot = { changeSeq: 12, bot: { botId: "bot-shared-id" }, chats: [], items: [] };
+    expect(controller.pruneSnapshot(snapshot)).toBe(snapshot);
+    expect(controller.isDeleted("bot", "bot-shared-id")).toBe(false);
+  });
+
+  it("prunes a deleted bot and refuses to resurrect it from a stale snapshot", () => {
+    const controller = createBotEnvironmentController();
     const applied = controller.applyBotChanges([
-      change({ seq: 7, resourceId: "bot-1", deleted: true }),
+      resourceChange({ seq: 7, resourceId: "bot-1", deleted: true }),
     ]);
     expect(applied.deleted.bots).toEqual(["bot-1"]);
     expect(applied.applied).toHaveLength(1);
@@ -396,7 +536,7 @@ describe("createBotEnvironmentController", () => {
     expect(controller.pruneSnapshot(stale)).toBeNull();
 
     const replay = controller.applyBotChanges([
-      change({ seq: 6, resourceId: "bot-1", deleted: true }),
+      resourceChange({ seq: 6, resourceId: "bot-1", deleted: true }),
     ]);
     expect(replay.applied).toEqual([]);
     expect(replay.skipped).toHaveLength(1);
@@ -485,5 +625,21 @@ describe("bot workspace loader", () => {
     expect(normalizeBotChangesLimit(10_000)).toBe(BOT_CHANGES_MAX_LIMIT);
     expect(normalizeBotChangesLimit(0)).toBe(1);
     expect(normalizeBotChangesLimit(Number.NaN)).toBe(BOT_CHANGES_DEFAULT_LIMIT);
+  });
+
+  it("never jumps a truncated page to the watermark, which would skip its unread changes", () => {
+    const changes = Array.from({ length: BOT_CHANGES_DEFAULT_LIMIT }, (_, index) =>
+      resourceChange({ seq: index + 1, resourceId: `bot-${index + 1}` }),
+    );
+    const truncated: BotChangesListView = { latestSeq: 300, changes, resetRequired: false };
+    expect(nextBotChangesCursor(truncated)).toBe(BOT_CHANGES_DEFAULT_LIMIT);
+    expect(nextBotChangesCursor({ latestSeq: 300, changes: [], resetRequired: false })).toBe(300);
+    expect(
+      nextBotChangesCursor({
+        latestSeq: 300,
+        changes: [resourceChange({ seq: 7, resourceId: "bot-7" })],
+        resetRequired: true,
+      }),
+    ).toBe(0);
   });
 });

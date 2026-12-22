@@ -3662,7 +3662,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
 
       /**
        * One read view: the watermark first, then every row the snapshot carries, in one
-       * transaction. Pure — no chat is opened or created, unlike `bots.get` and `bots.now.get`.
+       * transaction. Pure — it opens no chat and mints no thread.
        */
       const readBotWorkspace = (input: BotWorkspaceGetInput) =>
         botDatabase.transaction(
@@ -3737,8 +3737,14 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botRead(
             Effect.gen(function* () {
               const bot = yield* botRepository.getBot(input.botId);
-              const homeChat = yield* bots.openOrGetHomeChat(input.botId);
-              const view = yield* botConversation.getChatView(homeChat.chatId);
+              // A read never opens a chat. Only an existing open Home is returned.
+              const openHomes = yield* botRepository.listChats(input.botId, {
+                kind: "home",
+                status: "open",
+              });
+              const homeChatRecord =
+                openHomes[0] ?? (yield* botRepository.getHomeChat(input.botId));
+              const view = yield* botConversation.getChatView(homeChatRecord.chatId);
               return { bot, homeChat: toBotChatView(view) };
             }),
           ),

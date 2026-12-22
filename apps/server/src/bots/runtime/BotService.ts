@@ -1,8 +1,10 @@
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import {
@@ -34,6 +36,7 @@ import {
 } from "../domain/mailRouting.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 
 export type BotKickoffSource = "template" | "handoff_goal" | "handoff_no_goal" | "blank";
@@ -227,6 +230,18 @@ const skillPath = (name: string): string => `skills/${name}/SKILL.md`;
 const encodeJsonCodec = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = (value: unknown): string => encodeJsonCodec(value);
 
+const parseMetadataJson = (raw: string | null | undefined): Record<string, unknown> => {
+  if (raw === null || raw === undefined) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
 const resolveCustomSkill = Effect.fn("BotService.resolveCustomSkill")(function* (
   entry: unknown,
   index: number,
@@ -337,6 +352,33 @@ const make = Effect.gen(function* () {
   const homeSnapshot = Option.getOrUndefined(
     yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot),
   );
+  const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
+
+  const isBotRepositoryStorageError = Schema.is(BotRepository.BotRepositoryStorageError);
+  const storageError = (operation: string, cause: unknown): BotRepository.BotRepositoryError =>
+    isBotRepositoryStorageError(cause) || BotRepository.isBotRepositoryDomainError(cause)
+      ? cause
+      : new BotRepository.BotRepositoryStorageError({ operation, cause });
+
+  /**
+   * Creation-time conversation state is written in the same transaction as the Bot row. The bot
+   * database owns the SQL connection, so a nested transaction here joins the create transaction
+   * and leaves the create call itself with no SQL requirement.
+   */
+  const runInBotDatabase = <A, E>(
+    operation: string,
+    effect: Effect.Effect<A, E, SqlClient.SqlClient>,
+  ): Effect.Effect<A, BotRepository.BotRepositoryError> =>
+    Option.isNone(database)
+      ? Effect.fail(
+          new BotRepository.BotRepositoryStorageError({
+            operation,
+            cause: new Error("The bot database is unavailable for this Bot service."),
+          }),
+        )
+      : database.value
+          .transaction(effect)
+          .pipe(Effect.mapError((cause) => storageError(operation, cause)));
 
   const runCreateTransaction = <A, E>(
     operation: string,
@@ -474,7 +516,9 @@ const make = Effect.gen(function* () {
     input: BotRepository.WriteHomeFileInput,
   ) {
     const result = yield* repository.writeHomeFile(input);
-    yield* syncHomeFile(result.botId, result.path, result.content);
+    // A replayed request returns the stored revision without writing, so syncing it would push
+    // an old payload over newer snapshot state.
+    if (!result.replayed) yield* syncHomeFile(result.botId, result.path, result.content);
     return result;
   });
 
@@ -485,6 +529,94 @@ const make = Effect.gen(function* () {
       return result;
     },
   );
+
+  /**
+   * The creation-time conversation facts belong to the create request itself: they are written in
+   * the same transaction that completes it, so a replay never re-runs them. Re-seeding after a
+   * replay would push the payload's old SOUL.md over edits made since the Bot was created.
+   */
+  const seedConversation = Effect.fn("BotService.seedConversation")(function* (input: {
+    readonly botId: string;
+    readonly homeChatId: string;
+    readonly conversation: BotConversationSeed;
+    readonly soulContent: string | null;
+    readonly clientRequestId: string | undefined;
+  }) {
+    if (input.soulContent !== null) {
+      yield* writeHomeFileWithSnapshot({
+        botId: input.botId,
+        path: BOT_SOUL_PATH,
+        content: input.soulContent,
+        ...(input.clientRequestId === undefined
+          ? {}
+          : { clientRequestId: `${input.clientRequestId}:soul` }),
+      });
+    }
+    const timeZone = normalizeTimeZone(input.conversation.timeZone);
+    const kickoffSource = input.conversation.kickoffSource ?? "blank";
+    const goal = trimOrNull(input.conversation.goal);
+    yield* runInBotDatabase(
+      "seedConversation",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
+            UPDATE bots
+            SET
+              default_time_zone = COALESCE(default_time_zone, ${timeZone}),
+              kickoff_source = COALESCE(kickoff_source, ${kickoffSource}),
+              kickoff_status = COALESCE(kickoff_status, 'pending'),
+              updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+          `;
+          const chatRows = yield* sql<{ readonly metadata_json: string }>`
+            SELECT metadata_json FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
+          `;
+          const existingMetadata = parseMetadataJson(chatRows[0]?.metadata_json);
+          const metadata = {
+            ...existingMetadata,
+            ...(goal === null ? {} : { goal }),
+            ...(input.conversation.modelSelection === undefined
+              ? {}
+              : { modelSelection: input.conversation.modelSelection }),
+          };
+          yield* sql`
+            UPDATE chats
+            SET metadata_json = ${encodeJson(metadata)}, updated_at = ${nowIso}
+            WHERE chat_id = ${input.homeChatId}
+          `;
+          yield* sql`
+            INSERT INTO chat_bindings (
+              chat_id,
+              generation,
+              bot_id,
+              environment_id,
+              thread_id,
+              status,
+              operation_id,
+              is_current,
+              failure_json,
+              created_at,
+              updated_at
+            ) VALUES (
+              ${input.homeChatId},
+              1,
+              ${input.botId},
+              '',
+              '',
+              'preparing',
+              ${conversationBindingCommandId(input.homeChatId, 1)},
+              0,
+              NULL,
+              ${nowIso},
+              ${nowIso}
+            )
+            ON CONFLICT (chat_id, generation) DO NOTHING
+          `;
+        }),
+      ),
+    );
+  });
 
   const seedSchedule = Effect.fn("BotService.seedSchedule")(function* (params: {
     readonly botId: string;
@@ -571,6 +703,15 @@ const make = Effect.gen(function* () {
           activeEpoch: input.activeEpoch,
         });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
+        if (input.conversation !== undefined) {
+          yield* seedConversation({
+            botId: bot.botId,
+            homeChatId: homeChat.chatId,
+            conversation: input.conversation,
+            soulContent: trimOrNull(input.conversation.soulContent),
+            clientRequestId: identity.clientRequestId,
+          });
+        }
         yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
         return { bot, homeChat, skills: [], automations: [] } satisfies BotCreationResult;
       }),
@@ -680,6 +821,15 @@ const make = Effect.gen(function* () {
             onSeedSchedule: input.onSeedSchedule,
           }),
         );
+        if (input.conversation !== undefined) {
+          yield* seedConversation({
+            botId: bot.botId,
+            homeChatId: homeChat.chatId,
+            conversation: input.conversation,
+            soulContent: trimOrNull(input.conversation.soulContent),
+            clientRequestId: identity.clientRequestId,
+          });
+        }
         yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
         return { bot, homeChat, skills, automations } satisfies BotCreationResult;
       }),
@@ -761,14 +911,6 @@ const make = Effect.gen(function* () {
             });
             skills.push(skillPath(skill.name));
           }
-          if (definition.soul !== undefined) {
-            yield* writeHomeFileWithSnapshot({
-              botId: bot.botId,
-              path: BOT_SOUL_PATH,
-              content: definition.soul,
-              clientRequestId: requestClientRequestId("soul"),
-            });
-          }
           if (definition.memory !== undefined) {
             yield* writeHomeFileWithSnapshot({
               botId: bot.botId,
@@ -796,6 +938,24 @@ const make = Effect.gen(function* () {
               onSeedSchedule: input.onSeedSchedule,
             }),
           );
+          if (input.conversation !== undefined) {
+            yield* seedConversation({
+              botId: bot.botId,
+              homeChatId: homeChat.chatId,
+              conversation: input.conversation,
+              // One SOUL.md write per request: the caller's override replaces the template's soul
+              // instead of racing it under the same client request id.
+              soulContent: trimOrNull(input.conversation.soulContent) ?? definition.soul ?? null,
+              clientRequestId: identity.clientRequestId,
+            });
+          } else if (definition.soul !== undefined) {
+            yield* writeHomeFileWithSnapshot({
+              botId: bot.botId,
+              path: BOT_SOUL_PATH,
+              content: definition.soul,
+              clientRequestId: requestClientRequestId("soul"),
+            });
+          }
           yield* completeCreationRequest(identity, bot.botId, homeChat.chatId);
           return { bot, homeChat, skills, automations } satisfies BotCreationResult;
         }),
@@ -998,7 +1158,9 @@ const make = Effect.gen(function* () {
 
   const getBotNow: BotService["Service"]["getBotNow"] = Effect.fn("BotService.getBotNow")(
     function* (botId, input = {}) {
-      const home = yield* openOrGetHomeChat(botId);
+      // A read must not create a Home chat. An existing open Home is only a source for its id.
+      const openHomes = yield* repository.listChats(botId, { kind: "home", status: "open" });
+      const homeChatId = input.homeChatId ?? openHomes[0]?.chatId;
       const items = yield* repository.listItems(botId);
       const waits = yield* repository.listActiveWaits({ botId });
 
@@ -1051,7 +1213,7 @@ const make = Effect.gen(function* () {
         items: [...itemNeeds, ...(input.items ?? [])],
         asks: [...waitAsks, ...(input.asks ?? [])],
         externalWaits: [...externalWaits, ...(input.externalWaits ?? [])],
-        homeChatId: input.homeChatId ?? home.chatId,
+        ...(homeChatId === undefined ? {} : { homeChatId }),
       });
     },
   );
