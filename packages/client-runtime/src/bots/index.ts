@@ -10,6 +10,7 @@ export * from "./botState.ts";
 export * from "./botRpcPool.ts";
 export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
+export * from "./botChangesSync.ts";
 export * from "./botGroups.ts";
 
 /**
@@ -20,6 +21,7 @@ export * from "./botGroups.ts";
 export const BOT_WORKSPACE_WS_METHODS = {
   workspaceGet: WS_METHODS.botWorkspaceGet,
   changesList: WS_METHODS.botChangesList,
+  summariesList: WS_METHODS.botSummariesList,
 } as const;
 
 /** Wire method names of `BotWsRpcGroup`, in the same `domain.action` shape as `WS_METHODS`. */
@@ -52,6 +54,7 @@ export const BOT_WS_METHODS = {
   nowGet: "bots.now.get",
   workspaceGet: "bots.workspace.get",
   changesList: "bots.changes.list",
+  summariesList: "bots.summaries.list",
   threadControlGet: "bots.threadControl.get",
   threadControlTakeOver: "bots.threadControl.takeOver",
   threadControlHandBack: "bots.threadControl.handBack",
@@ -71,6 +74,8 @@ export const BOT_WS_METHODS = {
   groupsList: "bots.groups.list",
   groupsCreate: "bots.groups.create",
   groupsThreadNew: "bots.groups.thread.new",
+  groupsThreadsList: "bots.groups.threads.list",
+  groupsMessagesList: "bots.groups.messages.list",
   groupsMessageSend: "bots.groups.message.send",
   groupsRunStop: "bots.groups.run.stop",
   switchStatus: "bots.switch.status",

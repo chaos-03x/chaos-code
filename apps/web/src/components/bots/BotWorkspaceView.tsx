@@ -5,18 +5,15 @@ import type {
   BotSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { mSource, msg, T, useGT } from "gt-react";
+import { useNavigate } from "@tanstack/react-router";
+import { T, useGT } from "gt-react";
 import {
   ArrowLeftIcon,
-  BotIcon,
   BrainIcon,
-  CheckIcon,
   CircleAlertIcon,
-  ClockIcon,
   CopyIcon,
   HistoryIcon,
   InboxIcon,
-  ListTodoIcon,
   MessagesSquareIcon,
   PauseIcon,
   PlayIcon,
@@ -31,7 +28,6 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useReducer, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { isElectron } from "~/env";
@@ -51,7 +47,6 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { ScrollArea } from "../ui/scroll-area";
@@ -61,11 +56,7 @@ import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
-import {
-  workerControlStateLabel,
-  workerRunStatusLabel,
-  workerRunStatusVariant,
-} from "./BotWorkerList";
+import { BotMachineSwitcher } from "./BotHomePanel";
 import { BotAvatar } from "./BotTopBar";
 import {
   type BotActionTraceView,
@@ -75,50 +66,17 @@ import {
   type BotGroupView,
   type BotMachineOption,
   type BotsControllerState,
-  type BotItemView,
-  type BotWaitDecision,
-  type BotWaitView,
+  type BotWorkspaceSection,
   botChatThreadRef,
   botItemSummaryStatusToServer,
   createMemoryEditorState,
   defaultAutomationTimeZone,
   makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
-  switchPreflightSatisfied,
-  useBotsController,
   useBotsStore,
 } from "./useBotsController";
 
-type WorkspaceTab = "home" | "items" | "memory" | "extended" | "groups" | "machine";
-
-const TABS: ReadonlyArray<{
-  readonly id: WorkspaceTab;
-  readonly icon: typeof BotIcon;
-}> = [
-  { id: "home", icon: BotIcon },
-  { id: "items", icon: InboxIcon },
-  { id: "memory", icon: BrainIcon },
-  { id: "extended", icon: WorkflowIcon },
-  { id: "groups", icon: UsersIcon },
-  { id: "machine", icon: ServerIcon },
-];
-
-function workspaceTabLabel(gt: ReturnType<typeof useGT>, tab: WorkspaceTab): string {
-  switch (tab) {
-    case "home":
-      return gt`Home`;
-    case "items":
-      return gt`Items & needs`;
-    case "memory":
-      return gt`Memory & SOUL`;
-    case "extended":
-      return gt`Automations & connectors`;
-    case "groups":
-      return gt`Groups`;
-    case "machine":
-      return gt`Machine & data`;
-  }
-}
+export { resolveReconfirmTargetMachineId } from "./BotHomePanel";
 
 function confirmAction(message: string): Promise<boolean> {
   return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
@@ -146,17 +104,6 @@ function statusBadge(bot: BotSummary) {
           <T>Archived</T>
         </Badge>
       );
-  }
-}
-
-function chatStatusLabel(gt: ReturnType<typeof useGT>, status: BotChatView["status"]): string {
-  switch (status) {
-    case "open":
-      return gt`Open`;
-    case "archived":
-      return gt`Archived`;
-    case "closed":
-      return gt`Closed`;
   }
 }
 
@@ -225,84 +172,150 @@ export function NativeChatThread({
   );
 }
 
-function UnavailableState({
-  message,
-  onRetry,
-  onBack,
-}: {
-  message: string;
-  onRetry: () => void;
-  onBack: () => void;
-}) {
+export function BotPreparingHome() {
   const gt = useGT();
+  const navigate = useNavigate();
+  const controller = useBotsStore((state) => state.controller);
+  const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
+  const [busy, setBusy] = useState(false);
+  const botId = preparingBotId ?? controller.selectedBotId;
+  const summary =
+    botId === null ? null : (controller.shell.bots.find((bot) => bot.id === botId) ?? null);
+  const homeChat = controller.selectedHomeChat;
+  const failed = homeChat?.locationState === "failed";
+
+  const retry = async () => {
+    if (busy || botId === null) return;
+    setBusy(true);
+    const result = await useBotsStore.getState().openBotHomeThread(botId);
+    setBusy(false);
+    if (result.kind === "ready") {
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(result.threadRef),
+      });
+    }
+  };
+
+  const leave = () => {
+    const store = useBotsStore.getState();
+    store.clearPreparingBot();
+    store.closeWorkspace();
+    void store.selectBot(null);
+  };
+
   return (
-    <SidebarInset className="h-svh min-h-0 overflow-hidden md:h-dvh">
-      <Empty className="flex-1">
-        <EmptyHeader className="max-w-md">
-          <EmptyTitle>
-            <T>Bots are unavailable</T>
-          </EmptyTitle>
-          <EmptyDescription>{message}</EmptyDescription>
-          <div className="mt-4 flex justify-center gap-2">
-            <Button size="sm" variant="ghost-muted" onClick={onBack}>
-              <ArrowLeftIcon />
-              {gt`Back to threads`}
-            </Button>
-            <Button size="sm" variant="outline" onClick={onRetry}>
-              <RefreshCwIcon />
-              {gt`Retry`}
-            </Button>
-          </div>
-        </EmptyHeader>
-      </Empty>
+    <SidebarInset data-testid="bot-preparing-home" role="main" className="h-svh min-h-0">
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+        <BotAvatar
+          bot={summary ?? { name: "Bot", status: "active" }}
+          className="size-10 rounded-xl text-base"
+        />
+        <h1 className="font-semibold text-base">
+          {summary !== null ? summary.name : gt`Preparing your Bot`}
+        </h1>
+        <p className="max-w-sm text-muted-foreground text-sm" data-testid="bot-preparing-status">
+          {failed
+            ? gt`The Bot's chat could not start. Try again to prepare it.`
+            : gt`Preparing the Bot's native chat…`}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy || botId === null}
+            data-testid="bot-chat-thread-retry"
+            onClick={() => void retry()}
+          >
+            {busy ? <Spinner size="xs" /> : <RefreshCwIcon />}
+            {gt`Retry`}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="bot-preparing-settings"
+            onClick={() => useBotsStore.getState().openWorkspace()}
+          >
+            {gt`Open settings`}
+          </Button>
+          <Button type="button" size="sm" variant="ghost-muted" onClick={leave}>
+            <ArrowLeftIcon />
+            {gt`Back to threads`}
+          </Button>
+        </div>
+      </div>
     </SidebarInset>
   );
 }
 
+const SETTINGS_SECTIONS: ReadonlyArray<BotWorkspaceSection> = [
+  "memory",
+  "automations",
+  "connectors",
+  "groups",
+  "backup",
+];
+
+function sectionLabel(gt: ReturnType<typeof useGT>, section: BotWorkspaceSection): string {
+  switch (section) {
+    case "memory":
+      return gt`SOUL & Memory`;
+    case "automations":
+      return gt`Automations`;
+    case "connectors":
+      return gt`Connectors`;
+    case "groups":
+      return gt`Groups`;
+    case "backup":
+      return gt`Backup & Import`;
+  }
+}
+
 export function BotWorkspaceView() {
   const gt = useGT();
-  const navigate = useNavigate();
   const controller = useBotsStore((state) => state.controller);
-  const bots = useBotsController();
-  const [tab, setTab] = useState<WorkspaceTab>("home");
-  const [tabBotId, setTabBotId] = useState(controller.selectedBotId);
+  const ui = useBotsStore((state) => state.ui);
+  const machines = useBotsStore((state) => state.machines);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [copyOpen, setCopyOpen] = useState(false);
   const [copyName, setCopyName] = useState("");
   const [copyIncludeMemory, setCopyIncludeMemory] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const [sideChatTitle, setSideChatTitle] = useState("");
 
-  if (tabBotId !== controller.selectedBotId) {
-    setTabBotId(controller.selectedBotId);
-    setTab("home");
-    setCopyOpen(false);
-    setCopyError(null);
+  if (ui.preparingBotId !== null && !ui.workspaceOpen) {
+    return <BotPreparingHome />;
   }
 
   const selectedBotId = controller.selectedBotId;
   const environmentId = controller.environmentId;
   const selectedBot = controller.selectedBot;
   const summary = controller.shell.bots.find((bot) => bot.id === selectedBotId) ?? null;
-  const areaProps = workspaceAreaProps("bot", 1, gt`Bot workspace`);
+  const areaProps = workspaceAreaProps("bot", 1, gt`Bot settings`);
 
   if (selectedBotId === null) return null;
-
   if (controller.disabled || controller.status === "unavailable") {
     return (
-      <div className="contents" data-testid="bot-workspace">
-        <UnavailableState
-          message={
-            controller.error ??
-            gt`Bots are disabled or unavailable on this environment. Native threads still work.`
-          }
-          onRetry={() => void bots.reload()}
-          onBack={() => void useBotsStore.getState().selectBot(null)}
-        />
-      </div>
+      <SidebarInset {...areaProps} data-testid="bot-workspace" role="main">
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+          <h2 className="font-medium text-sm">{gt`Bots unavailable`}</h2>
+          <p className="max-w-md text-muted-foreground text-xs">
+            {controller.error ??
+              gt`Bots are disabled or unavailable on this environment. Native threads still work.`}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void useBotsStore.getState().closeWorkspace()}
+          >
+            <ArrowLeftIcon />
+            {gt`Back`}
+          </Button>
+        </div>
+      </SidebarInset>
     );
   }
-
   if (selectedBot === null) {
     return (
       <SidebarInset {...areaProps} data-testid="bot-workspace" role="main">
@@ -314,9 +327,6 @@ export function BotWorkspaceView() {
     );
   }
 
-  const homeChat = controller.selectedHomeChat;
-  const needs = controller.shell.needs.filter((need) => need.botId === selectedBotId);
-  const items = controller.shell.items;
   const selectedBotSummary: BotSummary = summary ?? {
     id: selectedBot.botId,
     name: selectedBot.name,
@@ -326,6 +336,7 @@ export function BotWorkspaceView() {
     createdAt: selectedBot.createdAt,
     updatedAt: selectedBot.updatedAt,
   };
+  const activeSection = ui.workspaceSection;
 
   const runAction = async (key: string, action: () => Promise<void>) => {
     if (pendingAction !== null) return;
@@ -344,12 +355,13 @@ export function BotWorkspaceView() {
         botId: selectedBot.botId,
         status: nextStatus,
       });
-      if (!result.ok)
+      if (!result.ok) {
         toastManager.add({
           type: "error",
           title: gt`Could not update Bot status`,
           description: result.error.message,
         });
+      }
     });
 
   const removeBot = async () => {
@@ -365,7 +377,9 @@ export function BotWorkspaceView() {
           title: gt`Could not delete Bot`,
           description: result.error.message,
         });
+        return;
       }
+      useBotsStore.getState().closeWorkspace();
     });
   };
 
@@ -392,46 +406,6 @@ export function BotWorkspaceView() {
     }
   };
 
-  const resetHomeChat = async () => {
-    if (homeChat === null) return;
-    const confirmed = await confirmAction(
-      gt`Start a fresh home chat? The current home chat is archived and remains in history.`,
-    );
-    if (!confirmed) return;
-    await runAction("reset-chat", async () => {
-      const chat = await useBotsStore.getState().resetHomeChat(selectedBot.botId, homeChat.chatId);
-      if (chat !== null) openNativeThread(chat);
-    });
-  };
-
-  /**
-   * Chats live in native T3 threads, so opening one is a route change into the real composer
-   * instead of a second chat surface here. The Bot overlay closes with it.
-   */
-  const openNativeThread = (chat: BotChatView | null): boolean => {
-    const ref = botChatThreadRef(chat);
-    if (ref === null) return false;
-    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
-    void useBotsStore.getState().selectBot(null);
-    return true;
-  };
-
-  const openHomeChatThread = () =>
-    runAction("open-home-chat", async () => {
-      const chat = await useBotsStore.getState().openHomeChat(selectedBot.botId);
-      openNativeThread(chat);
-    });
-
-  const openSideChat = async () => {
-    const title = sideChatTitle.trim();
-    if (title.length === 0 || pendingAction !== null) return;
-    await runAction("open-side-chat", async () => {
-      const chat = await useBotsStore.getState().openSideChat(selectedBot.botId, title);
-      setSideChatTitle("");
-      openNativeThread(chat);
-    });
-  };
-
   return (
     <SidebarInset
       {...areaProps}
@@ -444,13 +418,16 @@ export function BotWorkspaceView() {
           type="button"
           size="sm"
           variant="ghost-muted"
-          aria-label={gt`Back to threads`}
+          aria-label={gt`Back to Bot`}
+          data-testid="bot-workspace-back"
           onClick={() => {
-            void useBotsStore.getState().selectBot(null);
+            const store = useBotsStore.getState();
+            store.closeWorkspace();
+            store.clearPreparingBot();
           }}
         >
           <ArrowLeftIcon />
-          {gt`Threads`}
+          {gt`Back`}
         </Button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <BotAvatar bot={selectedBotSummary} className="size-7 rounded-lg text-sm" />
@@ -458,25 +435,11 @@ export function BotWorkspaceView() {
             <div className="flex min-w-0 items-center gap-2">
               <h1 className="truncate font-semibold text-sm">{selectedBot.name}</h1>
               {statusBadge(selectedBotSummary)}
-              {selectedBotSummary.needsYou > 0 ? (
-                <Badge size="sm" variant="warning">
-                  {gt`${{ count: selectedBotSummary.needsYou }} need you`}
-                </Badge>
-              ) : null}
-              {selectedBotSummary.working > 0 ? (
-                <Badge size="sm" variant="secondary">
-                  {gt`${{ count: selectedBotSummary.working }} working`}
-                </Badge>
-              ) : null}
             </div>
             <span className="truncate text-muted-foreground text-xs">
-              {selectedBot.defaultMachine
-                ? gt`Default machine: ${{ machine: selectedBot.defaultMachine }}`
-                : gt`Default machine: server default`}
-              {" · "}
               {selectedBot.projectBindings.length > 0
-                ? gt`${{ count: selectedBot.projectBindings.length }} project bindings`
-                : gt`No project bindings`}
+                ? gt`${{ count: selectedBot.projectBindings.length }} projects`
+                : gt`No projects yet`}
             </span>
           </div>
         </div>
@@ -520,32 +483,40 @@ export function BotWorkspaceView() {
       </WorkspacePageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 px-(--workspace-gutter-start) pr-(--workspace-gutter-end) pb-4">
-        <div className="flex flex-wrap gap-1 border-border border-b pb-2">
-          {TABS.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setTab(item.id)}
-                className={cn(
-                  "flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm transition-colors",
-                  active
-                    ? "bg-foreground/[0.08] font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                )}
-              >
-                <Icon aria-hidden className="size-3.5" />
-                {workspaceTabLabel(gt, item.id)}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-border border-b pb-2">
+          <div className="flex flex-wrap gap-1">
+            {SETTINGS_SECTIONS.map((section) => {
+              const active = activeSection === section;
+              return (
+                <button
+                  key={section}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => useBotsStore.getState().setWorkspaceSection(section)}
+                  className={cn(
+                    "flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm transition-colors",
+                    active
+                      ? "bg-foreground/[0.08] font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  {sectionLabel(gt, section)}
+                </button>
+              );
+            })}
+          </div>
+          <div className="min-w-0">
+            <BotMachineSwitcher
+              controller={controller}
+              botId={selectedBot.botId}
+              machines={machines}
+              compact
+            />
+          </div>
         </div>
 
-        {controller.notice !== null && tab !== "machine" ? (
+        {controller.notice !== null ? (
           <Alert variant="info" size="compact" data-testid="bot-workspace-notice">
             <CircleAlertIcon />
             <AlertDescription>{controller.notice}</AlertDescription>
@@ -572,7 +543,7 @@ export function BotWorkspaceView() {
                 type="button"
                 size="micro"
                 variant="ghost-muted"
-                onClick={() => void bots.reload()}
+                onClick={() => void useBotsStore.getState().reload()}
               >
                 <RefreshCwIcon />
                 {gt`Retry`}
@@ -583,258 +554,7 @@ export function BotWorkspaceView() {
 
         <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
           <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-1 pb-8">
-            {tab === "home" ? (
-              <div className="grid gap-4 md:grid-cols-2">
-                <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <MessagesSquareIcon aria-hidden className="size-4 text-muted-foreground" />
-                      <h2 className="font-medium text-sm">{gt`Home chat`}</h2>
-                    </div>
-                    {homeChat ? (
-                      <Badge size="sm" variant="secondary">
-                        {chatStatusLabel(gt, homeChat.status)}
-                      </Badge>
-                    ) : null}
-                  </div>
-                  {homeChat ? (
-                    <div className="flex flex-col gap-1 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
-                      <span className="font-medium text-foreground">
-                        {homeChat.title?.trim() || gt`Home`}
-                      </span>
-                      <span className="truncate font-mono text-2xs text-muted-foreground">
-                        {homeChat.chatId}
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="text-muted-foreground text-sm">
-                      {controller.status === "loading"
-                        ? gt`Loading home chat…`
-                        : gt`No home chat loaded.`}
-                    </p>
-                  )}
-                  {homeChat ? (
-                    <NativeChatThread
-                      chat={homeChat}
-                      disabled={pendingAction !== null}
-                      onOpen={() => openNativeThread(homeChat)}
-                      onRetry={() => void openHomeChatThread()}
-                    />
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={pendingAction !== null}
-                      onClick={() => void openHomeChatThread()}
-                    >
-                      <MessagesSquareIcon />
-                      {gt`Open home chat`}
-                    </Button>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={pendingAction !== null || homeChat === null}
-                      onClick={() => void resetHomeChat()}
-                    >
-                      <RefreshCwIcon />
-                      {gt`Reset home chat`}
-                    </Button>
-                  </div>
-                  <p className="text-muted-foreground text-xs">
-                    {gt`The home chat lives in a native T3 thread. Resetting archives it and starts a new one; items and memory stay intact.`}
-                  </p>
-                </section>
-
-                <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <InboxIcon aria-hidden className="size-4 text-muted-foreground" />
-                      <h2 className="font-medium text-sm">{gt`Overview`}</h2>
-                    </div>
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost-muted"
-                      aria-label={gt`Refresh Bot`}
-                      disabled={controller.busy || pendingAction !== null}
-                      onClick={() =>
-                        void runAction("refresh", async () => {
-                          await useBotsStore.getState().refreshSelectedBot();
-                        })
-                      }
-                    >
-                      {controller.busy ? <Spinner size="xs" /> : <RefreshCwIcon />}
-                    </Button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="rounded-lg border border-border/70 bg-muted/20 px-3 py-2">
-                      <div className="text-muted-foreground text-xs">{gt`Needs you`}</div>
-                      <div className="font-semibold text-lg tabular-nums">
-                        {selectedBotSummary.needsYou}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-border/70 bg-muted/20 px-3 py-2">
-                      <div className="text-muted-foreground text-xs">{gt`Working`}</div>
-                      <div className="font-semibold text-lg tabular-nums">
-                        {selectedBotSummary.working}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex flex-col gap-1 text-xs">
-                    <span className="font-medium text-foreground">
-                      {gt`${{ count: items.length }} inbox items`}
-                    </span>
-                    {needs.length > 0 ? (
-                      <ul className="flex flex-col gap-1">
-                        {needs.slice(0, 4).map((need) => (
-                          <li
-                            key={need.id}
-                            className="flex min-w-0 items-center gap-1.5 text-muted-foreground"
-                          >
-                            <span className="size-1.5 shrink-0 rounded-full bg-warning" />
-                            <span className="truncate">{need.title}</span>
-                            {need.passive === true ? (
-                              <Badge size="sm" variant="secondary">
-                                {gt`Waiting`}
-                              </Badge>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <span className="text-muted-foreground">
-                        {gt`Nothing needs your attention right now.`}
-                      </span>
-                    )}
-                  </div>
-                </section>
-
-                <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 md:col-span-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <MessagesSquareIcon aria-hidden className="size-4 text-muted-foreground" />
-                      <h2 className="font-medium text-sm">{gt`Side chats`}</h2>
-                    </div>
-                    <span className="text-muted-foreground text-xs">
-                      {gt`${{ count: controller.sideChats.length }} side chats`}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex w-full max-w-sm min-w-0 flex-1">
-                      <Input
-                        value={sideChatTitle}
-                        disabled={pendingAction !== null}
-                        onChange={(event) => setSideChatTitle(event.currentTarget.value)}
-                        placeholder={gt`Side chat title`}
-                        aria-label={gt`New side chat title`}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void openSideChat();
-                          }
-                        }}
-                      />
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={pendingAction !== null || sideChatTitle.trim().length === 0}
-                      onClick={() => void openSideChat()}
-                    >
-                      <MessagesSquareIcon />
-                      {gt`Open side chat`}
-                    </Button>
-                  </div>
-                  {controller.sideChats.length === 0 ? (
-                    <p className="text-muted-foreground text-xs">
-                      {gt`No side chats for this Bot yet.`}
-                    </p>
-                  ) : (
-                    <ul className="flex flex-col gap-1.5">
-                      {controller.sideChats.map((chat) => (
-                        <li
-                          key={chat.chatId}
-                          className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/70 px-3 py-2 text-xs"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="min-w-0 flex-1 truncate font-medium">
-                              {chat.title?.trim() || gt`Side chat`}
-                            </span>
-                            <Badge
-                              size="sm"
-                              variant={chat.status === "open" ? "secondary" : "outline"}
-                            >
-                              {chatStatusLabel(gt, chat.status)}
-                            </Badge>
-                            {chat.status === "open" ? (
-                              <Button
-                                type="button"
-                                size="micro"
-                                variant="ghost-muted"
-                                disabled={pendingAction !== null}
-                                onClick={() =>
-                                  void runAction(`close-side-chat:${chat.chatId}`, async () => {
-                                    await useBotsStore
-                                      .getState()
-                                      .closeSideChat(selectedBot.botId, chat.chatId);
-                                  })
-                                }
-                              >
-                                {gt`Close`}
-                              </Button>
-                            ) : null}
-                          </div>
-                          <NativeChatThread
-                            chat={chat}
-                            disabled={pendingAction !== null}
-                            onOpen={() => openNativeThread(chat)}
-                            onRetry={() =>
-                              void runAction(`retry-side-chat:${chat.chatId}`, async () => {
-                                const ready = await useBotsStore
-                                  .getState()
-                                  .ensureChatReady(selectedBot.botId, chat.chatId);
-                                if (ready === null) {
-                                  toastManager.add({
-                                    type: "error",
-                                    title: gt`Could not start this side chat`,
-                                    description: gt`The server did not report a native thread for it.`,
-                                  });
-                                  return;
-                                }
-                                if (!openNativeThread(ready)) {
-                                  toastManager.add({
-                                    type: "info",
-                                    title: gt`Side chat is not ready yet`,
-                                    description: gt`The server did not bind a ready native thread yet.`,
-                                  });
-                                }
-                              })
-                            }
-                          />
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <p className="text-muted-foreground text-xs">
-                    {gt`Side chats are persisted for this Bot. Closing one hands its report to the home chat.`}
-                  </p>
-                </section>
-              </div>
-            ) : null}
-
-            {tab === "items" ? (
-              <ItemsPanel
-                controller={controller}
-                botId={selectedBot.botId}
-                homeChatId={homeChat?.chatId ?? null}
-              />
-            ) : null}
-
-            {tab === "memory" ? (
+            {activeSection === "memory" ? (
               <MemoryPanel
                 key={selectedBot.botId}
                 controller={controller}
@@ -842,48 +562,25 @@ export function BotWorkspaceView() {
                 environmentId={environmentId}
               />
             ) : null}
-
-            {tab === "extended" ? (
-              <div className="grid gap-4 md:grid-cols-2">
-                <AutomationsPanel controller={controller} botId={selectedBot.botId} />
-                <ConnectorsPanel controller={controller} botId={selectedBot.botId} />
-                <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4 md:col-span-2">
-                  <h2 className="font-medium text-sm">{gt`Bot profile`}</h2>
-                  <dl className="grid gap-2 text-xs sm:grid-cols-2">
-                    <div className="flex gap-2">
-                      <dt className="text-muted-foreground">{gt`Bot ID`}</dt>
-                      <dd className="truncate font-mono">{selectedBot.botId}</dd>
-                    </div>
-                    <div className="flex gap-2">
-                      <dt className="text-muted-foreground">{gt`Template`}</dt>
-                      <dd className="truncate">{selectedBot.templateId ?? gt`Blank`}</dd>
-                    </div>
-                    <div className="flex gap-2">
-                      <dt className="text-muted-foreground">{gt`Active epoch`}</dt>
-                      <dd className="tabular-nums">{selectedBot.activeEpoch}</dd>
-                    </div>
-                    <div className="flex gap-2">
-                      <dt className="text-muted-foreground">{gt`Created`}</dt>
-                      <dd>{new Date(selectedBot.createdAt).toLocaleString()}</dd>
-                    </div>
-                  </dl>
-                </section>
-              </div>
+            {activeSection === "automations" ? (
+              <AutomationsPanel controller={controller} botId={selectedBot.botId} />
             ) : null}
-
-            {tab === "groups" ? <GroupsPanel controller={controller} /> : null}
-
-            {tab === "machine" ? (
-              <div className="flex flex-col gap-4">
-                <MachinePanel
-                  controller={controller}
-                  botId={selectedBot.botId}
-                  machines={bots.machines}
-                />
-                <WorkersPanel controller={controller} botId={selectedBot.botId} />
-                <ActionsPanel controller={controller} botId={selectedBot.botId} />
-              </div>
+            {activeSection === "connectors" ? (
+              <ConnectorsPanel controller={controller} botId={selectedBot.botId} />
             ) : null}
+            {activeSection === "groups" ? <GroupsPanel controller={controller} /> : null}
+            {activeSection === "backup" ? (
+              <BackupImportPanel
+                controller={controller}
+                botId={selectedBot.botId}
+                onReload={async () => {
+                  await useBotsStore.getState().reload();
+                  const selected = useBotsStore.getState().controller.selectedBotId;
+                  if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
+                }}
+              />
+            ) : null}
+            <DiagnosticsDisclosure controller={controller} botId={selectedBot.botId} />
           </div>
         </ScrollArea>
       </div>
@@ -962,7 +659,34 @@ export function BotWorkspaceView() {
   );
 }
 
-const ITEM_STATUSES = ["planned", "working", "waiting", "needs_you", "done", "canceled"] as const;
+export function MachinePanel({
+  controller,
+  botId,
+  machines,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+}) {
+  const gt = useGT();
+  return (
+    <section
+      data-testid="bot-machine-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center gap-2">
+        <ServerIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`Run on`}</h2>
+      </div>
+      <BotMachineSwitcher controller={controller} botId={botId} machines={machines} />
+      {controller.notice !== null ? (
+        <Alert variant="info" size="compact" data-testid="bot-machine-notice">
+          <AlertDescription>{controller.notice}</AlertDescription>
+        </Alert>
+      ) : null}
+    </section>
+  );
+}
 
 function actionTraceChain(action: BotActionTraceView): string {
   return [
@@ -1017,84 +741,6 @@ function actionStatusVariant(
   }
 }
 
-export function WorkersPanel({
-  controller,
-  botId,
-}: {
-  readonly controller: BotsControllerState;
-  readonly botId: BotId;
-}) {
-  const gt = useGT();
-  const workers = controller.shell.workers.filter((worker) => worker.botId === botId);
-  return (
-    <section
-      data-testid="bot-workers-panel"
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-    >
-      <div className="flex items-center gap-2">
-        <ServerIcon aria-hidden className="size-4 text-muted-foreground" />
-        <h2 className="font-medium text-sm">{gt`Workers`}</h2>
-        <Badge size="sm" variant="secondary">
-          {workers.length}
-        </Badge>
-      </div>
-      <p className="text-muted-foreground text-xs">
-        {gt`Run status comes from the thread's native run; control state says who drives the thread. They are shown separately.`}
-      </p>
-      {workers.length === 0 ? (
-        <p className="text-muted-foreground text-sm">{gt`No workers recorded for this Bot yet.`}</p>
-      ) : (
-        <ul className="flex flex-col gap-1.5">
-          {workers.map((worker) => {
-            const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
-            const runStatus = run?.runStatus ?? "unknown";
-            const latestRunId = run?.latestRunId ?? null;
-            const title = worker.title?.trim() || gt`Thread ${{ id: worker.threadId.slice(0, 8) }}`;
-            return (
-              <li
-                key={`${worker.botId}:${worker.environmentId}:${worker.threadId}`}
-                data-testid={`bot-worker-${worker.threadId}`}
-                className="flex flex-col gap-1.5 rounded-lg border border-border/70 px-3 py-2 text-xs"
-              >
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
-                  <Badge
-                    size="sm"
-                    variant={workerRunStatusVariant(runStatus)}
-                    data-testid={`bot-worker-run-status-${worker.threadId}`}
-                  >
-                    {gt`Run: ${{ status: workerRunStatusLabel(gt, runStatus) }}`}
-                  </Badge>
-                  <Badge
-                    size="sm"
-                    variant="outline"
-                    data-testid={`bot-worker-control-state-${worker.threadId}`}
-                  >
-                    {gt`Control: ${{ state: workerControlStateLabel(gt, worker.controlState) }}`}
-                  </Badge>
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground text-2xs">
-                  <span className="truncate">
-                    {worker.environmentId} · {worker.threadId}
-                  </span>
-                  <span
-                    className="truncate font-mono"
-                    data-testid={`bot-worker-latest-run-${worker.threadId}`}
-                  >
-                    {latestRunId === null
-                      ? gt`Latest run: none`
-                      : gt`Latest run: ${{ runId: latestRunId }}`}
-                  </span>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
-  );
-}
-
 export function ActionsPanel({
   controller,
   botId,
@@ -1120,8 +766,8 @@ export function ActionsPanel({
       }
       setNotice(
         result.value.resolved
-          ? gt`The target confirmed this action settled.`
-          : gt`The target still cannot prove what happened to this action.`,
+          ? gt`The machine confirmed this action settled.`
+          : gt`The machine still cannot prove what happened to this action.`,
       );
     } finally {
       setBusy(null);
@@ -1129,20 +775,14 @@ export function ActionsPanel({
   };
 
   return (
-    <section
-      data-testid="bot-actions-panel"
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-    >
+    <section data-testid="bot-actions-panel" className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
         <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
-        <h2 className="font-medium text-sm">{gt`Actions & Recovery`}</h2>
+        <h3 className="font-medium text-xs">{gt`Actions & Recovery`}</h3>
         <Badge size="sm" variant="secondary">
           {controller.actions.length}
         </Badge>
       </div>
-      <p className="text-muted-foreground text-xs">
-        {gt`Operation → action → command → run. Frozen actions need a target receipt recheck.`}
-      </p>
       {error !== null ? (
         <Alert variant="error" size="compact">
           <AlertDescription>{error}</AlertDescription>
@@ -1165,7 +805,7 @@ export function ActionsPanel({
         </Alert>
       ) : null}
       {controller.actions.length === 0 ? (
-        <p className="text-muted-foreground text-sm">{gt`No Bot actions are recorded yet.`}</p>
+        <p className="text-muted-foreground text-xs">{gt`No actions recorded yet.`}</p>
       ) : (
         <ul className="flex flex-col gap-2">
           {controller.actions.map((action) => (
@@ -1224,6 +864,63 @@ export function ActionsPanel({
   );
 }
 
+function DiagnosticsDisclosure({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  const gt = useGT();
+  const selectedBot = controller.selectedBot;
+  return (
+    <details
+      data-testid="bot-diagnostics"
+      className="rounded-xl border border-border bg-card px-3 py-2 text-xs"
+    >
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted-foreground [&::-webkit-details-marker]:hidden">
+        <ServerIcon aria-hidden className="size-3.5" />
+        {gt`Diagnostics`}
+      </summary>
+      <div className="mt-3 flex flex-col gap-3">
+        <dl className="grid gap-1.5 text-2xs sm:grid-cols-2">
+          <div className="flex min-w-0 gap-1.5">
+            <dt className="text-muted-foreground">{gt`Bot ID`}</dt>
+            <dd className="truncate font-mono">{botId}</dd>
+          </div>
+          <div className="flex min-w-0 gap-1.5">
+            <dt className="text-muted-foreground">{gt`Template`}</dt>
+            <dd className="truncate">{selectedBot?.templateId ?? gt`Blank`}</dd>
+          </div>
+          <div className="flex min-w-0 gap-1.5">
+            <dt className="text-muted-foreground">{gt`Epoch`}</dt>
+            <dd className="tabular-nums">
+              {controller.coordinatorState?.activeEpoch ?? selectedBot?.activeEpoch ?? "-"}
+            </dd>
+          </div>
+          <div className="flex min-w-0 gap-1.5">
+            <dt className="text-muted-foreground">{gt`Created`}</dt>
+            <dd>{selectedBot === null ? "-" : new Date(selectedBot.createdAt).toLocaleString()}</dd>
+          </div>
+          <div className="flex min-w-0 gap-1.5 sm:col-span-2">
+            <dt className="text-muted-foreground">{gt`Backup manifest digest`}</dt>
+            <dd className="truncate font-mono">
+              {controller.backupManifest?.manifestDigest ?? "-"}
+            </dd>
+          </div>
+          {controller.backupVerification !== null ? (
+            <div className="flex min-w-0 gap-1.5 sm:col-span-2">
+              <dt className="text-muted-foreground">{gt`Verified backup path`}</dt>
+              <dd className="truncate font-mono">{controller.backupVerification.dbPath}</dd>
+            </div>
+          ) : null}
+        </dl>
+        <ActionsPanel controller={controller} botId={botId} />
+      </div>
+    </details>
+  );
+}
+
 function itemStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   switch (status) {
     case "planned":
@@ -1244,51 +941,6 @@ function itemStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   }
 }
 
-function itemStatusVariant(
-  status: string,
-): "default" | "secondary" | "warning" | "success" | "error" | "outline" {
-  switch (status) {
-    case "working":
-      return "secondary";
-    case "waiting":
-      return "outline";
-    case "needs_you":
-      return "warning";
-    case "done":
-      return "success";
-    case "canceled":
-    case "cancelled":
-      return "secondary";
-    default:
-      return "outline";
-  }
-}
-
-function InputFilter({
-  value,
-  onChange,
-  placeholder,
-  label,
-}: {
-  readonly value: string;
-  readonly onChange: (value: string) => void;
-  readonly placeholder: string;
-  readonly label: string;
-}) {
-  return (
-    <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-input bg-background px-2 text-muted-foreground focus-within:ring-1 focus-within:ring-ring/70 focus-within:ring-inset">
-      <ListTodoIcon aria-hidden className="size-3.5 shrink-0" />
-      <input
-        value={value}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        placeholder={placeholder}
-        aria-label={label}
-        className="h-7 min-w-0 flex-1 bg-transparent p-0 text-xs text-foreground outline-none placeholder:text-muted-foreground"
-      />
-    </div>
-  );
-}
-
 export function ItemsPanel({
   controller,
   botId,
@@ -1299,180 +951,43 @@ export function ItemsPanel({
   readonly homeChatId: string | null;
 }) {
   const gt = useGT();
-  const [itemQuery, setItemQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [newTitle, setNewTitle] = useState("");
   const [newDescription, setNewDescription] = useState("");
   const [newDoneMeans, setNewDoneMeans] = useState("");
-  const [commentItemId, setCommentItemId] = useState<string | null>(null);
-  const [commentBody, setCommentBody] = useState("");
-  const [waitReason, setWaitReason] = useState("");
-  const [waitKind, setWaitKind] = useState("decision");
-  const [resolvingWaitId, setResolvingWaitId] = useState<string | null>(null);
-  const [resolutionText, setResolutionText] = useState("");
-  const [answeringWaitId, setAnsweringWaitId] = useState<string | null>(null);
-  const [answerText, setAnswerText] = useState("");
-  const [answerNotice, setAnswerNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-
-  const queryWords = itemQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const items = controller.shell.items.filter((item) => {
-    if (statusFilter !== "all") {
-      const serverStatus =
-        controller.serverItemStatusById[item.id] ?? botItemSummaryStatusToServer(item.status);
-      if (serverStatus !== statusFilter) return false;
-    }
-    if (queryWords.length === 0) return true;
-    const haystack = [
-      item.title,
-      item.description ?? "",
-      item.doneMeans ?? "",
-      item.id,
-      item.closeNote ?? "",
-    ]
-      .join(" ")
-      .toLowerCase();
-    return queryWords.every((word) => haystack.includes(word));
-  });
-  const needs = controller.shell.needs.filter((need) => need.botId === botId);
-
-  const perform = async (key: string, action: () => Promise<void>) => {
-    if (busy !== null) return;
-    setBusy(key);
-    try {
-      await action();
-    } finally {
-      setBusy(null);
-    }
-  };
+  const items = controller.shell.items;
 
   const createItem = () => {
     const title = newTitle.trim();
     if (title.length === 0 || busy !== null) return;
-    void perform("create-item", async () => {
-      await useBotsStore.getState().createItem(botId, {
+    setBusy("create");
+    void useBotsStore
+      .getState()
+      .createItem(botId, {
         title,
         description: newDescription.trim().length > 0 ? newDescription.trim() : null,
         doneMeans: newDoneMeans.trim().length > 0 ? newDoneMeans.trim() : null,
         status: "planned",
         chatId: homeChatId,
+      })
+      .finally(() => {
+        setNewTitle("");
+        setNewDescription("");
+        setNewDoneMeans("");
+        setBusy(null);
       });
-      setNewTitle("");
-      setNewDescription("");
-      setNewDoneMeans("");
-    });
-  };
-
-  const addComment = (itemId: string) => {
-    const body = commentBody.trim();
-    if (body.length === 0 || busy !== null) return;
-    void perform(`comment:${itemId}`, async () => {
-      await useBotsStore.getState().addComment(itemId, body);
-      setCommentBody("");
-      setCommentItemId(null);
-    });
-  };
-
-  const createWait = () => {
-    const reason = waitReason.trim();
-    if (reason.length === 0 || busy !== null) return;
-    void perform("create-wait", async () => {
-      await useBotsStore.getState().upsertWait(botId, {
-        reason,
-        kind: waitKind,
-        itemId: null,
-        chatId: homeChatId,
-      });
-      setWaitReason("");
-    });
-  };
-
-  const answerWaitFor = (wait: BotWaitView, decision: BotWaitDecision) => {
-    if (busy !== null) return;
-    const expectedVersion = controller.waitVersions[wait.waitId];
-    void perform(`answer-wait:${wait.waitId}:${decision.kind}`, async () => {
-      setAnswerNotice(null);
-      const result = await useBotsStore
-        .getState()
-        .answerWait(botId, wait.waitId, decision, expectedVersion);
-      if (!result.ok) {
-        toastManager.add({
-          type: "error",
-          title: gt`Could not answer this wait`,
-          description: result.error.message,
-        });
-        return;
-      }
-      setAnsweringWaitId(null);
-      setAnswerText("");
-      if (result.value.outcome === "already_resolved") {
-        setAnswerNotice(gt`Already answered. The latest waits were refreshed.`);
-        return;
-      }
-      if (result.value.notice !== undefined && result.value.notice !== null) {
-        setAnswerNotice(result.value.notice);
-        return;
-      }
-      setAnswerNotice(
-        result.value.outcome === "replayed"
-          ? gt`Decision already recorded.`
-          : gt`Decision recorded.`,
-      );
-    });
   };
 
   return (
     <div className="flex flex-col gap-4" data-testid="bot-items-panel">
       <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ListTodoIcon aria-hidden className="size-4 text-muted-foreground" />
-            <h2 className="font-medium text-sm">{gt`Inbox items`}</h2>
-            <Badge size="sm" variant="secondary">
-              {controller.shell.items.length}
-            </Badge>
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <InputFilter
-              value={itemQuery}
-              onChange={setItemQuery}
-              placeholder={gt`Filter items`}
-              label={gt`Filter items`}
-            />
-            <div className="flex gap-1">
-              <button
-                type="button"
-                aria-pressed={statusFilter === "all"}
-                onClick={() => setStatusFilter("all")}
-                className={cn(
-                  "h-7 rounded-md border px-2 text-xs",
-                  statusFilter === "all"
-                    ? "border-foreground/20 bg-foreground/[0.08]"
-                    : "border-transparent text-muted-foreground hover:bg-accent",
-                )}
-              >
-                {gt`All`}
-              </button>
-              {ITEM_STATUSES.map((status) => (
-                <button
-                  key={status}
-                  type="button"
-                  aria-pressed={statusFilter === status}
-                  onClick={() => setStatusFilter(status)}
-                  className={cn(
-                    "h-7 rounded-md border px-2 text-xs",
-                    statusFilter === status
-                      ? "border-foreground/20 bg-foreground/[0.08]"
-                      : "border-transparent text-muted-foreground hover:bg-accent",
-                  )}
-                >
-                  {itemStatusLabel(gt, status)}
-                </button>
-              ))}
-            </div>
-          </div>
+        <div className="flex items-center gap-2">
+          <InboxIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Work items`}</h2>
+          <Badge size="sm" variant="secondary">
+            {controller.shell.items.length}
+          </Badge>
         </div>
-
         <div className="grid gap-2 rounded-lg border border-dashed border-border p-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1 sm:col-span-2">
             <Label htmlFor="bot-item-title">{gt`New item`}</Label>
@@ -1482,12 +997,6 @@ export function ItemsPanel({
               disabled={busy !== null}
               onChange={(event) => setNewTitle(event.currentTarget.value)}
               placeholder={gt`What should the Bot track?`}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  createItem();
-                }
-              }}
             />
           </div>
           <div className="flex flex-col gap-1">
@@ -1523,21 +1032,16 @@ export function ItemsPanel({
             </Button>
           </div>
         </div>
-
-        {controller.shell.items.length === 0 ? (
+        {items.length === 0 ? (
           <p className="text-muted-foreground text-sm">
-            {gt`No inbox items yet. Create one above or ask the Bot to track work.`}
+            {gt`No work items yet. Create one above or ask the Bot to track work.`}
           </p>
-        ) : items.length === 0 ? (
-          <p className="text-muted-foreground text-sm">{gt`No items match these filters.`}</p>
         ) : (
           <ul className="flex flex-col gap-2">
             {items.map((item) => {
               const serverStatus =
                 controller.serverItemStatusById[item.id] ??
                 botItemSummaryStatusToServer(item.status);
-              const comments = controller.comments.filter((comment) => comment.itemId === item.id);
-              const openComment = commentItemId === item.id;
               return (
                 <li
                   key={item.id}
@@ -1556,371 +1060,18 @@ export function ItemsPanel({
                             {item.description}
                           </span>
                         ) : null}
-                        {item.doneMeans ? (
-                          <span className="text-muted-foreground text-xs">
-                            <span className="font-medium text-foreground">{gt`Done means:`}</span>{" "}
-                            {item.doneMeans}
-                          </span>
-                        ) : null}
-                        {item.closeNote ? (
-                          <span className="text-muted-foreground text-xs">
-                            <span className="font-medium text-foreground">{gt`Close note:`}</span>{" "}
-                            {item.closeNote}
-                          </span>
-                        ) : null}
                       </div>
                     </div>
-                    <Badge size="sm" variant={itemStatusVariant(serverStatus)}>
+                    <Badge size="sm" variant="outline">
                       {itemStatusLabel(gt, serverStatus)}
                     </Badge>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {ITEM_STATUSES.map((status) => (
-                      <Button
-                        key={status}
-                        type="button"
-                        size="micro"
-                        variant={serverStatus === status ? "default" : "outline"}
-                        disabled={busy !== null || serverStatus === status}
-                        onClick={() =>
-                          void perform(`item-status:${item.id}:${status}`, async () => {
-                            await useBotsStore.getState().updateItem(item.id, {
-                              status: status as BotItemView["status"],
-                              expectedVersion: item.version,
-                            });
-                          })
-                        }
-                      >
-                        {itemStatusLabel(gt, status)}
-                      </Button>
-                    ))}
-                    <Button
-                      type="button"
-                      size="micro"
-                      variant="ghost-muted"
-                      onClick={() => {
-                        setCommentItemId(openComment ? null : item.id);
-                        setCommentBody("");
-                      }}
-                    >
-                      {gt`Comments`} ({comments.length})
-                    </Button>
-                  </div>
-                  {comments.length > 0 ? (
-                    <ul className="flex flex-col gap-1 rounded-md bg-muted/30 px-2 py-1.5">
-                      {comments.map((comment) => (
-                        <li key={comment.commentId} className="text-xs">
-                          <span className="font-medium">{comment.authorKind}</span>
-                          {": "}
-                          <span className="text-muted-foreground">{comment.body}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {openComment ? (
-                    <div className="flex items-end gap-2">
-                      <Textarea
-                        rows={2}
-                        value={commentBody}
-                        disabled={busy !== null}
-                        onChange={(event) => setCommentBody(event.currentTarget.value)}
-                        placeholder={gt`Add a comment for the Bot or worker`}
-                        aria-label={gt`Comment body`}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={busy !== null || commentBody.trim().length === 0}
-                        onClick={() => addComment(item.id)}
-                      >
-                        <SendIcon />
-                        {gt`Add`}
-                      </Button>
-                    </div>
-                  ) : null}
                 </li>
               );
             })}
           </ul>
         )}
-        <p className="text-muted-foreground text-2xs">
-          {gt`Comments load from persisted item history.`}
-        </p>
       </section>
-
-      <div className="grid gap-4 md:grid-cols-2">
-        <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center gap-2">
-            <CircleAlertIcon aria-hidden className="size-4 text-muted-foreground" />
-            <h2 className="font-medium text-sm">{gt`Needs you`}</h2>
-            <Badge size="sm" variant="warning">
-              {needs.filter((need) => need.passive !== true).length}
-            </Badge>
-          </div>
-          <p className="text-muted-foreground text-xs">
-            {gt`From bots.now.get. Passive external waits are shown separately and never count toward the badge.`}
-          </p>
-          {needs.length === 0 ? (
-            <p className="text-muted-foreground text-sm">{gt`No active needs for this Bot.`}</p>
-          ) : (
-            <ul className="flex flex-col gap-1.5">
-              {needs.map((need) => (
-                <li
-                  key={need.id}
-                  className="flex min-w-0 items-start gap-2 rounded-md border border-border/70 px-2.5 py-2 text-xs"
-                >
-                  <span className="mt-1 size-1.5 shrink-0 rounded-full bg-warning" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-medium">{need.title}</span>
-                    <span className="text-muted-foreground">{need.kind}</span>
-                  </span>
-                  {need.passive === true ? (
-                    <Badge size="sm" variant="secondary">
-                      {gt`Passive wait`}
-                    </Badge>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4">
-          <div className="flex items-center gap-2">
-            <ClockIcon aria-hidden className="size-4 text-muted-foreground" />
-            <h2 className="font-medium text-sm">{gt`Waits`}</h2>
-            <Badge size="sm" variant="secondary">
-              {controller.waits.length}
-            </Badge>
-          </div>
-          <p className="text-muted-foreground text-xs">
-            {gt`Active waits load from persisted Bot waits.`}
-          </p>
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="flex min-w-40 flex-1 flex-col gap-1">
-              <Label htmlFor="bot-wait-reason">{gt`New wait reason`}</Label>
-              <Input
-                id="bot-wait-reason"
-                value={waitReason}
-                disabled={busy !== null}
-                onChange={(event) => setWaitReason(event.currentTarget.value)}
-                placeholder={gt`What are we waiting for?`}
-              />
-            </div>
-            <div className="flex flex-col gap-1">
-              <Label htmlFor="bot-wait-kind">{gt`Kind`}</Label>
-              <Select
-                items={[
-                  { value: "decision", label: gt`Decision` },
-                  { value: "approval", label: gt`Approval` },
-                  { value: "waiting_chat", label: gt`Waiting chat` },
-                  { value: "owner_action", label: gt`Owner action` },
-                ]}
-                value={waitKind}
-                onValueChange={(value) => {
-                  if (typeof value === "string") setWaitKind(value);
-                }}
-              >
-                <SelectTrigger id="bot-wait-kind" size="sm" className="w-32">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectPopup>
-                  <SelectItem value="decision">{gt`Decision`}</SelectItem>
-                  <SelectItem value="approval">{gt`Approval`}</SelectItem>
-                  <SelectItem value="waiting_chat">{gt`Waiting chat`}</SelectItem>
-                  <SelectItem value="owner_action">{gt`Owner action`}</SelectItem>
-                </SelectPopup>
-              </Select>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              disabled={busy !== null || waitReason.trim().length === 0}
-              onClick={createWait}
-            >
-              {gt`Add wait`}
-            </Button>
-          </div>
-          {answerNotice !== null ? (
-            <Alert variant="info" size="compact" data-testid="bot-wait-answer-notice">
-              <AlertDescription>{answerNotice}</AlertDescription>
-              <AlertAction>
-                <Button
-                  type="button"
-                  size="icon-micro"
-                  variant="ghost-muted"
-                  aria-label={gt`Dismiss notice`}
-                  onClick={() => setAnswerNotice(null)}
-                >
-                  <XIcon />
-                </Button>
-              </AlertAction>
-            </Alert>
-          ) : null}
-          {controller.waits.length === 0 ? (
-            <p className="text-muted-foreground text-sm">{gt`No active waits for this Bot.`}</p>
-          ) : (
-            <ul className="flex flex-col gap-1.5">
-              {controller.waits.map((wait) => (
-                <li
-                  key={wait.waitId}
-                  data-testid={`bot-wait-${wait.waitId}`}
-                  className="flex flex-col gap-1.5 rounded-md border border-border/70 px-2.5 py-2 text-xs"
-                >
-                  <div className="flex min-w-0 items-start gap-2">
-                    <div className="min-w-0 flex-1">
-                      <span className="block font-medium">{wait.reason}</span>
-                      <span className="text-muted-foreground">
-                        {wait.kind}
-                        {wait.resolution ? ` · ${wait.resolution}` : ""}
-                      </span>
-                    </div>
-                    <Badge
-                      size="sm"
-                      variant={
-                        wait.status === "active"
-                          ? "warning"
-                          : wait.status === "resolved"
-                            ? "success"
-                            : "secondary"
-                      }
-                    >
-                      {wait.status}
-                    </Badge>
-                  </div>
-                  {wait.status === "active" ? (
-                    <div className="flex flex-col gap-2">
-                      <div className="flex flex-wrap gap-1.5">
-                        <Button
-                          type="button"
-                          size="micro"
-                          variant="outline"
-                          disabled={busy !== null}
-                          onClick={() => answerWaitFor(wait, { kind: "approve" })}
-                        >
-                          <CheckIcon />
-                          {gt`Approve`}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="micro"
-                          variant="outline"
-                          disabled={busy !== null}
-                          onClick={() => answerWaitFor(wait, { kind: "reject" })}
-                        >
-                          <XIcon />
-                          {gt`Reject`}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="micro"
-                          variant="ghost-muted"
-                          disabled={busy !== null}
-                          onClick={() => {
-                            setAnsweringWaitId(
-                              answeringWaitId === wait.waitId ? null : wait.waitId,
-                            );
-                            setAnswerText("");
-                          }}
-                        >
-                          {gt`Answer`}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="micro"
-                          variant="outline"
-                          disabled={busy !== null}
-                          onClick={() => {
-                            setResolvingWaitId(wait.waitId);
-                            setResolutionText("");
-                          }}
-                        >
-                          {gt`Resolve`}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="micro"
-                          variant="ghost-muted"
-                          disabled={busy !== null}
-                          onClick={() =>
-                            void perform(`cancel-wait:${wait.waitId}`, async () => {
-                              await useBotsStore
-                                .getState()
-                                .resolveWait(wait.waitId, undefined, "cancelled");
-                            })
-                          }
-                        >
-                          {gt`Cancel`}
-                        </Button>
-                      </div>
-                      {answeringWaitId === wait.waitId ? (
-                        <div className="flex items-end gap-2">
-                          <Input
-                            value={answerText}
-                            disabled={busy !== null}
-                            onChange={(event) => setAnswerText(event.currentTarget.value)}
-                            placeholder={gt`Answer the Bot`}
-                            aria-label={gt`Wait answer`}
-                            onKeyDown={(event) => {
-                              if (event.key !== "Enter") return;
-                              event.preventDefault();
-                              const text = answerText.trim();
-                              if (text.length > 0) answerWaitFor(wait, { kind: "answer", text });
-                            }}
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy !== null || answerText.trim().length === 0}
-                            onClick={() => {
-                              const text = answerText.trim();
-                              if (text.length > 0) answerWaitFor(wait, { kind: "answer", text });
-                            }}
-                          >
-                            <SendIcon />
-                            {gt`Send answer`}
-                          </Button>
-                        </div>
-                      ) : null}
-                      {resolvingWaitId === wait.waitId ? (
-                        <div className="flex items-end gap-2">
-                          <Input
-                            value={resolutionText}
-                            disabled={busy !== null}
-                            onChange={(event) => setResolutionText(event.currentTarget.value)}
-                            placeholder={gt`Resolution note`}
-                            aria-label={gt`Wait resolution`}
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy !== null}
-                            onClick={() =>
-                              void perform(`resolve-wait:${wait.waitId}`, async () => {
-                                await useBotsStore
-                                  .getState()
-                                  .resolveWait(
-                                    wait.waitId,
-                                    resolutionText.trim() || undefined,
-                                    "resolved",
-                                  );
-                                setResolvingWaitId(null);
-                                setResolutionText("");
-                              })
-                            }
-                          >
-                            {gt`Resolve`}
-                          </Button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      </div>
     </div>
   );
 }
@@ -2054,7 +1205,7 @@ export function MemoryPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BrainIcon aria-hidden className="size-4 text-muted-foreground" />
-            <h2 className="font-medium text-sm">{gt`Memory & SOUL`}</h2>
+            <h2 className="font-medium text-sm">{gt`SOUL & Memory`}</h2>
             {memory.baseRevision !== null ? (
               <Badge size="sm" variant="secondary">
                 {gt`Revision ${{ revision: memory.baseRevision }}`}
@@ -2082,23 +1233,17 @@ export function MemoryPanel({
           </div>
         </div>
         <p className="text-muted-foreground text-xs">
-          {gt`MEMORY.md stores durable facts and decisions. SOUL.md describes the Bot's role and working style. Writes use baseVersion and report conflicts instead of overwriting newer content.`}
+          {gt`MEMORY.md stores durable facts and decisions. SOUL.md describes the Bot's role and working style.`}
         </p>
 
         {memory.conflict !== null ? (
           <Alert variant="error" size="compact" data-testid="bot-memory-conflict">
             <CircleAlertIcon />
-            <AlertTitle>{gt`Version conflict`}</AlertTitle>
+            <AlertTitle>{gt`This file changed elsewhere`}</AlertTitle>
             <AlertDescription>
               <span>
-                {gt`The server has a newer revision; your draft was kept and not overwritten.`}
+                {gt`Your draft was kept and was not overwritten. Reload the latest version before saving.`}
               </span>
-              {memory.conflict.expectedVersion !== undefined ||
-              memory.conflict.actualVersion !== undefined ? (
-                <span className="font-mono text-2xs">
-                  {gt`baseVersion ${{ expected: memory.conflict.expectedVersion ?? "?" }} · server revision ${{ actual: memory.conflict.actualVersion ?? "?" }}`}
-                </span>
-              ) : null}
               <span className="text-2xs">{memory.conflict.message}</span>
             </AlertDescription>
             <AlertAction>
@@ -2151,7 +1296,7 @@ export function MemoryPanel({
                 ? gt`Load the file before saving.`
                 : memory.dirty
                   ? gt`Unsaved edits`
-                  : gt`Saved revision ${{ revision: memory.baseRevision }}`}
+                  : gt`Saved`}
           </span>
           <div className="flex gap-2">
             <Button
@@ -2207,9 +1352,7 @@ export function MemoryPanel({
         ) : null}
         {memory.revisions.length === 0 ? (
           <p className="text-muted-foreground text-sm">
-            {memory.loading
-              ? gt`Loading revisions…`
-              : gt`No memory revisions for ${memory.path} yet.`}
+            {memory.loading ? gt`Loading revisions…` : gt`No revisions for ${memory.path} yet.`}
           </p>
         ) : (
           <ul className="flex flex-col gap-1.5">
@@ -2219,7 +1362,7 @@ export function MemoryPanel({
                 className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
               >
                 <Badge size="sm" variant={revision.kind === "undo" ? "warning" : "secondary"}>
-                  {revision.kind === "undo" ? gt`Undo` : gt`Write`}
+                  {revision.kind === "undo" ? gt`Restored` : gt`Saved`}
                 </Badge>
                 <span className="font-medium tabular-nums">
                   {gt`Revision ${{ revision: revision.revision }}`}
@@ -2229,10 +1372,7 @@ export function MemoryPanel({
                     {gt`from #${{ from: revision.revertedFromRevision }}`}
                   </span>
                 ) : null}
-                <span className="min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground">
-                  {revision.digest.slice(0, 12)}
-                </span>
-                <span className="text-muted-foreground">
+                <span className="min-w-0 flex-1 text-muted-foreground text-2xs">
                   {new Date(revision.createdAt).toLocaleString()}
                 </span>
                 <Button
@@ -2243,15 +1383,12 @@ export function MemoryPanel({
                   onClick={() => void undoRevision(revision.revision)}
                 >
                   <Undo2Icon />
-                  {gt`Undo`}
+                  {gt`Restore`}
                 </Button>
               </li>
             ))}
           </ul>
         )}
-        <p className="text-muted-foreground text-2xs">
-          {gt`Undo creates a new revision that restores the selected version; history stays auditable.`}
-        </p>
       </section>
 
       {controller.disabled ? (
@@ -2284,6 +1421,36 @@ function automationStatusVariant(
   if (status === "active") return "success";
   if (status === "paused") return "warning";
   return "secondary";
+}
+
+function automationStatusLabel(
+  gt: ReturnType<typeof useGT>,
+  status: BotAutomationView["status"],
+): string {
+  switch (status) {
+    case "active":
+      return gt`Active`;
+    case "paused":
+      return gt`Paused`;
+    case "archived":
+      return gt`Archived`;
+  }
+}
+
+function automationRunStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
+  switch (status) {
+    case "pending":
+      return gt`Pending`;
+    case "dispatching":
+    case "dispatched":
+      return gt`Running`;
+    case "completed":
+      return gt`Completed`;
+    case "cancelled":
+      return gt`Canceled`;
+    default:
+      return status.startsWith("skipped") ? gt`Skipped` : gt`Needs attention`;
+  }
 }
 
 export function AutomationsPanel({
@@ -2442,7 +1609,7 @@ export function AutomationsPanel({
                     {automation.name}
                   </span>
                   <Badge size="sm" variant={automationStatusVariant(automation.status)}>
-                    {automation.status}
+                    {automationStatusLabel(gt, automation.status)}
                   </Badge>
                 </div>
                 <span className="truncate text-2xs text-muted-foreground">
@@ -2459,7 +1626,7 @@ export function AutomationsPanel({
                   </span>
                   {lastRun !== null ? (
                     <Badge size="sm" variant="outline">
-                      {lastRun.status}
+                      {automationRunStatusLabel(gt, lastRun.status)}
                     </Badge>
                   ) : null}
                 </div>
@@ -2516,7 +1683,7 @@ export function AutomationsPanel({
             value={schedule}
             disabled={busy !== null}
             onChange={(event) => setSchedule(event.currentTarget.value)}
-            placeholder={gt`Schedule (iCal RRULE)`}
+            placeholder={gt`Schedule`}
             aria-label={gt`Automation schedule`}
           />
           <Input
@@ -2598,6 +1765,35 @@ function connectorStatusVariant(
       return "secondary";
     case "error":
       return "error";
+  }
+}
+
+function connectorStatusLabel(
+  gt: ReturnType<typeof useGT>,
+  status: BotConnectorAccountView["status"],
+): string {
+  switch (status) {
+    case "paired":
+    case "configured":
+      return gt`Connected`;
+    case "disconnected":
+      return gt`Disconnected`;
+    case "revoked":
+      return gt`Removed`;
+    case "error":
+      return gt`Needs attention`;
+  }
+}
+
+function connectorPlatformLabel(
+  gt: ReturnType<typeof useGT>,
+  platform: BotConnectorPlatform,
+): string {
+  switch (platform) {
+    case "telegram":
+      return gt`Telegram`;
+    case "lark":
+      return gt`Lark`;
   }
 }
 
@@ -2717,11 +1913,11 @@ export function ConnectorsPanel({
                   {account.displayName || account.externalAccountId}
                 </span>
                 <span className="block truncate text-muted-foreground">
-                  {account.platform} · {account.accountId}
+                  {connectorPlatformLabel(gt, account.platform)}
                 </span>
               </div>
               <Badge size="sm" variant={connectorStatusVariant(account.status)}>
-                {account.status}
+                {connectorStatusLabel(gt, account.status)}
               </Badge>
               {account.status === "paired" || account.status === "configured" ? (
                 <Button
@@ -2803,14 +1999,42 @@ export function ConnectorsPanel({
   );
 }
 
+function groupReplyModeLabel(
+  gt: ReturnType<typeof useGT>,
+  group: BotGroupView,
+  bots: ReadonlyArray<BotSummary>,
+): string {
+  const replyMode = group.replyMode;
+  switch (replyMode.kind) {
+    case "mentions":
+      return gt`Mentions only`;
+    case "all":
+      return gt`Everyone`;
+    case "bot": {
+      const bot = bots.find((candidate) => candidate.id === replyMode.botId);
+      return bot ? gt`Only ${bot.name}` : gt`One Bot`;
+    }
+  }
+}
+
+function groupMessageSenderLabel(
+  gt: ReturnType<typeof useGT>,
+  message: BotsControllerState["groupMessages"][number],
+  bots: ReadonlyArray<BotSummary>,
+): string {
+  if (message.senderKind === "user") return gt`You`;
+  const bot = message.senderBotId
+    ? bots.find((candidate) => candidate.id === message.senderBotId)
+    : undefined;
+  return bot?.name ?? gt`Bot`;
+}
+
 export function GroupsPanel({ controller }: { readonly controller: BotsControllerState }) {
   const gt = useGT();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [memberBotIds, setMemberBotIds] = useState<ReadonlyArray<string>>([]);
-  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [threadTitle, setThreadTitle] = useState("");
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [messageText, setMessageText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2820,13 +2044,24 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
     void useBotsStore.getState().loadGroups();
   }, []);
 
-  const selectedGroup: BotGroupView | null =
+  const selectedGroupId = controller.selectedGroupId;
+  const selectedGroup =
     selectedGroupId === null
       ? null
       : (controller.groups.find((group) => group.id === selectedGroupId) ?? null);
+  const selectedThreadId = controller.selectedGroupThreadId;
   const groupThreads = controller.groupThreads.filter(
-    (thread) => thread.groupId === selectedGroupId,
+    (thread) => selectedGroupId !== null && thread.groupId === selectedGroupId,
   );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls newer messages for the selected group thread while it stays open
+  useEffect(() => {
+    if (selectedGroupId === null || selectedThreadId === null) return;
+    const timer = window.setInterval(() => {
+      void useBotsStore.getState().pollGroupMessages();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [selectedGroupId, selectedThreadId]);
 
   const toggleMember = (botId: BotId) => {
     setMemberBotIds((current) =>
@@ -2846,7 +2081,7 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
         memberBotIds,
         ...(description.trim().length === 0 ? {} : { description: description.trim() }),
       })
-      .then((result) => {
+      .then(async (result) => {
         if (!result.ok) {
           setError(result.error.message);
           return;
@@ -2854,7 +2089,7 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
         setName("");
         setDescription("");
         setMemberBotIds([]);
-        setSelectedGroupId(result.value.id);
+        await useBotsStore.getState().selectGroup(result.value.id);
       })
       .finally(() => setBusy(null));
   };
@@ -2869,13 +2104,13 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
         groupId: selectedGroup.id,
         ...(threadTitle.trim().length === 0 ? {} : { title: threadTitle.trim() }),
       })
-      .then((result) => {
+      .then(async (result) => {
         if (!result.ok) {
           setError(result.error.message);
           return;
         }
         setThreadTitle("");
-        setSelectedThreadId(result.value.id);
+        await useBotsStore.getState().selectGroupThread(selectedGroup.id, result.value.id);
       })
       .finally(() => setBusy(null));
   };
@@ -2913,6 +2148,16 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
       .then((result) => {
         if (!result.ok) setError(result.error.message);
       })
+      .finally(() => setBusy(null));
+  };
+
+  const messages = controller.groupMessages;
+  const loadOlder = () => {
+    if (busy !== null) return;
+    setBusy("older");
+    void useBotsStore
+      .getState()
+      .loadOlderGroupMessages()
       .finally(() => setBusy(null));
   };
 
@@ -3002,10 +2247,8 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
               <button
                 type="button"
                 aria-pressed={selectedGroupId === group.id}
-                onClick={() => {
-                  setSelectedGroupId(group.id);
-                  setSelectedThreadId(null);
-                }}
+                data-testid={`bot-group-${group.id}`}
+                onClick={() => void useBotsStore.getState().selectGroup(group.id)}
                 className={cn(
                   "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs",
                   selectedGroupId === group.id
@@ -3015,7 +2258,7 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
               >
                 <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
                 <Badge size="sm" variant="outline">
-                  {group.replyMode.kind}
+                  {groupReplyModeLabel(gt, group, controller.shell.bots)}
                 </Badge>
               </button>
             </li>
@@ -3053,7 +2296,9 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
                   type="button"
                   size="micro"
                   variant={selectedThreadId === thread.id ? "default" : "outline"}
-                  onClick={() => setSelectedThreadId(thread.id)}
+                  onClick={() =>
+                    void useBotsStore.getState().selectGroupThread(selectedGroup.id, thread.id)
+                  }
                 >
                   {thread.title}
                 </Button>
@@ -3062,9 +2307,67 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
           ) : (
             <p className="text-muted-foreground text-xs">{gt`No threads yet.`}</p>
           )}
+          {controller.groupThreadsNextCursor !== null &&
+          controller.groupThreadsGroupId === selectedGroup.id ? (
+            <div>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                disabled={busy !== null}
+                data-testid="bot-group-load-more-threads"
+                onClick={() => {
+                  const cursor = controller.groupThreadsNextCursor;
+                  if (cursor === null) return;
+                  void useBotsStore
+                    .getState()
+                    .loadGroupThreads(selectedGroup.id, { cursor, append: true });
+                }}
+              >
+                {gt`Load more threads`}
+              </Button>
+            </div>
+          ) : null}
 
           {selectedThreadId !== null ? (
             <div className="flex flex-col gap-2">
+              {controller.groupMessagesHasMore && messages.length > 0 ? (
+                <div>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="ghost-muted"
+                    disabled={busy !== null}
+                    data-testid="bot-group-load-older-messages"
+                    onClick={loadOlder}
+                  >
+                    {gt`Load older messages`}
+                  </Button>
+                </div>
+              ) : null}
+              <ul
+                data-testid="bot-group-messages"
+                className="flex flex-col gap-1.5 rounded-md border border-border/60 p-2"
+              >
+                {messages.length === 0 ? (
+                  <li className="text-muted-foreground text-xs">{gt`No messages yet.`}</li>
+                ) : (
+                  messages.map((message) => (
+                    <li
+                      key={message.id}
+                      data-testid={`bot-group-message-${message.id}`}
+                      className="flex flex-col gap-0.5 text-xs"
+                    >
+                      <span className="font-medium text-foreground">
+                        {groupMessageSenderLabel(gt, message, controller.shell.bots)}
+                      </span>
+                      <span className="whitespace-pre-wrap text-muted-foreground">
+                        {message.text}
+                      </span>
+                    </li>
+                  ))
+                )}
+              </ul>
               <Textarea
                 rows={2}
                 value={messageText}
@@ -3096,19 +2399,10 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
             </div>
           ) : null}
 
-          {controller.groupRoutes.slice(0, 6).map((route) => (
-            <p
-              key={route.message.id}
-              className="rounded-md border border-border/70 px-2 py-1.5 text-2xs"
-            >
-              <span className="font-medium">{route.message.senderKind}</span>: {route.message.text}
-            </p>
-          ))}
-
           {controller.groupRunStop !== null &&
           controller.groupRunStop.groupId === selectedGroup.id ? (
             <p className="text-muted-foreground text-2xs">
-              {gt`Cancelled turns: ${{ count: controller.groupRunStop.cancelledTurns }}`}
+              {gt`Stopped ${{ count: controller.groupRunStop.cancelledTurns }} active turns.`}
             </p>
           ) : null}
         </div>
@@ -3117,44 +2411,16 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   );
 }
 
-const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
-
-/** Reconfirmation always targets a real environment, never a recovery sentinel. */
-export const resolveReconfirmTargetMachineId = (input: {
-  readonly activeMachineId: string;
-  readonly localEnvironmentId: EnvironmentId | null;
-  readonly selectedTargetEnvironmentId: string;
-}): EnvironmentId | null => {
-  const active = input.activeMachineId.trim();
-  if (!RECONFIRM_SENTINEL_MACHINE_IDS.has(active)) {
-    return active.length === 0 ? null : (active as EnvironmentId);
-  }
-  const selected = input.selectedTargetEnvironmentId.trim();
-  if (selected.length > 0 && !RECONFIRM_SENTINEL_MACHINE_IDS.has(selected)) {
-    return selected as EnvironmentId;
-  }
-  if (input.localEnvironmentId !== null && String(input.localEnvironmentId).trim().length > 0) {
-    return input.localEnvironmentId;
-  }
-  return null;
-};
-
-export function MachinePanel({
+export function BackupImportPanel({
   controller,
   botId,
-  machines,
+  onReload,
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
-  readonly machines: ReadonlyArray<BotMachineOption>;
+  readonly onReload: () => Promise<void>;
 }) {
   const gt = useGT();
-  const [targetEnvironmentId, setTargetEnvironmentId] = useState(
-    machines.find((machine) => machine.environmentId !== controller.environmentId)?.environmentId ??
-      machines[0]?.environmentId ??
-      controller.environmentId ??
-      "",
-  );
   const [outputDir, setOutputDir] = useState("");
   const [backupDir, setBackupDir] = useState("");
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
@@ -3163,108 +2429,12 @@ export function MachinePanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected Bot coordinator state from the environment RPC
-  useEffect(() => {
-    void useBotsStore.getState().loadSwitchStatus(botId);
-  }, [botId]);
-
   const run = (key: string, action: () => Promise<void>) => {
     if (busy !== null) return;
     setBusy(key);
     setError(null);
     void action().finally(() => setBusy(null));
   };
-
-  const preflight = () => {
-    if (targetEnvironmentId.length === 0) return;
-    run("preflight", async () => {
-      const result = await useBotsStore.getState().runSwitchPreflight({
-        botId,
-        targetEnvironmentId: targetEnvironmentId as EnvironmentId,
-      });
-      if (!result.ok) setError(result.error.message);
-    });
-  };
-
-  const move = () => {
-    if (targetEnvironmentId.length === 0) return;
-    run("move", async () => {
-      const coordinatorState = useBotsStore.getState().controller.coordinatorState;
-      const result = await useBotsStore.getState().moveBot(botId, {
-        targetEnvironmentId: targetEnvironmentId as EnvironmentId,
-        expectedEpoch: coordinatorState?.activeEpoch ?? null,
-      });
-      if (!result.ok) setError(result.error.message);
-    });
-  };
-
-  const cancel = (switchId: string) => {
-    if (switchId.length === 0) return;
-    run("cancel", async () => {
-      const result = await useBotsStore.getState().cancelSwitch(botId, switchId);
-      if (!result.ok) setError(result.error.message);
-    });
-  };
-
-  const reconfirm = () => {
-    const coordinatorState = useBotsStore.getState().controller.coordinatorState;
-    if (coordinatorState === null || coordinatorState.status !== "recovering") return;
-    const reconfirmTarget = resolveReconfirmTargetMachineId({
-      activeMachineId: coordinatorState.activeMachineId,
-      localEnvironmentId: controller.environmentId,
-      selectedTargetEnvironmentId: targetEnvironmentId,
-    });
-    if (reconfirmTarget === null) {
-      setError(mSource(msg("Select the real machine to reconfirm this Bot.")));
-      return;
-    }
-    if (
-      RECONFIRM_SENTINEL_MACHINE_IDS.has(coordinatorState.activeMachineId) &&
-      !switchPreflightSatisfied(
-        useBotsStore.getState().controller.switchPreflight,
-        String(reconfirmTarget),
-        botId,
-      )
-    ) {
-      return;
-    }
-    run("reconfirm", async () => {
-      const result = await useBotsStore.getState().reconfirmCoordinator(botId, {
-        targetEnvironmentId: reconfirmTarget,
-        expectedEpoch: coordinatorState.activeEpoch,
-      });
-      if (!result.ok) setError(result.error.message);
-    });
-  };
-
-  const coordinatorState = controller.coordinatorState;
-  const reconfirmTargetMachineId =
-    coordinatorState === null
-      ? null
-      : resolveReconfirmTargetMachineId({
-          activeMachineId: coordinatorState.activeMachineId,
-          localEnvironmentId: controller.environmentId,
-          selectedTargetEnvironmentId: targetEnvironmentId,
-        });
-  const pendingSwitchId =
-    coordinatorState?.status === "paused_switching" ? coordinatorState.pendingSwitchId : null;
-  const canCancel = coordinatorState?.status === "paused_switching" && pendingSwitchId !== null;
-  const isRecovering = coordinatorState?.status === "recovering";
-  const canReconfirm =
-    coordinatorState !== null &&
-    coordinatorState.status === "recovering" &&
-    reconfirmTargetMachineId !== null &&
-    (!RECONFIRM_SENTINEL_MACHINE_IDS.has(coordinatorState.activeMachineId) ||
-      switchPreflightSatisfied(
-        controller.switchPreflight,
-        String(reconfirmTargetMachineId),
-        botId,
-      ));
-  const canMove =
-    coordinatorState?.status === "active" &&
-    targetEnvironmentId.length > 0 &&
-    targetEnvironmentId !== coordinatorState.activeMachineId &&
-    switchPreflightSatisfied(controller.switchPreflight, targetEnvironmentId, botId);
 
   const createBackup = () => {
     if (outputDir.trim().length === 0) return;
@@ -3288,7 +2458,11 @@ export function MachinePanel({
       const result = await useBotsStore
         .getState()
         .restoreBackup(backupDir.trim(), restoreConfirmed);
-      if (!result.ok) setError(result.error.message);
+      if (!result.ok) {
+        setError(result.error.message);
+        return;
+      }
+      await onReload();
     });
   };
 
@@ -3313,10 +2487,6 @@ export function MachinePanel({
     });
   };
 
-  const targetItems = machines.map((machine) => ({
-    value: machine.environmentId,
-    label: machine.label,
-  }));
   const importBotItems = controller.shell.bots.map((bot) => ({
     value: bot.id,
     label: bot.name,
@@ -3324,172 +2494,12 @@ export function MachinePanel({
   const selectedImportBotId = importBotId ?? botId;
 
   return (
-    <div className="flex flex-col gap-4" data-testid="bot-machine-panel">
+    <div className="flex flex-col gap-4" data-testid="bot-backup-panel">
       {error !== null ? (
         <Alert variant="error" size="compact">
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       ) : null}
-
-      {controller.notice !== null ? (
-        <Alert variant="info" size="compact" data-testid="bot-machine-notice">
-          <CircleAlertIcon />
-          <AlertDescription>{controller.notice}</AlertDescription>
-          <AlertAction>
-            <Button
-              type="button"
-              size="icon-micro"
-              variant="ghost-muted"
-              aria-label={gt`Dismiss notice`}
-              onClick={() => useBotsStore.getState().setNotice(null)}
-            >
-              <XIcon />
-            </Button>
-          </AlertAction>
-        </Alert>
-      ) : null}
-
-      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ServerIcon aria-hidden className="size-4 text-muted-foreground" />
-            <h2 className="font-medium text-sm">{gt`Machine switch`}</h2>
-          </div>
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost-muted"
-            aria-label={gt`Refresh coordinator state`}
-            disabled={busy !== null}
-            onClick={() => void useBotsStore.getState().loadSwitchStatus(botId)}
-          >
-            <RefreshCwIcon />
-          </Button>
-        </div>
-
-        {controller.coordinatorState === null ? (
-          <p className="text-muted-foreground text-xs">
-            {gt`No coordinator registered for this Bot.`}
-          </p>
-        ) : (
-          <dl className="grid gap-1 text-xs sm:grid-cols-2">
-            <div className="flex gap-2">
-              <dt className="text-muted-foreground">{gt`Active machine`}</dt>
-              <dd className="truncate font-mono">{controller.coordinatorState.activeMachineId}</dd>
-            </div>
-            <div className="flex gap-2">
-              <dt className="text-muted-foreground">{gt`Epoch`}</dt>
-              <dd className="tabular-nums">{controller.coordinatorState.activeEpoch}</dd>
-            </div>
-            <div className="flex gap-2">
-              <dt className="text-muted-foreground">{gt`Status`}</dt>
-              <dd>{controller.coordinatorState.status}</dd>
-            </div>
-            <div className="flex gap-2">
-              <dt className="text-muted-foreground">{gt`Pending switch`}</dt>
-              <dd className="truncate font-mono">
-                {controller.coordinatorState.pendingSwitchId ?? "-"}
-              </dd>
-            </div>
-          </dl>
-        )}
-
-        <div className="grid gap-2 sm:grid-cols-2">
-          {machines.length > 0 ? (
-            <Select
-              items={targetItems}
-              value={targetEnvironmentId}
-              onValueChange={(value) => {
-                if (typeof value === "string") setTargetEnvironmentId(value);
-              }}
-            >
-              <SelectTrigger size="sm" aria-label={gt`Target machine`}>
-                <SelectValue placeholder={gt`Target machine`} />
-              </SelectTrigger>
-              <SelectPopup>
-                {targetItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          ) : (
-            <Input
-              value={targetEnvironmentId}
-              disabled={busy !== null}
-              onChange={(event) => setTargetEnvironmentId(event.currentTarget.value)}
-              placeholder={gt`Target environment ID`}
-              aria-label={gt`Target environment ID`}
-            />
-          )}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy !== null || targetEnvironmentId.length === 0}
-            onClick={preflight}
-          >
-            {gt`Run preflight`}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            data-testid="bot-switch-move"
-            disabled={busy !== null || !canMove}
-            onClick={move}
-          >
-            {busy === "move" ? <Spinner size="xs" /> : null}
-            {gt`Move Bot`}
-          </Button>
-          {canCancel && pendingSwitchId !== null ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="bot-switch-cancel"
-              disabled={busy !== null}
-              onClick={() => cancel(pendingSwitchId)}
-            >
-              {busy === "cancel" ? <Spinner size="xs" /> : null}
-              {gt`Cancel switch`}
-            </Button>
-          ) : null}
-          {coordinatorState !== null && coordinatorState.status === "recovering" ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="bot-switch-reconfirm"
-              disabled={busy !== null || !canReconfirm}
-              onClick={reconfirm}
-            >
-              {busy === "reconfirm" ? <Spinner size="xs" /> : null}
-              {gt`Reconfirm coordinator`}
-            </Button>
-          ) : null}
-        </div>
-
-        {controller.switchPreflight !== null ? (
-          <p className="text-muted-foreground text-xs" data-testid="bot-switch-preflight">
-            {gt`Preflight ${{ status: controller.switchPreflight.ok ? "ok" : "failed" }} for ${{ target: controller.switchPreflight.targetMachineId }}`}
-          </p>
-        ) : null}
-
-        {!canMove && targetEnvironmentId.length > 0 ? (
-          <p className="text-muted-foreground text-2xs" data-testid="bot-switch-move-gate">
-            {gt`Run a passing preflight for this target before moving the Bot.`}
-          </p>
-        ) : null}
-
-        {isRecovering ? (
-          <p className="text-muted-foreground text-2xs" data-testid="bot-switch-recovering">
-            {gt`Delivery stays paused until the target machine reconfirms this Bot.`}
-          </p>
-        ) : null}
-      </section>
 
       <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
         <div className="flex items-center gap-2">
@@ -3534,35 +2544,26 @@ export function MachinePanel({
           </Button>
         </div>
         {controller.backupManifest !== null ? (
-          <p
-            className="truncate font-mono text-2xs text-muted-foreground"
-            data-testid="bot-backup-manifest"
-          >
-            {controller.backupManifest.format} · {controller.backupManifest.manifestDigest} ·{" "}
-            {controller.backupManifest.db.bytes} bytes
+          <p className="text-muted-foreground text-xs" data-testid="bot-backup-manifest">
+            {gt`Backup created.`}
           </p>
         ) : null}
         {controller.backupVerification !== null ? (
-          <p
-            className="truncate font-mono text-2xs text-muted-foreground"
-            data-testid="bot-backup-verification"
-          >
-            {gt`Verified`}: {controller.backupVerification.dbPath}
+          <p className="text-muted-foreground text-xs" data-testid="bot-backup-verification">
+            {gt`Backup verified.`}
           </p>
         ) : null}
         <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3">
-          <h3 className="font-medium text-xs">{gt`Restore backup (maintenance mode)`}</h3>
+          <h3 className="font-medium text-xs">{gt`Restore backup`}</h3>
           <p className="text-muted-foreground text-2xs" data-testid="bot-backup-restore-notice">
-            {gt`Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything can send again.`}
+            {gt`Pauses background work, saves a rollback copy, and holds restored outbound actions for review before anything can send again.`}
           </p>
           <label className="flex cursor-pointer items-start gap-2 text-xs">
             <Checkbox
               checked={restoreConfirmed}
               onCheckedChange={(checked) => setRestoreConfirmed(checked)}
             />
-            <span>
-              {gt`I understand this replaces live bot data with the verified backup directory.`}
-            </span>
+            <span>{gt`I understand this replaces live Bot data with the verified backup.`}</span>
           </label>
           <div>
             <Button
@@ -3577,11 +2578,8 @@ export function MachinePanel({
             </Button>
           </div>
           {controller.backupRestoreResult !== null ? (
-            <p
-              className="truncate font-mono text-2xs text-muted-foreground"
-              data-testid="bot-backup-restore-result"
-            >
-              {gt`Restored ${{ backup: controller.backupRestoreResult.backupId }} · ${{ frozen: controller.backupRestoreResult.frozenOutboxCount }} frozen outbound actions · rollback at ${{ rollback: controller.backupRestoreResult.rollbackBackupDir }}`}
+            <p className="text-muted-foreground text-xs" data-testid="bot-backup-restore-result">
+              {gt`Backup restored.`}
             </p>
           ) : null}
         </div>
@@ -3616,9 +2614,6 @@ export function MachinePanel({
             <span className="font-medium">
               {gt`${{ count: controller.importPlan.items.length }} items · ${{ excluded: controller.importPlan.excluded.length }} excluded`}
             </span>
-            <span className="truncate font-mono text-2xs text-muted-foreground">
-              {controller.importPlan.sourceDir}
-            </span>
             <ul className="flex flex-col gap-1">
               {controller.importPlan.items.slice(0, 12).map((item) => (
                 <li key={item.id} className="truncate text-muted-foreground">
@@ -3628,7 +2623,7 @@ export function MachinePanel({
             </ul>
             {controller.importPlan.excluded.slice(0, 6).map((item) => (
               <span key={item.path} className="truncate text-muted-foreground">
-                {gt`Excluded`}: {item.path} ({item.category})
+                {gt`Excluded`}: {item.path}
               </span>
             ))}
           </div>

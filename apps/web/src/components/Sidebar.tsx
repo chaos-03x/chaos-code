@@ -271,11 +271,16 @@ import {
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
-import { BotCreateDialog, type BotCreateSubmitInput } from "./bots/BotCreateDialog";
+import {
+  BotCreateDialog,
+  type BotCreateModelOption,
+  type BotCreateProjectOption,
+  type BotCreateSubmitInput,
+} from "./bots/BotCreateDialog";
 import { BotTopBar } from "./bots/BotTopBar";
 import { BotWorkerList } from "./bots/BotWorkerList";
 import { HandToBotDialog } from "./bots/HandToBotDialog";
-import { botChatThreadRef, useBotsController, useBotsStore } from "./bots/useBotsController";
+import { useBotsController, useBotsStore } from "./bots/useBotsController";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
@@ -1123,6 +1128,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const bots = useBotsController();
+  const botProviderEntries =
+    bots.environmentId === null ? undefined : providerEntriesByEnvironment.get(bots.environmentId);
+  const botModelOptions: ReadonlyArray<BotCreateModelOption> = [
+    ...(botProviderEntries?.values() ?? []),
+  ]
+    .filter((entry) => entry.enabled)
+    .flatMap((entry) =>
+      entry.models
+        .filter((model) => model.supportsTextGeneration !== false)
+        .map((model) => ({
+          value: `${entry.instanceId}::${model.slug}`,
+          label: `${entry.displayName} · ${model.name}`,
+          selection: { instanceId: entry.instanceId, model: model.slug },
+        })),
+    );
+  const botCreateProjects: ReadonlyArray<BotCreateProjectOption> = projects
+    .filter((project) => !project.isScratch && project.environmentId === bots.environmentId)
+    .map((project) => ({ projectId: project.id, name: project.title }));
   const [botCreateSubmitting, setBotCreateSubmitting] = useState(false);
   const [botCreateError, setBotCreateError] = useState<string | null>(null);
   const [handoffSubmitting, setHandoffSubmitting] = useState(false);
@@ -1678,7 +1701,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   })();
 
   const navigateToThread = (threadRef: ScopedThreadRef, state?: HistoryState) => {
-    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+    const store = useBotsStore.getState();
+    const binding = store.controller.threadBindings[scopedThreadKey(threadRef)];
+    if (store.ui.workspaceOpen) store.closeWorkspace();
+    if (store.ui.preparingBotId !== null) store.clearPreparingBot();
+    if (binding === undefined) {
+      if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+    } else if (store.controller.selectedBotId !== binding.botId) {
+      void store.selectBot(binding.botId);
+    }
     if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
       clearSelection();
     }
@@ -3772,7 +3803,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         activeThreadLabel={activeBotThreadTitle}
         onSelectEnvironment={bots.setEnvironment}
         onSelectBot={(botId) => {
-          void bots.selectBot(bots.selectedBotId === botId ? null : botId);
+          void (async () => {
+            const opened = await useBotsStore.getState().openBotHomeThread(botId);
+            if (opened.kind === "ready") {
+              navigateToThread(opened.threadRef);
+            } else if (opened.kind === "error") {
+              useBotsStore.getState().setNotice(opened.message);
+            }
+          })();
         }}
         onCreateBot={bots.openCreateDialog}
         onHandToBot={
@@ -4647,6 +4685,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         open={bots.ui.createDialogOpen}
         templates={bots.controller.templates}
         machines={bots.machines}
+        projects={botCreateProjects}
+        modelOptions={botModelOptions}
         submitting={botCreateSubmitting}
         disabled={
           bots.environmentId === null ||
@@ -4670,11 +4710,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               setBotCreateError(result.error.message);
               return { ok: false, error: result.error.message };
             }
-            // A created Bot's home chat is already bound to a native thread; land in it directly.
-            const homeThread = botChatThreadRef(
-              useBotsStore.getState().controller.selectedHomeChat,
-            );
-            if (homeThread !== null) navigateToThread(homeThread);
+            // A created Bot's home chat is already bound, or gets prepared before navigating.
+            const opened = await useBotsStore.getState().openBotHomeThread(result.value.bot.botId);
+            if (opened.kind === "ready") navigateToThread(opened.threadRef);
+            else if (opened.kind === "error") {
+              setBotCreateError(opened.message);
+              return { ok: false, error: opened.message };
+            }
             return { ok: true };
           } finally {
             setBotCreateSubmitting(false);

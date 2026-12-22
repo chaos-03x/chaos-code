@@ -7,11 +7,14 @@ import {
   botQueryKeys,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
+  createBotChangesSync,
   createBotEnvironmentController,
   createBotIdempotencyRegistry,
   createBotRpcClientPool,
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
+  type BotChangesSync,
+  type BotChangesSyncPollResult,
   type BotRequestToken,
   type BotRpcConnectionResolution,
   type BotRpcPooledClient,
@@ -25,6 +28,7 @@ import {
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import {
+  type BotChangesListInput,
   type BotChatKind,
   type BotChatStatus,
   type BotConnectorPlatform,
@@ -43,6 +47,7 @@ import {
   type BotWorkspaceGetInput,
   type EnvironmentId,
   type EnvironmentMachineKind,
+  type ModelSelection,
   type ProjectId,
   type ScopedThreadRef,
   type ThreadId,
@@ -67,6 +72,7 @@ import { create } from "zustand";
 import { provideAtomRuntime } from "@t3tools/client-runtime/state/runtime";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
+import { resolveStorage } from "../../lib/storage";
 import {
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
@@ -140,6 +146,49 @@ export function botChatThreadRef(chat: BotChatView | null): ScopedThreadRef | nu
   const threadId = chat.threadId ?? null;
   if (environmentId === null || threadId === null) return null;
   return { environmentId, threadId };
+}
+
+export interface BotThreadBinding {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly botId: BotId;
+  readonly chatId: string;
+  readonly chatKind: BotChatView["kind"];
+  readonly title: string | null;
+}
+
+export function botThreadBindingKey(ref: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}): string {
+  return `${ref.environmentId}:${ref.threadId}`;
+}
+
+export function botThreadBindingsFromChats(
+  chats: ReadonlyArray<BotChatView>,
+): Record<string, BotThreadBinding> {
+  const bindings: Record<string, BotThreadBinding> = {};
+  for (const chat of chats) {
+    const ref = botChatThreadRef(chat);
+    if (ref === null) continue;
+    bindings[botThreadBindingKey(ref)] = {
+      environmentId: ref.environmentId,
+      threadId: ref.threadId,
+      botId: chat.botId,
+      chatId: chat.chatId,
+      chatKind: chat.kind,
+      title: chat.title,
+    };
+  }
+  return bindings;
+}
+
+export function findBotThreadBinding(
+  bindings: Readonly<Record<string, BotThreadBinding>>,
+  ref: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null,
+): BotThreadBinding | null {
+  if (ref === null) return null;
+  return bindings[botThreadBindingKey(ref)] ?? null;
 }
 
 export interface BotMemoryFileView {
@@ -286,8 +335,14 @@ export type BotConnectorAccountView = BotRpcSuccess<
 >["accounts"][number];
 export type BotGroupView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsList>["groups"][number];
 export type BotGroupThreadView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadNew>["thread"];
+export type BotGroupThreadsListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadsList>;
+export type BotGroupMessagesListResultView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.groupsMessagesList
+>;
+export type BotGroupMessageView = BotGroupMessagesListResultView["messages"][number];
 export type BotGroupRouteView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsMessageSend>;
 export type BotGroupRunStopView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsRunStop>;
+export type BotSummariesListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.summariesList>;
 export type BotCoordinatorStateView = NonNullable<
   BotRpcSuccess<typeof BOT_WS_METHODS.switchStatus>
 >;
@@ -385,6 +440,7 @@ export interface BotRpcInvoker {
     readonly timeZone?: string;
     readonly goal?: string;
     readonly soulContent?: string;
+    readonly modelSelection?: ModelSelection | null;
     readonly clientRequestId?: string;
   }) => Promise<BotRpcResult<BotCreateResultView>>;
   readonly update: (input: {
@@ -525,6 +581,14 @@ export interface BotRpcInvoker {
   readonly workspaceGet: (input: {
     readonly botId: BotId;
   }) => Promise<BotRpcResult<BotWorkspaceSnapshotView>>;
+  /** Batched homepage summaries for every Bot; replaces `list` + per-bot `nowGet`. */
+  readonly summariesList?: (input?: {
+    readonly botIds?: ReadonlyArray<BotId>;
+  }) => Promise<BotRpcResult<BotSummariesListResultView>>;
+  /** Incremental `bot_changes` cursor read. */
+  readonly changesList: (
+    input: BotChangesListInput,
+  ) => Promise<BotRpcResult<BotRpcSuccess<typeof BOT_WS_METHODS.changesList>>>;
   readonly threadControlGet: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -553,7 +617,8 @@ export interface BotRpcInvoker {
   }) => Promise<BotRpcResult<{ readonly waits: ReadonlyArray<BotWaitView> }>>;
   readonly workersList: (input?: {
     readonly botId?: BotId;
-    readonly status?: string;
+    readonly status?: BotWorkerRunStatus;
+    readonly controlState?: BotWorkerControlState;
     readonly targetEnvironmentId?: EnvironmentId;
   }) => Promise<BotRpcResult<{ readonly workers: ReadonlyArray<BotWorkerView> }>>;
   readonly handoffThread: (
@@ -596,6 +661,18 @@ export interface BotRpcInvoker {
     readonly groupId: string;
     readonly title?: string;
   }) => Promise<BotRpcResult<{ readonly thread: BotGroupThreadView }>>;
+  readonly groupsThreadsList: (input: {
+    readonly groupId: string;
+    readonly cursor?: string;
+    readonly limit?: number;
+  }) => Promise<BotRpcResult<BotGroupThreadsListResultView>>;
+  readonly groupsMessagesList: (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly beforeSequence?: number;
+    readonly afterSequence?: number;
+    readonly limit?: number;
+  }) => Promise<BotRpcResult<BotGroupMessagesListResultView>>;
   readonly groupsMessageSend: (
     input: BotGroupsMessageSendRpcInput,
   ) => Promise<BotRpcResult<BotGroupRouteView>>;
@@ -1063,7 +1140,16 @@ export interface BotsControllerState {
   readonly connectors: ReadonlyArray<BotConnectorAccountView>;
   readonly groups: ReadonlyArray<BotGroupView>;
   readonly groupThreads: ReadonlyArray<BotGroupThreadView>;
+  readonly groupThreadsGroupId: string | null;
+  readonly groupThreadsNextCursor: string | null;
   readonly groupRoutes: ReadonlyArray<BotGroupRouteView>;
+  readonly groupMessages: ReadonlyArray<BotGroupMessageView>;
+  readonly groupMessagesScope: { readonly groupId: string; readonly threadId: string } | null;
+  readonly groupMessagesHasMore: boolean;
+  readonly groupMessagesLatestSequence: number;
+  readonly selectedGroupId: string | null;
+  readonly selectedGroupThreadId: string | null;
+  readonly threadBindings: Readonly<Record<string, BotThreadBinding>>;
   readonly groupRunStop: BotGroupRunStopView | null;
   readonly coordinatorState: BotCoordinatorStateView | null;
   readonly switchPreflight: BotPreflightReportView | null;
@@ -1112,7 +1198,16 @@ export function createInitialBotsControllerState(): BotsControllerState {
     connectors: [],
     groups: [],
     groupThreads: [],
+    groupThreadsGroupId: null,
+    groupThreadsNextCursor: null,
     groupRoutes: [],
+    groupMessages: [],
+    groupMessagesScope: null,
+    groupMessagesHasMore: false,
+    groupMessagesLatestSequence: 0,
+    selectedGroupId: null,
+    selectedGroupThreadId: null,
+    threadBindings: {},
     groupRunStop: null,
     coordinatorState: null,
     switchPreflight: null,
@@ -1143,6 +1238,16 @@ export type BotsControllerAction =
       readonly botRecords: ReadonlyArray<BotRecord>;
       readonly templates: ReadonlyArray<BotTemplateSummary>;
       readonly nowByBotId: Readonly<Record<string, BotNowView>>;
+    }
+  | {
+      /** Refreshes summaries without clearing the selected Bot's workspace state. */
+      readonly type: "summaries-loaded";
+      readonly environmentId: EnvironmentId;
+      readonly summaries: ReadonlyArray<{ readonly bot: BotRecord; readonly now: BotNowView }>;
+    }
+  | {
+      readonly type: "thread-bindings-merged";
+      readonly bindings: Readonly<Record<string, BotThreadBinding>>;
     }
   | {
       readonly type: "load-failed";
@@ -1246,6 +1351,34 @@ export type BotsControllerAction =
     }
   | { readonly type: "groups-loaded"; readonly groups: ReadonlyArray<BotGroupView> }
   | { readonly type: "group-upserted"; readonly group: BotGroupView }
+  | { readonly type: "group-selected"; readonly groupId: string | null }
+  | {
+      readonly type: "group-threads-loaded";
+      readonly groupId: string;
+      readonly threads: ReadonlyArray<BotGroupThreadView>;
+      readonly nextCursor: string | null;
+      readonly append: boolean;
+    }
+  | {
+      readonly type: "group-thread-selected";
+      readonly groupId: string;
+      readonly threadId: string | null;
+    }
+  | {
+      readonly type: "group-messages-loaded";
+      readonly groupId: string;
+      readonly threadId: string;
+      readonly messages: ReadonlyArray<BotGroupMessageView>;
+      readonly hasMore: boolean;
+      readonly latestSequence: number;
+      readonly mode: "replace" | "older" | "newer";
+    }
+  | {
+      readonly type: "group-message-appended";
+      readonly groupId: string;
+      readonly threadId: string;
+      readonly message: BotGroupMessageView;
+    }
   | { readonly type: "group-thread-upserted"; readonly thread: BotGroupThreadView }
   | { readonly type: "group-route-recorded"; readonly route: BotGroupRouteView }
   | { readonly type: "group-run-stop-recorded"; readonly stop: BotGroupRunStopView }
@@ -1335,11 +1468,21 @@ export function reduceBotsControllerState(
         action.botRecords.some((record) => record.botId === state.selectedBotId)
           ? state.selectedBotId
           : null;
+      const knownBotIds = new Set(action.botRecords.map((record) => record.botId));
+      const threadBindings =
+        Object.keys(state.threadBindings).length === 0
+          ? state.threadBindings
+          : Object.fromEntries(
+              Object.entries(state.threadBindings).filter(([, binding]) =>
+                knownBotIds.has(binding.botId),
+              ),
+            );
       return {
         ...state,
         botRecords: action.botRecords,
         templates: action.templates,
         shell,
+        threadBindings,
         selectedBotId,
         selectedBot:
           selectedBotId === null
@@ -1402,6 +1545,10 @@ export function reduceBotsControllerState(
         type: "bot.upsert",
         bot: summary,
       });
+      const threadBindings = {
+        ...state.threadBindings,
+        ...botThreadBindingsFromChats([action.homeChat]),
+      };
       return {
         ...state,
         botRecords: upsertRecord(state.botRecords, action.bot),
@@ -1409,6 +1556,7 @@ export function reduceBotsControllerState(
         selectedBotId: action.bot.botId,
         selectedBot: action.bot,
         selectedHomeChat: action.homeChat,
+        threadBindings,
         sideChats: [],
         waits: [],
         comments: [],
@@ -1444,10 +1592,16 @@ export function reduceBotsControllerState(
         botId: action.botId,
       });
       const selected = state.selectedBotId === action.botId;
+      const threadBindings = Object.fromEntries(
+        Object.entries(state.threadBindings).filter(
+          ([, binding]) => binding.botId !== action.botId,
+        ),
+      );
       return {
         ...state,
         botRecords: state.botRecords.filter((record) => record.botId !== action.botId),
         shell,
+        threadBindings,
         selectedBotId: selected ? null : state.selectedBotId,
         selectedBot: selected ? null : state.selectedBot,
         selectedHomeChat: selected ? null : state.selectedHomeChat,
@@ -1591,6 +1745,13 @@ export function reduceBotsControllerState(
       const { snapshot } = action;
       const botId = snapshot.bot.botId;
       if (state.selectedBotId !== botId) return state;
+      const bindingEntries = Object.entries(state.threadBindings).filter(
+        ([, binding]) => binding.botId !== botId,
+      );
+      const threadBindings = {
+        ...Object.fromEntries(bindingEntries),
+        ...botThreadBindingsFromChats([snapshot.homeChat, ...snapshot.chats]),
+      };
       const serverItemStatusById = Object.fromEntries(
         snapshot.items.map((item) => [item.itemId, item.status] as const),
       );
@@ -1672,7 +1833,64 @@ export function reduceBotsControllerState(
         groups: [...snapshot.groups],
         shell: { ...shell, workers: shellWorkers },
         threadControls,
+        threadBindings,
         globalNeedsYou: computeGlobalNeedsYouBadge(shell.needs),
+      };
+    }
+    case "summaries-loaded": {
+      if (state.environmentId !== action.environmentId) return state;
+      const summaries = action.summaries;
+      const summaryBotIds = new Set(summaries.map((entry) => entry.bot.botId));
+      const bots = summaries.map((entry) => botSummaryFromRecord(entry.bot, entry.now));
+      const needs = [
+        ...state.shell.needs.filter((need) => !summaryBotIds.has(need.botId)),
+        ...summaries.flatMap((entry) => needsFromBotNow(entry.bot.botId, entry.now)),
+      ];
+      const botRecords = summaries.map((entry) => entry.bot);
+      const selectedStill =
+        state.selectedBotId !== null &&
+        botRecords.some((record) => record.botId === state.selectedBotId);
+      const knownBotIds = new Set(summaryBotIds);
+      const threadBindings =
+        Object.keys(state.threadBindings).length === 0
+          ? state.threadBindings
+          : Object.fromEntries(
+              Object.entries(state.threadBindings).filter(([, binding]) =>
+                knownBotIds.has(binding.botId),
+              ),
+            );
+      const shell = { ...state.shell, bots, needs };
+      return {
+        ...state,
+        botRecords,
+        shell,
+        threadBindings,
+        selectedBotId: selectedStill ? state.selectedBotId : null,
+        selectedBot: selectedStill ? state.selectedBot : null,
+        selectedHomeChat: selectedStill ? state.selectedHomeChat : null,
+        sideChats: selectedStill ? state.sideChats : [],
+        globalNeedsYou: computeGlobalNeedsYouBadge(needs),
+      };
+    }
+    case "thread-bindings-merged": {
+      let changed = false;
+      const entries = Object.entries(action.bindings);
+      for (const [key, binding] of entries) {
+        const existing = state.threadBindings[key];
+        if (
+          existing === undefined ||
+          existing.botId !== binding.botId ||
+          existing.chatId !== binding.chatId ||
+          existing.title !== binding.title
+        ) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed && entries.every(([key]) => key in state.threadBindings)) return state;
+      return {
+        ...state,
+        threadBindings: { ...state.threadBindings, ...action.bindings },
       };
     }
     case "needs-replaced": {
@@ -1694,6 +1912,10 @@ export function reduceBotsControllerState(
       return {
         ...state,
         sideChats: upsertByKey(state.sideChats, (chat) => chat.chatId, action.chat),
+        threadBindings: {
+          ...state.threadBindings,
+          ...botThreadBindingsFromChats([action.chat]),
+        },
         shell: applyBotSnapshotUpdate(state.shell, {
           type: "chat.unread",
           chatId: action.chat.chatId,
@@ -1704,6 +1926,10 @@ export function reduceBotsControllerState(
       return {
         ...state,
         selectedHomeChat: action.chat,
+        threadBindings: {
+          ...state.threadBindings,
+          ...botThreadBindingsFromChats([action.chat]),
+        },
       };
     case "worker-scan-started":
       return {
@@ -1810,8 +2036,110 @@ export function reduceBotsControllerState(
     case "group-thread-upserted":
       return {
         ...state,
-        groupThreads: upsertByKey(state.groupThreads, (thread) => thread.id, action.thread),
+        groupThreads:
+          state.selectedGroupId === null ||
+          state.groupThreadsGroupId === null ||
+          action.thread.groupId === state.selectedGroupId
+            ? upsertByKey(state.groupThreads, (thread) => thread.id, action.thread)
+            : state.groupThreads,
       };
+    case "group-selected":
+      return {
+        ...state,
+        selectedGroupId: action.groupId,
+        selectedGroupThreadId: null,
+        groupThreads: [],
+        groupThreadsGroupId: action.groupId,
+        groupThreadsNextCursor: null,
+        groupMessages: [],
+        groupMessagesScope: null,
+        groupMessagesHasMore: false,
+        groupMessagesLatestSequence: 0,
+        groupRunStop: null,
+      };
+    case "group-threads-loaded": {
+      if (state.selectedGroupId !== null && state.selectedGroupId !== action.groupId) return state;
+      const threads = action.append
+        ? [
+            ...state.groupThreads,
+            ...action.threads.filter(
+              (thread) => !state.groupThreads.some((existing) => existing.id === thread.id),
+            ),
+          ]
+        : [...action.threads];
+      return {
+        ...state,
+        groupThreads: threads,
+        groupThreadsGroupId: action.groupId,
+        groupThreadsNextCursor: action.nextCursor,
+      };
+    }
+    case "group-thread-selected": {
+      if (state.selectedGroupId !== action.groupId) return state;
+      if (state.selectedGroupThreadId === action.threadId && action.threadId !== null) {
+        return state;
+      }
+      return {
+        ...state,
+        selectedGroupThreadId: action.threadId,
+        groupMessages: [],
+        groupMessagesScope:
+          action.threadId === null ? null : { groupId: action.groupId, threadId: action.threadId },
+        groupMessagesHasMore: false,
+        groupMessagesLatestSequence: 0,
+      };
+    }
+    case "group-messages-loaded": {
+      if (
+        state.selectedGroupId !== action.groupId ||
+        state.selectedGroupThreadId !== action.threadId
+      ) {
+        return state;
+      }
+      const existingById =
+        action.mode === "replace"
+          ? new Map<string, BotGroupMessageView>()
+          : new Map(state.groupMessages.map((message) => [message.id, message]));
+      for (const message of action.messages) existingById.set(message.id, message);
+      const merged = [...existingById.values()].sort(
+        (left, right) => left.sequence - right.sequence || left.id.localeCompare(right.id),
+      );
+      const latestSequence = Math.max(
+        action.latestSequence,
+        ...merged.map((message) => message.sequence),
+        ...action.messages.map((message) => message.sequence),
+      );
+      return {
+        ...state,
+        groupMessages: merged,
+        groupMessagesScope: { groupId: action.groupId, threadId: action.threadId },
+        groupMessagesHasMore:
+          action.mode === "replace" || action.mode === "older"
+            ? action.hasMore
+            : state.groupMessagesHasMore,
+        groupMessagesLatestSequence: latestSequence,
+      };
+    }
+    case "group-message-appended": {
+      if (
+        state.selectedGroupId !== action.groupId ||
+        state.selectedGroupThreadId !== action.threadId
+      ) {
+        return state;
+      }
+      if (state.groupMessages.some((message) => message.id === action.message.id)) return state;
+      const groupMessages = [...state.groupMessages, action.message].sort(
+        (left, right) => left.sequence - right.sequence || left.id.localeCompare(right.id),
+      );
+      return {
+        ...state,
+        groupMessages,
+        groupMessagesLatestSequence: Math.max(
+          state.groupMessagesLatestSequence,
+          action.message.sequence,
+        ),
+      };
+    }
     case "group-route-recorded":
       return {
         ...state,
@@ -2221,6 +2549,9 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
           ...(input.goal === undefined ? {} : { goal: input.goal }),
           ...(input.soulContent === undefined ? {} : { soulContent: input.soulContent }),
+          ...(input.modelSelection === undefined || input.modelSelection === null
+            ? {}
+            : { modelSelection: input.modelSelection }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -2459,9 +2790,24 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.workersList]({
           ...(input?.botId === undefined ? {} : { botId: input.botId }),
           ...(input?.status === undefined ? {} : { status: input.status }),
+          ...(input?.controlState === undefined ? {} : { controlState: input.controlState }),
           ...(input?.targetEnvironmentId === undefined
             ? {}
             : { targetEnvironmentId: input.targetEnvironmentId }),
+        }),
+      ),
+    summariesList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.summariesList](
+          input?.botIds === undefined ? {} : { botIds: [...input.botIds] },
+        ),
+      ),
+    changesList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.changesList]({
+          sinceSeq: input.sinceSeq,
+          ...(input.botId === undefined ? {} : { botId: input.botId }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
         }),
       ),
     handoffThread: (input) =>
@@ -2549,6 +2895,24 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.groupsThreadNew]({
           groupId: input.groupId,
           ...(input.title === undefined ? {} : { title: input.title }),
+        }),
+      ),
+    groupsThreadsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsThreadsList]({
+          groupId: input.groupId,
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        }),
+      ),
+    groupsMessagesList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMessagesList]({
+          groupId: input.groupId,
+          threadId: input.threadId,
+          ...(input.beforeSequence === undefined ? {} : { beforeSequence: input.beforeSequence }),
+          ...(input.afterSequence === undefined ? {} : { afterSequence: input.afterSequence }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
         }),
       ),
     groupsMessageSend: (input) =>
@@ -2655,11 +3019,23 @@ export function botReadQueryKey(
 export interface BotCreateFormInput {
   readonly name?: string | null;
   readonly templateId?: string | null;
+  /** Orca purpose text, seeded as SOUL.md content for a blank Bot. */
+  readonly purpose?: string | null;
   readonly goal?: string | null;
+  readonly mascot?: string | null;
   readonly timeZone?: string | null;
   readonly defaultMachine?: string | null;
+  readonly modelSelection?: ModelSelection | null;
+  readonly projectIds?: ReadonlyArray<ProjectId>;
   readonly clientRequestId?: string | null;
 }
+
+export type BotWorkspaceSection = "memory" | "automations" | "connectors" | "groups" | "backup";
+
+export type BotOpenHomeResult =
+  | { readonly kind: "ready"; readonly threadRef: ScopedThreadRef }
+  | { readonly kind: "preparing"; readonly botId: BotId; readonly chatId: string | null }
+  | { readonly kind: "error"; readonly message: string };
 
 export interface HandoffFormInput {
   readonly botId: BotId;
@@ -2677,15 +3053,44 @@ export interface BotsUiState {
   readonly handToBotOpen: boolean;
   readonly handToBotThread: ScopedThreadRef | null;
   readonly handToBotThreadTitle: string | null;
+  readonly workspaceOpen: boolean;
+  readonly workspaceSection: BotWorkspaceSection;
+  readonly preparingBotId: BotId | null;
 }
+
+const DEFAULT_BOTS_UI: BotsUiState = {
+  view: "projects",
+  workerQuery: "",
+  createDialogOpen: false,
+  handToBotOpen: false,
+  handToBotThread: null,
+  handToBotThreadTitle: null,
+  workspaceOpen: false,
+  workspaceSection: "memory",
+  preparingBotId: null,
+};
+
+export const createInitialBotsUiState = (): BotsUiState => ({ ...DEFAULT_BOTS_UI });
 
 export interface BotsStore {
   readonly controller: BotsControllerState;
   readonly ui: BotsUiState;
   readonly environmentId: EnvironmentId | null;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+  readonly setMachines: (machines: ReadonlyArray<BotMachineOption>) => void;
   readonly setEnvironment: (environmentId: EnvironmentId) => void;
   readonly reload: () => Promise<void>;
   readonly selectBot: (botId: BotId | null) => Promise<void>;
+  /** Opens a Bot's bound Home thread directly, retrying a not-ready chat once. */
+  readonly openBotHomeThread: (botId: BotId) => Promise<BotOpenHomeResult>;
+  /** Finds and caches the Bot chat bound to a native thread (persists across reload). */
+  readonly resolveBotThread: (ref: ScopedThreadRef) => Promise<boolean>;
+  readonly clearPreparingBot: (botId?: BotId) => void;
+  readonly openWorkspace: (section?: BotWorkspaceSection) => void;
+  readonly closeWorkspace: () => void;
+  readonly setWorkspaceSection: (section: BotWorkspaceSection) => void;
+  readonly pollBotChanges: () => Promise<BotChangesSyncPollResult>;
+  readonly startBotChangesSync: () => () => void;
   readonly refreshSelectedBot: () => Promise<void>;
   readonly refreshItems: (botId?: BotId) => Promise<void>;
   readonly createBot: (input: BotCreateFormInput) => Promise<BotRpcResult<BotCreateResultView>>;
@@ -2784,6 +3189,23 @@ export interface BotsStore {
     readonly groupId: string;
     readonly title?: string;
   }) => Promise<BotRpcResult<BotGroupThreadView>>;
+  readonly selectGroup: (groupId: string | null) => Promise<void>;
+  readonly selectGroupThread: (groupId: string, threadId: string | null) => Promise<void>;
+  readonly loadGroupThreads: (
+    groupId: string,
+    options?: { readonly cursor?: string; readonly append?: boolean },
+  ) => Promise<void>;
+  readonly loadGroupMessages: (
+    groupId: string,
+    threadId: string,
+    options?: {
+      readonly beforeSequence?: number;
+      readonly afterSequence?: number;
+      readonly limit?: number;
+    },
+  ) => Promise<void>;
+  readonly loadOlderGroupMessages: () => Promise<void>;
+  readonly pollGroupMessages: () => Promise<void>;
   readonly sendGroupMessage: (
     input: BotGroupsMessageSendRpcInput,
   ) => Promise<BotRpcResult<BotGroupRouteView>>;
@@ -2864,9 +3286,64 @@ const SET_ENVIRONMENT_ACTION = (environmentId: EnvironmentId | null): BotsContro
     environmentId,
   });
 
+const BOT_THREAD_BINDINGS_STORAGE_KEY = "t3code:bot-thread-bindings:v1";
+const botThreadBindingsStorage = resolveStorage(
+  typeof window !== "undefined" ? window.localStorage : undefined,
+);
+
+function parseBotThreadBindings(raw: unknown): Record<string, BotThreadBinding> {
+  if (raw === null || typeof raw !== "object") return {};
+  const result: Record<string, BotThreadBinding> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === null || typeof value !== "object") continue;
+    const entry = value as Partial<Record<keyof BotThreadBinding, unknown>>;
+    if (
+      typeof entry.environmentId !== "string" ||
+      typeof entry.threadId !== "string" ||
+      typeof entry.botId !== "string" ||
+      typeof entry.chatId !== "string" ||
+      typeof entry.chatKind !== "string"
+    ) {
+      continue;
+    }
+    result[key] = {
+      environmentId: entry.environmentId as EnvironmentId,
+      threadId: entry.threadId as ThreadId,
+      botId: entry.botId as BotId,
+      chatId: entry.chatId,
+      chatKind: entry.chatKind as BotChatView["kind"],
+      title: typeof entry.title === "string" ? entry.title : null,
+    };
+  }
+  return result;
+}
+
+function loadPersistedBotThreadBindings(): Record<string, BotThreadBinding> {
+  try {
+    const raw = botThreadBindingsStorage.getItem(BOT_THREAD_BINDINGS_STORAGE_KEY);
+    if (typeof raw !== "string") return {};
+    return parseBotThreadBindings(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function persistBotThreadBindings(bindings: Readonly<Record<string, BotThreadBinding>>): void {
+  try {
+    botThreadBindingsStorage.setItem(BOT_THREAD_BINDINGS_STORAGE_KEY, JSON.stringify(bindings));
+  } catch {
+    // Persisting a recognition cache must never break navigation.
+  }
+}
+
+let changesSyncRef: BotChangesSync | null = null;
+const resolvedBotThreadKeys = new Set<string>();
+const pendingBotThreadResolutions = new Map<string, Promise<boolean>>();
+
 export const useBotsStore = create<BotsStore>()((set, get) => {
   const environmentGuard = createBotEnvironmentController();
   const idempotency = createBotIdempotencyRegistry();
+  let changesSync: BotChangesSync | null = null;
   /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
   const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
 
@@ -2911,6 +3388,39 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     else set((state) => ({ controller: { ...state.controller, notice: failure.message } }));
   };
 
+  const legacySummaries = async (
+    environmentId: EnvironmentId,
+    invoker: BotRpcInvoker,
+  ): Promise<BotRpcResult<BotSummariesListResultView>> => {
+    const listResult = await invoker.list();
+    if (!listResult.ok) return listResult;
+    const entries = await Promise.all(
+      listResult.value.bots.map(async (bot) => ({
+        bot,
+        result: await dedupeRead(environmentId, botQueryKeys.now(bot.botId), () =>
+          invoker.nowGet(bot.botId),
+        ),
+      })),
+    );
+    const summaries: Array<{ readonly bot: BotRecord; readonly now: BotNowView }> = [];
+    for (const entry of entries) {
+      if (!entry.result.ok) return entry.result;
+      summaries.push({ bot: entry.bot, now: entry.result.value });
+    }
+    return { ok: true, value: { summaries } };
+  };
+
+  const fetchSummaries = (
+    environmentId: EnvironmentId,
+    invoker: BotRpcInvoker,
+  ): Promise<BotRpcResult<BotSummariesListResultView>> =>
+    dedupeRead(environmentId, botQueryKeys.list(), () => {
+      const summariesList = invoker.summariesList;
+      return summariesList === undefined
+        ? legacySummaries(environmentId, invoker)
+        : summariesList({});
+    });
+
   const loadCurrent = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null) return;
@@ -2922,43 +3432,58 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         environmentId,
       }),
     }));
-    const listResult = await dedupeRead(environmentId, botQueryKeys.list(), () => invoker.list());
-    if (!listResult.ok) {
-      if (canApply(token)) markFailure(listResult.error, environmentId);
-      return;
-    }
-    if (!canApply(token)) return;
-    const [templatesResult, nowResults] = await Promise.all([
+    const [summariesResult, templatesResult] = await Promise.all([
+      fetchSummaries(environmentId, invoker),
       dedupeRead(environmentId, botQueryKeys.templates(), () => invoker.templatesList()),
-      Promise.all(
-        listResult.value.bots.map(async (bot) => {
-          const result = await dedupeRead(environmentId, botQueryKeys.now(bot.botId), () =>
-            invoker.nowGet(bot.botId),
-          );
-          return { botId: bot.botId, result };
-        }),
-      ),
     ]);
     if (!canApply(token)) return;
+    if (!summariesResult.ok) {
+      markFailure(summariesResult.error, environmentId);
+      return;
+    }
     if (!templatesResult.ok) {
       markFailure(templatesResult.error, environmentId);
       return;
     }
+    const botRecords = summariesResult.value.summaries.map((entry) => entry.bot);
     const nowByBotId: Record<string, BotNowView> = {};
-    for (const entry of nowResults) {
-      if (!entry.result.ok) {
-        markFailure(entry.result.error, environmentId);
-        return;
-      }
-      nowByBotId[entry.botId] = entry.result.value;
+    for (const entry of summariesResult.value.summaries) {
+      nowByBotId[entry.bot.botId] = entry.now;
     }
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "load-succeeded",
         environmentId,
-        botRecords: listResult.value.bots,
+        botRecords,
         templates: templatesResult.value.templates,
         nowByBotId,
+      }),
+    }));
+  };
+
+  const refreshSummariesQuiet = async (environmentId: EnvironmentId): Promise<void> => {
+    if (get().controller.environmentId !== environmentId) return;
+    const result = await fetchSummaries(environmentId, defaultInvokerFor(environmentId));
+    if (!result.ok) {
+      if (result.error.kind === "disabled") markFailure(result.error, environmentId);
+      return;
+    }
+    if (get().controller.environmentId !== environmentId) return;
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "summaries-loaded",
+        environmentId,
+        summaries: result.value.summaries,
+      }),
+    }));
+  };
+
+  const mergeThreadBindings = (bindings: Readonly<Record<string, BotThreadBinding>>): void => {
+    if (Object.keys(bindings).length === 0) return;
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "thread-bindings-merged",
+        bindings,
       }),
     }));
   };
@@ -2980,6 +3505,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       reportActionFailure(result.error);
       return;
     }
+    environmentGuard.observeSnapshotSeq(result.value.changeSeq);
+    changesSync?.observeSnapshotSeq(result.value.changeSeq);
     environmentGuard.markApplied(token);
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
@@ -3022,7 +3549,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     }
     const invoker = defaultInvokerFor(environmentId);
     const timeZone = input.timeZone?.trim() || defaultAutomationTimeZone();
-    const goal = input.goal?.trim() ?? "";
+    const purpose = (input.purpose ?? input.goal ?? "").trim();
+    const mascot = input.mascot?.trim();
     // One key per create intent: a retried submit replays the same Bot instead of minting a second.
     const intentKey =
       input.clientRequestId?.trim() || `${input.name ?? ""}|${input.templateId ?? ""}`;
@@ -3031,18 +3559,23 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       name: input.name,
       templateId: input.templateId,
       defaultMachine: input.defaultMachine,
+      ...(mascot === undefined || mascot.length === 0 ? {} : { mascot }),
+      ...(input.projectIds === undefined ? {} : { projectIds: input.projectIds }),
       clientRequestId,
     });
-    // The goal and device time zone travel inside `bots.create`; no follow-up SOUL.md write.
-    const soulContent = botSoulSeed({ existing: null, goal, timeZone });
+    // A blank Bot seeds its SOUL.md from the purpose; a template keeps its own soul.
+    const soulContent =
+      draft.templateId === null ? botSoulSeed({ existing: null, goal: purpose, timeZone }) : null;
+    const modelSelection = input.modelSelection ?? null;
     const result = await invoker.create({
       ...(draft.name === null ? {} : { name: draft.name }),
       ...(draft.templateId === null ? {} : { templateId: draft.templateId }),
       ...(draft.defaultMachine === null ? {} : { defaultMachine: draft.defaultMachine }),
       ...(draft.mascot === null ? {} : { mascot: draft.mascot }),
       timeZone,
-      ...(goal.length === 0 ? {} : { goal }),
+      ...(purpose.length === 0 ? {} : { goal: purpose }),
       ...(soulContent === null ? {} : { soulContent }),
+      ...(modelSelection === null ? {} : { modelSelection }),
       clientRequestId: draft.clientRequestId,
       ...(draft.projectIds.length === 0 ? {} : { projectIds: draft.projectIds }),
     });
@@ -3182,19 +3715,261 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     });
   };
 
-  return {
-    controller: createInitialBotsControllerState(),
-    ui: {
-      view: "projects",
-      workerQuery: "",
-      createDialogOpen: false,
-      handToBotOpen: false,
-      handToBotThread: null,
-      handToBotThreadTitle: null,
+  const openBotHomeThreadImpl = async (botId: BotId): Promise<BotOpenHomeResult> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) {
+      return {
+        kind: "error",
+        message: mSource(msg("No environment is selected.")),
+      };
+    }
+    const current = get().controller;
+    if (
+      current.selectedBotId !== botId ||
+      current.selectedBot === null ||
+      (current.selectedHomeChat === null &&
+        Object.values(current.threadBindings).every(
+          (binding) => binding.botId !== botId || binding.chatKind !== "home",
+        ))
+    ) {
+      await get().selectBot(botId);
+    }
+    const loaded = get().controller;
+    if (loaded.selectedBotId !== botId) {
+      return {
+        kind: "error",
+        message: loaded.error ?? loaded.notice ?? mSource(msg("Could not load this Bot.")),
+      };
+    }
+    let homeChat = loaded.selectedHomeChat;
+    if (homeChat === null) {
+      const binding = Object.values(loaded.threadBindings).find(
+        (entry) => entry.botId === botId && entry.chatKind === "home",
+      );
+      if (binding !== undefined) {
+        set((state) => ({ ui: { ...state.ui, preparingBotId: null, workspaceOpen: false } }));
+        return {
+          kind: "ready",
+          threadRef: { environmentId: binding.environmentId, threadId: binding.threadId },
+        };
+      }
+      homeChat = await get().openHomeChat(botId);
+    }
+    let readyRef = botChatThreadRef(homeChat);
+    if (readyRef === null && homeChat !== null && homeChat.status === "open") {
+      const ensured = await get().ensureChatReady(botId, homeChat.chatId);
+      if (ensured !== null) {
+        homeChat = ensured;
+        readyRef = botChatThreadRef(ensured);
+      }
+    }
+    if (readyRef !== null) {
+      set((state) => ({ ui: { ...state.ui, preparingBotId: null, workspaceOpen: false } }));
+      return { kind: "ready", threadRef: readyRef };
+    }
+    const chatId = homeChat?.chatId ?? null;
+    set((state) => ({ ui: { ...state.ui, preparingBotId: botId, workspaceOpen: false } }));
+    return { kind: "preparing", botId, chatId };
+  };
+
+  const resolveBotThreadImpl = async (ref: ScopedThreadRef): Promise<boolean> => {
+    const key = botThreadBindingKey(ref);
+    if (get().controller.threadBindings[key] !== undefined) return true;
+    if (resolvedBotThreadKeys.has(key)) return false;
+    const pending = pendingBotThreadResolutions.get(key);
+    if (pending !== undefined) return pending;
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null || String(ref.environmentId) !== String(environmentId)) {
+      return false;
+    }
+    const promise = (async () => {
+      const botIds = get().controller.botRecords.map((record) => record.botId);
+      if (botIds.length === 0) return false;
+      let completedAnyRead = false;
+      for (const botId of botIds) {
+        if (get().controller.environmentId !== environmentId) return false;
+        const result = await defaultInvokerFor(environmentId).workspaceGet({ botId });
+        if (!result.ok) continue;
+        completedAnyRead = true;
+        const bindings = botThreadBindingsFromChats([result.value.homeChat, ...result.value.chats]);
+        mergeThreadBindings(bindings);
+        if (get().controller.threadBindings[key] !== undefined) return true;
+      }
+      if (completedAnyRead) resolvedBotThreadKeys.add(key);
+      return false;
+    })().finally(() => {
+      pendingBotThreadResolutions.delete(key);
+    });
+    pendingBotThreadResolutions.set(key, promise);
+    return promise;
+  };
+
+  const loadGroupThreadsImpl = async (
+    groupId: string,
+    options: { readonly cursor?: string; readonly append?: boolean } = {},
+  ): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    if (get().controller.selectedGroupId !== groupId) {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-selected",
+          groupId,
+        }),
+      }));
+    }
+    const invoker = defaultInvokerFor(environmentId);
+    const token = beginRequest(environmentId, `bots.groups.threads:${groupId}`);
+    const result = await invoker.groupsThreadsList({
+      groupId,
+      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+      limit: 30,
+    });
+    if (!canApply(token)) return;
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "group-threads-loaded",
+        groupId,
+        threads: result.value.threads,
+        nextCursor: result.value.nextCursor,
+        append: options.append === true,
+      }),
+    }));
+  };
+
+  const loadGroupMessagesImpl = async (
+    groupId: string,
+    threadId: string,
+    options: {
+      readonly beforeSequence?: number;
+      readonly afterSequence?: number;
+      readonly limit?: number;
+    } = {},
+  ): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    if (get().controller.selectedGroupId !== groupId) {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-selected",
+          groupId,
+        }),
+      }));
+    }
+    if (get().controller.selectedGroupThreadId !== threadId) {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-thread-selected",
+          groupId,
+          threadId,
+        }),
+      }));
+    }
+    const invoker = defaultInvokerFor(environmentId);
+    const token = beginRequest(environmentId, `bots.groups.messages:${groupId}:${threadId}`);
+    const result = await invoker.groupsMessagesList({
+      groupId,
+      threadId,
+      ...(options.beforeSequence === undefined ? {} : { beforeSequence: options.beforeSequence }),
+      ...(options.afterSequence === undefined ? {} : { afterSequence: options.afterSequence }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+    });
+    if (!canApply(token)) return;
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    const mode =
+      options.afterSequence !== undefined
+        ? "newer"
+        : options.beforeSequence !== undefined
+          ? "older"
+          : "replace";
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "group-messages-loaded",
+        groupId,
+        threadId,
+        messages: result.value.messages,
+        hasMore: result.value.hasMore,
+        latestSequence: result.value.latestSequence,
+        mode,
+      }),
+    }));
+  };
+
+  changesSync = createBotChangesSync({
+    invoke: async (method, payload) => {
+      if (method !== BOT_WS_METHODS.changesList) {
+        throw new Error(`Unsupported bot changes method: ${method}`);
+      }
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) throw new Error(mSource(msg("No environment is selected.")));
+      const result = await defaultInvokerFor(environmentId).changesList(
+        payload as BotChangesListInput,
+      );
+      if (!result.ok) throw new Error(result.error.message);
+      return result.value;
     },
+    guard: environmentGuard,
+    getScope: () => ({
+      environmentId: get().controller.environmentId,
+      selectedBotId: get().controller.selectedBotId,
+    }),
+    onRelevantChanges: async (changes) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return;
+      const needsSummaryUpdate = changes.some(
+        (change) =>
+          change.resourceKind === "bot" ||
+          change.resourceKind === "item" ||
+          change.resourceKind === "wait",
+      );
+      if (needsSummaryUpdate) await refreshSummariesQuiet(environmentId);
+      const selectedBotId = get().controller.selectedBotId;
+      if (selectedBotId !== null) {
+        const selected = String(selectedBotId);
+        const affectsSelected = changes.some(
+          (change) =>
+            change.resourceKind === "bot" ||
+            ((change.resourceKind === "chat" ||
+              change.resourceKind === "home_file" ||
+              change.resourceKind === "item" ||
+              change.resourceKind === "wait") &&
+              (change.botId === null || String(change.botId) === selected)),
+        );
+        if (affectsSelected) await loadWorkspaceFor(selectedBotId);
+      }
+    },
+    onResetRequired: async () => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return;
+      await loadCurrent();
+      const selectedBotId = get().controller.selectedBotId;
+      if (selectedBotId !== null) await loadWorkspaceFor(selectedBotId);
+    },
+    onError: () => undefined,
+  });
+  changesSyncRef = changesSync;
+
+  return {
+    controller: {
+      ...createInitialBotsControllerState(),
+      threadBindings: loadPersistedBotThreadBindings(),
+    },
+    ui: createInitialBotsUiState(),
     environmentId: null,
+    machines: [],
+    setMachines: (machines) => set({ machines }),
     setEnvironment: (environmentId) => {
       readRequests.clear();
+      resolvedBotThreadKeys.clear();
+      pendingBotThreadResolutions.clear();
+      changesSync?.resetCursor();
       // A new epoch even when the id repeats, so an answer for A->B->A cannot land on the new A.
       environmentGuard.selectEnvironment(environmentId);
       const current = get();
@@ -3219,6 +3994,45 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (botId === null) return;
       await loadWorkspaceFor(botId);
     },
+    openBotHomeThread: async (botId) => openBotHomeThreadImpl(botId),
+    resolveBotThread: async (ref) => resolveBotThreadImpl(ref),
+    clearPreparingBot: (botId) =>
+      set((state) => {
+        if (state.ui.preparingBotId === null) return state;
+        if (botId !== undefined && state.ui.preparingBotId !== botId) return state;
+        return { ui: { ...state.ui, preparingBotId: null } };
+      }),
+    openWorkspace: (section) =>
+      set((state) => ({
+        ui: {
+          ...state.ui,
+          workspaceOpen: true,
+          preparingBotId: null,
+          ...(section === undefined ? {} : { workspaceSection: section }),
+        },
+      })),
+    closeWorkspace: () =>
+      set((state) =>
+        state.ui.workspaceOpen ? { ui: { ...state.ui, workspaceOpen: false } } : state,
+      ),
+    setWorkspaceSection: (section) =>
+      set((state) => ({ ui: { ...state.ui, workspaceSection: section } })),
+    pollBotChanges: async () => {
+      if (changesSync === null) {
+        return {
+          applied: [],
+          skipped: [],
+          relevant: [],
+          cursor: 0,
+          latestSeq: 0,
+          pages: 0,
+          resetRequired: false,
+          stale: false,
+        };
+      }
+      return changesSync.pollNow();
+    },
+    startBotChangesSync: () => (changesSync === null ? () => undefined : changesSync.start()),
     refreshSelectedBot: async () => {
       const botId = get().controller.selectedBotId;
       if (botId === null) return;
@@ -3767,6 +4581,67 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
       return { ok: true, value: result.value.thread } as const;
     },
+    selectGroup: async (groupId) => {
+      if (groupId === null) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-selected",
+            groupId: null,
+          }),
+        }));
+        return;
+      }
+      if (get().controller.selectedGroupId !== groupId) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-selected",
+            groupId,
+          }),
+        }));
+      }
+      await loadGroupThreadsImpl(groupId);
+    },
+    selectGroupThread: async (groupId, threadId) => {
+      const current = get().controller;
+      if (current.selectedGroupId !== groupId) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-selected",
+            groupId,
+          }),
+        }));
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-thread-selected",
+          groupId,
+          threadId,
+        }),
+      }));
+      if (threadId === null) return;
+      await loadGroupMessagesImpl(groupId, threadId);
+    },
+    loadGroupThreads: async (groupId, options = {}) => {
+      await loadGroupThreadsImpl(groupId, options);
+    },
+    loadGroupMessages: async (groupId, threadId, options = {}) => {
+      await loadGroupMessagesImpl(groupId, threadId, options);
+    },
+    loadOlderGroupMessages: async () => {
+      const controller = get().controller;
+      const scope = controller.groupMessagesScope;
+      if (scope === null || controller.groupMessages.length === 0) return;
+      const earliest = Math.min(...controller.groupMessages.map((message) => message.sequence));
+      await loadGroupMessagesImpl(scope.groupId, scope.threadId, { beforeSequence: earliest });
+    },
+    pollGroupMessages: async () => {
+      const controller = get().controller;
+      const scope = controller.groupMessagesScope;
+      if (scope === null) return;
+      await loadGroupMessagesImpl(scope.groupId, scope.threadId, {
+        afterSequence: controller.groupMessagesLatestSequence,
+      });
+    },
     sendGroupMessage: async (input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
@@ -3796,6 +4671,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           controller: reduceBotsControllerState(state.controller, {
             type: "group-route-recorded",
             route: result.value,
+          }),
+        }));
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-message-appended",
+            groupId: input.groupId,
+            threadId: input.threadId,
+            message: result.value.message,
           }),
         }));
         return result;
@@ -3855,28 +4738,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (target.length === 0) {
         return validationFailure(mSource(msg("Select a target machine before moving the Bot.")));
       }
-      const controller = get().controller;
-      if (!switchPreflightSatisfied(controller.switchPreflight, target, botId)) {
-        return validationFailure(
-          mSource(msg("Run a passing preflight for this target machine before moving the Bot.")),
-        );
-      }
       const expectedEpoch =
         typeof input.expectedEpoch === "number" &&
         Number.isInteger(input.expectedEpoch) &&
         input.expectedEpoch > 0
           ? input.expectedEpoch
           : null;
-      if (
-        expectedEpoch !== null &&
-        controller.coordinatorState !== null &&
-        controller.coordinatorState.botId === botId &&
-        controller.coordinatorState.activeEpoch !== expectedEpoch
-      ) {
-        return validationFailure(
-          mSource(msg("The coordinator epoch changed. Refresh and try again.")),
-        );
-      }
       const sourceOffline = input.sourceOffline === true;
       const intentKey = [
         String(botId),
@@ -3899,24 +4766,24 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       // Settled move: a later identical move is a new intent, not a replay.
       idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
       set((state) => {
-        const controller = reduceBotsControllerState(
-          reduceBotsControllerState(state.controller, {
-            type: "coordinator-state-loaded",
-            botId: result.value.state.botId,
-            state: result.value.state,
-          }),
-          { type: "switch-preflight-cleared", botId: result.value.state.botId },
-        );
+        const controller = reduceBotsControllerState(state.controller, {
+          type: "coordinator-state-loaded",
+          botId: result.value.state.botId,
+          state: result.value.state,
+        });
         return {
           controller:
             result.value.revokedSource === false
               ? {
                   ...controller,
                   notice: mSource(
-                    msg`Moved to target; former host did not confirm local revocation (old writes are fenced by H)`,
+                    msg`Moved to the new machine, but the old machine did not confirm it stopped this Bot.`,
                   ),
                 }
-              : controller,
+              : {
+                  ...controller,
+                  notice: null,
+                },
         };
       });
       return result;
@@ -4127,6 +4994,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   };
 });
 
+useBotsStore.subscribe((state, previous) => {
+  if (state.controller.threadBindings !== previous.controller.threadBindings) {
+    persistBotThreadBindings(state.controller.threadBindings);
+  }
+});
+
 let workerScanThreads: ReadonlyArray<BotThreadScanThread> = [];
 
 export function setWorkerScanThreadsForTest(threads: ReadonlyArray<BotThreadScanThread>): void {
@@ -4140,17 +5013,20 @@ function getWorkerScanThreads(): ReadonlyArray<BotThreadScanThread> {
 export function resetBotsStoreForTest(): void {
   readRequests.clear();
   workerScanThreads = [];
+  changesSyncRef?.stop();
+  changesSyncRef?.resetCursor();
+  resolvedBotThreadKeys.clear();
+  pendingBotThreadResolutions.clear();
+  try {
+    botThreadBindingsStorage.removeItem(BOT_THREAD_BINDINGS_STORAGE_KEY);
+  } catch {
+    // ignore storage failures in tests
+  }
   useBotsStore.setState({
     controller: createInitialBotsControllerState(),
-    ui: {
-      view: "projects",
-      workerQuery: "",
-      createDialogOpen: false,
-      handToBotOpen: false,
-      handToBotThread: null,
-      handToBotThreadTitle: null,
-    },
+    ui: createInitialBotsUiState(),
     environmentId: null,
+    machines: [],
   });
 }
 
@@ -4187,6 +5063,39 @@ export function useBotsController() {
     if (!isReady || environmentId !== null || fallbackEnvironmentId === null) return;
     setEnvironmentEvent(fallbackEnvironmentId);
   }, [environmentId, fallbackEnvironmentId, isReady]);
+
+  // Keeps the machine switcher options available to the shared right-panel Bot home.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors connected environment machine options into the external bots store
+  useEffect(() => {
+    const current = useBotsStore.getState().machines;
+    const unchanged =
+      current.length === machines.length &&
+      current.every(
+        (machine, index) =>
+          machine.environmentId === machines[index]?.environmentId &&
+          machine.label === machines[index]?.label &&
+          machine.connected === machines[index]?.connected &&
+          machine.machine === machines[index]?.machine,
+      );
+    if (!unchanged) useBotsStore.getState().setMachines(machines);
+  }, [machines]);
+
+  const syncConnected = environmentId !== null && connectedEnvironmentIds.includes(environmentId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs incremental bot changes polling while the selected environment is connected
+  useEffect(() => {
+    if (!syncConnected) return;
+    const stop = useBotsStore.getState().startBotChangesSync();
+    const pollNow = () => {
+      void useBotsStore.getState().pollBotChanges();
+    };
+    window.addEventListener("focus", pollNow);
+    window.addEventListener("online", pollNow);
+    return () => {
+      stop();
+      window.removeEventListener("focus", pollNow);
+      window.removeEventListener("online", pollNow);
+    };
+  }, [syncConnected]);
 
   const scanCandidates = visibleThreads
     .filter(

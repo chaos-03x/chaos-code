@@ -3494,7 +3494,7 @@ const botWorkerRunFields = (
 const buildReadOnlyBotNow = (
   items: ReadonlyArray<BotRepository.ItemRecord>,
   waits: ReadonlyArray<BotRepository.WaitRecord>,
-  homeChatId: string,
+  homeChatId: string | undefined,
 ) => {
   const itemNeeds: BotItemNeedInput[] = [];
   for (const item of items) {
@@ -3551,9 +3551,125 @@ const buildReadOnlyBotNow = (
     items: itemNeeds,
     asks: waitAsks,
     externalWaits,
-    homeChatId,
+    ...(homeChatId === undefined ? {} : { homeChatId }),
   });
 };
+
+interface WsBotItemRow {
+  readonly item_id: string;
+  readonly bot_id: string;
+  readonly chat_id: string | null;
+  readonly number: number;
+  readonly client_request_id: string | null;
+  readonly title: string;
+  readonly description: string | null;
+  readonly done_means: string | null;
+  readonly status: string;
+  readonly version: number;
+  readonly snoozed_until: string | null;
+  readonly close_note: string | null;
+  readonly last_activity_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly closed_at: string | null;
+}
+
+const toWsItemStatus = (value: string): BotRepository.ItemStatus =>
+  (BotRepository.ITEM_STATUSES as ReadonlyArray<string>).includes(value)
+    ? (value as BotRepository.ItemStatus)
+    : "planned";
+
+const toWsBotItemRecord = (row: WsBotItemRow): BotRepository.ItemRecord => ({
+  itemId: row.item_id,
+  botId: row.bot_id,
+  chatId: row.chat_id,
+  number: Number(row.number),
+  clientRequestId: row.client_request_id,
+  title: row.title,
+  description: row.description,
+  doneMeans: row.done_means,
+  status: toWsItemStatus(row.status),
+  version: Number(row.version),
+  snoozedUntil: row.snoozed_until,
+  closeNote: row.close_note,
+  lastActivityAt: row.last_activity_at,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  closedAt: row.closed_at,
+});
+
+interface WsBotWaitRow {
+  readonly wait_id: string;
+  readonly bot_id: string;
+  readonly chat_id: string | null;
+  readonly item_id: string | null;
+  readonly kind: string;
+  readonly reason: string;
+  readonly status: string;
+  readonly due_at: string | null;
+  readonly resolution: string | null;
+  readonly metadata_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly resolved_at: string | null;
+}
+
+const parseWsMetadata = (value: string): Readonly<Record<string, unknown>> => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+const toWsWaitStatus = (value: string): BotRepository.WaitStatus =>
+  (BotRepository.WAIT_STATUSES as ReadonlyArray<string>).includes(value)
+    ? (value as BotRepository.WaitStatus)
+    : "active";
+
+const toWsBotWaitRecord = (row: WsBotWaitRow): BotRepository.WaitRecord => ({
+  waitId: row.wait_id,
+  botId: row.bot_id,
+  chatId: row.chat_id,
+  itemId: row.item_id,
+  kind: row.kind,
+  reason: row.reason,
+  status: toWsWaitStatus(row.status),
+  dueAt: row.due_at,
+  resolution: row.resolution,
+  metadata: parseWsMetadata(row.metadata_json),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  resolvedAt: row.resolved_at,
+});
+
+interface WsBotItemCommentRow {
+  readonly comment_id: string;
+  readonly item_id: string;
+  readonly client_request_id: string | null;
+  readonly author_kind: string;
+  readonly author_id: string | null;
+  readonly body: string;
+  readonly created_at: string;
+}
+
+const toWsAuthorKind = (value: string): BotRepository.ItemAuthorKind =>
+  (BotRepository.ITEM_AUTHOR_KINDS as ReadonlyArray<string>).includes(value)
+    ? (value as BotRepository.ItemAuthorKind)
+    : "system";
+
+const toWsBotItemCommentRecord = (row: WsBotItemCommentRow): BotRepository.ItemCommentRecord => ({
+  commentId: row.comment_id,
+  itemId: row.item_id,
+  clientRequestId: row.client_request_id,
+  authorKind: toWsAuthorKind(row.author_kind),
+  authorId: row.author_id,
+  body: row.body,
+  createdAt: row.created_at,
+});
 
 export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedSession) =>
   Layer.effectContext(
@@ -3627,6 +3743,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           currentSession,
           [AuthOrchestrationReadScope],
           BotRuntimeLayer.asBotRpc(effect),
+        );
+      const mapBotGroupValidation = <A, R>(
+        effect: Effect.Effect<A, BotGroupService.BotGroupServiceError, R>,
+      ): Effect.Effect<
+        A,
+        | Exclude<BotGroupService.BotGroupServiceError, BotGroupService.BotGroupValidationError>
+        | BotValidationError,
+        R
+      > =>
+        effect.pipe(
+          Effect.catchTags({
+            BotGroupValidationError: (error) =>
+              Effect.fail(new BotValidationError({ field: error.field, message: error.message })),
+          }),
         );
       const botCallerNamespace =
         currentSession.subject.trim().length > 0 ? `ws:${currentSession.subject.trim()}` : "ws";
@@ -3755,7 +3885,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         readonly limit?: number | undefined;
       }) => {
         const limit = Math.min(
-          Math.max(input.limit ?? BOT_CHANGES_DEFAULT_LIMIT, 1),
+          Math.max(Math.trunc(input.limit ?? BOT_CHANGES_DEFAULT_LIMIT), 1),
           BOT_CHANGES_MAX_LIMIT,
         );
         return botDatabase.transaction(
@@ -3769,18 +3899,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     FROM bot_changes
                     WHERE seq > ${input.sinceSeq}
                     ORDER BY seq ASC
-                    LIMIT ${limit}
+                    LIMIT ${limit + 1}
                   `
                 : yield* sql<BotChangeRow>`
                     SELECT seq, resource_kind, resource_id, bot_id, version, deleted, created_at
                     FROM bot_changes
                     WHERE seq > ${input.sinceSeq} AND bot_id = ${input.botId}
                     ORDER BY seq ASC
-                    LIMIT ${limit}
+                    LIMIT ${limit + 1}
                   `;
+            const hasMore = rows.length > limit;
+            const pageRows = hasMore ? rows.slice(0, limit) : rows;
             return {
               latestSeq,
-              changes: rows.map((row) => ({
+              changes: pageRows.map((row) => ({
                 seq: Number(row.seq),
                 resourceKind: row.resource_kind,
                 resourceId: row.resource_id,
@@ -3790,6 +3922,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 createdAt: row.created_at,
               })),
               resetRequired: input.sinceSeq > latestSeq,
+              hasMore,
             };
           }),
         );
@@ -3814,14 +3947,38 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ? allItems
                 : allItems.filter((item) => item.status !== "done" && item.status !== "canceled");
             const commentLimit = input.itemCommentLimit ?? BOT_WORKSPACE_ITEM_COMMENT_LIMIT;
-            const itemCommentsByItemId: Record<
-              string,
-              ReadonlyArray<BotRepository.ItemCommentRecord>
-            > = {};
-            for (const item of items) {
-              const comments = yield* botRepository.listItemComments(item.itemId);
-              itemCommentsByItemId[item.itemId] =
-                commentLimit === 0 ? [] : comments.slice(-commentLimit);
+            const itemCommentsByItemId: Record<string, Array<BotRepository.ItemCommentRecord>> = {};
+            for (const item of items) itemCommentsByItemId[item.itemId] = [];
+            if (commentLimit > 0 && items.length > 0) {
+              const commentRows = yield* sql<WsBotItemCommentRow>`
+                SELECT comment_id, item_id, client_request_id, author_kind, author_id, body,
+                  created_at
+                FROM (
+                  SELECT
+                    comment_id,
+                    item_id,
+                    client_request_id,
+                    author_kind,
+                    author_id,
+                    body,
+                    created_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY item_id
+                      ORDER BY created_at DESC, comment_id DESC
+                    ) AS rn
+                  FROM item_comments
+                  WHERE ${sql.in(
+                    "item_id",
+                    items.map((item) => item.itemId),
+                  )}
+                )
+                WHERE rn <= ${commentLimit}
+                ORDER BY item_id ASC, created_at ASC, comment_id ASC
+              `;
+              for (const row of commentRows) {
+                const comment = toWsBotItemCommentRecord(row);
+                itemCommentsByItemId[comment.itemId]?.push(comment);
+              }
             }
             const waits = yield* botRepository.listActiveWaits({ botId: input.botId });
             const workers = yield* botWorkerViews(
@@ -3857,6 +4014,71 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           }),
         );
 
+      /**
+       * Batch homepage summaries in one read-only transaction: bots, open items, active waits
+       * and open Home chat ids are read in bulk and aggregated with the same pure `botNow`.
+       */
+      const readBotSummaries = (input: { readonly botIds?: ReadonlyArray<BotId> | undefined }) =>
+        botDatabase.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const allBots = yield* botRepository.listBots();
+            const requested = input.botIds === undefined ? null : new Set(input.botIds.map(String));
+            const bots =
+              requested === null ? allBots : allBots.filter((bot) => requested.has(bot.botId));
+            if (bots.length === 0) return { summaries: [] };
+            const botIds = bots.map((bot) => bot.botId);
+            const itemRows = yield* sql<WsBotItemRow>`
+              SELECT * FROM items
+              WHERE ${sql.in("bot_id", botIds)}
+                AND status NOT IN ('done', 'canceled')
+              ORDER BY bot_id ASC, number ASC, item_id ASC
+            `;
+            const waitRows = yield* sql<WsBotWaitRow>`
+              SELECT * FROM waits
+              WHERE ${sql.in("bot_id", botIds)}
+                AND status = 'active'
+              ORDER BY created_at ASC, wait_id ASC
+            `;
+            const homeRows = yield* sql<{ readonly bot_id: string; readonly chat_id: string }>`
+              SELECT bot_id, chat_id FROM chats
+              WHERE ${sql.in("bot_id", botIds)}
+                AND kind = 'home' AND status = 'open'
+              ORDER BY created_at ASC, chat_id ASC
+            `;
+            const itemsByBot = new Map<string, Array<BotRepository.ItemRecord>>();
+            for (const row of itemRows) {
+              const item = toWsBotItemRecord(row);
+              const list = itemsByBot.get(item.botId) ?? [];
+              list.push(item);
+              itemsByBot.set(item.botId, list);
+            }
+            const waitsByBot = new Map<string, Array<BotRepository.WaitRecord>>();
+            for (const row of waitRows) {
+              const wait = toWsBotWaitRecord(row);
+              const list = waitsByBot.get(wait.botId) ?? [];
+              list.push(wait);
+              waitsByBot.set(wait.botId, list);
+            }
+            const homeChatIdByBot = new Map<string, string>();
+            for (const row of homeRows) {
+              if (!homeChatIdByBot.has(row.bot_id)) homeChatIdByBot.set(row.bot_id, row.chat_id);
+            }
+            return {
+              summaries: bots.map((bot) => ({
+                bot,
+                now: toBotNowView(
+                  buildReadOnlyBotNow(
+                    itemsByBot.get(bot.botId) ?? [],
+                    waitsByBot.get(bot.botId) ?? [],
+                    homeChatIdByBot.get(bot.botId),
+                  ),
+                ),
+              })),
+            };
+          }),
+        );
+
       const registerLocalCoordinator = Effect.fn("ws.registerLocalCoordinator")(function* (
         botId: string,
       ) {
@@ -3874,6 +4096,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const botHandlers = BotOnlyWsRpcGroup.of({
         [WS_METHODS.botList]: () =>
           botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
+        [WS_METHODS.botSummariesList]: (input) => botRead(readBotSummaries(input)),
         [WS_METHODS.botGet]: (input) =>
           botRead(
             Effect.gen(function* () {
@@ -3910,6 +4133,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(input.preferredEnvironmentId === undefined
                   ? {}
                   : { preferredEnvironmentId: input.preferredEnvironmentId }),
+                ...(input.modelSelection === undefined || input.modelSelection === null
+                  ? {}
+                  : { modelSelection: input.modelSelection }),
               });
               yield* registerLocalCoordinator(created.bot.botId);
               return created;
@@ -4166,29 +4392,33 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ),
         [WS_METHODS.botWorkersList]: (input) =>
           botRead(
-            botHandoff.listWorkers(input.botId === undefined ? {} : { botId: input.botId }),
-          ).pipe(
-            Effect.flatMap((workers) =>
-              botWorkerViews(
-                workers.filter((worker) => {
-                  if (
-                    input.targetEnvironmentId !== undefined &&
-                    worker.targetEnvironmentId !== input.targetEnvironmentId
-                  ) {
-                    return false;
-                  }
-                  if (input.status === undefined) return true;
-                  // The input keeps filtering on control state; the response reports the
-                  // real native run state separately.
-                  return (
-                    worker.control.state === input.status ||
-                    (input.status === "running" && worker.control.state === "bot_managed") ||
-                    (input.status === "waiting" && worker.control.state === "user_taken_over")
-                  );
-                }),
-              ),
-            ),
-            Effect.map((workers) => ({ workers })),
+            Effect.gen(function* () {
+              const rawWorkers = yield* botHandoff.listWorkers(
+                input.botId === undefined ? {} : { botId: input.botId },
+              );
+              // Derive native run state first: a remote worker reports `unknown`, and a
+              // `user_taken_over` thread may still have a running local run.
+              const views = yield* botWorkerViews(rawWorkers);
+              const workers = views.filter((worker) => {
+                if (
+                  input.targetEnvironmentId !== undefined &&
+                  worker.targetEnvironmentId !== input.targetEnvironmentId
+                ) {
+                  return false;
+                }
+                if (input.status !== undefined && worker.runStatus !== input.status) {
+                  return false;
+                }
+                if (
+                  input.controlState !== undefined &&
+                  worker.control.state !== input.controlState
+                ) {
+                  return false;
+                }
+                return true;
+              });
+              return { workers };
+            }),
           ),
         [WS_METHODS.botWaitsAnswer]: (input) =>
           botWrite(
@@ -4509,6 +4739,32 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               title: input.title ?? "New thread",
             }),
           ).pipe(Effect.map((thread) => ({ thread }))),
+        [WS_METHODS.botGroupsThreadsList]: (input) =>
+          botRead(
+            mapBotGroupValidation(
+              botGroups.listThreadsPage({
+                groupId: input.groupId,
+                ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+                ...(input.limit === undefined ? {} : { limit: input.limit }),
+              }),
+            ),
+          ),
+        [WS_METHODS.botGroupsMessagesList]: (input) =>
+          botRead(
+            mapBotGroupValidation(
+              botGroups.listMessagesPage({
+                groupId: input.groupId,
+                threadId: input.threadId,
+                ...(input.beforeSequence === undefined
+                  ? {}
+                  : { beforeSequence: input.beforeSequence }),
+                ...(input.afterSequence === undefined
+                  ? {}
+                  : { afterSequence: input.afterSequence }),
+                ...(input.limit === undefined ? {} : { limit: input.limit }),
+              }),
+            ),
+          ),
         [WS_METHODS.botGroupsMessageSend]: (input) =>
           botWrite(
             Effect.gen(function* () {

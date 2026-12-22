@@ -82,6 +82,11 @@ export interface BotEnvironmentController {
   /** Highest applied change sequence, the cursor for the next `bots.changes.list` poll. */
   readonly latestSeq: () => number;
   /**
+   * Seeds the monotonic change baseline from a `bots.workspace.get` snapshot without clearing
+   * any ordering guards: changes at or below the snapshot are already present in it.
+   */
+  readonly observeSnapshotSeq: (seq: number) => void;
+  /**
    * Drops records the change index already deleted, so a stale snapshot cannot resurrect them.
    * Returns `null` when the snapshot's bot itself was deleted.
    */
@@ -234,6 +239,12 @@ export function createBotEnvironmentController(): BotEnvironmentController {
 
   const latestSeq = (): number => latestAppliedGlobalSeq;
 
+  const observeSnapshotSeq = (seq: number): void => {
+    if (!Number.isFinite(seq)) return;
+    const normalized = Math.max(0, Math.trunc(seq));
+    if (normalized > latestAppliedGlobalSeq) latestAppliedGlobalSeq = normalized;
+  };
+
   const pruneSnapshot = <T extends BotWorkspaceSnapshotRecords>(snapshot: T): T | null => {
     const botId = snapshot.bot?.botId;
     if (botId !== undefined && isDeleted(BOT_RESOURCE_KIND.bot, botId)) return null;
@@ -267,6 +278,7 @@ export function createBotEnvironmentController(): BotEnvironmentController {
     isDeleted,
     applyBotChanges,
     latestSeq,
+    observeSnapshotSeq,
     pruneSnapshot,
   };
 }

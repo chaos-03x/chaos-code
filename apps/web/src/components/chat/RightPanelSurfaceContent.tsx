@@ -1,4 +1,5 @@
 import { useGT } from "gt-react";
+import { useNavigate } from "@tanstack/react-router";
 import type {
   EditorId,
   EnvironmentId,
@@ -18,6 +19,8 @@ import SideThreadPane from "./SideThreadPane";
 import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
 import type { ShortcutMatchContext } from "../../keybindings";
+import { buildThreadRouteParams } from "../../threadRoutes";
+import { BotHomePanel } from "../bots/BotHomePanel";
 import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
 import type { SideChatParentPanel } from "../../lib/sideChatPane";
 import {
@@ -253,8 +256,18 @@ function FilePanel(
 function SelectedSurface(props: RightPanelSurfaceContentProps) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
+  const navigate = useNavigate();
   if (surface === null) return null;
   switch (surface.kind) {
+    case "bot_home":
+      return (
+        <BotHomePanel
+          threadRef={threadRef}
+          onOpenThread={(ref) => {
+            void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+          }}
+        />
+      );
     case "preview":
       return (
         <Suspense fallback={null}>

@@ -451,7 +451,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 61);
+    assert.equal(tags.length, 64);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -984,6 +984,256 @@ it.effect("creates a group, opens a thread, routes a message and stops the run",
       assert.equal(stopped.groupId, group.id);
       decodeWire(WS_METHODS.botGroupsRunStop, stopped);
     }),
+  ),
+);
+
+it.effect("paginates group threads and messages with keyset cursors over the bot RPCs", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Group Page Bot",
+        clientRequestId: "group-page-create",
+      });
+      const botId = created.bot.botId;
+      const group = yield* client[WS_METHODS.botGroupsCreate]({
+        name: "Paged Room",
+        memberBotIds: [botId],
+      });
+      const groupId = group.group.id;
+      const threadA = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Alpha" });
+      const threadB = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Beta" });
+      const threadC = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Gamma" });
+
+      const firstThreads = yield* client[WS_METHODS.botGroupsThreadsList]({
+        groupId,
+        limit: 2,
+      });
+      decodeWire(WS_METHODS.botGroupsThreadsList, firstThreads);
+      assert.lengthOf(firstThreads.threads, 2);
+      assert.isNotNull(firstThreads.nextCursor);
+      const secondThreads = yield* client[WS_METHODS.botGroupsThreadsList]({
+        groupId,
+        limit: 2,
+        ...(firstThreads.nextCursor === null ? {} : { cursor: firstThreads.nextCursor }),
+      });
+      decodeWire(WS_METHODS.botGroupsThreadsList, secondThreads);
+      const allThreads = [...firstThreads.threads, ...secondThreads.threads];
+      assert.lengthOf(allThreads, 3);
+      assert.deepEqual(
+        allThreads.map((thread) => thread.id).toSorted(),
+        [threadA.thread.id, threadB.thread.id, threadC.thread.id].toSorted(),
+      );
+      assert.isNull(secondThreads.nextCursor);
+
+      const malformed = yield* Effect.exit(
+        client[WS_METHODS.botGroupsThreadsList]({ groupId, cursor: "not-a-cursor" }),
+      );
+      expectFailureTag(malformed, "BotValidationError", "cursor");
+
+      for (let index = 1; index <= 3; index += 1) {
+        yield* client[WS_METHODS.botGroupsMessageSend]({
+          groupId,
+          threadId: threadA.thread.id,
+          senderKind: "user",
+          senderId: "user",
+          text: `Message ${index}`,
+          clientRequestId: `group-page-msg-${index}`,
+        });
+      }
+      const newest = yield* client[WS_METHODS.botGroupsMessagesList]({
+        groupId,
+        threadId: threadA.thread.id,
+        limit: 2,
+      });
+      decodeWire(WS_METHODS.botGroupsMessagesList, newest);
+      assert.deepEqual(
+        newest.messages.map((message) => message.sequence),
+        [2, 3],
+      );
+      assert.isTrue(newest.hasMore);
+      assert.equal(newest.latestSequence, 3);
+
+      const before = yield* client[WS_METHODS.botGroupsMessagesList]({
+        groupId,
+        threadId: threadA.thread.id,
+        beforeSequence: 4,
+        limit: 2,
+      });
+      assert.deepEqual(
+        before.messages.map((message) => message.sequence),
+        [2, 3],
+      );
+      assert.isTrue(before.hasMore);
+
+      const oldest = yield* client[WS_METHODS.botGroupsMessagesList]({
+        groupId,
+        threadId: threadA.thread.id,
+        beforeSequence: 3,
+        limit: 2,
+      });
+      assert.deepEqual(
+        oldest.messages.map((message) => message.sequence),
+        [1, 2],
+      );
+      assert.isFalse(oldest.hasMore);
+
+      const after = yield* client[WS_METHODS.botGroupsMessagesList]({
+        groupId,
+        threadId: threadA.thread.id,
+        afterSequence: 1,
+        limit: 1,
+      });
+      assert.deepEqual(
+        after.messages.map((message) => message.sequence),
+        [2],
+      );
+      assert.isTrue(after.hasMore);
+
+      const afterLast = yield* client[WS_METHODS.botGroupsMessagesList]({
+        groupId,
+        threadId: threadA.thread.id,
+        afterSequence: 2,
+        limit: 1,
+      });
+      decodeWire(WS_METHODS.botGroupsMessagesList, afterLast);
+      assert.deepEqual(
+        afterLast.messages.map((message) => message.sequence),
+        [3],
+      );
+      assert.isFalse(afterLast.hasMore);
+      assert.equal(afterLast.latestSequence, 3);
+
+      const both = yield* Effect.exit(
+        client[WS_METHODS.botGroupsMessagesList]({
+          groupId,
+          threadId: threadA.thread.id,
+          beforeSequence: 3,
+          afterSequence: 1,
+        }),
+      );
+      expectFailureTag(both, "BotValidationError", "beforeSequence");
+    }),
+  ),
+);
+
+it.effect(
+  "reads batched homepage summaries and bounded per-item comments in one workspace view",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const first = yield* client[WS_METHODS.botCreate]({
+          name: "Summary Bot One",
+          clientRequestId: "summary-create-1",
+        });
+        const second = yield* client[WS_METHODS.botCreate]({
+          name: "Summary Bot Two",
+          clientRequestId: "summary-create-2",
+        });
+        const firstBotId = first.bot.botId;
+        const secondBotId = second.bot.botId;
+        const firstItem = yield* client[WS_METHODS.botItemCreate]({
+          botId: firstBotId,
+          chatId: first.homeChat.chatId,
+          title: "Needs owner decision",
+          status: "needs_you",
+        });
+        const secondItem = yield* client[WS_METHODS.botItemCreate]({
+          botId: secondBotId,
+          chatId: second.homeChat.chatId,
+          title: "Waiting on CI",
+          status: "waiting",
+        });
+        yield* client[WS_METHODS.botWaitUpsert]({
+          botId: firstBotId,
+          chatId: first.homeChat.chatId,
+          itemId: firstItem.item.itemId,
+          kind: "decision",
+          reason: "Ship the release?",
+        });
+        for (const body of ["Comment A", "Comment B", "Comment C"]) {
+          yield* client[WS_METHODS.botItemCommentAdd]({
+            itemId: secondItem.item.itemId,
+            authorKind: "owner",
+            body,
+          });
+        }
+
+        const summaries = yield* client[WS_METHODS.botSummariesList]({});
+        decodeWire(WS_METHODS.botSummariesList, summaries);
+        assert.deepEqual(
+          summaries.summaries.map((summary) => summary.bot.botId).toSorted(),
+          [firstBotId, secondBotId].toSorted(),
+        );
+        const firstSummary = summaries.summaries.find(
+          (summary) => summary.bot.botId === firstBotId,
+        );
+        const secondSummary = summaries.summaries.find(
+          (summary) => summary.bot.botId === secondBotId,
+        );
+        assert.equal(firstSummary?.now.needsYou, 2);
+        assert.deepEqual(firstSummary?.now.needs.map((need) => need.kind).toSorted(), [
+          "decision",
+          "decision",
+        ]);
+        assert.equal(secondSummary?.now.needsYou, 0);
+        assert.lengthOf(secondSummary?.now.passiveWaits ?? [], 1);
+
+        const filtered = yield* client[WS_METHODS.botSummariesList]({
+          botIds: [secondBotId],
+        });
+        decodeWire(WS_METHODS.botSummariesList, filtered);
+        assert.deepEqual(
+          filtered.summaries.map((summary) => summary.bot.botId),
+          [secondBotId],
+        );
+
+        const workspace = yield* client[WS_METHODS.botWorkspaceGet]({
+          botId: secondBotId,
+          itemCommentLimit: 2,
+        });
+        decodeWire(WS_METHODS.botWorkspaceGet, workspace);
+        const comments = workspace.itemCommentsByItemId[secondItem.item.itemId] ?? [];
+        assert.lengthOf(comments, 2);
+        assert.isTrue(
+          comments.every(
+            (comment, index) => index === 0 || comments[index - 1]!.createdAt <= comment.createdAt,
+          ),
+        );
+      }),
+    ),
+);
+
+it.effect("bots.create forwards modelSelection into the launched Home chat", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Model Selection Bot",
+          clientRequestId: "model-selection-create",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5",
+          },
+        });
+        decodeWire(WS_METHODS.botCreate, created);
+        const database = yield* BotDatabase.BotDatabase;
+        const rows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly metadata_json: string }>`
+              SELECT metadata_json FROM chats WHERE chat_id = ${created.homeChat.chatId} LIMIT 1
+            `,
+          ),
+        );
+        const metadata = JSON.parse(rows[0]?.metadata_json ?? "{}") as Record<string, unknown>;
+        assert.deepEqual(metadata.modelSelection, {
+          instanceId: "codex",
+          model: "gpt-5",
+        });
+      }),
+    { nativeConversation: true },
   ),
 );
 
@@ -3471,6 +3721,41 @@ it.effect("bots.workers.list reports the native run state instead of the control
         );
         assert.equal(remote?.runStatus, "unknown");
         assert.isNull(remote?.latestRunId);
+
+        // Filtering is by native run state, independently from the control state.
+        const running = yield* client[WS_METHODS.botWorkersList]({
+          botId,
+          status: "running",
+        });
+        decodeWire(WS_METHODS.botWorkersList, running);
+        assert.deepEqual(
+          running.workers.map((worker) => String(worker.workerThreadId)),
+          [String(localThreadId)],
+        );
+        const unknown = yield* client[WS_METHODS.botWorkersList]({
+          botId,
+          status: "unknown",
+        });
+        assert.deepEqual(
+          unknown.workers.map((worker) => String(worker.workerThreadId)),
+          [String(remoteThreadId)],
+        );
+        const botManaged = yield* client[WS_METHODS.botWorkersList]({
+          botId,
+          controlState: "bot_managed",
+        });
+        assert.deepEqual(
+          botManaged.workers.map((worker) => String(worker.workerThreadId)),
+          [String(remoteThreadId)],
+        );
+        const takenOverWorkers = yield* client[WS_METHODS.botWorkersList]({
+          botId,
+          controlState: "user_taken_over",
+        });
+        assert.deepEqual(
+          takenOverWorkers.workers.map((worker) => String(worker.workerThreadId)),
+          [String(localThreadId)],
+        );
 
         const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
         const snapshotLocal = snapshot.workers.find(

@@ -33,6 +33,7 @@ const RIGHT_PANEL_KINDS = [
   "thread",
   "linked-thread",
   "workflow-run",
+  "bot_home",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -122,7 +123,9 @@ export type RightPanelSurface =
       environmentId: string;
       runId: string;
       title: string;
-    };
+    }
+  /** Compact Bot overview shown beside a native thread bound to one of its chats. */
+  | { id: "bot_home"; kind: "bot_home" };
 
 export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
 
@@ -218,6 +221,8 @@ interface RightPanelStoreState {
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
+  /** Opens and activates the compact Bot home tab for a thread bound to a Bot. */
+  openBotHome: (ref: ScopedThreadRef) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
@@ -363,6 +368,8 @@ const singletonSurface = (
       return { id: "subagents", kind };
     case "device":
       return { id: "device", kind };
+    case "bot_home":
+      return { id: "bot_home", kind };
   }
 };
 
@@ -1157,6 +1164,23 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             : userAction(state, scopedThreadKey(ref), (current) =>
                 upsertSurface(current, threadSurface(threadId)),
               ),
+        ),
+      openBotHome: (ref) =>
+        set((state) =>
+          automaticUpdate(state, scopedThreadKey(ref), (current) => {
+            const surface: RightPanelSurface = { id: "bot_home", kind: "bot_home" };
+            if (
+              current.isOpen &&
+              current.activeSurfaceId === surface.id &&
+              current.surfaces.some((entry) => entry.id === surface.id)
+            ) {
+              return current;
+            }
+            const surfaces = current.surfaces.some((entry) => entry.id === surface.id)
+              ? current.surfaces
+              : [surface, ...current.surfaces];
+            return { ...current, isOpen: true, activeSurfaceId: surface.id, surfaces };
+          }),
         ),
       openLinkedThread: (ref, target) =>
         set((state) =>

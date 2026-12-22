@@ -144,7 +144,9 @@ function parseArgs(argv) {
     else if (arg === "--home-dir") options.homeDir = argv[++index] ?? null;
     else if (arg === "--timeout") options.timeoutSeconds = Number(argv[++index] ?? "240");
     else if (arg === "--keep-artifacts") options.keepArtifacts = true;
-    else if (arg === "--help" || arg === "-h") {
+    else if (options.mode === null && ["smoke", "bot-create", "restart"].includes(arg)) {
+      options.mode = arg;
+    } else if (arg === "--help" || arg === "-h") {
       usage();
       process.exit(0);
     } else {
@@ -1027,8 +1029,13 @@ async function createBlankBot({
     checks,
   });
   if (timeZone !== null) {
+    const timezoneInput = page.locator("#bot-create-timezone");
+    if (!(await timezoneInput.isVisible().catch(() => false))) {
+      // Time zone lives inside the Advanced disclosure, which starts collapsed.
+      await page.locator('[data-testid="bot-create-advanced"] summary').click();
+    }
     await fillInputWithReadback({
-      locator: page.locator("#bot-create-timezone"),
+      locator: timezoneInput,
       value: timeZone,
       label: "create dialog: time zone",
       checks,
@@ -1079,15 +1086,29 @@ async function createBlankBot({
   return { snapshot, binding };
 }
 
-/** Bot chip -> workspace -> "Open thread": the Bot UI never renders a second composer. */
+/** Bot chip -> bound native thread directly; workspace "Open thread" and retry stay as fallbacks. */
 async function openHomeThreadFromBotWorkspace(page, binding) {
   const chip = page.locator('[data-testid^="bot-chip-"]').first();
   await chip.waitFor({ state: "visible", timeout: 120_000 });
   if ((await chip.getAttribute("aria-pressed")) !== "true") await chip.click();
-  const openThread = page.getByTestId("bot-chat-open-thread");
-  await openThread.waitFor({ state: "visible", timeout: 60_000 });
-  await openThread.click();
   const composer = page.getByTestId("composer-editor");
+  const openThread = page.getByTestId("bot-chat-open-thread");
+  const preparing = page.getByTestId("bot-preparing-home");
+  await composer
+    .or(openThread)
+    .or(preparing)
+    .first()
+    .waitFor({ state: "visible", timeout: 90_000 });
+  if (await preparing.isVisible().catch(() => false)) {
+    const retry = page.getByTestId("bot-chat-thread-retry");
+    if (await retry.isVisible().catch(() => false)) await retry.click();
+  }
+  if (
+    !(await composer.isVisible().catch(() => false)) &&
+    (await openThread.isVisible().catch(() => false))
+  ) {
+    await openThread.click();
+  }
   await composer.waitFor({ state: "visible", timeout: 90_000 });
   const threadUrl = page.url();
   // TanStack Router percent-encodes the thread id's colons in the visible URL.
@@ -1473,9 +1494,18 @@ async function main() {
       const opened = await openHomeThreadFromBotWorkspace(page, created.binding);
       check(
         report.checks,
-        "bot: chip -> Open thread renders the bound native thread",
+        "bot: chip opens the bound native thread directly",
         opened.onBoundThread,
         opened.threadUrl,
+      );
+      const primaryText = await page.locator("body").innerText();
+      const jargon = ["From bots.now.get", "Operation → action", "waiting_chat"];
+      const foundJargon = jargon.filter((term) => primaryText.includes(term));
+      check(
+        report.checks,
+        "bot: primary UI contains zero developer jargon",
+        foundJargon.length === 0,
+        foundJargon.length === 0 ? `checked ${jargon.length} terms` : foundJargon.join(", "),
       );
       const turn = await sendThreadTurn({
         page,

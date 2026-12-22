@@ -136,7 +136,7 @@ export function BotTopBar({
               <SelectTrigger
                 size="xs"
                 variant="ghost"
-                aria-label={gt`Bot environment`}
+                aria-label={gt`Connected environment`}
                 data-testid="bots-machine-selector"
                 className="max-w-32 min-w-0"
                 disabled={machines.length === 0}
@@ -150,8 +150,8 @@ export function BotTopBar({
             }
             label={
               selectedMachine
-                ? gt`Bot environment · ${{ machine: selectedMachine.label }}`
-                : gt`Bot environment`
+                ? gt`Connected environment · ${{ machine: selectedMachine.label }}`
+                : gt`Connected environment`
             }
           />
           <SelectPopup align="end" alignItemWithTrigger={false}>

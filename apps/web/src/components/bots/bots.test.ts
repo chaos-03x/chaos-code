@@ -2,6 +2,7 @@ import {
   BotId,
   EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
   type BotNeedSummary,
   type BotSummary,
@@ -9,6 +10,7 @@ import {
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   buildBotCreateDraft,
   botGroupMessageIntentKey,
@@ -25,8 +27,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { BotHomePanel } from "./BotHomePanel";
 import { BotTopBar } from "./BotTopBar";
 import {
+  GroupsPanel,
   MachinePanel,
   NativeChatThread,
   resolveReconfirmTargetMachineId,
@@ -72,7 +76,6 @@ import {
   needsFromBotNow,
   reduceBotsControllerState,
   reduceMemoryEditorState,
-  switchPreflightSatisfied,
   switchSidebarView,
   threadControlToWorker,
   type BotsControllerState,
@@ -363,6 +366,12 @@ function groupRouteFixture(overrides: Partial<BotGroupRouteView> = {}): BotGroup
   };
 }
 
+function groupMessageFixture(
+  overrides: Partial<BotGroupRouteView["message"]> = {},
+): BotGroupRouteView["message"] {
+  return { ...groupRouteFixture().message, ...overrides };
+}
+
 function groupRunStopFixture(overrides: Partial<BotGroupRunStopView> = {}): BotGroupRunStopView {
   return {
     groupId: "group-1",
@@ -572,7 +581,9 @@ function seedSelectedBot(botId: BotId = BOT_ID) {
 }
 
 function mockInvoker(overrides: Partial<BotRpcInvoker>): BotRpcInvoker {
-  return { ...makeDefaultBotRpcInvoker(ENVIRONMENT_ID), ...overrides };
+  const base = { ...makeDefaultBotRpcInvoker(ENVIRONMENT_ID) };
+  delete base.summariesList;
+  return { ...base, ...overrides };
 }
 
 afterEach(() => {
@@ -861,6 +872,9 @@ describe("bots controller state transitions", () => {
       handToBotOpen: false,
       handToBotThread: null,
       handToBotThreadTitle: null,
+      workspaceOpen: false,
+      workspaceSection: "memory",
+      preparingBotId: null,
     };
     const switched = switchSidebarView(ui, "workers");
     expect(switched).toEqual({ ...ui, view: "workers" });
@@ -1508,8 +1522,8 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(botGroupMessageIntentKey({ groupId: "g", threadId: "t", text: "a" })).toBe("g|t|a");
   });
 
-  it("wires coordinator switch status, preflight, move, cancel and reconfirm actions", async () => {
-    let preflightInput: unknown;
+  it("switches machines directly through bots.switch.move, cancel and reconfirm without a manual preflight gate", async () => {
+    let preflightCalls = 0;
     let moveInput: Parameters<BotRpcInvoker["switchMove"]>[0] | undefined;
     let cancelInput: unknown;
     let reconfirmInput: unknown;
@@ -1533,8 +1547,8 @@ describe("bots live Stage 2-5 controller actions", () => {
           ok: true,
           value: workspaceSnapshotFixture({ switchStatus: coordinatorStateFixture() }),
         }),
-        switchPreflight: async (input) => {
-          preflightInput = input;
+        switchPreflight: async () => {
+          preflightCalls += 1;
           return { ok: true, value: preflightReportFixture() };
         },
         switchMove: async (input) => {
@@ -1558,30 +1572,13 @@ describe("bots live Stage 2-5 controller actions", () => {
     await useBotsStore.getState().loadSwitchStatus(BOT_ID);
     expect(useBotsStore.getState().controller.coordinatorState?.activeEpoch).toBe(1);
 
-    // Move stays off the wire until this Bot has a passing preflight for this target.
-    const blockedMove = await useBotsStore.getState().moveBot(BOT_ID, {
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-      expectedEpoch: 1,
-    });
-    expect(blockedMove.ok).toBe(false);
-    expect(moveInput).toBeUndefined();
-
-    const preflight = await useBotsStore.getState().runSwitchPreflight({
-      botId: BOT_ID,
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-    });
-    expect(preflight.ok).toBe(true);
-    expect(preflightInput).toEqual({
-      botId: BOT_ID,
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-    });
-
     const move = await useBotsStore.getState().moveBot(BOT_ID, {
       targetEnvironmentId: TARGET_ENVIRONMENT_ID,
       expectedEpoch: 1,
       sourceOffline: true,
     });
     expect(move.ok).toBe(true);
+    expect(preflightCalls).toBe(0);
     expect(moveInput).toMatchObject({
       botId: BOT_ID,
       targetEnvironmentId: TARGET_ENVIRONMENT_ID,
@@ -1594,7 +1591,6 @@ describe("bots live Stage 2-5 controller actions", () => {
       String(TARGET_ENVIRONMENT_ID),
     );
     expect(controllerAfterMove.coordinatorState?.activeEpoch).toBe(2);
-    expect(controllerAfterMove.switchPreflight).toBeNull();
 
     const paused = coordinatorStateFixture({
       status: "paused_switching",
@@ -1649,12 +1645,16 @@ describe("bots live Stage 2-5 controller actions", () => {
     });
   });
 
-  it("reuses the move clientRequestId on retry and clears it after the move settles", async () => {
+  it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {
     const moveInputs: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
     let attempts = 0;
+    let preflightCalls = 0;
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        switchPreflight: async () => ({ ok: true, value: preflightReportFixture() }),
+        switchPreflight: async () => {
+          preflightCalls += 1;
+          return { ok: true, value: preflightReportFixture() };
+        },
         switchMove: async (input) => {
           moveInputs.push(input);
           attempts += 1;
@@ -1669,10 +1669,6 @@ describe("bots live Stage 2-5 controller actions", () => {
       }),
     );
     seedSelectedBot();
-    await useBotsStore.getState().runSwitchPreflight({
-      botId: BOT_ID,
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-    });
     const intent = { targetEnvironmentId: TARGET_ENVIRONMENT_ID, expectedEpoch: 1 };
 
     const failed = await useBotsStore.getState().moveBot(BOT_ID, intent);
@@ -1684,27 +1680,17 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(moveInputs).toHaveLength(2);
     expect(moveInputs[0]?.clientRequestId).toBeTruthy();
     expect(moveInputs[1]?.clientRequestId).toBe(moveInputs[0]?.clientRequestId);
-    expect(useBotsStore.getState().controller.switchPreflight).toBeNull();
 
-    // The settled move is acknowledged and its stale preflight is cleared, so the next identical
-    // intent must preflight again before it gets a fresh key.
-    const unverifiedNext = await useBotsStore.getState().moveBot(BOT_ID, {
-      ...intent,
-      expectedEpoch: 2,
-    });
-    expect(unverifiedNext.ok).toBe(false);
-    expect(moveInputs).toHaveLength(2);
-    await useBotsStore.getState().runSwitchPreflight({
-      botId: BOT_ID,
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-    });
+    // The settled move is acknowledged, so the next move is a new intent with a fresh key.
     const next = await useBotsStore.getState().moveBot(BOT_ID, {
       ...intent,
       expectedEpoch: 2,
     });
     expect(next.ok).toBe(true);
+    expect(moveInputs).toHaveLength(3);
     expect(moveInputs[2]?.clientRequestId).toBeTruthy();
     expect(moveInputs[2]?.clientRequestId).not.toBe(moveInputs[0]?.clientRequestId);
+    expect(preflightCalls).toBe(0);
   });
 
   it("wires backup create/verify and read-only import plan/apply actions", async () => {
@@ -1925,15 +1911,8 @@ describe("desktop Machine controls unified switch flow", () => {
   ];
   const renderMachine = (controller: BotsControllerState): string =>
     renderToStaticMarkup(createElement(MachinePanel, { controller, botId: BOT_ID, machines }));
-  const buttonTag = (html: string, testId: string): string => {
-    const match = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html);
-    expect(match).not.toBeNull();
-    return match?.[0] ?? "";
-  };
-  const buttonDisabled = (html: string, testId: string): boolean =>
-    /\sdisabled(?:=""|="true"|(?=[\s>]))/.test(buttonTag(html, testId));
 
-  it("uses move, cancel and reconfirm RPCs and never renders legacy initiate/commit bypasses", () => {
+  it("switches machines through one direct control without a preflight gate and keeps legacy bypasses out", () => {
     const controllerSource = readSource("useBotsController.ts");
     expect(controllerSource).toContain("client[BOT_WS_METHODS.switchMove]");
     expect(controllerSource).toContain("client[BOT_WS_METHODS.switchCancel]");
@@ -1944,103 +1923,60 @@ describe("desktop Machine controls unified switch flow", () => {
     expect(controllerSource).toMatch(/idempotency\.acknowledge\(BOT_WS_METHODS\.switchMove/);
     expect(controllerSource).not.toContain("switchInitiate");
     expect(controllerSource).not.toContain("switchCommit");
+    // moveBot no longer blocks on a manual client preflight gate.
+    expect(controllerSource).not.toContain("switchPreflightSatisfied(controller.switchPreflight");
+
+    const homeSource = readSource("BotHomePanel.tsx");
+    expect(homeSource).toContain('data-testid="bot-machine-switcher"');
+    expect(homeSource).toContain("gt`Run on:`");
+    expect(homeSource).toContain("useBotsStore.getState().moveBot(");
+    expect(homeSource).toContain("useBotsStore.getState().cancelSwitch(");
+    expect(homeSource).toContain("useBotsStore.getState().reconfirmCoordinator(");
+    expect(homeSource).not.toContain("Run preflight");
+    expect(homeSource).not.toContain("Target environment ID");
 
     const viewSource = readSource("BotWorkspaceView.tsx");
-    expect(viewSource).toContain("useBotsStore.getState().moveBot(");
-    expect(viewSource).toContain("useBotsStore.getState().cancelSwitch(");
-    expect(viewSource).toContain("useBotsStore.getState().reconfirmCoordinator(");
-    expect(viewSource).toContain("gt`Move Bot`");
-    expect(viewSource).toContain("gt`Cancel switch`");
-    expect(viewSource).toContain("gt`Reconfirm coordinator`");
+    expect(viewSource).toContain("BotMachineSwitcher");
+    expect(viewSource).not.toContain("Run preflight");
+    expect(viewSource).not.toContain("Target environment ID");
     expect(viewSource).not.toContain("Initiate switch");
     expect(viewSource).not.toContain("Commit switch");
-    expect(viewSource).not.toContain("initiateSwitch");
-    expect(viewSource).not.toContain("commitSwitch");
-
-    const preflight = preflightReportFixture();
-    expect(switchPreflightSatisfied(preflight, String(TARGET_ENVIRONMENT_ID), BOT_ID)).toBe(true);
-    expect(switchPreflightSatisfied(preflight, String(ENVIRONMENT_ID), BOT_ID)).toBe(false);
-    expect(switchPreflightSatisfied(preflight, String(TARGET_ENVIRONMENT_ID), OTHER_BOT_ID)).toBe(
-      false,
-    );
-    expect(
-      switchPreflightSatisfied(
-        preflightReportFixture({ ok: false }),
-        String(TARGET_ENVIRONMENT_ID),
-        BOT_ID,
-      ),
-    ).toBe(false);
-    expect(switchPreflightSatisfied(null, String(TARGET_ENVIRONMENT_ID), BOT_ID)).toBe(false);
 
     const activeHtml = renderMachine(
-      controllerFixture({
-        coordinatorState: coordinatorStateFixture({
-          activeMachineId: "machine-a",
-          status: "active",
-          activeEpoch: 1,
-        }),
-        switchPreflight: preflight,
-      }),
-    );
-    expect(activeHtml).toContain('data-testid="bot-machine-panel"');
-    expect(activeHtml).toContain("Move Bot");
-    expect(buttonDisabled(activeHtml, "bot-switch-move")).toBe(false);
-    expect(activeHtml).not.toContain("Cancel switch");
-    expect(activeHtml).not.toContain("Reconfirm coordinator");
-    expect(activeHtml).not.toContain("Initiate switch");
-    expect(activeHtml).not.toContain("Commit switch");
-
-    const sameTargetHtml = renderMachine(
       controllerFixture({
         coordinatorState: coordinatorStateFixture({
           activeMachineId: String(TARGET_ENVIRONMENT_ID),
           status: "active",
           activeEpoch: 1,
         }),
-        switchPreflight: preflight,
       }),
     );
-    expect(buttonDisabled(sameTargetHtml, "bot-switch-move")).toBe(true);
+    expect(activeHtml).toContain('data-testid="bot-machine-panel"');
+    expect(activeHtml).toContain('data-testid="bot-machine-switcher"');
+    expect(activeHtml).toContain("Run on:");
+    expect(activeHtml).not.toContain("Run preflight");
+    expect(activeHtml).not.toContain("Target environment ID");
+    expect(activeHtml).not.toContain("bot-switch-move");
+    expect(activeHtml).not.toContain("Cancel switch");
+    expect(activeHtml).not.toContain("Reconfirm");
+    expect(activeHtml).not.toContain("Initiate switch");
+    expect(activeHtml).not.toContain("Commit switch");
 
-    const pausedWithPreflightHtml = renderMachine(
+    const activeWorkersHtml = renderMachine(
       controllerFixture({
         coordinatorState: coordinatorStateFixture({
-          status: "paused_switching",
-          activeMachineId: "machine-a",
-          pendingSwitchId: "switch-1",
+          activeMachineId: String(TARGET_ENVIRONMENT_ID),
+          status: "active",
+          activeEpoch: 1,
         }),
-        switchPreflight: preflight,
+        shell: {
+          ...createInitialBotsControllerState().shell,
+          workers: [worker({ title: "Running release checks" })],
+        },
       }),
     );
-    expect(buttonDisabled(pausedWithPreflightHtml, "bot-switch-move")).toBe(true);
-
-    const restoringUnverifiedHtml = renderMachine(
-      controllerFixture({
-        coordinatorState: coordinatorStateFixture({
-          status: "recovering",
-          activeMachineId: "restore-pending",
-          pendingSwitchId: null,
-        }),
-      }),
-    );
-    expect(restoringUnverifiedHtml).toContain("Reconfirm coordinator");
-    expect(buttonDisabled(restoringUnverifiedHtml, "bot-switch-reconfirm")).toBe(true);
-
-    const restoringVerifiedHtml = renderMachine(
-      controllerFixture({
-        coordinatorState: coordinatorStateFixture({
-          status: "recovering",
-          activeMachineId: "revoked-superseded",
-          pendingSwitchId: null,
-        }),
-        switchPreflight: preflight,
-      }),
-    );
-    expect(buttonDisabled(restoringVerifiedHtml, "bot-switch-reconfirm")).toBe(false);
-
-    const waitingHtml = renderMachine(controllerFixture());
-    expect(waitingHtml).toContain('data-testid="bot-switch-move"');
-    expect(waitingHtml).toContain('data-testid="bot-switch-move-gate"');
+    expect(activeWorkersHtml).toContain('data-testid="bot-machine-activity-warning"');
+    expect(activeWorkersHtml).toContain("active work");
 
     const pausedHtml = renderMachine(
       controllerFixture({
@@ -2050,8 +1986,8 @@ describe("desktop Machine controls unified switch flow", () => {
         }),
       }),
     );
+    expect(pausedHtml).toContain('data-testid="bot-switch-cancel"');
     expect(pausedHtml).toContain("Cancel switch");
-    expect(pausedHtml).not.toContain("Reconfirm coordinator");
 
     const pausedWithoutPendingHtml = renderMachine(
       controllerFixture({
@@ -2072,14 +2008,25 @@ describe("desktop Machine controls unified switch flow", () => {
         }),
       }),
     );
-    expect(recoveringHtml).toContain("Reconfirm coordinator");
+    expect(recoveringHtml).toContain('data-testid="bot-switch-reconfirm"');
+    expect(recoveringHtml).toContain("Reconfirm");
     expect(recoveringHtml).not.toContain("Cancel switch");
+
+    const sentinelHtml = renderMachine(
+      controllerFixture({
+        coordinatorState: coordinatorStateFixture({
+          status: "recovering",
+          activeMachineId: "restore-pending",
+          pendingSwitchId: null,
+        }),
+      }),
+    );
+    expect(sentinelHtml).toContain('data-testid="bot-switch-reconfirm"');
   });
 
-  it("surfaces revokedSource false as a non-blocking Machine panel notice", async () => {
+  it("surfaces revokedSource false as a plain-language Machine panel notice", async () => {
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        switchPreflight: async () => ({ ok: true, value: preflightReportFixture() }),
         switchMove: async () => ({
           ok: true,
           value: switchMoveResultFixture({ revokedSource: false }),
@@ -2087,21 +2034,18 @@ describe("desktop Machine controls unified switch flow", () => {
       }),
     );
     seedSelectedBot();
-    await useBotsStore.getState().runSwitchPreflight({
-      botId: BOT_ID,
-      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
-    });
     const moved = await useBotsStore.getState().moveBot(BOT_ID, {
       targetEnvironmentId: TARGET_ENVIRONMENT_ID,
       expectedEpoch: 1,
     });
     expect(moved.ok).toBe(true);
     const controller = useBotsStore.getState().controller;
-    expect(controller.notice).toContain("former host did not confirm local revocation");
+    expect(controller.notice).toContain("old machine did not confirm it stopped this Bot");
+    expect(controller.notice).not.toContain("fenced by H");
     expect(controller.coordinatorState?.activeMachineId).toBe(String(TARGET_ENVIRONMENT_ID));
     const html = renderMachine(controller);
     expect(html).toContain('data-testid="bot-machine-notice"');
-    expect(html).toContain("old writes are fenced by H");
+    expect(html).toContain("old machine did not confirm it stopped this Bot");
   });
 
   it("resolves sentinel reconfirm targets to the selected real machine or local environment", () => {
@@ -2358,7 +2302,7 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
     expect(view).toContain('data-testid="bot-chat-open-thread"');
     expect(view).toContain('data-testid="bot-chat-thread-retry"');
     expect(view).toContain('to: "/$environmentId/$threadId"');
-    expect(view).toContain("openHomeChat");
+    expect(view).toContain("openBotHomeThread");
 
     // Retrying goes through bots.homeChat.open and reports whatever binding it produced.
     setBotRpcInvokerFactoryForTest(() =>
@@ -2617,6 +2561,585 @@ describe("desktop Bot UI Stage 2 Wave 2-C2 recovery actions", () => {
     expect(html).toContain("Control: Taken over");
     expect(html).toContain('data-testid="worker-latest-run-thread-1"');
     expect(html).toContain("Latest run: run-latest-1");
+  });
+});
+
+describe("desktop Orca Bot home, create and live sync flows", () => {
+  const noop = () => {};
+  const readSource = (file: string): string =>
+    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+
+  it("renders Needs you, In progress and Waiting without developer jargon", () => {
+    const needs = needsFromBotNow(
+      BOT_ID,
+      {
+        needsYou: 1,
+        working: 1,
+        needs: [{ kind: "approval", key: "deploy", title: "Approve deploy", chatId: "chat-home" }],
+        passiveWaits: [{ key: "ci", label: "Waiting on CI", chatId: "chat-home" }],
+      },
+      T0,
+    );
+    const machines = [
+      {
+        environmentId: ENVIRONMENT_ID,
+        label: "Mac Mini",
+        connected: true,
+        machine: "mac-mini" as const,
+      },
+    ];
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...createInitialBotsControllerState().shell,
+        bots: [botSummary({ needsYou: 1, working: 1 })],
+        items: [
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-1", title: "Update release notes", status: "working" }),
+          ),
+        ],
+        workers: [worker({ title: "Investigate login", status: "running" })],
+        needs,
+      },
+      waits: [
+        waitFixture({
+          waitId: "wait-1",
+          kind: "waiting_chat",
+          reason: "Ship release?",
+          status: "active",
+        }),
+      ],
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: { runStatus: "running", latestRunId: "run-1" },
+      },
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines,
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bot-home-panel"');
+    expect(html).toContain('data-testid="bot-home-settings"');
+    expect(html).toContain('data-testid="bot-machine-switcher"');
+    expect(html).toContain("Run on:");
+    expect(html).toContain("Needs you");
+    expect(html).toContain("Ship release?");
+    expect(html).toContain("Approve");
+    expect(html).toContain("In progress");
+    expect(html).toContain("Investigate login");
+    expect(html).toContain("Update release notes");
+    expect(html).toContain("Waiting");
+    expect(html).toContain("Waiting on CI");
+    expect(html).toContain("Waiting on event");
+    expect(html).not.toContain("From bots.now.get");
+    expect(html).not.toContain("waiting_chat");
+    expect(html).not.toContain("owner_action");
+    expect(html).not.toContain("Operation → action");
+  });
+
+  it("routes a Bot chip directly to its bound native thread, retrying only while not ready", async () => {
+    let workspaceCalls = 0;
+    let ensureCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              {
+                bot: botRecord(),
+                now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+              },
+            ],
+          },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              homeChat: chatFixture({
+                environmentId: ENVIRONMENT_ID,
+                threadId: THREAD_ID,
+                generation: 1,
+                locationState: "preparing",
+              }),
+              chats: [],
+            }),
+          };
+        },
+        chatsEnsureReady: async () => {
+          ensureCalls += 1;
+          if (ensureCalls === 1) {
+            return {
+              ok: true,
+              value: {
+                chat: chatFixture({
+                  environmentId: ENVIRONMENT_ID,
+                  threadId: THREAD_ID,
+                  generation: 1,
+                  locationState: "preparing",
+                }),
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              chat: chatFixture({
+                environmentId: ENVIRONMENT_ID,
+                threadId: THREAD_ID,
+                generation: 2,
+                locationState: "ready",
+              }),
+            },
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+
+    const preparing = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(preparing.kind).toBe("preparing");
+    expect(useBotsStore.getState().ui.preparingBotId).toBe(BOT_ID);
+
+    const ready = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(ready).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: ENVIRONMENT_ID, threadId: THREAD_ID },
+    });
+    expect(workspaceCalls).toBe(1);
+    expect(ensureCalls).toBe(2);
+    expect(useBotsStore.getState().ui.preparingBotId).toBeNull();
+    expect(useBotsStore.getState().controller.selectedBotId).toBe(BOT_ID);
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${THREAD_ID}`]?.botId,
+    ).toBe(BOT_ID);
+
+    const sidebar = NodeFS.readFileSync(new URL("../Sidebar.tsx", import.meta.url), "utf8");
+    expect(sidebar).toContain("openBotHomeThread");
+    expect(sidebar).toContain("navigateToThread(opened.threadRef)");
+    const route = NodeFS.readFileSync(new URL("../../routes/_chat.tsx", import.meta.url), "utf8");
+    expect(route).toContain("workspaceOpen || preparingBotId !== null");
+    expect(route).not.toContain("selectedBotId !== null && !modalOpen");
+
+    const chatView = readSource("../ChatView.tsx");
+    expect(chatView).toContain("resolveBotThread(activeThreadRef)");
+    expect(chatView).toContain("openBotHome(activeThreadRef)");
+  });
+
+  it("recognises a Bot-bound native thread after a direct reload from summaries and workspace bindings", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              {
+                bot: botRecord(),
+                now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+              },
+            ],
+          },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({
+            homeChat: chatFixture({
+              environmentId: ENVIRONMENT_ID,
+              threadId: THREAD_ID,
+              generation: 1,
+              locationState: "ready",
+            }),
+            chats: [],
+          }),
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    expect(useBotsStore.getState().controller.botRecords).toHaveLength(1);
+
+    const found = await useBotsStore
+      .getState()
+      .resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, THREAD_ID));
+    expect(found).toBe(true);
+    const binding =
+      useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${THREAD_ID}`];
+    expect(binding?.botId).toBe(BOT_ID);
+    expect(binding?.chatKind).toBe("home");
+
+    const normalThread = ThreadId.make("thread-normal");
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, normalThread)),
+    ).toBe(false);
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${normalThread}`],
+    ).toBeUndefined();
+  });
+
+  it("creates an Orca Bot with purpose-seeded SOUL.md, model selection, machine, projects and auto timezone", async () => {
+    const createInputs: Array<Parameters<BotRpcInvoker["create"]>[0]> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        create: async (input) => {
+          createInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              bot: botRecord(),
+              homeChat: chatFixture({
+                environmentId: ENVIRONMENT_ID,
+                threadId: THREAD_ID,
+                generation: 1,
+                locationState: "ready",
+              }),
+              skills: [],
+            },
+          };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+    };
+    const result = await useBotsStore.getState().createBot({
+      name: "Release helper",
+      templateId: null,
+      purpose: "Own release notes and watch CI",
+      mascot: "🦊",
+      defaultMachine: "mac-mini",
+      modelSelection,
+      projectIds: [ProjectId.make("project-1")],
+      clientRequestId: "orca-create-1",
+    });
+    expect(result.ok).toBe(true);
+    expect(createInputs).toHaveLength(1);
+    const input = createInputs[0]!;
+    expect(input.name).toBe("Release helper");
+    expect(input.mascot).toBe("🦊");
+    expect(input.defaultMachine).toBe("mac-mini");
+    expect(input.modelSelection).toEqual(modelSelection);
+    expect(input.projectIds).toEqual([ProjectId.make("project-1")]);
+    expect(input.goal).toBe("Own release notes and watch CI");
+    expect(input.timeZone).toBe(defaultAutomationTimeZone());
+    expect(input.soulContent).toContain("## Goal\nOwn release notes and watch CI");
+    expect(input.soulContent).toContain(`## Time zone\n${defaultAutomationTimeZone()}`);
+
+    const dialog = readSource("BotCreateDialog.tsx");
+    expect(dialog).toContain('id="bot-create-purpose"');
+    expect(dialog).toContain('id="bot-create-model"');
+    expect(dialog).toContain('data-testid="bot-create-advanced"');
+    expect(dialog).toContain('id="bot-create-timezone"');
+    expect(dialog).toContain("Intl.DateTimeFormat().resolvedOptions().timeZone");
+    expect(dialog).toContain("templates.length > 0");
+    expect(dialog).not.toContain("No templates from server");
+    expect(dialog).not.toContain("A non-empty goal also creates");
+    expect(dialog).not.toContain("Sent with the goal");
+    expect(dialog).not.toContain('id="bot-create-goal"');
+  });
+
+  it("batches homepage summaries in one bots.summaries.list call instead of per-bot bots.now.get", async () => {
+    const calls: string[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        list: async () => {
+          calls.push("bots.list");
+          return { ok: false, error: { kind: "unknown", message: "should not be called" } };
+        },
+        nowGet: async () => {
+          calls.push("bots.now.get");
+          return { ok: false, error: { kind: "unknown", message: "should not be called" } };
+        },
+        summariesList: async (input) => {
+          calls.push(`bots.summaries.list:${JSON.stringify(input ?? {})}`);
+          return {
+            ok: true,
+            value: {
+              summaries: [
+                {
+                  bot: botRecord(),
+                  now: {
+                    needsYou: 1,
+                    working: 1,
+                    needs: [
+                      {
+                        kind: "approval",
+                        key: "deploy",
+                        title: "Approve deploy",
+                        chatId: "chat-home",
+                      },
+                    ],
+                    passiveWaits: [],
+                  },
+                },
+                {
+                  bot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }),
+                  now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+                },
+              ],
+            },
+          };
+        },
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+
+    expect(calls).toEqual(["bots.summaries.list:{}"]);
+    const controller = useBotsStore.getState().controller;
+    expect(controller.botRecords.map((record) => record.name)).toEqual(["Alpha", "Beta"]);
+    expect(controller.shell.bots.find((bot) => bot.id === BOT_ID)?.needsYou).toBe(1);
+    expect(controller.shell.bots.find((bot) => bot.id === BOT_ID)?.working).toBe(1);
+    expect(controller.globalNeedsYou).toBe(1);
+  });
+
+  it("paginates group threads and messages scoped strictly to the selected group and thread", async () => {
+    const threadInputs: unknown[] = [];
+    const messageInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({
+          ok: true,
+          value: {
+            groups: [groupFixture(), groupFixture({ id: "group-2", name: "Other Room" })],
+          },
+        }),
+        groupsThreadsList: async (input) => {
+          threadInputs.push(input);
+          if (input.groupId !== "group-1") {
+            return { ok: true, value: { threads: [], nextCursor: null } };
+          }
+          return {
+            ok: true,
+            value: {
+              threads: [groupThreadFixture()],
+              nextCursor: input.cursor === undefined ? "cursor-1" : null,
+            },
+          };
+        },
+        groupsMessagesList: async (input) => {
+          messageInputs.push(input);
+          if (input.afterSequence !== undefined) {
+            return {
+              ok: true,
+              value: {
+                messages: [groupMessageFixture({ id: "m3", sequence: 3, text: "Third message" })],
+                hasMore: false,
+                latestSequence: 3,
+              },
+            };
+          }
+          if (input.beforeSequence !== undefined) {
+            return {
+              ok: true,
+              value: {
+                messages: [groupMessageFixture({ id: "m0", sequence: 0, text: "Older message" })],
+                hasMore: false,
+                latestSequence: 2,
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              messages: [
+                groupMessageFixture({ id: "m1", sequence: 1, text: "First message" }),
+                groupMessageFixture({ id: "m2", sequence: 2, text: "Second message" }),
+              ],
+              hasMore: true,
+              latestSequence: 2,
+            },
+          };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    await useBotsStore.getState().loadGroups();
+    await useBotsStore.getState().selectGroup("group-1");
+    expect(threadInputs).toEqual([{ groupId: "group-1", limit: 30 }]);
+    expect(useBotsStore.getState().controller.groupThreads.map((thread) => thread.id)).toEqual([
+      "group-thread-1",
+    ]);
+    expect(useBotsStore.getState().controller.groupThreadsNextCursor).toBe("cursor-1");
+
+    await useBotsStore.getState().selectGroupThread("group-1", "group-thread-1");
+    expect(messageInputs).toEqual([{ groupId: "group-1", threadId: "group-thread-1" }]);
+    let controller = useBotsStore.getState().controller;
+    expect(controller.groupMessages.map((message) => message.id)).toEqual(["m1", "m2"]);
+    expect(controller.groupMessagesLatestSequence).toBe(2);
+    expect(controller.groupMessagesHasMore).toBe(true);
+
+    await useBotsStore.getState().loadOlderGroupMessages();
+    expect(messageInputs[1]).toEqual({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      beforeSequence: 1,
+    });
+    controller = useBotsStore.getState().controller;
+    expect(controller.groupMessages.map((message) => message.id)).toEqual(["m0", "m1", "m2"]);
+
+    await useBotsStore.getState().pollGroupMessages();
+    expect(messageInputs[2]).toEqual({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      afterSequence: 2,
+    });
+    controller = useBotsStore.getState().controller;
+    expect(controller.groupMessages.map((message) => message.id)).toEqual(["m0", "m1", "m2", "m3"]);
+
+    const html = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
+    expect(html).toContain('data-testid="bot-group-messages"');
+    expect(html).toContain("Mentions only");
+    expect(html).toContain("You");
+    expect(html).toContain("Older message");
+    expect(html).toContain("Third message");
+    expect(html).not.toContain("senderKind");
+    expect(html).not.toContain("replyMode");
+
+    const inputCountBeforeSwitch = messageInputs.length;
+    await useBotsStore.getState().selectGroup("group-2");
+    controller = useBotsStore.getState().controller;
+    expect(controller.selectedGroupId).toBe("group-2");
+    expect(controller.selectedGroupThreadId).toBeNull();
+    expect(controller.groupMessages).toEqual([]);
+    expect(controller.groupThreads).toEqual([]);
+    await useBotsStore.getState().pollGroupMessages();
+    await useBotsStore.getState().loadOlderGroupMessages();
+    expect(messageInputs).toHaveLength(inputCountBeforeSwitch);
+
+    const view = readSource("BotWorkspaceView.tsx");
+    expect(view).not.toContain("groupRoutes.slice(0, 6)");
+    expect(view).not.toContain("{route.message.senderKind}");
+    expect(view).not.toContain("{group.replyMode.kind}");
+  });
+
+  it("clears an answered wait when bots.changes.list reports a wait update", async () => {
+    let phase = 0;
+    let summariesCalls = 0;
+    let workspaceCalls = 0;
+    const changesInputs: unknown[] = [];
+    const activeWait = waitFixture({
+      waitId: "wait-1",
+      kind: "approval",
+      reason: "Approve deploy",
+      status: "active",
+    });
+    const activeNow = {
+      needsYou: 1,
+      working: 0,
+      needs: [{ kind: "approval", key: "wait-1", title: "Approve deploy", chatId: "chat-home" }],
+      passiveWaits: [],
+    };
+    const resolvedNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => {
+          summariesCalls += 1;
+          return {
+            ok: true,
+            value: {
+              summaries: [{ bot: botRecord(), now: phase === 0 ? activeNow : resolvedNow }],
+            },
+          };
+        },
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              waits: phase === 0 ? [activeWait] : [],
+              now: phase === 0 ? activeNow : resolvedNow,
+              changeSeq: 0,
+            }),
+          };
+        },
+        changesList: async (input) => {
+          changesInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              latestSeq: 1,
+              changes: [
+                {
+                  seq: 1,
+                  resourceKind: "wait",
+                  resourceId: "wait-1",
+                  botId: BOT_ID,
+                  version: 2,
+                  deleted: false,
+                  createdAt: T0,
+                },
+              ],
+              resetRequired: false,
+              hasMore: false,
+            },
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(useBotsStore.getState().controller.waits).toHaveLength(1);
+    expect(useBotsStore.getState().controller.globalNeedsYou).toBe(1);
+
+    phase = 1;
+    const poll = await useBotsStore.getState().pollBotChanges();
+    expect(poll.error).toBeUndefined();
+    expect(changesInputs).toEqual([{ sinceSeq: 0, limit: 200 }]);
+    const controller = useBotsStore.getState().controller;
+    expect(controller.waits).toEqual([]);
+    expect(controller.shell.needs).toEqual([]);
+    expect(controller.globalNeedsYou).toBe(0);
+    expect(controller.shell.bots[0]?.needsYou).toBe(0);
+    expect(summariesCalls).toBe(2);
+    expect(workspaceCalls).toBe(2);
+
+    const view = readSource("BotWorkspaceView.tsx");
+    expect(view).toContain('data-testid="bot-diagnostics"');
+    expect(view).toContain("Recheck target receipt");
+    expect(view).toContain("manifestDigest");
+    expect(view).not.toContain("Operation → action → command → run");
+    expect(view).not.toContain("From bots.now.get");
+    expect(view).not.toContain("Comments load from persisted item history.");
+    expect(view).not.toContain("Active waits load from persisted Bot waits.");
+    expect(view).not.toContain("Run status comes from the thread's native run");
+    expect(view).not.toContain("Target environment ID");
+    expect(view).not.toContain("Run preflight");
   });
 });
 

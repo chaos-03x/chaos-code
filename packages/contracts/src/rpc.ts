@@ -777,8 +777,11 @@ export const WS_METHODS = {
   botGroupsList: "bots.groups.list",
   botGroupsCreate: "bots.groups.create",
   botGroupsThreadNew: "bots.groups.thread.new",
+  botGroupsThreadsList: "bots.groups.threads.list",
+  botGroupsMessagesList: "bots.groups.messages.list",
   botGroupsMessageSend: "bots.groups.message.send",
   botGroupsRunStop: "bots.groups.run.stop",
+  botSummariesList: "bots.summaries.list",
   botSwitchStatus: "bots.switch.status",
   botSwitchPreflight: "bots.switch.preflight",
   botSwitchInitiate: "bots.switch.initiate",
@@ -3600,6 +3603,8 @@ export const BotChangesListView = Schema.Struct({
   changes: Schema.Array(BotResourceChangeView),
   /** The caller's cursor is ahead of this database (a restore or a replaced database). */
   resetRequired: Schema.Boolean,
+  /** More rows exist after this page; omitted by older servers. */
+  hasMore: Schema.optionalKey(Schema.Boolean),
 });
 export type BotChangesListView = typeof BotChangesListView.Type;
 
@@ -3771,11 +3776,35 @@ const BotWaitsListInput = Schema.Struct({
   kind: Schema.optionalKey(TrimmedNonEmptyString),
 });
 
+const BotWorkersControlStateView = Schema.Literals([
+  "user_owned",
+  "bot_managed",
+  "user_taken_over",
+]);
+
 const BotWorkersListInput = Schema.Struct({
   botId: Schema.optionalKey(BotId),
-  status: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Native run state of the worker thread, never its control state. */
+  status: Schema.optionalKey(BotWorkerRunStatusView),
+  /** Who controls the worker thread; independent from its native run state. */
+  controlState: Schema.optionalKey(BotWorkersControlStateView),
   targetEnvironmentId: Schema.optionalKey(EnvironmentId),
 });
+
+export const BotSummariesListInput = Schema.Struct({
+  botIds: Schema.optionalKey(Schema.Array(BotId)),
+});
+export type BotSummariesListInput = typeof BotSummariesListInput.Type;
+
+export const BotSummariesListResult = Schema.Struct({
+  summaries: Schema.Array(
+    Schema.Struct({
+      bot: BotRecordView,
+      now: BotNowView,
+    }),
+  ),
+});
+export type BotSummariesListResult = typeof BotSummariesListResult.Type;
 
 const BotActionsListInput = Schema.Struct({
   botId: BotId,
@@ -3904,6 +3933,35 @@ const BotGroupsThreadNewInput = Schema.Struct({
   title: Schema.optionalKey(TrimmedNonEmptyString),
 });
 
+export const BotGroupsThreadsListInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  cursor: Schema.optionalKey(TrimmedNonEmptyString),
+  limit: Schema.optionalKey(PositiveInt),
+});
+export type BotGroupsThreadsListInput = typeof BotGroupsThreadsListInput.Type;
+
+export const BotGroupsThreadsListResult = Schema.Struct({
+  threads: Schema.Array(BotGroupThreadView),
+  nextCursor: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type BotGroupsThreadsListResult = typeof BotGroupsThreadsListResult.Type;
+
+export const BotGroupsMessagesListInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  threadId: TrimmedNonEmptyString,
+  beforeSequence: Schema.optionalKey(NonNegativeInt),
+  afterSequence: Schema.optionalKey(NonNegativeInt),
+  limit: Schema.optionalKey(PositiveInt),
+});
+export type BotGroupsMessagesListInput = typeof BotGroupsMessagesListInput.Type;
+
+export const BotGroupsMessagesListResult = Schema.Struct({
+  messages: Schema.Array(BotGroupMessageView),
+  hasMore: Schema.Boolean,
+  latestSequence: NonNegativeInt,
+});
+export type BotGroupsMessagesListResult = typeof BotGroupsMessagesListResult.Type;
+
 const BotGroupsMessageSendInput = Schema.Struct({
   groupId: TrimmedNonEmptyString,
   threadId: TrimmedNonEmptyString,
@@ -4000,6 +4058,12 @@ const WsBotWaitsListRpc = Rpc.make(WS_METHODS.botWaitsList, {
 const WsBotWorkersListRpc = Rpc.make(WS_METHODS.botWorkersList, {
   payload: BotWorkersListInput,
   success: Schema.Struct({ workers: Schema.Array(BotWorkerView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotSummariesListRpc = Rpc.make(WS_METHODS.botSummariesList, {
+  payload: BotSummariesListInput,
+  success: BotSummariesListResult,
   error: BotRpcFailure,
 });
 
@@ -4108,6 +4172,18 @@ const WsBotGroupsCreateRpc = Rpc.make(WS_METHODS.botGroupsCreate, {
 const WsBotGroupsThreadNewRpc = Rpc.make(WS_METHODS.botGroupsThreadNew, {
   payload: BotGroupsThreadNewInput,
   success: Schema.Struct({ thread: BotGroupThreadView }),
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsThreadsListRpc = Rpc.make(WS_METHODS.botGroupsThreadsList, {
+  payload: BotGroupsThreadsListInput,
+  success: BotGroupsThreadsListResult,
+  error: BotRpcFailure,
+});
+
+const WsBotGroupsMessagesListRpc = Rpc.make(WS_METHODS.botGroupsMessagesList, {
+  payload: BotGroupsMessagesListInput,
+  success: BotGroupsMessagesListResult,
   error: BotRpcFailure,
 });
 
@@ -4230,6 +4306,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotItemCommentsListRpc,
   WsBotWaitsListRpc,
   WsBotWorkersListRpc,
+  WsBotSummariesListRpc,
   WsBotWorkspaceGetRpc,
   WsBotChangesListRpc,
   WsBotHandoffThreadRpc,
@@ -4248,6 +4325,8 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotGroupsListRpc,
   WsBotGroupsCreateRpc,
   WsBotGroupsThreadNewRpc,
+  WsBotGroupsThreadsListRpc,
+  WsBotGroupsMessagesListRpc,
   WsBotGroupsMessageSendRpc,
   WsBotGroupsRunStopRpc,
   WsBotSwitchStatusRpc,

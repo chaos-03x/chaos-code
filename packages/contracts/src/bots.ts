@@ -10,6 +10,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { BotId, BotMemoryPath, BotWorkerControlState } from "./botMcp.ts";
+import { ModelSelection } from "./modelSelection.ts";
 import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";
 
 export const BotName = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
@@ -74,6 +75,8 @@ export const BotCreateInput = Schema.Struct({
   soulContent: Schema.optionalKey(Schema.String),
   /** Preferred execution environment; this server opens the chat when it is the local one. */
   preferredEnvironmentId: Schema.optionalKey(EnvironmentId),
+  /** Model the Home chat should launch with; omitted, the server picks its default. */
+  modelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   clientRequestId: Schema.optionalKey(BotClientRequestId),
 });
 export type BotCreateInput = typeof BotCreateInput.Type;

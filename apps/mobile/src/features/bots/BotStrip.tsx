@@ -1,15 +1,29 @@
-import { useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
-import { Pressable, ScrollView, View } from "react-native";
-import type { EnvironmentId } from "@t3tools/contracts";
-import type { BotSummary } from "@t3tools/contracts";
+import { useEffect, useState } from "react";
+import { AppState, Pressable, ScrollView, View } from "react-native";
+import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { useOpenThread } from "../threads/thread-inspector-navigation";
 import { resolveBotEnvironmentId } from "./botLogic";
-import { useMobileBots } from "./useMobileBots";
+import { resolveBotHomeThreadTarget, useMobileBots } from "./useMobileBots";
 import { useWorkspaceEnvironments } from "../../state/workspace";
+
+function useFocusAndForeground(): boolean {
+  const focused = useIsFocused();
+  const [foreground, setForeground] = useState(() => AppState.currentState === "active");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses bot polling while the app is backgrounded
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      setForeground(state === "active");
+    });
+    return () => subscription.remove();
+  }, []);
+  return focused && foreground;
+}
 
 function NeedsYouBadge(props: { readonly count: number }) {
   const gt = useGT();
@@ -24,47 +38,77 @@ function NeedsYouBadge(props: { readonly count: number }) {
   );
 }
 
-function BotChip(props: { readonly bot: BotSummary; readonly onPress: () => void }) {
+function BotChip(props: {
+  readonly bot: BotSummary;
+  readonly opening: boolean;
+  readonly onPress: () => void;
+  readonly onOpenInfo: () => void;
+}) {
   const gt = useGT();
+  const glyph = props.bot.mascot?.trim().slice(0, 2) ?? "";
   const label = gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`;
+  const statusLabel =
+    props.bot.status === "paused"
+      ? gt`Paused`
+      : props.bot.working > 0
+        ? gt`Working`
+        : props.bot.pinned === true
+          ? gt`Pinned`
+          : gt`Bot`;
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={props.onPress}
-      className="min-h-11 max-w-[220px] flex-row items-center gap-2 rounded-2xl border border-border bg-card px-3 py-2 active:opacity-70"
-    >
-      <View className="size-8 items-center justify-center rounded-full bg-subtle">
-        <SymbolView name="robot" size={18} tintColorClassName="accent-icon" />
-      </View>
-      <View className="min-w-0 flex-1">
-        <Text numberOfLines={1} className="font-t3-medium text-foreground">
-          {props.bot.name}
-        </Text>
-        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-          {props.bot.status === "paused"
-            ? gt`Paused`
-            : props.bot.working > 0
-              ? gt`Working`
-              : props.bot.pinned === true
-                ? gt`Pinned`
-                : gt`Bot`}
-        </Text>
-      </View>
-      <NeedsYouBadge count={props.bot.needsYou} />
-    </Pressable>
+    <View className="flex-row items-center rounded-2xl border border-border bg-card pr-1 active:opacity-80">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ busy: props.opening }}
+        disabled={props.opening}
+        onPress={props.onPress}
+        className="min-h-11 max-w-[200px] flex-row items-center gap-2 py-2 pl-3 pr-2 active:opacity-70"
+      >
+        <View className="size-8 items-center justify-center rounded-full bg-subtle">
+          {props.opening ? (
+            <AppActivityIndicator colorClassName="accent-icon" />
+          ) : glyph.length > 0 ? (
+            <Text className="text-sm font-t3-bold text-foreground">{glyph}</Text>
+          ) : (
+            <SymbolView name="robot" size={18} tintColorClassName="accent-icon" />
+          )}
+        </View>
+        <View className="min-w-0 flex-1">
+          <Text numberOfLines={1} className="font-t3-medium text-foreground">
+            {props.bot.name}
+          </Text>
+          <Text numberOfLines={1} className="text-xs text-foreground-muted">
+            {statusLabel}
+          </Text>
+        </View>
+        <NeedsYouBadge count={props.bot.needsYou} />
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Bot info and settings for ${{ name: props.bot.name }}`}
+        hitSlop={8}
+        onPress={props.onOpenInfo}
+        className="min-h-11 min-w-9 items-center justify-center rounded-xl active:opacity-70"
+      >
+        <SymbolView name="info.circle" size={16} tintColorClassName="accent-icon-muted" />
+      </Pressable>
+    </View>
   );
 }
 
 export function BotStrip(props: { readonly environmentId: EnvironmentId | null }) {
   const gt = useGT();
   const navigation = useNavigation();
+  const openThread = useOpenThread();
   const environments = useWorkspaceEnvironments();
   const environmentId = resolveBotEnvironmentId({
     selectedEnvironmentId: props.environmentId,
     environments,
   });
-  const { bots, loading, error, disabled, refresh } = useMobileBots(environmentId);
+  const active = useFocusAndForeground();
+  const { bots, loading, error, disabled, refresh } = useMobileBots(environmentId, active);
+  const [openingBotId, setOpeningBotId] = useState<string | null>(null);
 
   const openCreate = () => {
     navigation.navigate(
@@ -73,11 +117,33 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     );
   };
 
-  const openBot = (bot: BotSummary) => {
+  const openBotHome = (bot: BotSummary) => {
     navigation.navigate("BotHome", {
       botId: String(bot.id),
       ...(environmentId === null ? {} : { environmentId: String(environmentId) }),
     });
+  };
+
+  const openBot = async (bot: BotSummary) => {
+    if (environmentId === null) {
+      openBotHome(bot);
+      return;
+    }
+    const botKey = String(bot.id);
+    setOpeningBotId(botKey);
+    const result = await resolveBotHomeThreadTarget(environmentId, bot.id);
+    setOpeningBotId((current) => (current === botKey ? null : current));
+    // A null result means a newer tap superseded this read; that tap owns navigation.
+    if (result === null) return;
+    if (result.ok && result.value !== null) {
+      openThread({
+        environmentId: String(result.value.environmentId),
+        threadId: String(result.value.threadId),
+      });
+      return;
+    }
+    // The Home chat is not bound yet, so the BotHome screen finishes preparing it.
+    openBotHome(bot);
   };
 
   return (
@@ -133,7 +199,13 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           contentContainerStyle={{ gap: 8 }}
         >
           {bots.map((bot) => (
-            <BotChip key={String(bot.id)} bot={bot} onPress={() => openBot(bot)} />
+            <BotChip
+              key={String(bot.id)}
+              bot={bot}
+              opening={openingBotId === String(bot.id)}
+              onPress={() => void openBot(bot)}
+              onOpenInfo={() => openBotHome(bot)}
+            />
           ))}
         </ScrollView>
       )}

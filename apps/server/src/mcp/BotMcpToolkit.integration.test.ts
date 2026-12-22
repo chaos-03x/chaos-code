@@ -1,11 +1,16 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// oxlint-disable effecttsgo/node-builtin-import -- the fake linked peer hashes request keys exactly as PeerForwarding does.
+import * as NodeCrypto from "node:crypto";
+
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
@@ -21,8 +26,10 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
@@ -108,16 +115,48 @@ const mcpTestProvider = Schema.decodeSync(ServerProvider)({
   skills: [],
 });
 
+interface RuntimeHarnessState {
+  readonly threadLaunches: Array<ThreadLaunchService.ThreadLaunchInput>;
+  readonly threadMessages: Array<ThreadManagementService.ThreadManagementSendInput>;
+  readonly remotePeer: {
+    readonly threads: Map<string, { readonly threadId: ThreadId; readonly runId: RunId }>;
+    readonly launches: Array<{ readonly key: string; readonly params: Record<string, unknown> }>;
+    readonly attempts: Array<{
+      readonly key: string;
+      readonly environmentId: EnvironmentId;
+      readonly toolName: string;
+    }>;
+    disconnectAfterCreate: boolean;
+    nextId: number;
+  };
+}
+
+const makeRuntimeHarnessState = (): RuntimeHarnessState => ({
+  threadLaunches: [],
+  threadMessages: [],
+  remotePeer: {
+    threads: new Map(),
+    launches: [],
+    attempts: [],
+    disconnectAfterCreate: false,
+    nextId: 0,
+  },
+});
+
 let launchCount = 0;
 
-const layerConversationTestSupport = (options?: {
-  readonly launchControl?: { failNext: boolean } | undefined;
-}) =>
+const layerConversationTestSupport = (
+  options?: {
+    readonly launchControl?: { failNext: boolean } | undefined;
+  },
+  runtimeState?: RuntimeHarnessState,
+) =>
   Layer.mergeAll(
     Layer.succeed(
       ThreadLaunchService.ThreadLaunchService,
       ThreadLaunchService.ThreadLaunchService.of({
         launch: (input) => {
+          runtimeState?.threadLaunches.push(input);
           if (options?.launchControl?.failNext === true) {
             options.launchControl.failNext = false;
             return Effect.fail(
@@ -234,7 +273,7 @@ const layerHarness = (
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
-    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(PlatformNodeCrypto.layer),
   );
   const base =
     layerConversation === undefined
@@ -247,14 +286,133 @@ const layerHarness = (
  * The production wiring: the bot toolkit sits on the bot runtime, so MCP memory writes and the
  * snapshot store that remote hosts receive share one database.
  */
-const layerRuntimeHarness = (stateDir: string, options?: LayerHarnessOptions) =>
+const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
+  Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(ThreadManagementService.ThreadManagementService, (base) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...base,
+        sendToThread: (input) => {
+          runtimeState.threadMessages.push(input);
+          const runId = RunId.make(
+            `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
+          );
+          return Effect.succeed({
+            dispatch: { replayed: false, sequence: 0, storedEvents: [] } as never,
+            message: { id: input.messageId, threadId: input.threadId, runId } as never,
+            run: { id: runId, threadId: input.threadId } as never,
+            turnItem: null,
+            delivery: "queued" as const,
+          } satisfies ThreadManagementService.ThreadManagementSendResult);
+        },
+      }),
+    ),
+  ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
+
+const REMOTE_PEER_ENVIRONMENT_ID = EnvironmentId.make("env-remote-peer");
+
+const layerFakePeerForwarding = (runtimeState: RuntimeHarnessState) =>
+  Layer.succeed(
+    PeerForwarding.PeerForwarding,
+    PeerForwarding.PeerForwarding.of({
+      call: ((scope, tool, environmentId, params) => {
+        const record =
+          typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
+        if (environmentId !== REMOTE_PEER_ENVIRONMENT_ID) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
+            }),
+          );
+        }
+        if (tool.name !== "t3_thread_launch") {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `The fake remote peer only handles t3_thread_launch, not ${tool.name}.`,
+            }),
+          );
+        }
+        const clientRequestId =
+          typeof record["clientRequestId"] === "string" ? record["clientRequestId"] : "";
+        const key = `fwd:${NodeCrypto.createHash("sha256")
+          .update(`${scope.requestNamespace}\n${clientRequestId}`, "utf8")
+          .digest("hex")}`;
+        runtimeState.remotePeer.attempts.push({ key, environmentId, toolName: tool.name });
+        const existing = runtimeState.remotePeer.threads.get(key);
+        if (existing !== undefined) {
+          return Effect.succeed({
+            threadId: existing.threadId,
+            projectId: ProjectId.make(
+              typeof record["projectId"] === "string"
+                ? record["projectId"]
+                : "project:remote-peer-scratch",
+            ),
+            modelSelection: { instanceId: providerInstanceId, model: "mock-model" },
+            runId: existing.runId,
+            status: "running",
+          } as never);
+        }
+        runtimeState.remotePeer.nextId += 1;
+        const created = {
+          threadId: ThreadId.make(`thread:remote-peer-${runtimeState.remotePeer.nextId}`),
+          runId: RunId.make(`run:remote-peer-${runtimeState.remotePeer.nextId}`),
+        };
+        runtimeState.remotePeer.threads.set(key, created);
+        runtimeState.remotePeer.launches.push({ key, params: record });
+        if (runtimeState.remotePeer.disconnectAfterCreate) {
+          runtimeState.remotePeer.disconnectAfterCreate = false;
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message:
+                "The connection to the linked environment dropped before its reply arrived. The call may still have run there. Retry a read once.",
+            }),
+          );
+        }
+        return Effect.succeed({
+          threadId: created.threadId,
+          projectId: ProjectId.make(
+            typeof record["projectId"] === "string"
+              ? record["projectId"]
+              : "project:remote-peer-scratch",
+          ),
+          modelSelection: { instanceId: providerInstanceId, model: "mock-model" },
+          runId: created.runId,
+          status: "running",
+        } as never);
+      }) as PeerForwarding.PeerForwarding["Service"]["call"],
+      readThread: () =>
+        Effect.fail(new OrchestratorMcpFailure({ code: "orchestration_error", message: "unused" })),
+      interruptThread: () =>
+        Effect.fail(new OrchestratorMcpFailure({ code: "orchestration_error", message: "unused" })),
+      waitForThread: () =>
+        Effect.fail(new OrchestratorMcpFailure({ code: "orchestration_error", message: "unused" })),
+      links: (scope) =>
+        Effect.succeed({
+          environmentId: scope.environmentId,
+          links: [],
+          notListed: "Not listed: not linked yet.",
+        }),
+    }),
+  );
+
+const layerRuntimeHarness = (
+  stateDir: string,
+  options?: LayerHarnessOptions,
+  runtimeState: RuntimeHarnessState = makeRuntimeHarnessState(),
+) =>
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
     Layer.provideMerge(NodeServices.layer),
-    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(PlatformNodeCrypto.layer),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
-    Layer.provideMerge(layerConversationTestSupport({ launchControl: options?.launchControl })),
+    Layer.provideMerge(
+      layerConversationTestSupport({ launchControl: options?.launchControl }, runtimeState),
+    ),
+    Layer.provideMerge(layerFakePeerForwarding(runtimeState)),
     Layer.orDie,
   );
 
@@ -295,18 +453,21 @@ const withTempDir = <A, E>(
 const withRuntimeDir = <A, E>(
   use: (
     stateDir: string,
+    runtimeState: RuntimeHarnessState,
   ) => Effect.Effect<
     A,
     E,
     BotRuntimeLayer.BotRuntimeServices | McpServer.McpServer | FileSystem.FileSystem | Path.Path
   >,
+  options?: LayerHarnessOptions,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-mcp-runtime-" });
-    return yield* use(stateDir).pipe(
-      Effect.provide(layerRuntimeHarness(stateDir)),
+    const runtimeState = makeRuntimeHarnessState();
+    return yield* use(stateDir, runtimeState).pipe(
+      Effect.provide(layerRuntimeHarness(stateDir, options, runtimeState)),
       Effect.ensuring(
         Effect.gen(function* () {
           yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
@@ -3661,27 +3822,392 @@ it.effect(
           ),
         );
         expect(workers).toHaveLength(0);
+      }),
+    ),
+);
 
-        // A local dispatch without a thread still needs a launcher; it is a typed capability gap.
-        const localNoThread = yield* callTool(
+it.effect(
+  "bot_worker_dispatch launches a local native worker thread when no worker thread is reserved",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-launch";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "local-worker-item", title: "Local worker", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const launched = yield* callTool(
           "bot_worker_dispatch",
           {
-            clientRequestId: "local-no-thread-dispatch",
+            clientRequestId: "local-worker-launch",
             itemId,
             chatId,
-            payload: { prompt: "Run locally without a reserved thread" },
+            payload: { prompt: "Run the local worker" },
           },
           boundScope,
         );
-        expect(localNoThread.isError).toBe(true);
-        const localFailure = declaredFailure(localNoThread);
-        expect(localFailure).toMatchObject({
-          _tag: "OrchestratorMcpFailure",
-          code: "capability_denied",
+        expect(launched.isError).toBe(false);
+        const content = launched.structuredContent as Record<string, unknown>;
+        const workerThreadId = String(content["workerThreadId"] ?? "");
+        expect(workerThreadId.length).toBeGreaterThan(0);
+        expect(content).toMatchObject({
+          targetEnvironmentId: environmentId,
+          dispatchStatus: "launched",
+          remoteCommandKey: "command:bot:worker-dispatch:local-worker-launch",
+          remoteThreadKey: workerThreadId,
+          replayed: false,
         });
-        expect(String(localFailure?.["message"])).toMatch(/thread-launch adapter|workerThreadId/);
+
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadLaunches[0]).toMatchObject({
+          projectId: ProjectId.make("project:bot-mcp-native"),
+          title: "Run the local worker",
+          workspaceStrategy: { type: "root" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]).toMatchObject({
+          projectId: ProjectId.make("project:bot-mcp-native"),
+          commandId: "command:bot:worker-dispatch:local-worker-launch",
+          threadId: workerThreadId,
+          text: "Run the local worker",
+          mode: "queue",
+        });
+
+        const db = yield* BotDatabase.BotDatabase;
+        const rows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly worker_environment_id: string;
+                readonly target_environment_id: string;
+                readonly worker_thread_id: string;
+                readonly remote_thread_key: string | null;
+                readonly remote_command_key: string | null;
+                readonly remote_run_id: string | null;
+                readonly dispatch_status: string;
+              }>`
+                SELECT
+                  worker_environment_id,
+                  target_environment_id,
+                  worker_thread_id,
+                  remote_thread_key,
+                  remote_command_key,
+                  remote_run_id,
+                  dispatch_status
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"local-worker-launch"}
+              `,
+          ),
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          worker_environment_id: String(environmentId),
+          target_environment_id: String(environmentId),
+          worker_thread_id: workerThreadId,
+          remote_thread_key: workerThreadId,
+          remote_command_key: "command:bot:worker-dispatch:local-worker-launch",
+          dispatch_status: "launched",
+        });
+        expect(String(rows[0]?.remote_run_id ?? "")).toContain("run:bot-mcp-native:");
       }),
     ),
+);
+
+it.effect(
+  "bot_worker_dispatch forwards a blank remote dispatch through PeerForwarding and records the peer's accepted keys",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-worker-env";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "remote-launch-item", title: "Check the peer", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const result = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "review-worker-without-reserved-thread",
+            itemId,
+            chatId,
+            targetEnvironmentId: peerEnvironmentId,
+            payload: { prompt: "Start the worker" },
+          },
+          boundScope,
+        );
+        expect(result.isError).toBe(false);
+        const content = result.structuredContent as Record<string, unknown>;
+        const peerThreadId = String(content["workerThreadId"] ?? "");
+        expect(peerThreadId).toMatch(/^thread:remote-peer-/);
+        expect(content).toMatchObject({
+          targetEnvironmentId: peerEnvironmentId,
+          dispatchStatus: "launched",
+          remoteThreadKey: peerThreadId,
+          replayed: false,
+        });
+
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        const launch = runtime.remotePeer.launches[0];
+        if (launch === undefined) throw new Error("expected one remote launch");
+        expect(launch.params).toMatchObject({
+          scratch: true,
+          message: "Start the worker",
+          clientRequestId: "command:bot:worker-dispatch:review-worker-without-reserved-thread",
+        });
+        expect(String(content["remoteCommandKey"] ?? "")).toBe(launch.key);
+        expect(String(content["remoteCommandKey"] ?? "")).toMatch(/^fwd:[0-9a-f]{64}$/);
+        expect(runtime.threadLaunches).toHaveLength(0);
+
+        const db = yield* BotDatabase.BotDatabase;
+        const rows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly worker_environment_id: string;
+                readonly target_environment_id: string;
+                readonly worker_thread_id: string;
+                readonly remote_thread_key: string | null;
+                readonly remote_command_key: string | null;
+                readonly remote_run_id: string | null;
+                readonly dispatch_status: string;
+              }>`
+                SELECT
+                  worker_environment_id,
+                  target_environment_id,
+                  worker_thread_id,
+                  remote_thread_key,
+                  remote_command_key,
+                  remote_run_id,
+                  dispatch_status
+                FROM bot_workers
+                WHERE bot_id = ${botId}
+                  AND dispatch_id = ${"review-worker-without-reserved-thread"}
+              `,
+          ),
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          worker_environment_id: "env-remote-peer",
+          target_environment_id: "env-remote-peer",
+          worker_thread_id: peerThreadId,
+          remote_thread_key: peerThreadId,
+          remote_command_key: launch.key,
+          dispatch_status: "launched",
+        });
+        expect(String(rows[0]?.remote_run_id ?? "")).toMatch(/^run:remote-peer-/);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch recovers a remote launch after the peer created the thread but the reply was lost",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-disconnect";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "remote-disconnect-item", title: "Recover remote", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+        const args = {
+          clientRequestId: "remote-disconnect-retry",
+          itemId,
+          chatId,
+          targetEnvironmentId: peerEnvironmentId,
+          payload: { prompt: "Recover the remote worker" },
+        };
+
+        runtime.remotePeer.disconnectAfterCreate = true;
+        const lost = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(lost.isError).toBe(true);
+        expect(declaredFailure(lost)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        expect(runtime.remotePeer.threads.size).toBe(1);
+        expect(runtime.remotePeer.attempts).toHaveLength(1);
+        const launch = runtime.remotePeer.launches[0];
+        if (launch === undefined) throw new Error("expected one remote launch");
+        const remoteThread = runtime.remotePeer.threads.get(launch.key);
+        if (remoteThread === undefined) throw new Error("expected one remote thread");
+
+        const db = yield* BotDatabase.BotDatabase;
+        const selectWorkers = () =>
+          db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly worker_id: string;
+                  readonly dispatch_id: string;
+                  readonly command_id: string;
+                  readonly worker_thread_id: string;
+                  readonly remote_command_key: string | null;
+                  readonly remote_run_id: string | null;
+                  readonly dispatch_status: string;
+                }>`
+                  SELECT
+                    worker_id,
+                    dispatch_id,
+                    command_id,
+                    worker_thread_id,
+                    remote_command_key,
+                    remote_run_id,
+                    dispatch_status
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"remote-disconnect-retry"}
+                `,
+            ),
+          );
+        const afterLost = yield* selectWorkers();
+        expect(afterLost).toHaveLength(1);
+        expect(afterLost[0]).toMatchObject({
+          dispatch_id: "remote-disconnect-retry",
+          command_id: "command:bot:worker-dispatch:remote-disconnect-retry",
+          worker_thread_id: "",
+          remote_command_key: null,
+          dispatch_status: "unknown_outcome",
+        });
+        const workerId = String(afterLost[0]?.worker_id ?? "");
+
+        const recovered = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(recovered.isError).toBe(false);
+        const content = recovered.structuredContent as Record<string, unknown>;
+        expect(content).toMatchObject({
+          workerId,
+          workerThreadId: remoteThread.threadId,
+          targetEnvironmentId: peerEnvironmentId,
+          dispatchStatus: "launched",
+          remoteThreadKey: remoteThread.threadId,
+          remoteCommandKey: launch.key,
+          replayed: false,
+        });
+
+        // The retry sent the same forwarded request key; the peer replayed its created thread.
+        expect(runtime.remotePeer.attempts).toHaveLength(2);
+        expect(runtime.remotePeer.attempts[0]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.attempts[1]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        expect(runtime.remotePeer.threads.size).toBe(1);
+
+        const afterRecovery = yield* selectWorkers();
+        expect(afterRecovery).toHaveLength(1);
+        expect(afterRecovery[0]).toMatchObject({
+          worker_id: workerId,
+          dispatch_id: "remote-disconnect-retry",
+          worker_thread_id: remoteThread.threadId,
+          remote_command_key: launch.key,
+          remote_run_id: remoteThread.runId,
+          dispatch_status: "launched",
+        });
+      }),
+    ),
+);
+
+it.effect("bot_worker_dispatch fails closed for an unlinked peer", () =>
+  withRuntimeDir((_stateDir, runtime) =>
+    Effect.gen(function* () {
+      const botId = "bot-unlinked-peer";
+      yield* seedBot(botId);
+      yield* bindSession({
+        botId,
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+      expect(opened.isError).toBe(false);
+      const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+      const createdItem = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "unlinked-item", title: "Unlinked peer", chatId },
+        boundScope,
+      );
+      expect(createdItem.isError).toBe(false);
+      const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const result = yield* callTool(
+        "bot_worker_dispatch",
+        {
+          clientRequestId: "unlinked-peer-dispatch",
+          itemId,
+          chatId,
+          targetEnvironmentId: "env-unlinked-peer",
+          payload: { prompt: "Try the unlinked peer" },
+        },
+        boundScope,
+      );
+      expect(result.isError).toBe(true);
+      const failure = declaredFailure(result);
+      expect(failure).toMatchObject({ _tag: "OrchestratorMcpFailure" });
+      expect(["capability_denied", "invalid_request"]).toContain(String(failure?.["code"]));
+      expect(String(failure?.["message"] ?? "")).toMatch(/not linked|unavailable/i);
+      expect(runtime.remotePeer.launches).toHaveLength(0);
+      expect(runtime.remotePeer.attempts).toHaveLength(0);
+
+      const db = yield* BotDatabase.BotDatabase;
+      const rows = yield* db.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly dispatch_status: string; readonly worker_thread_id: string }>`
+                SELECT dispatch_status, worker_thread_id
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"unlinked-peer-dispatch"}
+              `,
+        ),
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ dispatch_status: "blocked", worker_thread_id: "" });
+    }),
+  ),
 );
 
 it.effect(

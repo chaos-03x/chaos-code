@@ -4,6 +4,7 @@ import {
   BotRuntimeError,
   EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
   WS_METHODS,
   type BotActionTraceView,
@@ -22,6 +23,8 @@ import {
   botGroupMessageSendPayload,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
+  createBotChangesSync,
+  createBotEnvironmentController,
   filterTemplatesByCategoryAndQuery,
   partitionWorkersByState,
   sortBotsForHeader,
@@ -30,21 +33,28 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  activeBotWorkers,
   botActionTraceChain,
   botAutomationPromptFromView,
   botAutomationSummaryFromView,
   botBackupSummary,
   botBackupVerificationSummary,
+  botChangeTouchesBot,
   botChatThreadState,
   botConnectorAccountSummaryFromView,
   botCoordinatorStateFromSwitch,
   botCreateInputFromDraft,
   botErrorMessage,
+  botGroupEarliestSequence,
+  botGroupLatestSequence,
   botGroupThreadsForGroup,
   botHomeChatFromViews,
   botImportApplySummary,
   botItemSummaryFromView,
   botImportPlanSummary,
+  botMachineLabel,
+  botNeedFallbackTitle,
+  botNeedWaitId,
   botPreflightFailureReasons,
   botSideChatsFromViews,
   botSoulSeed,
@@ -62,7 +72,10 @@ import {
   botWorkerBindingsFromViews,
   botWorkerLatestRunId,
   botWorkerRunStatusFromView,
+  botWorkerStage,
   botWorkerSummaryFromView,
+  mergeBotGroupMessages,
+  sortBotWorkersForProgress,
   BOT_WAIT_ANSWER_OPERATION,
   buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
@@ -2025,51 +2038,51 @@ describe("coordinator switch gate", () => {
     ).toEqual({ ok: false, message: "Enter the machine to switch to." });
   });
 
-  it("wires preflight, initiate and commit through the real switch RPCs", () => {
+  it("keeps preflight, initiate and commit controls off the primary bot screen", () => {
     const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
     expect(hook).toContain("client[BOT_WS_METHODS.switchPreflight](payload.value)");
     expect(hook).toContain(
       "botSwitchGateAfterPreflight(current, targetEnvironmentId, result.value)",
     );
-    expect(hook).toContain("botSwitchInitiateBlockedReason(");
     expect(hook).toContain("client[BOT_WS_METHODS.switchInitiate](payload.value)");
     expect(hook).toContain("client[BOT_WS_METHODS.switchCommit](payload.value)");
     expect(hook).toContain("botCoordinatorStateFromSwitch(current, result.value)");
 
     const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("label={gt`Preflight`}");
-    expect(screen).toContain("label={gt`Initiate switch`}");
-    expect(screen).toContain("label={gt`Commit switch`}");
-    expect(screen).toContain("disabled={busy !== null || !canInitiate}");
-    expect(screen).toContain("botPreflightFailureReasons(preflight.report)");
-    expect(screen).toContain("onPreflight={home.runSwitchPreflight}");
-    expect(screen).toContain("onCommit={home.commitSwitch}");
+    expect(screen).not.toContain("label={gt`Preflight`}");
+    expect(screen).not.toContain("label={gt`Initiate switch`}");
+    expect(screen).not.toContain("label={gt`Commit switch`}");
+    expect(screen).toContain("Run on");
+    expect(screen).toContain("onMove={home.moveBot}");
   });
 
-  it("wires move, cancel and reconfirm through the Stage 4a switch RPCs", () => {
+  it("wires one-step move and recovery reconfirm through the real switch RPCs", () => {
     const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
     expect(hook).toContain("buildBotSwitchMovePayload(");
     expect(hook).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.switchCancel](payload.value)");
     expect(hook).toContain("client[BOT_WS_METHODS.switchReconfirm](payload.value)");
     // A retried move asks for the stored result instead of moving the bot a second time.
     expect(hook).toContain("botSwitchMoves.clientRequestIdFor(");
     expect(hook).toContain("botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey)");
-    // The preflight gate is asked about the bot on screen, never about any bot.
-    expect(hook).toMatch(
-      /botSwitchInitiateBlockedReason\(\s*switchGate,[\s\S]{0,160}?String\(botId\)/,
+    const moveBot = hook.slice(
+      hook.indexOf("const moveBot = async"),
+      hook.indexOf("\n  };\n", hook.indexOf("const moveBot = async")),
     );
+    // Moving is one step: no manual preflight gate blocks `bots.switch.move`.
+    expect(moveBot).not.toContain("botSwitchInitiateBlockedReason(");
+    expect(moveBot).not.toContain("botSwitchPreflightSatisfied(");
+    expect(moveBot).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
 
     const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("label={gt`Move bot`}");
-    expect(screen).toContain("label={gt`Cancel switch`}");
-    expect(screen).toContain("label={gt`Reconfirm coordinator`}");
-    expect(screen).toContain("botSwitchPreflightSatisfied(props.gate, target, props.botId)");
+    expect(screen).toContain("Run on");
     expect(screen).toContain("onMove={home.moveBot}");
-    expect(screen).toContain("onCancel={home.cancelSwitch}");
+    expect(screen).toContain("active workers may be interrupted");
+    expect(screen).toContain("Confirm on");
     expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
     // Reconfirm is offered exactly while a commit or restore left the coordinator recovering.
-    expect(screen).toContain('const canReconfirm = props.status?.status === "recovering"');
+    expect(screen).toContain('props.coordinator?.status === "recovering"');
+    expect(screen).not.toContain("label={gt`Cancel switch`}");
+    expect(screen).not.toContain("label={gt`Reconfirm coordinator`}");
   });
 
   it("clears every per-bot scratch state when the bot or environment changes", () => {
@@ -2079,8 +2092,14 @@ describe("coordinator switch gate", () => {
       hook.indexOf("}, [environmentId, botId]);"),
     );
     for (const setter of [
+      "setSelectedGroupId(null)",
+      "setSelectedGroupThreadId(null)",
       "setGroupThreads([])",
-      "setGroupRoute(null)",
+      "setGroupThreadsCursor(null)",
+      "setGroupMessages([])",
+      "setGroupMessagesHasMore(false)",
+      "setGroupMessagesLoaded(false)",
+      "setGroupMessagesLatestSequence(0)",
       "setGroupRunStop(null)",
       "setBackupManifest(null)",
       "setBackupVerification(null)",
@@ -2237,5 +2256,276 @@ describe("backup create/verify and import plan/apply", () => {
     expect(screen).toContain("label={gt`Apply import`}");
     expect(screen).toContain("onPlan={home.planImport}");
     expect(screen).toContain("onApply={home.applyImport}");
+  });
+});
+
+describe("Orca bot create semantics", () => {
+  it("sends modelSelection, purpose and the auto-detected time zone in one bots.create payload", () => {
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    };
+    const wire = botCreateWireInput({
+      name: "Release helper",
+      mascot: "🦊",
+      purpose: "Keeps releases moving and drafts release notes",
+      modelSelection,
+      defaultMachine: String(ENVIRONMENT_ID),
+      projectIds: [String(ProjectId.make("project-1"))],
+      timeZone: "Asia/Shanghai",
+    });
+    expect(wire.name).toBe("Release helper");
+    expect(wire.mascot).toBe("🦊");
+    expect(wire.projectIds).toEqual([ProjectId.make("project-1")]);
+    expect(wire.defaultMachine).toBe(String(ENVIRONMENT_ID));
+    expect(wire.modelSelection).toEqual(modelSelection);
+    expect(wire.goal).toBe("Keeps releases moving and drafts release notes");
+    expect(wire.timeZone).toBe("Asia/Shanghai");
+    expect(wire.soulContent).toBe(
+      "## Goal\nKeeps releases moving and drafts release notes\n\n## Time zone\nAsia/Shanghai",
+    );
+
+    const automatic = botCreateWireInput({ name: "Ops", purpose: "Watches deploys" });
+    expect(automatic.timeZone).toBe(deviceTimeZone());
+    expect(automatic.goal).toBe("Watches deploys");
+    expect(automatic.soulContent).toContain(deviceTimeZone());
+  });
+
+  it("replaces the goal field with avatar, purpose, model, machine and collapsed advanced time zone", () => {
+    const screen = NodeFS.readFileSync(new URL("./BotCreateScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("BOT_MASCOT_CHOICES");
+    expect(screen).toContain("Who is this bot & what is it responsible for?");
+    expect(screen).toContain("modelSelection");
+    expect(screen).toContain("Default machine");
+    expect(screen).toContain("Project");
+    expect(screen).toContain("useState(false)");
+    expect(screen).toContain("deviceTimeZone()");
+    expect(screen).toContain("setShowAdvanced");
+    expect(screen).not.toContain("What should this bot look after?");
+    expect(screen).not.toContain("Goal and time zone are saved when the bot is created.");
+  });
+});
+
+describe("Orca machine switcher and chat-first mobile navigation", () => {
+  it("uses one-step bots.switch.move with only user-impacting notices", () => {
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("Run on");
+    expect(screen).toContain("active workers may be interrupted");
+    expect(screen).toContain("Confirm on");
+    expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
+    expect(screen).not.toContain("label={gt`Preflight`}");
+    expect(screen).not.toContain("label={gt`Initiate switch`}");
+    expect(screen).not.toContain("label={gt`Commit switch`}");
+  });
+
+  it("orders workers by native runStatus, never controlState", () => {
+    const makeWorker = (
+      id: string,
+      runStatus: string,
+      controlState: "bot_managed" | "user_taken_over" | "user_owned",
+    ) =>
+      botWorkerSummaryFromView({
+        botId: String(BOT_ID),
+        workerEnvironmentId: String(ENVIRONMENT_ID),
+        workerThreadId: id,
+        bindingId: "binding-1",
+        updatedAt: SNAPSHOT_TIMESTAMP,
+        control: { state: controlState, controlVersion: 1 },
+        runStatus,
+      });
+    const workers = [
+      makeWorker("done", "completed", "bot_managed"),
+      makeWorker("running-taken", "running", "user_taken_over"),
+      makeWorker("waiting", "waiting", "user_owned"),
+      makeWorker("failed", "failed", "bot_managed"),
+    ];
+    expect(activeBotWorkers(workers).map((worker) => String(worker.threadId))).toEqual([
+      "running-taken",
+      "waiting",
+    ]);
+    expect(sortBotWorkersForProgress(workers).map((worker) => String(worker.threadId))).toEqual([
+      "running-taken",
+      "failed",
+      "waiting",
+      "done",
+    ]);
+    expect(botWorkerStage("running")).toBe("running");
+    expect(botWorkerStage("waiting")).toBe("waiting");
+    expect(botWorkerStage("completed")).toBe("done");
+    expect(botWorkerStage("failed")).toBe("needs_attention");
+    expect(botWorkerStage("idle")).toBe("waiting");
+  });
+
+  it("maps needs and machines to plain language", () => {
+    expect(botNeedFallbackTitle("decision")).toBe("Decision needed");
+    expect(botNeedFallbackTitle("approval")).toBe("Approval needed");
+    expect(botNeedFallbackTitle("owner-action")).toBe("Action needed");
+    expect(botNeedFallbackTitle("waiting-chat")).toBe("Waiting for you");
+    expect(botNeedFallbackTitle("connector-sign-in")).toBe("Sign-in needed");
+    expect(botNeedWaitId("wait:wait-1")).toBe("wait-1");
+    expect(botNeedWaitId("item:item-1")).toBeNull();
+    expect(
+      botMachineLabel(
+        [{ environmentId: String(ENVIRONMENT_ID), environmentLabel: "Studio Mac" }],
+        String(ENVIRONMENT_ID),
+        "Unknown machine",
+      ),
+    ).toBe("Studio Mac");
+    expect(botMachineLabel([], String(ENVIRONMENT_ID), "Unknown machine")).toBe("Unknown machine");
+  });
+
+  it("opens a bot's bound native thread directly from BotStrip with an explicit info fallback", () => {
+    const strip = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(strip).toContain("const openThread = useOpenThread();");
+    expect(strip).toContain("resolveBotHomeThreadTarget(environmentId, bot.id)");
+    expect(strip).toContain("Bot info and settings for");
+    expect(strip).toContain("openBotHome(bot)");
+    expect(hook).toContain("export async function resolveBotHomeThreadTarget");
+    expect(hook).toContain("const home = botChatThreadState(result.value.homeChat)");
+    expect(hook).toContain('home.locationState === "ready" ? home.target : null');
+    expect(hook).toContain("if (!acceptBotHomeResult(requestToken)) return null;");
+  });
+
+  it("removes developer jargon from primary mobile surfaces", () => {
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    for (const jargon of [
+      "need.kind",
+      "Upsert a wait",
+      "Wait kind",
+      "Wait ID",
+      "Operation → action → command → run",
+      "Sent as the owner",
+      "Replies:",
+      "label={gt`Preflight`}",
+      "Initiate switch",
+      "Commit switch",
+    ]) {
+      expect(screen).not.toContain(jargon);
+    }
+    expect(screen).toContain("Needs you");
+    expect(screen).toContain("In progress");
+    expect(screen).toContain("Waiting");
+    expect(screen).toContain("Chats & Groups");
+    expect(screen).toContain("Settings & Diagnostics");
+    expect(screen).toContain("Run on");
+  });
+});
+
+describe("bot summaries and change sync", () => {
+  it("loads real needs-you and working counts from bots.summaries.list", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("BOT_WS_METHODS.summariesList");
+    expect(hook).toContain("botSummaryFromRecord(summary.bot, summary.now)");
+    expect(hook).not.toContain("client[BOT_WS_METHODS.list]({})");
+
+    const summary = botSummaryFromRecord(
+      {
+        botId: String(BOT_ID),
+        name: "Wire bot",
+        status: "active",
+        templateId: null,
+        mascot: null,
+        createdAt: SNAPSHOT_TIMESTAMP,
+        updatedAt: SNAPSHOT_TIMESTAMP,
+      },
+      { needsYou: 2, working: 3 },
+    );
+    expect(summary).toMatchObject({ needsYou: 2, working: 3 });
+  });
+
+  it("auto-clears an answered wait after another device changes it", async () => {
+    const guard = createBotEnvironmentController();
+    guard.selectEnvironment(ENVIRONMENT_ID);
+    guard.observeSnapshotSeq(4);
+    let activeWaits = ["wait-1"];
+    let needsYou = 1;
+    const sync = createBotChangesSync({
+      invoke: async () => ({
+        latestSeq: 5,
+        changes: [
+          {
+            seq: 5,
+            resourceKind: "wait",
+            resourceId: "wait-1",
+            botId: BOT_ID,
+            version: 2,
+            deleted: false,
+            createdAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+        resetRequired: false,
+      }),
+      guard,
+      getScope: () => ({ environmentId: ENVIRONMENT_ID, selectedBotId: BOT_ID }),
+      onRelevantChanges: (changes) => {
+        if (changes.some((change) => change.resourceKind === "wait")) {
+          activeWaits = activeWaits.filter((id) => id !== "wait-1");
+          needsYou = 0;
+        }
+      },
+      onResetRequired: () => undefined,
+    });
+    sync.observeSnapshotSeq(4);
+    const result = await sync.pollNow();
+    expect(result.resetRequired).toBe(false);
+    expect(result.relevant.map((change) => change.resourceKind)).toEqual(["wait"]);
+    expect(activeWaits).toEqual([]);
+    expect(needsYou).toBe(0);
+    expect(sync.getCursor()).toBe(5);
+    expect(guard.latestSeq()).toBe(5);
+
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("createBotChangesSync({");
+    expect(hook).toContain("guard: botHomeGuard");
+    expect(hook).toContain("client[BOT_WS_METHODS.changesList]");
+    expect(hook).toContain("observeBotSnapshotSeq(snapshot.changeSeq)");
+    expect(hook).toContain("retainBotChangesSync()");
+    expect(botChangeTouchesBot({ resourceKind: "wait", botId: BOT_ID }, String(BOT_ID))).toBe(true);
+  });
+
+  it("paginates persisted group threads and messages across earlier and after pages", () => {
+    const loaded = [
+      { id: "m-5", sequence: 5 },
+      { id: "m-6", sequence: 6 },
+    ];
+    const earlier = [
+      { id: "m-3", sequence: 3 },
+      { id: "m-4", sequence: 4 },
+    ];
+    const after = [{ id: "m-7", sequence: 7 }];
+    const withEarlier = mergeBotGroupMessages(loaded, earlier);
+    expect(withEarlier.map((message) => message.sequence)).toEqual([3, 4, 5, 6]);
+    expect(botGroupEarliestSequence(withEarlier)).toBe(3);
+    expect(botGroupLatestSequence(withEarlier)).toBe(6);
+    const withAfter = mergeBotGroupMessages([...withEarlier, { id: "m-7", sequence: 7 }], after);
+    expect(withAfter.map((message) => message.sequence)).toEqual([3, 4, 5, 6, 7]);
+    expect(
+      mergeBotGroupMessages(withAfter, [
+        { id: "m-7", sequence: 7 },
+        { id: "m-8", sequence: 8 },
+      ]).map((message) => message.id),
+    ).toEqual(["m-3", "m-4", "m-5", "m-6", "m-7", "m-8"]);
+
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    for (const token of [
+      "client[BOT_WS_METHODS.groupsThreadsList]",
+      "client[BOT_WS_METHODS.groupsMessagesList]",
+      "beforeSequence",
+      "afterSequence",
+      "setGroupThreads(result.value.threads)",
+      "setSelectedGroupThreadId(result.value.threads[0]?.id ?? null)",
+      "setGroupMessages(result.value.messages)",
+      "loadEarlierGroupMessages",
+      "loadMoreGroupThreads",
+    ]) {
+      expect(hook).toContain(token);
+    }
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("Load earlier");
+    expect(screen).toContain("More threads");
+    expect(screen).toContain("home.loadMoreGroupThreads");
+    expect(screen).toContain("home.loadEarlierGroupMessages");
+    expect(screen).not.toContain("groupRoute");
   });
 });

@@ -15,8 +15,9 @@ import { useBotsStore } from "../components/bots/useBotsController";
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
-  const selectedBotId = useBotsStore((state) => state.controller.selectedBotId);
-  const showBotWorkspace = selectedBotId !== null && !modalOpen;
+  const workspaceOpen = useBotsStore((state) => state.ui.workspaceOpen);
+  const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
+  const showBotWorkspace = !modalOpen && (workspaceOpen || preparingBotId !== null);
   const routeKey =
     shownTarget === null
       ? "none"
@@ -24,13 +25,13 @@ function ChatRouteLayout() {
         ? `${shownTarget.threadRef.environmentId}:${shownTarget.threadRef.threadId}`
         : `draft:${shownTarget.draftId}`;
   const previousRouteKeyRef = useRef(routeKey);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- leaving the shown thread route clears the Bot overlay in the shared UI store
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- navigating to another thread closes a Bot settings or preparing overlay
   useEffect(() => {
     if (previousRouteKeyRef.current === routeKey) return;
     previousRouteKeyRef.current = routeKey;
-    if (useBotsStore.getState().controller.selectedBotId !== null) {
-      void useBotsStore.getState().selectBot(null);
-    }
+    const state = useBotsStore.getState();
+    if (state.ui.workspaceOpen) state.closeWorkspace();
+    if (state.ui.preparingBotId !== null) state.clearPreparingBot();
   }, [routeKey]);
   return (
     <>

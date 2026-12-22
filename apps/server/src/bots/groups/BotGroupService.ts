@@ -339,6 +339,31 @@ export interface NewBotGroupThreadInput {
   readonly id?: string | undefined;
 }
 
+export interface BotGroupThreadsPageInput {
+  readonly groupId: string;
+  readonly cursor?: string | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface BotGroupThreadsPage {
+  readonly threads: ReadonlyArray<BotGroupThreadRecord>;
+  readonly nextCursor: string | null;
+}
+
+export interface BotGroupMessagesPageInput {
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly beforeSequence?: number | undefined;
+  readonly afterSequence?: number | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface BotGroupMessagesPage {
+  readonly messages: ReadonlyArray<BotGroupMessageRecord>;
+  readonly hasMore: boolean;
+  readonly latestSequence: number;
+}
+
 export interface RenameBotGroupThreadInput {
   readonly groupId: string;
   readonly threadId: string;
@@ -560,6 +585,18 @@ export class BotGroupMemberLeftError extends Schema.TaggedError<BotGroupMemberLe
   }
 }
 
+export class BotGroupValidationError extends Schema.TaggedError<BotGroupValidationError>()(
+  "BotGroupValidationError",
+  {
+    field: Schema.String,
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Invalid bot group ${this.field}: ${this.detail}`;
+  }
+}
+
 export class BotGroupInvalidInputError extends Schema.TaggedError<BotGroupInvalidInputError>()(
   "BotGroupInvalidInputError",
   {
@@ -606,6 +643,7 @@ export type BotGroupServiceError =
   | BotGroupThreadNotFoundError
   | BotGroupMemberLeftError
   | BotGroupInvalidInputError
+  | BotGroupValidationError
   | BotGroupClientRequestConflictError
   | BotGroupAmbiguousMemberError
   | BotPersistence.BotDatabaseError
@@ -1269,10 +1307,16 @@ export interface BotGroupServiceShape {
   readonly listThreads: (
     groupId: string,
   ) => Effect.Effect<ReadonlyArray<BotGroupThreadRecord>, BotGroupServiceError>;
+  readonly listThreadsPage: (
+    input: BotGroupThreadsPageInput,
+  ) => Effect.Effect<BotGroupThreadsPage, BotGroupServiceError>;
   readonly listMessages: (
     groupId: string,
     threadId?: string | null,
   ) => Effect.Effect<ReadonlyArray<BotGroupMessageRecord>, BotGroupServiceError>;
+  readonly listMessagesPage: (
+    input: BotGroupMessagesPageInput,
+  ) => Effect.Effect<BotGroupMessagesPage, BotGroupServiceError>;
   readonly getTurnState: (
     groupId: string,
     threadId?: string | null,
@@ -1673,6 +1717,108 @@ export const layerWithOptions = (
         );
       });
 
+      const DEFAULT_THREADS_PAGE_LIMIT = 50;
+      const MAX_THREADS_PAGE_LIMIT = 100;
+      const DEFAULT_MESSAGES_PAGE_LIMIT = 50;
+      const MAX_MESSAGES_PAGE_LIMIT = 200;
+      const clampPageLimit = (value: number | undefined, defaultValue: number, max: number) =>
+        value === undefined || !Number.isFinite(value)
+          ? defaultValue
+          : Math.min(Math.max(Math.trunc(value), 1), max);
+
+      interface ThreadCursorPayload {
+        readonly createdAt: string;
+        readonly threadId: string;
+      }
+
+      const encodeThreadCursor = (thread: BotGroupThreadRecord): string =>
+        Buffer.from(
+          JSON.stringify({ createdAt: thread.createdAt, threadId: thread.id }),
+          "utf8",
+        ).toString("base64url");
+
+      const decodeThreadCursor = (
+        cursor: string,
+      ): Effect.Effect<ThreadCursorPayload, BotGroupValidationError> => {
+        const trimmed = cursor.trim();
+        if (trimmed.length === 0 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+          return Effect.fail(
+            new BotGroupValidationError({
+              field: "cursor",
+              detail: "Thread cursor is malformed.",
+            }),
+          );
+        }
+        try {
+          const parsed: unknown = JSON.parse(Buffer.from(trimmed, "base64url").toString("utf8"));
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>;
+            if (
+              typeof record.createdAt === "string" &&
+              record.createdAt.length > 0 &&
+              typeof record.threadId === "string" &&
+              record.threadId.length > 0
+            ) {
+              return Effect.succeed({
+                createdAt: record.createdAt,
+                threadId: record.threadId,
+              });
+            }
+          }
+        } catch {
+          // Fall through to the validation error.
+        }
+        return Effect.fail(
+          new BotGroupValidationError({
+            field: "cursor",
+            detail: "Thread cursor is malformed.",
+          }),
+        );
+      };
+
+      const listThreadsPage = Effect.fn("BotGroupService.listThreadsPage")(function* (
+        input: BotGroupThreadsPageInput,
+      ) {
+        const limit = clampPageLimit(
+          input.limit,
+          DEFAULT_THREADS_PAGE_LIMIT,
+          MAX_THREADS_PAGE_LIMIT,
+        );
+        const cursor =
+          input.cursor === undefined ? undefined : yield* decodeThreadCursor(input.cursor);
+        return yield* tx(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows =
+              cursor === undefined
+                ? yield* sql<ThreadRow>`
+                    SELECT * FROM bot_group_threads
+                    WHERE group_id = ${input.groupId}
+                    ORDER BY created_at ASC, thread_id ASC
+                    LIMIT ${limit + 1}
+                  `
+                : yield* sql<ThreadRow>`
+                    SELECT * FROM bot_group_threads
+                    WHERE group_id = ${input.groupId}
+                      AND (
+                        created_at > ${cursor.createdAt}
+                        OR (created_at = ${cursor.createdAt} AND thread_id > ${cursor.threadId})
+                      )
+                    ORDER BY created_at ASC, thread_id ASC
+                    LIMIT ${limit + 1}
+                  `;
+            const hasMore = rows.length > limit;
+            const pageRows = hasMore ? rows.slice(0, limit) : rows;
+            const threads = pageRows.map(rowToThread);
+            const last = threads[threads.length - 1];
+            return {
+              threads,
+              nextCursor: hasMore && last !== undefined ? encodeThreadCursor(last) : null,
+            };
+          }),
+        );
+      });
+
       const listThreads = Effect.fn("BotGroupService.listThreads")(function* (groupId: string) {
         return yield* tx(
           Effect.gen(function* () {
@@ -1683,6 +1829,73 @@ export const layerWithOptions = (
               ORDER BY created_at ASC, thread_id ASC
             `;
             return rows.map(rowToThread);
+          }),
+        );
+      });
+
+      const listMessagesPage = Effect.fn("BotGroupService.listMessagesPage")(function* (
+        input: BotGroupMessagesPageInput,
+      ) {
+        if (input.beforeSequence !== undefined && input.afterSequence !== undefined) {
+          return yield* new BotGroupValidationError({
+            field: "beforeSequence",
+            detail: "beforeSequence and afterSequence cannot be combined.",
+          });
+        }
+        const limit = clampPageLimit(
+          input.limit,
+          DEFAULT_MESSAGES_PAGE_LIMIT,
+          MAX_MESSAGES_PAGE_LIMIT,
+        );
+        const threadKey = normalizeThreadKey(input.threadId);
+        return yield* tx(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const latestRows = yield* sql<{ readonly latest_sequence: number | null }>`
+              SELECT COALESCE(MAX(sequence), 0) AS latest_sequence
+              FROM bot_group_messages
+              WHERE group_id = ${input.groupId} AND thread_id = ${threadKey}
+            `;
+            const latestSequence = Number(latestRows[0]?.latest_sequence ?? 0);
+            if (input.afterSequence !== undefined) {
+              const rows = yield* sql<MessageRow>`
+                SELECT * FROM bot_group_messages
+                WHERE group_id = ${input.groupId}
+                  AND thread_id = ${threadKey}
+                  AND sequence > ${input.afterSequence}
+                ORDER BY sequence ASC, message_id ASC
+                LIMIT ${limit + 1}
+              `;
+              const hasMore = rows.length > limit;
+              return {
+                messages: (hasMore ? rows.slice(0, limit) : rows).map(rowToMessage),
+                hasMore,
+                latestSequence,
+              };
+            }
+            const rows =
+              input.beforeSequence === undefined
+                ? yield* sql<MessageRow>`
+                    SELECT * FROM bot_group_messages
+                    WHERE group_id = ${input.groupId} AND thread_id = ${threadKey}
+                    ORDER BY sequence DESC, message_id DESC
+                    LIMIT ${limit + 1}
+                  `
+                : yield* sql<MessageRow>`
+                    SELECT * FROM bot_group_messages
+                    WHERE group_id = ${input.groupId}
+                      AND thread_id = ${threadKey}
+                      AND sequence < ${input.beforeSequence}
+                    ORDER BY sequence DESC, message_id DESC
+                    LIMIT ${limit + 1}
+                  `;
+            const hasMore = rows.length > limit;
+            const newest = hasMore ? rows.slice(0, limit) : rows;
+            return {
+              messages: newest.map(rowToMessage).reverse(),
+              hasMore,
+              latestSequence,
+            };
           }),
         );
       });
@@ -2569,7 +2782,9 @@ export const layerWithOptions = (
         newThread,
         renameThread,
         listThreads,
+        listThreadsPage,
         listMessages,
+        listMessagesPage,
         getTurnState,
         sendMessage,
         stopGroupRun,

@@ -1472,4 +1472,111 @@ describe("BotHandoffService", () => {
         ),
       ),
   );
+
+  it.effect(
+    "retries a blank dispatch after an unknown outcome with the same dispatch id and command id, then completes registration once",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+            const createdBot = yield* bots.createBotBlank({ name: "Recovery Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Recover lost remote reply",
+            });
+            const acceptedThread = ThreadId.make("thread-remote-recovered");
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            let calls = 0;
+            const input: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-unknown-recovery",
+              commandId: "command-unknown-recovery",
+              payload: { prompt: "Recover the remote worker" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-unknown-recovery-key",
+              remoteDispatchAdapter: async (target) => {
+                targets.push(target);
+                calls += 1;
+                if (calls === 1) {
+                  return {
+                    ok: false,
+                    code: "unknown_outcome",
+                    message: "connection dropped after the peer created the thread",
+                    retryable: true,
+                  };
+                }
+                return {
+                  ok: true,
+                  threadId: acceptedThread,
+                  acceptedCommandKey: "fwd:recovered-accepted",
+                  runId: "run-recovered-remote",
+                };
+              },
+            };
+
+            const lost = yield* Effect.flip(handoff.dispatchWorkerForItem(input));
+            assert.equal(lost._tag, "BotHandoffCapabilityError");
+            if (lost._tag !== "BotHandoffCapabilityError") return;
+            assert.equal(lost.code, "unknown_outcome");
+            assert.equal(lost.retryable, true);
+            assert.equal(lost.dispatchId, "dispatch-unknown-recovery");
+            assert.equal(calls, 1);
+            assert.equal(targets.length, 1);
+            const firstWorkers = yield* handoff.listWorkers({ itemId: item.itemId });
+            assert.equal(firstWorkers.length, 1);
+            const firstWorker = firstWorkers[0];
+            if (firstWorker === undefined) return;
+            assert.equal(firstWorker.dispatchStatus, "unknown_outcome");
+            assert.equal(firstWorker.dispatchId, "dispatch-unknown-recovery");
+            assert.equal(firstWorker.commandId, "command-unknown-recovery");
+            assert.equal(firstWorker.workerThreadId, "");
+            assert.equal(firstWorker.remoteCommandKey, null);
+            assert.equal((yield* outboxRowsForKey("dispatch-unknown-recovery-key")).length, 0);
+
+            const recovered = yield* handoff.dispatchWorkerForItem(input);
+            assert.equal(calls, 2);
+            assert.equal(targets.length, 2);
+            assert.equal(targets[1]?.dispatchId, "dispatch-unknown-recovery");
+            assert.equal(targets[1]?.commandId, "command-unknown-recovery");
+            assert.equal(targets[1]?.workerThreadId, null);
+            assert.equal(recovered.workerId, firstWorker.workerId);
+            assert.equal(recovered.dispatchId, "dispatch-unknown-recovery");
+            assert.equal(recovered.commandId, "command-unknown-recovery");
+            assert.equal(recovered.workerThreadId, acceptedThread);
+            assert.equal(recovered.dispatchStatus, "launched");
+            assert.equal(recovered.remoteThreadKey, String(acceptedThread));
+            assert.equal(recovered.remoteCommandKey, "fwd:recovered-accepted");
+            assert.equal(recovered.replayed, false);
+
+            const workers = yield* handoff.listWorkers({ itemId: item.itemId });
+            assert.equal(workers.length, 1);
+            assert.equal(workers[0]?.workerId, firstWorker.workerId);
+            assert.equal(workers[0]?.dispatchStatus, "launched");
+            assert.equal(workers[0]?.remoteRunId, "run-recovered-remote");
+            assert.equal(workers[0]?.control.state, "bot_managed");
+            assert.equal((yield* repository.listItemLinks(item.itemId)).length, 1);
+            const outboxRows = yield* outboxRowsForKey("dispatch-unknown-recovery-key");
+            assert.equal(outboxRows.length, 1);
+            assert.equal(outboxRows[0]?.command_id, "fwd:recovered-accepted");
+            assert.equal(outboxRows[0]?.target_thread_id, acceptedThread);
+            assert.equal(
+              (yield* control.getState(workerEnvironment, acceptedThread)).state,
+              "bot_managed",
+            );
+          }),
+        ),
+      ),
+  );
 });

@@ -1,0 +1,136 @@
+import {
+  BotId,
+  EnvironmentId,
+  type BotChangesListView,
+  type BotResourceChangeView,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  BOT_CHANGES_DEFAULT_LIMIT,
+  BOT_WORKSPACE_WS_METHODS,
+  BOT_WS_METHODS,
+  botChangesPageHasMore,
+  createBotEnvironmentController,
+  nextBotChangesCursor,
+  shouldResetBotChangesCursor,
+} from "./index.ts";
+
+const environmentId = EnvironmentId.make("environment:bots-guard-test");
+const otherEnvironmentId = EnvironmentId.make("environment:bots-guard-other");
+const T0 = "2026-12-22T00:00:00.000Z";
+
+const change = (input: {
+  readonly seq: number;
+  readonly resourceKind?: string;
+  readonly resourceId: string;
+  readonly botId?: string | null;
+  readonly version?: number;
+  readonly deleted?: boolean;
+}): BotResourceChangeView => ({
+  seq: input.seq,
+  resourceKind: input.resourceKind ?? "bot",
+  resourceId: input.resourceId,
+  botId:
+    input.botId === undefined
+      ? BotId.make(input.resourceId)
+      : input.botId === null
+        ? null
+        : BotId.make(input.botId),
+  version: input.version ?? 1,
+  deleted: input.deleted ?? false,
+  createdAt: T0,
+});
+
+describe("BotEnvironmentController observeSnapshotSeq", () => {
+  it("seeds a monotonic baseline so a snapshot's already-applied changes are skipped", () => {
+    const controller = createBotEnvironmentController();
+    controller.selectEnvironment(environmentId);
+    controller.observeSnapshotSeq(10);
+    expect(controller.latestSeq()).toBe(10);
+
+    const stale = controller.applyBotChanges([
+      change({ seq: 9, resourceId: "bot-1" }),
+      change({ seq: 10, resourceId: "bot-1" }),
+    ]);
+    expect(stale.applied).toEqual([]);
+    expect(stale.skipped).toHaveLength(2);
+    expect(stale.latestSeq).toBe(10);
+
+    const fresh = controller.applyBotChanges([change({ seq: 11, resourceId: "bot-1" })]);
+    expect(fresh.applied).toHaveLength(1);
+    expect(fresh.latestSeq).toBe(11);
+
+    // Observing an older snapshot never moves the baseline backwards.
+    controller.observeSnapshotSeq(5);
+    expect(controller.latestSeq()).toBe(11);
+
+    // Environment switches reset the environment-scoped baseline and tombstones.
+    controller.selectEnvironment(otherEnvironmentId);
+    expect(controller.latestSeq()).toBe(0);
+    controller.observeSnapshotSeq(3);
+    const first = controller.applyBotChanges([change({ seq: 3, resourceId: "bot-1" })]);
+    expect(first.applied).toEqual([]);
+    const next = controller.applyBotChanges([change({ seq: 4, resourceId: "bot-1" })]);
+    expect(next.applied).toHaveLength(1);
+  });
+
+  it("keeps deletion tombstones seeded from an observed snapshot baseline", () => {
+    const controller = createBotEnvironmentController();
+    controller.selectEnvironment(environmentId);
+    controller.observeSnapshotSeq(7);
+    controller.markResourceDeleted("bot", "bot-deleted");
+    expect(controller.isDeleted("bot", "bot-deleted")).toBe(true);
+    expect(controller.pruneSnapshot({ bot: { botId: "bot-deleted" }, chats: [], items: [] })).toBe(
+      null,
+    );
+    const replay = controller.applyBotChanges([
+      change({ seq: 7, resourceId: "bot-deleted", deleted: true }),
+    ]);
+    expect(replay.applied).toEqual([]);
+    expect(replay.skipped).toHaveLength(1);
+  });
+});
+
+describe("bot changes cursor helpers", () => {
+  it("detects a cursor ahead of the database and truncated pages", () => {
+    const page: BotChangesListView = {
+      latestSeq: 5,
+      changes: [change({ seq: 4, resourceId: "bot-4" }), change({ seq: 5, resourceId: "bot-5" })],
+      resetRequired: false,
+      hasMore: false,
+    };
+    expect(shouldResetBotChangesCursor(page)).toBe(false);
+    expect(shouldResetBotChangesCursor(page, 4)).toBe(false);
+    expect(shouldResetBotChangesCursor(page, 6)).toBe(true);
+    expect(shouldResetBotChangesCursor({ ...page, resetRequired: true }, 1)).toBe(true);
+    expect(nextBotChangesCursor(page)).toBe(5);
+    expect(botChangesPageHasMore(page, 3, BOT_CHANGES_DEFAULT_LIMIT)).toBe(false);
+
+    const explicit = { ...page, hasMore: true };
+    expect(botChangesPageHasMore(explicit, 3, BOT_CHANGES_DEFAULT_LIMIT)).toBe(true);
+
+    const fullPage: BotChangesListView = {
+      latestSeq: 10,
+      changes: Array.from({ length: BOT_CHANGES_DEFAULT_LIMIT }, (_, index) =>
+        change({ seq: index + 1, resourceId: `bot-${index + 1}` }),
+      ),
+      resetRequired: false,
+    };
+    expect(botChangesPageHasMore(fullPage, 0, BOT_CHANGES_DEFAULT_LIMIT)).toBe(true);
+
+    const partialWithMore: BotChangesListView = {
+      latestSeq: 10,
+      changes: [change({ seq: 2, resourceId: "bot-2" })],
+      resetRequired: false,
+    };
+    expect(botChangesPageHasMore(partialWithMore, 1, BOT_CHANGES_DEFAULT_LIMIT)).toBe(true);
+  });
+
+  it("exposes the new read-only bot RPC method names", () => {
+    expect(BOT_WORKSPACE_WS_METHODS.summariesList).toBe("bots.summaries.list");
+    expect(BOT_WS_METHODS.summariesList).toBe("bots.summaries.list");
+    expect(BOT_WS_METHODS.groupsThreadsList).toBe("bots.groups.threads.list");
+    expect(BOT_WS_METHODS.groupsMessagesList).toBe("bots.groups.messages.list");
+  });
+});

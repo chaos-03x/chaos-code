@@ -10,6 +10,7 @@ import {
   type BotItemSummary,
   type BotSummary,
   type BotWorkerSummary,
+  type ModelSelection,
 } from "@t3tools/contracts";
 import {
   botGroupMessageSendPayload,
@@ -46,6 +47,12 @@ const BOT_SWITCH_EPOCH_CHANGED = msg("The coordinator epoch changed. Run preflig
 const BOT_SWITCH_ID_REQUIRED = msg("Choose a pending switch to commit.");
 const BOT_BACKUP_DIR_REQUIRED = msg("Enter a backup directory.");
 const BOT_IMPORT_DIR_REQUIRED = msg("Enter a bot directory to import from.");
+const BOT_NEED_DECISION = msg("Decision needed");
+const BOT_NEED_APPROVAL = msg("Approval needed");
+const BOT_NEED_ACTION = msg("Action needed");
+const BOT_NEED_WAITING = msg("Waiting for you");
+const BOT_NEED_SIGN_IN = msg("Sign-in needed");
+const BOT_NEED_DEFAULT = msg("Needs you");
 
 export const BOT_MEMORY_FILES = ["MEMORY.md", "SOUL.md"] as const;
 export type BotMemoryFileName = (typeof BOT_MEMORY_FILES)[number];
@@ -246,7 +253,9 @@ export function buildBotCreateRequest(input: BotCreateDraftInput): BotCreateDraf
 
 export interface BotCreateConversationInput {
   readonly goal?: string | null | undefined;
+  readonly purpose?: string | null | undefined;
   readonly timeZone?: string | null | undefined;
+  readonly modelSelection?: ModelSelection | null | undefined;
 }
 
 /** `buildBotCreateDraft` normalizes omitted fields to null; the wire input omits them. */
@@ -254,7 +263,7 @@ export function botCreateInputFromDraft(
   draft: BotCreateDraft,
   conversation: BotCreateConversationInput = {},
 ): BotCreateInput {
-  const goal = trimmedOrNull(conversation.goal);
+  const goal = trimmedOrNull(conversation.goal) ?? trimmedOrNull(conversation.purpose);
   const timeZone = trimmedOrNull(conversation.timeZone);
   // A template ships its own SOUL.md, so only a blank bot seeds one at creation.
   const soulContent =
@@ -270,6 +279,7 @@ export function botCreateInputFromDraft(
     ...(draft.defaultMachine === null ? {} : { defaultMachine: draft.defaultMachine }),
     ...(goal === null ? {} : { goal }),
     ...(timeZone === null ? {} : { timeZone }),
+    ...(conversation.modelSelection == null ? {} : { modelSelection: conversation.modelSelection }),
     ...(soulContent === null ? {} : { soulContent }),
   };
 }
@@ -286,13 +296,21 @@ export const mobileBotQueryKeys = {
     botQueryKeys.threadControl(EnvironmentId.make(environmentId), ThreadId.make(threadId)),
 } as const;
 
-export function botSummaryFromRecord(record: BotRecordLike): BotSummary {
+export interface BotSummaryCounts {
+  readonly needsYou: number;
+  readonly working: number;
+}
+
+export function botSummaryFromRecord(
+  record: BotRecordLike,
+  counts: BotSummaryCounts | null = null,
+): BotSummary {
   return {
     id: BotId.make(record.botId),
     name: record.name,
     status: record.status,
-    needsYou: 0,
-    working: 0,
+    needsYou: counts === null ? 0 : counts.needsYou,
+    working: counts === null ? 0 : counts.working,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(record.templateId == null ? {} : { templateId: record.templateId }),
@@ -504,6 +522,149 @@ export function botWorkerBindingId(
   threadId: string,
 ): string | null {
   return bindings[botWorkerKey(environmentId, threadId)] ?? null;
+}
+
+/** Plain stage for a worker's native run state; control state never decides whether it runs. */
+export type BotWorkerStage = "running" | "waiting" | "done" | "needs_attention";
+
+export function botWorkerStage(status: BotWorkerRunStatus): BotWorkerStage {
+  switch (status) {
+    case "running":
+      return "running";
+    case "completed":
+      return "done";
+    case "failed":
+      return "needs_attention";
+    case "waiting":
+    case "idle":
+    case "unknown":
+      return "waiting";
+  }
+}
+
+/** Workers that are actively running or waiting on the native thread, never inferred from control. */
+export function activeBotWorkers(
+  workers: ReadonlyArray<MobileBotWorkerSummary>,
+): MobileBotWorkerSummary[] {
+  return workers.filter((worker) => {
+    const stage = botWorkerStage(worker.status);
+    return stage === "running" || stage === "waiting";
+  });
+}
+
+const BOT_WORKER_STAGE_ORDER: Readonly<Record<BotWorkerStage, number>> = {
+  running: 0,
+  needs_attention: 1,
+  waiting: 2,
+  done: 3,
+};
+
+/** Orders workers by their native run state only, so control state never reshuffles them. */
+export function sortBotWorkersForProgress(
+  workers: ReadonlyArray<MobileBotWorkerSummary>,
+): MobileBotWorkerSummary[] {
+  return workers
+    .map((worker, index) => ({ worker, index }))
+    .sort(
+      (left, right) =>
+        BOT_WORKER_STAGE_ORDER[botWorkerStage(left.worker.status)] -
+          BOT_WORKER_STAGE_ORDER[botWorkerStage(right.worker.status)] || left.index - right.index,
+    )
+    .map(({ worker }) => worker);
+}
+
+/** Plain wording for a need whose server title is missing; the wire kind never renders raw. */
+export function botNeedFallbackTitle(kind: string): string {
+  switch (kind) {
+    case "decision":
+      return mSource(BOT_NEED_DECISION);
+    case "approval":
+    case "permission":
+      return mSource(BOT_NEED_APPROVAL);
+    case "owner-action":
+    case "owner_action":
+      return mSource(BOT_NEED_ACTION);
+    case "waiting-chat":
+    case "waiting_chat":
+      return mSource(BOT_NEED_WAITING);
+    case "connector-sign-in":
+    case "connector_sign_in":
+      return mSource(BOT_NEED_SIGN_IN);
+    default:
+      return mSource(BOT_NEED_DEFAULT);
+  }
+}
+
+/** The wait a `now.needs` entry points at, when the need came from an answerable wait. */
+export function botNeedWaitId(key: string): string | null {
+  const prefix = "wait:";
+  if (!key.startsWith(prefix)) return null;
+  const id = key.slice(prefix.length).trim();
+  return id.length === 0 ? null : id;
+}
+
+export interface BotGroupMessageLike {
+  readonly id: string;
+  readonly sequence: number;
+}
+
+/** Dedupes messages by id and keeps them in sequence order after prepend or append pages. */
+export function mergeBotGroupMessages<T extends BotGroupMessageLike>(
+  current: ReadonlyArray<T>,
+  incoming: ReadonlyArray<T>,
+): T[] {
+  const byId = new Map<string, T>();
+  for (const message of current) byId.set(message.id, message);
+  for (const message of incoming) byId.set(message.id, message);
+  return Array.from(byId.values()).sort(
+    (left, right) => left.sequence - right.sequence || left.id.localeCompare(right.id),
+  );
+}
+
+export function botGroupLatestSequence(
+  messages: ReadonlyArray<{ readonly sequence: number }>,
+): number {
+  let latest = 0;
+  for (const message of messages) {
+    if (message.sequence > latest) latest = message.sequence;
+  }
+  return latest;
+}
+
+export function botGroupEarliestSequence(
+  messages: ReadonlyArray<{ readonly sequence: number }>,
+): number | null {
+  let earliest: number | null = null;
+  for (const message of messages) {
+    if (earliest === null || message.sequence < earliest) earliest = message.sequence;
+  }
+  return earliest;
+}
+
+export interface BotMachineChoiceLike {
+  readonly environmentId: string;
+  readonly environmentLabel?: string | undefined;
+}
+
+export function botMachineLabel(
+  environments: ReadonlyArray<BotMachineChoiceLike>,
+  machineId: string | null | undefined,
+  fallback: string,
+): string {
+  const target = trimmedOrNull(machineId);
+  if (target === null) return fallback;
+  const match = environments.find((environment) => String(environment.environmentId) === target);
+  const label = trimmedOrNull(match?.environmentLabel);
+  return label ?? fallback;
+}
+
+/** Whether a change-index row can affect the open bot's workspace. */
+export function botChangeTouchesBot(
+  change: { readonly resourceKind: string; readonly botId: string | null },
+  botId: string,
+): boolean {
+  if (change.botId === null) return change.resourceKind === "bot";
+  return change.botId === botId;
 }
 
 export type BotActionStatus = BotActionTraceView["status"];

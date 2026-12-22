@@ -1805,6 +1805,175 @@ describe("BotGroupService", () => {
       ),
   );
 
+  it.effect("paginates threads and messages with keyset cursors and validates bounds", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({ id: "paged-group", name: "Paged room" });
+          for (const threadId of ["t1", "t2", "t3", "t4", "t5"]) {
+            yield* service.newThread({ groupId: "paged-group", id: threadId, title: threadId });
+          }
+          yield* runSql(`
+            UPDATE bot_group_threads
+            SET created_at = CASE thread_id
+              WHEN 't1' THEN '2026-01-01T00:00:01.000Z'
+              WHEN 't2' THEN '2026-01-01T00:00:01.000Z'
+              WHEN 't3' THEN '2026-01-01T00:00:02.000Z'
+              WHEN 't4' THEN '2026-01-01T00:00:03.000Z'
+              WHEN 't5' THEN '2026-01-01T00:00:03.000Z'
+            END
+            WHERE group_id = 'paged-group'
+          `);
+
+          const firstThreads = yield* service.listThreadsPage({ groupId: "paged-group", limit: 2 });
+          assert.deepEqual(
+            firstThreads.threads.map((thread) => thread.id),
+            ["t1", "t2"],
+          );
+          assert.isNotNull(firstThreads.nextCursor);
+          const secondThreads = yield* service.listThreadsPage({
+            groupId: "paged-group",
+            limit: 2,
+            cursor: firstThreads.nextCursor ?? "",
+          });
+          assert.deepEqual(
+            secondThreads.threads.map((thread) => thread.id),
+            ["t3", "t4"],
+          );
+          assert.isNotNull(secondThreads.nextCursor);
+          const thirdThreads = yield* service.listThreadsPage({
+            groupId: "paged-group",
+            limit: 2,
+            cursor: secondThreads.nextCursor ?? "",
+          });
+          assert.deepEqual(
+            thirdThreads.threads.map((thread) => thread.id),
+            ["t5"],
+          );
+          assert.isNull(thirdThreads.nextCursor);
+
+          const malformed = yield* service
+            .listThreadsPage({ groupId: "paged-group", cursor: "not a cursor" })
+            .pipe(Effect.flip);
+          assert.equal(malformed._tag, "BotGroupValidationError");
+          if (malformed._tag === "BotGroupValidationError") {
+            assert.equal(malformed.field, "cursor");
+          }
+          const emptyCursor = yield* service
+            .listThreadsPage({ groupId: "paged-group", cursor: "e30" })
+            .pipe(Effect.flip);
+          assert.equal(emptyCursor._tag, "BotGroupValidationError");
+
+          for (let index = 1; index <= 5; index += 1) {
+            yield* service.sendMessage({
+              groupId: "paged-group",
+              threadId: "t1",
+              senderKind: "user",
+              text: `Message ${index}`,
+              clientRequestId: `paged-msg-${index}`,
+            });
+          }
+
+          const allMessages = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+          });
+          assert.deepEqual(
+            allMessages.messages.map((message) => message.sequence),
+            [1, 2, 3, 4, 5],
+          );
+          assert.isFalse(allMessages.hasMore);
+          assert.equal(allMessages.latestSequence, 5);
+
+          const newest = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+            limit: 2,
+          });
+          assert.deepEqual(
+            newest.messages.map((message) => message.sequence),
+            [4, 5],
+          );
+          assert.isTrue(newest.hasMore);
+          assert.equal(newest.latestSequence, 5);
+
+          const before = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+            beforeSequence: 5,
+            limit: 2,
+          });
+          assert.deepEqual(
+            before.messages.map((message) => message.sequence),
+            [3, 4],
+          );
+          assert.isTrue(before.hasMore);
+          assert.equal(before.latestSequence, 5);
+
+          const oldest = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+            beforeSequence: 3,
+            limit: 2,
+          });
+          assert.deepEqual(
+            oldest.messages.map((message) => message.sequence),
+            [1, 2],
+          );
+          assert.isFalse(oldest.hasMore);
+
+          const after = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+            afterSequence: 2,
+            limit: 2,
+          });
+          assert.deepEqual(
+            after.messages.map((message) => message.sequence),
+            [3, 4],
+          );
+          assert.isTrue(after.hasMore);
+          assert.equal(after.latestSequence, 5);
+
+          const afterTail = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "t1",
+            afterSequence: 4,
+            limit: 2,
+          });
+          assert.deepEqual(
+            afterTail.messages.map((message) => message.sequence),
+            [5],
+          );
+          assert.isFalse(afterTail.hasMore);
+
+          const bothBounds = yield* service
+            .listMessagesPage({
+              groupId: "paged-group",
+              threadId: "t1",
+              beforeSequence: 4,
+              afterSequence: 1,
+            })
+            .pipe(Effect.flip);
+          assert.equal(bothBounds._tag, "BotGroupValidationError");
+          if (bothBounds._tag === "BotGroupValidationError") {
+            assert.equal(bothBounds.field, "beforeSequence");
+          }
+
+          const unknownThread = yield* service.listMessagesPage({
+            groupId: "paged-group",
+            threadId: "missing",
+          });
+          assert.deepEqual(unknownThread.messages, []);
+          assert.isFalse(unknownThread.hasMore);
+          assert.equal(unknownThread.latestSequence, 0);
+        }),
+      ),
+    ),
+  );
+
   it.effect("deleteGroup closes member chats, bindings and cancels that group's outcomes", () =>
     withTempDir((stateDir) =>
       withFullSchemaBotGroups(

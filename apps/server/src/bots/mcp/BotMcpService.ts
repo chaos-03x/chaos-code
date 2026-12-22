@@ -1,10 +1,15 @@
-// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; ids are not replay seeds or credentials.
+// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; sha256 mirrors PeerForwarding's scoped request key.
 import * as NodeCrypto from "node:crypto";
 
 import {
   BotMemoryReadResult,
   BotMemoryWriteResult,
+  CommandId,
+  DEFAULT_PROVIDER_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
+  MessageId,
   OrchestratorMcpFailure,
+  ProjectId,
   canonicalJsonDigest,
   type BotAskOwnerInput,
   type BotAskOwnerResult,
@@ -53,6 +58,8 @@ import {
   type BotWorkerListResult,
   type BotWorkerReportInput,
   type BotWorkerReportResult,
+  type ModelSelection,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -66,6 +73,12 @@ import type { SqlError } from "effect/sql/SqlError";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../../peer/PeerForwarding.ts";
+import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
@@ -1109,6 +1122,300 @@ const parseJsonObject = (value: string): Readonly<Record<string, unknown>> => {
 
 const newId = (prefix: string): string => `${prefix}-${NodeCrypto.randomUUID()}`;
 
+const describeAdapterError = (error: unknown): string => {
+  const direct =
+    error instanceof Error
+      ? error.message
+      : typeof error === "object" &&
+          error !== null &&
+          "message" in error &&
+          typeof (error as { readonly message?: unknown }).message === "string"
+        ? (error as { readonly message: string }).message
+        : String(error);
+  const base = direct.trim().length > 0 ? direct : "The worker dispatch failed.";
+  if (typeof error === "object" && error !== null && "cause" in error) {
+    const cause = (error as { readonly cause?: unknown }).cause;
+    const detail =
+      cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+    if (detail !== undefined && detail.trim().length > 0 && !base.includes(detail)) {
+      return `${base} ${detail}`;
+    }
+  }
+  return base;
+};
+
+const errorTagOf = (error: unknown): string | undefined =>
+  typeof error === "object" &&
+  error !== null &&
+  "_tag" in error &&
+  typeof (error as { readonly _tag?: unknown })._tag === "string"
+    ? (error as { readonly _tag: string })._tag
+    : undefined;
+
+const workerPromptText = (payload: unknown): string => {
+  if (typeof payload === "string" && payload.trim().length > 0) return payload;
+  if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    for (const key of ["prompt", "message", "text", "task"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim().length > 0) return value;
+    }
+  }
+  const serialized = serializeJson(payload);
+  return serialized !== "null" && serialized !== "{}" && serialized.trim().length > 0
+    ? serialized
+    : "Run the dispatched worker task.";
+};
+
+const workerTitle = (promptText: string): string => {
+  const firstLine =
+    promptText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const title = firstLine.slice(0, 80).trim();
+  return title.length > 0 ? title : "Bot worker";
+};
+
+// Same derivation as PeerForwarding.scopedRequestId: the peer sees this namespaced key.
+const forwardedWorkerCommandKey = (
+  scope: McpInvocationContext.McpInvocationScope,
+  clientRequestId: string,
+): string => {
+  const digest = NodeCrypto.createHash("sha256")
+    .update(`${scope.requestNamespace}\n${clientRequestId}`, "utf8")
+    .digest("hex");
+  return `fwd:${digest}`;
+};
+
+const defaultWorkerModelSelection = (
+  providers: ReadonlyArray<ServerProvider>,
+): ModelSelection | undefined => {
+  const provider = providers.find(
+    (candidate) =>
+      candidate.enabled &&
+      candidate.installed &&
+      candidate.status !== "disabled" &&
+      candidate.status !== "error" &&
+      candidate.auth.status !== "unauthenticated",
+  );
+  const model = provider?.models.find((candidate) => candidate.isDefault) ?? provider?.models[0];
+  return provider === undefined || model === undefined
+    ? undefined
+    : { instanceId: provider.instanceId, model: model.slug };
+};
+
+const uncertainRemoteOutcomePattern =
+  /may still have run|dropped before its reply|outcome is unknown|took too long|timed out|timeout/i;
+const unavailableRemoteTargetPattern =
+  /not linked|unknown link|no link to|offline or asleep|did not run there|refused to start an mcp session/i;
+
+const classifyRemoteWorkerError = (
+  error: unknown,
+): BotHandoffService.WorkerDispatchAdapterOutcome => {
+  const message = describeAdapterError(error);
+  if (isOrchestratorMcpFailure(error)) {
+    if (error.code === "capability_unavailable" || unavailableRemoteTargetPattern.test(message)) {
+      return { ok: false, code: "capability_unavailable", message, retryable: true };
+    }
+    if (uncertainRemoteOutcomePattern.test(message)) {
+      return { ok: false, code: "unknown_outcome", message, retryable: true };
+    }
+    if (error.code === "orchestration_error") {
+      return { ok: false, code: "unknown_outcome", message, retryable: true };
+    }
+    return { ok: false, code: "target_rejected", message };
+  }
+  return { ok: false, code: "unknown_outcome", message, retryable: true };
+};
+
+const localUncertainErrorTags = new Set([
+  "ThreadManagementProjectionLoadError",
+  "ThreadManagementProjectThreadsListError",
+  "ThreadManagementDurableRunProjectionError",
+]);
+
+const classifyLocalWorkerError = (
+  error: unknown,
+): BotHandoffService.WorkerDispatchAdapterOutcome => {
+  const message = describeAdapterError(error);
+  if (isOrchestratorMcpFailure(error)) return classifyRemoteWorkerError(error);
+  const tag = errorTagOf(error);
+  if (
+    tag === "ScratchUnavailableError" ||
+    tag === "ScratchFolderError" ||
+    tag === "ScratchProjectError"
+  ) {
+    return { ok: false, code: "capability_unavailable", message, retryable: true };
+  }
+  if (tag !== undefined && localUncertainErrorTags.has(tag)) {
+    return { ok: false, code: "unknown_outcome", message, retryable: true };
+  }
+  if (tag === "ThreadLaunchError" || (tag !== undefined && tag.startsWith("ThreadManagement"))) {
+    return { ok: false, code: "target_rejected", message };
+  }
+  return { ok: false, code: "unknown_outcome", message, retryable: true };
+};
+
+interface LocalWorkerLaunchServices {
+  readonly threadLaunch: ThreadLaunchService.ThreadLaunchService["Service"] | undefined;
+  readonly managedProjectFolders:
+    | ManagedProjectFolders.ManagedProjectFolders["Service"]
+    | undefined;
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined;
+  readonly providerRegistry: ProviderRegistry.ProviderRegistry["Service"] | undefined;
+  readonly repository: BotRepository.BotRepository["Service"] | undefined;
+}
+
+const localWorkerLaunchAdapter =
+  (services: LocalWorkerLaunchServices): BotHandoffService.WorkerDispatchAdapter =>
+  (target) => {
+    const missing: Array<string> = [];
+    if (services.threadLaunch === undefined) missing.push("ThreadLaunchService");
+    if (services.managedProjectFolders === undefined) missing.push("ManagedProjectFolders");
+    if (services.threadManagement === undefined) missing.push("ThreadManagementService");
+    if (services.providerRegistry === undefined) missing.push("ProviderRegistry");
+    if (missing.length > 0) {
+      return Effect.succeed({
+        ok: false,
+        code: "capability_unavailable",
+        message: `Creating a worker thread here requires ${missing.join(", ")} on this server.`,
+        retryable: true,
+      });
+    }
+    const threadLaunch = services.threadLaunch!;
+    const managedProjectFolders = services.managedProjectFolders!;
+    const threadManagement = services.threadManagement!;
+    const providerRegistry = services.providerRegistry!;
+    const repository = services.repository;
+    const promptText = workerPromptText(target.payload);
+    const title = workerTitle(promptText);
+    return Effect.gen(function* () {
+      const explicitProjectId = optionalTrimmed(target.projectId);
+      let projectId: ProjectId | null =
+        explicitProjectId === null ? null : ProjectId.make(explicitProjectId);
+      if (projectId === null && repository !== undefined) {
+        const bot = yield* repository.getBot(target.botId);
+        const boundProjectId = optionalTrimmed(bot.projectBindings[0]?.projectId);
+        if (boundProjectId !== null) projectId = ProjectId.make(boundProjectId);
+      }
+      if (projectId === null) {
+        const scratch = yield* managedProjectFolders.ensureScratchProject;
+        projectId = scratch.projectId;
+      }
+      const providers = yield* providerRegistry.getProviders;
+      const modelSelection = defaultWorkerModelSelection(providers);
+      if (modelSelection === undefined) {
+        return {
+          ok: false as const,
+          code: "capability_unavailable" as const,
+          message: "No enabled provider is available to launch a worker thread here.",
+          retryable: true,
+        };
+      }
+      const launched = yield* threadLaunch.launch({
+        commandId: CommandId.make(`${target.commandId}:launch`),
+        projectId,
+        title,
+        modelSelection,
+        runtimeMode: DEFAULT_RUNTIME_MODE,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        workspaceStrategy: { type: "root" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const sent = yield* threadManagement.sendToThread({
+        projectId,
+        commandId: CommandId.make(target.commandId),
+        threadId: launched.threadId,
+        messageId: MessageId.make(target.commandId),
+        text: promptText,
+        attachments: [],
+        modelSelection,
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      return {
+        ok: true as const,
+        threadId: launched.threadId,
+        acceptedCommandKey: target.commandId,
+        runId: String(sent.run.id),
+      };
+    }).pipe(
+      Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
+      Effect.catchDefect((defect) =>
+        Effect.succeed({
+          ok: false as const,
+          code: "unknown_outcome" as const,
+          message: describeAdapterError(defect),
+          retryable: true,
+        }),
+      ),
+    );
+  };
+
+const remoteWorkerDispatchAdapter =
+  (input: {
+    readonly scope: McpInvocationContext.McpInvocationScope;
+    readonly peerForwarding: PeerForwarding.PeerForwarding["Service"] | undefined;
+  }): BotHandoffService.WorkerDispatchAdapter =>
+  (target) => {
+    const { scope, peerForwarding } = input;
+    if (peerForwarding === undefined) {
+      return Effect.succeed({
+        ok: false,
+        code: "capability_unavailable",
+        message: `Cannot create a worker thread on ${target.targetEnvironmentId}: linked environments are unavailable on this server.`,
+        retryable: true,
+      });
+    }
+    if (target.commandId.length > 256) {
+      return Effect.succeed({
+        ok: false,
+        code: "target_rejected",
+        message:
+          "Worker dispatch commandId is too long for a remote launch request (maximum 256 characters).",
+      });
+    }
+    const promptText = workerPromptText(target.payload);
+    const title = workerTitle(promptText);
+    const projectId = optionalTrimmed(target.projectId);
+    const acceptedCommandKey = forwardedWorkerCommandKey(scope, target.commandId);
+    const params = {
+      ...(projectId === null
+        ? { scratch: true }
+        : { projectId: ProjectId.make(projectId), workspaceStrategy: { type: "root" as const } }),
+      title,
+      message: promptText.slice(0, 120_000),
+      clientRequestId: target.commandId,
+    };
+    return Effect.gen(function* () {
+      const launched = yield* peerForwarding.call(
+        scope,
+        ProjectToolkit.tools.t3_thread_launch,
+        target.targetEnvironmentId,
+        params,
+      );
+      return {
+        ok: true as const,
+        threadId: launched.threadId,
+        acceptedCommandKey,
+        runId: launched.runId ?? undefined,
+      };
+    }).pipe(
+      Effect.catch((error) => Effect.succeed(classifyRemoteWorkerError(error))),
+      Effect.catchDefect((defect) =>
+        Effect.succeed({
+          ok: false as const,
+          code: "unknown_outcome" as const,
+          message: describeAdapterError(defect),
+          retryable: true,
+        }),
+      ),
+    );
+  };
+
 const isOneOf = <T extends string>(values: readonly T[], value: string): value is T =>
   (values as readonly string[]).includes(value);
 
@@ -1524,6 +1831,41 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       ? repositoryAtMake
       : yield* Effect.serviceOption(BotRepository.BotRepository);
     return Option.getOrUndefined(provided);
+  });
+  const threadLaunchAtMake = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
+  const resolveThreadLaunch = Effect.fnUntraced(function* () {
+    if (Option.isSome(threadLaunchAtMake)) return threadLaunchAtMake.value;
+    return Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService),
+    );
+  });
+  const managedProjectFoldersAtMake = yield* Effect.serviceOption(
+    ManagedProjectFolders.ManagedProjectFolders,
+  );
+  const resolveManagedProjectFolders = Effect.fnUntraced(function* () {
+    if (Option.isSome(managedProjectFoldersAtMake)) return managedProjectFoldersAtMake.value;
+    return Option.getOrUndefined(
+      yield* Effect.serviceOption(ManagedProjectFolders.ManagedProjectFolders),
+    );
+  });
+  const threadManagementAtMake = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
+  const resolveThreadManagement = Effect.fnUntraced(function* () {
+    if (Option.isSome(threadManagementAtMake)) return threadManagementAtMake.value;
+    return Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+    );
+  });
+  const providerRegistryAtMake = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const resolveProviderRegistry = Effect.fnUntraced(function* () {
+    if (Option.isSome(providerRegistryAtMake)) return providerRegistryAtMake.value;
+    return Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry));
+  });
+  const peerForwardingAtMake = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  const resolvePeerForwarding = Effect.fnUntraced(function* () {
+    if (Option.isSome(peerForwardingAtMake)) return peerForwardingAtMake.value;
+    return Option.getOrUndefined(yield* Effect.serviceOption(PeerForwarding.PeerForwarding));
   });
 
   const resolveCallerBinding = Effect.fn("BotMcpService.resolveCallerBinding")(function* (
@@ -2760,6 +3102,25 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     const originEnvironmentId = scope.environmentId;
     const commandId =
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
+    const launchesThread = optionalTrimmed(input.workerThreadId) === null;
+    const localTarget = String(targetEnvironmentId) === String(originEnvironmentId);
+    const localLaunchAdapter =
+      launchesThread && localTarget
+        ? localWorkerLaunchAdapter({
+            threadLaunch: yield* resolveThreadLaunch(),
+            managedProjectFolders: yield* resolveManagedProjectFolders(),
+            threadManagement: yield* resolveThreadManagement(),
+            providerRegistry: yield* resolveProviderRegistry(),
+            repository: yield* resolveRepository(),
+          })
+        : undefined;
+    const remoteDispatchAdapter =
+      launchesThread && !localTarget
+        ? remoteWorkerDispatchAdapter({
+            scope,
+            peerForwarding: yield* resolvePeerForwarding(),
+          })
+        : undefined;
     const result = yield* handoff
       .dispatchWorkerForItem({
         botId: binding.botId,
@@ -2777,6 +3138,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         payload: input.payload,
         botEpoch: binding.epoch,
         idempotencyKey: `bot-mcp:${scope.requestNamespace}:${binding.botId}:worker-dispatch:${input.clientRequestId}`,
+        ...(localLaunchAdapter === undefined ? {} : { localLaunchAdapter }),
+        ...(remoteDispatchAdapter === undefined ? {} : { remoteDispatchAdapter }),
       })
       .pipe(Effect.mapError(mapHandoffFailure));
     return {
@@ -2933,3 +3296,70 @@ export const layer = Layer.effect(
     return yield* makeBotMcpService(database, snapshot);
   }),
 );
+
+export interface BotWorkerDispatchServices {
+  readonly threadLaunch?: ThreadLaunchService.ThreadLaunchService["Service"] | undefined;
+  readonly managedProjectFolders?:
+    | ManagedProjectFolders.ManagedProjectFolders["Service"]
+    | undefined;
+  readonly threadManagement?:
+    | ThreadManagementService.ThreadManagementService["Service"]
+    | undefined;
+  readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"] | undefined;
+  readonly peerForwarding?: PeerForwarding.PeerForwarding["Service"] | undefined;
+  readonly repository?: BotRepository.BotRepository["Service"] | undefined;
+}
+
+/**
+ * Supplies the production services a bot worker launch needs to the shared service instance.
+ * The toolkit captures them from the live server graph so standalone harnesses without them
+ * still fail with a typed capability gap instead of crashing.
+ */
+export const withWorkerDispatchServices = (
+  service: BotMcpService["Service"],
+  services: BotWorkerDispatchServices,
+): BotMcpService["Service"] =>
+  BotMcpService.of({
+    ...service,
+    dispatchWorker: Effect.fn("BotMcpService.withWorkerDispatchServices")((scope, input) => {
+      let effect: Effect.Effect<BotWorkerDispatchResult, OrchestratorMcpFailure> =
+        service.dispatchWorker(scope, input);
+      if (services.threadLaunch !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(ThreadLaunchService.ThreadLaunchService, services.threadLaunch),
+        );
+      }
+      if (services.managedProjectFolders !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(
+            ManagedProjectFolders.ManagedProjectFolders,
+            services.managedProjectFolders,
+          ),
+        );
+      }
+      if (services.threadManagement !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(
+            ThreadManagementService.ThreadManagementService,
+            services.threadManagement,
+          ),
+        );
+      }
+      if (services.providerRegistry !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(ProviderRegistry.ProviderRegistry, services.providerRegistry),
+        );
+      }
+      if (services.peerForwarding !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(PeerForwarding.PeerForwarding, services.peerForwarding),
+        );
+      }
+      if (services.repository !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(BotRepository.BotRepository, services.repository),
+        );
+      }
+      return effect;
+    }),
+  });

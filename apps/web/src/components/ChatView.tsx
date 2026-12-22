@@ -60,6 +60,7 @@ import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnviron
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
+import { useBotsStore } from "./bots/useBotsController";
 import {
   filterNonRolledBackSubagentShells,
   hasAnyThreadSubagents,
@@ -1382,6 +1383,46 @@ export default function ChatView(props: ChatViewProps) {
   const rightPanelState = poppedOut
     ? withoutConversationSurfaces(storedRightPanelState)
     : storedRightPanelState;
+  const activeBotThreadBinding = useBotsStore((state) =>
+    activeThreadKey === null ? null : (state.controller.threadBindings[activeThreadKey] ?? null),
+  );
+  const activeBotId = activeBotThreadBinding?.botId ?? null;
+  const knownBotRecordCount = useBotsStore((state) => state.controller.botRecords.length);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- recognises the native thread's Bot chat binding, even after a reload, and clears stale selection on ordinary threads
+  useEffect(() => {
+    if (embedded || activeThreadRef === null || activeBotId !== null || knownBotRecordCount === 0) {
+      return;
+    }
+    let cancelled = false;
+    void useBotsStore
+      .getState()
+      .resolveBotThread(activeThreadRef)
+      .then((found) => {
+        if (cancelled || found) return;
+        const store = useBotsStore.getState();
+        if (
+          store.ui.workspaceOpen ||
+          store.ui.preparingBotId !== null ||
+          store.controller.selectedBotId === null
+        ) {
+          return;
+        }
+        void store.selectBot(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBotId, activeThreadRef, embedded, knownBotRecordCount]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the bound Bot workspace and opens its compact right-panel home when the active thread belongs to a Bot
+  useEffect(() => {
+    if (embedded || activeThreadRef === null || activeBotId === null) return;
+    const store = useBotsStore.getState();
+    store.clearPreparingBot(activeBotId);
+    if (store.controller.selectedBotId !== activeBotId) {
+      void store.selectBot(activeBotId);
+    }
+    useRightPanelStore.getState().openBotHome(activeThreadRef);
+  }, [activeBotId, activeThreadRef, embedded]);
   const shouldUsePlanSidebarSheet = prefersPlanSidebarSheet && rightPanelState.maximized !== true;
   const activeRightPanelSurface = rightPanelState.isOpen
     ? (rightPanelState.surfaces.find((surface) => surface.id === rightPanelState.activeSurfaceId) ??

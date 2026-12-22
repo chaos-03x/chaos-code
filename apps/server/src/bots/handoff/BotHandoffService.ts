@@ -1835,6 +1835,12 @@ const make = Effect.gen(function* () {
     const persisted:
       | { readonly kind: "replayed"; readonly result: WorkerDispatchResult }
       | {
+          readonly kind: "retrying";
+          readonly result: WorkerDispatchResult;
+          readonly bindingId: string;
+          readonly outboxActionId: string;
+        }
+      | {
           readonly kind: "fresh";
           readonly result: WorkerDispatchResult;
           readonly bindingId: string;
@@ -1864,6 +1870,20 @@ const make = Effect.gen(function* () {
               id: existing.worker_id,
               reason: "idempotencyKey was already used for a different worker dispatch",
             });
+          }
+          // A blank launch whose outcome is unknown may already exist on the target (a peer
+          // created it, then the reply was lost). Re-invoke the same deterministic adapter with
+          // the same dispatch id and command id so the target replays its own idempotent record.
+          if (!knownThread && existing.dispatch_status === "unknown_outcome") {
+            return {
+              kind: "retrying" as const,
+              result: rowToWorkerDispatchResult(existing, false),
+              bindingId: existing.binding_id,
+              outboxActionId:
+                existing.outbox_action_id.length > 0
+                  ? existing.outbox_action_id
+                  : newId("worker-action"),
+            };
           }
           return {
             kind: "replayed" as const,

@@ -99,6 +99,10 @@ import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
+import * as BotRepository from "../bots/store/BotRepository.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -1686,6 +1690,32 @@ export const layerBotToolkit = Layer.unwrap(
             BotMcpService.layerFromDatabase(database.value, Option.getOrUndefined(snapshot)),
           ),
         );
+    const threadLaunch = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
+    const managedProjectFolders = yield* Effect.serviceOption(
+      ManagedProjectFolders.ManagedProjectFolders,
+    );
+    const threadManagement = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+    const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const peerForwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+    const repository = yield* Effect.serviceOption(BotRepository.BotRepository);
+    const workerDispatchServices: BotMcpService.BotWorkerDispatchServices = {
+      ...(Option.isSome(threadLaunch) ? { threadLaunch: threadLaunch.value } : {}),
+      ...(Option.isSome(managedProjectFolders)
+        ? { managedProjectFolders: managedProjectFolders.value }
+        : {}),
+      ...(Option.isSome(threadManagement) ? { threadManagement: threadManagement.value } : {}),
+      ...(Option.isSome(providerRegistry) ? { providerRegistry: providerRegistry.value } : {}),
+      ...(Option.isSome(peerForwarding) ? { peerForwarding: peerForwarding.value } : {}),
+      ...(Option.isSome(repository) ? { repository: repository.value } : {}),
+    };
+    const mcpServiceWithWorkerDispatch = Layer.effect(
+      BotMcpService.BotMcpService,
+      Effect.map(BotMcpService.BotMcpService, (service) =>
+        BotMcpService.withWorkerDispatchServices(service, workerDispatchServices),
+      ),
+    ).pipe(Layer.provide(mcpService));
     // Worker tools reach the handoff ledger through `BotMcpService`'s optional lookup, which asks
     // the calling fiber's context. Binding it to the toolkit's own registration keeps that context
     // complete however the transport is mounted, instead of relying on the server graph above.
@@ -1699,7 +1729,7 @@ export const layerBotToolkit = Layer.unwrap(
     // carry the server's single gate into every tool call's context.
     const maintenanceGate = yield* Effect.serviceOption(BotMaintenanceGate.BotMaintenanceGate);
     const registration = servedToolkitRegistration(BotToolkit, BotHandlers.layer).pipe(
-      Layer.provide(mcpService),
+      Layer.provide(mcpServiceWithWorkerDispatch),
     );
     const withAutomations = Option.isSome(automations)
       ? registration.pipe(

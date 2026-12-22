@@ -52,8 +52,23 @@ export function nextBotChangesCursor(result: BotChangesListView): number {
 }
 
 /** A cursor ahead of the database means it was restored or replaced; re-pull the snapshot. */
-export function shouldResetBotChangesCursor(result: BotChangesListView): boolean {
-  return result.resetRequired;
+export function shouldResetBotChangesCursor(
+  result: BotChangesListView,
+  sinceSeq?: number,
+): boolean {
+  return result.resetRequired || (sinceSeq !== undefined && sinceSeq > result.latestSeq);
+}
+
+/** Whether the page was truncated and the next poll should continue from its last change. */
+export function botChangesPageHasMore(
+  result: BotChangesListView,
+  cursor: number,
+  pageLimit: number,
+): boolean {
+  if (result.hasMore === true) return true;
+  if (result.changes.length === 0) return false;
+  const next = nextBotChangesCursor(result);
+  return next > cursor && (next < result.latestSeq || result.changes.length >= pageLimit);
 }
 
 export type BotIdempotencyKeyFactory = () => string;
