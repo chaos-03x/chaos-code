@@ -2408,6 +2408,53 @@ const runInitiateSwitch = Effect.fn("BotCoordinatorSwitch.runInitiateSwitch")(fu
   );
 });
 
+/**
+ * A moved bot's open results on the machine it left are no longer observable as pending work: they
+ * become `unknown` with the switch as their evidence. This is deliberately not a failure and not a
+ * delivery — the row keeps whatever the old machine last reported, and only later reliable evidence
+ * may correct it.
+ */
+const markOldEnvironmentOutcomesUnknownInSwitch = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly fromEnvironmentId: string;
+    readonly toEnvironmentId: string;
+    readonly newEpoch: number;
+    readonly nowIso: string;
+  },
+) {
+  const table = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_run_outcomes' LIMIT 1
+  `;
+  if (table.length === 0) return;
+  const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch}; this run's result is unknown on the new machine.`;
+  yield* sql`
+    UPDATE bot_run_outcomes
+    SET
+      result_state = 'unknown',
+      result_revision = result_revision + 1,
+      error_code = 'execution_environment_changed',
+      error_message = ${detail},
+      settled_at = ${input.nowIso},
+      next_check_at = NULL,
+      evidence_json = json_set(
+        COALESCE(evidence_json, '{}'),
+        '$.lastSettlement',
+        json_object(
+          'source', 'projection',
+          'observedAt', ${input.nowIso},
+          'detail', ${detail},
+          'previousResultState', result_state
+        )
+      ),
+      updated_at = ${input.nowIso}
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.fromEnvironmentId}
+      AND result_state = 'pending'
+  `;
+});
+
 const runCommitSwitch = (
   sql: SqlClient.SqlClient,
   botId: string,
@@ -2505,6 +2552,15 @@ const runCommitSwitch = (
         WHERE bot_id = ${botId}
       `;
       yield* syncBotActiveEpoch(sql, botId, newEpoch, nowIso);
+      // U11: the old machine's unfinished results become explicitly unknown in the same
+      // transaction that moves authority, so nothing from there can settle as a success later.
+      yield* markOldEnvironmentOutcomesUnknownInSwitch(sql, {
+        botId,
+        fromEnvironmentId: stateRow.active_machine_id,
+        toEnvironmentId: targetMachineId,
+        newEpoch,
+        nowIso,
+      });
       const updatedRows = yield* sql<SwitchRow>`
         UPDATE bot_switch_log
         SET new_epoch = ${newEpoch},
