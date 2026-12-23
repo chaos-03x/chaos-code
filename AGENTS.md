@@ -157,3 +157,16 @@ Read the matching doc before changing code in that area; code review enforces th
 - No continuously repainting animations; they peg the GPU on high-refresh displays.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
+
+<!-- Chaos Code fork rules. Everything above is upstream's AGENTS.md, unmodified: keep this block last and re-apply it after an upstream sync. -->
+
+## Chaos Code fork
+
+Chaos Code 是个人使用、可信设备间协作的 T3 Code fork。优先复用 T3 已有的身份认证、连接、权限与运行基础设施。
+
+- 必须处理断网、崩溃、并发、重试、过期状态、误操作、重装、备份恢复和机器切换。
+- 已由用户批准的设备视为可信设备。除非存在明确需求，不额外构建针对恶意已配对设备的独立信任体系。
+- 新增基础设施必须说明现有机制为何不足、解决什么实际用户问题、引入哪些长期维护成本，以及如何恢复和退出。
+- 评审同样按此威胁模型判定，不按企业级多租户产品的标准提出新的 P0。已投入的实现成本不构成保留架构的理由。
+
+完整表述见 [docs/chaos/architecture.md](docs/chaos/architecture.md) 的"范围与威胁模型"。上游规则其余部分继续适用；本节与上游冲突时以本节为准，并说明理由。
