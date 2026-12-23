@@ -19,6 +19,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
+import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { materializeBotTurnTarget } from "../domain/botTurnTarget.ts";
@@ -2876,47 +2877,54 @@ export const makeExecuteLocalTurn =
         return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
       }
       const userMessageId = `bot-switch-user-message:${input.commandId}`;
-      const sent = yield* options.threadManagement
-        .sendToThread({
-          projectId: shell.projectId,
-          commandId: CommandId.make(input.commandId),
-          threadId,
-          messageId: MessageId.make(userMessageId),
-          text: input.text,
-          attachments: [],
-          mode: "queue",
-          createdBy: "user",
-          creationSource: "server",
-        })
-        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_send_failed")));
-      const runId = String(sent.run.id);
-      const waited = yield* options.threadManagement
-        .waitForThread({
-          projectId: shell.projectId,
-          threadId,
-          runId: sent.run.id,
-          timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
-        })
-        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_wait_failed")));
-      if (waited.timedOut) {
-        return yield* failure(
-          `Turn ${runId} timed out on ${options.localMachineId}`,
-          "turn_timed_out",
-        );
+      // The same runner H's local path uses: it owns the timeout-interrupt rule and decides what
+      // the run actually produced, so a failed or partial remote run is never reported as success.
+      const turn = yield* BotTurnRunner.runBotTurn({
+        threadManagement: options.threadManagement,
+        projectId: String(shell.projectId),
+        threadId: String(threadId),
+        commandId: input.commandId,
+        timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
+        send: () =>
+          options.threadManagement
+            .sendToThread({
+              projectId: shell.projectId,
+              commandId: CommandId.make(input.commandId),
+              threadId,
+              messageId: MessageId.make(userMessageId),
+              text: input.text,
+              attachments: [],
+              mode: "queue",
+              createdBy: "user",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.map((sent) => ({ runId: String(sent.run.id) })),
+              Effect.mapError(
+                (cause) => new BotTurnRunner.BotTurnSendFailure({ reason: errorText(cause) }),
+              ),
+            ),
+      });
+      if (turn.status === "rejected") {
+        return yield* failure(turn.reason, turn.code);
       }
+      if (turn.runId === null) {
+        return yield* failure(`Turn ${input.commandId} started without a run`, "turn_send_failed");
+      }
+      const runId = turn.runId;
       const projection = yield* options.threadManagement
         .getThreadProjection(threadId)
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "projection_failed")));
+      const occurredAt = DateTime.formatIso(yield* DateTime.now);
       const reply = [...projection.messages]
         .reverse()
         .find(
           (message) =>
             message.role === "assistant" &&
+            message.streaming !== true &&
             message.runId !== null &&
             String(message.runId) === runId,
         );
-      const replyText = reply?.text.trim() ?? "";
-      const occurredAt = DateTime.formatIso(yield* DateTime.now);
       const events: ReadonlyArray<Record<string, unknown>> = [
         {
           originEventId: `${input.commandId}:user`,
@@ -2934,7 +2942,7 @@ export const makeExecuteLocalTurn =
           role: "assistant",
           commandId: input.commandId,
           messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
-          text: replyText,
+          text: turn.settlement.finalText,
           status: "complete",
           occurredAt,
         },
@@ -2945,7 +2953,8 @@ export const makeExecuteLocalTurn =
         threadId: String(threadId),
         generation,
         runId,
-        replyText,
+        replyText: turn.settlement.finalText,
+        settlement: turn.settlement.kind,
         events,
       };
     });

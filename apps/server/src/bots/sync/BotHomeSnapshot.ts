@@ -456,6 +456,18 @@ export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
+  /**
+   * What the shared runner decided the run produced. H records this instead of inferring a result
+   * from the RPC's success, so a failed or partially streamed remote run cannot settle as success.
+   */
+  readonly settlement?:
+    | "success"
+    | "quiet"
+    | "failed"
+    | "interrupted"
+    | "unknown"
+    | "pending"
+    | undefined;
 }
 
 export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLocalTurnOutput {

@@ -336,8 +336,11 @@ it.effect("executes locally when this machine is the active coordinator", () =>
             run: null,
             timedOut: false,
           }),
+        // A real projection always carries the run itself; settlement matches on it, never on
+        // message position.
         getThreadProjection: () =>
           Effect.succeed({
+            runs: [{ id: RunId.make("run-local"), status: "completed" }],
             messages: [
               {
                 id: MessageId.make("assistant-local"),

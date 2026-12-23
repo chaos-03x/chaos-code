@@ -53,6 +53,7 @@ import type { ConnectorExternalMessage } from "../connectors/LocalConnectorContr
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotExecutionService from "../execution/BotExecutionService.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
+import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -2465,7 +2466,67 @@ export interface BotCoordinatorTurnResult {
   readonly userMessageId: string;
   /** Forwarded events a mirror ingest had to drop; the turn itself already completed. */
   readonly mirrorDropped?: number;
+  /** What the shared runner decided the run produced; never inferred from the RPC's success. */
+  readonly settlement?: BotTurnRunner.BotTurnSettlementKind | undefined;
+  /** The turn's own history events, when the caller mirrors them instead of the reply alone. */
+  readonly events?: ReadonlyArray<Record<string, unknown>> | undefined;
 }
+
+/**
+ * The one shape a settled turn reports for history: the question, then the answer it produced.
+ * A quiet or failed turn still records its question; the answer is present only when the run
+ * actually produced one.
+ */
+const buildTurnHistoryEvents = (input: {
+  readonly commandId: string;
+  readonly userMessageId: string;
+  readonly text: string;
+  readonly runId: string;
+  readonly messages: ReadonlyArray<{
+    readonly id: unknown;
+    readonly role: string;
+    readonly runId?: unknown;
+    readonly text?: string | null;
+    readonly streaming?: boolean | undefined;
+  }>;
+  readonly occurredAt?: string;
+  readonly nowMillis?: number;
+}): ReadonlyArray<Record<string, unknown>> => {
+  const occurredAt =
+    input.occurredAt ?? DateTime.formatIso(DateTime.makeUnsafe(input.nowMillis ?? 0));
+  const reply = [...input.messages]
+    .reverse()
+    .find(
+      (message) =>
+        message.role === "assistant" &&
+        message.streaming !== true &&
+        message.runId !== null &&
+        message.runId !== undefined &&
+        String(message.runId) === input.runId,
+    );
+  return [
+    {
+      originEventId: `${input.commandId}:user`,
+      originSeq: 0,
+      role: "user",
+      commandId: input.commandId,
+      messageId: input.userMessageId,
+      text: input.text,
+      status: "complete",
+      occurredAt,
+    },
+    {
+      originEventId: `${input.commandId}:assistant`,
+      originSeq: 1,
+      role: "assistant",
+      commandId: input.commandId,
+      messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
+      text: reply?.text?.trim() ?? "",
+      status: "complete",
+      occurredAt,
+    },
+  ];
+};
 
 interface BotCoordinatorTurnServices {
   readonly environmentId: EnvironmentId;
@@ -2771,41 +2832,46 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       );
     }
     const userMessageId = `bot-switch-user-message:${input.commandId}`;
-    const sent = yield* threadManagement
-      .sendToThread({
-        projectId: shell.projectId,
-        commandId: CommandId.make(input.commandId),
-        threadId: ThreadId.make(threadId),
-        messageId: MessageId.make(userMessageId),
-        text: input.text,
-        attachments: [],
-        mode: "queue",
-        createdBy: "user",
-        creationSource: "server",
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "turn_send_failed"),
-        ),
-      );
-    const runId = String(sent.run.id);
-    const waited = yield* threadManagement
-      .waitForThread({
-        projectId: shell.projectId,
-        threadId: ThreadId.make(threadId),
-        runId: sent.run.id,
-        timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "turn_wait_failed"),
-        ),
-      );
-    if (waited.timedOut) {
+    // The shared runner owns the wait, the timeout-interrupt rule and reply settlement, so this
+    // path and the peer path can never disagree about what a finished run means.
+    const turn = yield* BotTurnRunner.runBotTurn({
+      threadManagement,
+      projectId: String(shell.projectId),
+      threadId,
+      commandId: input.commandId,
+      send: () =>
+        threadManagement
+          .sendToThread({
+            projectId: shell.projectId,
+            commandId: CommandId.make(input.commandId),
+            threadId: ThreadId.make(threadId),
+            messageId: MessageId.make(userMessageId),
+            text: input.text,
+            attachments: [],
+            mode: "queue",
+            createdBy: "user",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.map((sent) => ({ runId: String(sent.run.id) })),
+            Effect.mapError(
+              (cause) =>
+                new BotTurnRunner.BotTurnSendFailure({
+                  reason: `${errorMessageOf(cause)}${isDeterministicTargetRejection(cause) ? " (target_rejected)" : ""}`,
+                }),
+            ),
+          ),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: Math.min(input.timeoutMs, 60_000) }),
+    });
+    if (turn.status === "rejected") {
+      return yield* botCoordinatorTurnFailure(machineId, turn.reason, turn.code);
+    }
+    const runId = turn.runId;
+    if (runId === null) {
       return yield* botCoordinatorTurnFailure(
         machineId,
-        `turn ${runId} timed out on ${machineId}`,
-        "turn_timed_out",
+        `turn ${input.commandId} started without a run`,
+        "turn_send_failed",
       );
     }
     const projection = yield* threadManagement
@@ -2815,23 +2881,26 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
           botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "projection_failed"),
         ),
       );
-    const reply = [...projection.messages]
-      .reverse()
-      .find(
-        (message) =>
-          message.role === "assistant" && message.runId !== null && String(message.runId) === runId,
-      );
-    const replyText = reply?.text.trim() ?? "";
+    const events = buildTurnHistoryEvents({
+      nowMillis: DateTime.toEpochMillis(yield* DateTime.now),
+      commandId: input.commandId,
+      userMessageId,
+      text: input.text,
+      runId,
+      messages: projection.messages,
+    });
     return {
       botId: bot.botId,
       executedOnMachineId: machineId,
       chatId: ready.chat.chatId,
       threadId,
       runId,
-      replyText,
+      replyText: turn.settlement.finalText,
       commandId: input.commandId,
       userMessageId,
       mirrorDropped: 0,
+      events,
+      settlement: turn.settlement.kind,
     };
   },
 );
