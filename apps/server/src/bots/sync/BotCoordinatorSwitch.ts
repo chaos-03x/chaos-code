@@ -16,6 +16,10 @@ import type {
   BotHomeSnapshotBundle,
   BotHomeSnapshotManifest,
   BotHomeSnapshotShape,
+  BotSwitchPeerInterruptRunInput,
+  BotSwitchPeerInterruptRunOutput,
+  BotSwitchPeerRunStatusInput,
+  BotSwitchPeerRunStatusOutput,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -671,6 +675,50 @@ const decodeConfirmCoordinator = Schema.decodeUnknownOption(
   Schema.fromJsonString(ConfirmCoordinatorPayloadSchema),
 );
 
+const RunStatusPayloadSchema = Schema.Struct({
+  state: Schema.String,
+  threadId: Schema.optionalKey(Schema.String),
+  reason: Schema.optionalKey(Schema.String),
+  runs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        status: Schema.String,
+        userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        completedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        requestedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        startedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        restartContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        usageLimitContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        manualContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+  messages: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        role: Schema.String,
+        runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        text: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        streaming: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
+  ),
+});
+
+const InterruptRunPayloadSchema = Schema.Struct({
+  state: Schema.String,
+  threadId: Schema.optionalKey(Schema.String),
+  reason: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(Schema.String),
+});
+
+const decodeRunStatus = Schema.decodeUnknownOption(Schema.fromJsonString(RunStatusPayloadSchema));
+const decodeInterruptRun = Schema.decodeUnknownOption(
+  Schema.fromJsonString(InterruptRunPayloadSchema),
+);
+
 const BotSwitchProbePath = "/bot-switch/probe";
 const BotSwitchTransferPath = "/bot-switch/transfer-snapshot";
 const BotSwitchCommitPath = "/bot-switch/commit-activation";
@@ -682,6 +730,8 @@ const BotSwitchRevokePath = "/bot-switch/revoke";
 const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
 const BotSwitchHomeWritePath = "/bot-switch/home-write";
 const BotSwitchConfirmPath = "/bot-switch/confirm-coordinator";
+const BotSwitchRunStatusPath = "/bot-switch/run-status";
+const BotSwitchInterruptRunPath = "/bot-switch/interrupt-run";
 
 const PEER_RESPONSE_TOO_LARGE = Symbol("peer_response_too_large");
 interface PeerResponseTooLarge {
@@ -857,6 +907,130 @@ export const executeRemoteBotTurn = (
     decode: decodeExecuteTurnResult,
     fetchImpl: target.fetchImpl ?? fetch,
     timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
+  });
+
+/**
+ * Pulls one business execution's native projection from the machine that ran it (spec §18.1). H
+ * never accepts a pushed result; it asks, so the answer is the executor's own current state.
+ * An unreachable or unreadable executor is reported as such, never as a failed run.
+ */
+export const readRemoteRunStatus = (
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly request?: BotSwitchRequest.BotSwitchRequest;
+  },
+  input: BotSwitchPeerRunStatusInput,
+): Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchRunStatusPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.botId,
+    operation: "readRemoteRunStatus",
+    payload: {
+      targetMachineId: input.issuer ?? "",
+      botId: input.botId,
+      commandId: input.commandId,
+      threadId: input.threadId,
+      runId: input.runId ?? null,
+      userMessageId: input.userMessageId ?? null,
+      ...(target.request === undefined ? {} : { request: target.request }),
+    },
+    decode: (text) => {
+      const decoded = decodeRunStatus(text);
+      if (Option.isNone(decoded)) return Option.none();
+      const value = decoded.value;
+      if (value.state === "readable") {
+        return Option.some({
+          state: "readable" as const,
+          threadId: value.threadId ?? input.threadId,
+          runs: (value.runs ?? []).map((run) => ({
+            id: run.id,
+            status: run.status,
+            userMessageId: run.userMessageId ?? null,
+            completedAt: run.completedAt ?? null,
+            requestedAt: run.requestedAt ?? null,
+            startedAt: run.startedAt ?? null,
+            restartContinuationOfRunId: run.restartContinuationOfRunId ?? null,
+            usageLimitContinuationOfRunId: run.usageLimitContinuationOfRunId ?? null,
+            manualContinuationOfRunId: run.manualContinuationOfRunId ?? null,
+          })),
+          messages: (value.messages ?? []).map((message) => ({
+            id: message.id,
+            role: message.role,
+            runId: message.runId ?? null,
+            text: message.text ?? null,
+            streaming: message.streaming,
+          })),
+        } satisfies BotSwitchPeerRunStatusOutput);
+      }
+      if (value.state === "not_here") {
+        return Option.some({
+          state: "not_here" as const,
+          reason: value.reason ?? "The run is not on this machine.",
+        });
+      }
+      return Option.some({
+        state: "unreadable" as const,
+        reason: value.reason ?? "The executor could not read the run.",
+      });
+    },
+    fetchImpl: target.fetchImpl ?? fetch,
+    timeoutMs: 30_000,
+  });
+
+/**
+ * H's one interrupt request for a run it no longer waits for (spec §18.1). The command id is
+ * stable for the run, so a retry never interrupts twice.
+ */
+export const interruptRemoteRun = (
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly request?: BotSwitchRequest.BotSwitchRequest;
+  },
+  input: BotSwitchPeerInterruptRunInput,
+): Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchInterruptRunPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.botId,
+    operation: "interruptRemoteRun",
+    payload: {
+      targetMachineId: input.issuer ?? "",
+      botId: input.botId,
+      commandId: input.commandId,
+      runId: input.runId,
+      threadId: input.threadId,
+      reason: input.reason,
+      ...(target.request === undefined ? {} : { request: target.request }),
+    },
+    decode: (text) => {
+      const decoded = decodeInterruptRun(text);
+      if (Option.isNone(decoded)) return Option.none();
+      const value = decoded.value;
+      if (value.state === "interrupted") {
+        return Option.some({
+          state: "interrupted" as const,
+          threadId: value.threadId ?? input.threadId,
+        });
+      }
+      if (value.state === "already_terminal") {
+        return Option.some({
+          state: "already_terminal" as const,
+          threadId: value.threadId ?? input.threadId,
+          status: value.status ?? "completed",
+        });
+      }
+      return Option.some({
+        state: "unreadable" as const,
+        reason: value.reason ?? "The executor could not read the run.",
+      });
+    },
+    fetchImpl: target.fetchImpl ?? fetch,
+    timeoutMs: 30_000,
   });
 
 /**

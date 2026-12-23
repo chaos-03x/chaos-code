@@ -1627,22 +1627,78 @@ const emptyRunOutcomeReconcileResult: BotRunOutcomeService.ReconcileBotRunOutcom
   retried: 0,
 };
 
+/**
+ * Reads one run's native projection. A local environment is read from this process's orchestrator;
+ * a remote one is pulled from the executor over the authenticated peer link (spec §18.1), so a run
+ * that happened elsewhere is settled from its own machine's state instead of being guessed.
+ */
 const readBotThreadProjection = (
   threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined,
   expectedEnvironmentId: string,
   environmentId: string,
   threadId: string,
+  remote?: {
+    readonly read: (
+      environmentId: string,
+      threadId: string,
+    ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>;
+  },
 ): Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null> => {
-  if (threadManagement === undefined || environmentId !== expectedEnvironmentId) {
-    return Effect.succeed(null);
+  if (threadManagement === undefined) return Effect.succeed(null);
+  if (environmentId !== expectedEnvironmentId) {
+    return remote === undefined ? Effect.succeed(null) : remote.read(environmentId, threadId);
   }
   return threadManagement.getThreadProjection(ThreadId.make(threadId)).pipe(
-    Effect.map((projection) => ({ runs: projection.runs, messages: projection.messages })),
+    Effect.map((projection) => ({
+      runs: projection.runs ?? [],
+      messages: projection.messages ?? [],
+    })),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
     ),
   );
 };
+
+/**
+ * The pull half of H's remote reconciliation: asks the peer that hosts `environmentId` for the run's
+ * projection. An unreachable peer or an unreadable projection answers `null`, which the reconciler
+ * reads as "keep pending", never as a failure.
+ */
+const makeRemoteProjectionReader =
+  (peerLinks: PeerLinks.PeerLinks["Service"] | undefined) =>
+  (
+    botId: string,
+    commandId: string,
+    userMessageId: string | null,
+    runId: string | null,
+  ): ((
+    environmentId: string,
+    threadId: string,
+  ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>) =>
+  (environmentId, threadId) => {
+    if (peerLinks === undefined) return Effect.succeed(null);
+    return peerLinks.resolve(EnvironmentId.make(environmentId)).pipe(
+      Effect.flatMap((peer) =>
+        BotCoordinatorSwitch.readRemoteRunStatus(
+          { url: peer.url, token: peer.token, fetchImpl: peer.fetchImpl },
+          {
+            botId,
+            commandId,
+            threadId,
+            runId,
+            userMessageId,
+            issuer: environmentId,
+          },
+        ),
+      ),
+      Effect.map((status) =>
+        status.state === "readable" ? { runs: status.runs, messages: status.messages } : null,
+      ),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+      ),
+    );
+  };
 
 const isBotActiveCoordinatorOnEnvironment = (
   database: BotPersistence.BotDatabase["Service"],
@@ -1824,6 +1880,7 @@ export const layerBotTurnContextHook: Layer.Layer<
       const threadManagement = yield* Effect.serviceOption(
         ThreadManagementService.ThreadManagementService,
       );
+      const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
       const automations = Option.getOrUndefined(
         yield* Effect.serviceOption(BotAutomationService.BotAutomationService),
       );
@@ -1844,6 +1901,22 @@ export const layerBotTurnContextHook: Layer.Layer<
               environmentId,
               envId,
               threadId,
+            ),
+          // A run another machine executed is read from that machine (spec §18.1).
+          readOutcomeProjection: (outcome) =>
+            readBotThreadProjection(
+              Option.getOrUndefined(threadManagement),
+              environmentId,
+              outcome.environmentId,
+              outcome.threadId,
+              {
+                read: makeRemoteProjectionReader(peerLinks)(
+                  outcome.botId,
+                  outcome.commandId,
+                  outcome.userMessageId,
+                  outcome.answeringRunId ?? outcome.rootRunId,
+                ),
+              },
             ),
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, environmentId),
@@ -4620,6 +4693,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
 
   // Every consumer that starts a native run records its outcome here; one reconciler settles
   // them all so automation, connector and group replies share the same terminal-state rules.
+  const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+
   const runOutcomeStats = database.enabled
     ? yield* runOutcomes
         .reconcileOutcomes({
@@ -4630,6 +4705,21 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               String(currentEnvironmentId),
               envId,
               threadId,
+            ),
+          readOutcomeProjection: (outcome) =>
+            readBotThreadProjection(
+              threadManagement,
+              String(currentEnvironmentId),
+              outcome.environmentId,
+              outcome.threadId,
+              {
+                read: makeRemoteProjectionReader(peerLinks)(
+                  outcome.botId,
+                  outcome.commandId,
+                  outcome.userMessageId,
+                  outcome.answeringRunId ?? outcome.rootRunId,
+                ),
+              },
             ),
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, String(currentEnvironmentId)),

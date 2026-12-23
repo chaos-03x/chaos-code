@@ -388,6 +388,14 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly executeLocalTurn?: (
     input: BotSwitchPeerExecuteLocalTurnInput,
   ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
+  /** Reads one run's native projection for H's pull-based reconciliation (spec §18.1). */
+  readonly readRunStatus?: (
+    input: BotSwitchPeerRunStatusInput,
+  ) => Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError>;
+  /** Interrupts one run H no longer waits for; idempotent per command id. */
+  readonly interruptRun?: (
+    input: BotSwitchPeerInterruptRunInput,
+  ) => Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError>;
   /** Commits one structured Home write intent from the machine that executed the turn. */
   readonly commitHomeWriteIntent?: (
     input: BotSwitchPeerHomeWriteIntentInput,
@@ -497,6 +505,63 @@ export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLoca
  * One proposed Home write. `baseVersion` is required: it is the revision the executor actually
  * read, so H can refuse a write whose basis is stale instead of overwriting content nobody saw.
  */
+/** One business execution H asks an executor about. */
+export interface BotSwitchPeerRunStatusInput {
+  readonly botId: string;
+  readonly commandId: string;
+  readonly threadId: string;
+  readonly runId?: string | null | undefined;
+  readonly userMessageId?: string | null | undefined;
+  /** The verified request's switch, when this call was authorized for one. */
+  readonly switchId?: string | undefined;
+  readonly issuer?: string | undefined;
+}
+
+/**
+ * The executor's view of one run. `unreadable` is a projection this machine cannot read right now;
+ * it is not evidence that the run failed, so H keeps its own result pending.
+ */
+export type BotSwitchPeerRunStatusOutput =
+  | {
+      readonly state: "readable";
+      readonly threadId: string;
+      readonly runs: ReadonlyArray<{
+        readonly id: string;
+        readonly status: string;
+        readonly userMessageId?: string | null | undefined;
+        readonly completedAt?: string | null | undefined;
+        readonly requestedAt?: string | null | undefined;
+        readonly startedAt?: string | null | undefined;
+        readonly restartContinuationOfRunId?: string | null | undefined;
+        readonly usageLimitContinuationOfRunId?: string | null | undefined;
+        readonly manualContinuationOfRunId?: string | null | undefined;
+      }>;
+      readonly messages: ReadonlyArray<{
+        readonly id: string;
+        readonly role: string;
+        readonly runId?: string | null | undefined;
+        readonly text?: string | null | undefined;
+        readonly streaming?: boolean | undefined;
+      }>;
+    }
+  | { readonly state: "unreadable"; readonly reason: string }
+  | { readonly state: "not_here"; readonly reason: string };
+
+export interface BotSwitchPeerInterruptRunInput {
+  readonly botId: string;
+  readonly commandId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly reason: string;
+  readonly switchId?: string | undefined;
+  readonly issuer?: string | undefined;
+}
+
+export type BotSwitchPeerInterruptRunOutput =
+  | { readonly state: "interrupted"; readonly threadId: string }
+  | { readonly state: "already_terminal"; readonly threadId: string; readonly status: string }
+  | { readonly state: "unreadable"; readonly reason: string };
+
 export interface BotSwitchPeerHomeWriteIntentInput {
   readonly botId: string;
   readonly sourceMachineId: string;
@@ -565,6 +630,14 @@ export const BOT_SWITCH_RESTORE_SCHEDULES_PATH = "/bot-switch/restore-schedules"
 export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
 export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
 export const BOT_SWITCH_HOME_WRITE_PATH = "/bot-switch/home-write";
+/**
+ * Read-only pull of a business execution's native status and projection (spec §18.1). H never
+ * accepts a pushed result: it asks the executor that owns the run, over the same authenticated peer
+ * link and the same structured request envelope.
+ */
+export const BOT_SWITCH_RUN_STATUS_PATH = "/bot-switch/run-status";
+/** H's one interrupt request for a run it no longer waits for (spec §18.1). */
+export const BOT_SWITCH_INTERRUPT_RUN_PATH = "/bot-switch/interrupt-run";
 
 /** Bounds on the non-file state a transfer may carry, so a peer cannot flood a receiver. */
 export const BOT_SWITCH_MAX_TRANSFER_WAITS = 200;
@@ -2017,6 +2090,24 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   grant: Schema.optionalKey(Schema.String),
 });
 
+const RunStatusRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  commandId: Schema.String,
+  threadId: Schema.String,
+  runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const InterruptRunRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  commandId: Schema.String,
+  runId: Schema.String,
+  threadId: Schema.String,
+  reason: Schema.String,
+});
+
 const HomeWriteIntentRequestPayloadSchema = Schema.Struct({
   targetMachineId: Schema.String,
   botId: Schema.String,
@@ -2059,6 +2150,12 @@ const decodeExecuteTurnRequestPayload = Schema.decodeUnknownOption(
 );
 const decodeHomeWriteIntentRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(HomeWriteIntentRequestPayloadSchema),
+);
+const decodeRunStatusRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(RunStatusRequestPayloadSchema),
+);
+const decodeInterruptRunRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(InterruptRunRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -2622,6 +2719,68 @@ export const createBotSwitchPeerHttpHandler = (
         ...(output.settlement === undefined ? {} : { settlement: output.settlement }),
         events: output.events,
       } satisfies BotSwitchPeerExecuteTurnResult);
+    }
+
+    if (pathname === BOT_SWITCH_RUN_STATUS_PATH) {
+      const input = decodeRunStatusRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.threadId)) {
+        return peerHttpResponse(400, { error: "invalid_thread_id" });
+      }
+      if (options.readRunStatus === undefined) {
+        return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
+      }
+      const output = yield* options.readRunStatus({
+        botId: payload.botId,
+        commandId: payload.commandId,
+        threadId: payload.threadId,
+        runId: payload.runId ?? null,
+        userMessageId: payload.userMessageId ?? null,
+        ...(request.verifiedRequest === undefined
+          ? {}
+          : {
+              switchId: request.verifiedRequest.switchId,
+              issuer: request.verifiedRequest.issuer,
+            }),
+      });
+      return peerHttpResponse(200, output);
+    }
+
+    if (pathname === BOT_SWITCH_INTERRUPT_RUN_PATH) {
+      const input = decodeInterruptRunRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.threadId) || !isBotSwitchPeerIdSafe(payload.runId)) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      if (options.interruptRun === undefined) {
+        return peerHttpResponse(501, { error: "interrupt_handler_not_configured" });
+      }
+      const output = yield* options.interruptRun({
+        botId: payload.botId,
+        commandId: payload.commandId,
+        runId: payload.runId,
+        threadId: payload.threadId,
+        reason: payload.reason,
+        ...(request.verifiedRequest === undefined
+          ? {}
+          : {
+              switchId: request.verifiedRequest.switchId,
+              issuer: request.verifiedRequest.issuer,
+            }),
+      });
+      return peerHttpResponse(200, output);
     }
 
     if (pathname === BOT_SWITCH_HOME_WRITE_PATH) {

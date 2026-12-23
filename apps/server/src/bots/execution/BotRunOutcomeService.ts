@@ -667,6 +667,13 @@ export interface ReconcileBotRunOutcomesInput {
     environmentId: string,
     threadId: string,
   ) => Effect.Effect<BotNativeThreadProjection | null, unknown>;
+  /**
+   * Per-row projection source when the reader needs the row's own run identity (a remote pull asks
+   * the executor about one business execution). Takes priority over `readProjection`.
+   */
+  readonly readOutcomeProjection?:
+    | ((outcome: BotRunOutcomeRecord) => Effect.Effect<BotNativeThreadProjection | null, unknown>)
+    | undefined;
   readonly canReconcileBot?: ((botId: string) => Effect.Effect<boolean, never>) | undefined;
   readonly settler?: ((outcome: BotRunOutcomeRecord) => BotRunOutcomeSettler | null) | undefined;
   readonly deliverers?:
@@ -1379,17 +1386,24 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
 
     const projectionCache = new Map<string, BotNativeThreadProjection | null>();
     const readProjection = Effect.fn("BotRunOutcomeService.readProjection")(function* (
-      environmentId: string,
-      threadId: string,
+      outcome: BotRunOutcomeRecord,
     ) {
-      const key = `${environmentId}\u0000${threadId}`;
-      if (projectionCache.has(key)) {
-        return projectionCache.get(key) ?? null;
-      }
-      const projection = yield* Effect.suspend(() =>
-        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected projection reader is typed unknown and any cause reads as inconclusive (null)
-        input.readProjection(environmentId, threadId),
-      ).pipe(Effect.catchCause(() => Effect.succeed(null as BotNativeThreadProjection | null)));
+      const key = `${outcome.environmentId}\u0000${outcome.threadId}`;
+      const cached = projectionCache.get(key);
+      if (cached !== undefined) return cached;
+      const readOnce: Effect.Effect<BotNativeThreadProjection | null, unknown> = Effect.suspend(
+        () => {
+          const reader = input.readOutcomeProjection;
+          return reader === undefined
+            ? input.readProjection(outcome.environmentId, outcome.threadId)
+            : reader(outcome);
+        },
+      );
+      // Any cause reads as inconclusive: a projection that could not be read is never evidence.
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- the injected reader's error type is unknown; every cause becomes null here
+      const projection = yield* readOnce.pipe(
+        Effect.catchCause(() => Effect.succeed(null as BotNativeThreadProjection | null)),
+      );
       projectionCache.set(key, projection);
       return projection;
     });
@@ -1463,7 +1477,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           continue;
         }
       }
-      const projection = yield* readProjection(row.environmentId, row.threadId);
+      const projection = yield* readProjection(row);
       const observation = classifyRunObservation(projection, {
         runId: row.rootRunId ?? row.answeringRunId,
         answeringRunId: row.answeringRunId,

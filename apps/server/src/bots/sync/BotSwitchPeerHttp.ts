@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -40,6 +40,8 @@ import {
   BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
   BOT_SWITCH_EXECUTE_TURN_PATH,
   BOT_SWITCH_HOME_WRITE_PATH,
+  BOT_SWITCH_INTERRUPT_RUN_PATH,
+  BOT_SWITCH_RUN_STATUS_PATH,
   BOT_SWITCH_PROBE_PATH,
   BOT_SWITCH_RENEW_LEASE_PATH,
   BOT_SWITCH_RESTORE_SCHEDULES_PATH,
@@ -64,6 +66,10 @@ import {
   type BotSwitchPeerExecuteLocalTurnOutput,
   type BotSwitchPeerHomeWriteIntentInput,
   type BotSwitchPeerHomeWriteIntentResult,
+  type BotSwitchPeerInterruptRunInput,
+  type BotSwitchPeerInterruptRunOutput,
+  type BotSwitchPeerRunStatusInput,
+  type BotSwitchPeerRunStatusOutput,
   type BotSwitchPeerHttpHandler,
   type BotSwitchPeerPrepareLocalCoordinatorInput,
   type BotSwitchPeerPrepareLocalCoordinatorResult,
@@ -3150,6 +3156,152 @@ export const makeExecuteLocalTurnGate =
     );
 
 /**
+ * Answers H's pull for one run's native projection (spec §18.1). This machine only reports what its
+ * own orchestrator sees: a projection it cannot read is `unreadable`, never a failed run, and a
+ * thread it does not host is `not_here`.
+ */
+export const makeReadRunStatus =
+  (options: {
+    readonly localMachineId: string;
+    readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  }) =>
+  (
+    input: BotSwitchPeerRunStatusInput,
+  ): Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const failure = (reason: string): BotSwitchPeerError =>
+        new BotSwitchPeerError({
+          machineId: options.localMachineId,
+          operation: "readRunStatus",
+          reason,
+        });
+      const shell = yield* options.threadManagement
+        .getThreadShell(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(cause instanceof Error ? cause.message : String(cause)),
+          ),
+        );
+      if (shell === null) {
+        return { state: "not_here" as const, reason: `thread ${input.threadId} is not here` };
+      }
+      const projection = yield* options.threadManagement
+        .getThreadProjection(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(cause instanceof Error ? cause.message : String(cause)),
+          ),
+          Effect.catch((cause) =>
+            Effect.succeed({
+              readable: false as const,
+              reason: cause.reason,
+            }),
+          ),
+        );
+      if ("readable" in projection) {
+        return { state: "unreadable" as const, reason: projection.reason };
+      }
+      return {
+        state: "readable" as const,
+        threadId: input.threadId,
+        runs: projection.runs.map((run) => ({
+          id: String(run.id),
+          status: String(run.status),
+          userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
+          completedAt: run.completedAt === null ? null : String(run.completedAt),
+          requestedAt: run.requestedAt === undefined ? null : String(run.requestedAt),
+          startedAt: run.startedAt === null ? null : String(run.startedAt),
+          restartContinuationOfRunId:
+            run.restartContinuationOfRunId === undefined
+              ? null
+              : String(run.restartContinuationOfRunId),
+          usageLimitContinuationOfRunId:
+            run.usageLimitContinuationOfRunId === undefined
+              ? null
+              : String(run.usageLimitContinuationOfRunId),
+          manualContinuationOfRunId:
+            run.manualContinuationOfRunId === undefined
+              ? null
+              : String(run.manualContinuationOfRunId),
+        })),
+        messages: projection.messages.map((message) => ({
+          id: String(message.id),
+          role: String(message.role),
+          runId:
+            message.runId === null || message.runId === undefined ? null : String(message.runId),
+          text: typeof message.text === "string" ? message.text : null,
+          streaming: message.streaming === true,
+        })),
+      };
+    });
+
+/**
+ * Delivers H's one interrupt request for a run it no longer waits for (spec §18.1). The command id
+ * is derived from the run, so repeating the request never interrupts twice.
+ */
+export const makeInterruptRun =
+  (options: {
+    readonly localMachineId: string;
+    readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  }) =>
+  (
+    input: BotSwitchPeerInterruptRunInput,
+  ): Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const shell = yield* options.threadManagement
+        .getThreadShell(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: options.localMachineId,
+                operation: "interruptRun",
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+          ),
+        );
+      if (shell === null) {
+        return {
+          state: "unreadable" as const,
+          reason: `thread ${input.threadId} is not here`,
+        };
+      }
+      const projection = yield* options.threadManagement
+        .getThreadProjection(ThreadId.make(input.threadId))
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      const run =
+        projection === null
+          ? undefined
+          : projection.runs.find((candidate) => String(candidate.id) === input.runId);
+      if (run !== undefined && run.status !== "running" && run.status !== "queued") {
+        return {
+          state: "already_terminal" as const,
+          threadId: input.threadId,
+          status: String(run.status),
+        };
+      }
+      yield* options.threadManagement
+        .interruptThread({
+          projectId: shell.projectId,
+          commandId: CommandId.make(`bot-interrupt:${input.runId}`),
+          threadId: ThreadId.make(input.threadId),
+          runId: RunId.make(input.runId),
+          reason: input.reason,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: options.localMachineId,
+                operation: "interruptRun",
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+          ),
+        );
+      return { state: "interrupted" as const, threadId: input.threadId };
+    });
+
+/**
  * The receiving half of the cross-machine switch, mounted beside the linked-thread routes. The
  * peer link authenticates the caller, so the handler itself carries no shared secret.
  */
@@ -3286,6 +3438,12 @@ export const layer = Layer.unwrap(
                 }
               : {}),
           });
+    const readRunStatus = Option.isNone(threadManagement)
+      ? undefined
+      : makeReadRunStatus({ localMachineId, threadManagement: threadManagement.value });
+    const interruptRun = Option.isNone(threadManagement)
+      ? undefined
+      : makeInterruptRun({ localMachineId, threadManagement: threadManagement.value });
     const commitHomeWriteIntent =
       usableDatabase === undefined
         ? undefined
@@ -3307,6 +3465,8 @@ export const layer = Layer.unwrap(
       ...(demoteSourceSchedules === undefined ? {} : { demoteSourceSchedules }),
       ...(restoreSourceSchedules === undefined ? {} : { restoreSourceSchedules }),
       ...(executeLocalTurn === undefined ? {} : { executeLocalTurn }),
+      ...(readRunStatus === undefined ? {} : { readRunStatus }),
+      ...(interruptRun === undefined ? {} : { interruptRun }),
       ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
     });
     return Layer.mergeAll(
@@ -3321,6 +3481,8 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
+      route(BOT_SWITCH_RUN_STATUS_PATH, handler, {}),
+      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, {}),
     );
   }),
 );
