@@ -3527,8 +3527,15 @@ describe("BotAutomationService", () => {
             assert.equal(result.appliedCount, 3);
             assert.lengthOf(result.skippedReasons ?? [], 1);
             assert.deepStrictEqual(result.demotedPaths, ["memory/release-steps.md"]);
-            // Topic files are written first (revision 2); MEMORY.md is one revision after them (3).
-            assert.equal(result.revision, 3);
+            // Topic file (2), archive (3), then MEMORY.md (4) in one transaction.
+            assert.equal(result.revision, 4);
+            assert.deepStrictEqual(
+              result.touchedFiles?.map((entry) => [entry.path, entry.revision]),
+              [
+                ["memory/release-steps.md", 2],
+                ["memory/archive.md", 3],
+              ],
+            );
             assert.isFalse(result.content.includes("Fact alpha"));
             assert.isFalse(result.content.includes("Fact gamma"));
             assert.isFalse(result.content.includes("Fact delta"));
@@ -3542,12 +3549,17 @@ describe("BotAutomationService", () => {
             assert.include(demoted.content ?? "", "Fact delta");
             assert.include(demoted.content ?? "", "Fact epsilon");
 
+            const archived = yield* repository.readHomeFile(bot.botId, "memory/archive.md");
+            assert.equal(archived.revision, 3);
+            assert.include(archived.content ?? "", "Fact alpha");
+            assert.include(archived.content ?? "", "Fact gamma");
+
             const revisions = yield* repository.listMemoryRevisions(bot.botId, {
               path: "MEMORY.md",
             });
             assert.deepStrictEqual(
               revisions.map((entry) => entry.revision),
-              [1, 3],
+              [1, 4],
             );
 
             // An unchanged reply writes no revision at all.
@@ -3557,14 +3569,22 @@ describe("BotAutomationService", () => {
               nowMillis: BASE + 1_000,
             });
             assert.equal(unchanged.unchanged, true);
-            assert.equal(unchanged.revision, 3);
+            assert.equal(unchanged.revision, 4);
             assert.equal(unchanged.content, result.content);
 
-            // One undo restores the pre-tidy MEMORY.md.
+            // One undo restores the pre-tidy MEMORY.md, the demoted topic file and the archive.
             const undone = yield* service.undoTidyUp(bot.botId, 1);
             assert.equal(undone.undo.content, memory);
             const restored = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
             assert.equal(restored.content, memory);
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/release-steps.md")).content,
+              "",
+            );
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/archive.md")).content,
+              "",
+            );
           }),
         );
       }),
@@ -3620,5 +3640,453 @@ describe("BotAutomationService", () => {
           }),
         );
       }),
+  );
+
+  it.effect(
+    "R4: tidy-up writes memory/archive.md with MEMORY.md and undo restores pre-existing topic and archive files",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Archive Undo Bot" });
+            const memory = [
+              "# Memory",
+              "- 2026-12-01 09:00 Fact alpha",
+              "- 2026-12-01 10:00 Fact beta",
+              "- 2026-12-01 11:00 Fact gamma",
+              "- 2026-12-01 12:00 Fact delta",
+              "- 2026-12-01 13:00 Fact epsilon",
+              "- 2026-12-01 14:00 Fact zeta",
+              "- 2026-12-01 15:00 Fact eta",
+              "- 2026-12-01 16:00 Fact theta",
+            ].join("\n");
+            const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+            const ref = (index: number): string => snapshot[index]!.ref;
+            const priorTopic = "# Release Steps\n\n## 2026-11-01\n\n- Existing step\n";
+            const priorArchive = "# Memory Archive\n\n## 2026-11-01\n\n- Old archived fact\n";
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "memory/release-steps.md",
+              content: priorTopic,
+              baseVersion: 0,
+              clientRequestId: "seed-topic",
+            });
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "memory/archive.md",
+              content: priorArchive,
+              baseVersion: 0,
+              clientRequestId: "seed-archive",
+            });
+            const seededMemory = yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-memory",
+            });
+            assert.equal(seededMemory.revision, 3);
+
+            const ops = [
+              { op: "retire", line: ref(0), reason: "stale" },
+              { op: "merge", lines: [ref(1), ref(2)], keep: ref(1) },
+              { op: "demote", lines: [ref(3), ref(4)], topic: "release-steps" },
+            ];
+            const result = yield* service.runTidyUp(bot.botId, {
+              opsReplyJson: JSON.stringify(ops),
+              nowMillis: BASE,
+            });
+            assert.equal(result.unchanged, false);
+            // Topic (4), archive (5), then MEMORY.md (6) in one transaction.
+            assert.equal(result.revision, 6);
+            assert.deepStrictEqual(result.touchedFiles, [
+              { path: "memory/release-steps.md", revision: 4, previousRevision: 1 },
+              { path: "memory/archive.md", revision: 5, previousRevision: 2 },
+            ]);
+            const topic = yield* repository.readHomeFile(bot.botId, "memory/release-steps.md");
+            assert.include(topic.content ?? "", "- Existing step");
+            assert.include(topic.content ?? "", "Fact delta");
+            assert.include(topic.content ?? "", "Fact epsilon");
+            const archive = yield* repository.readHomeFile(bot.botId, "memory/archive.md");
+            assert.include(archive.content ?? "", "- Old archived fact");
+            assert.include(archive.content ?? "", "Fact alpha");
+            assert.include(archive.content ?? "", "Fact gamma");
+            const tidyRuns = yield* service.listRuns(`tidy-up:${bot.botId}`);
+            assert.lengthOf(tidyRuns, 1);
+            assert.deepStrictEqual(tidyRuns[0]?.context.touchedFiles, result.touchedFiles);
+
+            // Undoing the pre-tidy MEMORY.md revision reverts every file the tidy-up touched.
+            const undone = yield* service.undoTidyUp(bot.botId, 3);
+            assert.equal(undone.undo.content, memory);
+            assert.equal(undone.run.context.kind, "tidy-up-undo");
+            assert.equal(undone.run.context.revertedRevision, 3);
+            assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, memory);
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/release-steps.md")).content,
+              priorTopic,
+            );
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/archive.md")).content,
+              priorArchive,
+            );
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "R4: tidy-up model failures and invalid replies fail the run and record failure state",
+    () =>
+      withTempDir((stateDir) => {
+        let reply: Effect.Effect<string, BotAutomationService.BotAutomationDispatchError> =
+          Effect.succeed("[]");
+        return withServices(
+          stateDir,
+          { runTidyUpModelTurn: () => reply },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Tidy Failure Bot" });
+            const memory =
+              "# Memory\n- 2026-12-01 09:00 Fact alpha\n- 2026-12-01 10:00 Fact beta\n";
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-memory",
+            });
+            yield* service.saveProactiveSettings(bot.botId, {
+              tidyUp: { on: true, every: "night", at: "03:00" },
+            });
+            yield* service.tick(at("2027-01-01T10:00:00.000Z"));
+            const due = at("2027-01-02T03:00:00.000Z");
+            const readTidyState = () =>
+              withSql(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) => sql<{
+                    readonly consecutive_failures: number;
+                    readonly last_outcome: string | null;
+                    readonly last_error: string | null;
+                  }>`
+                    SELECT consecutive_failures, last_outcome, last_error
+                    FROM bot_look_around_state
+                    WHERE bot_id = ${bot.botId} AND kind = 'tidy-up'
+                    LIMIT 1
+                  `,
+                ),
+              );
+
+            reply = Effect.fail(
+              new BotAutomationService.BotAutomationDispatchError({ reason: "model offline" }),
+            );
+            yield* service.tick(due);
+            assert.lengthOf(yield* service.listRuns(`tidy-up:${bot.botId}`), 0);
+            const failed = yield* readTidyState();
+            assert.equal(failed[0]?.consecutive_failures, 1);
+            assert.equal(failed[0]?.last_outcome, "failure");
+            assert.include(failed[0]?.last_error ?? "", "model offline");
+            assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, memory);
+
+            reply = Effect.succeed("I could not tell which lines should stop repeating.");
+            yield* service.tick(due + 60_000);
+            assert.lengthOf(yield* service.listRuns(`tidy-up:${bot.botId}`), 0);
+            const invalid = yield* readTidyState();
+            assert.equal(invalid[0]?.consecutive_failures, 2);
+            assert.equal(invalid[0]?.last_outcome, "failure");
+            assert.include(invalid[0]?.last_error ?? "", "valid JSON ops array");
+            assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, memory);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "R4: concurrent edits during a tidy-up model turn fail cleanly with zero partial writes",
+    () =>
+      withTempDir((stateDir) => {
+        const memory = [
+          "# Memory",
+          "- 2026-12-01 09:00 Fact alpha",
+          "- 2026-12-01 10:00 Fact beta",
+          "- 2026-12-01 11:00 Fact gamma",
+          "- 2026-12-01 12:00 Fact delta",
+          "- 2026-12-01 13:00 Fact epsilon",
+          "- 2026-12-01 14:00 Fact zeta",
+          "- 2026-12-01 15:00 Fact eta",
+          "- 2026-12-01 16:00 Fact theta",
+        ].join("\n");
+        const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+        const ops = JSON.stringify([
+          { op: "retire", line: snapshot[0]!.ref, reason: "stale" },
+          { op: "demote", lines: [snapshot[3]!.ref, snapshot[4]!.ref], topic: "release-steps" },
+        ]);
+        let edit: Effect.Effect<void, BotRepository.BotRepositoryError> = Effect.void;
+        return withServices(
+          stateDir,
+          {
+            runTidyUpModelTurn: () =>
+              Effect.gen(function* () {
+                yield* edit.pipe(Effect.orDie);
+                return ops;
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+
+            // The owner edits MEMORY.md while the model runs: no file is written.
+            const memoryBot = yield* repository.createBot({ name: "Concurrent Memory Bot" });
+            yield* repository.writeHomeFile({
+              botId: memoryBot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-memory-bot",
+            });
+            edit = repository
+              .writeHomeFile({
+                botId: memoryBot.botId,
+                path: "MEMORY.md",
+                content: "# Owner edit during the turn\n",
+                baseVersion: 1,
+                clientRequestId: "owner-edit-memory",
+              })
+              .pipe(Effect.asVoid);
+            const memoryConflict = yield* service.runTidyUp(memoryBot.botId, {}).pipe(Effect.flip);
+            assert.equal(memoryConflict._tag, "BotMemoryVersionConflictError");
+            assert.equal(
+              (yield* repository.readHomeFile(memoryBot.botId, "MEMORY.md")).content,
+              "# Owner edit during the turn\n",
+            );
+            assert.isNull(
+              (yield* repository.readHomeFile(memoryBot.botId, "memory/release-steps.md")).content,
+            );
+            assert.isNull(
+              (yield* repository.readHomeFile(memoryBot.botId, "memory/archive.md")).content,
+            );
+            assert.lengthOf(yield* service.listRuns(`tidy-up:${memoryBot.botId}`), 0);
+
+            // A topic file edited while the model runs also conflicts before any write.
+            const topicBot = yield* repository.createBot({ name: "Concurrent Topic Bot" });
+            yield* repository.writeHomeFile({
+              botId: topicBot.botId,
+              path: "memory/release-steps.md",
+              content: "# Release Steps\n\n- Old step\n",
+              baseVersion: 0,
+              clientRequestId: "seed-topic-bot",
+            });
+            yield* repository.writeHomeFile({
+              botId: topicBot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-topic-memory",
+            });
+            edit = repository
+              .writeHomeFile({
+                botId: topicBot.botId,
+                path: "memory/release-steps.md",
+                content: "# Release Steps\n\n- Edited during the turn\n",
+                baseVersion: 1,
+                clientRequestId: "owner-edit-topic",
+              })
+              .pipe(Effect.asVoid);
+            const topicConflict = yield* service.runTidyUp(topicBot.botId, {}).pipe(Effect.flip);
+            assert.equal(topicConflict._tag, "BotMemoryVersionConflictError");
+            assert.equal(
+              (yield* repository.readHomeFile(topicBot.botId, "MEMORY.md")).content,
+              memory,
+            );
+            assert.include(
+              (yield* repository.readHomeFile(topicBot.botId, "memory/release-steps.md")).content ??
+                "",
+              "Edited during the turn",
+            );
+            assert.isNull(
+              (yield* repository.readHomeFile(topicBot.botId, "memory/archive.md")).content,
+            );
+            assert.lengthOf(yield* service.listRuns(`tidy-up:${topicBot.botId}`), 0);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "R4: getProactiveSettings exposes lastTidyRevisionId and clears it on undo or an unchanged run",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Last Tidy Revision Bot" });
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: "# Memory v1\n",
+              baseVersion: 0,
+              clientRequestId: "seed-memory",
+            });
+            yield* service.saveProactiveSettings(bot.botId, {
+              tidyUp: { on: true, every: "night", at: "03:00" },
+            });
+            assert.isNull(
+              (yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId ?? null,
+            );
+
+            const changed = yield* service.runTidyUp(bot.botId, {
+              content: "# Memory v2\n",
+              baseVersion: 1,
+              clientRequestId: "tidy-change",
+              nowMillis: BASE,
+            });
+            assert.equal(changed.revision, 2);
+            assert.equal((yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId, 2);
+
+            const unchanged = yield* service.runTidyUp(bot.botId, {
+              opsReplyJson: "MEMORY.md unchanged",
+              clientRequestId: "tidy-unchanged",
+              nowMillis: BASE + 1_000,
+            });
+            assert.equal(unchanged.unchanged, true);
+            assert.isNull(
+              (yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId ?? null,
+            );
+
+            const changedAgain = yield* service.runTidyUp(bot.botId, {
+              content: "# Memory v3\n",
+              baseVersion: 2,
+              clientRequestId: "tidy-change-again",
+              nowMillis: BASE + 2_000,
+            });
+            assert.equal(changedAgain.revision, 3);
+            assert.equal((yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId, 3);
+            yield* service.undoTidyUp(bot.botId, 2);
+            assert.isNull(
+              (yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId ?? null,
+            );
+          }),
+        ),
+      ),
+  );
+
+  it.effect("R4: a proactive tick processes at most one due tidy-up", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          runTidyUpModelTurn: (input) =>
+            Effect.sync(() => {
+              calls.push(input.botId);
+              return "MEMORY.md unchanged";
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const botIds: Array<string> = [];
+          for (const name of ["Tidy One", "Tidy Two", "Tidy Three"]) {
+            const bot = yield* repository.createBot({ name });
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+              baseVersion: 0,
+              clientRequestId: `seed-${name}`,
+            });
+            yield* service.saveProactiveSettings(bot.botId, {
+              tidyUp: { on: true, every: "night", at: "03:00" },
+            });
+            botIds.push(bot.botId);
+          }
+          yield* service.tick(at("2027-01-01T10:00:00.000Z"));
+          const due = at("2027-01-02T03:00:00.000Z");
+          yield* service.tick(due);
+          assert.lengthOf(calls, 1);
+          yield* service.tick(due + 60_000);
+          assert.lengthOf(calls, 2);
+          yield* service.tick(due + 120_000);
+          assert.lengthOf(calls, 3);
+          assert.deepStrictEqual([...calls].sort(), [...botIds].sort());
+        }),
+      );
+    }),
+  );
+
+  it.effect("R4: token-overlap repeat suggestions are refused in different wording", () =>
+    withTempDir((stateDir) => {
+      let serviceRef: BotAutomationService.BotAutomationService["Service"] | undefined;
+      let attempts: ReadonlyArray<{ title: string; why: string; ask: string }> = [];
+      const outcomes: Array<BotAutomationService.RecordSuggestionResult> = [];
+      return withServices(
+        stateDir,
+        {
+          dispatchLookAround: (input) =>
+            Effect.gen(function* () {
+              for (const attempt of attempts) {
+                outcomes.push(
+                  yield* serviceRef!
+                    .recordSuggestionFromTool(input.botId, {
+                      ...attempt,
+                      runId: input.runId,
+                    })
+                    .pipe(Effect.orDie),
+                );
+              }
+              return { finalReply: "NO_REPLY" };
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          serviceRef = service;
+          const bot = yield* repository.createBot({ name: "Reword Suggestion Bot" });
+          attempts = [{ title: "Review PR 42", why: "checks are red", ask: "Review it?" }];
+          outcomes.length = 0;
+          const first = yield* service.runLookAroundNow(bot.botId, { nowMillis: BASE });
+          assert.equal(first.outcome, "quiet");
+          assert.isTrue(outcomes[0]?.ok);
+          const open = yield* service.listSuggestions(bot.botId, "open");
+          assert.lengthOf(open, 1);
+          yield* service.dismissSuggestion(open[0]!.suggestionId);
+          // The dismiss landed on the real clock; stamp it on the test's clock instead.
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  UPDATE bot_automation_suggestions
+                  SET resolved_at = ${DateTime.formatIso(DateTime.makeUnsafe(BASE - 1_000))}
+                  WHERE suggestion_id = ${open[0]!.suggestionId}
+                `,
+            ),
+          );
+
+          attempts = [
+            { title: "Look over pull request 42", why: "checks are red", ask: "Review it?" },
+            { title: "Review pull request 42", why: "checks are red", ask: "Review it?" },
+            { title: "Review PR 43", why: "checks are red", ask: "Review it?" },
+          ];
+          outcomes.length = 0;
+          const second = yield* service.runLookAroundNow(bot.botId, { nowMillis: BASE + 60_000 });
+          assert.equal(second.outcome, "quiet");
+          const refusalOf = (
+            result: BotAutomationService.RecordSuggestionResult | undefined,
+          ): string => (result === undefined || result.ok ? "" : result.refusal);
+          assert.equal(refusalOf(outcomes[0]), BotAutomationService.SUGGEST_REFUSALS.dismissed);
+          assert.equal(refusalOf(outcomes[1]), BotAutomationService.SUGGEST_REFUSALS.dismissed);
+          // A title naming a different number is different work, never a repeat.
+          assert.isTrue(outcomes[2]?.ok);
+        }),
+      );
+    }),
   );
 });

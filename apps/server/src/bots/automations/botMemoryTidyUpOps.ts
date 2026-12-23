@@ -16,6 +16,8 @@ export const TIDY_UP_ARCHIVE = "archive";
 export const TIDY_UP_TOPIC_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 const BOT_MEMORY_SOURCE_SEPARATOR = " · from: ";
+/** The heading a new `memory/archive.md` opens with; lines go under a dated section below it. */
+const ARCHIVE_HEADING = "# Memory Archive";
 const BOT_MEMORY_SEED_INTRO =
   "One line per fact, newest first. Longer notes go in memory/<topic>.md.";
 const FACT_LINE = /^(\s*[-*]\s+)(.*)$/;
@@ -556,6 +558,8 @@ export interface ApplyTidyUpOpsInput {
   readonly ops: readonly unknown[];
   /** Existing `memory/<topic>.md` contents, by topic name. */
   readonly topicFiles?: Readonly<Record<string, string>> | undefined;
+  /** Existing `memory/archive.md`, where retired and merged lines are kept. */
+  readonly archiveContent?: string | undefined;
   /** `YYYY-MM-DD`, used as the heading of the lines added to a topic file. */
   readonly today?: string | undefined;
   readonly exempt?: ((text: string) => boolean) | undefined;
@@ -565,6 +569,8 @@ export interface TidyUpOpsApplyResult {
   readonly changed: boolean;
   readonly nextMemory: string;
   readonly demotedFiles: Readonly<Record<string, string>>;
+  /** `memory/archive.md` as it will read, or null when no retired or merged line is new to it. */
+  readonly archiveContent: string | null;
   readonly appliedCount: number;
   readonly skippedReasons: ReadonlyArray<string>;
 }
@@ -602,9 +608,33 @@ function nextTopicFile(input: {
 }
 
 /**
- * Applies checked ops to MEMORY.md and returns the topic files to write in the same call. Pure:
- * the caller writes `demotedFiles` first and then MEMORY.md, so a line MEMORY.md loses is always
- * kept somewhere.
+ * `memory/archive.md` as it will read: existing lines kept, the retired and merged-away ones added
+ * once each, word for word, under today's heading. Null when every line is already there.
+ */
+function nextArchiveContent(input: {
+  readonly lines: readonly string[];
+  readonly existing: string | undefined;
+  readonly today: string;
+}): string | null {
+  const existing = input.existing ?? "";
+  const had = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+  const adding = input.lines
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !had.has(line));
+  if (adding.length === 0) {
+    return null;
+  }
+  const body = adding.join("\n");
+  if (existing.trim() === "") {
+    return `${ARCHIVE_HEADING}\n\n## ${input.today}\n\n${body}\n`;
+  }
+  return `${existing.trimEnd()}\n\n## ${input.today}\n\n${body}\n`;
+}
+
+/**
+ * Applies checked ops to MEMORY.md and returns the other memory files they need in the same call.
+ * Pure: the caller writes `demotedFiles` and `archiveContent` first and then MEMORY.md, so a line
+ * MEMORY.md loses is always kept somewhere.
  */
 export function applyTidyUpOps(input: ApplyTidyUpOpsInput): TidyUpOpsApplyResult {
   const { plan, skipped } = checkTidyUpOps(input.memory, input.ops, input.exempt);
@@ -625,10 +655,19 @@ export function applyTidyUpOps(input: ApplyTidyUpOpsInput): TidyUpOpsApplyResult
       demotedFiles[topic] = next;
     }
   }
+  const archivedKeys = new Set([...plan.retired.keys(), ...plan.merged]);
+  const archiveContent = nextArchiveContent({
+    lines: plan.removed
+      .filter(({ raw }) => archivedKeys.has(rawFactKey(raw) ?? raw.trim()))
+      .map(({ raw }) => raw),
+    existing: input.archiveContent,
+    today,
+  });
   return {
     changed: nextMemory !== input.memory,
     nextMemory,
     demotedFiles,
+    archiveContent,
     appliedCount: input.ops.length - skipped.length,
     skippedReasons: skipped,
   };

@@ -20453,6 +20453,109 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.forkScoped,
     );
 
+  // A proactive bot thread never waits for a person: an approval its session mode refuses is
+  // declined as it opens, so a headless turn cannot hang on a tool it may not run.
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "runtime-request.updated" })
+    .pipe(
+      Stream.filter((stored) => {
+        if (stored.event.type !== "runtime-request.updated") return false;
+        const request = stored.event.payload;
+        return (
+          request.status === "pending" &&
+          request.kind !== "user_input" &&
+          request.responseCapability.type === "live"
+        );
+      }),
+      Stream.runForEach(
+        Effect.fn("Orchestrator.declineBotDisallowedApproval")(function* (stored) {
+          if (stored.event.type !== "runtime-request.updated") return;
+          const request = stored.event.payload;
+          const threadId = stored.event.threadId;
+          const hook = yield* Effect.serviceOption(BotUpstreamHooks.BotTurnContextHook);
+          if (Option.isNone(hook) || hook.value.checkProviderToolUse === undefined) return;
+          const check = hook.value.checkProviderToolUse;
+          const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+          if (Option.isNone(environment)) return;
+          const environmentId = yield* environment.value.getEnvironmentId;
+          if (hook.value.isBotThread !== undefined) {
+            const botThread = yield* hook.value
+              .isBotThread({ environmentId, threadId })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
+                ),
+              );
+            if (!botThread) return;
+          }
+          // A card names the kind of request, not the native tool, so the policy gets the closest.
+          const prompt = yield* projectionStore
+            .getThreadRecords(threadId, ["turnItems"], {
+              turnItemRequestIds: [request.id],
+              turnItemTypes: ["approval_request"],
+            })
+            .pipe(
+              Effect.map(
+                (records) =>
+                  records.turnItems.find((item) => item.type === "approval_request")?.prompt,
+              ),
+              Effect.orElseSucceed(() => undefined),
+            );
+          const toolName =
+            request.kind === "command"
+              ? "Bash"
+              : request.kind === "file-change"
+                ? "Write"
+                : request.kind === "file-read"
+                  ? "Read"
+                  : request.kind;
+          const toolInput =
+            prompt === undefined
+              ? undefined
+              : request.kind === "command"
+                ? { command: prompt }
+                : { prompt };
+          const decision = yield* check({ environmentId, threadId, toolName, toolInput }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Bot tool policy check failed", {
+                    threadId,
+                    toolName,
+                    cause,
+                  }).pipe(
+                    Effect.as({
+                      allowed: true,
+                    } satisfies BotUpstreamHooks.BotSessionToolPolicyDecision),
+                  ),
+            ),
+          );
+          if (decision.allowed) return;
+          yield* dispatchWithReceipt({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`server:bot-tool-policy:${threadId}:${request.id}`),
+            threadId,
+            requestId: request.id,
+            decision: "decline",
+            createdBy: "system",
+            creationSource: "server",
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to decline a bot approval", {
+                    threadId,
+                    requestId: request.id,
+                    cause,
+                  }),
+            ),
+          );
+        }),
+      ),
+      withoutParentSpan,
+      Effect.forkScoped,
+    );
+
   yield* eventSink
     .stream({ afterSequence: terminalEventsAfterSequence, eventType: "provider-turn.updated" })
     .pipe(

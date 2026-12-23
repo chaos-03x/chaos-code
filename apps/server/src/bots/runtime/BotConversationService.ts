@@ -11,6 +11,8 @@ import {
   ModelSelection,
   ProjectId,
   ThreadId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -149,6 +151,14 @@ export class BotConversationService extends Context.Service<
     readonly ensureChatReady: (
       botId: string,
       chatId: string,
+    ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    /**
+     * A bot's own background chat, one per kind, kept apart from Home. It always launches at
+     * `approval-required`/`plan`: a proactive run may not write or escalate on its own.
+     */
+    readonly ensureProactiveChatReady: (
+      botId: string,
+      kind: "look_around" | "tidy_up",
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
     readonly getChatView: (
       chatId: string,
@@ -788,6 +798,8 @@ const make = Effect.gen(function* () {
     readonly generation: number;
     readonly environmentId: EnvironmentId;
     readonly preferredModelSelection: ModelSelection | undefined;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly interactionMode?: ProviderInteractionMode | undefined;
   }) {
     const fail = (failure: BotCoreFailure): LaunchOutcome => ({
       ok: false,
@@ -839,8 +851,8 @@ const make = Effect.gen(function* () {
         projectId,
         title: input.bot.name,
         modelSelection,
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: input.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+        interactionMode: input.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
         workspaceStrategy: { type: "root" },
         createdBy: "system",
         creationSource: "server",
@@ -886,6 +898,8 @@ const make = Effect.gen(function* () {
       readonly chat: BotRepository.ChatRecord;
       readonly generation: number;
       readonly preferredModelSelection: ModelSelection | undefined;
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly interactionMode?: ProviderInteractionMode | undefined;
     }) {
       const existing = yield* readBindingRow(input.chat.chatId);
       if (
@@ -911,6 +925,8 @@ const make = Effect.gen(function* () {
         generation: input.generation,
         environmentId,
         preferredModelSelection,
+        runtimeMode: input.runtimeMode,
+        interactionMode: input.interactionMode,
       });
       if (outcome.ok) {
         const ready = yield* markReady({
@@ -1085,6 +1101,59 @@ const make = Effect.gen(function* () {
       }),
     );
   });
+
+  /** Where each proactive kind's chat lives: its id, title and the session mode it runs under. */
+  const PROACTIVE_CHATS = {
+    look_around: { id: "look-around", title: "Look around", sessionMode: "look_around" },
+    tidy_up: { id: "tidy-up", title: "Memory upkeep", sessionMode: "reply_only" },
+  } as const;
+
+  const ensureProactiveChatReady: BotConversationService["Service"]["ensureProactiveChatReady"] =
+    Effect.fn("BotConversationService.ensureProactiveChatReady")(function* (botId, kind) {
+      const proactive = PROACTIVE_CHATS[kind];
+      // Namespaced by bot so two bots never share a proactive chat, and none is ever Home.
+      const chatId = `proactive:${proactive.id}:${botId}`;
+      return yield* withChatReadyLock(
+        chatId,
+        Effect.gen(function* () {
+          const bot = yield* repository.getBot(botId);
+          const chats = yield* repository.listChats(botId);
+          const chat =
+            chats.find((candidate) => candidate.chatId === chatId) ??
+            (yield* repository.createChat({
+              botId,
+              kind: "side",
+              chatId,
+              title: proactive.title,
+              metadata: {
+                proactiveKind: kind,
+                hidden: true,
+                sessionMode: proactive.sessionMode,
+              },
+            }));
+          const existing = yield* readBindingRow(chatId);
+          if (chat.status !== "open") {
+            return viewFor(chat, existing);
+          }
+          if (
+            existing !== undefined &&
+            existing.status === "ready" &&
+            existing.is_current === 1 &&
+            existing.thread_id.trim().length > 0
+          ) {
+            return viewFor(chat, existing);
+          }
+          return yield* ensureChatThreadReady({
+            bot,
+            chat,
+            generation: nextGenerationFor(existing),
+            preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+          });
+        }),
+      );
+    });
 
   const compensateOrphanChatThread = Effect.fn("BotConversationService.compensateOrphanChatThread")(
     function* (input: { readonly chatId: string; readonly threadId: ThreadId }) {
@@ -1561,6 +1630,7 @@ const make = Effect.gen(function* () {
     openHomeChat,
     openSideChat,
     ensureChatReady,
+    ensureProactiveChatReady,
     ensureGroupChatReady,
     resetHomeChat,
     closeSideChat,

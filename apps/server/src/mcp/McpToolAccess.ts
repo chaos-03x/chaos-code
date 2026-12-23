@@ -3,6 +3,7 @@ import {
   type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  ProviderSessionId,
   type ProviderInteractionMode,
   type RunId,
   type RuntimeMode,
@@ -20,6 +21,7 @@ import type * as Scope from "effect/Scope";
 import { McpSchema } from "effect/ai";
 import type { Tool, Toolkit } from "effect/ai";
 
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -149,6 +151,12 @@ const orchestratingCaller = refuseReadOnlyClient.pipe(
 const requireThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
   Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "This tool")),
 );
+
+/** A blank provider session id never names a session, so it stays absent. */
+const providerSessionIdOf = (value: string | undefined): ProviderSessionId | undefined => {
+  const trimmed = value?.trim() ?? "";
+  return trimmed === "" ? undefined : ProviderSessionId.make(trimmed);
+};
 
 export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
   declare(
@@ -467,6 +475,8 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
 ) {
   // Optional so toolkits that never leave this environment build without it.
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  // Optional so an ordinary install, with no bot sessions, builds without a policy layer.
+  const botSessionToolPolicy = yield* Effect.serviceOption(BotUpstreamHooks.BotSessionToolPolicy);
   const handlers: Record<string, unknown> = { ...checked };
   for (const [name, declaration] of Object.entries<Declaration<unknown>>(declarations)) {
     const tool = toolkit.tools[name];
@@ -507,10 +517,31 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
   }
   // The MCP result of a declared failure is its message, so its code is noted here for analytics.
   for (const [name, handle] of Object.entries(handlers)) {
+    const declared = handle as (
+      params: unknown,
+    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
     handlers[name] = (params: unknown) =>
-      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
-        params,
-      ).pipe(
+      Effect.gen(function* () {
+        // A bot session's mode is checked before the tool runs, so a refused tool changes nothing.
+        if (Option.isSome(botSessionToolPolicy)) {
+          const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+          if (Option.isSome(scope)) {
+            const thread = scope.value.thread;
+            const decision = yield* botSessionToolPolicy.value.checkMcpToolCall({
+              threadId: thread?.threadId,
+              providerSessionId: providerSessionIdOf(thread?.providerSessionId),
+              toolName: name,
+            });
+            if (!decision.allowed) {
+              return yield* new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: decision.reason ?? `Tool ${name} is not allowed in this bot session mode.`,
+              });
+            }
+          }
+        }
+        return yield* declared(params);
+      }).pipe(
         Effect.tapError(
           Effect.fnUntraced(function* (error) {
             const failure = yield* ToolFailures.ToolCallFailure;

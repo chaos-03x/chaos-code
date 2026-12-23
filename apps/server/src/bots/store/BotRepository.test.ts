@@ -37,6 +37,31 @@ const withBotStore = <A, E>(
 ): Effect.Effect<A, E | BotPersistence.BotDatabaseError | BotPersistence.BotMigrationError> =>
   use.pipe(Effect.provide(botLayer(stateDir)));
 
+interface BotChangeRow {
+  readonly resource_kind: string;
+  readonly resource_id: string;
+  readonly bot_id: string | null;
+  readonly version: number;
+  readonly deleted: number;
+}
+
+const listBotChanges = (resourceKind: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    return yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<BotChangeRow>`
+            SELECT resource_kind, resource_id, bot_id, version, deleted
+            FROM bot_changes
+            WHERE resource_kind = ${resourceKind}
+            ORDER BY seq ASC
+          `,
+      ),
+    );
+  });
+
 it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on reopen", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
@@ -439,6 +464,141 @@ it.effect("writeHomeFile rejects stale baseVersion and undoMemoryRevision keeps 
         assert.lengthOf(
           yield* repository.listMemoryRevisions(bot.botId, { path: "memory/notes.md" }),
           1,
+        );
+      }),
+    ),
+  ),
+);
+
+it.effect("writeHomeFilesAtomic commits every file or rolls them all back", () =>
+  withTempDir((stateDir) =>
+    withBotStore(
+      stateDir,
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const bot = yield* repository.createBot({ name: "Atomic Memory Bot" });
+        yield* repository.writeHomeFile({
+          botId: bot.botId,
+          path: "MEMORY.md",
+          content: "v1",
+          baseVersion: 0,
+        });
+
+        const batch = [
+          {
+            path: "MEMORY.md",
+            content: "v2",
+            baseVersion: 1,
+            clientRequestId: "atomic-memory-1",
+          },
+          {
+            path: "memory/notes.md",
+            content: "notes",
+            baseVersion: 0,
+            clientRequestId: "atomic-notes-1",
+          },
+        ] as const;
+        const written = yield* repository.writeHomeFilesAtomic({
+          botId: bot.botId,
+          writes: batch,
+        });
+        assert.deepStrictEqual(
+          written.map((entry) => ({
+            path: entry.path,
+            content: entry.content,
+            revision: entry.revision,
+            replayed: entry.replayed,
+          })),
+          [
+            { path: "MEMORY.md", content: "v2", revision: 2, replayed: false },
+            { path: "memory/notes.md", content: "notes", revision: 3, replayed: false },
+          ],
+        );
+        assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, "v2");
+        assert.equal((yield* repository.readHomeFile(bot.botId, "memory/notes.md")).revision, 3);
+
+        const replay = yield* repository.writeHomeFilesAtomic({
+          botId: bot.botId,
+          writes: batch,
+        });
+        assert.deepStrictEqual(
+          replay.map((entry) => ({ revision: entry.revision, replayed: entry.replayed })),
+          [
+            { revision: 2, replayed: true },
+            { revision: 3, replayed: true },
+          ],
+        );
+        assert.lengthOf(yield* repository.listMemoryRevisions(bot.botId), 3);
+
+        const idempotencyConflict = yield* Effect.flip(
+          repository.writeHomeFilesAtomic({
+            botId: bot.botId,
+            writes: [
+              {
+                path: "MEMORY.md",
+                content: "other content",
+                baseVersion: 2,
+                clientRequestId: "atomic-memory-1",
+              },
+            ],
+          }),
+        );
+        assert.equal(idempotencyConflict._tag, "BotIdempotencyConflictError");
+
+        // The first write is valid on its own; the drifted second one must roll the whole batch
+        // back, leaving both files exactly where they were.
+        const conflict = yield* Effect.flip(
+          repository.writeHomeFilesAtomic({
+            botId: bot.botId,
+            writes: [
+              { path: "MEMORY.md", content: "should not land", baseVersion: 2 },
+              { path: "memory/notes.md", content: "should not land", baseVersion: 0 },
+            ],
+          }),
+        );
+        assert.equal(conflict._tag, "BotMemoryVersionConflictError");
+        if (conflict._tag === "BotMemoryVersionConflictError") {
+          assert.equal(conflict.path, "memory/notes.md");
+          assert.equal(conflict.expectedVersion, 0);
+          assert.equal(conflict.currentVersion, 3);
+        }
+        const memoryAfter = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+        assert.equal(memoryAfter.content, "v2");
+        assert.equal(memoryAfter.revision, 2);
+        const notesAfter = yield* repository.readHomeFile(bot.botId, "memory/notes.md");
+        assert.equal(notesAfter.content, "notes");
+        assert.equal(notesAfter.revision, 3);
+        assert.lengthOf(yield* repository.listMemoryRevisions(bot.botId), 3);
+
+        const emptyPath = yield* Effect.flip(
+          repository.writeHomeFilesAtomic({
+            botId: bot.botId,
+            writes: [{ path: "   ", content: "x", baseVersion: 2 }],
+          }),
+        );
+        assert.equal(emptyPath._tag, "BotValidationError");
+        const negativeVersion = yield* Effect.flip(
+          repository.writeHomeFilesAtomic({
+            botId: bot.botId,
+            writes: [{ path: "MEMORY.md", content: "x", baseVersion: -1 }],
+          }),
+        );
+        assert.equal(negativeVersion._tag, "BotValidationError");
+        const missingBot = yield* Effect.flip(
+          repository.writeHomeFilesAtomic({
+            botId: "bot-missing",
+            writes: [{ path: "MEMORY.md", content: "x", baseVersion: 0 }],
+          }),
+        );
+        assert.equal(missingBot._tag, "BotNotFoundError");
+
+        const single = yield* repository.writeHomeFilesAtomic({
+          botId: bot.botId,
+          writes: [{ path: "memory/standalone.md", content: "one", baseVersion: 0 }],
+        });
+        assert.deepStrictEqual(
+          single.map((entry) => ({ path: entry.path, revision: entry.revision })),
+          [{ path: "memory/standalone.md", revision: 4 }],
         );
       }),
     ),
@@ -935,6 +1095,17 @@ it.effect("persists Bot folders and folder/position/pinned placement", () =>
           ],
         );
 
+        const missingFolder = yield* Effect.flip(
+          repository.updateBot({ botId: bot.botId, folderId: "folder-missing" }),
+        );
+        assert.equal(missingFolder._tag, "BotValidationError");
+        if (missingFolder._tag === "BotValidationError") {
+          assert.equal(missingFolder.field, "folderId");
+          assert.equal(missingFolder.reason, "folder does not exist");
+        }
+        assert.equal((yield* repository.getBot(bot.botId)).folderId, createdFolder.folderId);
+
+        const changesBeforeDelete = yield* listBotChanges("bot");
         assert.isTrue(yield* repository.deleteFolder(createdFolder.folderId));
         const afterDelete = yield* repository.getBot(bot.botId);
         assert.isNull(afterDelete.folderId);
@@ -943,6 +1114,20 @@ it.effect("persists Bot folders and folder/position/pinned placement", () =>
         assert.deepStrictEqual(
           (yield* repository.listFolders()).map((folder) => folder.folderId),
           [other.folderId],
+        );
+        // Both the cleared bot and the folder itself must reach connected clients, or a client
+        // that only polls changes keeps showing the deleted folder.
+        const newChanges = (yield* listBotChanges("bot")).slice(changesBeforeDelete.length);
+        assert.deepStrictEqual(
+          newChanges.map((change) => ({
+            resourceId: change.resource_id,
+            botId: change.bot_id,
+            deleted: Number(change.deleted) === 1,
+          })),
+          [
+            { resourceId: bot.botId, botId: bot.botId, deleted: false },
+            { resourceId: createdFolder.folderId, botId: null, deleted: true },
+          ],
         );
         assert.isFalse(yield* repository.deleteFolder(createdFolder.folderId));
       }),

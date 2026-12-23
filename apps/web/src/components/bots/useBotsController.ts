@@ -61,6 +61,7 @@ import {
   type EnvironmentMachineKind,
   type ModelSelection,
   type ProjectId,
+  type RunId,
   type ScopedThreadRef,
   type ThreadId,
   BotWsRpcGroup,
@@ -129,6 +130,7 @@ export interface BotRecord {
   readonly position?: number | null;
   readonly pinned?: boolean;
   readonly folderId?: BotFolderId | null;
+  readonly timeZone?: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -356,6 +358,14 @@ export type BotConnectorAccountView = BotRpcSuccess<
 >["accounts"][number];
 export type BotProactiveRunNowResultView = BotRpcSuccess<typeof BOT_WS_METHODS.proactiveRunNow>;
 export type BotSuggestionActionResultView = BotRpcSuccess<typeof BOT_WS_METHODS.suggestionsAccept>;
+
+export type BotSuggestionAcceptResult =
+  | {
+      readonly ok: true;
+      readonly startedThreadId: ThreadId | null;
+      readonly startedRunId: RunId | null;
+    }
+  | { readonly ok: false; readonly error: BotFailureInfo };
 export type BotGroupView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsList>["groups"][number];
 export type BotGroupThreadView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadNew>["thread"];
 export type BotGroupThreadsListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadsList>;
@@ -708,7 +718,7 @@ export interface BotRpcInvoker {
   }) => Promise<BotRpcResult<BotSuggestionsListResult>>;
   readonly suggestionsAccept: (input: {
     readonly suggestionId: string;
-  }) => Promise<BotRpcResult<{ readonly suggestion: BotSuggestionView }>>;
+  }) => Promise<BotRpcResult<BotSuggestionActionResultView>>;
   readonly suggestionsDismiss: (input: {
     readonly suggestionId: string;
   }) => Promise<BotRpcResult<{ readonly suggestion: BotSuggestionView }>>;
@@ -1198,6 +1208,12 @@ export function defaultAutomationTimeZone(): string {
   } catch {
     return "UTC";
   }
+}
+
+/** The Bot's own IANA zone when known, otherwise this device's local zone. */
+export function effectiveBotTimeZone(bot: Pick<BotRecord, "timeZone"> | null | undefined): string {
+  const zone = bot?.timeZone?.trim();
+  return zone !== undefined && zone.length > 0 ? zone : defaultAutomationTimeZone();
 }
 
 /** The memory revision a tidy-up run wrote, when the run carries one. */
@@ -2198,9 +2214,16 @@ export function reduceBotsControllerState(
             : state.selectedBot,
       };
     }
-    case "proactive-loaded":
+    case "proactive-loaded": {
       if (state.selectedBotId !== action.settings.botId) return state;
-      return { ...state, proactive: action.settings };
+      return {
+        ...state,
+        proactive: action.settings,
+        ...(action.settings.lastTidyRevisionId === undefined
+          ? {}
+          : { lastTidyRevisionId: action.settings.lastTidyRevisionId ?? null }),
+      };
+    }
     case "suggestions-loaded":
       if (state.selectedBotId !== action.botId) return state;
       return { ...state, suggestions: [...action.suggestions] };
@@ -3479,7 +3502,7 @@ export interface BotsStore {
     kind: BotProactiveKind,
   ) => Promise<BotRpcResult<BotAutomationRunView>>;
   readonly loadSuggestions: (botId?: BotId) => Promise<void>;
-  readonly acceptSuggestion: (suggestionId: string) => Promise<BotRpcResult<BotSuggestionView>>;
+  readonly acceptSuggestion: (suggestionId: string) => Promise<BotSuggestionAcceptResult>;
   readonly dismissSuggestion: (suggestionId: string) => Promise<BotRpcResult<BotSuggestionView>>;
   readonly undoTidyUp: (
     botId: BotId,
@@ -3577,7 +3600,7 @@ export function setBotRpcInvokerFactoryForTest(
 const defaultInvokerFor = (environmentId: EnvironmentId): BotRpcInvoker =>
   botRpcInvokerFactoryForTest?.(environmentId) ?? makeDefaultBotRpcInvoker(environmentId);
 
-const noEnvironmentFailure = (): BotRpcResult<never> => ({
+const noEnvironmentFailure = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
   ok: false,
   error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
 });
@@ -5102,7 +5125,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           suggestion,
         }),
       }));
-      return { ok: true, value: suggestion } as const;
+      return {
+        ok: true,
+        startedThreadId: result.value.startedThreadId ?? null,
+        startedRunId: result.value.startedRunId ?? null,
+      } as const;
     },
     dismissSuggestion: async (suggestionId) => {
       const environmentId = get().controller.environmentId;

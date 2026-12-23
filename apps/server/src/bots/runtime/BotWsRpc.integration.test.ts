@@ -16,6 +16,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ServerProvider,
   ThreadId,
   WS_METHODS,
@@ -6833,14 +6834,14 @@ it.effect(
           });
           const botId = created.bot.botId;
           const chatId = created.homeChat.chatId;
-          const threadId = String(created.homeChat.threadId);
+          const homeThreadId = String(created.homeChat.threadId);
           const database = yield* BotDatabase.BotDatabase;
           yield* database.transaction(
             Effect.flatMap(SqlClient.SqlClient, (sql) =>
               BotMcpService.issueBotSessionBindingWithSql(sql, {
                 botId,
                 environmentId: String(environmentId),
-                threadId,
+                threadId: homeThreadId,
                 providerInstanceId: "codex",
                 providerSessionId: "session:r4-look",
                 bindingId: `chat:${chatId}:g1`,
@@ -6862,18 +6863,35 @@ it.effect(
             String(call["text"] ?? "").includes("Look around: find what is waiting on your owner"),
           );
           assert.equal(sent?.["mode"], "queue");
-
-          const bindings = yield* database.transaction(
+          const proactiveChatId = `proactive:look-around:${botId}`;
+          const proactiveRows = yield* database.transaction(
             Effect.flatMap(
               SqlClient.SqlClient,
-              (sql) => sql<{ readonly session_mode: string }>`
-                SELECT session_mode FROM bot_session_bindings
-                WHERE bot_id = ${botId} AND thread_id = ${threadId} AND status = 'active'
+              (sql) => sql<{ readonly thread_id: string }>`
+                SELECT thread_id FROM chat_bindings
+                WHERE chat_id = ${proactiveChatId} AND is_current = 1 AND status = 'ready'
+                LIMIT 1
               `,
             ),
           );
-          assert.equal(bindings[0]?.session_mode, "look_around");
+          const threadId = proactiveRows[0]?.thread_id ?? "";
+          assert.isNotEmpty(threadId);
+          assert.notEqual(threadId, homeThreadId);
+          // The look runs on the dedicated proactive thread, never the owner's Home chat.
+          assert.equal(sent?.["threadId"], threadId);
+
           const chatRows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = ${proactiveChatId}
+              `,
+            ),
+          );
+          const proactiveMetadata = JSON.parse(chatRows[0]?.metadata_json ?? "{}");
+          assert.equal(proactiveMetadata.sessionMode, "look_around");
+          assert.isTrue(proactiveMetadata.hidden);
+          const homeRows = yield* database.transaction(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) => sql<{ readonly metadata_json: string }>`
@@ -6881,7 +6899,17 @@ it.effect(
               `,
             ),
           );
-          assert.equal(JSON.parse(chatRows[0]?.metadata_json ?? "{}").sessionMode, "look_around");
+          assert.isUndefined(JSON.parse(homeRows[0]?.metadata_json ?? "{}").sessionMode);
+          const homeBindings = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly session_mode: string }>`
+                SELECT session_mode FROM bot_session_bindings
+                WHERE bot_id = ${botId} AND thread_id = ${homeThreadId} AND status = 'active'
+              `,
+            ),
+          );
+          assert.notEqual(homeBindings[0]?.session_mode, "look_around");
 
           const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
           const pending = yield* runOutcomes.getByCommand(
@@ -6890,7 +6918,8 @@ it.effect(
           );
           assert.equal(pending?.status, "pending");
           assert.equal(pending?.consumerRef["automationRunId"], look.run.runId);
-          assert.equal(pending?.consumerRef["chatId"], chatId);
+          assert.equal(pending?.consumerRef["chatId"], proactiveChatId);
+          assert.equal(pending?.threadId, threadId);
           const nativeRunId = pending?.runId ?? "run:bots-ws-test";
           projections[threadId] = {
             runs: [{ id: nativeRunId, status: "completed" }],
@@ -6919,17 +6948,17 @@ it.effect(
           assert.equal(runs[0]?.executionStatus, "quiet");
           assert.equal(runs[0]?.resultNote, "Look around finished quietly.");
 
-          const clearedBindings = yield* database.transaction(
+          // The proactive chat keeps its session mode for the next run; Home was never touched.
+          const keptChats = yield* database.transaction(
             Effect.flatMap(
               SqlClient.SqlClient,
-              (sql) => sql<{ readonly session_mode: string }>`
-                SELECT session_mode FROM bot_session_bindings
-                WHERE bot_id = ${botId} AND thread_id = ${threadId} AND status = 'active'
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = ${proactiveChatId}
               `,
             ),
           );
-          assert.notEqual(clearedBindings[0]?.session_mode, "look_around");
-          const clearedChats = yield* database.transaction(
+          assert.equal(JSON.parse(keptChats[0]?.metadata_json ?? "{}").sessionMode, "look_around");
+          const clearedHomeChats = yield* database.transaction(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) => sql<{ readonly metadata_json: string }>`
@@ -6937,7 +6966,7 @@ it.effect(
               `,
             ),
           );
-          assert.isUndefined(JSON.parse(clearedChats[0]?.metadata_json ?? "{}").sessionMode);
+          assert.isUndefined(JSON.parse(clearedHomeChats[0]?.metadata_json ?? "{}").sessionMode);
         }),
       { nativeProjections: projections },
     );
@@ -6961,13 +6990,21 @@ it.effect("R4: proactive tidy-up runs a real reply-only turn before it records i
           clientRequestId: "r4-tidy-runner",
         });
         const botId = created.bot.botId;
-        const threadId = String(created.homeChat.threadId);
+        const homeThreadId = String(created.homeChat.threadId);
         yield* client[WS_METHODS.botHomeFileWrite]({
           botId,
           path: "MEMORY.md",
           content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
           clientRequestId: "r4-tidy-memory",
         });
+        // Tidy-up runs in the hidden reply-only proactive chat, never in the Home chat.
+        const conversation = yield* BotConversationRuntime.BotConversationService;
+        const proactive = yield* conversation.ensureProactiveChatReady(botId, "tidy_up");
+        const threadId = proactive.threadId === null ? "" : String(proactive.threadId);
+        assert.isNotEmpty(threadId);
+        assert.notEqual(threadId, homeThreadId);
+        assert.isTrue(proactive.chat.metadata.hidden === true);
+        assert.equal(proactive.chat.metadata.sessionMode, "reply_only");
         projections[threadId] = {
           runs: [{ id: "run:bots-ws-test", status: "completed" }],
           messages: [
@@ -6992,9 +7029,289 @@ it.effect("R4: proactive tidy-up runs a real reply-only turn before it records i
           String(call["text"] ?? "").includes("You have no tools in this run"),
         );
         assert.isDefined(sent);
+        assert.equal(sent?.["threadId"], threadId);
+        // The hidden proactive chat stays out of the user-facing chat list.
+        const chats = yield* client[WS_METHODS.botChatsList]({ botId });
+        decodeWire(WS_METHODS.botChatsList, chats);
+        assert.isFalse(chats.chats.some((chat) => chat.chatId === proactive.chat.chatId));
         const read = yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" });
         assert.equal(read.content, "# Memory\n- 2026-12-01 09:00 Fact alpha\n");
       }),
     { nativeProjections: projections },
   );
 });
+
+const AUTOMATION_SCHEDULE_PRESETS = [
+  "0 9 * * *",
+  "0 9 * * 1-5",
+  "0 9 * * 1,3,5",
+  "0 */4 * * *",
+  "event:pr.changed",
+  "once:2026-12-25T09:00:00.000Z",
+  "*/15 9-17 * * *",
+] as const;
+
+it.effect("R4: every automation schedule preset round-trips through upsert and list", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Preset Round-trip Bot",
+        clientRequestId: "preset-round-trip-bot",
+      });
+      const botId = created.bot.botId;
+      // The `pr.changed` event source pairs with the `pr` connector platform.
+      const automation = yield* BotAutomationService.BotAutomationService;
+      yield* automation.linkConnectorAccount({
+        botId,
+        platform: "pr",
+        externalAccountId: "preset-pr-account",
+      });
+      for (const [index, schedule] of AUTOMATION_SCHEDULE_PRESETS.entries()) {
+        const saved = yield* client[WS_METHODS.botAutomationsUpsert]({
+          botId,
+          title: `Preset ${index}`,
+          prompt: "Run the preset job",
+          schedule,
+          timeZone: "UTC",
+          ...(schedule.startsWith("event:") ? { eventSource: "pr.changed" } : {}),
+          ...(schedule.startsWith("once:") ? { onceAt: "2026-12-25T09:00:00.000Z" } : {}),
+        });
+        decodeWire(WS_METHODS.botAutomationsUpsert, saved);
+        assert.equal(saved.automation.schedule, schedule);
+        if (schedule.startsWith("event:")) {
+          assert.equal(saved.automation.kind, "event");
+          assert.equal(saved.automation.eventSource, "pr.changed");
+        }
+        if (schedule.startsWith("once:")) {
+          assert.equal(saved.automation.kind, "once");
+          assert.equal(saved.automation.onceAt, "2026-12-25T09:00:00.000Z");
+        }
+      }
+      const listed = yield* client[WS_METHODS.botAutomationsList]({ botId });
+      decodeWire(WS_METHODS.botAutomationsList, listed);
+      assert.deepStrictEqual(
+        listed.automations.map((entry) => entry.schedule).toSorted(),
+        [...AUTOMATION_SCHEDULE_PRESETS].toSorted(),
+      );
+      const once = listed.automations.find((entry) => entry.kind === "once");
+      assert.equal(once?.schedule, "once:2026-12-25T09:00:00.000Z");
+      assert.equal(once?.onceAt, "2026-12-25T09:00:00.000Z");
+      const event = listed.automations.find((entry) => entry.kind === "event");
+      assert.equal(event?.schedule, "event:pr.changed");
+      assert.equal(event?.eventSource, "pr.changed");
+
+      // Re-saving a listed once preset keeps its schedule and instant intact.
+      const resaved = yield* client[WS_METHODS.botAutomationsUpsert]({
+        botId,
+        ...(once === undefined ? {} : { automationId: once.automationId }),
+        title: "Resaved once",
+        prompt: "Run once more",
+        schedule: once?.schedule ?? "once:2026-12-25T09:00:00.000Z",
+        ...(once?.onceAt == null ? {} : { onceAt: once.onceAt }),
+        timeZone: "UTC",
+      });
+      decodeWire(WS_METHODS.botAutomationsUpsert, resaved);
+      assert.equal(resaved.automation.schedule, "once:2026-12-25T09:00:00.000Z");
+      assert.equal(resaved.automation.onceAt, "2026-12-25T09:00:00.000Z");
+    }),
+  ),
+);
+
+it.effect("R4: bots.suggestions.accept dispatches the ask onto the Home chat", () =>
+  withBotWsClient(stage2Scopes, ({ client, sendCalls }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Accept Suggestion Bot",
+        clientRequestId: "accept-suggestion-bot",
+      });
+      const botId = created.bot.botId;
+      const homeThreadId = String(created.homeChat.threadId);
+      const look = yield* client[WS_METHODS.botProactiveRunNow]({
+        botId,
+        kind: "look_around",
+      });
+      decodeWire(WS_METHODS.botProactiveRunNow, look);
+      const automation = yield* BotAutomationService.BotAutomationService;
+      const recorded = yield* automation.recordSuggestionFromTool(botId, {
+        runId: look.run.runId,
+        title: "Review PR #12",
+        why: "Checks are red on the open pull request.",
+        ask: "Review pull request 12 now?",
+      });
+      assert.isTrue(recorded.ok);
+      if (!recorded.ok) return;
+
+      const accepted = yield* client[WS_METHODS.botSuggestionsAccept]({
+        suggestionId: recorded.suggestion.suggestionId,
+      });
+      decodeWire(WS_METHODS.botSuggestionsAccept, accepted);
+      assert.equal(accepted.suggestion.status, "accepted");
+      assert.equal(accepted.startedThreadId, homeThreadId);
+      assert.isNotNull(accepted.startedRunId);
+      const sent = sendCalls.find((call) => call["text"] === "Review pull request 12 now?");
+      assert.isDefined(sent);
+      assert.equal(sent?.["threadId"], homeThreadId);
+      assert.equal(sent?.["commandId"], `bot-suggestion-start:${recorded.suggestion.suggestionId}`);
+      assert.equal(sent?.["createdBy"], "user");
+    }),
+  ),
+);
+
+it.effect(
+  "R4: bots.proactive.get exposes lastTidyRevisionId and clears it on undo or an unchanged run",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Last Tidy Bot",
+          clientRequestId: "last-tidy-bot",
+        });
+        const botId = created.bot.botId;
+        yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory v1\n",
+          clientRequestId: "last-tidy-memory-1",
+        });
+        yield* client[WS_METHODS.botProactiveSave]({
+          botId,
+          tidyUp: { enabled: true, schedule: "0 3 * * *" },
+        });
+        const initial = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, initial);
+        assert.isNull(initial.lastTidyRevisionId ?? null);
+
+        const automation = yield* BotAutomationService.BotAutomationService;
+        const changed = yield* automation.runTidyUp(botId, {
+          content: "# Memory v2\n",
+          baseVersion: 1,
+          clientRequestId: "last-tidy-change-1",
+        });
+        assert.equal(changed.revision, 2);
+        const afterChange = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, afterChange);
+        assert.equal(afterChange.lastTidyRevisionId, 2);
+
+        const unchanged = yield* automation.runTidyUp(botId, {
+          opsReplyJson: "MEMORY.md unchanged",
+          clientRequestId: "last-tidy-unchanged",
+        });
+        assert.equal(unchanged.unchanged, true);
+        const afterUnchanged = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, afterUnchanged);
+        assert.isNull(afterUnchanged.lastTidyRevisionId ?? null);
+
+        const changedAgain = yield* automation.runTidyUp(botId, {
+          content: "# Memory v3\n",
+          baseVersion: 2,
+          clientRequestId: "last-tidy-change-2",
+        });
+        assert.equal(changedAgain.revision, 3);
+        const afterSecondChange = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, afterSecondChange);
+        assert.equal(afterSecondChange.lastTidyRevisionId, 3);
+
+        const undone = yield* client[WS_METHODS.botTidyUpUndo]({ botId, revisionId: 2 });
+        decodeWire(WS_METHODS.botTidyUpUndo, undone);
+        const afterUndo = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, afterUndo);
+        assert.isNull(afterUndo.lastTidyRevisionId ?? null);
+      }),
+    ),
+);
+
+it.effect("R4: the live BotSessionToolPolicy gates MCP tools by proactive session mode", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Session Policy Bot",
+        clientRequestId: "session-policy-bot",
+      });
+      const botId = created.bot.botId;
+      const homeThreadId = String(created.homeChat.threadId);
+      const policy = yield* BotUpstreamHooks.BotSessionToolPolicy;
+
+      // An ordinary Home chat may use any bot tool.
+      const homeWrite = yield* policy.checkMcpToolCall({
+        threadId: ThreadId.make(homeThreadId),
+        toolName: "bot_memory_write",
+      });
+      assert.isTrue(homeWrite.allowed);
+      const homeSend = yield* policy.checkMcpToolCall({
+        threadId: ThreadId.make(homeThreadId),
+        providerSessionId: ProviderSessionId.make("session:home-standard"),
+        toolName: "t3_thread_send",
+      });
+      assert.isTrue(homeSend.allowed);
+
+      // Look Around only reads: no thread sends, no memory writes, suggestions allowed.
+      const conversation = yield* BotConversationRuntime.BotConversationService;
+      const lookChat = yield* conversation.ensureProactiveChatReady(botId, "look_around");
+      const lookThreadId = ThreadId.make(
+        lookChat.threadId === null ? "" : String(lookChat.threadId),
+      );
+      const lookSuggest = yield* policy.checkMcpToolCall({
+        threadId: lookThreadId,
+        toolName: "bot_suggest",
+      });
+      assert.isTrue(lookSuggest.allowed);
+      const lookSend = yield* policy.checkMcpToolCall({
+        threadId: lookThreadId,
+        toolName: "t3_thread_send",
+      });
+      assert.isFalse(lookSend.allowed);
+      assert.isDefined(lookSend.reason);
+      const lookWrite = yield* policy.checkMcpToolCall({
+        threadId: lookThreadId,
+        toolName: "bot_memory_write",
+      });
+      assert.isFalse(lookWrite.allowed);
+      assert.isDefined(lookWrite.reason);
+      // A bound provider session keeps the mode too.
+      const database = yield* BotDatabase.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          BotMcpService.issueBotSessionBindingWithSql(sql, {
+            botId,
+            environmentId: String(environmentId),
+            threadId: String(lookThreadId),
+            providerInstanceId: "codex",
+            providerSessionId: "session:r4-look-policy",
+            bindingId: `chat:${lookChat.chat.chatId}:g1`,
+            botEpoch: 1,
+            roleKind: "conversation",
+            controlVersion: 0,
+            sessionMode: "look_around",
+          }),
+        ),
+      );
+      const boundLookSend = yield* policy.checkMcpToolCall({
+        providerSessionId: ProviderSessionId.make("session:r4-look-policy"),
+        toolName: "t3_thread_send",
+      });
+      assert.isFalse(boundLookSend.allowed);
+      const boundLookSuggest = yield* policy.checkMcpToolCall({
+        providerSessionId: ProviderSessionId.make("session:r4-look-policy"),
+        toolName: "bot_suggest",
+      });
+      assert.isTrue(boundLookSuggest.allowed);
+
+      // Memory upkeep has no tools at all, bot_suggest included.
+      const tidyChat = yield* conversation.ensureProactiveChatReady(botId, "tidy_up");
+      const tidyThreadId = ThreadId.make(
+        tidyChat.threadId === null ? "" : String(tidyChat.threadId),
+      );
+      for (const toolName of ["bot_suggest", "bot_memory_read", "t3_thread_send"]) {
+        const decision = yield* policy.checkMcpToolCall({
+          threadId: tidyThreadId,
+          toolName,
+        });
+        assert.isFalse(decision.allowed);
+        assert.equal(
+          decision.reason,
+          "Memory upkeep has no tools in this run; reply with the JSON ops array only.",
+        );
+      }
+    }),
+  ),
+);

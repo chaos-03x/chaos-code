@@ -17,6 +17,7 @@ import {
   type BotWorkspaceSnapshotView,
   type EnvironmentId,
   type ModelSelection,
+  type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -77,6 +78,7 @@ import {
   botGroupScopeMatches,
   botSideChatsFromViews,
   botSummaryFromRecord,
+  botSuggestionAcceptOutcome,
   botWaitAnswerIntentKey,
   botWorkerBindingsFromViews,
   botWorkerBindingId,
@@ -305,9 +307,6 @@ type BotProactiveRunNowResult = Effect.Success<
 >;
 type BotSuggestionsListResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsList]>
->;
-type BotSuggestionsAcceptResult = Effect.Success<
-  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsAccept]>
 >;
 type BotSuggestionsDismissResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsDismiss]>
@@ -1229,7 +1228,10 @@ export function useBotHome(
       setSuggestions(
         suggestionsResult.ok ? openBotSuggestions(suggestionsResult.value.suggestions) : [],
       );
-      if (proactiveResult.ok) setProactive(proactiveResult.value);
+      if (proactiveResult.ok) {
+        setProactive(proactiveResult.value);
+        setLastTidyRevisionId(proactiveResult.value.lastTidyRevisionId ?? null);
+      }
       setGroups(snapshot.groups);
       setCoordinatorStatus(snapshot.coordinator);
       setSelectedGroupId((current) =>
@@ -2368,17 +2370,24 @@ export function useBotHome(
 
   const acceptSuggestion = async (
     suggestionId: string,
-  ): Promise<BotCallResult<BotSuggestionsAcceptResult> | null> => {
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly startedThreadId: ThreadId | null;
+        readonly startedRunId: RunId | null;
+      }
+    | { readonly ok: false; readonly error: BotRpcFailure }
+    | null
+  > => {
     if (botId === null) return null;
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.suggestionsAccept]({ suggestionId }),
     );
-    if (result.ok) {
-      const settled = result.value.suggestion;
-      setSuggestions((current) => removeBotSuggestion(current, settled.suggestionId));
-      refresh();
-    }
-    return result;
+    if (!result.ok) return { ok: false, error: result.error };
+    const settled = result.value.suggestion;
+    setSuggestions((current) => removeBotSuggestion(current, settled.suggestionId));
+    refresh();
+    return { ok: true, ...botSuggestionAcceptOutcome(result.value) };
   };
 
   const dismissSuggestion = async (
@@ -2409,7 +2418,10 @@ export function useBotHome(
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.proactiveSave](payload.value),
     );
-    if (result.ok) setProactive(result.value);
+    if (result.ok) {
+      setProactive(result.value);
+      setLastTidyRevisionId(result.value.lastTidyRevisionId ?? null);
+    }
     return result;
   };
 
@@ -2421,8 +2433,10 @@ export function useBotHome(
       client[BOT_WS_METHODS.proactiveRunNow]({ botId, kind }),
     );
     if (result.ok) {
-      const revisionId = tidyRevisionIdFromRun(result.value.run);
-      if (revisionId !== null) setLastTidyRevisionId(revisionId);
+      if (kind === "tidy_up") {
+        const revisionId = tidyRevisionIdFromRun(result.value.run);
+        setLastTidyRevisionId(revisionId);
+      }
       refresh();
     }
     return result;

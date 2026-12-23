@@ -76,18 +76,15 @@ export function groupBotsForHeader(
     (left, right) => left.position - right.position || left.folderId.localeCompare(right.folderId),
   );
   const folderIds = new Set(orderedFolders.map((folder) => folder.folderId));
-  const pinned: BotSummary[] = [];
-  const remaining: BotSummary[] = [];
-  for (const bot of visible) {
-    if (bot.pinned === true) pinned.push(bot);
-    else remaining.push(bot);
-  }
+  const pinned = visible.filter((bot) => bot.pinned === true);
   const foldersWithBots = orderedFolders.map((folder) => ({
     folder,
-    bots: remaining.filter((bot) => bot.folderId === folder.folderId),
+    bots: visible.filter((bot) => bot.folderId === folder.folderId),
   }));
-  const ungrouped = remaining.filter(
-    (bot) => bot.folderId === null || bot.folderId === undefined || !folderIds.has(bot.folderId),
+  const ungrouped = visible.filter(
+    (bot) =>
+      bot.pinned !== true &&
+      (bot.folderId === null || bot.folderId === undefined || !folderIds.has(bot.folderId)),
   );
   return { pinned, folders: foldersWithBots, ungrouped };
 }
@@ -211,6 +208,7 @@ export function BotTopBar({
             </Badge>
           ) : bot.working > 0 ? (
             <span
+              role="img"
               aria-label={gt`${{ count: bot.working }} working`}
               className="size-1.5 shrink-0 rounded-full bg-info"
             />
@@ -258,9 +256,6 @@ export function BotTopBar({
           ) : null}
           {busy ? <Spinner size="xs" tone="muted" /> : null}
         </div>
-        <span className="shrink-0 text-2xs text-sidebar-muted-foreground">
-          <T>Environment:</T>
-        </span>
         <Select
           modal={false}
           items={machineItems}
@@ -278,7 +273,7 @@ export function BotTopBar({
                 variant="ghost"
                 aria-label={gt`Environment`}
                 data-testid="bots-machine-selector"
-                className="max-w-28 min-w-0"
+                className="max-w-40 min-w-0"
                 disabled={machines.length === 0}
               >
                 <EnvironmentMachineIcon

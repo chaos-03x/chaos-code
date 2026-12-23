@@ -2073,7 +2073,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     mode: "read" | "write",
     access?: BotMcpBindingAccess,
-  ): Effect.Effect<BotSessionBinding, OrchestratorMcpFailure> =>
+  ): Effect.Effect<
+    BotSessionBinding & { readonly sessionMode?: string | undefined },
+    OrchestratorMcpFailure
+  > =>
     database
       .transaction(
         Effect.gen(function* () {
@@ -3443,6 +3446,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   ) {
     // A suggestion is the one write a read-only look session may make, so it resolves as a read.
     const binding = yield* authorizeBotAction(scope, {}, "read");
+    // Only a Look Around turn may suggest work: Home chats, worker chats and tidy-up runs may not.
+    if (binding.sessionMode !== "look_around") {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: "bot_suggest is only available during a Look Around turn.",
+      });
+    }
     const automationService = yield* resolveAutomationService();
     const outcome = yield* automationService
       .recordSuggestionFromTool(binding.botId, {

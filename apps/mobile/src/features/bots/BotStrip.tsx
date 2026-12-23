@@ -209,7 +209,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           accessibilityRole="button"
           accessibilityLabel={gt`Retry loading bots`}
           onPress={refresh}
-          className="flex-row items-center gap-2 self-start rounded-full bg-subtle px-2.5 py-1 active:opacity-70"
+          className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-2.5 py-1 active:opacity-70"
         >
           <Text numberOfLines={1} className="max-w-[260px] text-xs text-foreground-muted">
             {gt`Bots unavailable`}
@@ -225,7 +225,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           accessibilityRole="button"
           accessibilityLabel={gt`Create your first bot`}
           onPress={openCreate}
-          className="min-h-10 flex-row items-center gap-2 self-start rounded-full border border-dashed border-border px-3 py-1.5 active:opacity-70"
+          className="min-h-11 flex-row items-center gap-2 self-start rounded-full border border-dashed border-border px-3 py-1.5 active:opacity-70"
         >
           <SymbolView name="plus" size={13} tintColorClassName="accent-icon-muted" />
           <Text className="text-sm text-foreground-muted">{gt`Create a bot`}</Text>

@@ -481,6 +481,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "environment-update",
   ),
   bot_ask_owner: tool(["Ask", "Asking", "Asked", "the bot owner"], "environment-update"),
+  bot_suggest: tool(["Suggest", "Suggesting", "Suggested", "a next step"], "environment-update"),
   bot_worker_dispatch: tool(
     ["Dispatch", "Dispatching", "Dispatched", "a bot worker"],
     "environment-update",

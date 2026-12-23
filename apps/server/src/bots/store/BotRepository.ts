@@ -331,6 +331,16 @@ export interface WriteHomeFileResult {
   readonly replayed: boolean;
 }
 
+export interface WriteHomeFilesAtomicInput {
+  readonly botId: string;
+  readonly writes: ReadonlyArray<{
+    readonly path: string;
+    readonly content: string;
+    readonly baseVersion: number;
+    readonly clientRequestId?: string | undefined;
+  }>;
+}
+
 export interface MemoryRevisionRecord {
   readonly botId: string;
   readonly revision: number;
@@ -581,6 +591,13 @@ export class BotRepository extends Context.Service<
     readonly writeHomeFile: (
       input: WriteHomeFileInput,
     ) => Effect.Effect<WriteHomeFileResult, BotRepositoryError>;
+    /**
+     * Writes several Home files in one transaction: a version conflict on any file leaves every
+     * file untouched, so a multi-file memory edit is all-or-nothing.
+     */
+    readonly writeHomeFilesAtomic: (
+      input: WriteHomeFilesAtomicInput,
+    ) => Effect.Effect<ReadonlyArray<WriteHomeFileResult>, BotRepositoryError>;
     readonly readHomeFile: (
       botId: string,
       path: string,
@@ -1142,7 +1159,7 @@ const appendBotChangeWithSql = Effect.fnUntraced(function* (
   change: {
     readonly resourceKind: string;
     readonly resourceId: string;
-    readonly botId: string;
+    readonly botId: string | null;
     readonly version: number;
     readonly deleted: boolean;
   },
@@ -1552,6 +1569,17 @@ const make = Effect.gen(function* () {
           input.folderId === undefined
             ? (current.folder_id ?? null)
             : optionalTrimmed(input.folderId);
+        if (folderId !== null) {
+          const folderRows = yield* sql<{ readonly folder_id: string }>`
+            SELECT folder_id FROM bot_folders WHERE folder_id = ${folderId} LIMIT 1
+          `;
+          if (folderRows.length === 0) {
+            return yield* new BotValidationError({
+              field: "folderId",
+              reason: "folder does not exist",
+            });
+          }
+        }
         const position =
           input.position === undefined
             ? current.position === undefined || current.position === null
@@ -1894,15 +1922,40 @@ const make = Effect.gen(function* () {
           });
         }
         const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const affectedBots = yield* sql<{
+          readonly bot_id: string;
+          readonly lifecycle_version: number | null;
+        }>`
+          SELECT bot_id, lifecycle_version FROM bots WHERE folder_id = ${normalized}
+        `;
         yield* sql`
           UPDATE bots
           SET folder_id = NULL, updated_at = ${nowIso}
           WHERE folder_id = ${normalized}
         `;
+        for (const row of affectedBots) {
+          yield* appendBotChangeWithSql(sql, {
+            resourceKind: "bot",
+            resourceId: row.bot_id,
+            botId: row.bot_id,
+            version: Number(row.lifecycle_version ?? 1),
+            deleted: false,
+          });
+        }
         const deleted = yield* sql<{ readonly folder_id: string }>`
           DELETE FROM bot_folders WHERE folder_id = ${normalized} RETURNING folder_id
         `;
-        return deleted.length > 0;
+        if (deleted.length === 0) return false;
+        // Folders have no row of their own in the change feed; a bot-kind change is what makes
+        // every connected client reload its bot list (placements included) right away.
+        yield* appendBotChangeWithSql(sql, {
+          resourceKind: "bot",
+          resourceId: normalized,
+          botId: null,
+          version: 1,
+          deleted: true,
+        });
+        return true;
       }),
     );
 
@@ -2334,6 +2387,186 @@ const make = Effect.gen(function* () {
           createdAt,
           replayed: false,
         } satisfies WriteHomeFileResult;
+      }),
+    );
+
+  const writeHomeFilesAtomic: BotRepository["Service"]["writeHomeFilesAtomic"] = (input) =>
+    runTransaction(
+      database,
+      "writeHomeFilesAtomic",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* requireBotRow(sql, input.botId);
+        if (input.writes.length === 0) return [];
+
+        const prepared: Array<{
+          readonly path: string;
+          readonly content: string;
+          readonly baseVersion: number;
+          readonly clientRequestId: string | null;
+          readonly digest: string;
+        }> = [];
+        for (const write of input.writes) {
+          const path = write.path.trim();
+          if (path.length === 0) {
+            return yield* new BotValidationError({ field: "path", reason: "must not be empty" });
+          }
+          if (!Number.isInteger(write.baseVersion) || write.baseVersion < 0) {
+            return yield* new BotValidationError({
+              field: "baseVersion",
+              reason: "must be a non-negative integer",
+            });
+          }
+          const clientRequestId = optionalTrimmed(write.clientRequestId);
+          if (write.clientRequestId !== undefined && clientRequestId === null) {
+            return yield* new BotValidationError({
+              field: "clientRequestId",
+              reason: "must not be empty",
+            });
+          }
+          prepared.push({
+            path,
+            content: write.content,
+            baseVersion: write.baseVersion,
+            clientRequestId,
+            digest: canonicalJsonDigest({ path, content: write.content }),
+          });
+        }
+
+        const currentVersions = new Map<string, number>();
+        for (const write of prepared) {
+          if (currentVersions.has(write.path)) continue;
+          const rows = yield* sql<{ readonly revision: number }>`
+            SELECT revision
+            FROM bot_home_files
+            WHERE bot_id = ${input.botId} AND path = ${write.path}
+            LIMIT 1
+          `;
+          currentVersions.set(write.path, Number(rows[0]?.revision ?? 0));
+        }
+
+        const results: WriteHomeFileResult[] = new Array(prepared.length);
+        const pending = new Set<number>();
+        for (const [index, write] of prepared.entries()) {
+          const clientRequestId = write.clientRequestId;
+          if (clientRequestId === null) {
+            pending.add(index);
+            continue;
+          }
+          const existingRows = yield* sql<MemoryRevisionRow>`
+            SELECT
+              bot_id,
+              revision,
+              content,
+              created_at,
+              path,
+              digest,
+              client_request_id,
+              kind,
+              reverted_from_revision
+            FROM bot_memory_revisions
+            WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+            LIMIT 1
+          `;
+          const existing = existingRows[0];
+          if (existing === undefined) {
+            pending.add(index);
+            continue;
+          }
+          if (
+            existing.path !== write.path ||
+            existing.content !== write.content ||
+            existing.digest !== write.digest
+          ) {
+            return yield* new BotIdempotencyConflictError({
+              entity: "memory",
+              clientRequestId,
+              existingId: `${input.botId}:${existing.revision}`,
+            });
+          }
+          results[index] = {
+            botId: input.botId,
+            path: existing.path,
+            revision: Number(existing.revision),
+            content: existing.content,
+            createdAt: existing.created_at,
+            replayed: true,
+          };
+        }
+
+        // Every version check runs before the first write, so a drifted file rolls back nothing
+        // because nothing has been written yet.
+        for (const [index, write] of prepared.entries()) {
+          if (!pending.has(index)) continue;
+          const currentVersion = currentVersions.get(write.path) ?? 0;
+          if (write.baseVersion !== currentVersion) {
+            return yield* new BotMemoryVersionConflictError({
+              botId: input.botId,
+              path: write.path,
+              expectedVersion: write.baseVersion,
+              currentVersion,
+            });
+          }
+        }
+
+        const nextRows = yield* sql<{ readonly revision: number }>`
+          SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+          FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId}
+        `;
+        let revision = Number(nextRows[0]?.revision ?? 1);
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        for (const [index, write] of prepared.entries()) {
+          if (!pending.has(index)) continue;
+          yield* sql`
+            INSERT INTO bot_memory_revisions (
+              bot_id,
+              revision,
+              content,
+              created_at,
+              path,
+              digest,
+              client_request_id,
+              kind,
+              reverted_from_revision
+            ) VALUES (
+              ${input.botId},
+              ${revision},
+              ${write.content},
+              ${createdAt},
+              ${write.path},
+              ${write.digest},
+              ${write.clientRequestId},
+              'write',
+              NULL
+            )
+          `;
+          yield* sql`
+            INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+            VALUES (${input.botId}, ${write.path}, ${write.content}, ${createdAt}, ${revision})
+            ON CONFLICT(bot_id, path) DO UPDATE SET
+              content = excluded.content,
+              updated_at = excluded.updated_at,
+              revision = excluded.revision
+          `;
+          yield* appendBotChangeWithSql(sql, {
+            resourceKind: "home_file",
+            resourceId: `${input.botId}:${write.path}`,
+            botId: input.botId,
+            version: revision,
+            deleted: false,
+          });
+          results[index] = {
+            botId: input.botId,
+            path: write.path,
+            revision,
+            content: write.content,
+            createdAt,
+            replayed: false,
+          };
+          revision += 1;
+        }
+        return results;
       }),
     );
 
@@ -3391,6 +3624,7 @@ const make = Effect.gen(function* () {
     listChats,
     closeChat,
     writeHomeFile,
+    writeHomeFilesAtomic,
     readHomeFile,
     listMemoryRevisions,
     undoMemoryRevision,

@@ -14,6 +14,7 @@ import {
   botActionStatusLabel,
   botConnectorStatusLabel,
   botItemStatusLabel,
+  friendlyTimeZoneLabel,
   humanizeBotSchedule,
   parseScheduleToPreset,
   schedulePresetToCron,
@@ -24,6 +25,7 @@ import { T, useGT } from "gt-react";
 import {
   ArrowLeftIcon,
   BrainIcon,
+  CheckIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   ClockIcon,
@@ -47,10 +49,11 @@ import {
   WorkflowIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { isElectron } from "~/env";
+import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { cn, randomUUID } from "~/lib/utils";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -92,6 +95,7 @@ import {
   botItemSummaryStatusToServer,
   createMemoryEditorState,
   defaultAutomationTimeZone,
+  effectiveBotTimeZone,
   makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
   useBotsStore,
@@ -1876,6 +1880,31 @@ export function MemoryPanel({
 
 const WEEKDAY_CHIP_ORDER: ReadonlyArray<number> = [1, 2, 3, 4, 5, 6, 0];
 
+const ALL_SCHEDULE_KINDS: ReadonlyArray<BotSchedulePreset["kind"]> = [
+  "daily",
+  "weekdays",
+  "weekly",
+  "hourly",
+  "event",
+  "once",
+  "custom",
+];
+
+/** Proactive passes only run on cron/RRULE, never on an event trigger or a one-shot instant. */
+const RECURRING_SCHEDULE_KINDS: ReadonlyArray<BotSchedulePreset["kind"]> = [
+  "daily",
+  "weekdays",
+  "weekly",
+  "hourly",
+  "custom",
+];
+
+const EVENT_PRESET_SOURCES = ["pr.changed", "pr.approved", "ci.failed"] as const;
+
+function formatTimeInputValue(hour: number, minute: number): string {
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
 function weekdayShortLabel(gt: ReturnType<typeof useGT>, day: number): string {
   switch (day) {
     case 0:
@@ -1908,7 +1937,7 @@ function scheduleKindLabel(gt: ReturnType<typeof useGT>, kind: BotSchedulePreset
     case "event":
       return gt`Event`;
     case "once":
-      return gt`One-shot`;
+      return gt`Once`;
     case "custom":
       return gt`Custom`;
   }
@@ -1971,7 +2000,7 @@ function presetForKind(
         eventSource:
           current.kind === "event" && current.eventSource.length > 0
             ? current.eventSource
-            : "PR changes",
+            : "pr.changed",
       };
     case "once":
       return {
@@ -2002,12 +2031,22 @@ function dateTimeLocalToIso(value: string): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+function parseAllowedSchedulePreset(
+  raw: string,
+  kinds: ReadonlyArray<BotSchedulePreset["kind"]>,
+): BotSchedulePreset {
+  const parsed = parseScheduleToPreset(raw);
+  if (kinds.includes(parsed.kind)) return parsed;
+  return { kind: "custom", expression: raw.trim() };
+}
+
 function ScheduleEditor({
   value,
   timeZone = "",
   defaultTimeZone,
   testIdPrefix,
   disabled = false,
+  kinds = ALL_SCHEDULE_KINDS,
   onChange,
   onTimeZoneChange,
 }: {
@@ -2016,30 +2055,60 @@ function ScheduleEditor({
   readonly defaultTimeZone: string;
   readonly testIdPrefix: string;
   readonly disabled?: boolean;
+  readonly kinds?: ReadonlyArray<BotSchedulePreset["kind"]>;
   readonly onChange: (schedule: string) => void;
   readonly onTimeZoneChange?: (timeZone: string) => void;
 }) {
   const gt = useGT();
-  const [draft, setDraft] = useState<BotSchedulePreset>(() => parseScheduleToPreset(value));
-  const kinds: ReadonlyArray<BotSchedulePreset["kind"]> = [
-    "daily",
-    "weekdays",
-    "weekly",
-    "hourly",
-    "event",
-    "once",
-    "custom",
-  ];
+  const [draft, setDraft] = useState<BotSchedulePreset>(() =>
+    parseAllowedSchedulePreset(value, kinds),
+  );
+  const [rawDraft, setRawDraft] = useState(value);
+  const lastEmittedRef = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- adopts schedule values loaded or saved outside the editor without remounting it
+  useEffect(() => {
+    if (value === lastEmittedRef.current) {
+      setRawDraft(value);
+      return;
+    }
+    lastEmittedRef.current = null;
+    setDraft(parseAllowedSchedulePreset(value, kinds));
+    setRawDraft(value);
+  }, [value, kinds]);
   const update = (next: BotSchedulePreset) => {
     setDraft(next);
     try {
-      onChange(schedulePresetToCron(next));
+      const serialized = schedulePresetToCron(next);
+      lastEmittedRef.current = serialized;
+      onChange(serialized);
     } catch {
       // An incomplete draft (empty event name) serializes once it is filled in.
     }
   };
+  const commitRawExpression = () => {
+    const parsed = parseAllowedSchedulePreset(rawDraft, kinds);
+    if (parsed.kind !== "custom") {
+      update(parsed);
+      return;
+    }
+    const expression = rawDraft.trim();
+    setDraft({ kind: "custom", expression });
+    setRawDraft(expression);
+    lastEmittedRef.current = expression;
+    onChange(expression);
+  };
   const time = presetHourMinute(draft);
-  const rawValue = draft.kind === "custom" ? draft.expression : value;
+  const eventPresetValue =
+    draft.kind === "event" &&
+    (EVENT_PRESET_SOURCES as ReadonlyArray<string>).includes(draft.eventSource)
+      ? draft.eventSource
+      : "custom";
+  const eventPresetItems = [
+    { value: "pr.changed", label: gt`When a PR changes` },
+    { value: "pr.approved", label: gt`When a PR is approved` },
+    { value: "ci.failed", label: gt`When CI fails` },
+    { value: "custom", label: gt`Custom event` },
+  ];
 
   return (
     <div className="flex flex-col gap-2" data-testid={`${testIdPrefix}-editor`}>
@@ -2064,40 +2133,24 @@ function ScheduleEditor({
 
       {draft.kind === "daily" || draft.kind === "weekdays" || draft.kind === "weekly" ? (
         <div className="flex flex-wrap items-center gap-2">
-          <Label htmlFor={`${testIdPrefix}-hour`}>{gt`At`}</Label>
+          <Label htmlFor={`${testIdPrefix}-time`}>{gt`At`}</Label>
           <Input
-            id={`${testIdPrefix}-hour`}
-            type="number"
-            min={0}
-            max={23}
+            nativeInput
+            id={`${testIdPrefix}-time`}
+            type="time"
             size="compact"
-            className="w-18"
-            value={time.hour}
+            className="w-24"
+            value={formatTimeInputValue(time.hour, time.minute)}
             disabled={disabled}
-            aria-label={gt`Hour`}
-            data-testid={`${testIdPrefix}-hour`}
+            aria-label={gt`Time`}
+            data-testid={`${testIdPrefix}-time`}
             onChange={(event) => {
-              const hour = Number(event.currentTarget.value);
-              if (!Number.isInteger(hour) || hour < 0 || hour > 23) return;
-              update(withHourMinute(draft, hour, time.minute));
-            }}
-          />
-          <span className="text-muted-foreground text-xs">:</span>
-          <Input
-            id={`${testIdPrefix}-minute`}
-            type="number"
-            min={0}
-            max={59}
-            size="compact"
-            className="w-18"
-            value={time.minute}
-            disabled={disabled}
-            aria-label={gt`Minute`}
-            data-testid={`${testIdPrefix}-minute`}
-            onChange={(event) => {
-              const minute = Number(event.currentTarget.value);
-              if (!Number.isInteger(minute) || minute < 0 || minute > 59) return;
-              update(withHourMinute(draft, time.hour, minute));
+              const match = /^(\d{2}):(\d{2})/.exec(event.currentTarget.value);
+              if (match === null) return;
+              const hour = Number(match[1]);
+              const minute = Number(match[2]);
+              if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return;
+              update(withHourMinute(draft, hour, minute));
             }}
           />
         </div>
@@ -2107,20 +2160,22 @@ function ScheduleEditor({
         <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Days`}>
           {WEEKDAY_CHIP_ORDER.map((day) => {
             const selected = draft.days.includes(day);
+            const lastSelected = selected && draft.days.length <= 1;
             return (
               <Button
                 key={day}
                 type="button"
-                size="micro"
+                size="sm"
                 variant={selected ? "default" : "outline"}
                 aria-pressed={selected}
+                title={lastSelected ? gt`At least one day is required` : undefined}
                 data-testid={`${testIdPrefix}-day-${day}`}
-                disabled={disabled}
+                disabled={disabled || lastSelected}
                 onClick={() => {
+                  if (lastSelected) return;
                   const days = selected
                     ? draft.days.filter((entry) => entry !== day)
                     : [...draft.days, day].sort((left, right) => left - right);
-                  if (days.length === 0) return;
                   update({ ...draft, days });
                 }}
               >
@@ -2156,17 +2211,61 @@ function ScheduleEditor({
       ) : null}
 
       {draft.kind === "event" ? (
-        <div className="flex flex-col gap-1">
-          <Label htmlFor={`${testIdPrefix}-event`}>{gt`When this happens`}</Label>
-          <Input
-            id={`${testIdPrefix}-event`}
-            size="compact"
-            value={draft.eventSource}
-            disabled={disabled}
-            placeholder={gt`PR changes`}
-            data-testid={`${testIdPrefix}-event`}
-            onChange={(event) => update({ kind: "event", eventSource: event.currentTarget.value })}
-          />
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor={`${testIdPrefix}-event-preset`}>{gt`When this happens`}</Label>
+          <Select
+            items={eventPresetItems}
+            value={eventPresetValue}
+            onValueChange={(next) => {
+              if (typeof next !== "string" || next.length === 0) return;
+              if (next === "custom") {
+                update({
+                  kind: "event",
+                  eventSource: (EVENT_PRESET_SOURCES as ReadonlyArray<string>).includes(
+                    draft.eventSource,
+                  )
+                    ? ""
+                    : draft.eventSource,
+                });
+                return;
+              }
+              update({ kind: "event", eventSource: next });
+            }}
+          >
+            <SelectTrigger
+              id={`${testIdPrefix}-event-preset`}
+              size="sm"
+              aria-label={gt`Event trigger`}
+              data-testid={`${testIdPrefix}-event-preset`}
+            >
+              <SelectValue placeholder={gt`Choose an event`} />
+            </SelectTrigger>
+            <SelectPopup>
+              {eventPresetItems.map((item) => (
+                <SelectItem
+                  key={item.value}
+                  value={item.value}
+                  data-testid={`${testIdPrefix}-event-option-${item.value}`}
+                >
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          {eventPresetValue === "custom" ? (
+            <Input
+              id={`${testIdPrefix}-event`}
+              size="compact"
+              value={draft.eventSource}
+              disabled={disabled}
+              placeholder={gt`Custom event name`}
+              aria-label={gt`Custom event name`}
+              data-testid={`${testIdPrefix}-event`}
+              onChange={(event) =>
+                update({ kind: "event", eventSource: event.currentTarget.value })
+              }
+            />
+          ) : null}
         </div>
       ) : null}
 
@@ -2211,13 +2310,17 @@ function ScheduleEditor({
               id={`${testIdPrefix}-raw`}
               size="compact"
               font="mono"
-              value={rawValue}
+              value={rawDraft}
               disabled={disabled}
               placeholder="0 9 * * *"
               data-testid={`${testIdPrefix}-custom`}
-              onChange={(event) =>
-                update({ kind: "custom", expression: event.currentTarget.value })
-              }
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                setRawDraft(next);
+                lastEmittedRef.current = next;
+                onChange(next);
+              }}
+              onBlur={commitRawExpression}
             />
           </div>
           {onTimeZoneChange === undefined ? null : (
@@ -2255,12 +2358,14 @@ function ProactivePanel({
     controller.proactive !== null && controller.proactive.botId === botId
       ? controller.proactive
       : null;
+  const timeZone = effectiveBotTimeZone(controller.selectedBot);
   return (
     <ProactiveSettingsEditor
-      key={`${botId}:${settings?.updatedAt ?? "none"}`}
+      key={botId}
       controller={controller}
       botId={botId}
       settings={settings}
+      timeZone={timeZone}
     />
   );
 }
@@ -2269,10 +2374,12 @@ function ProactiveSettingsEditor({
   controller,
   botId,
   settings,
+  timeZone,
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
   readonly settings: BotProactiveSettingsView | null;
+  readonly timeZone: string;
 }) {
   const gt = useGT();
   const [lookEnabled, setLookEnabled] = useState(settings?.lookAround.enabled ?? false);
@@ -2284,13 +2391,24 @@ function ProactiveSettingsEditor({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmingUndo, setConfirmingUndo] = useState(false);
+  const [syncedSettings, setSyncedSettings] = useState(settings);
   const defaultTimeZone = defaultAutomationTimeZone();
+  const schedulesValid = lookSchedule.trim().length > 0 && tidySchedule.trim().length > 0;
 
-  const save = async () => {
-    if (busy !== null || !dirty) return;
-    setBusy("save");
-    setError(null);
-    setNotice(null);
+  if (settings !== syncedSettings) {
+    setSyncedSettings(settings);
+    if (settings !== null) {
+      setLookEnabled(settings.lookAround.enabled);
+      setLookSchedule(settings.lookAround.schedule);
+      setLookFocus(settings.lookAround.focus);
+      setTidyEnabled(settings.tidyUp.enabled);
+      setTidySchedule(settings.tidyUp.schedule);
+      setDirty(false);
+    }
+  }
+
+  const persistDraft = async (): Promise<boolean> => {
     const result = await useBotsStore.getState().saveProactiveSettings(botId, {
       lookAround: {
         enabled: lookEnabled,
@@ -2299,27 +2417,49 @@ function ProactiveSettingsEditor({
       },
       tidyUp: { enabled: tidyEnabled, schedule: tidySchedule.trim() },
     });
-    setBusy(null);
     if (!result.ok) {
       setError(result.error.message);
-      return;
+      return false;
     }
     setDirty(false);
-    setNotice(gt`Saved proactive settings.`);
+    return true;
+  };
+
+  const save = async () => {
+    if (busy !== null || !dirty || !schedulesValid) return;
+    setBusy("save");
+    setError(null);
+    setNotice(null);
+    const saved = await persistDraft();
+    setBusy(null);
+    if (saved) setNotice(gt`Saved proactive settings.`);
   };
 
   const runNow = async (kind: BotProactiveKind) => {
-    if (busy !== null) return;
+    if (busy !== null || (dirty && !schedulesValid)) return;
     setBusy(kind);
     setError(null);
     setNotice(null);
+    const hadDirtyDraft = dirty;
+    if (hadDirtyDraft) {
+      const saved = await persistDraft();
+      if (!saved) {
+        setBusy(null);
+        return;
+      }
+    }
     const result = await useBotsStore.getState().runProactiveNow(botId, kind);
     setBusy(null);
     if (!result.ok) {
       setError(result.error.message);
       return;
     }
-    setNotice(kind === "look_around" ? gt`Looking around now.` : gt`Tidying memory now.`);
+    if (kind === "look_around") {
+      setNotice(hadDirtyDraft ? gt`Saved and looking around...` : gt`Looking around...`);
+      return;
+    }
+    setConfirmingUndo(false);
+    setNotice(hadDirtyDraft ? gt`Saved and tidying memory...` : gt`Tidying memory...`);
   };
 
   const undoRevisionId = controller.lastTidyRevisionId;
@@ -2334,10 +2474,9 @@ function ProactiveSettingsEditor({
       setError(result.error.message);
       return;
     }
+    setConfirmingUndo(false);
     setNotice(gt`Memory tidy undone.`);
   };
-
-  const schedulesValid = lookSchedule.trim().length > 0 && tidySchedule.trim().length > 0;
 
   return (
     <section
@@ -2388,7 +2527,9 @@ function ProactiveSettingsEditor({
         <ScheduleEditor
           key={`look:${botId}`}
           value={lookSchedule}
+          timeZone={timeZone}
           defaultTimeZone={defaultTimeZone}
+          kinds={RECURRING_SCHEDULE_KINDS}
           testIdPrefix="bot-proactive-look-schedule"
           disabled={busy !== null}
           onChange={(schedule) => {
@@ -2416,7 +2557,7 @@ function ProactiveSettingsEditor({
             type="button"
             size="micro"
             variant="outline"
-            disabled={busy !== null}
+            disabled={busy !== null || (dirty && !schedulesValid)}
             data-testid="bot-proactive-look-now"
             onClick={() => void runNow("look_around")}
           >
@@ -2451,7 +2592,9 @@ function ProactiveSettingsEditor({
         <ScheduleEditor
           key={`tidy:${botId}`}
           value={tidySchedule}
+          timeZone={timeZone}
           defaultTimeZone={defaultTimeZone}
+          kinds={RECURRING_SCHEDULE_KINDS}
           testIdPrefix="bot-proactive-tidy-schedule"
           disabled={busy !== null}
           onChange={(schedule) => {
@@ -2464,7 +2607,7 @@ function ProactiveSettingsEditor({
             type="button"
             size="micro"
             variant="outline"
-            disabled={busy !== null}
+            disabled={busy !== null || (dirty && !schedulesValid)}
             data-testid="bot-proactive-tidy-now"
             onClick={() => void runNow("tidy_up")}
           >
@@ -2478,13 +2621,46 @@ function ProactiveSettingsEditor({
               variant="ghost-muted"
               disabled={busy !== null}
               data-testid="bot-proactive-undo-tidy"
-              onClick={() => void undoTidy()}
+              onClick={() => setConfirmingUndo(true)}
             >
               {busy === "undo-tidy" ? <Spinner size="xs" /> : <Undo2Icon />}
               {gt`Undo last tidy`}
             </Button>
           ) : null}
         </div>
+        {undoRevisionId !== null && confirmingUndo ? (
+          <div
+            className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-2.5 text-xs"
+            data-testid="bot-proactive-undo-confirm"
+          >
+            <p className="text-warning-foreground">
+              {gt`Restore MEMORY.md and demoted topic files from before the last tidy?`}
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="micro"
+                variant="outline"
+                disabled={busy !== null}
+                data-testid="bot-proactive-undo-confirm-button"
+                onClick={() => void undoTidy()}
+              >
+                {busy === "undo-tidy" ? <Spinner size="xs" /> : <Undo2Icon />}
+                {gt`Confirm undo`}
+              </Button>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                disabled={busy !== null}
+                data-testid="bot-proactive-undo-cancel"
+                onClick={() => setConfirmingUndo(false)}
+              >
+                {gt`Cancel`}
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <div>
@@ -2600,7 +2776,14 @@ export function AutomationsPanel({
     setEditingId(automation.automationId);
     setTitle(automation.name);
     setPrompt(automationPromptText(automation));
-    setSchedule(automation.schedule ?? "");
+    setSchedule(
+      automation.schedule ??
+        (automation.eventSource
+          ? `event:${automation.eventSource}`
+          : automation.onceAt
+            ? `once:${automation.onceAt}`
+            : ""),
+    );
     setTimeZone(automation.timeZone);
     setDeliveryTarget(automationDeliveryTarget(automation));
     setError(null);
@@ -2701,6 +2884,14 @@ export function AutomationsPanel({
                   (run) => run.automationId === automation.automationId,
                 ) ?? null;
               const promptText = automationPromptText(automation);
+              const scheduleValue =
+                automation.schedule ??
+                (automation.eventSource
+                  ? `event:${automation.eventSource}`
+                  : automation.onceAt
+                    ? `once:${automation.onceAt}`
+                    : "");
+              const zoneLabel = friendlyTimeZoneLabel(automation.timeZone);
               return (
                 <li
                   key={automation.automationId}
@@ -2719,8 +2910,10 @@ export function AutomationsPanel({
                     data-testid={`bot-automation-schedule-label-${automation.automationId}`}
                     className="truncate text-2xs text-muted-foreground"
                   >
-                    {humanizeBotSchedule(automation.schedule, automation.timeZone)} ·{" "}
-                    {automation.timeZone}
+                    {humanizeBotSchedule(scheduleValue, automation.timeZone, {
+                      includeTimeZone: false,
+                    })}
+                    {zoneLabel.length > 0 ? ` · ${zoneLabel}` : ""}
                   </span>
                   {promptText.length > 0 ? (
                     <p className="line-clamp-2 text-muted-foreground text-xs">{promptText}</p>
@@ -2935,9 +3128,30 @@ export function buildBotConnectorCredentials(
   };
 }
 
+/** Keeps non-secret form fields (appId, base URL) but wipes every write-only secret. */
+export function clearBotConnectorSecretFields(
+  fields: BotConnectorCredentialFields,
+): BotConnectorCredentialFields {
+  return {
+    ...fields,
+    botToken: "",
+    appSecret: "",
+    verificationToken: "",
+    signingSecret: "",
+  };
+}
+
 export function larkWebhookPath(accountId: string): string {
   const trimmed = accountId.trim();
-  return `/bot-connectors/lark/webhook/${trimmed.length === 0 ? "<accountId>" : trimmed}`;
+  if (trimmed.length === 0) return "";
+  return `/bot-connectors/lark/webhook/${encodeURIComponent(trimmed)}`;
+}
+
+export function larkWebhookUrl(accountId: string, origin: string): string {
+  const path = larkWebhookPath(accountId);
+  if (path.length === 0) return "";
+  const base = origin.trim().replace(/\/+$/, "");
+  return base.length === 0 ? path : `${base}${path}`;
 }
 
 export function ConnectorsPanel({
@@ -2948,6 +3162,7 @@ export function ConnectorsPanel({
   readonly botId: BotId;
 }) {
   const gt = useGT();
+  const { copyToClipboard, isCopied: webhookCopied } = useCopyToClipboard({ timeout: 2000 });
   const [platform, setPlatform] = useState<BotConnectorPlatform>("telegram");
   const [accountId, setAccountId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -2958,50 +3173,94 @@ export function ConnectorsPanel({
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [verificationMissing, setVerificationMissing] = useState(false);
+  const connectorScopeKey = `${botId}:${controller.environmentId ?? ""}`;
+  const [syncedConnectorScopeKey, setSyncedConnectorScopeKey] = useState(connectorScopeKey);
+
+  if (connectorScopeKey !== syncedConnectorScopeKey) {
+    setSyncedConnectorScopeKey(connectorScopeKey);
+    setAccountId("");
+    setDisplayName("");
+    setPairingCode("");
+    setAllowedSenderIds("");
+    setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
+    setError(null);
+    setVerificationMissing(false);
+  }
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted connector accounts from the environment RPC when the panel mounts
   useEffect(() => {
     void useBotsStore.getState().loadConnectors(botId);
   }, [botId]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears write-only secrets from memory when the connector panel unmounts
+  useEffect(() => {
+    return () => setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
+  }, []);
+
   const updateCredential = (key: keyof BotConnectorCredentialFields, value: string) => {
     setCredentials((current) => ({ ...current, [key]: value }));
+    if (key === "verificationToken" && value.trim().length > 0) setVerificationMissing(false);
   };
 
-  const connect = () => {
+  const clearSecretFields = () => {
+    setCredentials((current) => clearBotConnectorSecretFields(current));
+  };
+
+  const resetForm = () => {
+    setAccountId("");
+    setDisplayName("");
+    setPairingCode("");
+    setAllowedSenderIds("");
+    setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
+    setError(null);
+    setVerificationMissing(false);
+  };
+
+  const connect = async () => {
     const nextAccountId = accountId.trim();
-    if (nextAccountId.length === 0 || busy !== null) return;
+    if (busy !== null) return;
+    if (nextAccountId.length === 0) {
+      setError(gt`Account ID is required.`);
+      return;
+    }
+    if (platform === "lark" && credentials.verificationToken.trim().length === 0) {
+      setVerificationMissing(true);
+      setError(gt`Verification token is required for Lark.`);
+      return;
+    }
+    setVerificationMissing(false);
     const senderIds = allowedSenderIds
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
     const nextCredentials = buildBotConnectorCredentials(platform, credentials);
+    clearSecretFields();
     setBusy("connect");
     setError(null);
-    void useBotsStore
-      .getState()
-      .connectConnector(botId, {
+    try {
+      const result = await useBotsStore.getState().connectConnector(botId, {
         platform,
         accountId: nextAccountId,
         ...(displayName.trim().length === 0 ? {} : { displayName: displayName.trim() }),
         ...(pairingCode.trim().length === 0 ? {} : { pairingCode: pairingCode.trim() }),
         ...(senderIds.length === 0 ? {} : { allowedSenderIds: senderIds }),
         ...(nextCredentials === undefined ? {} : { credentials: nextCredentials }),
-      })
-      .then((result) => {
-        if (!result.ok) {
-          setError(result.error.message);
-          return;
-        }
-        setAccountId("");
-        setDisplayName("");
-        setPairingCode("");
-        setAllowedSenderIds("");
-        // Secrets are write-only: wipe them from memory as soon as the server accepts them.
-        setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
-      })
-      .finally(() => setBusy(null));
+      });
+      if (!result.ok) {
+        // Keep non-secret fields so a typo can be fixed without retyping everything.
+        setError(result.error.message);
+        return;
+      }
+      resetForm();
+    } finally {
+      clearSecretFields();
+      setBusy(null);
+    }
   };
+
+  const webhookOrigin = typeof window === "undefined" ? "" : window.location.origin;
+  const larkWebhook = platform === "lark" ? larkWebhookUrl(accountId, webhookOrigin) : "";
 
   const disconnect = async (account: BotConnectorAccountView) => {
     if (busy !== null) return;
@@ -3050,6 +3309,7 @@ export function ConnectorsPanel({
 
       {error !== null ? (
         <Alert variant="error" size="compact" data-testid="bot-connector-error">
+          <CircleAlertIcon />
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       ) : null}
@@ -3097,7 +3357,12 @@ export function ConnectorsPanel({
           items={platformItems}
           value={platform}
           onValueChange={(value) => {
-            if (value === "telegram" || value === "lark") setPlatform(value);
+            if (value !== "telegram" && value !== "lark") return;
+            if (value !== platform) {
+              clearSecretFields();
+              setVerificationMissing(false);
+            }
+            setPlatform(value);
           }}
         >
           <SelectTrigger size="sm" aria-label={gt`Connector platform`}>
@@ -3119,10 +3384,13 @@ export function ConnectorsPanel({
             value={accountId}
             disabled={busy !== null}
             onChange={(event) => setAccountId(event.currentTarget.value)}
-            placeholder={gt`Account ID`}
+            placeholder="main-lark-bot"
             aria-label={gt`Connector account ID`}
             data-testid="bot-connector-account-id"
           />
+          <p className="text-muted-foreground text-2xs">
+            {gt`Short label for this bot account, e.g. main-lark-bot`}
+          </p>
         </div>
 
         {platform === "telegram" ? (
@@ -3172,12 +3440,20 @@ export function ConnectorsPanel({
               />
             </div>
             <div className="flex flex-col gap-1">
-              <Label htmlFor="bot-connector-lark-verification">{gt`Verification token`}</Label>
+              <Label htmlFor="bot-connector-lark-verification">
+                {gt`Verification token`}
+                <span aria-hidden className="text-destructive">
+                  *
+                </span>
+              </Label>
               <Input
                 id="bot-connector-lark-verification"
                 size="compact"
                 type="password"
                 autoComplete="off"
+                required
+                aria-required="true"
+                aria-invalid={verificationMissing || undefined}
                 value={credentials.verificationToken}
                 disabled={busy !== null}
                 onChange={(event) =>
@@ -3186,9 +3462,46 @@ export function ConnectorsPanel({
                 placeholder={gt`Verification token`}
                 data-testid="bot-connector-lark-verification"
               />
+              {verificationMissing ? (
+                <p
+                  role="alert"
+                  className="text-destructive text-2xs"
+                  data-testid="bot-connector-lark-verification-error"
+                >
+                  {gt`Verification token is required for Lark.`}
+                </p>
+              ) : null}
             </div>
           </>
         )}
+
+        {platform === "lark" && larkWebhook.length > 0 ? (
+          <div className="flex flex-col gap-1" data-testid="bot-connector-lark-webhook">
+            <Label htmlFor="bot-connector-webhook-hint">{gt`Lark webhook URL`}</Label>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Input
+                id="bot-connector-webhook-hint"
+                size="compact"
+                font="mono"
+                readOnly
+                value={larkWebhook}
+                aria-label={gt`Lark webhook URL`}
+                data-testid="bot-connector-webhook-hint"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy !== null}
+                data-testid="bot-connector-copy-webhook"
+                onClick={() => copyToClipboard(larkWebhook, undefined)}
+              >
+                {webhookCopied ? <CheckIcon /> : <CopyIcon />}
+                {webhookCopied ? gt`Copied` : gt`Copy`}
+              </Button>
+            </div>
+          </div>
+        ) : null}
 
         <details
           className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
@@ -3255,50 +3568,44 @@ export function ConnectorsPanel({
                 />
               </div>
             ) : (
-              <>
-                <div className="flex flex-col gap-1">
-                  <Label htmlFor="bot-connector-lark-signing">{gt`Signing secret`}</Label>
-                  <Input
-                    id="bot-connector-lark-signing"
-                    size="compact"
-                    type="password"
-                    autoComplete="off"
-                    value={credentials.signingSecret}
-                    disabled={busy !== null}
-                    onChange={(event) =>
-                      updateCredential("signingSecret", event.currentTarget.value)
-                    }
-                    placeholder={gt`Signing secret (optional)`}
-                    data-testid="bot-connector-lark-signing"
-                  />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <Label htmlFor="bot-connector-webhook-hint">{gt`Webhook path`}</Label>
-                  <Input
-                    id="bot-connector-webhook-hint"
-                    size="compact"
-                    font="mono"
-                    readOnly
-                    value={larkWebhookPath(accountId)}
-                    aria-label={gt`Lark webhook path`}
-                    data-testid="bot-connector-webhook-hint"
-                  />
-                </div>
-              </>
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="bot-connector-lark-signing">{gt`Signing secret`}</Label>
+                <Input
+                  id="bot-connector-lark-signing"
+                  size="compact"
+                  type="password"
+                  autoComplete="off"
+                  value={credentials.signingSecret}
+                  disabled={busy !== null}
+                  onChange={(event) => updateCredential("signingSecret", event.currentTarget.value)}
+                  placeholder={gt`Signing secret (optional)`}
+                  data-testid="bot-connector-lark-signing"
+                />
+              </div>
             )}
           </div>
         </details>
 
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             size="sm"
             disabled={busy !== null || accountId.trim().length === 0}
             data-testid="bot-connector-submit"
-            onClick={connect}
+            onClick={() => void connect()}
           >
             {busy === "connect" ? <Spinner size="xs" /> : <PlugIcon />}
             {gt`Connect`}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy !== null}
+            data-testid="bot-connector-reset"
+            onClick={resetForm}
+          >
+            {gt`Reset`}
           </Button>
         </div>
       </div>

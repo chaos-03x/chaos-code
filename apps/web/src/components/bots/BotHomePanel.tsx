@@ -5,6 +5,7 @@ import type {
   BotSummary,
   EnvironmentId,
   ScopedThreadRef,
+  ThreadId,
 } from "@t3tools/contracts";
 import {
   botIsApprovalWaitKind,
@@ -12,6 +13,8 @@ import {
   botWaitKindLabel,
   botWorkerRunStatusLabel,
   isBotWorkerActiveRunStatus,
+  safeSuggestionLink,
+  suggestionLinkLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
@@ -57,17 +60,7 @@ import {
 
 const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
 
-/** Only http(s) links become clickable, so a suggestion can never smuggle in another scheme. */
-export function safeSuggestionLink(link: string | null | undefined): string | null {
-  const trimmed = link?.trim() ?? "";
-  if (trimmed.length === 0) return null;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : null;
-  } catch {
-    return null;
-  }
-}
+export { safeSuggestionLink };
 
 /** Reconfirmation always targets a real environment, never a recovery sentinel. */
 export const resolveReconfirmTargetMachineId = (input: {
@@ -431,6 +424,11 @@ export function BotHomePanel({
     readonly message: string;
     readonly retry: () => void;
   } | null>(null);
+  const [suggestionNotice, setSuggestionNotice] = useState<{
+    readonly title: string;
+    readonly startedThreadId: ThreadId | null;
+  } | null>(null);
+  const [expandedSuggestionAsks, setExpandedSuggestionAsks] = useState<ReadonlyArray<string>>([]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted Bot groups when the compact home panel mounts
   useEffect(() => {
@@ -597,10 +595,20 @@ export function BotHomePanel({
     if (busy !== null) return;
     setBusy(`suggestion:${suggestion.suggestionId}:${action}`);
     setActionError(null);
-    const result =
-      action === "accept"
-        ? await useBotsStore.getState().acceptSuggestion(suggestion.suggestionId)
-        : await useBotsStore.getState().dismissSuggestion(suggestion.suggestionId);
+    if (action === "accept") {
+      const result = await useBotsStore.getState().acceptSuggestion(suggestion.suggestionId);
+      if (!result.ok) {
+        reportError(result.error.message, () => void actOnSuggestion(suggestion, action));
+      } else {
+        setSuggestionNotice({
+          title: suggestion.title,
+          startedThreadId: result.startedThreadId ?? null,
+        });
+      }
+      setBusy(null);
+      return;
+    }
+    const result = await useBotsStore.getState().dismissSuggestion(suggestion.suggestionId);
     if (!result.ok) {
       reportError(result.error.message, () => void actOnSuggestion(suggestion, action));
     }
@@ -620,6 +628,25 @@ export function BotHomePanel({
     setBusy(null);
     if (result.kind === "ready") openThreadRef(result.threadRef);
     else if (result.kind === "error") reportError(result.message, () => void openHomeChat());
+  };
+
+  const openStartedSuggestionChat = (startedThreadId: ThreadId | null) => {
+    if (startedThreadId !== null) {
+      openThreadRef({
+        environmentId: controller.environmentId ?? threadRef.environmentId,
+        threadId: startedThreadId,
+      });
+      return;
+    }
+    void openHomeChat();
+  };
+
+  const toggleSuggestionAsk = (suggestionId: string) => {
+    setExpandedSuggestionAsks((current) =>
+      current.includes(suggestionId)
+        ? current.filter((entry) => entry !== suggestionId)
+        : [...current, suggestionId],
+    );
   };
 
   const retrySideChat = async (chat: BotChatView) => {
@@ -803,6 +830,25 @@ export function BotHomePanel({
                 }}
               >
                 {gt`Retry`}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
+        {suggestionNotice !== null ? (
+          <Alert variant="success" size="compact" data-testid="bot-home-suggestion-started">
+            <CheckIcon />
+            <AlertDescription>
+              {gt`Started`} "{suggestionNotice.title}"
+            </AlertDescription>
+            <AlertAction>
+              <Button
+                type="button"
+                size="micro"
+                variant="outline"
+                data-testid="bot-home-suggestion-open-chat"
+                onClick={() => openStartedSuggestionChat(suggestionNotice.startedThreadId)}
+              >
+                {gt`Open chat`}
               </Button>
             </AlertAction>
           </Alert>
@@ -995,6 +1041,9 @@ export function BotHomePanel({
                   {openSuggestions.map((suggestion) => {
                     const link = safeSuggestionLink(suggestion.link);
                     const isBusy = busy !== null;
+                    const askExpanded = expandedSuggestionAsks.includes(suggestion.suggestionId);
+                    const askCanExpand =
+                      suggestion.ask.length > 120 || suggestion.ask.includes("\n");
                     return (
                       <li
                         key={suggestion.suggestionId}
@@ -1006,7 +1055,28 @@ export function BotHomePanel({
                           <p className="text-muted-foreground">{suggestion.why}</p>
                         ) : null}
                         {suggestion.ask.trim().length > 0 ? (
-                          <p className="whitespace-pre-wrap text-foreground/90">{suggestion.ask}</p>
+                          <div className="flex flex-col gap-1">
+                            <p
+                              data-testid={`bot-suggestion-ask-${suggestion.suggestionId}`}
+                              className={cn(
+                                "whitespace-pre-wrap text-foreground/90",
+                                !askExpanded && "line-clamp-3",
+                              )}
+                            >
+                              {suggestion.ask}
+                            </p>
+                            {askCanExpand ? (
+                              <button
+                                type="button"
+                                aria-expanded={askExpanded}
+                                data-testid={`bot-suggestion-ask-toggle-${suggestion.suggestionId}`}
+                                className="w-fit text-primary text-2xs underline-offset-2 hover:underline"
+                                onClick={() => toggleSuggestionAsk(suggestion.suggestionId)}
+                              >
+                                {askExpanded ? gt`Show less` : gt`Show more`}
+                              </button>
+                            ) : null}
+                          </div>
                         ) : null}
                         {link !== null ? (
                           <a
@@ -1017,7 +1087,7 @@ export function BotHomePanel({
                             className="inline-flex w-fit items-center gap-1 text-primary text-2xs underline-offset-2 hover:underline"
                           >
                             <ExternalLinkIcon aria-hidden className="size-3" />
-                            {gt`Open link`}
+                            {suggestionLinkLabel(link)}
                           </a>
                         ) : null}
                         <div className="flex flex-wrap items-center gap-1.5">

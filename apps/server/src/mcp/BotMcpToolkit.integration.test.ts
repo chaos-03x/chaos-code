@@ -4769,6 +4769,76 @@ it.effect("bot_suggest records suggestions in a look-around session that cannot 
   ),
 );
 
+it.effect("P0-2: bot_suggest is capability_denied outside a Look Around turn", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-suggest-mode");
+
+      // Memory upkeep (reply-only) has no tools at all, bot_suggest included.
+      const replyThreadId = ThreadId.make("thread-bot-reply-only");
+      const replyProviderSessionId = "session-bot-reply-only";
+      yield* bindSession({
+        botId: "bot-suggest-mode",
+        threadId: replyThreadId,
+        providerSessionId: replyProviderSessionId,
+        sessionMode: "reply_only",
+      });
+      const replyRefused = yield* callTool(
+        "bot_suggest",
+        { title: "Review PR #2", why: "waiting on you", ask: "Review it?" },
+        threadScope(replyThreadId, replyProviderSessionId),
+      );
+      expect(replyRefused.isError).toBe(true);
+      expect(declaredFailure(replyRefused)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+        message: "bot_suggest is only available during a Look Around turn.",
+      });
+
+      // A standard Home chat session may not suggest work either.
+      const standardThreadId = ThreadId.make("thread-bot-standard-home");
+      const standardProviderSessionId = "session-bot-standard-home";
+      yield* bindSession({
+        botId: "bot-suggest-mode",
+        threadId: standardThreadId,
+        providerSessionId: standardProviderSessionId,
+      });
+      const standardRefused = yield* callTool(
+        "bot_suggest",
+        { title: "Review PR #3", why: "waiting on you", ask: "Review it?" },
+        threadScope(standardThreadId, standardProviderSessionId),
+      );
+      expect(standardRefused.isError).toBe(true);
+      expect(declaredFailure(standardRefused)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+        message: "bot_suggest is only available during a Look Around turn.",
+      });
+
+      // A look-around session passes the mode gate (it still needs a live look-around run).
+      const lookThreadId = ThreadId.make("thread-bot-look-ok");
+      const lookProviderSessionId = "session-bot-look-ok";
+      yield* bindSession({
+        botId: "bot-suggest-mode",
+        threadId: lookThreadId,
+        providerSessionId: lookProviderSessionId,
+        sessionMode: "look_around",
+      });
+      const lookAllowed = yield* callTool(
+        "bot_suggest",
+        { title: "Review PR #4", why: "waiting on you", ask: "Review it?" },
+        threadScope(lookThreadId, lookProviderSessionId),
+      );
+      expect(lookAllowed.isError).toBe(false);
+      expect(lookAllowed.structuredContent).toMatchObject({
+        botId: "bot-suggest-mode",
+        status: "refused",
+        refusal: "Only a look-around run can suggest next steps.",
+      });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
 it.effect("routes bot automation tools through the provided shared BotAutomationService", () =>
   withTempDir((stateDir) => {
     const calls: Array<string> = [];

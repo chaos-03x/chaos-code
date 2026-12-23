@@ -14,6 +14,11 @@ export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
 export * from "./botGroups.ts";
 export * from "./botSchedulePresets.ts";
+export {
+  friendlyTimeZoneLabel,
+  safeSuggestionLink,
+  suggestionLinkLabel,
+} from "./botSchedulePresets.ts";
 
 /**
  * Batched bot reads, re-exported under their contract names. `bots.workspace.get` replaces the

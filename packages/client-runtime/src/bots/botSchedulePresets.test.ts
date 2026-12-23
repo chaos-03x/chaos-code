@@ -3,9 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   BOT_MUTATING_WS_METHODS,
   BOT_WS_METHODS,
+  friendlyTimeZoneLabel,
   humanizeBotSchedule,
   parseScheduleToPreset,
+  safeSuggestionLink,
   schedulePresetToCron,
+  suggestionLinkLabel,
   type BotSchedulePreset,
 } from "./index.ts";
 
@@ -223,34 +226,115 @@ describe("humanizeBotSchedule", () => {
     expect(humanizeBotSchedule("0 9 * * *")).not.toContain("*");
   });
 
-  it("humanizes hourly intervals, event triggers, and RRULE inputs", () => {
+  it("humanizes hourly intervals, minute steps, event triggers, and RRULE inputs", () => {
     expect(humanizeBotSchedule("0 * * * *")).toBe("Every hour");
     expect(humanizeBotSchedule("0 */2 * * *")).toBe("Every 2 hours");
+    expect(humanizeBotSchedule("*/15 * * * *")).toBe("Every 15 minutes");
+    expect(humanizeBotSchedule("*/1 * * * *")).toBe("Every minute");
+    expect(humanizeBotSchedule("*/59 * * * *")).toBe("Every 59 minutes");
+    expect(parseScheduleToPreset("*/15 * * * *")).toEqual({
+      kind: "custom",
+      expression: "*/15 * * * *",
+    });
     expect(humanizeBotSchedule("event:pr")).toBe("When PR changes");
     expect(humanizeBotSchedule("event:PR changes")).toBe("When PR changes");
     expect(humanizeBotSchedule("event:github")).toBe("When a GitHub event arrives");
     expect(humanizeBotSchedule("event:release published")).toBe("When release published");
-    expect(humanizeBotSchedule("event:")).toBe("Custom schedule");
     expect(humanizeBotSchedule("FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=18;BYMINUTE=0")).toBe(
       "Mon, Wed, Fri at 6:00 PM",
     );
   });
 
-  it("appends a time zone label and formats one-off runs", () => {
+  it("appends a friendly time zone label once and formats one-off runs", () => {
     expect(humanizeBotSchedule("0 9 * * *", "UTC")).toBe("Every day at 9:00 AM UTC");
-    expect(humanizeBotSchedule("0 9 * * *", "Not/AZone")).toBe("Every day at 9:00 AM");
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles")).toBe("Every day at 9:00 AM PT");
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles")).not.toContain("America/");
+    expect(humanizeBotSchedule("0 9 * * *", "Not/AZone")).toBe("Every day at 9:00 AM AZone");
+    expect(humanizeBotSchedule("0 9 * * *", "Not/AZone")).not.toContain("Not/");
     expect(humanizeBotSchedule(`once:${ONCE_ISO}`)).toBe("Once on Jan 1, 2027 at 9:00 AM UTC");
     expect(humanizeBotSchedule(`once:${ONCE_ISO}`, "America/Los_Angeles")).toBe(
       "Once on Jan 1, 2027 at 1:00 AM PST",
     );
   });
 
+  it("omits the zone when the caller already shows one", () => {
+    const options = { includeTimeZone: false } as const;
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles", options)).toBe(
+      "Every day at 9:00 AM",
+    );
+    expect(humanizeBotSchedule("0 9 * * 1-5", "America/Los_Angeles", options)).toBe(
+      "Weekdays at 9:00 AM",
+    );
+    expect(humanizeBotSchedule(`once:${ONCE_ISO}`, "America/Los_Angeles", options)).toBe(
+      "Once on Jan 1, 2027 at 1:00 AM",
+    );
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles", false)).toBe(
+      "Every day at 9:00 AM",
+    );
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles", true)).toBe(
+      "Every day at 9:00 AM PT",
+    );
+    expect(humanizeBotSchedule("0 9 * * *", "America/Los_Angeles", {})).toBe(
+      "Every day at 9:00 AM PT",
+    );
+  });
+
   it("keeps custom and empty schedules readable without dumping raw cron", () => {
-    expect(humanizeBotSchedule("0 9 1 * *")).toBe("Custom schedule");
-    expect(humanizeBotSchedule("not a schedule")).toBe("Custom schedule");
+    expect(humanizeBotSchedule("0 9 1 * *")).toBe("Custom (0 9 1 * *)");
+    expect(humanizeBotSchedule("not a schedule")).toBe("Custom (not a schedule)");
+    expect(humanizeBotSchedule("event:")).toBe("Custom (event:)");
+    expect(humanizeBotSchedule("*/60 * * * *")).toBe("Custom (*/60 * * * *)");
     expect(humanizeBotSchedule("")).toBe("Not scheduled");
     expect(humanizeBotSchedule(null)).toBe("Not scheduled");
     expect(humanizeBotSchedule(undefined)).toBe("Not scheduled");
+  });
+});
+
+describe("friendlyTimeZoneLabel", () => {
+  it("names a known zone instead of repeating its IANA path", () => {
+    expect(friendlyTimeZoneLabel("America/Los_Angeles")).toBe("PT");
+    expect(friendlyTimeZoneLabel("America/Argentina/Buenos_Aires")).toBe("Buenos Aires Time");
+    expect(friendlyTimeZoneLabel("UTC")).toBe("UTC");
+  });
+
+  it("falls back to the last path segment for zones the runtime does not know", () => {
+    expect(friendlyTimeZoneLabel("Not/AZone")).toBe("AZone");
+    expect(friendlyTimeZoneLabel("Mars/Olympus_Mons")).toBe("Olympus Mons");
+    expect(friendlyTimeZoneLabel("  ")).toBe("");
+  });
+});
+
+describe("safeSuggestionLink", () => {
+  it("keeps plain http(s) links and normalizes them", () => {
+    expect(safeSuggestionLink("https://example.com/pr/1")).toBe("https://example.com/pr/1");
+    expect(safeSuggestionLink("  http://example.com  ")).toBe("http://example.com/");
+    expect(safeSuggestionLink("HTTPS://Example.com/x")).toBe("https://example.com/x");
+  });
+
+  it("drops credentialed, non-web, and malformed links", () => {
+    expect(safeSuggestionLink("https://user@example.com/x")).toBeNull();
+    expect(safeSuggestionLink("https://user:pass@example.com/x")).toBeNull();
+    expect(safeSuggestionLink("javascript:alert(1)")).toBeNull();
+    expect(safeSuggestionLink("file:///etc/passwd")).toBeNull();
+    expect(safeSuggestionLink("data:text/html,<script>")).toBeNull();
+    expect(safeSuggestionLink("not a url")).toBeNull();
+    expect(safeSuggestionLink("")).toBeNull();
+    expect(safeSuggestionLink("   ")).toBeNull();
+    expect(safeSuggestionLink(null)).toBeNull();
+    expect(safeSuggestionLink(undefined)).toBeNull();
+  });
+});
+
+describe("suggestionLinkLabel", () => {
+  it("names the destination host without a www prefix", () => {
+    expect(suggestionLinkLabel("https://www.example.com/pr/1")).toBe("Open example.com");
+    expect(suggestionLinkLabel("https://github.com/o/r/pull/1")).toBe("Open github.com");
+    expect(suggestionLinkLabel("http://localhost:4000/x")).toBe("Open localhost");
+  });
+
+  it("falls back to a generic label when the URL cannot be parsed", () => {
+    expect(suggestionLinkLabel("not a url")).toBe("Open link");
+    expect(suggestionLinkLabel("")).toBe("Open link");
   });
 });
 

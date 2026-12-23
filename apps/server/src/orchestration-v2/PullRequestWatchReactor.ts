@@ -329,6 +329,10 @@ function planRead(
       now - last.at >= QUIET_REREAD_MS;
     return { detail: read || checksDue, activity: read };
   }
+  // A second approval flips the verdict with no new remark, and only a detail read turns that
+  // into a wake, so a changed verdict reads now rather than after the reread interval.
+  const decided =
+    group.targets.find(({ link }) => link.snapshot !== null)?.link.snapshot?.reviewDecision ?? null;
   const activity =
     last.remarks !== fingerprint.remarks ||
     !last.remarksComplete ||
@@ -338,6 +342,7 @@ function planRead(
       activity ||
       checksDue ||
       last.status !== fingerprint.status ||
+      decided !== last.reviewDecision ||
       (last.inFlight && fingerprint.coversDetail !== true),
     activity,
   };

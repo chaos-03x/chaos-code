@@ -90,7 +90,8 @@ const LOOK_AROUND_DEFAULT_INTERVAL_MS = 4 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const PROACTIVE_LOOK_AROUND_TICK_CAP = 8;
-const PROACTIVE_TIDY_UP_TICK_CAP = 2;
+// One tidy-up per background tick: a model turn can take a while, and due bots stay due for the next tick.
+const PROACTIVE_TIDY_UP_TICK_CAP = 1;
 const PROACTIVE_LOOK_AROUND_SUGGESTION_CAP = 5;
 const EVENT_ONLY_DTSTART = DateTime.toEpochMillis(DateTime.makeUnsafe("9999-01-01T00:00:00.000Z"));
 
@@ -137,6 +138,7 @@ export class BotAutomationDispatchError extends Schema.TaggedError<BotAutomation
 export type BotAutomationServiceError =
   | BotAutomationOwnershipError
   | BotAutomationConnectorMissingError
+  | BotAutomationDispatchError
   | BotRepository.BotRepositoryError
   | SqlError.SqlError
   | BotPersistence.BotDatabaseError
@@ -438,6 +440,8 @@ export interface SaveAutomationInput {
   readonly botId: string;
   readonly chatId?: string | null | undefined;
   readonly kind?: string | undefined;
+  /** Explicit trigger shape; inferred from `event:<source>` / `once:<iso>` when omitted. */
+  readonly triggerKind?: "schedule" | "event" | "once" | undefined;
   readonly name: string;
   readonly description?: string | null | undefined;
   readonly schedule?: string | null | undefined;
@@ -446,6 +450,8 @@ export interface SaveAutomationInput {
   readonly status?: BotRepository.AutomationStatus | undefined;
   readonly eventSource?: string | null | undefined;
   readonly eventName?: string | null | undefined;
+  /** ISO instant a one-shot automation runs at. */
+  readonly onceAt?: string | null | undefined;
   readonly config?: BotAutomationConfig | undefined;
   readonly expectedEpoch?: number | undefined;
 }
@@ -581,6 +587,8 @@ export interface BotProactiveSettingsRecord {
   readonly botId: string;
   readonly lookAround: BotLookAroundSetting | null;
   readonly tidyUp: BotTidyUpSetting | null;
+  /** Memory revision the newest changed tidy-up wrote, cleared by an undo or an unchanged run. */
+  readonly lastTidyRevisionId?: number | null | undefined;
   readonly updatedAt: string;
 }
 
@@ -644,6 +652,17 @@ export interface TidyUpResult {
   readonly appliedCount?: number | undefined;
   readonly skippedReasons?: ReadonlyArray<string> | undefined;
   readonly demotedPaths?: ReadonlyArray<string> | undefined;
+  /** Every non-MEMORY.md file the tidy-up wrote, with the revisions needed to revert them. */
+  readonly touchedFiles?: TidyUpTouchedFile[] | undefined;
+}
+
+/** A demoted topic file or `memory/archive.md` a tidy-up wrote, with the revisions undo needs. */
+export interface TidyUpTouchedFile {
+  readonly path: string;
+  /** Memory revision the tidy-up wrote for this file. */
+  readonly revision: number;
+  /** Revision the file had before the tidy-up, 0 when the tidy-up created it. */
+  readonly previousRevision: number;
 }
 
 export interface TidyUpUndoOptions {
@@ -1034,6 +1053,69 @@ const connectorPlatformFor = (source: string): string =>
   (source.split(".")[0] ?? source).trim().toLowerCase();
 
 const newId = (prefix: string): string => `${prefix}-${NodeCrypto.randomUUID()}`;
+
+const SUGGESTION_STOPWORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "into",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "over",
+  "the",
+  "this",
+  "that",
+  "to",
+  "with",
+  "about",
+  "after",
+  "before",
+  "you",
+  "your",
+]);
+
+/** Alphanumeric words a title introduces, with `pull request` folded into `pr`. */
+const suggestionTokens = (title: string): ReadonlySet<string> => {
+  const normalized = title
+    .toLowerCase()
+    .replace(/\bpull\s+requests?\b/g, " pr ")
+    .replace(/\bprs\b/g, " pr ");
+  const tokens = new Set<string>();
+  for (const raw of normalized.split(/[^a-z0-9]+/)) {
+    if (raw.length < 2 || SUGGESTION_STOPWORDS.has(raw)) continue;
+    tokens.add(raw);
+  }
+  return tokens;
+};
+
+/** Two reworded titles name the same work when most of the shorter title's words overlap. */
+const suggestionTokensMatch = (left: ReadonlySet<string>, right: ReadonlySet<string>): boolean => {
+  if (left.size < 2 || right.size < 2) return false;
+  const shared = [...left].filter((token) => right.has(token)).length;
+  if (shared < 2) return false;
+  const numbers = (set: ReadonlySet<string>): string =>
+    [...set]
+      .filter((token) => /^\d+$/.test(token))
+      .sort()
+      .join(",");
+  // A title naming a different number names different work, never a repeat.
+  if (numbers(left) !== numbers(right)) return false;
+  const union = new Set([...left, ...right]).size;
+  const jaccard = shared / union;
+  const containment = shared / Math.min(left.size, right.size);
+  return jaccard >= 0.6 || containment >= 0.6;
+};
 
 const getRunRow = (sql: SqlClient.SqlClient, runId: string) =>
   sql<RunRow>`SELECT * FROM bot_automation_runs WHERE run_id = ${runId} LIMIT 1`;
@@ -1568,6 +1650,16 @@ export function tidyMemoryContent(content: string): string {
   return compacted.length === 0 ? "" : `${compacted.join("\n")}\n`;
 }
 
+const ISO_ONCE_AT_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+const parseOnceAtMillis = (value: string): number | null => {
+  const trimmed = value.trim();
+  if (!ISO_ONCE_AT_PATTERN.test(trimmed)) return null;
+  const millis = Date.parse(trimmed);
+  return Number.isFinite(millis) ? millis : null;
+};
+
 const normalizeProactiveSchedule = (
   field: string,
   schedule: string | undefined,
@@ -1914,6 +2006,28 @@ const rowToProactiveSettings = (row: ProactiveSettingsRow): BotProactiveSettings
   lookAround: parseLookAroundSetting(row.look_around_json),
   tidyUp: parseTidyUpSetting(row.tidy_up_json),
   updatedAt: row.updated_at,
+});
+
+/** The revision a client can offer one-step undo for: the newest changed tidy-up's result. */
+const readLastTidyRevisionId = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const rows = yield* sql<RunRow>`
+    SELECT * FROM bot_automation_runs
+    WHERE bot_id = ${botId} AND trigger = 'tidy-up'
+    ORDER BY rowid DESC
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (row === undefined) return null;
+  const context = parseJsonObject(row.context_json);
+  // The newest undo run clears it, and an unchanged run never offers an undo.
+  if (context.kind !== "tidy-up") return null;
+  if (context.unchanged === true || context.changed === false) return null;
+  const revision =
+    typeof context.revision === "number" ? context.revision : Number(context.revision);
+  return Number.isInteger(revision) && revision > 0 ? revision : null;
 });
 
 const getProactiveSettingsSql = Effect.fnUntraced(function* (
@@ -2930,27 +3044,34 @@ export const layerWithOptions = (
         return yield* new BotRepository.BotNotFoundError({ entity: "automation", id: runId });
       });
 
-      const readTopicFiles = (botId: string) =>
+      /** Every `memory/<topic>.md` file with its content and revision, read in one query. */
+      const readMemoryFiles = (botId: string) =>
         withSql(
           Effect.flatMap(
             SqlClient.SqlClient,
             (sql) =>
-              sql<{ readonly path: string; readonly content: string }>`
-              SELECT path, content FROM bot_home_files
+              sql<{
+                readonly path: string;
+                readonly content: string;
+                readonly revision: number;
+              }>`
+              SELECT path, content, revision FROM bot_home_files
               WHERE bot_id = ${botId} AND path LIKE 'memory/%'
               ORDER BY path ASC
             `,
           ),
         ).pipe(
           Effect.map((rows) => {
-            const files: Record<string, string> = {};
+            const contents: Record<string, string> = {};
+            const revisions: Record<string, number> = {};
             for (const row of rows) {
               const name = row.path.slice("memory/".length).replace(/\.md$/, "");
               if (name.length > 0 && !name.includes("/")) {
-                files[name] = row.content;
+                contents[name] = row.content;
+                revisions[name] = Number(row.revision);
               }
             }
-            return files;
+            return { contents, revisions };
           }),
         );
 
@@ -3003,7 +3124,7 @@ export const layerWithOptions = (
         }
         const memory = before.content ?? "";
         const today = nowIso.slice(0, 10);
-        const topicFiles = yield* readTopicFiles(botId);
+        const beforeMemoryFiles = yield* readMemoryFiles(botId);
         const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
         let ops: readonly unknown[] | null;
         if (input.ops !== undefined) {
@@ -3013,68 +3134,157 @@ export const layerWithOptions = (
         } else if (options.runTidyUpModelTurn !== undefined) {
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
-            files: Object.entries(topicFiles).map(([name, text]) => ({ name, text })),
+            files: Object.entries(beforeMemoryFiles.contents).map(([name, text]) => ({
+              name,
+              text,
+            })),
             chats: [],
           });
-          const attempt = yield* options.runTidyUpModelTurn({ botId, prompt }).pipe(Effect.exit);
-          const reply = Exit.isSuccess(attempt) ? attempt.value : "";
+          // A failed model turn is a failed tidy-up, never an unchanged memory.
+          const reply = yield* options.runTidyUpModelTurn({ botId, prompt });
           ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(reply);
+          if (ops === null) {
+            return yield* new BotAutomationDispatchError({
+              reason: "The tidy-up reply did not contain a valid JSON ops array.",
+            });
+          }
         } else {
           return yield* new BotRepository.BotValidationError({
             field: "content",
             reason: "a tidy-up needs content, ops, opsReplyJson, or a model runner",
           });
         }
+
+        // The owner may edit memory while the model runs. Re-read everything the reply acts on
+        // and refuse to write when MEMORY.md moved on; the atomic write checks the rest.
+        const freshMemory = yield* repository.readHomeFile(botId, "MEMORY.md");
+        const freshMemoryFiles = yield* readMemoryFiles(botId);
+        const freshArchive = yield* repository.readHomeFile(botId, "memory/archive.md");
+        const expectedVersion = input.baseVersion ?? before.revision;
+        if (freshMemory.revision !== expectedVersion) {
+          return yield* new BotRepository.BotMemoryVersionConflictError({
+            botId,
+            path: "MEMORY.md",
+            expectedVersion,
+            currentVersion: freshMemory.revision,
+          });
+        }
+        const driftedArchive =
+          freshArchive.revision !== (beforeMemoryFiles.revisions["archive"] ?? 0);
+        const driftedTopic = driftedArchive
+          ? "archive"
+          : ([
+              ...new Set([
+                ...Object.keys(beforeMemoryFiles.revisions),
+                ...Object.keys(freshMemoryFiles.revisions),
+              ]),
+            ].find(
+              (name) =>
+                name !== "archive" &&
+                (beforeMemoryFiles.revisions[name] ?? 0) !==
+                  (freshMemoryFiles.revisions[name] ?? 0),
+            ) ?? null);
+        if (driftedTopic !== null) {
+          return yield* new BotRepository.BotMemoryVersionConflictError({
+            botId,
+            path: `memory/${driftedTopic}.md`,
+            expectedVersion:
+              driftedTopic === "archive"
+                ? (beforeMemoryFiles.revisions["archive"] ?? 0)
+                : (beforeMemoryFiles.revisions[driftedTopic] ?? 0),
+            currentVersion:
+              driftedTopic === "archive"
+                ? freshArchive.revision
+                : (freshMemoryFiles.revisions[driftedTopic] ?? 0),
+          });
+        }
+
         const applied =
           ops === null
             ? null
-            : BotMemoryTidyUpOps.applyTidyUpOps({ memory, ops, topicFiles, today });
+            : BotMemoryTidyUpOps.applyTidyUpOps({
+                memory: freshMemory.content ?? "",
+                ops,
+                topicFiles: freshMemoryFiles.contents,
+                archiveContent: freshArchive.content ?? undefined,
+                today,
+              });
         const skippedReasons =
           applied === null ? ["the tidy-up reply had no ops array"] : applied.skippedReasons;
-        // Topic files first, so a line MEMORY.md loses is always kept somewhere.
+        const clientRequestId = input.clientRequestId;
+        // Topic files and the archive first, then MEMORY.md, all in one transaction: a line
+        // MEMORY.md loses is always kept somewhere, and a conflict writes nothing at all.
+        const writes: Array<{
+          readonly path: string;
+          readonly content: string;
+          readonly baseVersion: number;
+          readonly clientRequestId?: string | undefined;
+        }> = [];
         const demotedPaths: string[] = [];
         for (const [topic, content] of Object.entries(applied?.demotedFiles ?? {})) {
           const filePath = `memory/${topic}.md`;
-          const existing = yield* repository.readHomeFile(botId, filePath);
-          const writtenDemoted = yield* repository.writeHomeFile({
-            botId,
+          demotedPaths.push(filePath);
+          writes.push({
             path: filePath,
             content,
-            baseVersion: existing.revision,
-            ...(input.clientRequestId === undefined
+            baseVersion: freshMemoryFiles.revisions[topic] ?? 0,
+            ...(clientRequestId === undefined
               ? {}
-              : { clientRequestId: `${input.clientRequestId}:${filePath}` }),
+              : { clientRequestId: `${clientRequestId}:${filePath}` }),
           });
-          yield* syncHomeFile(botId, filePath, writtenDemoted.content);
-          demotedPaths.push(filePath);
         }
-        const nextMemory = applied === null ? memory : applied.nextMemory;
+        if (applied !== null && applied.archiveContent !== null) {
+          writes.push({
+            path: "memory/archive.md",
+            content: applied.archiveContent,
+            baseVersion: freshArchive.revision,
+            ...(clientRequestId === undefined
+              ? {}
+              : { clientRequestId: `${clientRequestId}:memory/archive.md` }),
+          });
+        }
+        const nextMemory = applied === null ? (freshMemory.content ?? "") : applied.nextMemory;
         const changed = applied !== null && applied.changed;
-        let revision = before.revision;
-        let replayed = false;
         if (changed) {
-          const written = yield* repository.writeHomeFile({
-            botId,
+          writes.push({
             path: "MEMORY.md",
             content: nextMemory,
-            baseVersion: input.baseVersion ?? before.revision,
-            ...(input.clientRequestId === undefined
-              ? {}
-              : { clientRequestId: input.clientRequestId }),
+            baseVersion: freshMemory.revision,
+            ...(clientRequestId === undefined ? {} : { clientRequestId }),
           });
-          yield* syncHomeFile(botId, "MEMORY.md", written.content);
-          revision = written.revision;
-          replayed = written.replayed;
         }
-        const diff = changed ? memoryDiff(before.content, nextMemory) : "";
+        let revision = freshMemory.revision;
+        let replayed = false;
+        const touchedFiles: TidyUpTouchedFile[] = [];
+        if (writes.length > 0) {
+          const written = yield* repository.writeHomeFilesAtomic({ botId, writes });
+          for (const result of written) {
+            yield* syncHomeFile(botId, result.path, result.content);
+            if (result.path === "MEMORY.md") {
+              revision = result.revision;
+              replayed = result.replayed;
+            } else {
+              const baseVersion =
+                writes.find((write) => write.path === result.path)?.baseVersion ?? 0;
+              touchedFiles.push({
+                path: result.path,
+                revision: result.revision,
+                previousRevision: baseVersion,
+              });
+            }
+          }
+        }
+        const diff = changed ? memoryDiff(freshMemory.content, nextMemory) : "";
         const appliedCount = applied?.appliedCount ?? 0;
-        const unchanged = !changed && demotedPaths.length === 0;
+        const unchanged = writes.length === 0;
         const run = yield* recordTidyUpRun({
           botId,
           epoch: bot.activeEpoch,
-          dedupeKey: `tidy-up:${path}:${revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`,
+          dedupeKey: `tidy-up:${path}:${revision}:${clientRequestId ?? NodeCrypto.randomUUID()}`,
           resultNote: unchanged
-            ? "Tidy-up found MEMORY.md unchanged."
+            ? ops === null
+              ? "Tidy-up reply had no usable ops array."
+              : "Tidy-up found MEMORY.md unchanged."
             : "Tidy-up applied memory ops.",
           slotIso: nowIso,
           nowIso,
@@ -3082,13 +3292,14 @@ export const layerWithOptions = (
             kind: "tidy-up",
             path,
             revision,
-            previousRevision: before.revision,
-            previousContent: before.content,
+            previousRevision: freshMemory.revision,
+            previousContent: freshMemory.content,
             content: nextMemory,
             diff,
             appliedCount,
             skippedReasons,
             demotedPaths,
+            touchedFiles,
             unchanged,
           },
         });
@@ -3097,13 +3308,14 @@ export const layerWithOptions = (
           path,
           revision,
           content: nextMemory,
-          previousContent: before.content,
+          previousContent: freshMemory.content,
           diff,
           replayed,
           unchanged,
           appliedCount,
           skippedReasons,
           demotedPaths,
+          touchedFiles,
         } satisfies TidyUpResult;
       });
 
@@ -3271,9 +3483,21 @@ export const layerWithOptions = (
         candidateTitle: string,
         key: string,
         titleKey: string,
-      ): boolean =>
-        candidateKey === key ||
-        (titleKey !== "" && BotLookAroundPrompt.suggestionTitleKey(candidateTitle) === titleKey);
+      ): boolean => {
+        if (candidateKey === key) return true;
+        if (
+          titleKey !== "" &&
+          BotLookAroundPrompt.suggestionTitleKey(candidateTitle) === titleKey
+        ) {
+          return true;
+        }
+        // Link-less suggestions are the same work even when the model rewords the title.
+        return (
+          candidateKey.startsWith("title:") &&
+          key.startsWith("title:") &&
+          suggestionTokensMatch(suggestionTokens(candidateTitle), suggestionTokens(titleKey))
+        );
+      };
 
       const readSuggestionRowsFor = (botId: string) =>
         withSql(
@@ -4693,15 +4917,65 @@ export const layerWithOptions = (
 
       const saveAutomation: BotAutomationService["Service"]["saveAutomation"] = Effect.fnUntraced(
         function* (input: SaveAutomationInput) {
+          const timeZone = input.timeZone.trim();
+          const rawSchedule = input.schedule?.trim() ?? "";
+          const lowerSchedule = rawSchedule.toLowerCase();
+          const explicitKind = input.kind?.trim().toLowerCase() ?? "";
+          const wantsEvent =
+            input.triggerKind === "event" ||
+            lowerSchedule.startsWith("event:") ||
+            ((input.eventSource?.trim() ?? "").length > 0 && rawSchedule.length === 0);
+          const wantsOnce =
+            !wantsEvent &&
+            (input.triggerKind === "once" ||
+              explicitKind === "once" ||
+              lowerSchedule.startsWith("once:") ||
+              (input.onceAt?.trim() ?? "").length > 0);
+          const eventSource = wantsOnce
+            ? null
+            : ((input.eventSource?.trim() || null) ??
+              (lowerSchedule.startsWith("event:")
+                ? rawSchedule.slice("event:".length).trim() || null
+                : null));
+          if (wantsEvent && (eventSource === null || eventSource.length === 0)) {
+            return yield* new BotRepository.BotValidationError({
+              field: "eventSource",
+              reason: "an event automation needs an event source",
+            });
+          }
+          let onceAt: string | null = null;
+          let onceMillis: number | null = null;
+          if (wantsOnce) {
+            const fromSchedule = lowerSchedule.startsWith("once:")
+              ? rawSchedule.slice("once:".length).trim()
+              : "";
+            const rawOnce =
+              (input.onceAt?.trim() ?? "") ||
+              fromSchedule ||
+              (rawSchedule.startsWith("once:") ? "" : rawSchedule);
+            const millis = parseOnceAtMillis(rawOnce);
+            if (millis === null) {
+              return yield* new BotRepository.BotValidationError({
+                field: "onceAt",
+                reason: "must be an ISO date and time with a UTC or offset suffix",
+              });
+            }
+            onceMillis = millis;
+            onceAt = isoFromMillis(millis);
+          }
+          const triggerKind: "schedule" | "event" | "once" = wantsEvent
+            ? "event"
+            : wantsOnce
+              ? "once"
+              : "schedule";
           const ruleError = automationRuleError({
             name: input.name,
-            schedule: input.schedule,
+            schedule: triggerKind === "schedule" ? input.schedule : null,
             timeZone: input.timeZone,
           });
           if (ruleError !== null) {
             return yield* ruleError;
           }
-          const timeZone = input.timeZone.trim();
           const sanitizedConfig = sanitizeAutomationConfig(input.config ?? {});
           if (
             typeof sanitizedConfig.executionChatId === "string" &&
@@ -4743,12 +5017,20 @@ export const layerWithOptions = (
           }
           const rawExistingConfig = existing === null ? {} : existing.config;
           const config = preserveSchedulerWatermarks({ ...sanitizedConfig }, rawExistingConfig);
+          if (triggerKind === "once" && onceMillis !== null) {
+            const existingOnce =
+              typeof config.once === "object" && config.once !== null && !Array.isArray(config.once)
+                ? (config.once as Record<string, unknown>)
+                : {};
+            // `config.once.by` is the epoch instant the scheduler fires; `next_run_at` mirrors it.
+            config.once = { ...existingOnce, by: onceMillis };
+          } else if (triggerKind === "event") {
+            delete config.once;
+          }
           const nextStatus: BotRepository.AutomationStatus = input.status ?? "active";
           const nextEnabled = input.enabled ?? nextStatus === "active";
           const wasActive = existing !== null && existing.enabled && existing.status === "active";
           const nextIsActive = nextEnabled && nextStatus === "active";
-          const eventSource =
-            input.eventSource === undefined ? null : input.eventSource?.trim() || null;
           const platform = automationConnectorPlatform({ eventSource, config });
           if (nextIsActive && platform !== undefined) {
             const paired = yield* withSql(
@@ -4788,14 +5070,20 @@ export const layerWithOptions = (
             ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
             botId: input.botId,
             ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
-            ...(input.kind === undefined ? {} : { kind: input.kind }),
+            kind:
+              triggerKind === "event"
+                ? "event"
+                : triggerKind === "once"
+                  ? "once"
+                  : (input.kind ?? "schedule"),
             name: input.name,
             ...(input.description === undefined ? {} : { description: input.description }),
-            ...(input.schedule === undefined ? {} : { schedule: input.schedule }),
+            schedule: triggerKind === "schedule" ? (input.schedule ?? null) : null,
             timeZone,
             ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
             ...(input.status === undefined ? {} : { status: input.status }),
-            ...(input.eventSource === undefined ? {} : { eventSource: input.eventSource }),
+            eventSource: triggerKind === "once" ? null : eventSource,
+            ...(triggerKind === "once" && onceAt !== null ? { nextRunAt: onceAt } : {}),
             ...(input.eventName === undefined ? {} : { eventName: input.eventName }),
             config,
           });
@@ -4894,6 +5182,7 @@ export const layerWithOptions = (
                 botId,
                 lookAround: parseLookAroundSetting(lookAroundJson),
                 tidyUp: parseTidyUpSetting(tidyUpJson),
+                lastTidyRevisionId: yield* readLastTidyRevisionId(sql, botId),
                 updatedAt: nowIso,
               } satisfies BotProactiveSettingsRecord;
             }),
@@ -4904,7 +5193,16 @@ export const layerWithOptions = (
         Effect.fnUntraced(function* (botId: string) {
           yield* repository.getBot(botId);
           return yield* withSql(
-            Effect.flatMap(SqlClient.SqlClient, (sql) => getProactiveSettingsSql(sql, botId)),
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const settings = yield* getProactiveSettingsSql(sql, botId);
+                if (settings === null) return null;
+                return {
+                  ...settings,
+                  lastTidyRevisionId: yield* readLastTidyRevisionId(sql, botId),
+                };
+              }),
+            ),
           );
         });
 
@@ -6261,6 +6559,57 @@ export const layerWithOptions = (
 
       const runTidyUp: BotAutomationService["Service"]["runTidyUp"] = performTidyUp;
 
+      /** The non-MEMORY.md files a matching tidy-up wrote, so an undo reverts them too. */
+      const findTidyUpTouchedFiles = Effect.fnUntraced(function* (botId: string, revision: number) {
+        const runs = yield* withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly context_json: string }>`
+              SELECT context_json FROM bot_automation_runs
+              WHERE bot_id = ${botId} AND trigger = 'tidy-up'
+              ORDER BY rowid DESC
+              LIMIT 50
+            `,
+          ),
+        );
+        const contexts = runs.map((row) => parseJsonObject(row.context_json));
+        // The tidy-up that came after the restored revision is the one being undone.
+        const match =
+          contexts.find(
+            (context) => context.kind === "tidy-up" && context.previousRevision === revision,
+          ) ??
+          contexts.find((context) => context.kind === "tidy-up" && context.revision === revision);
+        const raw = match?.touchedFiles;
+        if (!Array.isArray(raw)) return [] as ReadonlyArray<TidyUpTouchedFile>;
+        const entries: TidyUpTouchedFile[] = [];
+        for (const value of raw) {
+          if (typeof value !== "object" || value === null) continue;
+          const record = value as {
+            readonly path?: unknown;
+            readonly revision?: unknown;
+            readonly previousRevision?: unknown;
+          };
+          if (
+            typeof record.path !== "string" ||
+            record.path.length === 0 ||
+            record.path === "MEMORY.md" ||
+            typeof record.revision !== "number" ||
+            !Number.isInteger(record.revision) ||
+            record.revision < 1
+          ) {
+            continue;
+          }
+          entries.push({
+            path: record.path,
+            revision: record.revision,
+            previousRevision:
+              typeof record.previousRevision === "number" ? record.previousRevision : 0,
+          });
+        }
+        return entries;
+      });
+
       const undoTidyUp: BotAutomationService["Service"]["undoTidyUp"] = Effect.fnUntraced(
         function* (botId: string, revision: number, undoOptions?: TidyUpUndoOptions) {
           yield* assertExpectedEpoch(botId, undoOptions?.expectedEpoch);
@@ -6271,6 +6620,48 @@ export const layerWithOptions = (
             return yield* new BotRepository.BotMemoryRevisionNotFoundError({ botId, revision });
           }
           const beforeFile = yield* repository.readHomeFile(botId, target.path);
+          const touchedFiles = yield* findTidyUpTouchedFiles(botId, revision);
+          const revertedFiles: Array<{
+            readonly path: string;
+            readonly revision: number;
+            readonly revertedRevision: number;
+          }> = [];
+          const fileUndoRequestId = (path: string): { readonly clientRequestId?: string } =>
+            undoOptions?.clientRequestId === undefined
+              ? {}
+              : { clientRequestId: `${undoOptions.clientRequestId}:${path}` };
+          for (const entry of touchedFiles) {
+            if (entry.previousRevision > 0) {
+              const reverted = yield* repository.undoMemoryRevision({
+                botId,
+                revision: entry.previousRevision,
+                ...fileUndoRequestId(entry.path),
+              });
+              yield* syncHomeFile(botId, reverted.path, reverted.content);
+              revertedFiles.push({
+                path: reverted.path,
+                revision: reverted.revision,
+                revertedRevision: entry.previousRevision,
+              });
+              continue;
+            }
+            // The tidy-up created this file: its pre-tidy state is no content at all.
+            const current = yield* repository.readHomeFile(botId, entry.path);
+            if ((current.content ?? "") === "") continue;
+            const cleared = yield* repository.writeHomeFile({
+              botId,
+              path: entry.path,
+              content: "",
+              baseVersion: current.revision,
+              ...fileUndoRequestId(entry.path),
+            });
+            yield* syncHomeFile(botId, cleared.path, cleared.content);
+            revertedFiles.push({
+              path: cleared.path,
+              revision: cleared.revision,
+              revertedRevision: 0,
+            });
+          }
           const undo = yield* repository.undoMemoryRevision({
             botId,
             revision,
@@ -6301,7 +6692,9 @@ export const layerWithOptions = (
                   kind: "tidy-up-undo",
                   path: undo.path,
                   revision: undo.revision,
+                  revertedRevision: revision,
                   revertedFromRevision: revision,
+                  revertedFiles,
                   previousContent: previous,
                   content: undo.content,
                   diff,

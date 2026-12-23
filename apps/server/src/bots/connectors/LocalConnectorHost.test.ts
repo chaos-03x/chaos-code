@@ -1,9 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the connector transports are proven against real node:http servers on loopback
 import * as NodeHttp from "node:http";
+import * as NodeCrypto from "node:crypto";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -57,6 +59,20 @@ const withTempDir = <A, E>(
       Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
   }).pipe(Effect.provide(NodeServices.layer));
+
+/** Feishu signs the exact callback bytes, so tests build the body once and reuse that string. */
+const jsonBody = (value: unknown): string => JSON.stringify(value);
+
+/** Feishu v2 signature: sha256(timestamp + nonce + signingSecret + rawBody), lowercase hex. */
+const larkSignature = (
+  timestamp: string,
+  nonce: string,
+  signingSecret: string,
+  rawBody: string,
+): string =>
+  NodeCrypto.createHash("sha256")
+    .update(`${timestamp}${nonce}${signingSecret}${rawBody}`, "utf8")
+    .digest("hex");
 
 const hostLayer = (stateDir: string, options: LocalConnectorHostOptions) =>
   layerWithOptions(options).pipe(
@@ -158,6 +174,21 @@ const inboundDispatchStatus = (platform: "telegram" | "lark", accountId: string,
       ),
     );
     return rows[0]?.dispatch_status ?? null;
+  });
+
+const clearConnectorAccountConfig = (accountId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          UPDATE connector_accounts
+          SET config_json = '{}'
+          WHERE account_id = ${accountId}
+        `,
+      ),
+    );
   });
 
 const makeTelegramMock = () => {
@@ -458,6 +489,7 @@ describe("local connector host service", () => {
                 externalAccountId: "cli_app_001",
                 ownerExternalId: "ou_owner",
                 botOpenId: "ou_bot",
+                config: { verificationToken: "verify-token-group" },
               });
               const groupResult = yield* service.handleLarkEvent("lark-account-1", firstEnvelope);
               const imageResult = yield* service.handleLarkEvent(
@@ -606,6 +638,7 @@ describe("local connector host service", () => {
               externalAccountId: "cli_app_timeout",
               ownerExternalId: "ou_owner",
               botOpenId: "ou_bot",
+              config: { verificationToken: "verify-token-timeout" },
             });
             const accepted = yield* service.handleLarkEvent("lark-timeout-account", envelope);
             requireAccepted(accepted);
@@ -675,6 +708,7 @@ describe("local connector host service", () => {
               externalAccountId: "cli_app_revoke",
               ownerExternalId: "ou_owner",
               botOpenId: "ou_bot",
+              config: { verificationToken: "verify-token-revoke" },
             });
             const revokedLark = yield* service.revokeAccount("lark-revoke-account");
             const larkResult = yield* service.handleLarkEvent(
@@ -1069,6 +1103,7 @@ describe("local connector host service", () => {
                 externalAccountId: "cli_gate_app",
                 ownerExternalId: "ou_owner",
                 botOpenId: "ou_bot",
+                config: { verificationToken: "verify-token-gate" },
               });
               const accepted = requireAccepted(
                 yield* service.handleLarkEvent("lark-gate-account", envelope),
@@ -1087,7 +1122,10 @@ describe("local connector host service", () => {
               const webhook = yield* Effect.exit(
                 service.ingestLarkWebhook({
                   accountId: "lark-gate-account",
-                  payload: larkGroupEnvelope("lark-gate-event-2", "om_gate_2"),
+                  payload: larkEnvelopeWithToken(
+                    larkGroupEnvelope("lark-gate-event-2", "om_gate_2"),
+                    "verify-token-gate",
+                  ),
                 }),
               );
               const handled = yield* Effect.exit(
@@ -1108,7 +1146,10 @@ describe("local connector host service", () => {
               yield* Fiber.join(holder);
               const afterRelease = yield* service.ingestLarkWebhook({
                 accountId: "lark-gate-account",
-                payload: larkGroupEnvelope("lark-gate-event-4", "om_gate_4"),
+                payload: larkEnvelopeWithToken(
+                  larkGroupEnvelope("lark-gate-event-4", "om_gate_4"),
+                  "verify-token-gate",
+                ),
               });
               return { accepted, webhook, handled, reply, afterRelease };
             }),
@@ -1181,7 +1222,33 @@ describe("local connector host service", () => {
                 { type: "url_verification", challenge: "challenge-blank", token: "" },
                 { verificationToken: "" },
               );
-              return { blankCaller, wrongCaller, verified, blankChallengeToken };
+              // A missing expected token is a broken configuration, never "skip verification":
+              // every one of these must fail closed.
+              const missingOptionToken = verifyLarkWebhookEnvelope({
+                type: "url_verification",
+                challenge: "challenge-unconfigured",
+                token: "forged-token",
+              });
+              const emptyOptionToken = verifyLarkWebhookEnvelope(
+                larkGroupEnvelope("lark-verify-no-option", "om_verify_no_option"),
+                {},
+              );
+              const whitespaceOptionToken = verifyLarkWebhookEnvelope(
+                larkEnvelopeWithToken(
+                  larkGroupEnvelope("lark-verify-ws-option", "om_verify_ws_option"),
+                  "super-secret-verify",
+                ),
+                { verificationToken: "   " },
+              );
+              return {
+                blankCaller,
+                wrongCaller,
+                verified,
+                blankChallengeToken,
+                missingOptionToken,
+                emptyOptionToken,
+                whitespaceOptionToken,
+              };
             }),
           );
 
@@ -1194,9 +1261,241 @@ describe("local connector host service", () => {
             kind: "rejected",
             reason: "verification_token_mismatch",
           });
+          for (const verification of [
+            result.missingOptionToken,
+            result.emptyOptionToken,
+            result.whitespaceOptionToken,
+          ]) {
+            assert.deepStrictEqual(verification, {
+              kind: "rejected",
+              reason: "verification_token_mismatch",
+            });
+          }
           assert.strictEqual(mock.sends.length, 0);
         }),
       ),
+  );
+
+  it.effect("refuses to connect a Lark account without a verification token", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-no-token");
+            const service = yield* LocalConnectorHostService;
+            const missing = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "lark-no-token-account",
+                botId: "bot-lark-no-token",
+                platform: "lark",
+                externalAccountId: "cli_no_token",
+              }),
+            );
+            const blank = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "lark-blank-token-account",
+                botId: "bot-lark-no-token",
+                platform: "lark",
+                externalAccountId: "cli_blank_token",
+                config: { verificationToken: "   " },
+              }),
+            );
+            const accounts = yield* service.listAccounts({ botId: "bot-lark-no-token" });
+            return { missing, blank, accounts };
+          }),
+        );
+
+        for (const exit of [result.missing, result.blank]) {
+          assert.isTrue(Exit.isFailure(exit));
+          const error = failureErrorOf(exit);
+          assert.strictEqual(error?._tag, "LocalConnectorHostError");
+          assert.include(
+            error?.detail ?? "",
+            "Lark connectors require a non-empty verificationToken.",
+          );
+        }
+        assert.deepStrictEqual(result.accounts, []);
+      }),
+    ),
+  );
+
+  it.effect("fails closed when a stored Lark account has no verification token", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeLarkMock();
+        const result = yield* withHostStore(
+          stateDir,
+          { larkTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-lost-token");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "lark-lost-token-account",
+              botId: "bot-lark-lost-token",
+              platform: "lark",
+              externalAccountId: "cli_lost_token",
+              ownerExternalId: "ou_owner",
+              botOpenId: "ou_bot",
+              config: { verificationToken: "verify-token-lost" },
+            });
+            // A restored or imported account can predate the token requirement.
+            yield* clearConnectorAccountConfig("lark-lost-token-account");
+            // An in-process caller that brings the token still proves ownership; the HTTP route
+            // never supplies one, so untrusted callbacks can only arrive without a token.
+            const callerToken = yield* service.ingestLarkWebhook({
+              accountId: "lark-lost-token-account",
+              payload: {
+                type: "url_verification",
+                challenge: "lost-challenge",
+                token: "verify-token-lost",
+              },
+              verificationToken: "verify-token-lost",
+            });
+            const noToken = yield* service.ingestLarkWebhook({
+              accountId: "lark-lost-token-account",
+              payload: {
+                type: "url_verification",
+                challenge: "lost-challenge",
+                token: "verify-token-lost",
+              },
+            });
+            const event = yield* service.ingestLarkWebhook({
+              accountId: "lark-lost-token-account",
+              payload: larkEnvelopeWithToken(
+                larkGroupEnvelope("lark-lost-token-event", "om_lost_token"),
+                "verify-token-lost",
+              ),
+            });
+            return { callerToken, noToken, event };
+          }),
+        );
+
+        assert.strictEqual(result.callerToken.kind, "challenge");
+        for (const ingest of [result.noToken, result.event]) {
+          assert.strictEqual(ingest.kind, "rejected");
+          if (ingest.kind !== "rejected") throw new Error("expected a rejection");
+          assert.strictEqual(ingest.reason, "verification_token_mismatch");
+          assert.strictEqual(ingest.botWorkCreated, false);
+        }
+        assert.strictEqual(mock.sends.length, 0);
+      }),
+    ),
+  );
+
+  it.effect("requires a valid Feishu signature when a Lark signing secret is configured", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeLarkMock();
+        const signingSecret = "lark-signing-secret-signature";
+        const result = yield* withHostStore(
+          stateDir,
+          { larkTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-signature");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "lark-signature-account",
+              botId: "bot-lark-signature",
+              platform: "lark",
+              externalAccountId: "cli_signature",
+              ownerExternalId: "ou_owner",
+              botOpenId: "ou_bot",
+              config: { verificationToken: "verify-token-signature", signingSecret },
+            });
+            // The verifier reads the Effect clock, so sign against the instant it will check.
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const freshTimestamp = String(Math.floor(nowMs / 1_000));
+            const staleTimestamp = String(Math.floor(nowMs / 1_000) - 3_600);
+            const signedEnvelope = (eventId: string, messageId: string) =>
+              larkEnvelopeWithToken(
+                larkGroupEnvelope(eventId, messageId),
+                "verify-token-signature",
+              );
+            const acceptedBody = jsonBody(signedEnvelope("lark-signature-event-1", "om_sig_1"));
+            const accepted = yield* service.ingestLarkWebhook({
+              accountId: "lark-signature-account",
+              payload: signedEnvelope("lark-signature-event-1", "om_sig_1"),
+              rawBody: acceptedBody,
+              signatureHeaders: {
+                timestamp: freshTimestamp,
+                nonce: "signature-nonce-ok",
+                signature: larkSignature(
+                  freshTimestamp,
+                  "signature-nonce-ok",
+                  signingSecret,
+                  acceptedBody,
+                ),
+              },
+            });
+            const replayedBody = jsonBody(signedEnvelope("lark-signature-event-2", "om_sig_2"));
+            const replayed = yield* service.ingestLarkWebhook({
+              accountId: "lark-signature-account",
+              payload: signedEnvelope("lark-signature-event-2", "om_sig_2"),
+              rawBody: replayedBody,
+              signatureHeaders: {
+                timestamp: freshTimestamp,
+                nonce: "signature-nonce-ok",
+                signature: larkSignature(
+                  freshTimestamp,
+                  "signature-nonce-ok",
+                  signingSecret,
+                  replayedBody,
+                ),
+              },
+            });
+            const unsignedBody = jsonBody(signedEnvelope("lark-signature-event-3", "om_sig_3"));
+            const missing = yield* service.ingestLarkWebhook({
+              accountId: "lark-signature-account",
+              payload: signedEnvelope("lark-signature-event-3", "om_sig_3"),
+              rawBody: unsignedBody,
+            });
+            const invalid = yield* service.ingestLarkWebhook({
+              accountId: "lark-signature-account",
+              payload: signedEnvelope("lark-signature-event-4", "om_sig_4"),
+              rawBody: jsonBody(signedEnvelope("lark-signature-event-4", "om_sig_4")),
+              signatureHeaders: {
+                timestamp: freshTimestamp,
+                nonce: "signature-nonce-bad",
+                signature: "deadbeef",
+              },
+            });
+            const staleBody = jsonBody(signedEnvelope("lark-signature-event-5", "om_sig_5"));
+            const stale = yield* service.ingestLarkWebhook({
+              accountId: "lark-signature-account",
+              payload: signedEnvelope("lark-signature-event-5", "om_sig_5"),
+              rawBody: staleBody,
+              signatureHeaders: {
+                timestamp: staleTimestamp,
+                nonce: "signature-nonce-stale",
+                signature: larkSignature(
+                  staleTimestamp,
+                  "signature-nonce-stale",
+                  signingSecret,
+                  staleBody,
+                ),
+              },
+            });
+            return { accepted, replayed, missing, invalid, stale };
+          }),
+        );
+
+        assert.strictEqual(result.accepted.kind, "event");
+        if (result.accepted.kind !== "event") throw new Error("expected an accepted event");
+        assert.strictEqual(result.accepted.ingest.disposition, "accepted");
+        const reasons = [result.replayed, result.missing, result.invalid, result.stale].map(
+          (ingest) => (ingest.kind === "rejected" ? ingest.reason : ingest.kind),
+        );
+        assert.deepStrictEqual(reasons, [
+          "signature_replayed",
+          "signature_missing",
+          "signature_invalid",
+          "signature_stale",
+        ]);
+        assert.strictEqual(mock.sends.length, 0);
+      }),
+    ),
   );
 
   it.effect("refuses to echo a Lark URL challenge for an account that does not exist", () =>
@@ -1247,13 +1546,33 @@ describe("local connector host service", () => {
             });
             const fetched = yield* service.getAccount("lark-scrub-account");
             const listed = yield* service.listAccounts({ botId: "bot-lark-scrub" });
-            // Redaction must be view-only: the stored token still verifies callbacks.
+            // Redaction must be view-only: the stored token still verifies callbacks, and the
+            // stored signing secret still verifies their Feishu signature.
+            const challengeBody = jsonBody({
+              type: "url_verification",
+              challenge: "scrub-challenge",
+              token: "verify-token-scrub",
+            });
+            const challengeTimestamp = String(
+              Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000),
+            );
             const challenge = yield* service.ingestLarkWebhook({
               accountId: "lark-scrub-account",
               payload: {
                 type: "url_verification",
                 challenge: "scrub-challenge",
                 token: "verify-token-scrub",
+              },
+              rawBody: challengeBody,
+              signatureHeaders: {
+                timestamp: challengeTimestamp,
+                nonce: "scrub-nonce-1",
+                signature: larkSignature(
+                  challengeTimestamp,
+                  "scrub-nonce-1",
+                  "signing-secret-scrub",
+                  challengeBody,
+                ),
               },
             });
             return { account, fetched, listed, challenge };
@@ -1300,7 +1619,7 @@ describe("local connector host service", () => {
                 botId: "bot-blank-creds",
                 platform: "lark",
                 externalAccountId: "cli_blank",
-                config: { appId: "  ", appSecret: "   " },
+                config: { appId: "  ", appSecret: "   ", verificationToken: "verify-blank" },
               }),
             );
             const accounts = yield* service.listAccounts({ botId: "bot-blank-creds" });
@@ -1790,6 +2109,7 @@ describe("local connector HTTP transports", () => {
                 appId: "cli_app_http",
                 appSecret: "lark-secret-http",
                 apiBaseUrl: server.baseUrl,
+                verificationToken: "verify-token-1",
               },
             });
             const firstEnvelope = larkGroupEnvelope("lark-http-event-1", "om_http_1");
@@ -1800,7 +2120,10 @@ describe("local connector HTTP transports", () => {
             });
             const second = yield* service.ingestLarkWebhook({
               accountId: "lark-http-account",
-              payload: larkGroupEnvelope("lark-http-event-2", "om_http_2"),
+              payload: larkEnvelopeWithToken(
+                larkGroupEnvelope("lark-http-event-2", "om_http_2"),
+                "verify-token-1",
+              ),
             });
             const duplicate = yield* service.ingestLarkWebhook({
               accountId: "lark-http-account",
@@ -1809,13 +2132,15 @@ describe("local connector HTTP transports", () => {
             });
             const challenge = yield* service.ingestLarkWebhook({
               accountId: "lark-http-account",
-              payload: { type: "url_verification", challenge: "challenge-123", token: "vt-9" },
-              verificationToken: "vt-9",
+              payload: {
+                type: "url_verification",
+                challenge: "challenge-123",
+                token: "verify-token-1",
+              },
             });
             const rejected = yield* service.ingestLarkWebhook({
               accountId: "lark-http-account",
               payload: { type: "url_verification", challenge: "challenge-456", token: "wrong" },
-              verificationToken: "vt-9",
             });
             return { verified, second, duplicate, challenge, rejected };
           }),
@@ -2262,11 +2587,15 @@ describe("local connector HTTP transports", () => {
                   appId: "cli_app_async",
                   appSecret: "lark-secret-async",
                   apiBaseUrl: server.baseUrl,
+                  verificationToken: "verify-token-async",
                 },
               });
               const ingested = yield* service.ingestLarkWebhook({
                 accountId: "lark-async-account",
-                payload: larkGroupEnvelope("lark-async-event", "om_async_1"),
+                payload: larkEnvelopeWithToken(
+                  larkGroupEnvelope("lark-async-event", "om_async_1"),
+                  "verify-token-async",
+                ),
               });
               const statusAfterDispatch = yield* inboundDispatchStatus(
                 "lark",

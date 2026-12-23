@@ -153,6 +153,7 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  RunId,
   ThreadId,
   EnvironmentId,
   type TerminalMetadataStreamEvent,
@@ -3515,8 +3516,39 @@ const toBotProactiveSettingsView = (
     enabled: settings?.tidyUp?.on ?? false,
     schedule: tidyUpScheduleFromSetting(settings?.tidyUp ?? null),
   },
+  lastTidyRevisionId: settings?.lastTidyRevisionId ?? null,
   updatedAt: settings?.updatedAt ?? null,
 });
+
+/** A once trigger stores its instant in `config.once.by`; every preset round-trips via `schedule`. */
+const toBotAutomationView = (automation: BotRepository.AutomationRecord) => {
+  const onceConfig =
+    typeof automation.config.once === "object" &&
+    automation.config.once !== null &&
+    !Array.isArray(automation.config.once)
+      ? (automation.config.once as { readonly by?: unknown })
+      : undefined;
+  const onceAt =
+    automation.kind === "once" &&
+    typeof onceConfig?.by === "number" &&
+    Number.isFinite(onceConfig.by)
+      ? DateTime.formatIso(DateTime.makeUnsafe(onceConfig.by))
+      : null;
+  const schedule =
+    automation.kind === "once"
+      ? onceAt === null
+        ? automation.schedule
+        : `once:${onceAt}`
+      : automation.kind === "event" && automation.eventSource !== null
+        ? `event:${automation.eventSource}`
+        : automation.schedule;
+  return {
+    ...automation,
+    schedule,
+    eventSource: automation.eventSource,
+    onceAt,
+  };
+};
 
 const toBotSuggestionView = (suggestion: BotAutomationService.BotAutomationSuggestionRecord) => ({
   suggestionId: suggestion.suggestionId,
@@ -4060,7 +4092,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const bot = yield* botRepository.getBot(input.botId);
             const homeChatRecord = yield* botRepository.getHomeChat(input.botId);
             const homeChat = yield* botConversation.getChatView(homeChatRecord.chatId);
-            const chatViews = yield* botConversation.listChatsWithLocations(input.botId, {});
+            // Hidden proactive chats (Look around, Memory upkeep) never clutter user chat lists.
+            const chatViews = (yield* botConversation.listChatsWithLocations(
+              input.botId,
+              {},
+            )).filter((view) => view.chat.metadata.hidden !== true);
             const allItems = yield* botRepository.listItems(input.botId);
             const items =
               input.includeAllItems === true
@@ -4104,7 +4140,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const workers = yield* botWorkerViews(
               yield* botHandoff.listWorkers({ botId: input.botId }),
             );
-            const automations = yield* botRepository.listAutomations(input.botId);
+            const automations = (yield* botRepository.listAutomations(input.botId)).map(
+              toBotAutomationView,
+            );
             const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
             const groups = yield* listBotGroupViews(yield* botGroups.listGroups());
             const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
@@ -4498,7 +4536,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               ...(input.kind === undefined ? {} : { kind: input.kind }),
               ...(input.status === undefined ? {} : { status: input.status }),
             }),
-          ).pipe(Effect.map((views) => ({ chats: views.map(toBotChatView) }))),
+          ).pipe(
+            Effect.map((views) => ({
+              // Hidden proactive chats (Look around, Memory upkeep) are internal, never listed.
+              chats: views.filter((view) => view.chat.metadata.hidden !== true).map(toBotChatView),
+            })),
+          ),
         [WS_METHODS.botItemCommentsList]: (input) =>
           botRead(botRepository.listItemComments(input.itemId)).pipe(
             Effect.map((comments) => ({ comments })),
@@ -4800,10 +4843,10 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botAutomationsList]: (input) =>
           botRead(botRepository.listAutomations(input.botId)).pipe(
             Effect.map((automations) => ({
-              automations:
-                input.status === undefined
-                  ? automations
-                  : automations.filter((automation) => automation.status === input.status),
+              automations: (input.status === undefined
+                ? automations
+                : automations.filter((automation) => automation.status === input.status)
+              ).map(toBotAutomationView),
             })),
           ),
         [WS_METHODS.botAutomationsUpsert]: (input) =>
@@ -4820,24 +4863,50 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                       ? { resultsTo: "chat" as const }
                       : { resultsTo: "chat" as const, deliveryChatId: deliveryTarget }),
               };
+              const schedule = input.schedule.trim();
+              const lowerSchedule = schedule.toLowerCase();
+              const eventSourceInput = input.eventSource?.trim() ?? "";
+              const onceAtInput = input.onceAt?.trim() ?? "";
+              const isEvent = lowerSchedule.startsWith("event:") || eventSourceInput.length > 0;
+              const isOnce =
+                !isEvent && (lowerSchedule.startsWith("once:") || onceAtInput.length > 0);
+              const trigger = isEvent
+                ? {
+                    triggerKind: "event" as const,
+                    schedule: null,
+                    eventSource:
+                      eventSourceInput.length > 0
+                        ? eventSourceInput
+                        : schedule.slice("event:".length).trim(),
+                  }
+                : isOnce
+                  ? {
+                      triggerKind: "once" as const,
+                      schedule: null,
+                      onceAt:
+                        onceAtInput.length > 0
+                          ? onceAtInput
+                          : schedule.slice("once:".length).trim(),
+                    }
+                  : { triggerKind: "schedule" as const, schedule };
               return yield* botAutomation.saveAutomation({
                 botId: input.botId,
                 ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
                 name: input.title,
-                schedule: input.schedule,
+                ...trigger,
                 timeZone: input.timeZone,
                 ...(input.status === undefined ? {} : { status: input.status }),
                 config,
               });
             }),
-          ).pipe(Effect.map((automation) => ({ automation }))),
+          ).pipe(Effect.map((automation) => ({ automation: toBotAutomationView(automation) }))),
         [WS_METHODS.botAutomationsPause]: (input) =>
           botWrite(botAutomation.setAutomationEnabled(input.automationId, false)).pipe(
-            Effect.map((automation) => ({ automation })),
+            Effect.map((automation) => ({ automation: toBotAutomationView(automation) })),
           ),
         [WS_METHODS.botAutomationsResume]: (input) =>
           botWrite(botAutomation.setAutomationEnabled(input.automationId, true)).pipe(
-            Effect.map((automation) => ({ automation })),
+            Effect.map((automation) => ({ automation: toBotAutomationView(automation) })),
           ),
         [WS_METHODS.botAutomationsRunNow]: (input) =>
           botWrite(botAutomation.runNow(input.automationId)).pipe(
@@ -4965,8 +5034,54 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             })),
           ),
         [WS_METHODS.botSuggestionsAccept]: (input) =>
-          botWrite(botAutomation.acceptSuggestion(input.suggestionId)).pipe(
-            Effect.map((suggestion) => ({ suggestion: toBotSuggestionView(suggestion) })),
+          botWrite(
+            Effect.gen(function* () {
+              const suggestion = yield* botAutomation.acceptSuggestion(input.suggestionId);
+              const ask = suggestion.ask.trim();
+              if (ask.length === 0) {
+                return {
+                  suggestion: toBotSuggestionView(suggestion),
+                  startedThreadId: null,
+                  startedRunId: null,
+                };
+              }
+              // Starting the accepted work on Home is best effort: accepting still succeeds.
+              const started = yield* Effect.gen(function* () {
+                const home = yield* botConversation.openHomeChat(suggestion.botId);
+                if (home.threadId === null) return null;
+                const sent = yield* BotRuntimeLayer.sendBotThreadTurn(
+                  { threadManagement, threadControl, conversation: botConversation },
+                  {
+                    environmentId: currentEnvironmentId,
+                    botId: suggestion.botId,
+                    threadId: String(home.threadId),
+                    text: ask,
+                    commandId: `bot-suggestion-start:${suggestion.suggestionId}`,
+                    messageId: `bot-suggestion-start-message:${suggestion.suggestionId}`,
+                    mode: "queue",
+                    createdBy: "user",
+                    allowInitialBind: true,
+                  },
+                );
+                return {
+                  threadId: home.threadId,
+                  runId: sent.run?.id === undefined ? null : RunId.make(String(sent.run.id)),
+                };
+              }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Accepted suggestion could not start on the Home chat", {
+                    botId: suggestion.botId,
+                    suggestionId: suggestion.suggestionId,
+                    cause,
+                  }).pipe(Effect.as(null)),
+                ),
+              );
+              return {
+                suggestion: toBotSuggestionView(suggestion),
+                startedThreadId: started?.threadId ?? null,
+                startedRunId: started?.runId ?? null,
+              };
+            }),
           ),
         [WS_METHODS.botSuggestionsDismiss]: (input) =>
           botWrite(botAutomation.dismissSuggestion(input.suggestionId)).pipe(

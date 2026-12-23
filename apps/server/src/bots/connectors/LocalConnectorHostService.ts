@@ -46,8 +46,10 @@ import {
   normalizeLarkEvent,
   createHttpLarkTransport,
   verifyLarkWebhookEnvelope,
+  verifyLarkWebhookSignature,
   type LarkConnectorTransport,
   type LarkNormalizationOptions,
+  type LarkWebhookSignatureReason,
 } from "./LarkConnectorAdapter.ts";
 import {
   TelegramConnectorAdapter,
@@ -129,6 +131,16 @@ export interface IngestLarkWebhookInput {
   readonly accountId: string;
   readonly payload: unknown;
   readonly verificationToken?: string | undefined;
+  /** Exact callback bytes; falls back to `JSON.stringify(payload)` when the caller has none. */
+  readonly rawBody?: string | undefined;
+  /** Feishu signature headers, required when the account has a `signingSecret`. */
+  readonly signatureHeaders?:
+    | {
+        readonly timestamp?: string | undefined;
+        readonly nonce?: string | undefined;
+        readonly signature?: string | undefined;
+      }
+    | undefined;
 }
 
 export type LarkWebhookIngestResult =
@@ -144,6 +156,17 @@ export type LarkWebhookIngestResult =
       readonly reason: string;
       readonly botWorkCreated: false;
     };
+
+/** Callback sets with an unverifiable signature; transports answer them with HTTP 401. */
+const LARK_SIGNATURE_REJECTION_REASONS: Readonly<Record<LarkWebhookSignatureReason, string>> = {
+  missing_signature: "signature_missing",
+  invalid_signature: "signature_invalid",
+  stale_timestamp: "signature_stale",
+  replayed_nonce: "signature_replayed",
+};
+
+export const isLarkSignatureRejectionReason = (reason: string): boolean =>
+  reason.startsWith("signature_");
 
 export interface ListConnectorAccountsFilter {
   readonly botId?: string | undefined;
@@ -855,6 +878,10 @@ const makeService = (
     { readonly credentials: LarkHttpCredentials; readonly transport: LarkConnectorTransport }
   >();
 
+  // Feishu retries callbacks; a verified nonce is remembered once so a replay cannot dispatch
+  // the same event twice. Bounded and pruned by `verifyLarkWebhookSignature`.
+  const larkSeenNonces = new Map<string, number>();
+
   // A maintenance restore swaps the whole bot store, so connector writes fail fast instead of
   // racing it. Captured at construction and re-resolved per call for standalone harnesses.
   const maintenanceGateOption = (): Effect.Effect<Option.Option<BotMaintenanceGateShape>> =>
@@ -933,6 +960,17 @@ const makeService = (
   const connectAccount: LocalConnectorHostShape["connectAccount"] = Effect.fn(
     "LocalConnectorHostService.connectAccount",
   )(function* (input) {
+    // Without a token every callback fails closed, so an account that could never receive one is
+    // refused here instead of silently rejecting every event later.
+    if (
+      input.platform === "lark" &&
+      readOptionalString(input.config ?? {}, "verificationToken") === undefined
+    ) {
+      return yield* new LocalConnectorHostError({
+        operation: "connectAccount",
+        detail: "Lark connectors require a non-empty verificationToken.",
+      });
+    }
     return yield* runTransaction(
       database,
       "connectAccount",
@@ -1510,6 +1548,16 @@ const makeService = (
   const ingestLarkWebhook: LocalConnectorHostShape["ingestLarkWebhook"] = Effect.fn(
     "LocalConnectorHostService.ingestLarkWebhook",
   )(function* (input: IngestLarkWebhookInput) {
+    const rejectedWebhook = (reason: string): LarkWebhookIngestResult => ({
+      kind: "rejected",
+      eventKey: connectorEventKey({
+        platform: "lark",
+        accountId: input.accountId,
+        eventId: "unverified",
+      }),
+      reason,
+      botWorkCreated: false,
+    });
     return yield* withMaintenanceWrite(
       Effect.gen(function* () {
         const entry = yield* loadEntry(input.accountId);
@@ -1527,9 +1575,36 @@ const makeService = (
             : undefined;
         // A configured token always wins: a caller can never weaken or skip verification.
         const expectedToken = configuredToken ?? callerToken;
+        if (expectedToken === undefined) {
+          // Fail closed before echoing a challenge or dispatching anything.
+          return rejectedWebhook("verification_token_mismatch");
+        }
         const verification = verifyLarkWebhookEnvelope(input.payload, {
           verificationToken: expectedToken,
         });
+        if (verification.kind === "rejected") {
+          return rejectedWebhook(verification.reason);
+        }
+        const signingSecret = readOptionalString(entry.rawConfig, "signingSecret");
+        // Feishu's one-time URL challenge may arrive unsigned; it is already authenticated by the
+        // verification token and only echoes the challenge back. Every event callback must carry
+        // a valid signature once a signing secret is configured.
+        const signatureHeaders = input.signatureHeaders;
+        const hasSignature = (signatureHeaders?.signature ?? "").trim().length > 0;
+        if (signingSecret !== undefined && (verification.kind !== "challenge" || hasSignature)) {
+          const signature = verifyLarkWebhookSignature({
+            rawBody: input.rawBody ?? stringifyJson(input.payload),
+            signingSecret,
+            timestamp: signatureHeaders?.timestamp,
+            nonce: signatureHeaders?.nonce,
+            signature: signatureHeaders?.signature,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+            seenNonces: larkSeenNonces,
+          });
+          if (!signature.ok) {
+            return rejectedWebhook(LARK_SIGNATURE_REJECTION_REASONS[signature.reason]);
+          }
+        }
         if (verification.kind === "challenge") {
           return {
             kind: "challenge",
@@ -1537,23 +1612,11 @@ const makeService = (
             botWorkCreated: false,
           } satisfies LarkWebhookIngestResult;
         }
-        if (verification.kind === "event") {
-          const ingest = yield* handleLarkEvent(input.accountId, verification.envelope);
-          return {
-            kind: "event",
-            ingest,
-            botWorkCreated: ingest.botWorkCreated,
-          } satisfies LarkWebhookIngestResult;
-        }
+        const ingest = yield* handleLarkEvent(input.accountId, verification.envelope);
         return {
-          kind: "rejected",
-          eventKey: connectorEventKey({
-            platform: "lark",
-            accountId: input.accountId,
-            eventId: "unverified",
-          }),
-          reason: verification.reason,
-          botWorkCreated: false,
+          kind: "event",
+          ingest,
+          botWorkCreated: ingest.botWorkCreated,
         } satisfies LarkWebhookIngestResult;
       }),
     );

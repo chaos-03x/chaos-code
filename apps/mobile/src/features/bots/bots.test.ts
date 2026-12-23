@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   WS_METHODS,
   type BotActionTraceView,
@@ -28,14 +29,19 @@ import {
   createBotChangesSync,
   createBotEnvironmentController,
   filterTemplatesByCategoryAndQuery,
+  friendlyTimeZoneLabel,
   humanizeBotSchedule,
   partitionWorkersByState,
+  safeSuggestionLink,
   sortBotsForHeader,
+  suggestionLinkLabel,
   type BotShellState,
 } from "@t3tools/client-runtime/bots";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  BOT_PROACTIVE_TIME_ZONE,
+  BOT_RECURRING_SCHEDULE_PRESET_KINDS,
   activeBotWorkers,
   botActionTraceChain,
   botAutomationPromptFromView,
@@ -44,9 +50,11 @@ import {
   botBackupVerificationSummary,
   botChangeTouchesBot,
   botChatThreadState,
+  botConnectorAccountCanDisconnect,
   botConnectorAccountSummaryFromView,
   botConnectorCredentialsForPlatform,
   botLarkWebhookPath,
+  botLarkWebhookUrl,
   botCoordinatorStateFromSwitch,
   botCreateDisabled,
   botCreateInputFromDraft,
@@ -64,12 +72,15 @@ import {
   botNeedFallbackTitle,
   botNeedWaitId,
   botPreflightFailureReasons,
+  botRecurringScheduleDraftFromSchedule,
+  botScheduleDraftDirty,
   botScheduleDraftFromAutomation,
   botScheduleDraftFromSchedule,
   botScheduleDraftPreview,
   botScheduleDraftToExpression,
   botSideChatsFromViews,
   botSoulSeed,
+  botSuggestionAcceptOutcome,
   botSummaryFromRecord,
   botSwitchCommitReady,
   botSwitchGateAfterPreflight,
@@ -78,6 +89,7 @@ import {
   botSwitchMovesAllowed,
   botSwitchPreflightSatisfied,
   botTemplatePrefill,
+  botTimeZoneOptions,
   botVersionConflict,
   botWaitAnswerIntentKey,
   botWaitAnswerNotice,
@@ -92,6 +104,7 @@ import {
   defaultBotScheduleDraft,
   defaultAutomationTimeZone,
   filterMobileBotsByFolder,
+  formatBotScheduleTimeField,
   isBotSentinelMachineId,
   mergeBotGroupMessages,
   mobileBotsForFolderView,
@@ -2871,17 +2884,17 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
 
   it("parses stored schedules into visual drafts and back without losing the expression", () => {
     const daily = botScheduleDraftFromSchedule("30 7 * * *");
-    expect(daily).toMatchObject({ kind: "daily", hour: "7", minute: "30" });
+    expect(daily).toMatchObject({ kind: "daily", hour: "07", minute: "30" });
     expect(botScheduleDraftToExpression(daily)).toEqual({ ok: true, value: "30 7 * * *" });
 
     const weekdays = botScheduleDraftFromSchedule("0 9 * * 1-5");
-    expect(weekdays).toMatchObject({ kind: "weekdays", hour: "9", minute: "0" });
+    expect(weekdays).toMatchObject({ kind: "weekdays", hour: "09", minute: "00" });
     expect(botScheduleDraftToExpression(weekdays)).toEqual({ ok: true, value: "0 9 * * 1-5" });
 
     const weekly = botScheduleDraftFromSchedule("30 8 * * 1,3,5");
     expect(weekly).toMatchObject({
       kind: "weekly",
-      hour: "8",
+      hour: "08",
       minute: "30",
       days: [1, 3, 5],
     });
@@ -2904,7 +2917,7 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
   });
 
   it("defaults empty schedules and keeps event automations on the event preset", () => {
-    expect(defaultBotScheduleDraft()).toMatchObject({ kind: "daily", hour: "9", minute: "0" });
+    expect(defaultBotScheduleDraft()).toMatchObject({ kind: "daily", hour: "09", minute: "00" });
     expect(botScheduleDraftFromSchedule("")).toEqual(defaultBotScheduleDraft());
     expect(botScheduleDraftFromSchedule(null)).toEqual(defaultBotScheduleDraft());
     expect(botScheduleDraftFromAutomation({ schedule: null, eventSource: " ci " })).toMatchObject({
@@ -2948,6 +2961,9 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
       botScheduleDraftToExpression({ ...defaultBotScheduleDraft(), kind: "custom", custom: " " }),
     ).toMatchObject({ ok: false });
 
+    expect(
+      botScheduleDraftPreview({ ...defaultBotScheduleDraft(), hour: "09", minute: "05" }),
+    ).toBe("Every day at 9:05 AM");
     expect(botScheduleDraftPreview({ ...defaultBotScheduleDraft(), hour: "9", minute: "5" })).toBe(
       "Every day at 9:05 AM",
     );
@@ -2966,9 +2982,18 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(screenSource).toContain("botScheduleDraftFromAutomation(automation)");
     expect(screenSource).toContain("botScheduleDraftToExpression(scheduleDraft)");
     expect(screenSource).not.toContain("Schedule, such as 0 9 * * *");
-    for (const label of ["Daily", "Weekdays", "Weekly", "Hourly", "Event", "Custom", "Advanced"]) {
+    for (const label of [
+      "Daily",
+      "Weekdays",
+      "Weekly",
+      "Every N hours",
+      "Event",
+      "Custom",
+      "Advanced",
+    ]) {
       expect(screenSource).toContain(label);
     }
+    expect(screenSource).not.toContain("label={gt`Hourly`}");
   });
 
   it("builds proactive save payloads and validates their schedules", () => {
@@ -3130,33 +3155,89 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
       accountId: "acct-1",
       credentials: { appId: " " },
     });
-    expect(noSecrets.ok).toBe(true);
-    if (noSecrets.ok) expect(noSecrets.value.credentials).toBeUndefined();
+    expect(noSecrets).toEqual({ ok: false, message: "Enter the Lark verification token." });
+    const blankVerification = buildBotConnectorConnectPayload({
+      botId: "bot-1",
+      platform: "lark",
+      accountId: "acct-1",
+      credentials: { appId: "cli_123", verificationToken: "  " },
+    });
+    expect(blankVerification).toEqual({
+      ok: false,
+      message: "Enter the Lark verification token.",
+    });
     expect(botLarkWebhookPath(" acct-1 ")).toBe("/bot-connectors/lark/webhook/acct-1");
-    expect(botLarkWebhookPath("")).toBe("/bot-connectors/lark/webhook/:accountId");
+    expect(botLarkWebhookPath(" acct/1 ")).toBe("/bot-connectors/lark/webhook/acct%2F1");
+    expect(botLarkWebhookPath("")).toBeNull();
+    expect(botLarkWebhookPath("  ")).toBeNull();
+    expect(botLarkWebhookUrl("", "https://host.test")).toBeNull();
+    expect(botLarkWebhookUrl("acct-1")).toBe("/bot-connectors/lark/webhook/acct-1");
+    expect(botLarkWebhookUrl(" acct/1 ", "https://host.test/")).toBe(
+      "https://host.test/bot-connectors/lark/webhook/acct%2F1",
+    );
   });
 
-  it("keeps credential fields secure and wipes local secret state right after submit", () => {
+  it("keeps write-only secrets private, clears them only after success, and scopes them to the target", () => {
     expect(screenSource).toContain("secureTextEntry");
     expect(screenSource).toContain("Paste the token from @BotFather in Telegram.");
     expect(screenSource).toContain("Lark App secret");
     expect(screenSource).toContain("Lark verification token");
     expect(screenSource).toContain("Lark signing secret");
-    expect(screenSource).toContain("botLarkWebhookPath(accountId)");
+    expect(screenSource).toContain("Verification token (required)");
+    expect(screenSource).toContain("botLarkWebhookUrl(accountId, props.serverBaseUrl)");
+    expect(screenSource).toContain("Short label for this bot account, e.g. main-lark-bot.");
     expect(screenSource).toContain("Allowed sender IDs");
     expect(screenSource).toContain("Pairing code");
     expect(screenSource).toContain("accessibilityState={{ expanded: advancedOpen }}");
+    // Lark App ID is a public identifier, so it stays visible.
+    const appIdBlock = screenSource.slice(
+      screenSource.indexOf("accessibilityLabel={gt`Lark App ID`}"),
+      screenSource.indexOf("accessibilityLabel={gt`Lark App secret`}"),
+    );
+    expect(appIdBlock).not.toContain("secureTextEntry");
+    // Display name and signing secret live inside Advanced, like Desktop's primary fields.
+    const advancedAt = screenSource.indexOf("accessibilityLabel={gt`Advanced connector options`}");
+    const advancedOpenAt = screenSource.indexOf("{advancedOpen ? (", advancedAt);
+    const connectLabelAt = screenSource.indexOf("label={gt`Connect`}", advancedOpenAt);
+    const primary = screenSource.slice(screenSource.indexOf("function ConnectorsCard"), advancedAt);
+    expect(primary).not.toContain("Connector display name");
+    expect(primary).not.toContain("Lark signing secret");
+    const advancedBlock = screenSource.slice(advancedOpenAt, connectLabelAt);
+    expect(advancedBlock).toContain("Connector display name");
+    expect(advancedBlock).toContain("Lark signing secret");
+    // Secrets survive a failed connect and clear only after a successful one.
     const connect = screenSource.slice(
       screenSource.indexOf("const connect = async"),
       screenSource.indexOf("const disconnect = (account"),
     );
     const submitAt = connect.indexOf("props.onConnect({");
     expect(submitAt).toBeGreaterThan(-1);
-    expect(connect.indexOf('setBotToken("")')).toBeGreaterThan(submitAt);
-    expect(connect.indexOf('setAppSecret("")')).toBeGreaterThan(submitAt);
-    expect(connect.indexOf('setVerificationToken("")')).toBeGreaterThan(submitAt);
-    expect(connect.indexOf('setSigningSecret("")')).toBeGreaterThan(submitAt);
-    expect(connect.indexOf("await pending")).toBeGreaterThan(connect.indexOf('setBotToken("")'));
+    const awaitAt = connect.indexOf("const result = await pending");
+    expect(awaitAt).toBeGreaterThan(submitAt);
+    const okAt = connect.indexOf("if (result.ok)", awaitAt);
+    expect(okAt).toBeGreaterThan(awaitAt);
+    for (const setter of [
+      'setBotToken("")',
+      'setAppSecret("")',
+      'setVerificationToken("")',
+      'setSigningSecret("")',
+    ]) {
+      expect(connect.indexOf(setter)).toBeGreaterThan(okAt);
+    }
+    // Changing bot, environment or platform (or closing the screen) drops secrets.
+    const effect = screenSource.slice(
+      screenSource.indexOf("const secretScope"),
+      screenSource.indexOf("const larkWebhookUrl"),
+    );
+    for (const setter of [
+      'setBotToken("")',
+      'setAppSecret("")',
+      'setVerificationToken("")',
+      'setSigningSecret("")',
+    ]) {
+      expect(effect).toContain(setter);
+    }
+    expect(screenSource).toContain("}, [props.botId, props.environmentId, platform]);");
   });
 
   const folderRows = [
@@ -3291,5 +3372,380 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(screenSource).toContain("No folder");
     expect(screenSource).toContain("Manage folders");
     expect(screenSource).toContain("onUpdateProfile={updateBotProfile}");
+  });
+});
+
+describe("R4 mobile closeout fixes", () => {
+  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+  const logicSource = NodeFS.readFileSync(new URL("./botLogic.ts", import.meta.url), "utf8");
+  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
+
+  const section = (source: string, start: string, end: string): string => {
+    const startAt = source.indexOf(start);
+    expect(startAt).toBeGreaterThan(-1);
+    const endAt = source.indexOf(end, startAt + start.length);
+    expect(endAt).toBeGreaterThan(startAt);
+    return source.slice(startAt, endAt);
+  };
+
+  it("returns startedThreadId and startedRunId from accept and offers Open chat", () => {
+    expect(botSuggestionAcceptOutcome({})).toEqual({
+      startedThreadId: null,
+      startedRunId: null,
+    });
+    expect(
+      botSuggestionAcceptOutcome({
+        startedThreadId: THREAD_ID,
+        startedRunId: RunId.make("run-1"),
+      }),
+    ).toEqual({ startedThreadId: THREAD_ID, startedRunId: RunId.make("run-1") });
+
+    const accept = section(
+      hookSource,
+      "const acceptSuggestion = async",
+      "const dismissSuggestion = async",
+    );
+    expect(accept).toContain("client[BOT_WS_METHODS.suggestionsAccept]({ suggestionId })");
+    expect(accept).toContain("if (!result.ok) return { ok: false, error: result.error };");
+    expect(accept).toContain("return { ok: true, ...botSuggestionAcceptOutcome(result.value) }");
+    expect(accept).toContain("removeBotSuggestion(current, settled.suggestionId)");
+
+    expect(safeSuggestionLink("javascript:alert(1)")).toBeNull();
+    expect(safeSuggestionLink("https://user:pass@example.com/x")).toBeNull();
+    expect(suggestionLinkLabel("https://www.example.com/docs")).toBe("Open example.com");
+
+    const suggestions = section(
+      screenSource,
+      "function SuggestionsSection",
+      "function ProactiveSettingsCard",
+    );
+    expect(suggestions).toContain('Started "${{ title: started.title }}"');
+    expect(suggestions).toContain("openStarted(started.startedThreadId)");
+    expect(suggestions).toContain("props.onOpenHomeChat()");
+    expect(suggestions).toContain("accessibilityLabel={gt`Open chat`}");
+    expect(suggestions).toContain(
+      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-secondary",
+    );
+    expect(suggestions).toContain("safeSuggestionLink(suggestion.link)");
+    expect(suggestions).toContain("suggestionLinkLabel(link)");
+    expect(suggestions).toContain("Linking.openURL(link)");
+    expect(suggestions).toContain('accessibilityRole="link"');
+    expect(suggestions).toContain(
+      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
+    );
+    expect(suggestions).not.toContain('size="compact"');
+    expect(screenSource).toContain("onOpenHomeChat={home.openHomeChat}");
+    expect(screenSource).toContain("environmentId={environmentId}");
+  });
+
+  it("hydrates lastTidyRevisionId, clears it on unchanged/undo runs, and confirms undo", () => {
+    const load = section(
+      hookSource,
+      "client[BOT_WS_METHODS.proactiveGet]",
+      "observeBotSnapshotSeq(snapshot.changeSeq)",
+    );
+    expect(load).toContain(
+      "setLastTidyRevisionId(proactiveResult.value.lastTidyRevisionId ?? null)",
+    );
+    const runNow = section(
+      hookSource,
+      "const runProactiveNow = async",
+      "const undoLastTidy = async",
+    );
+    expect(runNow).toContain('if (kind === "tidy_up")');
+    expect(runNow).toContain("const revisionId = tidyRevisionIdFromRun(result.value.run);");
+    expect(runNow).toContain("setLastTidyRevisionId(revisionId);");
+    expect(runNow).not.toContain("if (revisionId !== null)");
+    const undo = section(hookSource, "const undoLastTidy = async", "const createBackup = async");
+    expect(undo).toContain("setLastTidyRevisionId(null);");
+
+    expect(
+      tidyRevisionIdFromRun({
+        trigger: "tidy-up",
+        context: { kind: "tidy-up", revision: 7, unchanged: true },
+      }),
+    ).toBeNull();
+    expect(
+      tidyRevisionIdFromRun({
+        trigger: "tidy-up",
+        context: { kind: "tidy-up", revision: 7, changed: false },
+      }),
+    ).toBeNull();
+    expect(
+      tidyRevisionIdFromRun({
+        trigger: "tidy-up",
+        context: { kind: "tidy-up", revision: 7, unchanged: false },
+      }),
+    ).toBe(7);
+
+    const proactive = section(
+      screenSource,
+      "function ProactiveSettingsContent",
+      "function FoldersCard",
+    );
+    expect(proactive).toContain("Dialog.confirm({");
+    expect(proactive).toContain("Undo last tidy?");
+    expect(proactive).toContain("onPress={confirmUndoLastTidy}");
+  });
+
+  it("gates proactive Save on dirty state, keeps errors in each sub-card, and previews UTC", () => {
+    expect(BOT_PROACTIVE_TIME_ZONE).toBe("UTC");
+    expect(botScheduleDraftDirty(botScheduleDraftFromSchedule("0 9 * * *"), "0 9 * * *")).toBe(
+      false,
+    );
+    expect(
+      botScheduleDraftDirty(
+        { ...botScheduleDraftFromSchedule("0 9 * * *"), hour: "10" },
+        "0 9 * * *",
+      ),
+    ).toBe(true);
+    expect(botScheduleDraftDirty({ ...defaultBotScheduleDraft(), hour: "24" }, "0 9 * * *")).toBe(
+      true,
+    );
+    expect(humanizeBotSchedule("0 9 * * *", BOT_PROACTIVE_TIME_ZONE)).toBe(
+      "Every day at 9:00 AM UTC",
+    );
+
+    const proactive = section(
+      screenSource,
+      "function ProactiveSettingsContent",
+      "function FoldersCard",
+    );
+    expect(proactive.match(/previewTimeZone=\{BOT_PROACTIVE_TIME_ZONE\}/g) ?? []).toHaveLength(2);
+    expect(proactive.match(/allowEvent=\{false\}/g) ?? []).toHaveLength(2);
+    expect(proactive).toContain("disabled={disabled || !lookAroundDirty}");
+    expect(proactive).toContain("disabled={disabled || !tidyUpDirty}");
+    expect(proactive).toContain("Saved and looking around...");
+    expect(proactive).toContain("Looking around...");
+    expect(proactive).toContain("Saved and tidying memory...");
+    expect(proactive).toContain("Tidying memory...");
+
+    const lookPickerAt = proactive.indexOf("<SchedulePresetPicker");
+    const lookErrorAt = proactive.indexOf("message={lookAroundError}");
+    const lookFocusAt = proactive.indexOf("accessibilityLabel={gt`Look Around focus`}");
+    expect(lookErrorAt).toBeGreaterThan(lookPickerAt);
+    expect(lookErrorAt).toBeLessThan(lookFocusAt);
+    const tidyPickerAt = proactive.indexOf("<SchedulePresetPicker", lookPickerAt + 1);
+    const tidyErrorAt = proactive.indexOf("message={tidyUpError}");
+    expect(tidyErrorAt).toBeGreaterThan(tidyPickerAt);
+    expect(proactive).not.toContain('size="compact"');
+  });
+
+  it("round-trips once: schedules without dropping them into the custom cron box", () => {
+    const once = botScheduleDraftFromSchedule("once:2026-12-25T09:00:00.000Z");
+    expect(once).toMatchObject({ kind: "once", onceAt: "2026-12-25T09:00:00.000Z" });
+    expect(once.custom).toBe("");
+    expect(botScheduleDraftToExpression(once)).toEqual({
+      ok: true,
+      value: "once:2026-12-25T09:00:00.000Z",
+    });
+    expect(
+      botScheduleDraftFromAutomation({
+        schedule: null,
+        eventSource: null,
+        onceAt: "2026-12-25T09:00:00.000Z",
+      }),
+    ).toMatchObject({ kind: "once", onceAt: "2026-12-25T09:00:00.000Z" });
+    expect(
+      botScheduleDraftFromAutomation({ schedule: "once:2026-12-25T09:00:00.000Z" }),
+    ).toMatchObject({ kind: "once" });
+    expect(
+      botScheduleDraftToExpression({ ...defaultBotScheduleDraft(), kind: "once", onceAt: " " }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({
+        ...defaultBotScheduleDraft(),
+        kind: "once",
+        onceAt: "not-a-date",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(botScheduleDraftPreview(once, "America/Los_Angeles")).toContain("Once on Dec 25, 2026");
+    expect(botRecurringScheduleDraftFromSchedule("once:2026-12-25T09:00:00.000Z")).toMatchObject({
+      kind: "daily",
+    });
+    expect(botRecurringScheduleDraftFromSchedule("event:ci")).toMatchObject({ kind: "daily" });
+    expect(logicSource).not.toContain('return { ...base, kind: "custom", custom: trimmed }');
+    expect(logicSource).toContain('kind: "once"');
+    expect(screenSource).toContain("Runs once");
+
+    expect(formatBotScheduleTimeField("9")).toBe("09");
+    expect(formatBotScheduleTimeField("5")).toBe("05");
+    expect(formatBotScheduleTimeField("09")).toBe("09");
+    expect(formatBotScheduleTimeField("")).toBe("");
+    expect(screenSource).toContain("formatBotScheduleTimeField(props.draft.hour)");
+    expect(screenSource).toContain("formatBotScheduleTimeField(props.draft.minute)");
+  });
+
+  it("hides the Lark webhook URL until an account ID exists and copies the encoded full URL", () => {
+    expect(botLarkWebhookUrl("", "https://host.test")).toBeNull();
+    expect(botLarkWebhookUrl("   ", null)).toBeNull();
+    expect(botLarkWebhookUrl("main lark/bot", "https://host.test")).toBe(
+      "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
+    );
+    expect(botLarkWebhookUrl("main-lark-bot")).toBe("/bot-connectors/lark/webhook/main-lark-bot");
+
+    const connectors = section(
+      screenSource,
+      "function ConnectorsCard",
+      "type BotProfileUpdateInput",
+    );
+    expect(connectors).toContain("larkWebhookUrl === null ? null : (");
+    expect(connectors).not.toContain(":accountId");
+    expect(connectors).toContain("Clipboard.setStringAsync(larkWebhookUrl)");
+    expect(connectors).toContain("copiedWebhook ? gt`Copied` : gt`Copy`");
+    expect(connectors).toContain(
+      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
+    );
+    expect(connectors).toContain("verificationError === null ? null : (");
+    expect(connectors).toContain("Enter the Lark verification token.");
+  });
+
+  it("gates Disconnect on paired/configured and falls back blank display names", () => {
+    expect(botConnectorAccountCanDisconnect("paired")).toBe(true);
+    expect(botConnectorAccountCanDisconnect("configured")).toBe(true);
+    expect(botConnectorAccountCanDisconnect("disconnected")).toBe(false);
+    expect(botConnectorAccountCanDisconnect("revoked")).toBe(false);
+    expect(botConnectorAccountCanDisconnect("error")).toBe(false);
+
+    const account: BotConnectorAccountViewLike = {
+      accountId: "telegram-1",
+      botId: String(BOT_ID),
+      platform: "telegram",
+      externalAccountId: "tg-42",
+      displayName: "  ",
+      status: "paired",
+      updatedAt: SNAPSHOT_TIMESTAMP,
+    };
+    expect(botConnectorAccountSummaryFromView(account).displayName).toBe("tg-42");
+    expect(
+      botConnectorAccountSummaryFromView({ ...account, displayName: "Release bot" }).displayName,
+    ).toBe("Release bot");
+
+    const connectors = section(
+      screenSource,
+      "function ConnectorsCard",
+      "type BotProfileUpdateInput",
+    );
+    expect(connectors).toContain("botConnectorAccountCanDisconnect(account.status)");
+    expect(connectors).not.toContain('account.status === "revoked"');
+    expect(connectors).toContain("account.displayName.trim().length > 0");
+  });
+
+  it("offers recurring-only proactive recipes and appends the zone label once", () => {
+    expect([...BOT_RECURRING_SCHEDULE_PRESET_KINDS]).toEqual([
+      "daily",
+      "weekdays",
+      "weekly",
+      "hourly",
+      "custom",
+    ]);
+    expect(BOT_RECURRING_SCHEDULE_PRESET_KINDS).not.toContain("event");
+    expect(BOT_RECURRING_SCHEDULE_PRESET_KINDS).not.toContain("once");
+
+    const zone = "America/Los_Angeles";
+    const zoneLabel = friendlyTimeZoneLabel(zone);
+    const humanized = humanizeBotSchedule("0 9 * * *", zone);
+    expect(humanized).toContain(`Every day at 9:00 AM ${zoneLabel}`);
+    const withoutZone = humanizeBotSchedule("0 9 * * *", zone, { includeTimeZone: false });
+    expect(withoutZone).toBe("Every day at 9:00 AM");
+    expect(withoutZone).not.toContain(zoneLabel);
+    const rowLabel = `${withoutZone} · ${zoneLabel}`;
+    expect(rowLabel.split(zoneLabel)).toHaveLength(2);
+    expect(rowLabel).not.toContain(zone);
+
+    const row = section(screenSource, "function AutomationRow", "function AutomationsCard");
+    expect(row).toContain("includeTimeZone: false");
+    expect(row).toContain("friendlyTimeZoneLabel(automation.timeZone)");
+    expect(row).toContain("automation.onceAt");
+    expect(row).toContain("`once:${automation.onceAt}`");
+    expect(row).not.toContain("· ${{ timeZone: automation.timeZone }}");
+    expect(row).not.toContain("timeZone: automation.timeZone");
+  });
+
+  it("curates the timezone picker and keeps pinned bots inside their assigned folders", () => {
+    const localOptions = botTimeZoneOptions("Asia/Shanghai");
+    expect(localOptions[0]).toEqual({
+      value: "Asia/Shanghai",
+      label: friendlyTimeZoneLabel("Asia/Shanghai"),
+    });
+    expect(localOptions.map((option) => option.value)).toEqual([
+      "Asia/Shanghai",
+      "UTC",
+      "America/Los_Angeles",
+      "America/New_York",
+      "Europe/London",
+      "Asia/Tokyo",
+    ]);
+    expect(botTimeZoneOptions("UTC").map((option) => option.value)).toEqual([
+      "UTC",
+      "America/Los_Angeles",
+      "America/New_York",
+      "Europe/London",
+      "Asia/Shanghai",
+      "Asia/Tokyo",
+    ]);
+    expect(localOptions.every((option) => option.label.length > 0)).toBe(true);
+
+    const automations = section(
+      screenSource,
+      "function AutomationsCard",
+      "function BackupAndImportCard",
+    );
+    expect(automations).toContain("botTimeZoneOptions()");
+    expect(automations).toContain("{gt`Custom`}");
+    expect(automations).toContain("isValidIanaTimeZone(timeZone)");
+    expect(screenSource).not.toContain("The time zone is an IANA name");
+    expect(screenSource).not.toContain("placeholder={gt`UTC`}");
+
+    const pinnedInFolder = [
+      botSummary({
+        id: BotId.make("pinned-early"),
+        name: "Pinned early",
+        pinned: true,
+        folderId: BotFolderId.make("f-early"),
+      }),
+      botSummary({
+        id: BotId.make("plain-early"),
+        name: "Plain early",
+        folderId: BotFolderId.make("f-early"),
+      }),
+      botSummary({
+        id: BotId.make("pinned-later"),
+        name: "Pinned later",
+        pinned: true,
+        folderId: BotFolderId.make("f-later"),
+      }),
+    ];
+    const folderRows = [
+      { folderId: "f-later", name: "Later", position: 1, collapsed: false },
+      { folderId: "f-early", name: "Early", position: 0, collapsed: false },
+    ];
+    expect(
+      mobileBotsForFolderView(pinnedInFolder, folderRows, "f-early").map((bot) => bot.name),
+    ).toEqual(["Pinned early", "Plain early"]);
+    expect(
+      mobileBotsForFolderView(pinnedInFolder, folderRows, "f-later").map((bot) => bot.name),
+    ).toEqual(["Pinned later"]);
+    expect(
+      mobileBotsForFolderView(pinnedInFolder, folderRows, null).map((bot) => bot.name),
+    ).toEqual(["Pinned early", "Pinned later", "Plain early"]);
+  });
+
+  it("gives standalone BotStrip and BotHome actions 44pt touch targets", () => {
+    expect(stripSource).toContain(
+      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
+    );
+    expect(stripSource).toContain(
+      "min-h-11 flex-row items-center gap-2 self-start rounded-full border border-dashed",
+    );
+    const suggestions = section(
+      screenSource,
+      "function SuggestionsSection",
+      "function ProactiveSettingsCard",
+    );
+    expect(suggestions).not.toContain('size="compact"');
+    const folders = section(screenSource, "function FoldersCard", "function automationStatusLabel");
+    expect(folders).not.toContain('size="compact"');
   });
 });

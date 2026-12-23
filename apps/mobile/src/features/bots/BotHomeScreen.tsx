@@ -1,3 +1,4 @@
+import * as Clipboard from "expo-clipboard";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useIsFocused, type StaticScreenProps } from "@react-navigation/native";
 import type {
@@ -15,11 +16,14 @@ import {
   botItemStatusLabel,
   botWaitKindLabel,
   botWorkerRunStatusLabel,
+  friendlyTimeZoneLabel,
   humanizeBotSchedule,
+  safeSuggestionLink,
+  suggestionLinkLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useEffect, useState, type ReactNode } from "react";
-import { AppState, Pressable, ScrollView, View } from "react-native";
+import { AppState, Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -33,32 +37,39 @@ import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
+import { usePreparedConnection } from "../../state/session";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
 import {
   BOT_MEMORY_FILES,
+  BOT_PROACTIVE_TIME_ZONE,
   activeBotWorkers,
   botActionTraceChain,
   botAutomationPromptFromView,
   botBackupSummary,
   botBackupVerificationSummary,
   botChatThreadState,
+  botConnectorAccountCanDisconnect,
   botImportApplyReady,
   botImportApplySummary,
-  botLarkWebhookPath,
+  botLarkWebhookUrl,
   botMachineLabel,
   botNeedFallbackTitle,
   botNeedWaitId,
+  botRecurringScheduleDraftFromSchedule,
+  botScheduleDraftDirty,
   botScheduleDraftFromAutomation,
-  botScheduleDraftFromSchedule,
   botScheduleDraftPreview,
   botScheduleDraftToExpression,
   botSwitchMovesAllowed,
+  botTimeZoneOptions,
   botWaitAnswerNotice,
   botWaitVersion,
   defaultAutomationTimeZone,
   defaultBotScheduleDraft,
+  formatBotScheduleTimeField,
+  isValidIanaTimeZone,
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
   resolveBotReconfirmTargetEnvironmentId,
@@ -69,7 +80,6 @@ import {
   type BotProactiveLookAroundDraft,
   type BotProactiveTidyUpDraft,
   type BotScheduleDraft,
-  type BotSchedulePresetKind,
   type BotWaitDecisionKind,
   type MobileBotWorkerSummary,
 } from "./botLogic";
@@ -213,7 +223,10 @@ function ToggleRow(props: {
   );
 }
 
-const SCHEDULE_PRESET_KINDS = ["daily", "weekdays", "weekly", "hourly", "event"] as const;
+const RECURRING_SCHEDULE_PRESET_KINDS = ["daily", "weekdays", "weekly", "hourly"] as const;
+const SCHEDULE_PRESET_KINDS = [...RECURRING_SCHEDULE_PRESET_KINDS, "event"] as const;
+type SchedulePresetOptionKind = (typeof SCHEDULE_PRESET_KINDS)[number];
+type SchedulePickerPresetKind = SchedulePresetOptionKind | "custom";
 
 const WEEKDAY_PILLS = [1, 2, 3, 4, 5, 6, 0] as const;
 
@@ -222,16 +235,19 @@ function SchedulePresetPicker(props: {
   readonly onChange: (draft: BotScheduleDraft) => void;
   readonly disabled?: boolean;
   readonly previewTimeZone?: string;
+  readonly allowEvent?: boolean;
 }) {
   const gt = useGT();
   const [advancedOpen, setAdvancedOpen] = useState(props.draft.kind === "custom");
   const advancedVisible = advancedOpen || props.draft.kind === "custom";
+  const presetKinds =
+    props.allowEvent === false ? RECURRING_SCHEDULE_PRESET_KINDS : SCHEDULE_PRESET_KINDS;
   const weekdayLabels = [gt`Sun`, gt`Mon`, gt`Tue`, gt`Wed`, gt`Thu`, gt`Fri`, gt`Sat`];
-  const presetLabels: Readonly<Record<(typeof SCHEDULE_PRESET_KINDS)[number], string>> = {
+  const presetLabels: Readonly<Record<SchedulePresetOptionKind, string>> = {
     daily: gt`Daily`,
     weekdays: gt`Weekdays`,
     weekly: gt`Weekly`,
-    hourly: gt`Hourly`,
+    hourly: gt`Every N hours`,
     event: gt`Event`,
   };
   const eventOptions: ReadonlyArray<{ readonly source: string; readonly label: string }> = [
@@ -243,7 +259,7 @@ function SchedulePresetPicker(props: {
   ];
   const preview = botScheduleDraftPreview(props.draft, props.previewTimeZone);
 
-  const selectKind = (kind: BotSchedulePresetKind) => {
+  const selectKind = (kind: SchedulePickerPresetKind) => {
     props.onChange({ ...props.draft, kind });
   };
 
@@ -257,7 +273,7 @@ function SchedulePresetPicker(props: {
   return (
     <View className="gap-2">
       <View className="flex-row flex-wrap gap-2">
-        {SCHEDULE_PRESET_KINDS.map((kind) => (
+        {presetKinds.map((kind) => (
           <BotPill
             key={kind}
             label={presetLabels[kind]}
@@ -267,6 +283,9 @@ function SchedulePresetPicker(props: {
           />
         ))}
       </View>
+      {props.draft.kind === "once" ? (
+        <Text className="text-sm text-foreground">{gt`Runs once`}</Text>
+      ) : null}
       {props.draft.kind === "daily" ||
       props.draft.kind === "weekdays" ||
       props.draft.kind === "weekly" ? (
@@ -292,7 +311,15 @@ function SchedulePresetPicker(props: {
               maxLength={2}
               value={props.draft.hour}
               editable={!props.disabled}
-              onChangeText={(hour) => props.onChange({ ...props.draft, hour })}
+              onChangeText={(hour) =>
+                props.onChange({ ...props.draft, hour: hour.replace(/\D/g, "").slice(0, 2) })
+              }
+              onBlur={() =>
+                props.onChange({
+                  ...props.draft,
+                  hour: formatBotScheduleTimeField(props.draft.hour),
+                })
+              }
               className="w-20"
             />
             <Text className="text-base font-t3-bold text-foreground">:</Text>
@@ -303,7 +330,15 @@ function SchedulePresetPicker(props: {
               maxLength={2}
               value={props.draft.minute}
               editable={!props.disabled}
-              onChangeText={(minute) => props.onChange({ ...props.draft, minute })}
+              onChangeText={(minute) =>
+                props.onChange({ ...props.draft, minute: minute.replace(/\D/g, "").slice(0, 2) })
+              }
+              onBlur={() =>
+                props.onChange({
+                  ...props.draft,
+                  minute: formatBotScheduleTimeField(props.draft.minute),
+                })
+              }
               className="w-20"
             />
             <Text className="text-xs text-foreground-muted">{gt`24-hour time`}</Text>
@@ -326,7 +361,7 @@ function SchedulePresetPicker(props: {
           <Text className="text-sm text-foreground-muted">{gt`hours`}</Text>
         </View>
       ) : null}
-      {props.draft.kind === "event" ? (
+      {props.draft.kind === "event" && props.allowEvent !== false ? (
         <View className="gap-2">
           <View className="flex-row flex-wrap gap-2">
             {eventOptions.map((option) => (
@@ -2029,6 +2064,8 @@ const BOT_CONNECTOR_PLATFORMS: ReadonlyArray<BotConnectorPlatform> = ["telegram"
 
 function ConnectorsCard(props: {
   readonly botId: string | null;
+  readonly environmentId: EnvironmentId | null;
+  readonly serverBaseUrl: string | null;
   readonly accounts: ReadonlyArray<BotConnectorAccountSummary>;
   readonly onConnect: MobileBotHomeReturn["connectConnector"];
   readonly onDisconnect: MobileBotHomeReturn["disconnectConnector"];
@@ -2042,17 +2079,48 @@ function ConnectorsCard(props: {
   const [appSecret, setAppSecret] = useState("");
   const [verificationToken, setVerificationToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
+  const [verificationError, setVerificationError] = useState<string | null>(null);
   const [allowedSenderIds, setAllowedSenderIds] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- write-only secrets must not survive a bot, environment or platform change, or a closed screen
+  useEffect(() => {
+    const secretScope = `${props.botId ?? ""}:${String(props.environmentId ?? "")}:${platform}`;
+    return () => {
+      if (secretScope.length === 0) return;
+      setBotToken("");
+      setAppSecret("");
+      setVerificationToken("");
+      setSigningSecret("");
+      setVerificationError(null);
+      setCopiedWebhook(false);
+    };
+  }, [props.botId, props.environmentId, platform]);
+
+  const larkWebhookUrl =
+    platform === "lark" ? botLarkWebhookUrl(accountId, props.serverBaseUrl) : null;
+
+  const copyWebhookUrl = async () => {
+    if (larkWebhookUrl === null) return;
+    await Clipboard.setStringAsync(larkWebhookUrl).catch(() => undefined);
+    setCopiedWebhook(true);
+  };
 
   const connect = async () => {
     if (props.botId === null) {
       setError(gt`Open a saved bot before connecting an account.`);
       return;
     }
+    if (platform === "lark" && verificationToken.trim().length === 0) {
+      setError(null);
+      setVerificationError(gt`Enter the Lark verification token.`);
+      return;
+    }
+    setVerificationError(null);
     setBusy("connect");
     setError(null);
     const senderIds = allowedSenderIds
@@ -2071,14 +2139,14 @@ function ConnectorsCard(props: {
           ? { botToken }
           : { appId, appSecret, verificationToken, signingSecret },
     });
-    // Secrets are write-only on the server, so clear the local copies right after submit.
-    setBotToken("");
-    setAppSecret("");
-    setVerificationToken("");
-    setSigningSecret("");
     const result = await pending;
     if (result !== null) {
       if (result.ok) {
+        // Secrets are write-only: only clear after the server accepted them.
+        setBotToken("");
+        setAppSecret("");
+        setVerificationToken("");
+        setSigningSecret("");
         setAccountId("");
         setDisplayName("");
         setAppId("");
@@ -2127,13 +2195,15 @@ function ConnectorsCard(props: {
             >
               <View className="min-w-0 flex-1">
                 <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                  {account.displayName}
+                  {account.displayName.trim().length > 0
+                    ? account.displayName
+                    : account.externalAccountId}
                 </Text>
                 <Text selectable className="text-xs text-foreground-muted">
                   {gt`${{ platform: connectorPlatformLabel(account.platform, gt) }} · ${{ status: botConnectorStatusLabel(account.status) }}`}
                 </Text>
               </View>
-              {account.status === "revoked" ? null : (
+              {botConnectorAccountCanDisconnect(account.status) ? (
                 <Button
                   label={gt`Disconnect`}
                   size="compact"
@@ -2142,7 +2212,7 @@ function ConnectorsCard(props: {
                   disabled={busy !== null}
                   onPress={() => disconnect(account)}
                 />
-              )}
+              ) : null}
             </View>
           ))}
         </View>
@@ -2159,24 +2229,29 @@ function ConnectorsCard(props: {
               label={option === "telegram" ? gt`Telegram` : gt`Lark`}
               selected={platform === option}
               disabled={busy !== null}
-              onPress={() => setPlatform(option)}
+              onPress={() => {
+                setPlatform(option);
+                setVerificationError(null);
+              }}
             />
           ))}
         </View>
-        <AppTextInput
-          accessibilityLabel={gt`Connector account ID`}
-          placeholder={gt`Account ID`}
-          autoCapitalize="none"
-          autoCorrect={false}
-          value={accountId}
-          onChangeText={setAccountId}
-        />
-        <AppTextInput
-          accessibilityLabel={gt`Connector display name`}
-          placeholder={gt`Display name (optional)`}
-          value={displayName}
-          onChangeText={setDisplayName}
-        />
+        <View className="gap-1">
+          <AppTextInput
+            accessibilityLabel={gt`Connector account ID`}
+            placeholder={gt`Account ID`}
+            autoCapitalize="none"
+            autoCorrect={false}
+            value={accountId}
+            onChangeText={(value) => {
+              setAccountId(value);
+              setCopiedWebhook(false);
+            }}
+          />
+          <Text className="text-xs text-foreground-muted">
+            {gt`Short label for this bot account, e.g. main-lark-bot.`}
+          </Text>
+        </View>
         {platform === "telegram" ? (
           <View className="gap-1">
             <AppTextInput
@@ -2197,7 +2272,6 @@ function ConnectorsCard(props: {
             <AppTextInput
               accessibilityLabel={gt`Lark App ID`}
               placeholder={gt`App ID`}
-              secureTextEntry
               autoCapitalize="none"
               autoCorrect={false}
               value={appId}
@@ -2212,27 +2286,48 @@ function ConnectorsCard(props: {
               value={appSecret}
               onChangeText={setAppSecret}
             />
-            <AppTextInput
-              accessibilityLabel={gt`Lark verification token`}
-              placeholder={gt`Verification token`}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={verificationToken}
-              onChangeText={setVerificationToken}
-            />
-            <AppTextInput
-              accessibilityLabel={gt`Lark signing secret`}
-              placeholder={gt`Signing secret (optional)`}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={signingSecret}
-              onChangeText={setSigningSecret}
-            />
-            <Text className="text-xs text-foreground-muted">
-              {gt`In Lark, send events to the webhook path ${{ path: botLarkWebhookPath(accountId) }}.`}
-            </Text>
+            <View className="gap-1">
+              <AppTextInput
+                accessibilityLabel={gt`Lark verification token`}
+                placeholder={gt`Verification token (required)`}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={verificationToken}
+                onChangeText={(value) => {
+                  setVerificationToken(value);
+                  setVerificationError(null);
+                }}
+              />
+              {verificationError === null ? null : (
+                <Text className="text-xs text-danger-foreground">{verificationError}</Text>
+              )}
+            </View>
+            {larkWebhookUrl === null ? null : (
+              <View className="gap-1.5 rounded-xl border border-border-subtle bg-card p-3">
+                <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+                  {gt`Lark webhook URL`}
+                </Text>
+                <Text selectable className="text-xs text-foreground">
+                  {larkWebhookUrl}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={copiedWebhook ? gt`Webhook URL copied` : gt`Copy webhook URL`}
+                  onPress={() => void copyWebhookUrl()}
+                  className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-3.5 active:opacity-70"
+                >
+                  <SymbolView
+                    name={copiedWebhook ? "checkmark" : "doc.on.doc"}
+                    size={14}
+                    tintColorClassName="accent-icon"
+                  />
+                  <Text className="text-sm font-t3-medium text-foreground">
+                    {copiedWebhook ? gt`Copied` : gt`Copy`}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
           </View>
         )}
         <Pressable
@@ -2254,12 +2349,10 @@ function ConnectorsCard(props: {
         {advancedOpen ? (
           <View className="gap-2">
             <AppTextInput
-              accessibilityLabel={gt`Allowed sender IDs`}
-              placeholder={gt`Allowed sender IDs (comma separated)`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={allowedSenderIds}
-              onChangeText={setAllowedSenderIds}
+              accessibilityLabel={gt`Connector display name`}
+              placeholder={gt`Display name (optional)`}
+              value={displayName}
+              onChangeText={setDisplayName}
             />
             <AppTextInput
               accessibilityLabel={gt`Pairing code`}
@@ -2269,11 +2362,27 @@ function ConnectorsCard(props: {
               value={pairingCode}
               onChangeText={setPairingCode}
             />
+            <AppTextInput
+              accessibilityLabel={gt`Allowed sender IDs`}
+              placeholder={gt`Allowed sender IDs (comma separated)`}
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={allowedSenderIds}
+              onChangeText={setAllowedSenderIds}
+            />
+            {platform === "lark" ? (
+              <AppTextInput
+                accessibilityLabel={gt`Lark signing secret`}
+                placeholder={gt`Signing secret (optional)`}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={signingSecret}
+                onChangeText={setSigningSecret}
+              />
+            ) : null}
           </View>
         ) : null}
-        <Text className="text-xs text-foreground-muted">
-          {gt`The account ID is the Telegram or Lark account this bot should answer as.`}
-        </Text>
         <Button
           label={gt`Connect`}
           size="compact"
@@ -2295,57 +2404,148 @@ type BotProfileUpdateInput = {
 
 function SuggestionsSection(props: {
   readonly suggestions: ReadonlyArray<BotSuggestionView>;
+  readonly environmentId: EnvironmentId | null;
+  readonly homeChat: BotChatView | null;
+  readonly onOpenHomeChat: MobileBotHomeReturn["openHomeChat"];
   readonly onAccept: MobileBotHomeReturn["acceptSuggestion"];
   readonly onDismiss: MobileBotHomeReturn["dismissSuggestion"];
 }) {
   const gt = useGT();
+  const openThread = useOpenThread();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [started, setStarted] = useState<{
+    readonly title: string;
+    readonly startedThreadId: ThreadId | null;
+  } | null>(null);
   if (props.suggestions.length === 0) return null;
 
-  const act = async (suggestionId: string, action: "start" | "dismiss") => {
-    setBusy(`${action}:${suggestionId}`);
+  const openStarted = async (startedThreadId: ThreadId | null) => {
+    if (startedThreadId !== null && props.environmentId !== null) {
+      openThread({
+        environmentId: String(props.environmentId),
+        threadId: String(startedThreadId),
+      });
+      return;
+    }
+    const currentTarget = botChatThreadState(props.homeChat).target;
+    if (currentTarget !== null) {
+      openThread({
+        environmentId: String(currentTarget.environmentId),
+        threadId: String(currentTarget.threadId),
+      });
+      return;
+    }
+    const result = await props.onOpenHomeChat();
+    if (result === null || !result.ok) return;
+    const target = botChatThreadState(result.value.chat).target;
+    if (target === null) return;
+    openThread({
+      environmentId: String(target.environmentId),
+      threadId: String(target.threadId),
+    });
+  };
+
+  const start = async (suggestion: BotSuggestionView) => {
+    setBusy(`start:${suggestion.suggestionId}`);
     setError(null);
-    const result =
-      action === "start" ? await props.onAccept(suggestionId) : await props.onDismiss(suggestionId);
-    if (result !== null && !result.ok) setError(errorMessage(result));
+    const result = await props.onAccept(suggestion.suggestionId);
     setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setStarted({
+      title: suggestion.title,
+      startedThreadId: result.startedThreadId,
+    });
+  };
+
+  const dismiss = async (suggestionId: string) => {
+    setBusy(`dismiss:${suggestionId}`);
+    setError(null);
+    const result = await props.onDismiss(suggestionId);
+    setBusy(null);
+    if (result !== null && !result.ok) setError(errorMessage(result));
   };
 
   return (
     <BotCard title={gt`Suggestions`} subtitle={gt`Next steps your bot found for you`}>
-      {props.suggestions.map((suggestion) => (
-        <View
-          key={suggestion.suggestionId}
-          className="gap-2 rounded-xl border border-border-subtle p-3"
-        >
-          <Text className="font-t3-medium text-foreground">{suggestion.title}</Text>
-          {suggestion.why.trim().length === 0 ? null : (
-            <Text className="text-xs text-foreground-muted">{suggestion.why}</Text>
-          )}
-          {suggestion.ask.trim().length === 0 ? null : (
-            <Text className="text-sm text-foreground">{suggestion.ask}</Text>
-          )}
-          <View className="flex-row flex-wrap gap-2">
-            <Button
-              label={gt`Start`}
-              size="compact"
-              tone="primary"
-              loading={busy === `start:${suggestion.suggestionId}`}
-              disabled={busy !== null}
-              onPress={() => void act(suggestion.suggestionId, "start")}
+      {started === null ? null : (
+        <View className="gap-2 rounded-xl border border-border bg-card p-3">
+          <Text className="text-sm font-t3-medium text-foreground">
+            {gt`Started "${{ title: started.title }}"`}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Open chat`}
+            onPress={() => void openStarted(started.startedThreadId)}
+            className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-secondary px-4 active:opacity-70"
+          >
+            <SymbolView
+              name="bubble.left"
+              size={16}
+              tintColorClassName="accent-secondary-foreground"
             />
-            <Button
-              label={gt`Dismiss`}
-              size="compact"
-              tone="secondary"
-              loading={busy === `dismiss:${suggestion.suggestionId}`}
-              disabled={busy !== null}
-              onPress={() => void act(suggestion.suggestionId, "dismiss")}
-            />
-          </View>
+            <Text className="text-sm font-t3-medium text-secondary-foreground">
+              {gt`Open chat`}
+            </Text>
+          </Pressable>
         </View>
-      ))}
+      )}
+      {props.suggestions.map((suggestion) => {
+        const link = safeSuggestionLink(suggestion.link);
+        return (
+          <View
+            key={suggestion.suggestionId}
+            className="gap-2 rounded-xl border border-border-subtle p-3"
+          >
+            <Text className="font-t3-medium text-foreground">{suggestion.title}</Text>
+            {suggestion.why.trim().length === 0 ? null : (
+              <Text className="text-xs text-foreground-muted">{suggestion.why}</Text>
+            )}
+            {suggestion.ask.trim().length === 0 ? null : (
+              <Text className="text-sm text-foreground">{suggestion.ask}</Text>
+            )}
+            {link === null ? null : (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel={suggestionLinkLabel(link)}
+                onPress={() => {
+                  void Linking.openURL(link).catch(() => undefined);
+                }}
+                className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-3.5 active:opacity-70"
+              >
+                <SymbolView
+                  name="arrow.up.right"
+                  size={14}
+                  tintColorClassName="accent-icon-muted"
+                />
+                <Text numberOfLines={1} className="text-sm font-t3-medium text-primary-text">
+                  {suggestionLinkLabel(link)}
+                </Text>
+              </Pressable>
+            )}
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                label={gt`Start`}
+                tone="primary"
+                loading={busy === `start:${suggestion.suggestionId}`}
+                disabled={busy !== null}
+                onPress={() => void start(suggestion)}
+              />
+              <Button
+                label={gt`Dismiss`}
+                tone="secondary"
+                loading={busy === `dismiss:${suggestion.suggestionId}`}
+                disabled={busy !== null}
+                onPress={() => void dismiss(suggestion.suggestionId)}
+              />
+            </View>
+          </View>
+        );
+      })}
       {error === null ? null : <Notice tone="danger" message={error} />}
     </BotCard>
   );
@@ -2404,24 +2604,33 @@ function ProactiveSettingsContent(props: {
   const gt = useGT();
   const [lookAroundEnabled, setLookAroundEnabled] = useState(props.proactive.lookAround.enabled);
   const [lookAroundSchedule, setLookAroundSchedule] = useState<BotScheduleDraft>(() =>
-    botScheduleDraftFromSchedule(props.proactive.lookAround.schedule),
+    botRecurringScheduleDraftFromSchedule(props.proactive.lookAround.schedule),
   );
   const [lookAroundFocus, setLookAroundFocus] = useState(props.proactive.lookAround.focus);
   const [tidyUpEnabled, setTidyUpEnabled] = useState(props.proactive.tidyUp.enabled);
   const [tidyUpSchedule, setTidyUpSchedule] = useState<BotScheduleDraft>(() =>
-    botScheduleDraftFromSchedule(props.proactive.tidyUp.schedule),
+    botRecurringScheduleDraftFromSchedule(props.proactive.tidyUp.schedule),
   );
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [lookAroundError, setLookAroundError] = useState<string | null>(null);
+  const [tidyUpError, setTidyUpError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const disabled = busy !== null;
+  const lookAroundDirty =
+    lookAroundEnabled !== props.proactive.lookAround.enabled ||
+    lookAroundFocus.trim() !== props.proactive.lookAround.focus.trim() ||
+    botScheduleDraftDirty(lookAroundSchedule, props.proactive.lookAround.schedule);
+  const tidyUpDirty =
+    tidyUpEnabled !== props.proactive.tidyUp.enabled ||
+    botScheduleDraftDirty(tidyUpSchedule, props.proactive.tidyUp.schedule);
 
   const persistLookAround = async (): Promise<boolean> => {
     const expression = botScheduleDraftToExpression(lookAroundSchedule);
     if (!expression.ok) {
-      setError(expression.message);
+      setLookAroundError(expression.message);
       return false;
     }
+    setLookAroundError(null);
     const draft: BotProactiveLookAroundDraft = {
       enabled: lookAroundEnabled,
       schedule: expression.value,
@@ -2430,7 +2639,7 @@ function ProactiveSettingsContent(props: {
     const result = await props.onSave({ lookAround: draft });
     if (result === null) return false;
     if (!result.ok) {
-      setError(errorMessage(result));
+      setLookAroundError(errorMessage(result));
       return false;
     }
     return true;
@@ -2438,7 +2647,7 @@ function ProactiveSettingsContent(props: {
 
   const saveLookAround = async () => {
     setBusy("save-look");
-    setError(null);
+    setLookAroundError(null);
     setNotice(null);
     const saved = await persistLookAround();
     if (saved) setNotice(gt`Look Around saved.`);
@@ -2447,18 +2656,21 @@ function ProactiveSettingsContent(props: {
 
   const lookNow = async () => {
     setBusy("run-look");
-    setError(null);
+    setLookAroundError(null);
     setNotice(null);
-    const saved = await persistLookAround();
-    if (!saved) {
-      setBusy(null);
-      return;
+    const dirty = lookAroundDirty;
+    if (dirty) {
+      const saved = await persistLookAround();
+      if (!saved) {
+        setBusy(null);
+        return;
+      }
     }
     const result = await props.onRunNow("look_around");
     if (result === null || !result.ok) {
-      if (result !== null) setError(errorMessage(result));
+      if (result !== null) setLookAroundError(errorMessage(result));
     } else {
-      setNotice(gt`Looking around now.`);
+      setNotice(dirty ? gt`Saved and looking around...` : gt`Looking around...`);
     }
     setBusy(null);
   };
@@ -2466,9 +2678,10 @@ function ProactiveSettingsContent(props: {
   const persistTidyUp = async (): Promise<boolean> => {
     const expression = botScheduleDraftToExpression(tidyUpSchedule);
     if (!expression.ok) {
-      setError(expression.message);
+      setTidyUpError(expression.message);
       return false;
     }
+    setTidyUpError(null);
     const draft: BotProactiveTidyUpDraft = {
       enabled: tidyUpEnabled,
       schedule: expression.value,
@@ -2476,7 +2689,7 @@ function ProactiveSettingsContent(props: {
     const result = await props.onSave({ tidyUp: draft });
     if (result === null) return false;
     if (!result.ok) {
-      setError(errorMessage(result));
+      setTidyUpError(errorMessage(result));
       return false;
     }
     return true;
@@ -2484,7 +2697,7 @@ function ProactiveSettingsContent(props: {
 
   const saveTidyUp = async () => {
     setBusy("save-tidy");
-    setError(null);
+    setTidyUpError(null);
     setNotice(null);
     const saved = await persistTidyUp();
     if (saved) setNotice(gt`Memory Upkeep saved.`);
@@ -2493,33 +2706,49 @@ function ProactiveSettingsContent(props: {
 
   const tidyNow = async () => {
     setBusy("run-tidy");
-    setError(null);
+    setTidyUpError(null);
     setNotice(null);
-    const saved = await persistTidyUp();
-    if (!saved) {
-      setBusy(null);
-      return;
+    const dirty = tidyUpDirty;
+    if (dirty) {
+      const saved = await persistTidyUp();
+      if (!saved) {
+        setBusy(null);
+        return;
+      }
     }
     const result = await props.onRunNow("tidy_up");
     if (result === null || !result.ok) {
-      if (result !== null) setError(errorMessage(result));
+      if (result !== null) setTidyUpError(errorMessage(result));
     } else {
-      setNotice(gt`Memory tidied.`);
+      setNotice(dirty ? gt`Saved and tidying memory...` : gt`Tidying memory...`);
     }
     setBusy(null);
   };
 
   const undoLastTidy = async () => {
     setBusy("undo-tidy");
-    setError(null);
+    setTidyUpError(null);
     setNotice(null);
     const result = await props.onUndoTidy();
     if (result === null || !result.ok) {
-      if (result !== null) setError(errorMessage(result));
+      if (result !== null) setTidyUpError(errorMessage(result));
     } else {
       setNotice(gt`Restored the memory from before the tidy.`);
     }
     setBusy(null);
+  };
+
+  const confirmUndoLastTidy = () => {
+    if (props.lastTidyRevisionId === null) return;
+    Dialog.confirm({
+      title: gt`Undo last tidy?`,
+      message: gt`Restores memory from before the last tidy-up.`,
+      confirmText: gt`Undo last tidy`,
+      destructive: true,
+      onConfirm: () => {
+        void undoLastTidy();
+      },
+    });
   };
 
   return (
@@ -2537,9 +2766,15 @@ function ProactiveSettingsContent(props: {
         />
         <SchedulePresetPicker
           draft={lookAroundSchedule}
-          onChange={setLookAroundSchedule}
+          onChange={(draft) => {
+            setLookAroundSchedule(draft);
+            setLookAroundError(null);
+          }}
           disabled={disabled}
+          allowEvent={false}
+          previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
         />
+        {lookAroundError === null ? null : <Notice tone="danger" message={lookAroundError} />}
         <AppTextInput
           accessibilityLabel={gt`Look Around focus`}
           placeholder={gt`What should it keep an eye on? (optional)`}
@@ -2551,15 +2786,13 @@ function ProactiveSettingsContent(props: {
           <Button
             label={gt`Save`}
             accessibilityLabel={gt`Save Look Around`}
-            size="compact"
             tone="secondary"
             loading={busy === "save-look"}
-            disabled={disabled}
+            disabled={disabled || !lookAroundDirty}
             onPress={() => void saveLookAround()}
           />
           <Button
             label={gt`Look now`}
-            size="compact"
             tone="primary"
             loading={busy === "run-look"}
             disabled={disabled}
@@ -2577,22 +2810,26 @@ function ProactiveSettingsContent(props: {
         />
         <SchedulePresetPicker
           draft={tidyUpSchedule}
-          onChange={setTidyUpSchedule}
+          onChange={(draft) => {
+            setTidyUpSchedule(draft);
+            setTidyUpError(null);
+          }}
           disabled={disabled}
+          allowEvent={false}
+          previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
         />
+        {tidyUpError === null ? null : <Notice tone="danger" message={tidyUpError} />}
         <View className="flex-row flex-wrap gap-2">
           <Button
             label={gt`Save`}
             accessibilityLabel={gt`Save Memory Upkeep`}
-            size="compact"
             tone="secondary"
             loading={busy === "save-tidy"}
-            disabled={disabled}
+            disabled={disabled || !tidyUpDirty}
             onPress={() => void saveTidyUp()}
           />
           <Button
             label={gt`Tidy now`}
-            size="compact"
             tone="primary"
             loading={busy === "run-tidy"}
             disabled={disabled}
@@ -2601,16 +2838,14 @@ function ProactiveSettingsContent(props: {
           {props.lastTidyRevisionId === null ? null : (
             <Button
               label={gt`Undo last tidy`}
-              size="compact"
               tone="secondary"
               loading={busy === "undo-tidy"}
               disabled={disabled}
-              onPress={() => void undoLastTidy()}
+              onPress={confirmUndoLastTidy}
             />
           )}
         </View>
       </View>
-      {error === null ? null : <Notice tone="danger" message={error} />}
       {notice === null ? null : <Notice message={notice} onDismiss={() => setNotice(null)} />}
     </BotCard>
   );
@@ -2770,7 +3005,6 @@ function FoldersCard(props: {
           />
           <Button
             label={gt`Add`}
-            size="compact"
             loading={busy === "create-folder"}
             disabled={disabled || newFolderName.trim().length === 0}
             onPress={() => void createFolder()}
@@ -2789,14 +3023,12 @@ function FoldersCard(props: {
               </Text>
               <Button
                 label={gt`Rename`}
-                size="compact"
                 tone="secondary"
                 disabled={disabled}
                 onPress={() => renameFolder(folder)}
               />
               <Button
                 label={gt`Delete`}
-                size="compact"
                 tone="secondary"
                 disabled={disabled}
                 onPress={() => removeFolder(folder)}
@@ -2839,11 +3071,17 @@ function AutomationRow(props: {
   const active = automation.status === "active" && automation.enabled;
   const nextRun = formatMoment(automation.nextRunAt);
   const lastRun = formatMoment(automation.lastRunAt);
-  const scheduleLabel = humanizeBotSchedule(
+  const scheduleExpression =
     automation.schedule ??
-      (automation.eventSource === null ? null : `event:${automation.eventSource}`),
-    automation.timeZone,
-  );
+    (automation.eventSource
+      ? `event:${automation.eventSource}`
+      : automation.onceAt
+        ? `once:${automation.onceAt}`
+        : "");
+  const scheduleLabel = humanizeBotSchedule(scheduleExpression, automation.timeZone, {
+    includeTimeZone: false,
+  });
+  const timeZoneLabel = friendlyTimeZoneLabel(automation.timeZone);
 
   const setEnabled = async (enabled: boolean) => {
     const result = await props.onSetEnabled(automation.automationId, enabled);
@@ -2869,7 +3107,9 @@ function AutomationRow(props: {
         <Chip size="small" label={automationStatusLabel(automation.status, gt)} selected={active} />
       </View>
       <Text selectable className="text-xs text-foreground-muted">
-        {gt`${{ schedule: scheduleLabel }} · ${{ timeZone: automation.timeZone }}`}
+        {timeZoneLabel.length === 0
+          ? scheduleLabel
+          : gt`${{ schedule: scheduleLabel }} · ${{ timeZone: timeZoneLabel }}`}
       </Text>
       {nextRun === null && lastRun === null ? null : (
         <Text selectable className="text-xs text-foreground-muted">
@@ -2922,6 +3162,8 @@ function AutomationsCard(props: {
     defaultBotScheduleDraft(),
   );
   const [timeZone, setTimeZone] = useState(() => defaultAutomationTimeZone());
+  const [timeZoneOptions] = useState(() => botTimeZoneOptions());
+  const [customTimeZoneOpen, setCustomTimeZoneOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -2933,15 +3175,18 @@ function AutomationsCard(props: {
     setPrompt("");
     setScheduleDraft(defaultBotScheduleDraft());
     setTimeZone(defaultAutomationTimeZone());
+    setCustomTimeZoneOpen(false);
   };
 
   const edit = (automation: BotAutomationView) => {
+    const automationTimeZone = automation.timeZone.trim();
     setEditingId(automation.automationId);
     setEditingStatus(automation.status);
     setTitle(automation.name);
     setPrompt(botAutomationPromptFromView(automation));
     setScheduleDraft(botScheduleDraftFromAutomation(automation));
-    setTimeZone(automation.timeZone);
+    setTimeZone(automationTimeZone);
+    setCustomTimeZoneOpen(!timeZoneOptions.some((option) => option.value === automationTimeZone));
     setError(null);
     setNotice(null);
   };
@@ -2956,6 +3201,11 @@ function AutomationsCard(props: {
       setError(expression.message);
       return;
     }
+    const trimmedTimeZone = timeZone.trim();
+    if (!isValidIanaTimeZone(trimmedTimeZone)) {
+      setError(gt`Enter a valid IANA time zone, such as UTC.`);
+      return;
+    }
     setBusy("upsert");
     setError(null);
     setNotice(null);
@@ -2965,7 +3215,7 @@ function AutomationsCard(props: {
       title,
       prompt,
       schedule: expression.value,
-      timeZone,
+      timeZone: trimmedTimeZone,
       status: editingStatus,
     });
     if (result !== null) {
@@ -3044,20 +3294,56 @@ function AutomationsCard(props: {
             draft={scheduleDraft}
             onChange={setScheduleDraft}
             disabled={busy !== null}
-            previewTimeZone={timeZone}
+            previewTimeZone={isValidIanaTimeZone(timeZone) ? timeZone : undefined}
           />
         </View>
-        <AppTextInput
-          accessibilityLabel={gt`Automation time zone`}
-          placeholder={gt`UTC`}
-          autoCapitalize="none"
-          autoCorrect={false}
-          value={timeZone}
-          onChangeText={setTimeZone}
-        />
-        <Text className="text-xs text-foreground-muted">
-          {gt`The time zone is an IANA name, such as ${{ zone: defaultAutomationTimeZone() }}.`}
-        </Text>
+        <View className="gap-1.5">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {gt`Time zone`}
+          </Text>
+          <View className="flex-row flex-wrap gap-2">
+            {timeZoneOptions.map((option) => (
+              <BotPill
+                key={option.value}
+                label={option.label}
+                selected={!customTimeZoneOpen && timeZone === option.value}
+                disabled={busy !== null}
+                onPress={() => {
+                  setTimeZone(option.value);
+                  setCustomTimeZoneOpen(false);
+                }}
+              />
+            ))}
+            <BotPill
+              label={gt`Custom`}
+              selected={customTimeZoneOpen}
+              disabled={busy !== null}
+              onPress={() => setCustomTimeZoneOpen(true)}
+            />
+          </View>
+          {customTimeZoneOpen ? (
+            <View className="gap-1">
+              <AppTextInput
+                accessibilityLabel={gt`Automation custom time zone`}
+                placeholder={gt`Europe/Berlin`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={timeZone}
+                onChangeText={setTimeZone}
+              />
+              {timeZone.trim().length === 0 || isValidIanaTimeZone(timeZone) ? null : (
+                <Text className="text-xs text-danger-foreground">
+                  {gt`Enter a valid IANA time zone, such as UTC.`}
+                </Text>
+              )}
+            </View>
+          ) : null}
+          {timeZone.trim().length === 0 ? null : (
+            <Text className="text-xs text-foreground-muted">
+              {gt`Schedules run in ${{ zone: friendlyTimeZoneLabel(timeZone) }}.`}
+            </Text>
+          )}
+        </View>
         <View className="flex-row flex-wrap gap-2">
           <Button
             label={editingId === null ? gt`Create automation` : gt`Save automation`}
@@ -3657,6 +3943,9 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   });
   const botId = params.botId;
   const active = useFocusAndForeground();
+  const preparedConnection = usePreparedConnection(environmentId);
+  const serverBaseUrl =
+    preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null;
   const home = useBotHome(environmentId, botId, active);
   const botList = useMobileBots(environmentId, active);
   const [memoryPath, setMemoryPath] = useState<BotMemoryFileName>("SOUL.md");
@@ -3733,6 +4022,9 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                 {home.suggestions.length > 0 ? (
                   <SuggestionsSection
                     suggestions={home.suggestions}
+                    environmentId={environmentId}
+                    homeChat={home.homeChat}
+                    onOpenHomeChat={home.openHomeChat}
                     onAccept={home.acceptSuggestion}
                     onDismiss={home.dismissSuggestion}
                   />
@@ -3839,6 +4131,8 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                       />
                       <ConnectorsCard
                         botId={botId === null ? null : String(botId)}
+                        environmentId={environmentId}
+                        serverBaseUrl={serverBaseUrl}
                         accounts={home.connectorAccounts}
                         onConnect={home.connectConnector}
                         onDisconnect={home.disconnectConnector}

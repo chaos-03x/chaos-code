@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type BotFolderView,
   type BotNeedSummary,
@@ -44,7 +45,9 @@ import {
   MachinePanel,
   NativeChatThread,
   buildBotConnectorCredentials,
+  clearBotConnectorSecretFields,
   larkWebhookPath,
+  larkWebhookUrl,
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
@@ -87,6 +90,7 @@ import {
   useBotsStore,
   createInitialBotsControllerState,
   createMemoryEditorState,
+  effectiveBotTimeZone,
   disabledBotsMessage,
   needsFromBotNow,
   reduceBotsControllerState,
@@ -1072,7 +1076,8 @@ describe("desktop Bot UI render invariants", () => {
     expect(html).toContain("Alpha");
     expect(html).toContain("Beta");
     expect(html).toContain('data-testid="bots-machine-selector"');
-    expect(html).toContain("Environment:");
+    expect(html).toContain('aria-label="Environment"');
+    expect(html).not.toContain("Environment:");
     expect(html).toContain("<ul");
     expect(html).not.toContain('role="listitem"');
     expect(html).toContain('data-testid="bots-collapse-toggle"');
@@ -3938,12 +3943,34 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       environmentId: ENVIRONMENT_ID,
       selectedBotId: BOT_ID,
       selectedBot: botRecord(),
-      automations: [automationFixture({ schedule: "0 18 * * 1,3,5", timeZone: "UTC" })],
+      automations: [
+        automationFixture({ schedule: "0 18 * * 1,3,5", timeZone: "UTC" }),
+        automationFixture({
+          automationId: "auto-event",
+          name: "Watch PRs",
+          schedule: null,
+          eventSource: "pr.changed",
+          timeZone: "America/Los_Angeles",
+        }),
+        automationFixture({
+          automationId: "auto-once",
+          name: "One time",
+          schedule: null,
+          onceAt: "2026-12-25T10:00:00.000Z",
+          timeZone: "America/Los_Angeles",
+        }),
+      ],
     };
     const html = renderToStaticMarkup(
       createElement(AutomationsPanel, { controller, botId: BOT_ID }),
     );
-    expect(html).toContain("Mon, Wed, Fri at 6:00 PM UTC");
+    expect(html).toContain("Mon, Wed, Fri at 6:00 PM");
+    expect(html).toContain("· UTC");
+    expect(html).not.toContain("UTC · UTC");
+    expect(html).toContain("When PR changes · PT");
+    expect(html).toContain("Once on Dec 25, 2026");
+    expect(html).not.toContain("PT · PT");
+    expect(html).not.toContain("America/Los_Angeles");
     expect(html).not.toContain("0 18 * * 1,3,5");
     expect(html).toContain('data-testid="bot-automation-schedule-label-auto-1"');
     expect(html).toContain('data-testid="bot-automation-schedule-preset-daily"');
@@ -3960,16 +3987,38 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).toContain("What should it watch for?");
     expect(html).toContain("Look Around");
     expect(html).toContain("Memory Upkeep");
+    expect(html).toContain('type="time"');
+    expect(html).toContain('value="09:00"');
+    expect(html).toContain('data-testid="bot-proactive-look-schedule-preset-daily"');
+    expect(html).toContain('data-testid="bot-proactive-look-schedule-preset-custom"');
+    expect(html).not.toContain('data-testid="bot-proactive-look-schedule-preset-event"');
+    expect(html).not.toContain('data-testid="bot-proactive-look-schedule-preset-once"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-schedule-preset-event"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-schedule-preset-once"');
+
+    const focusedController: BotsControllerState = {
+      ...controller,
+      selectedBot: botRecord({ timeZone: "America/Los_Angeles" }),
+      proactive: proactiveSettingsFixture({
+        lookAround: { enabled: true, schedule: "0 9 * * *", focus: "release risks" },
+        tidyUp: { enabled: true, schedule: "0 3 * * *" },
+      }),
+    };
+    const focusedHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller: focusedController, botId: BOT_ID }),
+    );
+    expect(focusedHtml).toContain("Every day at 9:00 AM PT");
+    expect(focusedHtml).toContain("Every day at 3:00 AM PT");
+    expect(focusedHtml).not.toContain("America/Los_Angeles");
+    expect(effectiveBotTimeZone(botRecord({ timeZone: "America/Los_Angeles" }))).toBe(
+      "America/Los_Angeles",
+    );
+    expect(effectiveBotTimeZone(null)).toBe(defaultAutomationTimeZone());
   });
 
   it("wires proactive settings, run-now, suggestions and tidy-up undo through the controller", async () => {
     const calls: Record<string, unknown> = {};
-    const tidyRun = automationRunFixture({
-      runId: "run-tidy",
-      trigger: "tidy-up",
-      automationId: "builtin:tidy:bot-1",
-      context: { revision: 7 },
-    });
+    let activeTidyRevision: number | null = 7;
     const lookRun = automationRunFixture({
       runId: "run-look",
       trigger: "look-around",
@@ -3991,15 +4040,31 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         workspaceGet: async () => ({ ok: true, value: workspaceSnapshotFixture() }),
         proactiveGet: async (botId) => {
           calls.proactiveGet = botId;
-          return { ok: true, value: proactiveSettingsFixture() };
+          return { ok: true, value: proactiveSettingsFixture({ lastTidyRevisionId: 12 }) };
         },
         proactiveSave: async (input) => {
           calls.proactiveSave = input;
-          return { ok: true, value: proactiveSettingsFixture({ updatedAt: T1 }) };
+          return {
+            ok: true,
+            value: proactiveSettingsFixture({ updatedAt: T1, lastTidyRevisionId: 13 }),
+          };
         },
         proactiveRunNow: async (input) => {
           calls.proactiveRunNow = input;
-          return { ok: true, value: { run: input.kind === "tidy_up" ? tidyRun : lookRun } };
+          if (input.kind === "tidy_up") {
+            return {
+              ok: true,
+              value: {
+                run: automationRunFixture({
+                  runId: "run-tidy",
+                  trigger: "tidy-up",
+                  automationId: "builtin:tidy:bot-1",
+                  context: activeTidyRevision === null ? {} : { revision: activeTidyRevision },
+                }),
+              },
+            };
+          }
+          return { ok: true, value: { run: lookRun } };
         },
         suggestionsList: async (input) => {
           calls.suggestionsList = input;
@@ -4007,7 +4072,14 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         },
         suggestionsAccept: async (input) => {
           calls.suggestionsAccept = input;
-          return { ok: true, value: { suggestion: accepted } };
+          return {
+            ok: true,
+            value: {
+              suggestion: accepted,
+              startedThreadId: THREAD_ID,
+              startedRunId: RunId.make("run-started"),
+            },
+          };
         },
         suggestionsDismiss: async (input) => {
           calls.suggestionsDismiss = input;
@@ -4035,6 +4107,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     await store.loadProactiveSettings(BOT_ID);
     expect(calls.proactiveGet).toBe(BOT_ID);
     expect(useBotsStore.getState().controller.proactive?.lookAround.focus).toBe("release risks");
+    expect(useBotsStore.getState().controller.lastTidyRevisionId).toBe(12);
 
     const saved = await useBotsStore.getState().saveProactiveSettings(BOT_ID, {
       lookAround: { enabled: false, schedule: "30 9 * * 1-5", focus: "stay calm" },
@@ -4044,6 +4117,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       botId: BOT_ID,
       lookAround: { enabled: false, schedule: "30 9 * * 1-5", focus: "stay calm" },
     });
+    expect(useBotsStore.getState().controller.lastTidyRevisionId).toBe(13);
 
     const look = await useBotsStore.getState().runProactiveNow(BOT_ID, "look_around");
     expect(look.ok).toBe(true);
@@ -4052,8 +4126,26 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
 
     const tidy = await useBotsStore.getState().runProactiveNow(BOT_ID, "tidy_up");
     expect(tidy.ok).toBe(true);
-    expect(tidyRevisionFromRun(tidyRun)).toBe(7);
+    expect(
+      tidyRevisionFromRun(
+        automationRunFixture({
+          runId: "run-tidy",
+          trigger: "tidy-up",
+          automationId: "builtin:tidy:bot-1",
+          context: { revision: 7 },
+        }),
+      ),
+    ).toBe(7);
     expect(tidyRevisionFromRun(lookRun)).toBeNull();
+    expect(useBotsStore.getState().controller.lastTidyRevisionId).toBe(7);
+
+    activeTidyRevision = null;
+    const unchangedTidy = await useBotsStore.getState().runProactiveNow(BOT_ID, "tidy_up");
+    expect(unchangedTidy.ok).toBe(true);
+    expect(useBotsStore.getState().controller.lastTidyRevisionId).toBeNull();
+
+    activeTidyRevision = 7;
+    await useBotsStore.getState().runProactiveNow(BOT_ID, "tidy_up");
     expect(useBotsStore.getState().controller.lastTidyRevisionId).toBe(7);
 
     await useBotsStore.getState().loadSuggestions(BOT_ID);
@@ -4061,7 +4153,11 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(useBotsStore.getState().controller.suggestions).toHaveLength(2);
 
     const acceptedResult = await useBotsStore.getState().acceptSuggestion("suggestion-1");
-    expect(acceptedResult.ok).toBe(true);
+    expect(acceptedResult).toEqual({
+      ok: true,
+      startedThreadId: THREAD_ID,
+      startedRunId: RunId.make("run-started"),
+    });
     expect(calls.suggestionsAccept).toEqual({ suggestionId: "suggestion-1" });
     expect(
       useBotsStore
@@ -4084,13 +4180,45 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(undone.ok).toBe(true);
     expect(calls.tidyUpUndo).toEqual({ botId: BOT_ID, revisionId: 7 });
     expect(useBotsStore.getState().controller.lastTidyRevisionId).toBeNull();
+
+    let state = createInitialBotsControllerState();
+    state = reduceBotsControllerState(state, { type: "select-bot", botId: BOT_ID });
+    state = reduceBotsControllerState(state, { type: "select-bot", botId: null });
+    state = {
+      ...state,
+      selectedBotId: BOT_ID,
+      lastTidyRevisionId: 5,
+    };
+    state = reduceBotsControllerState(state, {
+      type: "proactive-loaded",
+      settings: proactiveSettingsFixture({ lastTidyRevisionId: 9 }),
+    });
+    expect(state.lastTidyRevisionId).toBe(9);
+    state = reduceBotsControllerState(state, {
+      type: "proactive-loaded",
+      settings: proactiveSettingsFixture({ lastTidyRevisionId: null }),
+    });
+    expect(state.lastTidyRevisionId).toBeNull();
+  });
+
+  it("returns suggestion accept failures unchanged", async () => {
+    const failure = { kind: "validation" as const, message: "Suggestion is already dismissed." };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        suggestionsAccept: async () => ({ ok: false, error: failure }),
+      }),
+    );
+    seedSelectedBot();
+    const failed = await useBotsStore.getState().acceptSuggestion("suggestion-1");
+    expect(failed).toEqual({ ok: false, error: failure });
   });
 
   it("renders open suggestions below Needs you with safe links and hides the section when empty", () => {
     expect(safeSuggestionLink("https://example.com/checklist")).toBe(
       "https://example.com/checklist",
     );
-    expect(safeSuggestionLink("http://example.com")).toBe("http://example.com");
+    expect(safeSuggestionLink("http://example.com")).toBe("http://example.com/");
+    expect(safeSuggestionLink("https://user@example.com/x")).toBeNull();
     expect(safeSuggestionLink("javascript:alert(1)")).toBeNull();
     expect(safeSuggestionLink("data:text/html,hi")).toBeNull();
     expect(safeSuggestionLink("not a link")).toBeNull();
@@ -4122,10 +4250,16 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         bots: [botSummary()],
       },
     };
+    const longAsk = "Review the release checklist and flag anything stale. ".repeat(4);
     const withSuggestions: BotsControllerState = {
       ...base,
       suggestions: [
         suggestionFixture(),
+        suggestionFixture({
+          suggestionId: "suggestion-long",
+          title: "Long checklist",
+          ask: longAsk,
+        }),
         suggestionFixture({
           suggestionId: "suggestion-bad-link",
           title: "Avoid unsafe links",
@@ -4153,6 +4287,10 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).toContain('data-testid="bot-suggestion-start-suggestion-1"');
     expect(html).toContain('data-testid="bot-suggestion-dismiss-suggestion-1"');
     expect(html).toContain('href="https://example.com/checklist"');
+    expect(html).toContain("Open example.com");
+    expect(html).not.toContain("Open link");
+    expect(html).toContain("line-clamp-3");
+    expect(html).toContain("Show more");
     expect(html).not.toContain("javascript:alert(1)");
     expect(html).not.toContain("Already handled");
     const suggestionsStart = html.indexOf('data-testid="bot-home-suggestions"');
@@ -4168,6 +4306,18 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       }),
     );
     expect(emptyHtml).not.toContain('data-testid="bot-home-suggestions"');
+
+    const homeSource = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
+    expect(homeSource).toContain("acceptSuggestion(suggestion.suggestionId)");
+    expect(homeSource).toContain('data-testid="bot-home-suggestion-started"');
+    expect(homeSource).toContain('data-testid="bot-home-suggestion-open-chat"');
+    expect(homeSource).toContain("openStartedSuggestionChat");
+    expect(homeSource).toContain("suggestionLinkLabel(link)");
+    expect(homeSource).toContain("line-clamp-3");
+    expect(homeSource).toContain("Show more");
+    expect(homeSource).toContain("Show less");
+    expect(homeSource).toContain("suggestionNotice.title");
+    expect(homeSource).not.toContain("function safeSuggestionLink");
   });
 
   it("submits write-only connector credentials and never keeps secrets in controller state", async () => {
@@ -4196,7 +4346,32 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       signingSecret: "sign-me",
     });
     expect(larkWebhookPath(" lark-1 ")).toBe("/bot-connectors/lark/webhook/lark-1");
-    expect(larkWebhookPath("")).toBe("/bot-connectors/lark/webhook/<accountId>");
+    expect(larkWebhookPath("")).toBe("");
+    expect(larkWebhookPath("my lark/1")).toBe("/bot-connectors/lark/webhook/my%20lark%2F1");
+    expect(larkWebhookUrl("main-lark-bot", "https://app.example.com")).toBe(
+      "https://app.example.com/bot-connectors/lark/webhook/main-lark-bot",
+    );
+    expect(larkWebhookUrl("main-lark-bot", "https://app.example.com/")).toBe(
+      "https://app.example.com/bot-connectors/lark/webhook/main-lark-bot",
+    );
+    expect(larkWebhookUrl("", "https://app.example.com")).toBe("");
+    expect(
+      clearBotConnectorSecretFields({
+        botToken: "tg-secret",
+        apiBaseUrl: "https://api.telegram.org",
+        appId: "cli_123",
+        appSecret: "app-secret",
+        verificationToken: "verify-me",
+        signingSecret: "sign-me",
+      }),
+    ).toEqual({
+      botToken: "",
+      apiBaseUrl: "https://api.telegram.org",
+      appId: "cli_123",
+      appSecret: "",
+      verificationToken: "",
+      signingSecret: "",
+    });
 
     let connectInput: unknown;
     setBotRpcInvokerFactoryForTest(() =>
@@ -4238,20 +4413,40 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(panelHtml).toContain('autoComplete="off"');
     expect(panelHtml).toContain("Create a bot with @BotFather and paste its token here.");
     expect(panelHtml).toContain('data-testid="bot-connector-advanced"');
+    expect(panelHtml).toContain("Short label for this bot account, e.g. main-lark-bot");
+    expect(panelHtml).toContain('placeholder="main-lark-bot"');
+    expect(panelHtml).toContain('data-testid="bot-connector-reset"');
+    expect(panelHtml).not.toContain("&lt;accountId&gt;");
 
     const viewSource = NodeFS.readFileSync(
       new URL("./BotWorkspaceView.tsx", import.meta.url),
       "utf8",
     );
     expect(viewSource).toContain("setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS)");
+    expect(viewSource).toContain("clearBotConnectorSecretFields");
+    expect(viewSource).toContain("finally {");
+    expect(viewSource).toContain("clearSecretFields();");
+    expect(viewSource).toContain("window.location.origin");
+    expect(viewSource).not.toContain("<accountId>");
+    expect(viewSource).toContain('data-testid="bot-connector-lark-webhook"');
+    expect(viewSource).toContain('data-testid="bot-connector-copy-webhook"');
+    expect(viewSource).toContain('data-testid="bot-connector-lark-verification-error"');
+    expect(viewSource).toContain("Verification token is required for Lark.");
     expect(viewSource).toContain("App secret");
     expect(viewSource).toContain("Verification token");
     expect(viewSource).toContain("Signing secret");
     expect(viewSource).toContain("bot-connector-webhook-hint");
+    expect(viewSource).toContain('platform === "lark" && larkWebhook.length > 0');
+    expect(viewSource).toMatch(
+      /data-testid="bot-connector-error">\s*<CircleAlertIcon \/>\s*<AlertDescription>/,
+    );
     const detailsIndex = viewSource.indexOf('data-testid="bot-connector-advanced"');
+    const webhookIndex = viewSource.indexOf('data-testid="bot-connector-lark-webhook"');
     const allowedIndex = viewSource.indexOf("Connector allowed sender IDs");
     const pairingIndex = viewSource.indexOf("Connector pairing code");
     expect(detailsIndex).toBeGreaterThan(-1);
+    expect(webhookIndex).toBeGreaterThan(-1);
+    expect(webhookIndex).toBeLessThan(detailsIndex);
     expect(detailsIndex).toBeLessThan(allowedIndex);
     expect(detailsIndex).toBeLessThan(pairingIndex);
   });
@@ -4266,6 +4461,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         pinned: true,
         folderId: "folder-1",
         position: 5,
+        working: 1,
       }),
       botSummary({ id: THIRD_BOT_ID, name: "Gamma" }),
     ];
@@ -4278,9 +4474,10 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(
       layout.folders.map((group) => [group.folder.folderId, group.bots.map((bot) => bot.id)]),
     ).toEqual([
-      ["folder-1", [BOT_ID]],
+      ["folder-1", [OTHER_BOT_ID, BOT_ID]],
       ["folder-2", []],
     ]);
+    expect(layout.folders[0]?.bots).toHaveLength(2);
     expect(layout.ungrouped.map((bot) => bot.id)).toEqual([THIRD_BOT_ID]);
 
     const searched = groupBotsForHeader(bots, folders, "alpha");
@@ -4318,6 +4515,9 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(groupedHtml).toContain('data-testid="bot-folder-chips-folder-1"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-1"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-3"');
+    expect(groupedHtml.match(/data-testid="bot-chip-bot-2"/g)?.length).toBe(2);
+    expect(groupedHtml).toContain('role="img"');
+    expect(groupedHtml).toContain('aria-label="1 working"');
 
     const collapsedHtml = renderToStaticMarkup(
       createElement(BotTopBar, {
@@ -4437,5 +4637,49 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(viewSource).toContain('data-testid="bot-pin-toggle"');
     expect(viewSource).toContain('data-testid="bot-bot-folder-select"');
     expect(viewSource).toContain('data-testid="bot-folder-create"');
+  });
+
+  it("keeps proactive schedules recurring-only, syncs drafts without remounting, and upgrades schedule controls", () => {
+    const viewSource = NodeFS.readFileSync(
+      new URL("./BotWorkspaceView.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(viewSource).toContain("const RECURRING_SCHEDULE_KINDS");
+    expect(viewSource).toMatch(
+      /RECURRING_SCHEDULE_KINDS[\s\S]*?"daily"[\s\S]*?"weekdays"[\s\S]*?"weekly"[\s\S]*?"hourly"[\s\S]*?"custom"/,
+    );
+    expect(viewSource).toContain("kinds={RECURRING_SCHEDULE_KINDS}");
+    expect(viewSource).toContain("key={botId}");
+    expect(viewSource).not.toContain('settings?.updatedAt ?? "none"');
+    expect(viewSource).toContain("setSyncedSettings(settings)");
+    expect(viewSource).toContain("Saved proactive settings.");
+    expect(viewSource).toContain("Saved and looking around...");
+    expect(viewSource).toContain("Saved and tidying memory...");
+    expect(viewSource).toContain("Looking around...");
+    expect(viewSource).toContain("Tidying memory...");
+    expect(viewSource).toContain(
+      "Restore MEMORY.md and demoted topic files from before the last tidy?",
+    );
+    expect(viewSource).toContain("Confirm undo");
+    expect(viewSource).toContain("setConfirmingUndo(true)");
+    expect(viewSource).not.toContain("window.confirm");
+    expect(viewSource).toContain("persistDraft");
+    expect(viewSource).toContain("hadDirtyDraft");
+
+    expect(viewSource).toContain('type="time"');
+    expect(viewSource).toContain("formatTimeInputValue");
+    expect(viewSource).not.toContain("aria-label={gt`Hour`}");
+    expect(viewSource).not.toContain("aria-label={gt`Minute`}");
+    expect(viewSource).toContain("At least one day is required");
+    expect(viewSource).toContain("onBlur={commitRawExpression}");
+    expect(viewSource).toContain("parseAllowedSchedulePreset");
+    expect(viewSource).toContain("parseScheduleToPreset");
+    expect(viewSource).not.toContain("One-shot");
+    expect(viewSource).toContain("pr.changed");
+    expect(viewSource).toContain("pr.approved");
+    expect(viewSource).toContain("ci.failed");
+    expect(viewSource).toContain('value: "custom"');
+    expect(viewSource).toContain("includeTimeZone: false");
+    expect(viewSource).toContain("friendlyTimeZoneLabel(automation.timeZone)");
   });
 });

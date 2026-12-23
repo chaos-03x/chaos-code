@@ -58,6 +58,7 @@ import {
   NonNegativeInt,
   PositiveInt,
   ProjectId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -3411,6 +3412,8 @@ const BotAutomationView = Schema.Struct({
   config: Schema.Record(Schema.String, Schema.Unknown),
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunAt: Schema.NullOr(IsoDateTime),
+  /** Scheduled instant for a one-shot automation; `schedule` still carries `once:<iso>`. */
+  onceAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -3915,6 +3918,10 @@ const BotAutomationUpsertInput = Schema.Struct({
   timeZone: TrimmedNonEmptyString,
   deliveryTarget: Schema.optionalKey(Schema.NullOr(Schema.String)),
   status: Schema.optionalKey(BotAutomationStatusView),
+  /** Event trigger an automation listens on, when it is not a cron/RRULE schedule. */
+  eventSource: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** One-shot run instant; mirrors the `once:<iso>` schedule form for typed callers. */
+  onceAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 
 const BotAutomationIdInput = Schema.Struct({
@@ -3943,6 +3950,8 @@ export const BotProactiveSettingsView = Schema.Struct({
   botId: BotId,
   lookAround: BotProactiveLookAroundSettings,
   tidyUp: BotProactiveTidyUpSettings,
+  /** Memory revision a Tidy Up pass wrote, so a client can offer one-step undo. */
+  lastTidyRevisionId: Schema.optionalKey(Schema.NullOr(PositiveInt)),
   updatedAt: Schema.NullOr(IsoDateTime),
 });
 export type BotProactiveSettingsView = typeof BotProactiveSettingsView.Type;
@@ -4001,6 +4010,9 @@ export type BotSuggestionActionInput = typeof BotSuggestionActionInput.Type;
 
 export const BotSuggestionActionResult = Schema.Struct({
   suggestion: BotSuggestionView,
+  /** Thread an accepted suggestion started, when accepting it kicked off work. */
+  startedThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  startedRunId: Schema.optionalKey(Schema.NullOr(RunId)),
 });
 export type BotSuggestionActionResult = typeof BotSuggestionActionResult.Type;
 

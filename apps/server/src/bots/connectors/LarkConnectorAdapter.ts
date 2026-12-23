@@ -1,9 +1,12 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Feishu request signatures need synchronous SHA-256 and constant-time comparison.
 /**
  * Feishu / Lark connector adapter for local bot accounts.
  *
  * Reference model: Orca Lark router/bridge/attachments at commit fd496e64a (MIT);
  * adapted to transport-injectable local connector contracts.
  */
+import * as NodeCrypto from "node:crypto";
+
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -85,6 +88,7 @@ export type LarkWebhookVerification =
 /**
  * Verifies a Lark callback before anything else reads it. A challenge must answer with the
  * challenge string; a v2 event envelope carries its verification token in `header.token`.
+ * A missing or blank expected token fails closed: an unverified callback is never accepted.
  */
 export const verifyLarkWebhookEnvelope = (
   payload: unknown,
@@ -94,15 +98,12 @@ export const verifyLarkWebhookEnvelope = (
   if (root === undefined) return { kind: "rejected", reason: "unsupported_payload" };
   const header = asRecord(root.header);
   const expectedToken = options.verificationToken?.trim();
-  if (expectedToken !== undefined) {
-    // An explicitly blank token is a broken configuration, not "no verification";
-    // failing closed keeps it from silently accepting every callback.
-    if (expectedToken.length === 0) {
-      return { kind: "rejected", reason: "verification_token_mismatch" };
-    }
-    const actualToken = (asString(root.token) ?? asString(header?.token))?.trim();
-    if (actualToken !== expectedToken)
-      return { kind: "rejected", reason: "verification_token_mismatch" };
+  if (expectedToken === undefined || expectedToken.length === 0) {
+    return { kind: "rejected", reason: "verification_token_mismatch" };
+  }
+  const actualToken = (asString(root.token) ?? asString(header?.token))?.trim();
+  if (actualToken !== expectedToken) {
+    return { kind: "rejected", reason: "verification_token_mismatch" };
   }
   const event = asRecord(root.event);
   const challenge = asString(root.challenge);
@@ -117,6 +118,106 @@ export const verifyLarkWebhookEnvelope = (
     return { kind: "event", envelope: payload };
   }
   return { kind: "rejected", reason: "unsupported_payload" };
+};
+
+export type LarkWebhookSignatureReason =
+  | "missing_signature"
+  | "invalid_signature"
+  | "stale_timestamp"
+  | "replayed_nonce";
+
+export type LarkWebhookSignatureResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: LarkWebhookSignatureReason };
+
+/** Lark callbacks may arrive within this clock skew; anything older counts as stale. */
+const LARK_SIGNATURE_TOLERANCE_MS = 300_000;
+const LARK_NONCE_TTL_MS = 600_000;
+const LARK_NONCE_LIMIT = 2_048;
+
+export interface LarkWebhookSignatureInput {
+  readonly rawBody: string;
+  readonly signingSecret: string;
+  readonly timestamp: string | undefined;
+  readonly nonce: string | undefined;
+  readonly signature: string | undefined;
+  readonly nowMs?: number | undefined;
+  /**
+   * Bounded replay cache owned by the caller; verified nonces are remembered for ten minutes
+   * and the oldest entries are evicted once the map is full.
+   */
+  readonly seenNonces?: Map<string, number> | undefined;
+}
+
+/**
+ * Feishu / Lark v2 request signature: `sha256(timestamp + nonce + signingSecret + rawBody)`,
+ * lowercase hex, compared in constant time against the `x-lark-signature` header.
+ */
+export const verifyLarkWebhookSignature = (
+  input: LarkWebhookSignatureInput,
+): LarkWebhookSignatureResult => {
+  const secret = input.signingSecret.trim();
+  const timestamp = input.timestamp?.trim();
+  const nonce = input.nonce?.trim();
+  const signature = input.signature?.trim().toLowerCase();
+  if (
+    secret.length === 0 ||
+    timestamp === undefined ||
+    timestamp.length === 0 ||
+    nonce === undefined ||
+    nonce.length === 0 ||
+    signature === undefined ||
+    signature.length === 0
+  ) {
+    return { ok: false, reason: "missing_signature" };
+  }
+  // Lark sends Unix seconds, but some proxies forward milliseconds; both stay inside the window.
+  if (!/^\d{1,16}$/.test(timestamp)) return { ok: false, reason: "stale_timestamp" };
+  const rawTimestamp = Number(timestamp);
+  const timestampMs = rawTimestamp > 1_000_000_000_000 ? rawTimestamp : rawTimestamp * 1_000;
+  // oxlint-disable-next-line effecttsgo/global-date -- callers may inject `nowMs`; the fallback keeps the pure verifier usable from transport handlers.
+  const nowMs = input.nowMs ?? Date.now();
+  if (
+    !Number.isFinite(timestampMs) ||
+    Math.abs(nowMs - timestampMs) > LARK_SIGNATURE_TOLERANCE_MS
+  ) {
+    return { ok: false, reason: "stale_timestamp" };
+  }
+
+  const expected = NodeCrypto.createHash("sha256")
+    .update(`${timestamp}${nonce}${secret}${input.rawBody}`, "utf8")
+    .digest("hex");
+  const encoder = new TextEncoder();
+  const expectedBytes = encoder.encode(expected);
+  const providedBytes = encoder.encode(signature);
+  if (
+    expectedBytes.length !== providedBytes.length ||
+    !NodeCrypto.timingSafeEqual(expectedBytes, providedBytes)
+  ) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+
+  const seenNonces = input.seenNonces;
+  if (seenNonces !== undefined) {
+    for (const [key, seenAtMs] of seenNonces) {
+      if (nowMs - seenAtMs > LARK_NONCE_TTL_MS) seenNonces.delete(key);
+    }
+    if (seenNonces.has(nonce)) return { ok: false, reason: "replayed_nonce" };
+    while (seenNonces.size >= LARK_NONCE_LIMIT) {
+      let oldestKey: string | undefined;
+      let oldestMs = Number.POSITIVE_INFINITY;
+      for (const [key, seenAtMs] of seenNonces) {
+        if (seenAtMs < oldestMs) {
+          oldestMs = seenAtMs;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === undefined) break;
+      seenNonces.delete(oldestKey);
+    }
+    seenNonces.set(nonce, nowMs);
+  }
+  return { ok: true };
 };
 
 const redactLarkSecrets = (value: string, secrets: ReadonlyArray<string>): string =>

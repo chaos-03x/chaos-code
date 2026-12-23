@@ -1084,6 +1084,8 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
+    // `McpToolAccess.routed` reads the bot session tool policy once when each toolkit builds.
+    Layer.provide(BotRuntimeLayer.layerBotSessionToolPolicy),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(

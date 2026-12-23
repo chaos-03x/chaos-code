@@ -45,6 +45,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -102,7 +103,8 @@ export type BotRuntimeServices =
   | BotGroupService.BotGroupService
   | BotPrWatchBridge.BotPrWatchBridge
   | BotBackupService.BotBackupService
-  | BotImportService.BotImportService;
+  | BotImportService.BotImportService
+  | BotUpstreamHooks.BotSessionToolPolicy;
 
 export type BotRuntimeStartupError =
   | BotPersistence.BotDatabaseError
@@ -1216,14 +1218,33 @@ const makeBotRunOutcomeDeliverers = (
         ...(outcome.errorCode === null ? {} : { errorCode: outcome.errorCode }),
       },
     });
-    if (services.database !== undefined) {
-      yield* setThreadSessionMode(services.database, {
-        botId,
-        environmentId: outcome.environmentId,
-        threadId: outcome.threadId,
-        chatId,
-        mode: null,
-      }).pipe(Effect.ignore);
+    if (services.database !== undefined && chatId !== null) {
+      // A proactive chat keeps its session mode for every later run; an ordinary chat clears it.
+      const proactive = yield* services.database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly metadata_json: string }>`
+              SELECT metadata_json FROM chats WHERE chat_id = ${chatId} LIMIT 1
+            `,
+          ),
+        )
+        .pipe(
+          Effect.map((rows) => {
+            const metadata = parsePayloadObject(rows[0]?.metadata_json ?? "{}") ?? {};
+            return metadata.proactiveKind !== undefined || metadata.hidden === true;
+          }),
+          Effect.orElseSucceed(() => false),
+        );
+      if (!proactive) {
+        yield* setThreadSessionMode(services.database, {
+          botId,
+          environmentId: outcome.environmentId,
+          threadId: outcome.threadId,
+          chatId,
+          mode: null,
+        }).pipe(Effect.ignore);
+      }
     }
     return { status: "delivered" as const };
   }),
@@ -1665,10 +1686,43 @@ export const layerBotTurnContextHook: Layer.Layer<
       });
     });
 
+    const checkProviderToolUse = Effect.fn("BotRuntimeLayer.checkProviderToolUse")(
+      function* (input: {
+        readonly environmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+        readonly toolName: string;
+        readonly toolInput?: unknown;
+      }) {
+        const mode = yield* readThreadSessionModeWithDatabase(database, {
+          threadId: String(input.threadId),
+        });
+        if (mode === null || mode === "") return { allowed: true };
+        if (mode === "reply_only") return { allowed: false, reason: REPLY_ONLY_TOOL_REFUSAL };
+        if (mode === "look_around") {
+          const decision = BotLookAroundPrompt.lookAroundToolDecision(
+            input.toolName,
+            input.toolInput,
+          );
+          return decision.decision === "allow"
+            ? { allowed: true }
+            : { allowed: false, reason: decision.reason };
+        }
+        return { allowed: true };
+      },
+    );
+
     return BotUpstreamHooks.BotTurnContextHook.of({
       resolveTurnContext: Effect.fn("BotUpstreamHooks.BotTurnContextHook.resolveTurnContext")(
         (input: BotUpstreamHooks.BotTurnContextHookInput) =>
           resolveTurnContext(input).pipe(Effect.orElseSucceed(() => null)),
+      ),
+      checkProviderToolUse: Effect.fn("BotUpstreamHooks.BotTurnContextHook.checkProviderToolUse")(
+        (input: {
+          readonly environmentId: EnvironmentId;
+          readonly threadId: ThreadId;
+          readonly toolName: string;
+          readonly toolInput?: unknown;
+        }) => checkProviderToolUse(input).pipe(Effect.orElseSucceed(() => ({ allowed: true }))),
       ),
       onTurnContextDelivered: Effect.fn(
         "BotUpstreamHooks.BotTurnContextHook.onTurnContextDelivered",
@@ -1931,15 +1985,123 @@ export const layerBotMcpIdentityHook: Layer.Layer<
   }),
 );
 
+const REPLY_ONLY_TOOL_REFUSAL =
+  "Memory upkeep has no tools in this run; reply with the JSON ops array only.";
+
+/**
+ * The session mode a bot thread runs under: a binding's mode first (proactive sessions), then the
+ * mode fixed in the chat metadata of a proactive chat, which a fresh binding inherits.
+ */
+const readThreadSessionMode = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly threadId?: string | undefined;
+    readonly providerSessionId?: string | undefined;
+  },
+) {
+  const providerSessionId = input.providerSessionId?.trim() ?? "";
+  if (providerSessionId.length > 0) {
+    const rows = yield* sql<{ readonly session_mode: string | null }>`
+      SELECT session_mode FROM bot_session_bindings
+      WHERE provider_session_id = ${providerSessionId}
+        AND status = 'active'
+        AND revoked_at IS NULL
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `;
+    const mode = rows[0]?.session_mode?.trim() ?? "";
+    if (mode.length > 0) return mode;
+  }
+  const threadId = input.threadId?.trim() ?? "";
+  if (threadId.length === 0) return null;
+  const bound = yield* sql<{ readonly session_mode: string | null }>`
+    SELECT session_mode FROM bot_session_bindings
+    WHERE thread_id = ${threadId}
+      AND status = 'active'
+      AND revoked_at IS NULL
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `;
+  const boundMode = bound[0]?.session_mode?.trim() ?? "";
+  if (boundMode.length > 0) return boundMode;
+  const chatRows = yield* sql<{ readonly metadata_json: string }>`
+    SELECT c.metadata_json
+    FROM chat_bindings AS b
+    JOIN chats AS c ON c.chat_id = b.chat_id
+    WHERE b.thread_id = ${threadId} AND b.is_current = 1
+    ORDER BY b.updated_at DESC
+    LIMIT 1
+  `;
+  const metadata = parsePayloadObject(chatRows[0]?.metadata_json ?? "{}") ?? {};
+  return typeof metadata.sessionMode === "string" && metadata.sessionMode.length > 0
+    ? metadata.sessionMode
+    : null;
+});
+
+const readThreadSessionModeWithDatabase = (
+  database: BotPersistence.BotDatabase["Service"],
+  input: {
+    readonly threadId?: string | undefined;
+    readonly providerSessionId?: string | undefined;
+  },
+): Effect.Effect<string | null> =>
+  database.enabled
+    ? database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) => readThreadSessionMode(sql, input)),
+        )
+        .pipe(Effect.orElseSucceed(() => null))
+    : Effect.succeed(null);
+
+/** The live gate every bot MCP tool call passes, read once when each toolkit builds. */
+export const layerBotSessionToolPolicy: Layer.Layer<
+  BotUpstreamHooks.BotSessionToolPolicy,
+  never,
+  BotPersistence.BotDatabase
+> = Layer.effect(
+  BotUpstreamHooks.BotSessionToolPolicy,
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    return BotUpstreamHooks.BotSessionToolPolicy.of({
+      checkMcpToolCall: Effect.fn("BotSessionToolPolicy.checkMcpToolCall")(function* (input) {
+        const mode = yield* readThreadSessionModeWithDatabase(database, {
+          ...(input.threadId === undefined ? {} : { threadId: String(input.threadId) }),
+          ...(input.providerSessionId === undefined
+            ? {}
+            : { providerSessionId: String(input.providerSessionId) }),
+        });
+        if (mode === null || mode === "") return { allowed: true };
+        if (mode === "look_around") {
+          const decision = BotLookAroundPrompt.lookAroundMcpToolDecision(input.toolName);
+          return decision.decision === "allow"
+            ? { allowed: true }
+            : { allowed: false, reason: decision.reason };
+        }
+        if (mode === "reply_only") return { allowed: false, reason: REPLY_ONLY_TOOL_REFUSAL };
+        return { allowed: true };
+      }),
+    });
+  }),
+);
+
 export const layerBotUpstreamHooks: Layer.Layer<
-  BotUpstreamHooks.BotTurnContextHook | BotUpstreamHooks.BotMcpIdentityHook,
+  | BotUpstreamHooks.BotTurnContextHook
+  | BotUpstreamHooks.BotMcpIdentityHook
+  | BotUpstreamHooks.BotSessionToolPolicy,
   never,
   BotRuntimeServices | ServerEnvironment.ServerEnvironment | FileSystem.FileSystem | Path.Path
 > = Layer.unwrap(
   Effect.gen(function* () {
     const database = yield* BotPersistence.BotDatabase;
-    if (!database.enabled) return BotUpstreamHooks.layerBotUpstreamHooksNoop;
-    return Layer.merge(layerBotTurnContextHook, layerBotMcpIdentityHook);
+    if (!database.enabled) {
+      return Layer.merge(
+        BotUpstreamHooks.layerBotUpstreamHooksNoop,
+        BotUpstreamHooks.layerBotSessionToolPolicyNoop,
+      );
+    }
+    return Layer.merge(layerBotTurnContextHook, layerBotMcpIdentityHook).pipe(
+      Layer.provideMerge(layerBotSessionToolPolicy),
+    );
   }),
 );
 
@@ -2366,6 +2528,7 @@ const layerEnabledRuntime = (
         BotPrWatchBridge.layer,
         BotBackupService.layer,
         BotImportService.layer,
+        layerBotSessionToolPolicy,
       );
 
       // Handoff orchestrates threads, workers and chat handovers, so it reads the bot
@@ -2408,6 +2571,7 @@ const layerDisabledRuntime = (): Layer.Layer<
     disabledBotPrWatchBridge,
     BotBackupService.layer,
     BotImportService.layer,
+    BotUpstreamHooks.layerBotSessionToolPolicyNoop,
   ).pipe(
     Layer.provideMerge(layerStorage),
     Layer.provideMerge(BotRepository.layer),
@@ -3682,15 +3846,7 @@ export const layerServerIntegrations: Layer.Layer<
 
     const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
 
-    const observedThreadText = (item: unknown): string => {
-      if (typeof item !== "object" || item === null) return "";
-      const record = item as { readonly text?: unknown; readonly message?: unknown };
-      if (typeof record.text === "string" && record.text.trim().length > 0) return record.text;
-      if (typeof record.message === "string" && record.message.trim().length > 0) {
-        return record.message;
-      }
-      return "";
-    };
+    const OBSERVED_OPEN_THREAD_LIMIT = 8;
 
     const observeOpenThreads: NonNullable<
       BotAutomationService.BotAutomationServiceOptions["observeOpenThreads"]
@@ -3721,6 +3877,7 @@ export const layerServerIntegrations: Layer.Layer<
         )
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly thread_id: string }>));
       for (const row of ownRows) ownThreadIds.add(row.thread_id);
+      // Keep only the most recently updated few while scanning projects, never every thread.
       const threads: Array<{
         readonly threadId: ThreadId;
         readonly title: string;
@@ -3745,42 +3902,31 @@ export const layerServerIntegrations: Layer.Layer<
             updatedAt: DateTime.formatIso(thread.updatedAt),
           });
         }
+        threads.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+        threads.length = Math.min(threads.length, OBSERVED_OPEN_THREAD_LIMIT);
       }
-      threads.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
       const observed: Array<BotAutomationService.BotObservedOpenThread> = [];
-      for (const thread of threads.slice(0, 8)) {
-        const observation = yield* threadObserver
-          .observeThread({
-            observerBotId: botId,
-            environmentId: currentEnvironmentId,
-            threadId: thread.threadId,
-            limit: 20,
-            view: "activity",
-          })
+      for (const thread of threads.slice(0, OBSERVED_OPEN_THREAD_LIMIT)) {
+        // A read-only projection: looking around never advances the observer's cursor.
+        const projection = yield* threadManagement
+          .getThreadProjection(thread.threadId)
           .pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
             ),
           );
-        if (observation === null) continue;
-        const texts = observation.items.flatMap((row) => {
-          const text = observedThreadText(row.item);
-          if (text.trim().length === 0) return [];
-          const type =
-            typeof row.item === "object" &&
-            row.item !== null &&
-            "type" in row.item &&
-            typeof row.item.type === "string"
-              ? row.item.type
-              : "";
-          return [{ type, text }];
+        if (projection === null) continue;
+        const texts = projection.messages.flatMap((message) => {
+          const text = (typeof message.text === "string" ? message.text : "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (text.length === 0) return [];
+          return [{ role: typeof message.role === "string" ? message.role : "", text }];
         });
-        const latest =
-          texts.findLast((entry) => entry.type === "assistant_message") ?? texts.at(-1);
+        const latestAssistant = texts.findLast((entry) => entry.role === "assistant");
+        const latestUser = texts.findLast((entry) => entry.role === "user");
         const summary =
-          latest === undefined
-            ? "No recent messages."
-            : latest.text.replace(/\s+/g, " ").trim().slice(0, 240);
+          (latestAssistant ?? latestUser)?.text.slice(0, 240) ?? "No recent messages.";
         observed.push({
           threadId: String(thread.threadId),
           title: thread.title,
@@ -3828,49 +3974,23 @@ export const layerServerIntegrations: Layer.Layer<
             );
           }
         }
-        const chats = yield* repository
-          .listChats(bot.botId)
+        // The look runs in its own hidden proactive chat, never in the owner's Home chat.
+        const proactive = yield* botConversation
+          .ensureProactiveChatReady(bot.botId, "look_around")
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const chatCandidate =
-          chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
-          chats.find((candidate) => candidate.kind === "home");
-        if (chatCandidate === undefined) {
-          return yield* dispatchError(`Bot ${bot.botId} has no Home chat to look around in.`);
-        }
-        let activeChat = chatCandidate;
-        let bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
-        if (Option.isNone(bound)) {
-          yield* botConversation.ensureChatReady(bot.botId, activeChat.chatId).pipe(
-            Effect.asVoid,
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Look around could not make the Home chat ready", {
-                    botId: bot.botId,
-                    chatId: activeChat.chatId,
-                    cause,
-                  }),
-            ),
-          );
-          const refreshed = yield* repository
-            .listChats(bot.botId)
-            .pipe(Effect.orElseSucceed(() => chats));
-          activeChat =
-            refreshed.find((candidate) => candidate.chatId === activeChat.chatId) ?? activeChat;
-          bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
-        }
-        if (Option.isNone(bound)) {
+        const activeChat = proactive.chat;
+        if (proactive.threadId === null) {
           return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
         }
+        const threadId = String(proactive.threadId);
         if (
-          bound.value.environmentId !== undefined &&
-          bound.value.environmentId !== String(currentEnvironmentId)
+          proactive.environmentId !== null &&
+          String(proactive.environmentId) !== String(currentEnvironmentId)
         ) {
           return yield* dispatchError(
-            `Chat ${activeChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+            `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
           );
         }
-        const threadId = bound.value.threadId;
         const turn = yield* turnContext
           .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
           .pipe(
@@ -3908,13 +4028,6 @@ export const layerServerIntegrations: Layer.Layer<
           .registerPending({ ...outcomeInput, runId: null })
           .pipe(Effect.exit);
         if (Exit.isFailure(registered)) {
-          yield* setThreadSessionMode(database, {
-            botId: bot.botId,
-            environmentId: String(currentEnvironmentId),
-            threadId,
-            chatId: activeChat.chatId,
-            mode: null,
-          }).pipe(Effect.ignore);
           return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
         }
         const sent = yield* sendBotThreadTurn(
@@ -3932,13 +4045,6 @@ export const layerServerIntegrations: Layer.Layer<
           },
         ).pipe(Effect.exit);
         if (Exit.isFailure(sent)) {
-          yield* setThreadSessionMode(database, {
-            botId: bot.botId,
-            environmentId: String(currentEnvironmentId),
-            threadId,
-            chatId: activeChat.chatId,
-            mode: null,
-          }).pipe(Effect.ignore);
           return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
         }
         const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
@@ -3985,49 +4091,23 @@ export const layerServerIntegrations: Layer.Layer<
         if (bot.status !== "active") {
           return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; tidy-up does not run.`);
         }
-        const chats = yield* repository
-          .listChats(bot.botId)
+        // Tidy-up runs in its own hidden reply-only chat, never in the owner's Home chat.
+        const proactive = yield* botConversation
+          .ensureProactiveChatReady(bot.botId, "tidy_up")
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const chatCandidate =
-          chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
-          chats.find((candidate) => candidate.kind === "home");
-        if (chatCandidate === undefined) {
-          return yield* dispatchError(`Bot ${bot.botId} has no Home chat for its tidy-up turn.`);
-        }
-        let activeChat = chatCandidate;
-        let bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
-        if (Option.isNone(bound)) {
-          yield* botConversation.ensureChatReady(bot.botId, activeChat.chatId).pipe(
-            Effect.asVoid,
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Tidy-up could not make the Home chat ready", {
-                    botId: bot.botId,
-                    chatId: activeChat.chatId,
-                    cause,
-                  }),
-            ),
-          );
-          const refreshed = yield* repository
-            .listChats(bot.botId)
-            .pipe(Effect.orElseSucceed(() => chats));
-          activeChat =
-            refreshed.find((candidate) => candidate.chatId === activeChat.chatId) ?? activeChat;
-          bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
-        }
-        if (Option.isNone(bound)) {
+        const activeChat = proactive.chat;
+        if (proactive.threadId === null) {
           return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
         }
+        const threadId = String(proactive.threadId);
         if (
-          bound.value.environmentId !== undefined &&
-          bound.value.environmentId !== String(currentEnvironmentId)
+          proactive.environmentId !== null &&
+          String(proactive.environmentId) !== String(currentEnvironmentId)
         ) {
           return yield* dispatchError(
-            `Chat ${activeChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+            `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
           );
         }
-        const threadId = bound.value.threadId;
         const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
         const userMessageId = `bot-tidy-up-message:${NodeCrypto.randomUUID()}`;
         yield* setThreadSessionMode(database, {
@@ -4037,75 +4117,85 @@ export const layerServerIntegrations: Layer.Layer<
           chatId: activeChat.chatId,
           mode: "reply_only",
         }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        return yield* Effect.gen(function* () {
-          const sent = yield* sendBotThreadTurn(
-            { threadManagement, threadControl, conversation: botConversation },
-            {
-              environmentId: currentEnvironmentId,
-              botId: bot.botId,
-              threadId,
-              text: input.prompt,
-              commandId,
-              messageId: userMessageId,
-              mode: "queue",
-              createdBy: "agent",
-              allowInitialBind: true,
-            },
-          ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const nativeRunId = sent.run?.id === undefined ? null : RunId.make(String(sent.run.id));
-          if (nativeRunId === null) {
-            return yield* dispatchError("The tidy-up turn started without a run.");
-          }
-          const shell = yield* threadManagement
-            .getThreadShell(ThreadId.make(threadId))
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          if (shell === null) {
-            return yield* dispatchError(`Thread ${threadId} was not found.`);
-          }
-          const waited = yield* threadManagement
-            .waitForThread({
+        const sent = yield* sendBotThreadTurn(
+          { threadManagement, threadControl, conversation: botConversation },
+          {
+            environmentId: currentEnvironmentId,
+            botId: bot.botId,
+            threadId,
+            text: input.prompt,
+            commandId,
+            messageId: userMessageId,
+            mode: "queue",
+            createdBy: "agent",
+            allowInitialBind: true,
+          },
+        ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const nativeRunId = sent.run?.id === undefined ? null : RunId.make(String(sent.run.id));
+        if (nativeRunId === null) {
+          return yield* dispatchError("The tidy-up turn started without a run.");
+        }
+        const shell = yield* threadManagement
+          .getThreadShell(ThreadId.make(threadId))
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        if (shell === null) {
+          return yield* dispatchError(`Thread ${threadId} was not found.`);
+        }
+        const waited = yield* threadManagement
+          .waitForThread({
+            projectId: shell.projectId,
+            threadId: ThreadId.make(threadId),
+            runId: nativeRunId,
+            timeoutMs: 45_000,
+          })
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        if (waited.timedOut) {
+          // A timed-out turn is cancelled on the proactive thread so a late reply never lands.
+          yield* threadManagement
+            .interruptThread({
               projectId: shell.projectId,
+              commandId: CommandId.make(`bot-tidy-up-interrupt:${String(nativeRunId)}`),
               threadId: ThreadId.make(threadId),
               runId: nativeRunId,
-              timeoutMs: 120_000,
+              reason: "The tidy-up turn timed out and was cancelled.",
             })
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          if (waited.timedOut) {
-            return yield* dispatchError("The tidy-up turn timed out.");
-          }
-          if (waited.run === null || waited.run.status !== "completed") {
-            return yield* dispatchError(
-              `The tidy-up turn ended ${waited.run?.status ?? "without a run"}.`,
+            .pipe(
+              Effect.asVoid,
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Tidy-up could not interrupt its timed-out run", {
+                      botId: bot.botId,
+                      threadId,
+                      runId: String(nativeRunId),
+                      cause,
+                    }),
+              ),
             );
-          }
-          const projection = yield* threadManagement
-            .getThreadProjection(ThreadId.make(threadId))
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const reply =
-            [...projection.messages]
-              .reverse()
-              .find(
-                (message) =>
-                  message.role === "assistant" &&
-                  message.runId !== null &&
-                  String(message.runId) === String(nativeRunId),
-              )
-              ?.text.trim() ?? "";
-          if (reply.length === 0) {
-            return yield* dispatchError("The tidy-up turn produced no reply.");
-          }
-          return reply;
-        }).pipe(
-          Effect.ensuring(
-            setThreadSessionMode(database, {
-              botId: bot.botId,
-              environmentId: String(currentEnvironmentId),
-              threadId,
-              chatId: activeChat.chatId,
-              mode: null,
-            }).pipe(Effect.ignore),
-          ),
-        );
+          return yield* dispatchError("The tidy-up turn timed out.");
+        }
+        if (waited.run === null || waited.run.status !== "completed") {
+          return yield* dispatchError(
+            `The tidy-up turn ended ${waited.run?.status ?? "without a run"}.`,
+          );
+        }
+        const projection = yield* threadManagement
+          .getThreadProjection(ThreadId.make(threadId))
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const reply =
+          [...projection.messages]
+            .reverse()
+            .find(
+              (message) =>
+                message.role === "assistant" &&
+                message.runId !== null &&
+                String(message.runId) === String(nativeRunId),
+            )
+            ?.text.trim() ?? "";
+        if (reply.length === 0) {
+          return yield* dispatchError("The tidy-up turn produced no reply.");
+        }
+        return reply;
       },
       Effect.mapError((cause) =>
         isBotAutomationDispatchError(cause)

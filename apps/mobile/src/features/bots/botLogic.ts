@@ -14,12 +14,14 @@ import {
   type BotSummary,
   type BotWorkerSummary,
   type ModelSelection,
+  type RunId,
 } from "@t3tools/contracts";
 import {
   botGroupMessageSendPayload,
   botIsApprovalWaitKind,
   botQueryKeys,
   buildBotCreateDraft,
+  friendlyTimeZoneLabel,
   humanizeBotSchedule,
   isBotWorkerActiveRunStatus,
   parseScheduleToPreset,
@@ -37,6 +39,7 @@ const BOT_AUTOMATION_SCHEDULE_REQUIRED = msg("Enter an automation schedule.");
 const BOT_AUTOMATION_TIME_ZONE_INVALID = msg("Enter a valid IANA time zone, such as UTC.");
 const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram or Lark.");
 const BOT_CONNECTOR_ACCOUNT_REQUIRED = msg("Enter a connector account ID.");
+const BOT_CONNECTOR_VERIFICATION_TOKEN_REQUIRED = msg("Enter the Lark verification token.");
 const BOT_WAIT_REQUIRED = msg("Choose a wait to answer.");
 const BOT_WAIT_ANSWER_REQUIRED = msg("Enter an answer for the bot.");
 const BOT_WAIT_ALREADY_ANSWERED = msg("Already answered on another device");
@@ -64,6 +67,8 @@ const BOT_SCHEDULE_DAYS_REQUIRED = msg("Pick at least one day.");
 const BOT_SCHEDULE_HOURS_INVALID = msg("Choose between 1 and 23 hours.");
 const BOT_SCHEDULE_EVENT_REQUIRED = msg("Choose what triggers this.");
 const BOT_SCHEDULE_CUSTOM_REQUIRED = msg("Enter a custom schedule.");
+const BOT_SCHEDULE_ONCE_REQUIRED = msg("Enter a time for this one-time run.");
+const BOT_SCHEDULE_ONCE_INVALID = msg("Enter a valid date and time with a UTC or offset suffix.");
 const BOT_NEED_DECISION = msg("Decision needed");
 const BOT_NEED_APPROVAL = msg("Approval needed");
 const BOT_NEED_ACTION = msg("Action needed");
@@ -1054,6 +1059,35 @@ export function isValidIanaTimeZone(timeZone: string): boolean {
   }
 }
 
+/** Proactive maintenance schedules run in UTC on the server, with no per-bot zone field. */
+export const BOT_PROACTIVE_TIME_ZONE = "UTC";
+
+export const BOT_COMMON_TIME_ZONES = [
+  "UTC",
+  "America/Los_Angeles",
+  "America/New_York",
+  "Europe/London",
+  "Asia/Shanghai",
+  "Asia/Tokyo",
+] as const;
+
+export interface BotTimeZoneOption {
+  readonly value: string;
+  readonly label: string;
+}
+
+/** The device's detected zone first, then common zones, deduped and labeled for display. */
+export function botTimeZoneOptions(
+  detectedTimeZone: string = defaultAutomationTimeZone(),
+): BotTimeZoneOption[] {
+  const detected = trimmedOrNull(detectedTimeZone);
+  const values: string[] =
+    detected === null
+      ? [...BOT_COMMON_TIME_ZONES]
+      : [detected, ...BOT_COMMON_TIME_ZONES.filter((zone) => zone !== detected)];
+  return values.map((value) => ({ value, label: friendlyTimeZoneLabel(value) }));
+}
+
 export function botAutomationSummaryFromView(view: BotAutomationViewLike): BotAutomationSummary {
   // The list view carries no run history, so only a scheduled next run is a fact.
   const lastStatus: BotAutomationRunStatus =
@@ -1231,9 +1265,35 @@ export function botConnectorCredentialsForPlatform(
   return buildBotConnectorCredentials(credentials);
 }
 
-export function botLarkWebhookPath(accountId: string): string {
+/** `bots.suggestions.accept` hands back the real thread and run it started, when it started any. */
+export function botSuggestionAcceptOutcome(input: {
+  readonly startedThreadId?: ThreadId | null | undefined;
+  readonly startedRunId?: RunId | null | undefined;
+}): { readonly startedThreadId: ThreadId | null; readonly startedRunId: RunId | null } {
+  return {
+    startedThreadId: input.startedThreadId ?? null,
+    startedRunId: input.startedRunId ?? null,
+  };
+}
+
+export function botLarkWebhookPath(accountId: string): string | null {
   const trimmed = accountId.trim();
-  return `/bot-connectors/lark/webhook/${trimmed.length > 0 ? trimmed : ":accountId"}`;
+  if (trimmed.length === 0) return null;
+  return `/bot-connectors/lark/webhook/${encodeURIComponent(trimmed)}`;
+}
+
+export function botLarkWebhookUrl(accountId: string, serverBaseUrl?: string | null): string | null {
+  const path = botLarkWebhookPath(accountId);
+  if (path === null) return null;
+  const base = trimmedOrNull(serverBaseUrl);
+  if (base === null) return path;
+  return `${base.replace(/\/+$/, "")}${path}`;
+}
+
+export function botConnectorAccountCanDisconnect(
+  status: BotConnectorAccountViewLike["status"],
+): boolean {
+  return status === "paired" || status === "configured";
 }
 
 export interface BotConnectorDisconnectPayload {
@@ -1249,11 +1309,13 @@ export function botConnectorPlatformFromInput(value: string): BotConnectorPlatfo
 export function botConnectorAccountSummaryFromView(
   view: BotConnectorAccountViewLike,
 ): BotConnectorAccountSummary {
+  const externalAccountId = trimmedOrNull(view.externalAccountId);
   return {
     accountId: view.accountId,
     botId: BotId.make(view.botId),
     platform: view.platform,
-    displayName: trimmedOrNull(view.displayName) ?? view.externalAccountId,
+    displayName:
+      trimmedOrNull(view.displayName) ?? externalAccountId ?? trimmedOrNull(view.accountId) ?? "",
     externalAccountId: view.externalAccountId,
     status: view.status,
     updatedAt: view.updatedAt,
@@ -1274,6 +1336,9 @@ export function buildBotConnectorConnectPayload(
   const displayName = trimmedOrNull(input.displayName);
   const pairingCode = trimmedOrNull(input.pairingCode);
   const credentials = botConnectorCredentialsForPlatform(platform, input.credentials);
+  if (platform === "lark" && credentials?.verificationToken === undefined) {
+    return { ok: false, message: mSource(BOT_CONNECTOR_VERIFICATION_TOKEN_REQUIRED) };
+  }
   const allowedSenderIds = Array.from(
     new Set(
       (input.allowedSenderIds ?? [])
@@ -2043,7 +2108,16 @@ export const BOT_SCHEDULE_PRESET_KINDS = [
   "event",
   "custom",
 ] as const;
-export type BotSchedulePresetKind = (typeof BOT_SCHEDULE_PRESET_KINDS)[number];
+export type BotSchedulePresetKind = (typeof BOT_SCHEDULE_PRESET_KINDS)[number] | "once";
+
+/** Proactive pickers only create recurring schedules; events and one-shots are not offered. */
+export const BOT_RECURRING_SCHEDULE_PRESET_KINDS = [
+  "daily",
+  "weekdays",
+  "weekly",
+  "hourly",
+  "custom",
+] as const satisfies ReadonlyArray<BotSchedulePresetKind>;
 
 /** Editable visual schedule state; numeric fields stay as text while the owner is typing. */
 export interface BotScheduleDraft {
@@ -2053,17 +2127,30 @@ export interface BotScheduleDraft {
   readonly days: readonly number[];
   readonly everyHours: string;
   readonly eventSource: string;
+  readonly onceAt: string;
   readonly custom: string;
+}
+
+function paddedScheduleNumber(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** Normalizes a typed hour or minute field to two digits, matching `09:00`. */
+export function formatBotScheduleTimeField(value: string): string {
+  const trimmed = value.trim();
+  if (!/^\d{1,2}$/.test(trimmed)) return value;
+  return trimmed.padStart(2, "0");
 }
 
 export function defaultBotScheduleDraft(): BotScheduleDraft {
   return {
     kind: "daily",
-    hour: "9",
-    minute: "0",
+    hour: "09",
+    minute: "00",
     days: [1],
     everyHours: "6",
     eventSource: "pr.changed",
+    onceAt: "",
     custom: "",
   };
 }
@@ -2078,20 +2165,25 @@ export function botScheduleDraftFromSchedule(
   const base = defaultBotScheduleDraft();
   switch (preset.kind) {
     case "daily":
-      return { ...base, kind: "daily", hour: String(preset.hour), minute: String(preset.minute) };
+      return {
+        ...base,
+        kind: "daily",
+        hour: paddedScheduleNumber(preset.hour),
+        minute: paddedScheduleNumber(preset.minute),
+      };
     case "weekdays":
       return {
         ...base,
         kind: "weekdays",
-        hour: String(preset.hour),
-        minute: String(preset.minute),
+        hour: paddedScheduleNumber(preset.hour),
+        minute: paddedScheduleNumber(preset.minute),
       };
     case "weekly":
       return {
         ...base,
         kind: "weekly",
-        hour: String(preset.hour),
-        minute: String(preset.minute),
+        hour: paddedScheduleNumber(preset.hour),
+        minute: paddedScheduleNumber(preset.minute),
         days: [...preset.days],
       };
     case "hourly":
@@ -2099,21 +2191,44 @@ export function botScheduleDraftFromSchedule(
     case "event":
       return { ...base, kind: "event", eventSource: preset.eventSource };
     case "once":
-      return { ...base, kind: "custom", custom: trimmed };
+      return { ...base, kind: "once", onceAt: preset.runAtIso };
     case "custom":
       return { ...base, kind: "custom", custom: preset.expression };
   }
 }
 
+function isRecurringScheduleDraft(draft: BotScheduleDraft): boolean {
+  return (
+    draft.kind === "daily" ||
+    draft.kind === "weekdays" ||
+    draft.kind === "weekly" ||
+    draft.kind === "hourly" ||
+    draft.kind === "custom"
+  );
+}
+
+/** Proactive pickers only edit recurring recipes; an old event/once record falls back to daily. */
+export function botRecurringScheduleDraftFromSchedule(
+  schedule: string | null | undefined,
+): BotScheduleDraft {
+  const draft = botScheduleDraftFromSchedule(schedule);
+  return isRecurringScheduleDraft(draft) ? draft : defaultBotScheduleDraft();
+}
+
 export function botScheduleDraftFromAutomation(automation: {
   readonly schedule: string | null;
   readonly eventSource?: string | null | undefined;
+  readonly onceAt?: string | null | undefined;
 }): BotScheduleDraft {
   const schedule = trimmedOrNull(automation.schedule);
   if (schedule !== null) return botScheduleDraftFromSchedule(schedule);
   const eventSource = trimmedOrNull(automation.eventSource);
   if (eventSource !== null) {
     return { ...defaultBotScheduleDraft(), kind: "event", eventSource };
+  }
+  const onceAt = trimmedOrNull(automation.onceAt);
+  if (onceAt !== null) {
+    return { ...defaultBotScheduleDraft(), kind: "once", onceAt };
   }
   return defaultBotScheduleDraft();
 }
@@ -2195,7 +2310,23 @@ export function botScheduleDraftToExpression(draft: BotScheduleDraft): BotFormVa
       }
       return { ok: true, value: expression };
     }
+    case "once": {
+      const onceAt = draft.onceAt.trim();
+      if (onceAt.length === 0) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_ONCE_REQUIRED) };
+      }
+      const parsed = parseScheduleToPreset(`once:${onceAt}`);
+      if (parsed.kind !== "once") {
+        return { ok: false, message: mSource(BOT_SCHEDULE_ONCE_INVALID) };
+      }
+      return { ok: true, value: `once:${parsed.runAtIso}` };
+    }
   }
+}
+
+export function botScheduleDraftDirty(draft: BotScheduleDraft, savedSchedule: string): boolean {
+  const expression = botScheduleDraftToExpression(draft);
+  return !expression.ok || expression.value.trim() !== savedSchedule.trim();
 }
 
 /** Human preview of the current visual draft, or null while the draft is incomplete. */
@@ -2270,7 +2401,7 @@ export function tidyRevisionIdFromRun(run: BotProactiveRunLike | null | undefine
   const context = run.context;
   if (context === null || context === undefined) return null;
   if (run.trigger !== "tidy-up" && context.kind !== "tidy-up") return null;
-  if (context.changed === false) return null;
+  if (context.changed === false || context.unchanged === true) return null;
   const revision = context.revision;
   return typeof revision === "number" && Number.isInteger(revision) && revision > 0
     ? revision

@@ -27,6 +27,7 @@ import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -315,6 +316,15 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
   writes_owner_work: McpToolAccess.writesOwnerWork("drive owner work", () => ran),
 };
 const layerProbeHandlers = McpToolAccess.toLayer(ProbeToolkit, probeHandlers);
+
+/** Only names the threads a policy test calls about; no tool in it reads a thread. */
+const layerThreadShells = Layer.succeed(
+  ThreadManagement.ThreadManagementService,
+  ThreadManagement.ThreadManagementService.of({
+    getThreadShell: (threadId: ThreadId) =>
+      Effect.succeed(McpToolAccessTestkit.liveThreadShell(threadId)),
+  } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+);
 
 const unchecked = () => ran;
 
@@ -708,4 +718,85 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
       "reads_as_caller acts as its calling thread",
     );
   }),
+);
+
+it.effect("a bot session policy refuses a tool before its handler runs", () =>
+  Effect.gen(function* () {
+    const calls: Array<{
+      readonly threadId: string | undefined;
+      readonly providerSessionId: string | undefined;
+      readonly toolName: string;
+    }> = [];
+    let runs = 0;
+    const session = { allowed: false };
+    const PolicyToolkit = Toolkit.make(Tool.make("writes", probe));
+    const built = yield* PolicyToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(
+          McpToolAccess.toLayer(PolicyToolkit, {
+            writes: McpToolAccess.writes(() =>
+              Effect.sync(() => {
+                runs += 1;
+                return { ran: "ran" };
+              }),
+            ),
+          }),
+        ).pipe(
+          Layer.provide(
+            Layer.succeed(
+              BotUpstreamHooks.BotSessionToolPolicy,
+              BotUpstreamHooks.BotSessionToolPolicy.of({
+                checkMcpToolCall: (input) =>
+                  Effect.sync(() => {
+                    calls.push({
+                      threadId: input.threadId === undefined ? undefined : String(input.threadId),
+                      providerSessionId:
+                        input.providerSessionId === undefined
+                          ? undefined
+                          : String(input.providerSessionId),
+                      toolName: input.toolName,
+                    });
+                    return session.allowed
+                      ? { allowed: true }
+                      : { allowed: false, reason: "denied by session mode" };
+                  }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const outcome = Effect.gen(function* () {
+      const { result } = yield* built
+        .handle("writes", {})
+        .pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, fullAccess),
+        );
+      return result;
+    });
+
+    expect(yield* outcome).toMatchObject({
+      code: "capability_denied",
+      message: "denied by session mode",
+    });
+    expect(runs).toBe(0);
+    session.allowed = true;
+    expect(yield* outcome).toMatchObject({ ran: "ran" });
+    expect(runs).toBe(1);
+    expect(calls).toEqual([
+      {
+        threadId: String(fullAccessThreadId),
+        providerSessionId: `provider:${fullAccessThreadId}`,
+        toolName: "writes",
+      },
+      {
+        threadId: String(fullAccessThreadId),
+        providerSessionId: `provider:${fullAccessThreadId}`,
+        toolName: "writes",
+      },
+    ]);
+  }).pipe(Effect.provide(layerThreadShells)),
 );

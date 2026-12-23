@@ -7,7 +7,11 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
 import * as LocalConnectorHostService from "./LocalConnectorHostService.ts";
 
-/** Lark callbacks are small JSON envelopes; anything larger is refused before parsing. */
+/**
+ * Lark callbacks are small JSON envelopes; anything larger is refused before parsing. The raw
+ * body is kept for signature verification, and callbacks are authenticated by the verification
+ * token plus, when configured, the Feishu request signature. Both fail closed.
+ */
 export const BOT_CONNECTOR_WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;
 export const BOT_CONNECTOR_LARK_WEBHOOK_ROUTE = "/bot-connectors/lark/webhook/:accountId";
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -38,14 +42,26 @@ const handleLarkWebhook = Effect.gen(function* () {
       ? json(413, { error: "body_too_large" })
       : json(400, { error: "invalid_request_body" });
   }
-  const decoded = yield* decodeWebhookJson(body.success).pipe(Effect.result);
+  const rawBody = body.success;
+  const decoded = yield* decodeWebhookJson(rawBody).pipe(Effect.result);
   if (Result.isFailure(decoded)) {
     return json(400, { error: "invalid_json" });
   }
   const payload = decoded.success;
 
   const host = yield* LocalConnectorHostService.LocalConnectorHostService;
-  const outcome = yield* host.ingestLarkWebhook({ accountId, payload }).pipe(Effect.result);
+  const outcome = yield* host
+    .ingestLarkWebhook({
+      accountId,
+      payload,
+      rawBody,
+      signatureHeaders: {
+        timestamp: request.headers["x-lark-request-timestamp"],
+        nonce: request.headers["x-lark-request-nonce"],
+        signature: request.headers["x-lark-signature"],
+      },
+    })
+    .pipe(Effect.result);
   if (Result.isFailure(outcome)) {
     const error = outcome.failure;
     if (
@@ -69,9 +85,13 @@ const handleLarkWebhook = Effect.gen(function* () {
     return json(200, { challenge: result.challenge });
   }
   if (result.kind === "rejected") {
-    return result.reason === "verification_token_mismatch"
-      ? json(401, { error: "invalid_verification_token" })
-      : json(403, { error: "unsupported_payload" });
+    if (result.reason === "verification_token_mismatch") {
+      return json(401, { error: "invalid_verification_token" });
+    }
+    if (LocalConnectorHostService.isLarkSignatureRejectionReason(result.reason)) {
+      return json(401, { error: "invalid_signature" });
+    }
+    return json(403, { error: "unsupported_payload" });
   }
   const eventId =
     "message" in result.ingest ? result.ingest.message.eventId : result.ingest.eventKey;

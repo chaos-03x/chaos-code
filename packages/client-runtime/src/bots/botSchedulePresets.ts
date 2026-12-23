@@ -80,6 +80,9 @@ const EVENT_SOURCE_LABELS: Readonly<Record<string, string>> = {
 const ISO_RUN_AT =
   /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
+/** A minute-field step (`every N minutes`) is the one sub-hourly cron shape with a plain label. */
+const MINUTE_STEP_CRON = /^\*\/(\d{1,2})\s+\*\s+\*\s+\*\s+\*$/;
+
 function isIsoRunAt(value: string): boolean {
   const match = ISO_RUN_AT.exec(value);
   if (match === null) return false;
@@ -348,14 +351,34 @@ function formatTimeOfDay(hour: number, minute: number): string {
   return `${displayHour}:${String(minute).padStart(2, "0")} ${period}`;
 }
 
-function timeZoneSuffix(timeZone: string | undefined): string {
-  const trimmed = timeZone?.trim() ?? "";
+/**
+ * Concise zone label for display: the short zone name when the runtime knows the zone, else the
+ * IANA path itself (`America/Argentina/Buenos_Aires` -> `Buenos Aires`) instead of the raw id.
+ */
+export function friendlyTimeZoneLabel(timeZone: string): string {
+  const trimmed = timeZone.trim();
   if (trimmed.length === 0) return "";
-  const label = scheduleTimeZoneLabel(trimmed);
-  return label === undefined ? "" : ` ${label}`;
+  const known = scheduleTimeZoneLabel(trimmed);
+  if (known !== undefined) return known;
+  const segment =
+    trimmed
+      .split("/")
+      .filter((part) => part.length > 0)
+      .at(-1) ?? trimmed;
+  return segment.replaceAll("_", " ");
 }
 
-function humanizeOnce(runAtIso: string, timeZone?: string): string {
+function timeZoneSuffix(timeZone: string | undefined, includeTimeZone: boolean): string {
+  if (!includeTimeZone) return "";
+  const label = timeZone === undefined ? "" : friendlyTimeZoneLabel(timeZone);
+  return label.length === 0 ? "" : ` ${label}`;
+}
+
+function humanizeOnce(
+  runAtIso: string,
+  timeZone: string | undefined,
+  includeTimeZone: boolean,
+): string {
   if (!isIsoRunAt(runAtIso)) return "Once";
   const timestamp = Date.parse(runAtIso);
   if (!Number.isFinite(timestamp)) return "Once";
@@ -378,25 +401,44 @@ function humanizeOnce(runAtIso: string, timeZone?: string): string {
       parts.find((entry) => entry.type === type)?.value ?? "";
     const date = `${readPart("month")} ${readPart("day")}, ${readPart("year")}`;
     const time = `${readPart("hour")}:${readPart("minute")} ${readPart("dayPeriod")}`;
-    const zoneLabel = scheduleTimeZoneLabel(zone, runAtIso) ?? (zone === "UTC" ? "UTC" : undefined);
+    const zoneLabel = includeTimeZone
+      ? (scheduleTimeZoneLabel(zone, runAtIso) ?? (zone === "UTC" ? "UTC" : undefined))
+      : undefined;
     return `Once on ${date} at ${time}${zoneLabel === undefined ? "" : ` ${zoneLabel}`}`;
   } catch {
     return "Once";
   }
 }
 
-function humanizePreset(preset: BotSchedulePreset, timeZone?: string): string {
+function humanizeCustomExpression(expression: string): string {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) return "Not scheduled";
+  const step = MINUTE_STEP_CRON.exec(trimmed);
+  if (step !== null) {
+    const minutes = Number(step[1]);
+    if (Number.isInteger(minutes) && minutes >= 1 && minutes <= 59) {
+      return minutes === 1 ? "Every minute" : `Every ${minutes} minutes`;
+    }
+  }
+  return `Custom (${trimmed})`;
+}
+
+function humanizePreset(
+  preset: BotSchedulePreset,
+  timeZone: string | undefined,
+  includeTimeZone: boolean,
+): string {
   switch (preset.kind) {
     case "daily":
-      return `Every day at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone)}`;
+      return `Every day at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone, includeTimeZone)}`;
     case "weekdays":
-      return `Weekdays at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone)}`;
+      return `Weekdays at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone, includeTimeZone)}`;
     case "weekly": {
       const days = [...new Set(preset.days)]
         .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
         .sort((left, right) => left - right);
       const time = formatTimeOfDay(preset.hour, preset.minute);
-      const suffix = timeZoneSuffix(timeZone);
+      const suffix = timeZoneSuffix(timeZone, includeTimeZone);
       if (days.length === 7) return `Every day at ${time}${suffix}`;
       if (days.length === 5 && days.every((day, index) => day === index + 1)) {
         return `Weekdays at ${time}${suffix}`;
@@ -415,16 +457,56 @@ function humanizePreset(preset: BotSchedulePreset, timeZone?: string): string {
       return `When ${source}`;
     }
     case "once":
-      return humanizeOnce(preset.runAtIso, timeZone);
+      return humanizeOnce(preset.runAtIso, timeZone, includeTimeZone);
     case "custom":
-      return preset.expression.trim().length === 0 ? "Not scheduled" : "Custom schedule";
+      return humanizeCustomExpression(preset.expression);
   }
 }
 
-/** Human-friendly schedule label; standard cron/RRULE never falls back to the raw expression. */
+export interface BotScheduleHumanizeOptions {
+  /** Set `false` when the caller already shows the zone next to the label. Defaults to `true`. */
+  readonly includeTimeZone?: boolean | undefined;
+}
+
+/**
+ * Human-friendly schedule label; standard cron/RRULE never falls back to the raw expression.
+ * The zone appears once, as its short name, and only when `includeTimeZone` is not `false`.
+ */
 export function humanizeBotSchedule(
   schedule: string | null | undefined,
   timeZone?: string,
+  options?: boolean | BotScheduleHumanizeOptions | undefined,
 ): string {
-  return humanizePreset(parseScheduleToPreset(schedule), timeZone);
+  const includeTimeZone =
+    (typeof options === "boolean" ? options : options?.includeTimeZone) ?? true;
+  return humanizePreset(parseScheduleToPreset(schedule), timeZone, includeTimeZone);
+}
+
+/**
+ * Only http(s) links without embedded credentials are safe to hand to a platform opener; the
+ * suggestion text comes from a model, so anything else is dropped instead of rendered.
+ */
+export function safeSuggestionLink(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.username.length > 0 || url.password.length > 0) return null;
+  return url.href;
+}
+
+/** Link text for a URL that already passed `safeSuggestionLink`. */
+export function suggestionLinkLabel(safeUrl: string): string {
+  let host: string;
+  try {
+    host = new URL(safeUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "Open link";
+  }
+  return host.length === 0 ? "Open link" : `Open ${host}`;
 }

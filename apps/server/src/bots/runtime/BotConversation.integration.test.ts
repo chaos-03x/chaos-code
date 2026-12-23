@@ -159,6 +159,8 @@ const scriptedConversationLayer = (
   script: {
     readonly launched: Array<string>;
     readonly deleted: Array<string>;
+    /** `<runtimeMode>/<interactionMode>` per launch, when a test checks them. */
+    readonly modes?: Array<string> | undefined;
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
 ) => {
@@ -175,6 +177,7 @@ const scriptedConversationLayer = (
       ) =>
         Effect.gen(function* () {
           script.launched.push(String(input.commandId));
+          script.modes?.push(`${input.runtimeMode}/${input.interactionMode}`);
           const threadId = yield* script.onLaunch(String(input.commandId));
           return { threadId, projection: {} as never, resumed: false };
         }),
@@ -253,6 +256,7 @@ const withScriptedConversation = <A, E>(
   script: {
     readonly launched: Array<string>;
     readonly deleted: Array<string>;
+    readonly modes?: Array<string> | undefined;
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
   use: (stateDir: string) => Effect.Effect<A, E, ScriptedConversationServices>,
@@ -1891,6 +1895,90 @@ it.live("markReady compensates an orphan launch when a competing ready binding w
           const view = yield* Fiber.join(pending);
           assert.equal(String(view.threadId), "thread:competing-winner");
           assert.include(deleted, "thread.delete:thread:orphan-launch");
+        }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("proactive chats stay isolated from Home and launch in approval-required/plan", () =>
+  Effect.gen(function* () {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    const modes: Array<string> = [];
+    let launchCount = 0;
+    yield* withScriptedConversation(
+      {
+        launched,
+        deleted,
+        modes,
+        onLaunch: () =>
+          Effect.sync(() => {
+            launchCount += 1;
+            return ThreadId.make(`thread:proactive-${launchCount}`);
+          }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const repository = yield* BotRepository.BotRepository;
+          const created = yield* conversation.createBot({ name: "Proactive bot" });
+          const botId = created.bot.botId;
+          const homeChatId = created.homeChat.chat.chatId;
+          const homeThreadId = created.homeChat.threadId;
+          const home = (yield* repository.listChats(botId)).find((chat) => chat.kind === "home");
+          assert.isDefined(home);
+
+          const look = yield* conversation.ensureProactiveChatReady(botId, "look_around");
+          const tidy = yield* conversation.ensureProactiveChatReady(botId, "tidy_up");
+
+          assert.equal(look.chat.chatId, `proactive:look-around:${botId}`);
+          assert.equal(look.chat.kind, "side");
+          assert.equal(look.chat.title, "Look around");
+          assert.deepStrictEqual(look.chat.metadata, {
+            proactiveKind: "look_around",
+            hidden: true,
+            sessionMode: "look_around",
+          });
+          assert.equal(look.locationState, "ready");
+          assert.isNotNull(look.threadId);
+          assert.notEqual(look.threadId, homeThreadId);
+
+          assert.equal(tidy.chat.chatId, `proactive:tidy-up:${botId}`);
+          assert.equal(tidy.chat.kind, "side");
+          assert.equal(tidy.chat.title, "Memory upkeep");
+          assert.deepStrictEqual(tidy.chat.metadata, {
+            proactiveKind: "tidy_up",
+            hidden: true,
+            sessionMode: "reply_only",
+          });
+          assert.equal(tidy.locationState, "ready");
+          assert.isNotNull(tidy.threadId);
+          assert.notEqual(tidy.threadId, homeThreadId);
+          assert.notEqual(tidy.threadId, look.threadId);
+
+          // Home launches at the default modes; only the two proactive chats are held back.
+          assert.deepStrictEqual(modes, [
+            "full-access/default",
+            "approval-required/plan",
+            "approval-required/plan",
+          ]);
+          assert.lengthOf(launched, 3);
+
+          // Home keeps its row, its metadata and its thread.
+          assert.deepStrictEqual(
+            (yield* repository.listChats(botId)).find((chat) => chat.kind === "home"),
+            home,
+          );
+          const homeBindings = yield* bindingRows(homeChatId);
+          assert.lengthOf(homeBindings, 1);
+          assert.equal(homeBindings[0]?.status, "ready");
+          assert.equal(homeBindings[0]?.thread_id, String(homeThreadId));
+
+          // A second call reuses both chats and launches nothing.
+          yield* conversation.ensureProactiveChatReady(botId, "look_around");
+          yield* conversation.ensureProactiveChatReady(botId, "tidy_up");
+          assert.lengthOf(launched, 3);
+          assert.deepStrictEqual(deleted, []);
         }),
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),

@@ -58,6 +58,12 @@ export interface BotCompactionCompletedInput {
   readonly threadId: ThreadId;
 }
 
+/** Whether a bot session's mode allows a tool it is about to use. */
+export interface BotSessionToolPolicyDecision {
+  readonly allowed: boolean;
+  readonly reason?: string | undefined;
+}
+
 export class BotTurnContextHook extends Context.Service<
   BotTurnContextHook,
   {
@@ -70,8 +76,42 @@ export class BotTurnContextHook extends Context.Service<
       readonly environmentId: EnvironmentId;
       readonly threadId: ThreadId;
     }) => Effect.Effect<boolean>;
+    /**
+     * Whether a bot thread's session mode lets a provider tool run. Upstream asks before a live
+     * approval reaches a person, so a headless thread never waits on a tool it may not use.
+     */
+    readonly checkProviderToolUse?: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly toolName: string;
+      readonly toolInput?: unknown;
+    }) => Effect.Effect<BotSessionToolPolicyDecision>;
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotTurnContextHook") {}
+
+/**
+ * The gate every MCP tool call passes inside a bot session, so a look-around or reply-only thread
+ * cannot write through a tool its session mode refuses.
+ */
+export class BotSessionToolPolicy extends Context.Service<
+  BotSessionToolPolicy,
+  {
+    readonly checkMcpToolCall: (input: {
+      readonly threadId?: ThreadId | undefined;
+      readonly providerSessionId?: ProviderSessionId | undefined;
+      readonly toolName: string;
+    }) => Effect.Effect<BotSessionToolPolicyDecision>;
+  }
+>()("t3/bots/runtime/BotUpstreamHooks/BotSessionToolPolicy") {}
+
+export const layerBotSessionToolPolicyNoop: Layer.Layer<BotSessionToolPolicy> = Layer.succeed(
+  BotSessionToolPolicy,
+  BotSessionToolPolicy.of({
+    checkMcpToolCall: Effect.fn("BotSessionToolPolicy.checkMcpToolCall")(() =>
+      Effect.succeed({ allowed: true }),
+    ),
+  }),
+);
 
 export interface BotMcpIdentitySessionInput {
   readonly threadId: ThreadId;
