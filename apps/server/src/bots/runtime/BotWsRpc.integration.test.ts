@@ -73,6 +73,7 @@ import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistry
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
 import * as Ws from "../../ws.ts";
 import * as BotService from "./BotService.ts";
@@ -2041,6 +2042,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, providerInstances),
     Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+    PeerGrantKey.layerTest(),
     NodeCrypto.layerSecureRandom,
     ThreadCommandExecutor.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
@@ -2204,6 +2206,7 @@ const withProductionWsClient = <A, E>(
             list: Effect.succeed([]),
             get: () => Effect.succeedNone,
           } as unknown as PeerLinks.PeerLinks["Service"]),
+          PeerGrantKey.layerTest(),
           NodeCrypto.layerSecureRandom,
         ),
       ),
@@ -4925,6 +4928,7 @@ it.effect(
         const transport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
           peerLinks,
           environmentId,
+          grantKey: yield* PeerGrantKey.EnvironmentGrantKey,
         });
         assert.isDefined(transport.revokeOldCoordinator);
         if (transport.revokeOldCoordinator !== undefined) {
@@ -4932,6 +4936,7 @@ it.effect(
             machineId: String(environmentId),
             botId: bot.botId,
             supersededByEpoch: 2,
+            switchId: "switch-self-revoke",
           });
         }
         const rows = yield* database.transaction(

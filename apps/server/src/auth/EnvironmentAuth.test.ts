@@ -1,11 +1,17 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
+import {
+  AuthAdministrativeClientScopes,
+  connectDeviceVerificationCode,
+  mcpClientScopes,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -18,6 +24,7 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PeerGrantKey from "../peer/PeerGrantKey.ts";
 
 const TEST_SERVER_PORT = 13_773;
 
@@ -481,6 +488,76 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         yield* TestClock.adjust("30 days");
         expect(yield* use(used)).toBe("refused");
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect(
+      "refuses a peer-link session whose claimed environment id or grant key does not match its pinned link",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const key = yield* Effect.scoped(Layer.build(PeerGrantKey.layerTest())).pipe(
+            Effect.map((context) => Context.get(context, PeerGrantKey.EnvironmentGrantKey)),
+          );
+          const otherKey = yield* Effect.scoped(
+            Layer.build(PeerGrantKey.layerTest(new Uint8Array(32).fill(9))),
+          ).pipe(Effect.map((context) => Context.get(context, PeerGrantKey.EnvironmentGrantKey)));
+          const pinned = yield* serverAuth.issueMcpClientSession({
+            label: "T3 Code · A",
+            access: "auto",
+            peerLink: true,
+            peerEnvironmentId: "machine-A",
+            peerGrantPublicKey: key.publicKey,
+            client: requestMetadata,
+          });
+          const accepted = yield* serverAuth.authenticateMcpClient(makeBearerRequest(pinned.token));
+          expect(accepted.peerEnvironmentId).toBe("machine-A");
+          expect(accepted.peerGrantPublicKey).toBe(key.publicKey);
+
+          const mismatchedId = yield* sessions.issue({
+            subject: "mcp-client",
+            method: "bearer-access-token",
+            scopes: mcpClientScopes("auto"),
+            peerLink: true,
+            peerEnvironmentId: "machine-B",
+            peerGrantPublicKey: key.publicKey,
+          });
+          const refusedId = yield* serverAuth
+            .authenticateMcpClient(makeBearerRequest(mismatchedId.token))
+            .pipe(Effect.flip);
+          expect(refusedId._tag).toBe("ServerAuthInvalidCredentialError");
+
+          const conflictingKey = yield* serverAuth
+            .issueMcpClientSession({
+              label: "T3 Code · A again",
+              access: "auto",
+              peerLink: true,
+              peerEnvironmentId: "machine-A",
+              peerGrantPublicKey: otherKey.publicKey,
+              client: requestMetadata,
+            })
+            .pipe(Effect.flip);
+          expect(conflictingKey._tag).toBe("ServerAuthInvalidCredentialError");
+
+          const conflictingId = yield* serverAuth
+            .issueMcpClientSession({
+              label: "T3 Code · B",
+              access: "auto",
+              peerLink: true,
+              peerEnvironmentId: "machine-B",
+              peerGrantPublicKey: key.publicKey,
+              client: requestMetadata,
+            })
+            .pipe(Effect.flip);
+          expect(conflictingId._tag).toBe("ServerAuthInvalidCredentialError");
+
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DROP TABLE peer_environment_links`;
+          const unreadablePin = yield* serverAuth
+            .authenticateMcpClient(makeBearerRequest(pinned.token))
+            .pipe(Effect.flip);
+          expect(unreadablePin._tag).toBe("ServerAuthInvalidCredentialError");
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
     it.effect("preserves pairing grants after rejecting scopes they do not grant", () =>

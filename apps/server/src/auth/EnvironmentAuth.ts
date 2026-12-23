@@ -45,6 +45,8 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
+import * as PeerGrantKey from "../peer/PeerGrantKey.ts";
+import * as PeerLinkPins from "../peer/PeerLinkPins.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -107,6 +109,8 @@ export interface McpClientSession {
   readonly peerLink: boolean;
   /** The environment id a peer link registered for itself, sealed into its session. */
   readonly peerEnvironmentId?: EnvironmentId;
+  /** The grant signing key pinned to that link; present with `peerEnvironmentId`. */
+  readonly peerGrantPublicKey?: string;
   /** When a peer link's session ends unless it is used again; the linking side keeps this. */
   readonly linkExpiresAt?: DateTime.Utc;
 }
@@ -687,6 +691,8 @@ export class EnvironmentAuth extends Context.Service<
       readonly peerLink: boolean;
       /** The peer environment's own id, kept only with a peer-link session. */
       readonly peerEnvironmentId?: string;
+      /** The peer's grant signing public key, pinned to that link at approval. */
+      readonly peerGrantPublicKey?: string;
       readonly client: AuthClientMetadata;
       /**
        * `otherSessionRevocationCount` read before the sign-in was approved. The session is
@@ -879,6 +885,10 @@ export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
+  const peerLinkPins = yield* PeerLinkPins.PeerLinkPins;
+  const environmentIdentity = yield* Effect.serviceOption(
+    ServerEnvironment.ServerEnvironmentIdentity,
+  );
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const digest = yield* Digest.Digest;
   const descriptor = yield* policy.getDescriptor();
@@ -1745,6 +1755,43 @@ export const make = Effect.gen(function* () {
               diagnostic: "Only MCP client sessions are accepted here.",
             });
           }
+          let pinnedIdentity:
+            | { readonly peerEnvironmentId: EnvironmentId; readonly peerGrantPublicKey: string }
+            | undefined;
+          if (
+            session.peerLink === true &&
+            (session.peerEnvironmentId !== undefined || session.peerGrantPublicKey !== undefined)
+          ) {
+            const peerEnvironmentId = session.peerEnvironmentId;
+            const peerGrantPublicKey = session.peerGrantPublicKey;
+            if (
+              peerEnvironmentId === undefined ||
+              peerGrantPublicKey === undefined ||
+              !PeerGrantKey.isValidEnvironmentGrantPublicKey(peerGrantPublicKey)
+            ) {
+              return yield* new ServerAuthInvalidCredentialError({
+                diagnostic: "A peer link session has an incomplete pinned identity.",
+              });
+            }
+            const pinned = yield* peerLinkPins
+              .verifySession({ peerEnvironmentId, grantPublicKey: peerGrantPublicKey })
+              .pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Peer link pin verification failed.", { cause }).pipe(
+                    Effect.as(false),
+                  ),
+                ),
+              );
+            if (!pinned) {
+              return yield* new ServerAuthInvalidCredentialError({
+                diagnostic: "Peer link session does not match its pinned link identity.",
+              });
+            }
+            pinnedIdentity = {
+              peerEnvironmentId: EnvironmentId.make(peerEnvironmentId),
+              peerGrantPublicKey,
+            };
+          }
           const client = {
             sessionId: session.sessionId,
             label: session.client.label ?? "MCP client",
@@ -1752,9 +1799,7 @@ export const make = Effect.gen(function* () {
               ? (session.runtimeModeCeiling ?? "approval-required")
               : "read-only",
             peerLink: session.peerLink === true,
-            ...(session.peerLink === true && session.peerEnvironmentId !== undefined
-              ? { peerEnvironmentId: EnvironmentId.make(session.peerEnvironmentId) }
-              : {}),
+            ...pinnedIdentity,
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           return {
@@ -1786,27 +1831,67 @@ export const make = Effect.gen(function* () {
   });
 
   const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) => {
-    const issue = sessions
-      .issue({
-        subject: MCP_CLIENT_SUBJECT,
-        method: "bearer-access-token",
-        scopes: mcpClientScopes(input.access),
-        ttl: MCP_CLIENT_SESSION_TTL,
-        ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
-        peerLink: input.peerLink,
-        ...(input.peerLink && input.peerEnvironmentId !== undefined
-          ? { peerEnvironmentId: input.peerEnvironmentId }
-          : {}),
-        client: { ...input.client, label: input.label, deviceType: "bot" },
-      })
-      .pipe(
-        Effect.map((issued) => ({
-          sessionId: issued.sessionId,
-          token: issued.token,
-          expiresAt: issued.expiresAt,
-        })),
-        Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause })),
-      );
+    const issue = Effect.gen(function* () {
+      if (
+        input.peerLink &&
+        (input.peerEnvironmentId !== undefined || input.peerGrantPublicKey !== undefined)
+      ) {
+        const peerEnvironmentId = input.peerEnvironmentId;
+        const peerGrantPublicKey = input.peerGrantPublicKey;
+        if (
+          peerEnvironmentId === undefined ||
+          peerGrantPublicKey === undefined ||
+          !PeerGrantKey.isValidEnvironmentGrantPublicKey(peerGrantPublicKey)
+        ) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: "A peer link session needs both its environment id and grant public key.",
+          });
+        }
+        if (Option.isNone(environmentIdentity)) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: "This machine cannot verify a peer link's claimed environment id.",
+          });
+        }
+        const ownEnvironmentId = yield* environmentIdentity.value.getEnvironmentId;
+        if (peerEnvironmentId === String(ownEnvironmentId)) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: "A peer link cannot claim this environment's own id.",
+          });
+        }
+        yield* peerLinkPins
+          .pinApprovedLink({ peerEnvironmentId, grantPublicKey: peerGrantPublicKey })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ServerAuthInvalidCredentialError({
+                  diagnostic: cause.message,
+                }),
+            ),
+          );
+      }
+      const issued = yield* sessions
+        .issue({
+          subject: MCP_CLIENT_SUBJECT,
+          method: "bearer-access-token",
+          scopes: mcpClientScopes(input.access),
+          ttl: MCP_CLIENT_SESSION_TTL,
+          ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
+          peerLink: input.peerLink,
+          ...(input.peerLink && input.peerEnvironmentId !== undefined
+            ? { peerEnvironmentId: input.peerEnvironmentId }
+            : {}),
+          ...(input.peerLink && input.peerGrantPublicKey !== undefined
+            ? { peerGrantPublicKey: input.peerGrantPublicKey }
+            : {}),
+          client: { ...input.client, label: input.label, deviceType: "bot" },
+        })
+        .pipe(Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause })));
+      return {
+        sessionId: issued.sessionId,
+        token: issued.token,
+        expiresAt: issued.expiresAt,
+      };
+    });
     return (
       input.approvedAtRevocationCount === undefined
         ? issue
@@ -1945,6 +2030,7 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 export const layer = Layer.effect(EnvironmentAuth, make).pipe(
   Layer.provideMerge(PairingGrantStore.layer),
   Layer.provideMerge(SessionStore.layer),
+  Layer.provideMerge(PeerLinkPins.layer),
   Layer.provideMerge(EnvironmentAuthPolicy.layer),
 );
 

@@ -14,6 +14,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { verifyBotSwitchGrant } from "./BotSwitchGrant.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotChatHistoryMirror from "../runtime/BotChatHistoryMirror.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
@@ -62,8 +63,11 @@ const refusal = (status: number, error: string) =>
 /**
  * Admits a peer link's session on a bot switch endpoint, as `/mcp` and the linked-thread routes
  * do: no browser origin, the link's own bearer, and no managed policy turning links off here.
+ * Mutating routes default to requiring an operate-capable session and a pin-verified peer identity.
  */
-const admitPeer = Effect.gen(function* () {
+const admitPeer = Effect.fn("BotSwitchPeerHttp.admitPeer")(function* (
+  options: { readonly allowReadOnly?: boolean; readonly requireIdentity?: boolean } = {},
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -74,12 +78,27 @@ const admitPeer = Effect.gen(function* () {
   if (settings.managedPolicy?.limits?.linkedEnvironments === false) {
     return refusal(403, "linked_environments_off");
   }
+  if (options.allowReadOnly !== true && client.value.access === "read-only") {
+    return refusal(403, "insufficient_scope");
+  }
+  if (
+    options.requireIdentity !== false &&
+    (client.value.peerEnvironmentId === undefined || client.value.peerGrantPublicKey === undefined)
+  ) {
+    return refusal(403, "peer_identity_required");
+  }
   return {
     sessionId: String(client.value.sessionId),
     label: client.value.label,
     ...(client.value.peerEnvironmentId === undefined
       ? {}
-      : { peerEnvironmentId: String(client.value.peerEnvironmentId) }),
+      : {
+          peerEnvironmentId: String(client.value.peerEnvironmentId),
+          pinnedPeerEnvironmentId: String(client.value.peerEnvironmentId),
+        }),
+    ...(client.value.peerGrantPublicKey === undefined
+      ? {}
+      : { peerGrantPublicKey: client.value.peerGrantPublicKey }),
   } satisfies BotSwitchAuthenticatedPeer;
 });
 
@@ -144,22 +163,46 @@ const readBoundedBody = (request: HttpServerRequest.HttpServerRequest) =>
     Effect.option,
   );
 
-const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
+const route = (
+  routePath: `/${string}`,
+  handler: BotSwitchPeerHttpHandler,
+  policy: {
+    readonly allowReadOnly?: boolean;
+    readonly requireIdentity?: boolean;
+    readonly grantPurpose?: "transfer-snapshot" | "execute-turn" | "revoke";
+  } = {},
+) =>
   HttpRouter.add(
     "POST",
     routePath,
     Effect.gen(function* () {
-      const admitted = yield* admitPeer;
+      const admitted = yield* admitPeer({
+        ...(policy.allowReadOnly === undefined ? {} : { allowReadOnly: policy.allowReadOnly }),
+        ...(policy.requireIdentity === undefined
+          ? {}
+          : { requireIdentity: policy.requireIdentity }),
+      });
       if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
       const request = yield* HttpServerRequest.HttpServerRequest;
       const body = yield* readBoundedBody(request);
       if (Option.isNone(body)) return refusal(413, "body_too_large_or_unreadable");
+      let verifiedGrant: BotSwitchPeerHttpRequestGrant | undefined;
+      if (policy.grantPurpose !== undefined) {
+        const grantCheck = yield* verifyRequestGrant({
+          purpose: policy.grantPurpose,
+          body: body.value,
+          peer: admitted,
+        });
+        if (HttpServerResponse.isHttpServerResponse(grantCheck)) return grantCheck;
+        verifiedGrant = grantCheck;
+      }
       const answer = yield* handler({
         method: request.method,
         path: request.url,
         headers: request.headers,
         body: body.value,
         authenticatedPeer: admitted,
+        ...(verifiedGrant === undefined ? {} : { verifiedGrant }),
       });
       return HttpServerResponse.jsonUnsafe(answer.body, {
         status: answer.status,
@@ -167,6 +210,139 @@ const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
       });
     }),
   );
+
+type BotSwitchPeerHttpRequestGrant = {
+  readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
+  readonly switchId: string;
+  readonly issuer: string;
+  readonly publicKey: string;
+};
+
+const parseBodyRecord = (body: string): Readonly<Record<string, unknown>> | null => {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Readonly<Record<string, unknown>>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const bodyString = (record: Readonly<Record<string, unknown>>, key: string): string | null => {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+};
+
+const bodyInteger = (record: Readonly<Record<string, unknown>>, key: string): number | null => {
+  const value = record[key];
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+};
+
+const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(function* (input: {
+  readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
+  readonly body: string;
+  readonly peer: BotSwitchAuthenticatedPeer;
+}): Effect.fn.Return<BotSwitchPeerHttpRequestGrant | HttpServerResponse.HttpServerResponse> {
+  const record = parseBodyRecord(input.body);
+  if (record === null) return refusal(400, "invalid_request");
+  const token = typeof record["grant"] === "string" ? record["grant"] : undefined;
+  if (token === undefined || token.trim().length === 0) {
+    return refusal(403, "grant_required");
+  }
+  if (input.peer.peerEnvironmentId === undefined || input.peer.peerGrantPublicKey === undefined) {
+    return refusal(403, "peer_identity_required");
+  }
+  const issuer = input.peer.peerEnvironmentId;
+  const publicKey = input.peer.peerGrantPublicKey;
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+  if (input.purpose === "transfer-snapshot") {
+    const botId = bodyString(record, "botId");
+    const targetMachineId = bodyString(record, "targetMachineId");
+    const switchId = bodyString(record, "switchId");
+    const expectedNewEpoch = bodyInteger(record, "expectedNewEpoch");
+    if (
+      botId === null ||
+      targetMachineId === null ||
+      switchId === null ||
+      expectedNewEpoch === null
+    ) {
+      return refusal(400, "invalid_request");
+    }
+    const verified = verifyBotSwitchGrant({
+      token,
+      publicKey,
+      expected: {
+        purpose: input.purpose,
+        issuer,
+        targetMachineId,
+        botId,
+        epoch: expectedNewEpoch,
+        switchId,
+      },
+      nowMs,
+    });
+    return verified.ok
+      ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+      : refusal(403, "grant_invalid");
+  }
+  if (input.purpose === "execute-turn") {
+    const botId = bodyString(record, "botId");
+    const targetMachineId = bodyString(record, "targetMachineId");
+    const commandId = bodyString(record, "commandId");
+    const text = typeof record["text"] === "string" ? record["text"] : null;
+    const expectedEpoch = bodyInteger(record, "expectedEpoch");
+    if (
+      botId === null ||
+      targetMachineId === null ||
+      commandId === null ||
+      text === null ||
+      expectedEpoch === null
+    ) {
+      return refusal(400, "invalid_request");
+    }
+    const verified = verifyBotSwitchGrant({
+      token,
+      publicKey,
+      expected: {
+        purpose: input.purpose,
+        issuer,
+        targetMachineId,
+        botId,
+        epoch: expectedEpoch,
+        commandId,
+        textSha256: sha256Hex(new TextEncoder().encode(text)),
+      },
+      nowMs,
+    });
+    return verified.ok
+      ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+      : refusal(403, "grant_invalid");
+  }
+  const botId = bodyString(record, "botId");
+  const machineId = bodyString(record, "machineId");
+  const switchId = bodyString(record, "switchId");
+  const supersededByEpoch = bodyInteger(record, "supersededByEpoch");
+  if (botId === null || machineId === null || switchId === null || supersededByEpoch === null) {
+    return refusal(400, "invalid_request");
+  }
+  const verified = verifyBotSwitchGrant({
+    token,
+    publicKey,
+    expected: {
+      purpose: input.purpose,
+      issuer,
+      targetMachineId: machineId,
+      botId,
+      epoch: supersededByEpoch,
+      switchId,
+    },
+    nowMs,
+  });
+  return verified.ok
+    ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+    : refusal(403, "grant_invalid");
+});
 
 type BotSwitchDatabase = Pick<BotPersistence.BotDatabase["Service"], "transaction">;
 
@@ -207,12 +383,47 @@ export const makeRevokeLocalCoordinator =
     readonly machineId: string;
     readonly botId: string;
     readonly supersededByEpoch: number;
+    readonly homeMachineId?: string;
+    readonly homeGrantPublicKey?: string;
   }): Effect.Effect<void, BotSwitchPeerError> =>
     database
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const revokedAtIso = DateTime.formatIso(yield* DateTime.now);
+          if (input.homeMachineId !== undefined) {
+            const columns = yield* tableColumns(sql, "bot_coordinator_state");
+            if (!columns.has("home_machine_id") || !columns.has("home_grant_public_key")) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "revokeLocalCoordinator",
+                reason: "this bot has no recorded home authority",
+                code: "home_authority_mismatch",
+              });
+            }
+            const homeRows = yield* sql<{
+              readonly home_machine_id: string | null;
+              readonly home_grant_public_key: string | null;
+            }>`
+              SELECT home_machine_id, home_grant_public_key
+              FROM bot_coordinator_state
+              WHERE bot_id = ${input.botId}
+              LIMIT 1
+            `;
+            const home = homeRows[0];
+            if (
+              home === undefined ||
+              home.home_machine_id !== input.homeMachineId ||
+              home.home_grant_public_key !== (input.homeGrantPublicKey ?? null)
+            ) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "revokeLocalCoordinator",
+                reason: `bot ${input.botId} is not homed on ${input.homeMachineId}`,
+                code: "home_authority_mismatch",
+              });
+            }
+          }
           yield* sql`
             UPDATE bot_session_bindings
             SET status = 'revoked',
@@ -454,6 +665,15 @@ export const makeActivateLocalCoordinator =
               if (!columns.has("home_snapshot_version")) {
                 yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_snapshot_version INTEGER`;
               }
+              if (!columns.has("active_switch_id")) {
+                yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN active_switch_id TEXT`;
+              }
+              if (!columns.has("home_machine_id")) {
+                yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_machine_id TEXT`;
+              }
+              if (!columns.has("home_grant_public_key")) {
+                yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_grant_public_key TEXT`;
+              }
               yield* sql`
                 INSERT INTO bot_coordinator_state (
                   bot_id,
@@ -462,6 +682,9 @@ export const makeActivateLocalCoordinator =
                   status,
                   pending_switch_id,
                   home_snapshot_version,
+                  active_switch_id,
+                  home_machine_id,
+                  home_grant_public_key,
                   updated_at
                 ) VALUES (
                   ${input.botId},
@@ -470,6 +693,9 @@ export const makeActivateLocalCoordinator =
                   'active',
                   NULL,
                   ${input.manifest.version},
+                  ${input.switchId},
+                  ${input.homeMachineId ?? null},
+                  ${input.homeGrantPublicKey ?? null},
                   ${activatedAt}
                 )
                 ON CONFLICT(bot_id) DO UPDATE SET
@@ -478,6 +704,9 @@ export const makeActivateLocalCoordinator =
                   status = excluded.status,
                   pending_switch_id = NULL,
                   home_snapshot_version = excluded.home_snapshot_version,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id,
+                  home_grant_public_key = excluded.home_grant_public_key,
                   updated_at = excluded.updated_at
               `;
             }
@@ -776,7 +1005,13 @@ export const makeActivateLocalCoordinator =
 export const checkLocalCoordinatorActive = (
   database: BotSwitchDatabase,
   localMachineId: string,
-  input: { readonly botId: string; readonly expectedEpoch: number },
+  input: {
+    readonly botId: string;
+    readonly expectedEpoch: number;
+    readonly expectedSwitchId?: string;
+    readonly expectedHomeMachineId?: string;
+    readonly expectedHomeGrantPublicKey?: string;
+  },
 ): Effect.Effect<
   {
     readonly activeMachineId: string;
@@ -789,12 +1024,12 @@ export const checkLocalCoordinatorActive = (
     .transaction(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const notActive = (reason: string) =>
+        const notActive = (reason: string, code = "coordinator_not_active") =>
           new BotSwitchPeerError({
             machineId: localMachineId,
             operation: "checkLocalCoordinatorActive",
             reason,
-            code: "coordinator_not_active",
+            code,
           });
         if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
           return yield* notActive("this machine has no coordinator state for any bot");
@@ -827,6 +1062,68 @@ export const checkLocalCoordinatorActive = (
             `bot ${input.botId} is at epoch ${activeEpoch}, not ${input.expectedEpoch}`,
           );
         }
+        if (yield* tableExists(sql, "bots")) {
+          const botColumns = yield* tableColumns(sql, "bots");
+          if (botColumns.has("status")) {
+            const botRows = yield* sql<{ readonly status: string }>`
+              SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+            `;
+            const botStatus = botRows[0]?.status;
+            if (botStatus === "paused" || botStatus === "archived") {
+              return yield* notActive(
+                `bot ${input.botId} is ${botStatus}; it takes no forwarded turns`,
+                "bot_not_active",
+              );
+            }
+          }
+        }
+        if (input.expectedSwitchId !== undefined) {
+          const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
+          if (!stateColumns.has("active_switch_id")) {
+            return yield* notActive(
+              `bot ${input.botId} has no recorded active switch for grant ${input.expectedSwitchId}`,
+            );
+          }
+          const switchRows = yield* sql<{ readonly active_switch_id: string | null }>`
+            SELECT active_switch_id FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `;
+          if (switchRows[0]?.active_switch_id !== input.expectedSwitchId) {
+            return yield* notActive(
+              `bot ${input.botId} active switch is ${switchRows[0]?.active_switch_id ?? "none"}, not ${input.expectedSwitchId}`,
+            );
+          }
+        }
+        if (input.expectedHomeMachineId !== undefined) {
+          const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
+          if (!stateColumns.has("home_machine_id") || !stateColumns.has("home_grant_public_key")) {
+            return yield* notActive(
+              `bot ${input.botId} has no recorded home authority`,
+              "home_authority_mismatch",
+            );
+          }
+          const homeRows = yield* sql<{
+            readonly home_machine_id: string | null;
+            readonly home_grant_public_key: string | null;
+          }>`
+            SELECT home_machine_id, home_grant_public_key
+            FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `;
+          const home = homeRows[0];
+          if (
+            home === undefined ||
+            home.home_machine_id !== input.expectedHomeMachineId ||
+            home.home_grant_public_key !== (input.expectedHomeGrantPublicKey ?? null)
+          ) {
+            return yield* notActive(
+              `bot ${input.botId} is not homed on ${input.expectedHomeMachineId}`,
+              "home_authority_mismatch",
+            );
+          }
+        }
         return {
           activeMachineId: row.active_machine_id,
           activeEpoch,
@@ -835,7 +1132,14 @@ export const checkLocalCoordinatorActive = (
       }),
     )
     .pipe(
-      Effect.mapError((cause) => peerFailure(localMachineId, "checkLocalCoordinatorActive", cause)),
+      Effect.mapError((cause) =>
+        peerFailure(
+          localMachineId,
+          "checkLocalCoordinatorActive",
+          cause,
+          "coordinator_unavailable",
+        ),
+      ),
     );
 
 /**
@@ -1008,6 +1312,11 @@ export const makeExecuteLocalTurnGate =
     checkLocalCoordinatorActive(options.database, options.localMachineId, {
       botId: input.botId,
       expectedEpoch: input.expectedEpoch,
+      ...(input.switchId === undefined ? {} : { expectedSwitchId: input.switchId }),
+      ...(input.grantIssuer === undefined ? {} : { expectedHomeMachineId: input.grantIssuer }),
+      ...(input.grantPublicKey === undefined
+        ? {}
+        : { expectedHomeGrantPublicKey: input.grantPublicKey }),
     }).pipe(
       Effect.andThen(
         options.execute === undefined
@@ -1097,6 +1406,7 @@ export const makeIngestMirrorEvents =
   (options: {
     readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape;
     readonly database: BotSwitchDatabase;
+    readonly localMachineId?: string;
   }) =>
   (
     input: BotSwitchPeerMirrorEventsInput,
@@ -1126,6 +1436,17 @@ export const makeIngestMirrorEvents =
           operation: "ingestMirrorEvents",
           reason: "mirror events carry no threadId, so they cannot be attributed to a thread",
           code: "invalid_mirror_scope",
+        });
+      }
+      if (
+        options.localMachineId !== undefined &&
+        input.sourceMachineId === options.localMachineId
+      ) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.sourceMachineId,
+          operation: "ingestMirrorEvents",
+          reason: "a peer cannot mirror events as this machine",
+          code: "coordinator_not_active",
         });
       }
       const coordinator = yield* options.database
@@ -1291,6 +1612,7 @@ export const layer = Layer.unwrap(
         : makeIngestMirrorEvents({
             mirror: mirror.value,
             database: usableDatabase,
+            localMachineId,
           });
     const handler = createBotSwitchPeerHttpHandler({
       machineId: localMachineId,
@@ -1302,11 +1624,11 @@ export const layer = Layer.unwrap(
       ...(ingestMirrorEvents === undefined ? {} : { ingestMirrorEvents }),
     });
     return Layer.mergeAll(
-      route(BOT_SWITCH_PROBE_PATH, handler),
-      route(BOT_SWITCH_TRANSFER_PATH, handler),
-      route(BOT_SWITCH_REVOKE_PATH, handler),
-      route(BOT_SWITCH_EXECUTE_TURN_PATH, handler),
-      route(BOT_SWITCH_MIRROR_EVENTS_PATH, handler),
+      route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
+      route(BOT_SWITCH_TRANSFER_PATH, handler, { grantPurpose: "transfer-snapshot" }),
+      route(BOT_SWITCH_REVOKE_PATH, handler, { grantPurpose: "revoke" }),
+      route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { grantPurpose: "execute-turn" }),
+      route(BOT_SWITCH_MIRROR_EVENTS_PATH, handler, {}),
     );
   }),
 );

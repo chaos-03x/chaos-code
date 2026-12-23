@@ -238,6 +238,8 @@ export interface BotSwitchPeerHttpHandlerOptions {
     readonly machineId: string;
     readonly botId: string;
     readonly supersededByEpoch: number;
+    readonly homeMachineId?: string;
+    readonly homeGrantPublicKey?: string;
   }) => Effect.Effect<void, BotSwitchPeerError>;
   /**
    * Makes the transferred bot runnable here: its `bots` row, coordinator state, Home files, Home
@@ -267,6 +269,9 @@ export interface BotSwitchPeerActivateLocalCoordinatorInput {
   readonly botProfile?: BotSwitchTransferBotProfile;
   readonly homeChatId?: string;
   readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
+  /** The verified grant issuer's home machine id and key; future turns/revokes must match. */
+  readonly homeMachineId?: string;
+  readonly homeGrantPublicKey?: string;
 }
 
 export interface BotSwitchPeerActivateLocalCoordinatorResult {
@@ -283,6 +288,11 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
   readonly text: string;
   readonly chatId?: string;
   readonly timeoutMs?: number;
+  /** The grant-verified switch this turn belongs to; checked against local coordinator state. */
+  readonly switchId?: string;
+  /** The verified grant's issuer and key; must match the bot's recorded home authority. */
+  readonly grantIssuer?: string;
+  readonly grantPublicKey?: string;
 }
 
 export interface BotSwitchPeerExecuteLocalTurnOutput {
@@ -330,8 +340,12 @@ export interface BotSwitchPeerMirrorEventsResult {
 export interface BotSwitchAuthenticatedPeer {
   readonly sessionId: string;
   readonly label: string;
-  /** The caller's own environment id, sealed into its peer-link session at registration. */
+  /** The caller's own environment id, verified against its link pin by EnvironmentAuth. */
   readonly peerEnvironmentId?: string;
+  /** The caller's grant signing public key, verified against its link pin by EnvironmentAuth. */
+  readonly peerGrantPublicKey?: string;
+  /** The id pinned to the caller's approved link; must equal the coordinator row for mirror-ingest. */
+  readonly pinnedPeerEnvironmentId?: string;
 }
 
 export interface BotSwitchPeerHttpRequest {
@@ -342,6 +356,13 @@ export interface BotSwitchPeerHttpRequest {
   readonly body: string;
   /** Present when the HTTP layer admitted a peer-link session for this request. */
   readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
+  /** Present when the HTTP layer verified the mutating call's signed grant. */
+  readonly verifiedGrant?: {
+    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
+    readonly switchId: string;
+    readonly issuer: string;
+    readonly publicKey: string;
+  };
 }
 
 export interface BotSwitchPeerHttpResponse {
@@ -1729,12 +1750,15 @@ const TransferRequestPayloadSchema = Schema.Struct({
   botProfile: Schema.optionalKey(TransferBotProfilePayloadSchema),
   homeChatId: Schema.optionalKey(Schema.String),
   openWaits: Schema.optionalKey(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
+  grant: Schema.optionalKey(Schema.String),
 });
 
 const RevokeRequestPayloadSchema = Schema.Struct({
   machineId: Schema.String,
   botId: Schema.String,
   supersededByEpoch: Schema.Int,
+  switchId: Schema.optionalKey(Schema.String),
+  grant: Schema.optionalKey(Schema.String),
 });
 
 const ExecuteTurnRequestPayloadSchema = Schema.Struct({
@@ -1745,6 +1769,7 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   text: Schema.String,
   chatId: Schema.optionalKey(Schema.String),
   timeoutMs: Schema.optionalKey(Schema.Number),
+  grant: Schema.optionalKey(Schema.String),
 });
 
 const MirrorHomeFilePayloadSchema = Schema.Struct({
@@ -1842,6 +1867,13 @@ const peerHttpFailure = (
       if (error.code === "coordinator_unavailable") {
         return peerHttpResponse(503, {
           error: "coordinator_unavailable",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "home_authority_mismatch") {
+        return peerHttpResponse(403, {
+          error: "grant_invalid",
           reason: error.reason,
           message: error.message,
         });
@@ -1964,6 +1996,12 @@ export const createBotSwitchPeerHttpHandler = (
                 ...(payload.botProfile === undefined ? {} : { botProfile: payload.botProfile }),
                 ...(payload.homeChatId === undefined ? {} : { homeChatId: payload.homeChatId }),
                 ...(rawWaits.length === 0 ? {} : { openWaits: rawWaits }),
+                ...(request.verifiedGrant === undefined
+                  ? {}
+                  : {
+                      homeMachineId: request.verifiedGrant.issuer,
+                      homeGrantPublicKey: request.verifiedGrant.publicKey,
+                    }),
               })
               .pipe(Effect.map((activation) => ({ ...transfer, ...activation })));
       if ("receiveAndMaterialize" in options.snapshotTarget) {
@@ -2040,6 +2078,13 @@ export const createBotSwitchPeerHttpHandler = (
         text: payload.text,
         ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
+        ...(request.verifiedGrant === undefined
+          ? {}
+          : {
+              switchId: request.verifiedGrant.switchId,
+              grantIssuer: request.verifiedGrant.issuer,
+              grantPublicKey: request.verifiedGrant.publicKey,
+            }),
       });
       return peerHttpResponse(200, {
         ok: true,
@@ -2068,14 +2113,27 @@ export const createBotSwitchPeerHttpHandler = (
       if (!isBotSwitchPeerIdSafe(payload.sourceMachineId)) {
         return peerHttpResponse(400, { error: "invalid_source_machine_id" });
       }
+      if (payload.sourceMachineId === options.machineId) {
+        return peerHttpResponse(409, {
+          error: "coordinator_not_active",
+          reason: "a peer cannot mirror events as this machine",
+        });
+      }
       if (payload.epoch !== undefined && payload.epoch < 1) {
         return peerHttpResponse(400, { error: "invalid_epoch" });
       }
       const authenticatedSource = request.authenticatedPeer?.peerEnvironmentId;
-      if (authenticatedSource === undefined || authenticatedSource !== payload.sourceMachineId) {
+      const pinnedSource = request.authenticatedPeer?.pinnedPeerEnvironmentId;
+      if (
+        authenticatedSource === undefined ||
+        pinnedSource === undefined ||
+        authenticatedSource !== payload.sourceMachineId ||
+        pinnedSource !== payload.sourceMachineId
+      ) {
         return peerHttpResponse(409, {
           error: "coordinator_not_active",
-          reason: "mirror-events requires the authenticated peer identity to match sourceMachineId",
+          reason:
+            "mirror-events requires the authenticated, pin-verified peer identity to match sourceMachineId",
         });
       }
       if (payload.events.length > BOT_SWITCH_MAX_MIRROR_EVENTS) {
@@ -2132,6 +2190,12 @@ export const createBotSwitchPeerHttpHandler = (
         machineId: input.value.machineId,
         botId: input.value.botId,
         supersededByEpoch: input.value.supersededByEpoch,
+        ...(request.verifiedGrant === undefined
+          ? {}
+          : {
+              homeMachineId: request.verifiedGrant.issuer,
+              homeGrantPublicKey: request.verifiedGrant.publicKey,
+            }),
       });
       return peerHttpResponse(200, { revoked: true, enforcedLocally: true });
     }

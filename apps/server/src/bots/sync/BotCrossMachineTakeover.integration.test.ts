@@ -349,8 +349,25 @@ const mintPeerLinkCode = async (origin: string, sessionToken: string): Promise<s
   return credential;
 };
 
-const mintPeerLinkSession = async (origin: string, pairingCode: string): Promise<string> => {
+interface TestPeerSession {
+  readonly token: string;
+  readonly peerEnvironmentId: string;
+  readonly privateKey: NodeCrypto.KeyObject;
+}
+
+const sha256HexText = (text: string): string =>
+  NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
+
+const mintPeerLinkSession = async (
+  origin: string,
+  pairingCode: string,
+): Promise<TestPeerSession> => {
   const redirectUri = "http://127.0.0.1/t3code-peer-link";
+  const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+  const peerGrantPublicKey = publicKey
+    .export({ type: "spki", format: "der" })
+    .toString("base64url");
+  const peerEnvironmentId = "takeover-proof-peer";
   const registered = await jsonRequest(`${origin}/oauth/mcp/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -358,6 +375,8 @@ const mintPeerLinkSession = async (origin: string, pairingCode: string): Promise
       client_name: "takeover-proof-peer",
       redirect_uris: [redirectUri],
       software_id: "t3code-peer-link",
+      peer_environment_id: peerEnvironmentId,
+      peer_grant_public_key: peerGrantPublicKey,
     }),
   });
   if (registered.status !== 201) {
@@ -417,21 +436,52 @@ const mintPeerLinkSession = async (origin: string, pairingCode: string): Promise
   if (typeof accessToken !== "string" || accessToken.length === 0) {
     throw proofError("oauth token returned no access_token");
   }
-  return accessToken;
+  return { token: accessToken, peerEnvironmentId, privateKey };
+};
+
+const signTestGrant = (session: TestPeerSession, body: Record<string, unknown>): string => {
+  const targetMachineId = String(body["targetMachineId"] ?? "");
+  const botId = String(body["botId"] ?? "");
+  const epoch = Number(body["expectedEpoch"] ?? 0);
+  const commandId = String(body["commandId"] ?? "");
+  const text = String(body["text"] ?? "");
+  const payload = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      purpose: "execute-turn",
+      issuer: session.peerEnvironmentId,
+      targetMachineId,
+      botId,
+      epoch,
+      switchId: "takeover-proof-switch",
+      expiresAt: 4_102_444_800_000,
+      commandId,
+      textSha256: sha256HexText(text),
+    }),
+    "utf8",
+  ).toString("base64url");
+  const signature = NodeCrypto.sign(
+    null,
+    Buffer.from(payload, "utf8"),
+    session.privateKey,
+  ).toString("base64url");
+  return `${payload}.${signature}`;
 };
 
 const postExecuteTurn = async (
   origin: string,
-  bearer: string | undefined,
+  bearer: TestPeerSession | undefined,
   body: Record<string, unknown>,
 ): Promise<ExecResult> =>
   jsonRequest(`${origin}/bot-switch/execute-turn`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer}` }),
+      ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer.token}` }),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(
+      bearer === undefined ? body : { ...body, grant: signTestGrant(bearer, body) },
+    ),
   });
 
 const readEnvironmentId = (baseDir: string): string => {
@@ -1053,6 +1103,52 @@ it.live(
           assert.equal(
             parseJson("new-epoch execute-turn", newEpoch.text)["error"],
             "coordinator_not_active",
+          );
+
+          const missingGrant = yield* tryPromise(() =>
+            jsonRequest(`${procA2.origin}/bot-switch/execute-turn`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: `Bearer ${peerSessionA2.token}`,
+              },
+              body: JSON.stringify({
+                targetMachineId: envA,
+                botId,
+                expectedEpoch: 3,
+                commandId: "takeover-missing-grant",
+                text: "no grant must not run",
+                timeoutMs: 5_000,
+              }),
+            }),
+          );
+          assert.equal(missingGrant.status, 403);
+          assert.equal(
+            parseJson("missing-grant execute-turn", missingGrant.text)["error"],
+            "grant_required",
+          );
+          const invalidGrant = yield* tryPromise(() =>
+            jsonRequest(`${procA2.origin}/bot-switch/execute-turn`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: `Bearer ${peerSessionA2.token}`,
+              },
+              body: JSON.stringify({
+                targetMachineId: envA,
+                botId,
+                expectedEpoch: 3,
+                commandId: "takeover-invalid-grant",
+                text: "invalid grant must not run",
+                grant: "not-a-valid-grant",
+                timeoutMs: 5_000,
+              }),
+            }),
+          );
+          assert.equal(invalidGrant.status, 403);
+          assert.equal(
+            parseJson("invalid-grant execute-turn", invalidGrant.text)["error"],
+            "grant_invalid",
           );
 
           const stateA2After = queryRows<CoordinatorRow>(

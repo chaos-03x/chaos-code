@@ -1511,6 +1511,21 @@ export const BOT_V6_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V6,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V7: BotPersistence.BotMigration = {
+  version: 7,
+  name: "BotCoordinatorActiveSwitch",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* addColumnIfMissing(sql, "bot_coordinator_state", "active_switch_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_coordinator_state", "home_machine_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bot_coordinator_state", "home_grant_public_key", "TEXT");
+  }),
+};
+
+export const BOT_V7_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V7,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1518,4 +1533,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V4_MIGRATIONS,
   ...BOT_V5_MIGRATIONS,
   ...BOT_V6_MIGRATIONS,
+  ...BOT_V7_MIGRATIONS,
 ];

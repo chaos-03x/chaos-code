@@ -154,6 +154,21 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       );
       expect(authenticated.peerLink).toBe(true);
       expect(authenticated.peerEnvironmentId).toBe(laptop.environmentId);
+      // The linking record pins both the claimed id we sent and the peer id we verified.
+      const storedPin = yield* a.sql<{
+        readonly peer_environment_id: string | null;
+        readonly pinned_peer_environment_id: string | null;
+      }>`
+        SELECT peer_environment_id, pinned_peer_environment_id
+        FROM peer_environment_links
+        WHERE environment_id = ${box.environmentId}
+      `;
+      expect(storedPin).toEqual([
+        {
+          peer_environment_id: laptop.environmentId,
+          pinned_peer_environment_id: box.environmentId,
+        },
+      ]);
       // B lists the link under A's name, where it can be revoked.
       expect((yield* linkedSessions(b)).map((session) => session.client.label)).toEqual([
         "T3 Code · Laptop",

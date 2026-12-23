@@ -157,11 +157,14 @@ const ClientIdPayload = Schema.Struct({
   p: Schema.optionalKey(Schema.Literal(1)),
   /** The linked environment's own id, fixed for the session its sign-in creates. */
   e: Schema.optionalKey(Schema.String),
+  /** The linked environment's grant signing public key, fixed for the same session. */
+  k: Schema.optionalKey(Schema.String),
 });
 const decodeClientIdPayload = Schema.decodeUnknownOption(Schema.fromJsonString(ClientIdPayload));
 
 /** Same shape the bot-switch routes accept for a peer-supplied machine id. */
 const PEER_ENVIRONMENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
+const PEER_GRANT_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 
 export interface McpOAuthClient {
   readonly clientId: string;
@@ -169,6 +172,7 @@ export interface McpOAuthClient {
   readonly redirectUris: ReadonlyArray<string>;
   readonly peerLink: boolean;
   readonly peerEnvironmentId?: string;
+  readonly peerGrantPublicKey?: string;
 }
 
 export class McpOAuthPageError extends Schema.TaggedError<McpOAuthPageError>()(
@@ -204,6 +208,7 @@ interface PendingCode {
   readonly clientName: string;
   readonly peerLink: boolean;
   readonly peerEnvironmentId?: string;
+  readonly peerGrantPublicKey?: string;
   readonly redirectUri: string;
   readonly codeChallenge: string;
   readonly resource: string;
@@ -291,6 +296,7 @@ const make = Effect.gen(function* () {
     redirectUris: ReadonlyArray<string>,
     peerLink: boolean,
     peerEnvironmentId?: string,
+    peerGrantPublicKey?: string,
   ) => {
     const body = base64UrlEncode(
       JSON.stringify({
@@ -299,6 +305,7 @@ const make = Effect.gen(function* () {
         r: redirectUris,
         ...(peerLink ? { p: 1 } : {}),
         ...(peerEnvironmentId === undefined ? {} : { e: peerEnvironmentId }),
+        ...(peerGrantPublicKey === undefined ? {} : { k: peerGrantPublicKey }),
       }),
     );
     return sign("mcp-client-id", body).pipe(Effect.map((signature) => `${body}.${signature}`));
@@ -325,6 +332,11 @@ const make = Effect.gen(function* () {
           typeof payload.e === "string" &&
           PEER_ENVIRONMENT_ID_PATTERN.test(payload.e)
             ? { peerEnvironmentId: payload.e }
+            : {}),
+          ...(payload.p === 1 &&
+          typeof payload.k === "string" &&
+          PEER_GRANT_PUBLIC_KEY_PATTERN.test(payload.k)
+            ? { peerGrantPublicKey: payload.k }
             : {}),
         })),
       ),
@@ -385,7 +397,19 @@ const make = Effect.gen(function* () {
         PEER_ENVIRONMENT_ID_PATTERN.test(metadata.peer_environment_id)
           ? metadata.peer_environment_id
           : undefined;
-      const clientId = yield* signClientId(name, redirectUris, peerLink, peerEnvironmentId);
+      const peerGrantPublicKey =
+        peerLink &&
+        metadata.peer_grant_public_key !== undefined &&
+        PEER_GRANT_PUBLIC_KEY_PATTERN.test(metadata.peer_grant_public_key)
+          ? metadata.peer_grant_public_key
+          : undefined;
+      const clientId = yield* signClientId(
+        name,
+        redirectUris,
+        peerLink,
+        peerEnvironmentId,
+        peerGrantPublicKey,
+      );
       if (
         redirectUris.length > MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS &&
         clientId.length > MAX_CLIENT_ID_LENGTH
@@ -401,6 +425,7 @@ const make = Effect.gen(function* () {
         redirectUris,
         peerLink,
         ...(peerEnvironmentId === undefined ? {} : { peerEnvironmentId }),
+        ...(peerGrantPublicKey === undefined ? {} : { peerGrantPublicKey }),
       };
     },
   );
@@ -495,6 +520,9 @@ const make = Effect.gen(function* () {
         ...(authorization.client.peerEnvironmentId === undefined
           ? {}
           : { peerEnvironmentId: authorization.client.peerEnvironmentId }),
+        ...(authorization.client.peerGrantPublicKey === undefined
+          ? {}
+          : { peerGrantPublicKey: authorization.client.peerGrantPublicKey }),
         redirectUri: authorization.redirectUri,
         codeChallenge: authorization.codeChallenge,
         resource: authorization.resource,
@@ -618,6 +646,9 @@ const make = Effect.gen(function* () {
           ...(pending.peerEnvironmentId === undefined
             ? {}
             : { peerEnvironmentId: pending.peerEnvironmentId }),
+          ...(pending.peerGrantPublicKey === undefined
+            ? {}
+            : { peerGrantPublicKey: pending.peerGrantPublicKey }),
           client: deriveAuthClientMetadata({ request }),
           approvedAtRevocationCount: pending.approvedAtRevocationCount,
         })

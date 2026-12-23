@@ -25,6 +25,7 @@ import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
 
@@ -94,6 +95,7 @@ const appLayer = (env: ForwardingEnv, peerUrl: string) => {
     database,
     serverEnvironmentLayer,
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+    PeerGrantKey.layerTest(),
   ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
 };
 
@@ -234,8 +236,12 @@ it.effect("forwards a turn to a remote active coordinator and mirrors its reply 
         });
         yield* sql`
           INSERT INTO bot_coordinator_state (
-            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-          ) VALUES (${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z')
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id
+          ) VALUES (
+            ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+            'switch-forward-1'
+          )
         `;
         const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
           botId: BOT_ID,
@@ -442,8 +448,12 @@ it.effect(
           yield* repository.createBot({ botId: BOT_ID, name: "Forwarding" });
           yield* sql`
             INSERT INTO bot_coordinator_state (
-              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-            ) VALUES (${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z')
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id
+            ) VALUES (
+              ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-forward-bad'
+            )
           `;
           const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
             botId: BOT_ID,
