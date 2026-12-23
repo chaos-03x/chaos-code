@@ -3198,26 +3198,30 @@ export const layerWithOptions = (
             `,
           ),
         ).pipe(Effect.orElseSucceed(() => []));
-        const through = Number(state[0]?.tidy_through_ms ?? 0);
-        const firstFrom = Number(
-          state[0]?.tidy_first_from_ms ?? nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS,
-        );
+        const through =
+          state[0]?.tidy_through_ms === null || state[0]?.tidy_through_ms === undefined
+            ? 0
+            : Number(state[0].tidy_through_ms);
+        const firstFrom =
+          state[0]?.tidy_first_from_ms === null || state[0]?.tidy_first_from_ms === undefined
+            ? nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS
+            : Number(state[0].tidy_first_from_ms);
         const readFrom = Math.max(
           0,
-          Number.isFinite(through) && through > 0
+          through > 0
             ? through
             : Number.isFinite(firstFrom)
               ? firstFrom
               : nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS,
         );
-        if (readFrom <= 0) {
+        if (state[0]?.tidy_first_from_ms === null || state[0]?.tidy_first_from_ms === undefined) {
           // First run: pin the window start so a failed run resumes from here, never later.
           yield* withSql(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) => sql`
                 INSERT INTO bot_look_around_state (bot_id, kind, updated_at, tidy_first_from_ms)
-                VALUES (${botId}, 'tidy-up', ${isoFromMillis(nowMillis)}, ${nowMillis})
+                VALUES (${botId}, 'tidy-up', ${isoFromMillis(nowMillis)}, ${readFrom})
                 ON CONFLICT(bot_id, kind) DO UPDATE SET
                   tidy_first_from_ms = COALESCE(
                     bot_look_around_state.tidy_first_from_ms,

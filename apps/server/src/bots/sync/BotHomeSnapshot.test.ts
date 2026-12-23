@@ -706,6 +706,120 @@ it.effect(
 );
 
 it.effect(
+  "answers H's pull for one run's status and its interrupt request, and reports an unconfigured handler",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-run-status-state");
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+        const statusRequest = JSON.stringify({
+          targetMachineId: "review-target",
+          botId: "bot-pull",
+          commandId: "bot-automation:run-pull",
+          threadId: "thread-pull",
+          runId: "run-pull",
+        });
+        const interruptRequest = JSON.stringify({
+          targetMachineId: "review-target",
+          botId: "bot-pull",
+          commandId: "bot-automation:run-pull",
+          threadId: "thread-pull",
+          runId: "run-pull",
+          reason: "H stopped waiting",
+        });
+
+        const unconfigured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+        });
+        const refusedStatus = yield* unconfigured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: statusRequest,
+        });
+        assert.equal(refusedStatus.status, 501);
+        const refusedInterrupt = yield* unconfigured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: interruptRequest,
+        });
+        assert.equal(refusedInterrupt.status, 501);
+
+        const interrupts: Array<{ readonly runId: string; readonly reason: string }> = [];
+        const configured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          readRunStatus: (input) =>
+            Effect.succeed(
+              input.threadId === "thread-pull"
+                ? {
+                    state: "readable" as const,
+                    threadId: input.threadId,
+                    runs: [{ id: "run-pull", status: "completed", completedAt: null }],
+                    messages: [
+                      {
+                        id: "message-pull",
+                        role: "assistant",
+                        runId: "run-pull",
+                        text: "Pulled reply",
+                        streaming: false,
+                      },
+                    ],
+                  }
+                : { state: "not_here" as const, reason: "another thread" },
+            ),
+          interruptRun: (input) =>
+            Effect.sync(() => {
+              interrupts.push({ runId: input.runId, reason: input.reason });
+              return { state: "interrupted" as const, threadId: input.threadId };
+            }),
+        });
+        const pulled = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: statusRequest,
+        });
+        assert.equal(pulled.status, 200);
+        assert.deepStrictEqual(pulled.body, {
+          state: "readable",
+          threadId: "thread-pull",
+          runs: [{ id: "run-pull", status: "completed", completedAt: null }],
+          messages: [
+            {
+              id: "message-pull",
+              role: "assistant",
+              runId: "run-pull",
+              text: "Pulled reply",
+              streaming: false,
+            },
+          ],
+        });
+        const interrupted = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: interruptRequest,
+        });
+        assert.equal(interrupted.status, 200);
+        assert.deepStrictEqual(interrupted.body, { state: "interrupted", threadId: "thread-pull" });
+        assert.deepStrictEqual(interrupts, [{ runId: "run-pull", reason: "H stopped waiting" }]);
+      }),
+    ),
+);
+
+it.effect(
   "revokeLocalCoordinator fences the coordinator with a sentinel, syncs bots.active_epoch, and keeps worker bindings",
   () =>
     withTestEnv(() =>

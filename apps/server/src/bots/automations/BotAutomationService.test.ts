@@ -3863,6 +3863,91 @@ describe("BotAutomationService", () => {
       ),
   );
 
+  it.effect("R4: a tidy-up reads recent chats and advances its watermark only on success", () =>
+    withTempDir((stateDir) => {
+      const prompts: Array<string> = [];
+      const windows: Array<{ readonly fromMillis: number; readonly throughMillis: number }> = [];
+      let reply: Effect.Effect<string, BotAutomationService.BotAutomationDispatchError> =
+        Effect.succeed("[]");
+      return withServices(
+        stateDir,
+        {
+          readTidyUpChats: (input) =>
+            Effect.sync(() => {
+              windows.push({
+                fromMillis: input.fromMillis,
+                throughMillis: input.throughMillis,
+              });
+              return [
+                {
+                  title: "Tea",
+                  lines: [
+                    { by: "owner" as const, text: "I now prefer green tea." },
+                    { by: "bot" as const, text: "Noted." },
+                  ],
+                },
+              ];
+            }),
+          runTidyUpModelTurn: (input) =>
+            Effect.sync(() => {
+              prompts.push(input.prompt);
+            }).pipe(Effect.andThen(reply)),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Tidy Window Bot" });
+          yield* repository.writeHomeFile({
+            botId: bot.botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+            baseVersion: 0,
+            clientRequestId: "seed-memory",
+          });
+          const readWatermarks = () =>
+            withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql<{
+                  readonly tidy_through_ms: number | null;
+                  readonly tidy_first_from_ms: number | null;
+                }>`
+                    SELECT tidy_through_ms, tidy_first_from_ms
+                    FROM bot_look_around_state
+                    WHERE bot_id = ${bot.botId} AND kind = 'tidy-up'
+                    LIMIT 1
+                  `,
+              ),
+            ).pipe(Effect.map((rows) => rows[0] ?? null));
+
+          const atMillis = Date.parse("2027-01-02T03:00:00.000Z");
+          reply = Effect.fail(
+            new BotAutomationService.BotAutomationDispatchError({ reason: "model offline" }),
+          );
+          yield* Effect.exit(service.runTidyUp(bot.botId, { nowMillis: atMillis }));
+          const afterFailure = yield* readWatermarks();
+          // A failed run pins the window start and leaves the ceiling alone.
+          assert.equal(afterFailure?.tidy_through_ms ?? null, null);
+          assert.equal(afterFailure?.tidy_first_from_ms, atMillis - 24 * 60 * 60 * 1000);
+          assert.lengthOf(windows, 1);
+
+          // The prompt carries the owner's own words from those chats, not an empty list.
+          assert.isTrue(prompts.some((prompt) => prompt.includes("I now prefer green tea.")));
+
+          reply = Effect.succeed("[]");
+          yield* service.runTidyUp(bot.botId, { nowMillis: atMillis + 60_000 });
+          const afterSuccess = yield* readWatermarks();
+          // A successful apply (here: no ops worth keeping) advances the ceiling to the read.
+          assert.equal(afterSuccess?.tidy_through_ms, atMillis + 60_000);
+          assert.equal(afterSuccess?.tidy_first_from_ms, atMillis - 24 * 60 * 60 * 1000);
+          // The next run reads from the advanced ceiling.
+          yield* service.runTidyUp(bot.botId, { nowMillis: atMillis + 120_000 });
+          assert.equal(windows.at(-1)?.fromMillis, atMillis + 60_000);
+        }),
+      );
+    }),
+  );
+
   it.effect(
     "R4: tidy-up model failures and invalid replies fail the run and record failure state",
     () =>
