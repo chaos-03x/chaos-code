@@ -611,10 +611,11 @@ export const makeBotConnectorInboundDispatcher = (
           yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
         ),
       };
+      const movedCommandId = `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
       const moved = yield* executeBotTurnWithServices(movedServices, {
         botId: bot.botId,
         text: movedText,
-        commandId: `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
+        commandId: movedCommandId,
         chatId: movedHome.chatId,
         timeoutMs: 30_000,
       }).pipe(
@@ -635,6 +636,31 @@ export const makeBotConnectorInboundDispatcher = (
           retryable: true,
         };
       }
+      // #6: the forwarded connector run gets its own H-side result, so a lost reply is reconciled.
+      yield* recordForwardedRunOutcome({
+        runOutcomes,
+        botId: bot.botId,
+        commandId: movedCommandId,
+        userMessageId: `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
+        consumerKind: "connector",
+        consumerRef: {
+          platform: input.message.platform,
+          accountId: input.account.accountId,
+          inboundEventId: input.message.eventId,
+        },
+        forwarded: moved,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Forwarded connector outcome could not be recorded", {
+                botId: bot.botId,
+                accountId: input.account.accountId,
+                eventId: input.message.eventId,
+                cause,
+              }),
+        ),
+      );
       return {
         dispatched: true,
         ...(moved.replyText.trim().length === 0 ? {} : { replyText: moved.replyText }),
@@ -1225,6 +1251,60 @@ const setThreadSessionMode = (
       `;
     }),
   );
+
+/**
+ * Registers H's result row for a run it forwarded to another machine (#6). The executing machine
+ * reports the run id and the settlement it observed, so H records the outcome instead of leaving a
+ * lost reply to a frozen outbox action that would re-fire. Evidence from the executor is a lower
+ * bound for timing, never authority: H's own row stays the only result it delivers.
+ */
+const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunOutcome")(
+  function* (input: {
+    readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+    readonly botId: string;
+    readonly commandId: string;
+    readonly userMessageId: string;
+    readonly consumerKind: BotRunOutcomeService.BotRunOutcomeConsumerKind;
+    readonly consumerRef: Readonly<Record<string, unknown>>;
+    readonly forwarded: BotCoordinatorTurnResult;
+  }) {
+    const registered = yield* input.runOutcomes.registerPending({
+      botId: input.botId,
+      environmentId: input.forwarded.executedOnMachineId,
+      threadId: input.forwarded.threadId,
+      commandId: input.commandId,
+      userMessageId: input.userMessageId,
+      runId: input.forwarded.runId,
+      consumerKind: input.consumerKind,
+      consumerRef: input.consumerRef,
+      executionEnvironmentId: input.forwarded.executedOnMachineId,
+    });
+    const settlement = input.forwarded.settlement ?? "pending";
+    // A terminal settlement arrives with the run, so record it now; anything still pending is left
+    // for the reconciler to settle from the executor's projection.
+    if (settlement === "pending" || settlement === "unknown") return registered;
+    const resultState = settlement;
+    yield* input.runOutcomes.settleOutcome({
+      outcomeId: registered.outcomeId,
+      resultState,
+      answeringRunId: input.forwarded.runId,
+      finalText: input.forwarded.replyText,
+      errorCode: resultState === "failed" || resultState === "interrupted" ? "run_terminal" : null,
+      errorMessage:
+        resultState === "failed" || resultState === "interrupted"
+          ? `The run on ${input.forwarded.executedOnMachineId} ended ${settlement}.`
+          : null,
+      evidence: {
+        source: "remote_projection",
+        environmentId: input.forwarded.executedOnMachineId,
+        threadId: input.forwarded.threadId,
+        runId: input.forwarded.runId,
+        runStatus: settlement,
+      },
+    });
+    return registered;
+  },
+);
 
 /**
  * The owner's own turns and the bot's replies to them, in order. A reply with no owner turn before
@@ -4809,6 +4889,31 @@ export const layerServerIntegrations: Layer.Layer<
               commandId,
               chatId: chat.chatId,
             }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+            // #6: a forwarded run needs its own H-side result row, or a lost reply leaves the
+            // automation with nothing to reconcile and a frozen action to re-fire.
+            yield* recordForwardedRunOutcome({
+              runOutcomes,
+              botId: bot.botId,
+              commandId,
+              userMessageId: forwarded.userMessageId,
+              consumerKind: "automation",
+              consumerRef: {
+                automationRunId: input.run.runId,
+                automationId: input.automation.automationId,
+                wakeBot: input.wakeBot,
+              },
+              forwarded,
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Forwarded automation outcome could not be recorded", {
+                      botId: bot.botId,
+                      automationRunId: input.run.runId,
+                      cause,
+                    }),
+              ),
+            );
             return {
               environmentId: forwarded.executedOnMachineId,
               threadId: forwarded.threadId,
@@ -5110,6 +5215,32 @@ export const layerServerIntegrations: Layer.Layer<
             // A look keeps its read-only mode on whichever machine runs it.
             sessionMode: "look_around",
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
+          yield* recordForwardedRunOutcome({
+            runOutcomes,
+            botId: bot.botId,
+            commandId,
+            userMessageId: forwarded.userMessageId,
+            consumerKind: "look_around",
+            consumerRef: {
+              automationRunId: input.runId,
+              botId: bot.botId,
+              chatId: forwarded.chatId,
+              focus: input.focus,
+              ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+            },
+            forwarded,
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
+                    botId: bot.botId,
+                    automationRunId: input.runId,
+                    cause,
+                  }),
+            ),
+          );
           return {
             environmentId: forwarded.executedOnMachineId,
             threadId: forwarded.threadId,
