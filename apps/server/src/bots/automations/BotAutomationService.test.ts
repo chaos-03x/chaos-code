@@ -2201,6 +2201,131 @@ describe("BotAutomationService", () => {
       );
     }),
   );
+  it.effect(
+    "memory tidy-up, its undo and suggestion accept are refused on a machine that only executes the bot",
+    () =>
+      withTempDir((stateDir) => {
+        const blobDir = `${stateDir}/home-blobs`;
+        const environmentFor = (machineId: string) =>
+          ServerEnvironment.ServerEnvironment.of({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make(machineId)),
+            getDescriptor: Effect.succeed({
+              environmentId: EnvironmentId.make(machineId),
+            } as never),
+          });
+        return Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Moved Tidy Bot" });
+          const original = "# Memory\nOwner likes tea.\n";
+          const revised = "# Memory\nOwner likes coffee.\n";
+          yield* repository.writeHomeFile({
+            botId: bot.botId,
+            path: "MEMORY.md",
+            content: original,
+          });
+          // machine-B executes the bot, but its Home authority is machine-H.
+          yield* upsertCoordinatorState(bot.botId, "machine-B", 2, "active");
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE bot_coordinator_state
+                SET home_machine_id = 'machine-H'
+                WHERE bot_id = ${bot.botId}
+              `,
+            ),
+          );
+          const suggestion = yield* service.recordLookAroundOutcome(bot.botId, {
+            outcome: "success",
+            nowMillis: BASE,
+            suggestions: [
+              {
+                suggestionId: "suggestion-on-executor",
+                title: "Tidy memory",
+                why: "It is stale",
+                ask: "Tidy it",
+              },
+            ],
+          });
+          assert.lengthOf(suggestion.suggestions, 1);
+
+          const asMachineB = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+            effect.pipe(
+              Effect.provideService(
+                ServerEnvironment.ServerEnvironment,
+                environmentFor("machine-B"),
+              ),
+            );
+          const tidy = yield* Effect.flip(
+            asMachineB(
+              service.runTidyUp(bot.botId, { content: revised, clientRequestId: "tidy-on-b" }),
+            ),
+          );
+          assert.equal(tidy._tag, "BotHomeWriteNotHomeError");
+          if (tidy._tag === "BotHomeWriteNotHomeError") {
+            assert.equal(tidy.homeMachineId, "machine-H");
+            assert.include(tidy.message, "machine-H");
+          }
+          const undo = yield* Effect.flip(asMachineB(service.undoTidyUp(bot.botId, 1)));
+          assert.equal(undo._tag, "BotHomeWriteNotHomeError");
+          const accepted = yield* Effect.flip(
+            asMachineB(service.acceptSuggestion("suggestion-on-executor")),
+          );
+          assert.equal(accepted._tag, "BotHomeWriteNotHomeError");
+          // Nothing forked on the executing machine: same content, same single revision.
+          const after = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+          assert.equal(after.content, original);
+          assert.equal(after.revision, 1);
+          const revisions = yield* repository.listMemoryRevisions(bot.botId);
+          assert.lengthOf(revisions, 1);
+          const suggestions = yield* service.listSuggestions(bot.botId);
+          assert.equal(suggestions[0]?.status, "open");
+
+          // On the Home machine (its own machine id) the same tidy-up is allowed.
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE bot_coordinator_state
+                SET home_machine_id = 'machine-B'
+                WHERE bot_id = ${bot.botId}
+              `,
+            ),
+          );
+          const homeTidy = yield* service.runTidyUp(bot.botId, {
+            content: revised,
+            clientRequestId: "tidy-on-h",
+          });
+          assert.equal(homeTidy.content, revised);
+          const homeFile = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+          assert.equal(homeFile.content, revised);
+
+          // A single-machine bot with no coordinator row stays writable.
+          const solo = yield* repository.createBot({ name: "Solo Tidy Bot" });
+          yield* repository.writeHomeFile({
+            botId: solo.botId,
+            path: "MEMORY.md",
+            content: original,
+          });
+          const soloTidy = yield* service.runTidyUp(solo.botId, {
+            content: revised,
+            clientRequestId: "tidy-solo",
+          });
+          assert.equal(soloTidy.content, revised);
+        }).pipe(
+          Effect.provide(
+            harnessLayerWithHomeSnapshot(
+              stateDir,
+              blobDir,
+              { localMachineId: "machine-B" },
+              silentSchedulerLayer,
+            ),
+          ),
+          Effect.provideService(ServerEnvironment.ServerEnvironment, environmentFor("machine-B")),
+        );
+      }),
+  );
   it.effect("A03: local wall-clock schedules fire at the right UTC instant across time zones", () =>
     withTempDir((stateDir) =>
       withServices(

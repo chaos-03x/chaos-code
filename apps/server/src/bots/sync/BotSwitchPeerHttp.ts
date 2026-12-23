@@ -503,13 +503,18 @@ export const makeRevokeLocalCoordinator =
               LIMIT 1
             `;
             const home = homeRows[0];
-            if (home === undefined || home.home_machine_id !== input.homeMachineId) {
-              return yield* new BotSwitchPeerError({
-                machineId: input.machineId,
-                operation: "revokeLocalCoordinator",
-                reason: `bot ${input.botId} is not homed on ${input.homeMachineId}`,
-                code: "home_authority_mismatch",
-              });
+            // A NULL record means "no authority was ever transferred", which includes this
+            // machine being the original Home. Only a record that names a different machine is a
+            // mismatch: revoking a superseded coordinator must not fail on an unset column.
+            if (home !== undefined && home.home_machine_id !== null) {
+              if (home.home_machine_id !== input.homeMachineId) {
+                return yield* new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "revokeLocalCoordinator",
+                  reason: `bot ${input.botId} is homed on ${home.home_machine_id}, not ${input.homeMachineId}`,
+                  code: "home_authority_mismatch",
+                });
+              }
             }
           }
           yield* sql`

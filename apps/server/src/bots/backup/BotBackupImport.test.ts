@@ -22,6 +22,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as BotBackup from "./BotBackupService.ts";
 import * as BotImport from "./BotImportService.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { EnvironmentId } from "@t3tools/contracts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -759,6 +761,72 @@ it.effect(
         assert.isFalse(outcome.automationsAfterSecond.some((automation) => automation.enabled));
       }),
     ),
+);
+
+it.effect("applyImportPlan refuses Home file writes on a machine that only executes the bot", () =>
+  withTempRoot((root) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const sourceDir = path.join(root, "import-executor-source");
+      yield* writeImportFixture(sourceDir);
+      const plan = yield* BotImport.planImport(sourceDir);
+      const fileItem = plan.items.find(
+        (item): item is BotImport.BotImportFileItem => item.kind !== "schedule",
+      );
+      assert.isDefined(fileItem);
+      const stateDir = path.join(root, "import-executor-state");
+      const environment = ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-B")),
+        getDescriptor: Effect.succeed({ environmentId: EnvironmentId.make("machine-B") } as never),
+      });
+      const refused = yield* Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        yield* repo.createBot({ botId: "bot-import-executor", name: "Imported On Executor" });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                  updated_at, active_switch_id, home_machine_id
+                ) VALUES (
+                  'bot-import-executor', 'machine-B', 2, 'active', NULL,
+                  '2026-01-01T00:00:00.000Z', 'switch-import', 'machine-H'
+                )
+              `,
+          ),
+        );
+        return yield* Effect.flip(
+          BotImport.applyImportPlan(plan, {
+            botId: "bot-import-executor",
+            selectedIds: plan.items.map((item) => item.id),
+            botRepo: repo,
+          }),
+        );
+      }).pipe(
+        Effect.provide(botLayerFor(stateDir)),
+        Effect.provideService(ServerEnvironment.ServerEnvironment, environment),
+      );
+      assert.equal(refused._tag, "BotHomeWriteNotHomeError");
+      if (refused._tag === "BotHomeWriteNotHomeError") {
+        assert.equal(refused.homeMachineId, "machine-H");
+        assert.include(refused.message, "machine-H");
+      }
+      // Nothing was imported: every file stays absent and no revision was minted.
+      const after = yield* Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        const imported = yield* repo.readHomeFile("bot-import-executor", "SOUL.md");
+        const revisions = yield* repo.listMemoryRevisions("bot-import-executor");
+        return { imported, revisions };
+      }).pipe(
+        Effect.provide(botLayerFor(stateDir)),
+        Effect.provideService(ServerEnvironment.ServerEnvironment, environment),
+      );
+      assert.isNull(after.imported.content);
+      assert.lengthOf(after.revisions, 0);
+    }),
+  ),
 );
 
 it.effect(

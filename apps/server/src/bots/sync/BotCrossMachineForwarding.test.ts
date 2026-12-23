@@ -1210,6 +1210,277 @@ it.effect(
 );
 
 it.effect(
+  "an unknown or malformed Home answer keeps the intent pending and the same clientRequestId replays to a commit",
+  () =>
+    Effect.gen(function* () {
+      const attempts = new Map<string, number>();
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        const key = String(body["clientRequestId"]);
+        const attempt = (attempts.get(key) ?? 0) + 1;
+        attempts.set(key, attempt);
+        if (key === "intent-unknown-reason") {
+          return { committed: false, reason: "peer_upgraded", detail: "unknown to this build" };
+        }
+        if (key === "intent-malformed") {
+          return {};
+        }
+        if (key === "intent-rejected") {
+          return { committed: false, reason: "authority_rejected", detail: "not the coordinator" };
+        }
+        // First answer is an unknown reason; the retry with the same clientRequestId commits.
+        if (attempt === 1) {
+          return { committed: false, reason: "transient_home_busy", detail: "try again" };
+        }
+        return { committed: true, revision: 2, replayed: true };
+      });
+      yield* withForwardingEnv(peer.url, (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const mcp = yield* BotMcpService.BotMcpService;
+          yield* repository.createBot({ botId: BOT_ID, name: "Remote Writer" });
+          const home = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-b', 'machine-h'
+            )
+          `;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                  botId: BOT_ID,
+                  environmentId: "machine-b",
+                  threadId: "thread-b",
+                  providerInstanceId: "codex",
+                  providerSessionId: "session-b",
+                  bindingId: `chat:${home.chatId}:g1`,
+                  botEpoch: 2,
+                  roleKind: "conversation",
+                  controlVersion: 0,
+                });
+                const nowIso = "2026-12-23T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                    is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${home.chatId}, 1, ${BOT_ID}, 'machine-b', 'thread-b', 'ready', NULL, 1, NULL,
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const scope = {
+            environmentId: EnvironmentId.make("machine-b"),
+            thread: {
+              threadId: ThreadId.make("thread-b"),
+              providerInstanceId: "codex",
+              providerSessionId: "session-b",
+            },
+          } as never;
+          const intentRow = (clientRequestId: string) =>
+            sql<{
+              readonly status: string;
+              readonly committed_revision: number | null;
+              readonly last_error: string | null;
+            }>`
+              SELECT status, committed_revision, last_error
+              FROM bot_home_file_write_intents
+              WHERE bot_id = ${BOT_ID} AND client_request_id = ${clientRequestId}
+            `;
+
+          // An unknown reason is not an explicit rejection: the intent stays pending and
+          // recoverable, and the local snapshot is untouched.
+          const unknown = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-unknown-reason",
+              path: "MEMORY.md",
+              content: "unknown reason write",
+              baseVersion: 1,
+            }),
+          );
+          assert.equal(unknown._tag, "OrchestratorMcpFailure");
+          if (unknown._tag === "OrchestratorMcpFailure") {
+            assert.include(unknown.message, "kept recoverable");
+          }
+          const unknownRows = yield* intentRow("intent-unknown-reason");
+          assert.equal(unknownRows[0]?.status, "pending");
+          assert.isNull(unknownRows[0]?.committed_revision);
+          assert.isString(unknownRows[0]?.last_error);
+          assert.equal((yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content, "before");
+
+          // A malformed (truncated) Home answer is the same: pending, never terminal.
+          const malformed = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-malformed",
+              path: "MEMORY.md",
+              content: "malformed answer write",
+              baseVersion: 1,
+            }),
+          );
+          assert.equal(malformed._tag, "OrchestratorMcpFailure");
+          const malformedRows = yield* intentRow("intent-malformed");
+          assert.equal(malformedRows[0]?.status, "pending");
+          assert.isNull(malformedRows[0]?.committed_revision);
+          assert.equal((yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content, "before");
+
+          // Retrying the same clientRequestId asks H again and commits once H answers.
+          const firstTry = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-retry",
+              path: "MEMORY.md",
+              content: "written on B",
+              baseVersion: 1,
+            }),
+          );
+          assert.equal(firstTry._tag, "OrchestratorMcpFailure");
+          assert.equal((yield* intentRow("intent-retry"))[0]?.status, "pending");
+          const retried = yield* mcp.writeMemory(scope, {
+            clientRequestId: "intent-retry",
+            path: "MEMORY.md",
+            content: "written on B",
+            baseVersion: 1,
+          });
+          assert.equal(retried.revision, 2);
+          assert.isTrue(retried.replayed);
+          assert.equal(retried.content, "written on B");
+          const retriedRows = yield* intentRow("intent-retry");
+          assert.equal(retriedRows[0]?.status, "committed");
+          assert.equal(Number(retriedRows[0]?.committed_revision), 2);
+
+          // authority_rejected is the only terminal refusal, and a repeat does not ask H again.
+          const rejected = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-rejected",
+              path: "MEMORY.md",
+              content: "refused write",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(rejected._tag, "OrchestratorMcpFailure");
+          assert.equal((yield* intentRow("intent-rejected"))[0]?.status, "rejected");
+          const rejectedAgain = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-rejected",
+              path: "MEMORY.md",
+              content: "refused write",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(rejectedAgain._tag, "OrchestratorMcpFailure");
+          assert.equal(attempts.get("intent-rejected"), 1);
+          assert.equal(
+            (yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content,
+            "written on B",
+          );
+          // MCP undo is a local Home write too, so it is refused on the executing machine.
+          const undoRefused = yield* Effect.flip(mcp.undoMemory(scope, { revision: 1 }));
+          assert.equal(undoRefused._tag, "OrchestratorMcpFailure");
+          if (undoRefused._tag === "OrchestratorMcpFailure") {
+            assert.include(undoRefused.message, "machine-h");
+          }
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
+);
+
+it.effect(
+  "MCP refuses a local Home write when the coordinator store cannot prove who owns Home",
+  () =>
+    withForwardingEnv("http://127.0.0.1:9", () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const repository = yield* BotRepository.BotRepository;
+        const mcp = yield* BotMcpService.BotMcpService;
+        yield* repository.createBot({ botId: BOT_ID, name: "Legacy Store Writer" });
+        const home = yield* repository.getHomeChat(BOT_ID);
+        yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+        // A pre-V7 coordinator table has no home_machine_id column: the guard must refuse the
+        // local write instead of treating the missing column as "this machine is Home".
+        yield* sql`DROP TABLE bot_coordinator_state`;
+        yield* sql`
+          CREATE TABLE bot_coordinator_state (
+            bot_id TEXT PRIMARY KEY,
+            active_machine_id TEXT NOT NULL,
+            active_epoch INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            pending_switch_id TEXT,
+            updated_at TEXT NOT NULL
+          )
+        `;
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, updated_at
+          ) VALUES (${BOT_ID}, ${LOCAL_MACHINE}, 1, 'active', '2026-12-23T00:00:00.000Z')
+        `;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId: BOT_ID,
+                environmentId: LOCAL_MACHINE,
+                threadId: "thread-b",
+                providerInstanceId: "codex",
+                providerSessionId: "session-b",
+                bindingId: `chat:${home.chatId}:g1`,
+                botEpoch: 1,
+                roleKind: "conversation",
+                controlVersion: 0,
+              });
+              const nowIso = "2026-12-23T00:00:00.000Z";
+              yield* sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                  is_current, failure_json, created_at, updated_at
+                ) VALUES (
+                  ${home.chatId}, 1, ${BOT_ID}, ${LOCAL_MACHINE}, 'thread-b', 'ready', NULL, 1,
+                  NULL, ${nowIso}, ${nowIso}
+                )
+              `;
+            }),
+          ),
+        );
+        const scope = {
+          environmentId: EnvironmentId.make(LOCAL_MACHINE),
+          thread: {
+            threadId: ThreadId.make("thread-b"),
+            providerInstanceId: "codex",
+            providerSessionId: "session-b",
+          },
+        } as never;
+        const refused = yield* Effect.flip(
+          mcp.writeMemory(scope, {
+            clientRequestId: "legacy-store-write",
+            path: "MEMORY.md",
+            content: "written on an un-migrated store",
+            baseVersion: 1,
+          }),
+        );
+        assert.equal(refused._tag, "OrchestratorMcpFailure");
+        if (refused._tag === "OrchestratorMcpFailure") {
+          assert.include(refused.message, "Home authority");
+        }
+        assert.equal((yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content, "before");
+        const revisions = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM bot_memory_revisions WHERE bot_id = ${BOT_ID}
+        `;
+        assert.equal(Number(revisions[0]?.count), 1);
+      }),
+    ),
+);
+
+it.effect(
   "an explicit re-bind restores a changed Home authority, and without it requests stay fenced",
   () =>
     withForwardingEnv("http://127.0.0.1:9", () =>

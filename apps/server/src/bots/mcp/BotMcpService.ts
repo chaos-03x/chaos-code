@@ -90,6 +90,7 @@ import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { classifyLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
@@ -2198,37 +2199,41 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   });
 
   /**
-   * Where this bot's Home authority is recorded, when it is another machine. Reads the coordinator
-   * row of the bot on this machine; an absent table or column means this machine is its own Home.
+   * Where this bot's Home authority is recorded for MCP writes. The verdict comes from the shared
+   * guard, so the MCP path and every other local writer agree on what "this machine may write
+   * Home" means: an absent table or row allows the write, a NULL record means this machine is
+   * Home, and a store missing the V7 column is refused instead of silently treated as local.
    */
   const readHomeAuthorityWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     botId: string,
+    localMachineId: string,
   ) {
-    if (!(yield* tableExistsWithSql(sql, "bot_coordinator_state"))) return null;
-    const columns = yield* sql<{ readonly name: string }>`
-      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
-    `;
-    const names = new Set(columns.map((column) => column.name));
-    if (!names.has("home_machine_id")) return null;
+    const verdict = yield* classifyLocalHomeWriter(sql, { botId, localMachineId });
+    if (verdict.kind === "local") return null;
+    if (verdict.kind === "unmigrated") {
+      return { homeMachineId: null, unmigrated: true, activeEpoch: 0, activeSwitchId: null };
+    }
     const rows = yield* sql.unsafe<Record<string, unknown>>(
       "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
       [botId],
     );
     const row = rows[0];
-    if (row === undefined) return null;
-    const homeMachineId =
-      typeof row["home_machine_id"] === "string" && row["home_machine_id"].length > 0
-        ? row["home_machine_id"]
-        : null;
-    const activeEpoch = Number(row["active_epoch"] ?? 0);
+    const columns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+    `;
+    const names = new Set(columns.map((column) => column.name));
+    const activeEpoch = Number(row?.["active_epoch"] ?? 0);
     const activeSwitchId =
-      names.has("active_switch_id") && typeof row["active_switch_id"] === "string"
-        ? row["active_switch_id"]
+      names.has("active_switch_id") && typeof row?.["active_switch_id"] === "string"
+        ? (row?.["active_switch_id"] as string)
         : null;
-    const activeMachineId =
-      typeof row["active_machine_id"] === "string" ? row["active_machine_id"] : null;
-    return { homeMachineId, activeEpoch, activeSwitchId, activeMachineId };
+    return {
+      homeMachineId: verdict.homeMachineId,
+      unmigrated: false,
+      activeEpoch,
+      activeSwitchId,
+    };
   });
 
   const writeMemoryLocallyWithSql = Effect.fnUntraced(function* (
@@ -2473,13 +2478,24 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         }).pipe(Effect.ignore);
         return yield* invalidRequest(reason);
       }
+      if (result.reason === "authority_rejected") {
+        yield* recordAttempt({
+          status: "rejected",
+          lastError: result.detail,
+        }).pipe(Effect.ignore);
+        return yield* fail(
+          `Home machine ${input.homeMachineId} refused the write to "${input.intent.path}": ${result.detail}`,
+        );
+      }
+      // Unreadable, truncated or unrecognized answer: H never named this write as refused, and
+      // `commitHomeWrite` replays by `clientRequestId`. Keeping the intent `pending` is what makes
+      // the same retry commit instead of failing forever on a transport hiccup.
+      const uncertain = `Home machine ${input.homeMachineId} did not answer whether it committed "${input.intent.path}": ${result.detail}. The write was NOT applied here and the intent is kept recoverable; retry with the same clientRequestId (${input.intent.clientRequestId}).`;
       yield* recordAttempt({
-        status: "rejected",
-        lastError: result.detail,
+        status: "pending",
+        lastError: uncertain,
       }).pipe(Effect.ignore);
-      return yield* fail(
-        `Home machine ${input.homeMachineId} refused the write to "${input.intent.path}": ${result.detail}`,
-      );
+      return yield* fail(uncertain);
     },
   );
 
@@ -2490,7 +2506,18 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     yield* validateMemoryPath(input.path);
     const prepared = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
-        const authority = yield* readHomeAuthorityWithSql(sql, binding.botId);
+        const authority = yield* readHomeAuthorityWithSql(
+          sql,
+          binding.botId,
+          binding.environmentId,
+        );
+        // An un-migrated store cannot prove this machine is Home, and the shared guard refuses
+        // the local write; say so here instead of minting a revision on an executing machine.
+        if (authority !== null && authority.unmigrated) {
+          return yield* invalidRequest(
+            `Bot ${binding.botId} has no recorded Home authority column in this bot store, so its Home files may only be written on the Home machine: ${input.path} was not written here.`,
+          );
+        }
         const homeMachineId =
           authority !== null &&
           authority.homeMachineId !== null &&
@@ -2592,7 +2619,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   ) {
     const undone = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
-        const authority = yield* readHomeAuthorityWithSql(sql, binding.botId);
+        const authority = yield* readHomeAuthorityWithSql(
+          sql,
+          binding.botId,
+          binding.environmentId,
+        );
+        if (authority !== null && authority.unmigrated) {
+          return yield* invalidRequest(
+            `Bot ${binding.botId} has no recorded Home authority column in this bot store, so memory revisions are restored on the Home machine only: revision ${input.revision} was not undone here.`,
+          );
+        }
         if (
           authority !== null &&
           authority.homeMachineId !== null &&

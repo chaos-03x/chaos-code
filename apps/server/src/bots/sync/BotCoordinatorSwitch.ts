@@ -240,6 +240,11 @@ export interface BotCoordinatorSwitchOptions {
   readonly peerTransport?: BotSwitchPeerTransport;
   /** The authoritative Home used to export the bundle `moveBot` transfers. */
   readonly homeSnapshot?: BotHomeSnapshotShape;
+  /**
+   * This machine's environment id. Sent as the Home authority when the bot's coordinator row
+   * records none, because a NULL record means "this machine is Home".
+   */
+  readonly localMachineId?: string;
 }
 
 export interface ApprovalRecord {
@@ -309,6 +314,12 @@ export interface BotSwitchPeerTransferSnapshotInput {
   readonly botProfile?: BotHomeSnapshotBotProfile;
   readonly homeChatId?: string;
   readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
+  /**
+   * The Home authority this sender has recorded for the bot, or its own environment id when it has
+   * none (a NULL record means "this machine is Home"). The receiver records this value: identity
+   * proves who is calling, never who Home is.
+   */
+  readonly homeMachineId?: string;
 }
 
 export interface BotHomeSnapshotBotProfile {
@@ -375,8 +386,19 @@ export type BotSwitchHomeWriteIntentPushResult =
       readonly currentVersion: number;
     }
   | {
+      /** H named this write as one it will not accept; the intent is terminal. */
       readonly committed: false;
-      readonly reason: "authority_rejected" | "unreachable";
+      readonly reason: "authority_rejected";
+      readonly detail: string;
+    }
+  | {
+      /**
+       * H's answer is missing, truncated or names a refusal this build does not understand. The
+       * write did not provably happen, so the intent stays recoverable and may be re-sent with the
+       * same `clientRequestId`: `commitHomeWrite` replays by that key.
+       */
+      readonly committed: false;
+      readonly reason: "unknown";
       readonly detail: string;
     };
 
@@ -394,6 +416,8 @@ export interface BotSwitchPeerCommitSnapshotInput {
   readonly switchId: string;
   readonly expectedEpoch: number;
   readonly snapshotDigest: string;
+  /** The sender's recorded Home authority; see `BotSwitchPeerTransferSnapshotInput`. */
+  readonly homeMachineId?: string;
 }
 
 export interface BotSwitchPeerCommitSnapshotResult {
@@ -414,6 +438,8 @@ export interface BotSwitchPeerAbortSnapshotInput {
   readonly switchId: string;
   readonly expectedEpoch: number;
   readonly snapshotDigest?: string;
+  /** The sender's recorded Home authority; see `BotSwitchPeerTransferSnapshotInput`. */
+  readonly homeMachineId?: string;
 }
 
 export interface BotSwitchPeerAbortSnapshotResult {
@@ -427,6 +453,8 @@ export interface BotSwitchPeerRenewSnapshotLeaseInput {
   readonly switchId: string;
   readonly expectedEpoch: number;
   readonly snapshotDigest: string;
+  /** The sender's recorded Home authority; see `BotSwitchPeerTransferSnapshotInput`. */
+  readonly homeMachineId?: string;
 }
 
 export interface BotSwitchPeerRenewSnapshotLeaseResult {
@@ -450,6 +478,8 @@ export interface BotSwitchPeerRevokeInput {
   readonly botId: string;
   readonly supersededByEpoch: number;
   readonly switchId: string;
+  /** The sender's recorded Home authority; see `BotSwitchPeerTransferSnapshotInput`. */
+  readonly homeMachineId?: string;
 }
 
 /**
@@ -826,8 +856,9 @@ export const executeRemoteBotTurn = (
 
 /**
  * Sends one structured Home write intent to H. The write is not applied anywhere else: H answers
- * committed with its new revision, or refuses (version conflict / authority), or the call fails —
- * in which case the caller keeps the intent recoverable and reports the write as NOT applied.
+ * committed with its new revision, or refuses with a version conflict or an explicit authority
+ * rejection. Any other answer, including an unreadable body, does NOT terminalize the intent — the
+ * caller keeps it recoverable and re-sends the same `clientRequestId`, which H replays by key.
  */
 export const pushHomeWriteIntent = (
   target: {
@@ -878,8 +909,9 @@ export const pushHomeWriteIntent = (
       }
       return Option.some({
         committed: false,
-        reason: value.reason === "authority_rejected" ? "authority_rejected" : "unreachable",
-        detail: value.detail ?? value.reason ?? "Home refused the write intent",
+        reason: value.reason === "authority_rejected" ? "authority_rejected" : "unknown",
+        detail:
+          value.detail ?? value.reason ?? "Home answered without naming a commit or a refusal",
       } satisfies BotSwitchHomeWriteIntentPushResult);
     },
     fetchImpl: target.fetchImpl ?? fetch,
@@ -993,6 +1025,13 @@ export const createHttpBotSwitchPeerTransport = (
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.floor(options.timeoutMs)
       : undefined;
+  /**
+   * The Home authority to put in a switch request's payload. A NULL recorded authority means this
+   * machine is Home, so its own issuer id is what travels; without an issuer (protocol tests) the
+   * field is omitted and a receiver falls back to the authenticated session identity.
+   */
+  const homeMachineIdFor = (input: { readonly homeMachineId?: string }): string | undefined =>
+    input.homeMachineId ?? options.issuerMachineId;
   const requestFor = (fields: {
     readonly purpose: BotSwitchRequest.BotSwitchRequestPurpose;
     readonly targetMachineId: string;
@@ -1069,6 +1108,7 @@ export const createHttpBotSwitchPeerTransport = (
       "BotSwitchPeerTransport.transferSnapshotAndMaterialize",
     )((input) =>
       Effect.gen(function* () {
+        const homeMachineId = homeMachineIdFor(input);
         const request = yield* requestFor({
           purpose: "transfer-snapshot",
           targetMachineId: input.targetMachineId,
@@ -1090,6 +1130,7 @@ export const createHttpBotSwitchPeerTransport = (
             ...(input.botProfile === undefined ? {} : { botProfile: input.botProfile }),
             ...(input.homeChatId === undefined ? {} : { homeChatId: input.homeChatId }),
             ...(input.openWaits === undefined ? {} : { openWaits: input.openWaits }),
+            ...(homeMachineId === undefined ? {} : { homeMachineId }),
             ...(request === undefined ? {} : { request }),
           },
           decode: decodeVerifiedSnapshot,
@@ -1109,6 +1150,9 @@ export const createHttpBotSwitchPeerTransport = (
               switchId: input.switchId,
               expectedEpoch: input.expectedEpoch,
               snapshotDigest: input.snapshotDigest,
+              ...(homeMachineIdFor(input) === undefined
+                ? {}
+                : { homeMachineId: homeMachineIdFor(input) }),
             },
             decode: decodeCommitSnapshot,
           });
@@ -1138,6 +1182,9 @@ export const createHttpBotSwitchPeerTransport = (
           switchId: input.switchId,
           expectedNewEpoch: input.expectedEpoch,
           ...(input.snapshotDigest === undefined ? {} : { snapshotDigest: input.snapshotDigest }),
+          ...(homeMachineIdFor(input) === undefined
+            ? {}
+            : { homeMachineId: homeMachineIdFor(input) }),
         },
         decode: decodeAbortSnapshot,
       }),
@@ -1153,6 +1200,9 @@ export const createHttpBotSwitchPeerTransport = (
           switchId: input.switchId,
           expectedNewEpoch: input.expectedEpoch,
           snapshotDigest: input.snapshotDigest,
+          ...(homeMachineIdFor(input) === undefined
+            ? {}
+            : { homeMachineId: homeMachineIdFor(input) }),
         },
         decode: decodeRenewLease,
       }),
@@ -1203,6 +1253,9 @@ export const createHttpBotSwitchPeerTransport = (
             botId: input.botId,
             supersededByEpoch: input.supersededByEpoch,
             switchId: input.switchId,
+            ...(homeMachineIdFor(input) === undefined
+              ? {}
+              : { homeMachineId: homeMachineIdFor(input) }),
             ...(request === undefined ? {} : { request }),
           },
           decode: decodeRevokeAck,
@@ -3093,6 +3146,32 @@ const runProbePeerTarget = Effect.fn("BotCoordinatorSwitch.runProbePeerTarget")(
     );
 });
 
+/**
+ * Reads the Home authority this machine has recorded for the bot. A missing table or row, a NULL
+ * value, or a store without the column all mean "this machine is Home": the original Home never
+ * records itself, and a single-machine bot has no coordinator row at all. The value travels in
+ * every switch request so a peer records where Home actually is instead of trusting the caller.
+ */
+const readRecordedHomeAuthorityForSwitch = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  localMachineId: string | undefined,
+) {
+  const fallback = (): string | undefined =>
+    localMachineId === undefined || localMachineId.trim().length === 0 ? undefined : localMachineId;
+  if (!(yield* switchTableExists(sql, "bot_coordinator_state"))) return fallback();
+  const columns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+  `;
+  if (!columns.some((column) => column.name === "home_machine_id")) return fallback();
+  const rows = yield* sql<{ readonly home_machine_id: string | null }>`
+    SELECT home_machine_id FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+  `;
+  const recorded = rows[0]?.home_machine_id;
+  if (typeof recorded !== "string" || recorded.trim().length === 0) return fallback();
+  return recorded;
+});
+
 /** H's transferable bot state: profile, open Home chat and outstanding waits. Never schedules. */
 const BOT_SWITCH_TRANSFER_WAITS_LIMIT = 200;
 
@@ -3208,6 +3287,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
   preflightTtlMs: number,
   defaultTransport: BotSwitchPeerTransport | undefined,
   defaultHomeSnapshot: BotHomeSnapshotShape | undefined,
+  localMachineId: string | undefined,
   input: MoveBotInput,
 ) {
   const transport = input.peerTransport ?? defaultTransport;
@@ -3375,6 +3455,13 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
   let targetDigest: string | undefined;
   let sourceEpoch = state.activeEpoch;
   let sourceDemotionAttempted = false;
+  // Identity proves who is calling; this value proves who Home is. It rides in every switch
+  // request so the target records the real Home authority instead of the caller replacing it.
+  const recordedHomeMachineId = yield* readRecordedHomeAuthorityForSwitch(
+    sql,
+    input.botId,
+    localMachineId,
+  );
 
   return yield* Effect.gen(function* () {
     const expectedEpoch = input.expectedEpoch ?? state.activeEpoch;
@@ -3446,6 +3533,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
       ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
       ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
+      ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
     });
     if (
       !SNAPSHOT_DIGEST_PATTERN.test(transfer.snapshotDigest) ||
@@ -3463,6 +3551,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       switchId: input.switchId,
       expectedEpoch: newEpoch,
       snapshotDigest: transfer.snapshotDigest,
+      ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
     });
     if (
       !commitResult.activated ||
@@ -3504,6 +3593,9 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
               botId: input.botId,
               supersededByEpoch: committedEpoch,
               switchId: input.switchId,
+              ...(recordedHomeMachineId === undefined
+                ? {}
+                : { homeMachineId: recordedHomeMachineId }),
             })
             .pipe(
               Effect.as(true),
@@ -3555,6 +3647,9 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
               switchId: input.switchId,
               expectedEpoch: newEpoch,
               ...(targetDigest === undefined ? {} : { snapshotDigest: targetDigest }),
+              ...(recordedHomeMachineId === undefined
+                ? {}
+                : { homeMachineId: recordedHomeMachineId }),
             })
             .pipe(
               Effect.catchCause((cause) =>
@@ -3929,7 +4024,14 @@ export const layerWithOptions = (
           (input: ProbePeerTargetInput) => runProbePeerTarget(sql, options?.peerTransport, input),
         ),
         moveBot: Effect.fn("BotCoordinatorSwitch.moveBot")((input: MoveBotInput) =>
-          runMoveBot(sql, preflightTtlMs, options?.peerTransport, options?.homeSnapshot, input),
+          runMoveBot(
+            sql,
+            preflightTtlMs,
+            options?.peerTransport,
+            options?.homeSnapshot,
+            options?.localMachineId,
+            input,
+          ),
         ),
         assertCoordinatorAuthorized: Effect.fn("BotCoordinatorSwitch.assertCoordinatorAuthorized")(
           (botId: string, machineId: string, epoch: number) =>
