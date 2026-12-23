@@ -319,13 +319,24 @@ export interface BotHomeSnapshotBotProfile {
   readonly status?: string;
 }
 
+/** The immutable target chat H names for a forwarded turn. */
+export interface BotSwitchExecuteTurnTarget {
+  readonly chatId: string;
+  readonly kind: "home" | "side" | "automation" | "external" | "group";
+  readonly title?: string | null;
+  readonly parentChatId?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly createdEpoch?: number;
+  readonly generation?: number;
+}
+
 export interface BotSwitchExecuteTurnInput {
   readonly targetMachineId: string;
   readonly botId: string;
   readonly expectedEpoch: number;
   readonly commandId: string;
   readonly text: string;
-  readonly chatId?: string;
+  readonly target: BotSwitchExecuteTurnTarget;
   readonly timeoutMs?: number;
 }
 
@@ -340,33 +351,34 @@ export interface BotSwitchExecuteTurnResult {
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
-  readonly memoryFiles?: ReadonlyArray<{
-    readonly path: string;
-    readonly content: string;
-    readonly revision: number;
-  }>;
 }
 
-export interface BotSwitchMirrorEventFile {
-  readonly path: string;
-  readonly content: string;
-}
-
-export interface BotSwitchMirrorEventsInput {
+/** One structured Home write intent, sent to H so H validates and commits it. */
+export interface BotSwitchHomeWriteIntentPushInput {
+  readonly targetMachineId: string;
   readonly botId: string;
-  readonly chatId: string;
-  readonly sourceMachineId: string;
-  readonly epoch?: number;
-  readonly events: ReadonlyArray<Record<string, unknown>>;
-  readonly homeFiles?: ReadonlyArray<BotSwitchMirrorEventFile>;
+  readonly path: string;
+  readonly baseVersion: number;
+  readonly content: string;
+  readonly clientRequestId: string;
+  readonly executionEpoch: number;
+  readonly switchId: string;
+  readonly commandId?: string;
+  readonly chatId?: string;
 }
 
-export interface BotSwitchMirrorEventsResult {
-  readonly ok: true;
-  readonly accepted: number;
-  readonly deduplicated: number;
-  readonly cursor: number | null;
-}
+export type BotSwitchHomeWriteIntentPushResult =
+  | { readonly committed: true; readonly revision: number; readonly replayed: boolean }
+  | {
+      readonly committed: false;
+      readonly reason: "version_conflict";
+      readonly currentVersion: number;
+    }
+  | {
+      readonly committed: false;
+      readonly reason: "authority_rejected" | "unreachable";
+      readonly detail: string;
+    };
 
 export interface BotSwitchPeerVerifiedSnapshot {
   /** The target machine's own digest, recomputed from the bytes it verified and stored. */
@@ -596,22 +608,15 @@ const ExecuteTurnPayloadSchema = Schema.Struct({
   runId: Schema.String,
   replyText: Schema.String,
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
-  memoryFiles: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        path: Schema.String,
-        content: Schema.String,
-        revision: Schema.Int,
-      }),
-    ),
-  ),
 });
 
-const MirrorEventsAckPayloadSchema = Schema.Struct({
-  ok: Schema.Literal(true),
-  accepted: Schema.Int,
-  deduplicated: Schema.Int,
-  cursor: Schema.NullOr(Schema.Int),
+const HomeWriteIntentPayloadSchema = Schema.Struct({
+  committed: Schema.Boolean,
+  revision: Schema.optionalKey(Schema.Int),
+  replayed: Schema.optionalKey(Schema.Boolean),
+  reason: Schema.optionalKey(Schema.String),
+  currentVersion: Schema.optionalKey(Schema.Int),
+  detail: Schema.optionalKey(Schema.String),
 });
 
 const ConfirmCoordinatorPayloadSchema = Schema.Struct({
@@ -625,8 +630,8 @@ const ConfirmCoordinatorPayloadSchema = Schema.Struct({
 const decodeExecuteTurnResult = Schema.decodeUnknownOption(
   Schema.fromJsonString(ExecuteTurnPayloadSchema),
 );
-const decodeMirrorEventsAck = Schema.decodeUnknownOption(
-  Schema.fromJsonString(MirrorEventsAckPayloadSchema),
+const decodeHomeWriteIntent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(HomeWriteIntentPayloadSchema),
 );
 const decodeConfirmCoordinator = Schema.decodeUnknownOption(
   Schema.fromJsonString(ConfirmCoordinatorPayloadSchema),
@@ -641,7 +646,7 @@ const BotSwitchDemoteSchedulesPath = "/bot-switch/demote-schedules";
 const BotSwitchRestoreSchedulesPath = "/bot-switch/restore-schedules";
 const BotSwitchRevokePath = "/bot-switch/revoke";
 const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
-const BotSwitchMirrorEventsPath = "/bot-switch/mirror-events";
+const BotSwitchHomeWritePath = "/bot-switch/home-write";
 const BotSwitchConfirmPath = "/bot-switch/confirm-coordinator";
 
 const PEER_RESPONSE_TOO_LARGE = Symbol("peer_response_too_large");
@@ -810,7 +815,7 @@ export const executeRemoteBotTurn = (
       expectedEpoch: input.expectedEpoch,
       commandId: input.commandId,
       text: input.text,
-      ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+      target: input.target,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       ...(target.request === undefined ? {} : { request: target.request }),
     },
@@ -819,29 +824,64 @@ export const executeRemoteBotTurn = (
     timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
   });
 
-/** Mirrors the executor's chat events (and optional Home files) back onto the bot's Home. */
-export const pushRemoteMirrorEvents = (
+/**
+ * Sends one structured Home write intent to H. The write is not applied anywhere else: H answers
+ * committed with its new revision, or refuses (version conflict / authority), or the call fails —
+ * in which case the caller keeps the intent recoverable and reports the write as NOT applied.
+ */
+export const pushHomeWriteIntent = (
   target: {
     readonly url: string;
     readonly token?: string;
     readonly fetchImpl?: typeof fetch;
+    readonly request?: BotSwitchRequest.BotSwitchRequest;
   },
-  input: BotSwitchMirrorEventsInput,
-): Effect.Effect<BotSwitchMirrorEventsResult, BotSwitchPeerError> =>
+  input: BotSwitchHomeWriteIntentPushInput,
+): Effect.Effect<BotSwitchHomeWriteIntentPushResult, BotSwitchPeerError> =>
   postPeerJson({
-    url: joinPeerUrl(target.url, BotSwitchMirrorEventsPath),
+    url: joinPeerUrl(target.url, BotSwitchHomeWritePath),
     ...(target.token === undefined ? {} : { token: target.token }),
-    machineId: input.sourceMachineId,
-    operation: "pushRemoteMirrorEvents",
+    machineId: input.targetMachineId,
+    operation: "pushHomeWriteIntent",
     payload: {
+      targetMachineId: input.targetMachineId,
       botId: input.botId,
-      chatId: input.chatId,
-      sourceMachineId: input.sourceMachineId,
-      ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
-      events: input.events,
-      ...(input.homeFiles === undefined ? {} : { homeFiles: input.homeFiles }),
+      path: input.path,
+      baseVersion: input.baseVersion,
+      content: input.content,
+      clientRequestId: input.clientRequestId,
+      executionEpoch: input.executionEpoch,
+      switchId: input.switchId,
+      ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+      ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+      ...(target.request === undefined ? {} : { request: target.request }),
     },
-    decode: decodeMirrorEventsAck,
+    decode: (text) => {
+      const decoded = decodeHomeWriteIntent(text);
+      if (Option.isNone(decoded)) return Option.none();
+      const value = decoded.value;
+      if (value.committed) {
+        if (typeof value.revision !== "number") return Option.none();
+        return Option.some({
+          committed: true,
+          revision: value.revision,
+          replayed: value.replayed === true,
+        } satisfies BotSwitchHomeWriteIntentPushResult);
+      }
+      if (value.reason === "version_conflict") {
+        if (typeof value.currentVersion !== "number") return Option.none();
+        return Option.some({
+          committed: false,
+          reason: "version_conflict",
+          currentVersion: value.currentVersion,
+        } satisfies BotSwitchHomeWriteIntentPushResult);
+      }
+      return Option.some({
+        committed: false,
+        reason: value.reason === "authority_rejected" ? "authority_rejected" : "unreachable",
+        detail: value.detail ?? value.reason ?? "Home refused the write intent",
+      } satisfies BotSwitchHomeWriteIntentPushResult);
+    },
     fetchImpl: target.fetchImpl ?? fetch,
   });
 

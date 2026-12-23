@@ -452,7 +452,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 75);
+    assert.equal(tags.length, 76);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -2491,6 +2491,96 @@ it.effect(
           client[WS_METHODS.botSwitchCancel]({ botId, switchId: "switch-missing" }),
         );
         expectFailureTag(cancelUnknown, "BotNotFoundError");
+      }),
+    ),
+);
+
+it.effect(
+  "re-binds a recorded Home authority only on an explicit request and fails closed otherwise",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Rebind Bot" });
+        const botId = created.bot.botId;
+        const database = yield* BotDatabase.BotDatabase;
+        const now = "2026-01-01T00:00:00.000Z";
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${botId}, ${String(environmentId)}, 2, 'active', NULL, ${now}, 'switch-rebind',
+                'old-home-machine'
+              )
+              ON CONFLICT (bot_id) DO UPDATE SET
+                active_machine_id = excluded.active_machine_id,
+                active_epoch = excluded.active_epoch,
+                status = excluded.status,
+                pending_switch_id = NULL,
+                active_switch_id = excluded.active_switch_id,
+                home_machine_id = excluded.home_machine_id,
+                updated_at = excluded.updated_at
+            `,
+          ),
+        );
+        const rebound = yield* client[WS_METHODS.botHomeAuthorityRebind]({
+          botId,
+          expectedHomeMachineId: "old-home-machine",
+          homeMachineId: String(environmentId),
+        });
+        assert.equal(rebound.previousHomeMachineId, "old-home-machine");
+        assert.equal(rebound.homeMachineId, String(environmentId));
+        decodeWire(WS_METHODS.botHomeAuthorityRebind, rebound);
+        const after = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly active_machine_id: string;
+                readonly active_epoch: number;
+                readonly status: string;
+                readonly active_switch_id: string;
+                readonly home_machine_id: string;
+              }>`
+              SELECT active_machine_id, active_epoch, status, active_switch_id, home_machine_id
+              FROM bot_coordinator_state WHERE bot_id = ${botId}
+            `,
+          ),
+        );
+        assert.equal(after[0]?.home_machine_id, String(environmentId));
+        assert.equal(after[0]?.active_machine_id, String(environmentId));
+        assert.equal(Number(after[0]?.active_epoch), 2);
+        assert.equal(after[0]?.status, "active");
+        assert.equal(after[0]?.active_switch_id, "switch-rebind");
+
+        const mismatch = yield* Effect.exit(
+          client[WS_METHODS.botHomeAuthorityRebind]({
+            botId,
+            expectedHomeMachineId: "not-the-recorded-machine",
+            homeMachineId: String(environmentId),
+          }),
+        );
+        expectFailureTag(mismatch, "BotConflictError");
+        const noop = yield* Effect.exit(
+          client[WS_METHODS.botHomeAuthorityRebind]({
+            botId,
+            expectedHomeMachineId: String(environmentId),
+            homeMachineId: String(environmentId),
+          }),
+        );
+        expectFailureTag(noop, "BotValidationError");
+        const unlinked = yield* Effect.exit(
+          client[WS_METHODS.botHomeAuthorityRebind]({
+            botId,
+            expectedHomeMachineId: String(environmentId),
+            homeMachineId: "not-a-linked-machine",
+          }),
+        );
+        expectFailureTag(unlinked, "BotValidationError");
       }),
     ),
 );

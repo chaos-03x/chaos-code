@@ -5,6 +5,7 @@ import {
   BotMemoryReadResult,
   BotMemoryWriteResult,
   CommandId,
+  EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
@@ -90,6 +91,10 @@ import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
+import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
+import * as PeerLinks from "../../peer/PeerLinks.ts";
 
 const BOT_MCP_COLUMNS: ReadonlyArray<{
   readonly table: "bots" | "bot_session_bindings" | "bot_home_files" | "bot_memory_revisions";
@@ -1015,6 +1020,7 @@ const memoryDigest = (path: string, content: string): string =>
   canonicalJsonDigest({ path, content });
 
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+const isBotHomeWriteIntentError = Schema.is(BotHomeWriteIntent.BotHomeWriteIntentError);
 
 /**
  * Bot Home paths come from a model, so they go through the same validation as the snapshot
@@ -2191,107 +2197,391 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
   });
 
+  /**
+   * Where this bot's Home authority is recorded, when it is another machine. Reads the coordinator
+   * row of the bot on this machine; an absent table or column means this machine is its own Home.
+   */
+  const readHomeAuthorityWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+  ) {
+    if (!(yield* tableExistsWithSql(sql, "bot_coordinator_state"))) return null;
+    const columns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+    `;
+    const names = new Set(columns.map((column) => column.name));
+    if (!names.has("home_machine_id")) return null;
+    const rows = yield* sql.unsafe<Record<string, unknown>>(
+      "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+      [botId],
+    );
+    const row = rows[0];
+    if (row === undefined) return null;
+    const homeMachineId =
+      typeof row["home_machine_id"] === "string" && row["home_machine_id"].length > 0
+        ? row["home_machine_id"]
+        : null;
+    const activeEpoch = Number(row["active_epoch"] ?? 0);
+    const activeSwitchId =
+      names.has("active_switch_id") && typeof row["active_switch_id"] === "string"
+        ? row["active_switch_id"]
+        : null;
+    const activeMachineId =
+      typeof row["active_machine_id"] === "string" ? row["active_machine_id"] : null;
+    return { homeMachineId, activeEpoch, activeSwitchId, activeMachineId };
+  });
+
+  const writeMemoryLocallyWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: BotSessionBinding,
+    input: BotMemoryWriteInput,
+  ) {
+    const digest = memoryDigest(input.path, input.content);
+    const existingRows = yield* sql<RevisionRequestRow>`
+      SELECT revision, path, content, digest, created_at
+      FROM bot_memory_revisions
+      WHERE bot_id = ${binding.botId} AND client_request_id = ${input.clientRequestId}
+      LIMIT 1
+    `;
+    const existing = existingRows[0];
+    if (existing !== undefined) {
+      if (
+        existing.digest === digest &&
+        existing.path === input.path &&
+        existing.content === input.content
+      ) {
+        return {
+          botId: binding.botId,
+          path: existing.path,
+          revision: existing.revision,
+          content: existing.content,
+          createdAt: existing.created_at,
+          epoch: binding.epoch,
+          replayed: true,
+        };
+      }
+      return yield* invalidRequest(
+        `clientRequestId "${input.clientRequestId}" was already used for a different bot_memory_write. Retry with identical content or use a new clientRequestId.`,
+      );
+    }
+    const fileRows = yield* sql<{ readonly revision: number }>`
+      SELECT revision
+      FROM bot_home_files
+      WHERE bot_id = ${binding.botId} AND path = ${input.path}
+      LIMIT 1
+    `;
+    const currentVersion = fileRows[0]?.revision ?? 0;
+    if (input.baseVersion !== undefined && input.baseVersion !== currentVersion) {
+      return yield* invalidRequest(
+        `Version conflict for "${input.path}": baseVersion ${input.baseVersion} is stale; the latest revision is ${currentVersion}. Read it again and retry with a new clientRequestId.`,
+      );
+    }
+    const nextRows = yield* sql<{ readonly revision: number }>`
+      SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+      FROM bot_memory_revisions
+      WHERE bot_id = ${binding.botId}
+    `;
+    const revision = nextRows[0]?.revision ?? 1;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO bot_memory_revisions (
+        bot_id,
+        revision,
+        content,
+        created_at,
+        path,
+        digest,
+        client_request_id
+      )
+      VALUES (
+        ${binding.botId},
+        ${revision},
+        ${input.content},
+        ${createdAt},
+        ${input.path},
+        ${digest},
+        ${input.clientRequestId}
+      )
+    `;
+    yield* sql`
+      INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+      VALUES (
+        ${binding.botId},
+        ${input.path},
+        ${input.content},
+        ${createdAt},
+        ${revision}
+      )
+      ON CONFLICT(bot_id, path) DO UPDATE SET
+        content = excluded.content,
+        updated_at = excluded.updated_at,
+        revision = excluded.revision
+    `;
+    return {
+      botId: binding.botId,
+      path: input.path,
+      revision,
+      content: input.content,
+      createdAt,
+      epoch: binding.epoch,
+      replayed: false,
+    };
+  });
+
+  /**
+   * Sends one durable write intent to H and records what H answered. H is the only writer, so the
+   * result of this call is either H's committed revision or a failure: an unreachable Home leaves
+   * the intent `pending` (recoverable) and is never reported as a successful write.
+   */
+  const deliverHomeWriteIntent = Effect.fn("BotMcpService.deliverHomeWriteIntent")(
+    function* (input: {
+      readonly intent: BotHomeWriteIntent.BotHomeWriteIntent;
+      readonly homeMachineId: string;
+      readonly executionEpoch: number;
+      readonly switchId: string;
+      readonly localMachineId: string;
+      readonly bindingEpoch: number;
+    }) {
+      const fail = (message: string) =>
+        new OrchestratorMcpFailure({ code: "orchestration_error", message });
+      const recordAttempt = (patch: {
+        readonly status: BotHomeWriteIntent.BotHomeWriteIntentStatus;
+        readonly committedRevision?: number | null;
+        readonly conflictReason?: string | null;
+        readonly lastError?: string | null;
+      }) =>
+        database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+              intentId: input.intent.intentId,
+              ...patch,
+            }),
+          ),
+        );
+
+      const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+      if (peerLinks === undefined) {
+        yield* recordAttempt({
+          status: "pending",
+          lastError: "no peer link service is available to reach the Home machine",
+        }).pipe(Effect.ignore);
+        return yield* fail(
+          `Home machine ${input.homeMachineId} cannot be reached: this server has no peer link service. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      const peer = yield* peerLinks
+        .resolve(EnvironmentId.make(input.homeMachineId))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (peer === null) {
+        yield* recordAttempt({
+          status: "pending",
+          lastError: `no usable peer link to ${input.homeMachineId}`,
+        }).pipe(Effect.ignore);
+        return yield* fail(
+          `Home machine ${input.homeMachineId} cannot be reached on any peer link. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      const now = yield* DateTime.now;
+      const request = BotSwitchRequest.makeBotSwitchRequest({
+        purpose: "home-write",
+        issuer: input.localMachineId,
+        targetMachineId: input.homeMachineId,
+        botId: input.intent.botId,
+        epoch: input.executionEpoch,
+        switchId: input.switchId,
+        expiresAt: DateTime.toEpochMillis(now) + 2 * 60_000,
+        commandId: input.intent.clientRequestId,
+        textSha256: NodeCrypto.createHash("sha256")
+          .update(input.intent.content, "utf8")
+          .digest("hex"),
+      });
+      const answer = yield* BotCoordinatorSwitch.pushHomeWriteIntent(
+        {
+          url: peer.url,
+          token: peer.token,
+          fetchImpl: peer.fetchImpl,
+          request,
+        },
+        {
+          targetMachineId: input.homeMachineId,
+          botId: input.intent.botId,
+          path: input.intent.path,
+          baseVersion: input.intent.baseVersion,
+          content: input.intent.content,
+          clientRequestId: input.intent.clientRequestId,
+          executionEpoch: input.executionEpoch,
+          switchId: input.switchId,
+          ...(input.intent.commandId === null ? {} : { commandId: input.intent.commandId }),
+          ...(input.intent.chatId === null ? {} : { chatId: input.intent.chatId }),
+        },
+      ).pipe(
+        Effect.map((result) => ({ ok: true as const, result })),
+        Effect.catch((cause) => Effect.succeed({ ok: false as const, cause })),
+      );
+      if (!answer.ok) {
+        yield* recordAttempt({
+          status: "pending",
+          lastError: answer.cause.reason,
+        }).pipe(Effect.ignore);
+        return yield* fail(
+          `Home machine ${input.homeMachineId} is unreachable (${answer.cause.reason}). The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      const result = answer.result;
+      if (result.committed) {
+        yield* database
+          .transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+                intentId: input.intent.intentId,
+                status: "committed",
+                committedRevision: result.revision,
+              });
+              // Mirror H's committed revision into this machine's read-only snapshot copy so the next
+              // read sees what H accepted at the version H assigned.
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+            INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+            VALUES (
+              ${input.intent.botId}, ${input.intent.path}, ${input.intent.content},
+              ${nowIso}, ${result.revision}
+            )
+            ON CONFLICT(bot_id, path) DO UPDATE SET
+              content = excluded.content,
+              updated_at = excluded.updated_at,
+              revision = excluded.revision
+          `;
+            }),
+          )
+          .pipe(Effect.mapError(mapStorageFailure));
+        return {
+          botId: input.intent.botId,
+          path: input.intent.path,
+          revision: result.revision,
+          content: input.intent.content,
+          createdAt: DateTime.formatIso(yield* DateTime.now),
+          epoch: input.bindingEpoch,
+          replayed: result.replayed,
+        } satisfies BotMemoryWriteResult;
+      }
+      if (result.reason === "version_conflict") {
+        const reason = `Version conflict for "${input.intent.path}": baseVersion ${input.intent.baseVersion} is stale; the latest revision is ${result.currentVersion}. Read it again and retry with a new clientRequestId.`;
+        yield* recordAttempt({
+          status: "conflict",
+          conflictReason: reason,
+        }).pipe(Effect.ignore);
+        return yield* invalidRequest(reason);
+      }
+      yield* recordAttempt({
+        status: "rejected",
+        lastError: result.detail,
+      }).pipe(Effect.ignore);
+      return yield* fail(
+        `Home machine ${input.homeMachineId} refused the write to "${input.intent.path}": ${result.detail}`,
+      );
+    },
+  );
+
   const writeMemory = Effect.fn("BotMcpService.writeMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotMemoryWriteInput,
   ) {
     yield* validateMemoryPath(input.path);
-    const written = yield* withBotWrite(scope, input, (sql, binding) =>
+    const prepared = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
-        const digest = memoryDigest(input.path, input.content);
-        const existingRows = yield* sql<RevisionRequestRow>`
-          SELECT revision, path, content, digest, created_at
-          FROM bot_memory_revisions
-          WHERE bot_id = ${binding.botId} AND client_request_id = ${input.clientRequestId}
-          LIMIT 1
-        `;
-        const existing = existingRows[0];
-        if (existing !== undefined) {
-          if (
-            existing.digest === digest &&
-            existing.path === input.path &&
-            existing.content === input.content
-          ) {
-            return {
-              botId: binding.botId,
-              path: existing.path,
-              revision: existing.revision,
-              content: existing.content,
-              createdAt: existing.created_at,
-              epoch: binding.epoch,
-              replayed: true,
-            };
-          }
+        const authority = yield* readHomeAuthorityWithSql(sql, binding.botId);
+        const homeMachineId =
+          authority !== null &&
+          authority.homeMachineId !== null &&
+          authority.homeMachineId !== binding.environmentId
+            ? authority.homeMachineId
+            : null;
+        if (homeMachineId === null) {
+          const written = yield* writeMemoryLocallyWithSql(sql, binding, input);
+          return { kind: "local" as const, written, binding };
+        }
+        // This machine executes for a Home on another machine: H is the only writer, so the model's
+        // read-only snapshot never becomes authoritative here. A write is a structured intent that
+        // names the exact baseVersion it read; without one there is nothing H could check.
+        if (input.baseVersion === undefined) {
           return yield* invalidRequest(
-            `clientRequestId "${input.clientRequestId}" was already used for a different bot_memory_write. Retry with identical content or use a new clientRequestId.`,
+            `baseVersion is required to write "${input.path}" on the machine that executes a moved bot: read the file first and pass the revision you read.`,
           );
         }
-        const fileRows = yield* sql<{ readonly revision: number }>`
-          SELECT revision
-          FROM bot_home_files
-          WHERE bot_id = ${binding.botId} AND path = ${input.path}
-          LIMIT 1
-        `;
-        const currentVersion = fileRows[0]?.revision ?? 0;
-        if (input.baseVersion !== undefined && input.baseVersion !== currentVersion) {
+        if (authority?.activeSwitchId === null || authority?.activeSwitchId === undefined) {
           return yield* invalidRequest(
-            `Version conflict for "${input.path}": baseVersion ${input.baseVersion} is stale; the latest revision is ${currentVersion}. Read it again and retry with a new clientRequestId.`,
+            `Bot ${binding.botId} has no switch authorizing its coordinator lease, so Home ${homeMachineId} would refuse the write.`,
           );
         }
-        const nextRows = yield* sql<{ readonly revision: number }>`
-          SELECT COALESCE(MAX(revision), 0) + 1 AS revision
-          FROM bot_memory_revisions
-          WHERE bot_id = ${binding.botId}
-        `;
-        const revision = nextRows[0]?.revision ?? 1;
-        const createdAt = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`
-          INSERT INTO bot_memory_revisions (
-            bot_id,
-            revision,
-            content,
-            created_at,
-            path,
-            digest,
-            client_request_id
-          )
-          VALUES (
-            ${binding.botId},
-            ${revision},
-            ${input.content},
-            ${createdAt},
-            ${input.path},
-            ${digest},
-            ${input.clientRequestId}
-          )
-        `;
-        yield* sql`
-          INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
-          VALUES (
-            ${binding.botId},
-            ${input.path},
-            ${input.content},
-            ${createdAt},
-            ${revision}
-          )
-          ON CONFLICT(bot_id, path) DO UPDATE SET
-            content = excluded.content,
-            updated_at = excluded.updated_at,
-            revision = excluded.revision
-        `;
-        return {
+        const intent = yield* BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
           botId: binding.botId,
           path: input.path,
-          revision,
+          baseVersion: input.baseVersion,
           content: input.content,
-          createdAt,
-          epoch: binding.epoch,
-          replayed: false,
+          clientRequestId: input.clientRequestId,
+          executionEnvironmentId: binding.environmentId,
+          executionEpoch: authority.activeEpoch > 0 ? authority.activeEpoch : binding.epoch,
+          source: "mcp",
+        }).pipe(
+          Effect.mapError((cause) =>
+            isBotHomeWriteIntentError(cause)
+              ? new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message })
+              : cause,
+          ),
+        );
+        return {
+          kind: "intent" as const,
+          intent,
+          homeMachineId,
+          executionEpoch: authority!.activeEpoch > 0 ? authority!.activeEpoch : binding.epoch,
+          switchId: authority!.activeSwitchId,
+          binding,
         };
       }),
     );
-    // Sync on replays too: it is a no-op when the blob is already stored, and it heals a
-    // previous sync that failed after the memory row committed.
+    if (prepared.kind === "local") {
+      // Sync on replays too: it is a no-op when the blob is already stored, and it heals a
+      // previous sync that failed after the memory row committed.
+      yield* syncSnapshotFile(
+        snapshot,
+        prepared.written.botId,
+        prepared.written.path,
+        prepared.written.content,
+      );
+      return prepared.written;
+    }
+    if (prepared.intent.status === "committed" && prepared.intent.committedRevision !== null) {
+      return {
+        botId: prepared.intent.botId,
+        path: prepared.intent.path,
+        revision: prepared.intent.committedRevision,
+        content: prepared.intent.content,
+        createdAt: prepared.intent.committedAt ?? prepared.intent.updatedAt,
+        epoch: prepared.binding.epoch,
+        replayed: true,
+      } satisfies BotMemoryWriteResult;
+    }
+    if (prepared.intent.status === "conflict") {
+      return yield* invalidRequest(
+        prepared.intent.conflictReason ??
+          `Version conflict for "${prepared.intent.path}": read it again and retry with a new clientRequestId.`,
+      );
+    }
+    if (prepared.intent.status === "rejected") {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `Home refused the write to "${prepared.intent.path}": ${prepared.intent.lastError ?? "rejected"}`,
+      });
+    }
+    const written = yield* deliverHomeWriteIntent({
+      intent: prepared.intent,
+      homeMachineId: prepared.homeMachineId,
+      executionEpoch: prepared.executionEpoch,
+      switchId: prepared.switchId,
+      localMachineId: prepared.binding.environmentId,
+      bindingEpoch: prepared.binding.epoch,
+    });
     yield* syncSnapshotFile(snapshot, written.botId, written.path, written.content);
     return written;
   });
@@ -2302,6 +2592,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   ) {
     const undone = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
+        const authority = yield* readHomeAuthorityWithSql(sql, binding.botId);
+        if (
+          authority !== null &&
+          authority.homeMachineId !== null &&
+          authority.homeMachineId !== binding.environmentId
+        ) {
+          return yield* invalidRequest(
+            `Bot ${binding.botId} is homed on ${authority.homeMachineId}; memory revisions are restored on the Home machine, not by rewriting this machine's snapshot.`,
+          );
+        }
         const targetRows = yield* sql<MemoryRevisionRow>`
           SELECT
             bot_id,

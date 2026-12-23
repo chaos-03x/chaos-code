@@ -47,6 +47,19 @@ export interface BotNativeThreadProjection {
   readonly messages: ReadonlyArray<BotNativeProjectionMessage>;
 }
 
+/**
+ * One continuation hop of a business execution: a native run that continues a previous run after
+ * an interruption, a usage limit or a manual restart. Spec 2D′ §6 owns resolving the chain and
+ * settling it; this is the persisted shape it reads and appends to.
+ */
+export interface BotRunContinuation {
+  readonly runId: string;
+  readonly parentRunId: string;
+  readonly relation: "restart" | "usage_limit" | "manual";
+  readonly threadId: string;
+  readonly observedAt: string;
+}
+
 export interface BotRunOutcomeRecord {
   readonly outcomeId: string;
   readonly botId: string;
@@ -66,6 +79,16 @@ export interface BotRunOutcomeRecord {
   readonly updatedAt: string;
   readonly settledAt: string | null;
   readonly deliveredAt: string | null;
+  /** The environment that executed the run; recorded separately from the registering host. */
+  readonly executionEnvironmentId: string | null;
+  readonly executionGeneration: number | null;
+  readonly bindingVersion: number | null;
+  readonly bindingId: string | null;
+  /** The first native run bound to this business execution. Never overwritten once set. */
+  readonly rootRunId: string | null;
+  /** The native run that currently answers this business execution (follows continuations). */
+  readonly answeringRunId: string | null;
+  readonly continuations: ReadonlyArray<BotRunContinuation>;
 }
 
 export type BotRunOutcomeDeliverResult =
@@ -212,6 +235,11 @@ export interface RegisterBotRunOutcomeInput {
   readonly consumerRef?: Readonly<Record<string, unknown>> | undefined;
   readonly userMessageId?: string | null | undefined;
   readonly runId?: string | null | undefined;
+  /** The environment that executes the run, when it differs from the registering host. */
+  readonly executionEnvironmentId?: string | null | undefined;
+  readonly executionGeneration?: number | null | undefined;
+  readonly bindingVersion?: number | null | undefined;
+  readonly bindingId?: string | null | undefined;
 }
 
 export interface ListBotRunOutcomesFilter {
@@ -290,6 +318,13 @@ interface BotRunOutcomeRow {
   readonly updated_at: string;
   readonly settled_at: string | null;
   readonly delivered_at: string | null;
+  readonly execution_environment_id?: string | null;
+  readonly execution_generation?: number | null;
+  readonly binding_version?: number | null;
+  readonly binding_id?: string | null;
+  readonly root_run_id?: string | null;
+  readonly answering_run_id?: string | null;
+  readonly continuations_json?: string | null;
 }
 
 const parseJsonObject = (value: string): Readonly<Record<string, unknown>> => {
@@ -308,6 +343,23 @@ const serializeJson = (value: unknown): string => {
     return JSON.stringify(value) ?? "{}";
   } catch {
     return "{}";
+  }
+};
+
+const parseContinuations = (value: string | null): ReadonlyArray<BotRunContinuation> => {
+  if (value === null || value.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is BotRunContinuation =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as { runId?: unknown }).runId === "string" &&
+        typeof (entry as { parentRunId?: unknown }).parentRunId === "string",
+    );
+  } catch {
+    return [];
   }
 };
 
@@ -330,6 +382,19 @@ const rowToOutcome = (row: BotRunOutcomeRow): BotRunOutcomeRecord => ({
   updatedAt: row.updated_at,
   settledAt: row.settled_at,
   deliveredAt: row.delivered_at,
+  executionEnvironmentId: row.execution_environment_id ?? null,
+  executionGeneration:
+    row.execution_generation === null || row.execution_generation === undefined
+      ? null
+      : Number(row.execution_generation),
+  bindingVersion:
+    row.binding_version === null || row.binding_version === undefined
+      ? null
+      : Number(row.binding_version),
+  bindingId: row.binding_id ?? null,
+  rootRunId: row.root_run_id ?? null,
+  answeringRunId: row.answering_run_id ?? null,
+  continuations: parseContinuations(row.continuations_json ?? null),
 });
 
 const getByCommandSql = Effect.fn("BotRunOutcomeService.getByCommandSql")(function* (
@@ -425,7 +490,28 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           const userMessageId =
             existing.userMessageId ?? trimmedOrNull(input.userMessageId) ?? null;
           const runId = existing.runId ?? trimmedOrNull(input.runId) ?? null;
-          if (userMessageId === existing.userMessageId && runId === existing.runId) {
+          // Root run is the first native run bound to this business execution and is never
+          // overwritten; the answering run follows it and is filled in when the send returns.
+          const rootRunId = existing.rootRunId ?? trimmedOrNull(input.runId) ?? null;
+          const answeringRunId = existing.answeringRunId ?? trimmedOrNull(input.runId) ?? null;
+          const executionEnvironmentId =
+            existing.executionEnvironmentId ??
+            trimmedOrNull(input.executionEnvironmentId) ??
+            input.environmentId;
+          const executionGeneration =
+            existing.executionGeneration ?? input.executionGeneration ?? null;
+          const bindingVersion = existing.bindingVersion ?? input.bindingVersion ?? null;
+          const bindingId = existing.bindingId ?? trimmedOrNull(input.bindingId) ?? null;
+          if (
+            userMessageId === existing.userMessageId &&
+            runId === existing.runId &&
+            rootRunId === existing.rootRunId &&
+            answeringRunId === existing.answeringRunId &&
+            executionEnvironmentId === existing.executionEnvironmentId &&
+            executionGeneration === existing.executionGeneration &&
+            bindingVersion === existing.bindingVersion &&
+            bindingId === existing.bindingId
+          ) {
             return existing;
           }
           const rows = yield* sql<BotRunOutcomeRow>`
@@ -433,6 +519,12 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             SET
               user_message_id = ${userMessageId},
               run_id = ${runId},
+              root_run_id = ${rootRunId},
+              answering_run_id = ${answeringRunId},
+              execution_environment_id = ${executionEnvironmentId},
+              execution_generation = ${executionGeneration},
+              binding_version = ${bindingVersion},
+              binding_id = ${bindingId},
               updated_at = ${nowIso}
             WHERE outcome_id = ${existing.outcomeId} AND status = 'pending'
             RETURNING *
@@ -440,6 +532,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           return rows[0] === undefined ? existing : rowToOutcome(rows[0]);
         }
         const outcomeId = trimmedOrNull(input.outcomeId) ?? `outcome-${NodeCrypto.randomUUID()}`;
+        const runId = trimmedOrNull(input.runId) ?? null;
         const rows = yield* sql<BotRunOutcomeRow>`
           INSERT INTO bot_run_outcomes (
             outcome_id,
@@ -459,7 +552,14 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             created_at,
             updated_at,
             settled_at,
-            delivered_at
+            delivered_at,
+            execution_environment_id,
+            execution_generation,
+            binding_version,
+            binding_id,
+            root_run_id,
+            answering_run_id,
+            continuations_json
           ) VALUES (
             ${outcomeId},
             ${input.botId},
@@ -467,7 +567,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             ${input.threadId},
             ${input.commandId},
             ${trimmedOrNull(input.userMessageId) ?? null},
-            ${trimmedOrNull(input.runId) ?? null},
+            ${runId},
             ${input.consumerKind},
             ${serializeJson(input.consumerRef ?? {})},
             'pending',
@@ -478,7 +578,14 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             ${nowIso},
             ${nowIso},
             NULL,
-            NULL
+            NULL,
+            ${trimmedOrNull(input.executionEnvironmentId) ?? input.environmentId},
+            ${input.executionGeneration ?? null},
+            ${input.bindingVersion ?? null},
+            ${trimmedOrNull(input.bindingId) ?? null},
+            ${runId},
+            ${runId},
+            '[]'
           )
           ON CONFLICT (command_id, consumer_kind) DO NOTHING
           RETURNING *
@@ -877,9 +984,34 @@ export const initBotRunOutcomeSchema: Effect.Effect<void, SqlError.SqlError, Sql
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         settled_at TEXT,
-        delivered_at TEXT
+        delivered_at TEXT,
+        execution_environment_id TEXT,
+        execution_generation INTEGER,
+        binding_version INTEGER,
+        binding_id TEXT,
+        root_run_id TEXT,
+        answering_run_id TEXT,
+        continuations_json TEXT
       )
     `);
+    // A database that created this table before V8 (or through this schema alone) still gets the
+    // business execution identity columns; each addition is idempotent.
+    const existingColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_run_outcomes"})
+    `;
+    const present = new Set(existingColumns.map((column) => column.name));
+    for (const [column, definition] of [
+      ["execution_environment_id", "TEXT"],
+      ["execution_generation", "INTEGER"],
+      ["binding_version", "INTEGER"],
+      ["binding_id", "TEXT"],
+      ["root_run_id", "TEXT"],
+      ["answering_run_id", "TEXT"],
+      ["continuations_json", "TEXT"],
+    ] as const) {
+      if (present.has(column)) continue;
+      yield* sql.unsafe(`ALTER TABLE bot_run_outcomes ADD COLUMN ${column} ${definition}`);
+    }
     yield* sql.unsafe(`
       CREATE UNIQUE INDEX IF NOT EXISTS bot_run_outcomes_command_consumer_uidx
       ON bot_run_outcomes (command_id, consumer_kind)

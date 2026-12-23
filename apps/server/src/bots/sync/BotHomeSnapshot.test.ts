@@ -8,7 +8,6 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -21,7 +20,6 @@ import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
-import * as BotChatHistoryMirror from "../runtime/BotChatHistoryMirror.ts";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -2042,7 +2040,6 @@ it.effect(
                 runId: "run-1",
                 replyText: "Hello",
                 events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
-                memoryFiles: [{ path: "MEMORY.md", content: "# Memory\n", revision: 2 }],
               }),
             ),
         });
@@ -2071,7 +2068,6 @@ it.effect(
           runId: "run-1",
           replyText: "Hello",
           events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
-          memoryFiles: [{ path: "MEMORY.md", content: "# Memory\n", revision: 2 }],
         });
         assert.lengthOf(turns, 1);
 
@@ -2089,7 +2085,7 @@ it.effect(
             localMachineId: "machine-A",
             execute: (input) =>
               Effect.succeed({
-                chatId: input.chatId ?? "chat-home-1",
+                chatId: input.target?.chatId ?? "chat-home-1",
                 threadId: "thread-gated",
                 generation: 1,
                 runId: "run-gated",
@@ -2140,269 +2136,6 @@ it.effect(
         );
       }),
     ),
-);
-
-it.effect("mirror-events fences mirror writes to the proven active coordinator", () =>
-  withTestEnv(() =>
-    Effect.gen(function* () {
-      const now = "2026-01-01T00:00:00.000Z";
-      const sql = yield* SqlClient.SqlClient;
-      const database = yield* BotPersistence.BotDatabase;
-      const repository = yield* BotRepository.BotRepository;
-      yield* repository.createBot({ botId: "bot-mirror", name: "Mirror" });
-      const probe = () =>
-        Effect.succeed({
-          modelAvailable: true,
-          repoMapped: true,
-          availableTools: [],
-          authValid: true,
-        });
-      const matchingPeer: Home.BotSwitchAuthenticatedPeer = {
-        sessionId: "peer-session",
-        label: "T3 Code · EX",
-        peerEnvironmentId: "machine-EX",
-      };
-      const request = (
-        overrides: Record<string, unknown> = {},
-        peer: Home.BotSwitchAuthenticatedPeer | null = matchingPeer,
-      ) => ({
-        method: "POST",
-        path: Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
-        headers: {},
-        body: JSON.stringify({
-          botId: "bot-mirror",
-          chatId: "chat-home-1",
-          sourceMachineId: "machine-EX",
-          events: [
-            {
-              originEventId: "event-1",
-              originSeq: 1,
-              role: "user",
-              text: "hi",
-              occurredAt: now,
-            },
-          ],
-          ...overrides,
-        }),
-        ...(peer === null ? {} : { authenticatedPeer: peer }),
-      });
-
-      const unconfigured = Home.createBotSwitchPeerHttpHandler({
-        machineId: "machine-A",
-        snapshotTarget: { stateDir: "/tmp/unused" },
-        probeLocalCapabilities: probe,
-      });
-      const missing = yield* unconfigured(request());
-      assert.equal(missing.status, 501);
-      assert.equal(
-        (missing.body as { readonly error: string }).error,
-        "mirror_handler_not_configured",
-      );
-
-      const batches: Array<Home.BotSwitchPeerMirrorEventsInput> = [];
-      const configured = Home.createBotSwitchPeerHttpHandler({
-        machineId: "machine-A",
-        snapshotTarget: { stateDir: "/tmp/unused" },
-        probeLocalCapabilities: probe,
-        ingestMirrorEvents: (input) =>
-          Effect.sync(() => {
-            batches.push(input);
-          }).pipe(Effect.as({ accepted: 1, deduplicated: 0, cursor: 1 })),
-      });
-      const unsafeBot = yield* configured(request({ botId: "../escape" }));
-      assert.equal(unsafeBot.status, 400);
-      assert.equal((unsafeBot.body as { readonly error: string }).error, "invalid_bot_id");
-      const unsafeChat = yield* configured(request({ chatId: "" }));
-      assert.equal(unsafeChat.status, 400);
-      assert.equal((unsafeChat.body as { readonly error: string }).error, "invalid_chat_id");
-      const unsafeSource = yield* configured(request({ sourceMachineId: "../escape" }));
-      assert.equal(unsafeSource.status, 400);
-      assert.equal(
-        (unsafeSource.body as { readonly error: string }).error,
-        "invalid_source_machine_id",
-      );
-      const missingPeer = yield* configured(request({}, null));
-      assert.equal(missingPeer.status, 409);
-      assert.equal(
-        (missingPeer.body as { readonly error: string }).error,
-        "coordinator_not_active",
-      );
-      const wrongPeer = yield* configured(
-        request({}, { ...matchingPeer, peerEnvironmentId: "machine-OTHER" }),
-      );
-      assert.equal(wrongPeer.status, 409);
-      assert.equal((wrongPeer.body as { readonly error: string }).error, "coordinator_not_active");
-      const crowded = yield* configured(
-        request({
-          events: Array.from({ length: Home.BOT_SWITCH_MAX_MIRROR_EVENTS + 1 }, (_, index) => ({
-            originEventId: `event-${index}`,
-            originSeq: index,
-            role: "user",
-            text: "x",
-            occurredAt: now,
-          })),
-        }),
-      );
-      assert.equal(crowded.status, 400);
-      assert.equal((crowded.body as { readonly error: string }).error, "too_many_events");
-      const unsafeHomeFile = yield* configured(
-        request({ homeFiles: [{ path: "../escape.md", content: "x" }] }),
-      );
-      assert.equal(unsafeHomeFile.status, 400);
-      assert.equal((unsafeHomeFile.body as { readonly error: string }).error, "invalid_path");
-      const ok = yield* configured(
-        request({ homeFiles: [{ path: "MEMORY.md", content: "# Memory\n" }] }),
-      );
-      assert.equal(ok.status, 200);
-      assert.deepStrictEqual(ok.body, { ok: true, accepted: 1, deduplicated: 0, cursor: 1 });
-      assert.lengthOf(batches, 1);
-      assert.equal(batches[0]?.botId, "bot-mirror");
-      assert.equal(batches[0]?.chatId, "chat-home-1");
-      assert.equal(batches[0]?.sourceMachineId, "machine-EX");
-      assert.deepStrictEqual(batches[0]?.homeFiles, [{ path: "MEMORY.md", content: "# Memory\n" }]);
-
-      interface MirrorScope {
-        readonly chatId: string;
-        readonly generation: number;
-        readonly environmentId: string;
-        readonly threadId: string;
-        readonly events: number;
-      }
-      const scopes: Array<MirrorScope> = [];
-      const mirror: Parameters<typeof BotSwitchPeerHttp.makeIngestMirrorEvents>[0]["mirror"] = {
-        attachmentDir: "/tmp/attachments",
-        ingestRemoteEvents: (input) =>
-          Effect.sync(() => {
-            scopes.push({
-              chatId: input.chatId,
-              generation: input.generation,
-              environmentId: input.environmentId,
-              threadId: input.threadId,
-              events: input.events.length,
-            });
-          }).pipe(
-            Effect.as({
-              chatId: input.chatId,
-              generation: input.generation,
-              environmentId: input.environmentId,
-              threadId: input.threadId,
-              inserted: 2,
-              duplicates: 1,
-              upgraded: 0,
-              storedAttachments: 0,
-              cursor: Option.some({
-                chatId: input.chatId,
-                generation: input.generation,
-                environmentId: input.environmentId,
-                threadId: input.threadId,
-                lastOriginSeq: 7,
-                lastOriginEventId: "event-7",
-                updatedAt: now,
-              }),
-            }),
-          ),
-        readChatHistory: () => Effect.succeed([]),
-        readAttachmentBlob: () => Effect.succeed(new Uint8Array()),
-        getCursor: () => Effect.succeedNone,
-      };
-      const real = Home.createBotSwitchPeerHttpHandler({
-        machineId: "machine-A",
-        snapshotTarget: { stateDir: "/tmp/unused" },
-        probeLocalCapabilities: probe,
-        ingestMirrorEvents: BotSwitchPeerHttp.makeIngestMirrorEvents({ mirror, database }),
-      });
-      yield* sql`
-        INSERT INTO bot_coordinator_state (
-          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-        ) VALUES ('bot-mirror', 'machine-EX', 5, 'active', NULL, ${now})
-      `;
-      const activeRequest = request({
-        epoch: 5,
-        homeFiles: [{ path: "MEMORY.md", content: "# Active memory\n" }],
-        events: [
-          {
-            originEventId: "event-1",
-            originSeq: 1,
-            role: "user",
-            text: "hi",
-            occurredAt: now,
-            generation: 5,
-            environmentId: "machine-EX",
-            threadId: "thread-EX",
-          },
-        ],
-      });
-      const ingested = yield* real(activeRequest);
-      assert.equal(ingested.status, 200);
-      assert.deepStrictEqual(ingested.body, { ok: true, accepted: 2, deduplicated: 1, cursor: 7 });
-      assert.deepStrictEqual(scopes, [
-        {
-          chatId: "chat-home-1",
-          generation: 5,
-          environmentId: "machine-EX",
-          threadId: "thread-EX",
-          events: 1,
-        },
-      ]);
-      const homes = yield* sql<{ readonly content: string }>`
-        SELECT content FROM bot_home_files WHERE bot_id = 'bot-mirror' AND path = 'MEMORY.md'
-      `;
-      assert.equal(homes[0]?.content, "# Active memory\n");
-
-      const staleEpoch = yield* real({
-        ...activeRequest,
-        body: JSON.stringify({ ...JSON.parse(activeRequest.body), epoch: 4, homeFiles: [] }),
-      });
-      assert.equal(staleEpoch.status, 409);
-      assert.equal((staleEpoch.body as { readonly error: string }).error, "epoch_stale");
-      assert.lengthOf(scopes, 1);
-
-      yield* sql`
-        UPDATE bot_coordinator_state
-        SET status = 'paused_switching'
-        WHERE bot_id = 'bot-mirror'
-      `;
-      const paused = yield* real({
-        ...activeRequest,
-        body: JSON.stringify({
-          ...JSON.parse(activeRequest.body),
-          homeFiles: [{ path: "SOUL.md", content: "# Must not write\n" }],
-        }),
-      });
-      assert.equal(paused.status, 409);
-      assert.equal((paused.body as { readonly error: string }).error, "coordinator_not_active");
-      assert.lengthOf(scopes, 1);
-      const unwritten = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM bot_home_files
-        WHERE bot_id = 'bot-mirror' AND path = 'SOUL.md'
-      `;
-      assert.equal(Number(unwritten[0]?.count), 0);
-
-      yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = 'bot-mirror'`;
-      const noRow = yield* real(activeRequest);
-      assert.equal(noRow.status, 409);
-      assert.equal((noRow.body as { readonly error: string }).error, "coordinator_not_active");
-      assert.lengthOf(scopes, 1);
-
-      yield* sql`
-        INSERT INTO bot_coordinator_state (
-          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-        ) VALUES ('bot-mirror', 'machine-EX', 5, 'active', NULL, ${now})
-      `;
-      const scopeMissing = yield* real(request());
-      assert.equal(scopeMissing.status, 400);
-      assert.equal((scopeMissing.body as { readonly error: string }).error, "peer_error");
-
-      yield* sql`DROP TABLE bot_coordinator_state`;
-      const unreadable = yield* real(activeRequest);
-      assert.equal(unreadable.status, 503);
-      assert.equal(
-        (unreadable.body as { readonly error: string }).error,
-        "coordinator_unavailable",
-      );
-      assert.lengthOf(scopes, 1);
-    }),
-  ),
 );
 
 it.effect("forwarded local turns refuse paused and archived bots", () =>
@@ -2536,28 +2269,6 @@ it.live(
         const stateDir = path.join(env.root, "route-state");
         let capturedAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
         let capturedDb: BotPersistence.BotDatabase["Service"] | undefined;
-        const ingestCalls: Array<unknown> = [];
-        const mirror = {
-          attachmentDir: path.join(env.root, "route-mirror"),
-          ingestRemoteEvents: (input: unknown) =>
-            Effect.sync(() => {
-              ingestCalls.push(input);
-              return {
-                chatId: "chat-home",
-                generation: 1,
-                environmentId: "machine-H",
-                threadId: "thread-H",
-                inserted: 1,
-                duplicates: 0,
-                upgraded: 0,
-                storedAttachments: 0,
-                cursor: Option.none(),
-              };
-            }),
-          readChatHistory: () => Effect.succeed([]),
-          readAttachmentBlob: () => Effect.succeed(new Uint8Array()),
-          getCursor: () => Effect.succeedNone,
-        } as unknown as BotChatHistoryMirror.BotChatHistoryMirrorShape;
         const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-http-" });
         const nodeLayers = Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer);
         const secretLayer = ServerSecretStore.layer.pipe(
@@ -2599,7 +2310,6 @@ it.live(
           Layer.provideMerge(configLayer),
           Layer.provideMerge(Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvironment)),
           Layer.provideMerge(ServerSettings.layerTest()),
-          Layer.provideMerge(Layer.succeed(BotChatHistoryMirror.BotChatHistoryMirror, mirror)),
           Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
           Layer.provideMerge(nodeLayers),
           Layer.tap((context) =>
@@ -2754,25 +2464,6 @@ it.live(
               },
             ],
             [
-              Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
-              {
-                botId: "bot-guard",
-                chatId: "chat-home",
-                sourceMachineId: "machine-H",
-                epoch: 2,
-                events: [
-                  {
-                    originEventId: "event-1",
-                    originSeq: 1,
-                    role: "user",
-                    text: "hi",
-                    occurredAt: "2026-01-01T00:00:00.000Z",
-                  },
-                ],
-                homeFiles: [{ path: "SOUL.md", content: "# Overwritten\n" }],
-              },
-            ],
-            [
               Home.BOT_SWITCH_REVOKE_PATH,
               {
                 machineId: "machine-A",
@@ -2876,7 +2567,6 @@ it.live(
           assert.equal(untouched.coordinator[0]?.status, "active");
           assert.equal(untouched.coordinator[0]?.active_epoch, 2);
           assert.equal(untouched.bots, 2);
-          assert.lengthOf(ingestCalls, 0);
           assert.isFalse(yield* fs.exists(path.join(stateDir, "snapshots")));
 
           const nowMs = yield* Clock.currentTimeMillis;
@@ -3037,31 +2727,6 @@ it.live(
           assert.equal(foreignState[0]?.active_machine_id, "machine-A");
           assert.equal(foreignState[0]?.status, "active");
           assert.equal(Number(foreignState[0]?.active_epoch), 3);
-
-          const mirrored = yield* post(
-            Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
-            {
-              botId: "bot-guard",
-              chatId: "chat-home",
-              sourceMachineId: "machine-H",
-              epoch: 2,
-              events: [
-                {
-                  originEventId: "event-2",
-                  originSeq: 2,
-                  role: "assistant",
-                  text: "reply",
-                  occurredAt: "2026-01-01T00:00:01.000Z",
-                  generation: 1,
-                  environmentId: "machine-H",
-                  threadId: "thread-H",
-                },
-              ],
-            },
-            operate.token,
-          );
-          assert.equal(mirrored.status, 200, JSON.stringify(mirrored.body));
-          assert.lengthOf(ingestCalls, 1);
         }).pipe(Effect.ensuring(Effect.promise(() => dispose())));
       }),
     ),

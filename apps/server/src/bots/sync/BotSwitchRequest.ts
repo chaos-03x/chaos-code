@@ -12,6 +12,7 @@ export const BotSwitchRequestPurpose = Schema.Literals([
   "transfer-snapshot",
   "execute-turn",
   "revoke",
+  "home-write",
 ]);
 export type BotSwitchRequestPurpose = typeof BotSwitchRequestPurpose.Type;
 
