@@ -754,6 +754,8 @@ const layerBotServerIntegrations = BotRuntimeLayer.layerServerIntegrations.pipe(
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerOrchestrationApplication),
   Layer.provideMerge(BotRuntimeLayer.layer),
+  // A server-driven bot turn forwarding to a moved bot resolves that machine's peer link.
+  Layer.provideMerge(PeerLinks.layer),
 );
 
 // Upstream PR watch transitions reach the Bot PR watch bridge through this optional seam.

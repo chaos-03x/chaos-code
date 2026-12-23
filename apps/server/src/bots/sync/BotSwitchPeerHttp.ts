@@ -9,12 +9,15 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotChatHistoryMirror from "../runtime/BotChatHistoryMirror.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
+import * as BotRepository from "../store/BotRepository.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerConfig from "../../config.ts";
@@ -816,6 +819,147 @@ export const checkLocalCoordinatorActive = (
     );
 
 /**
+ * Runs a turn H forwarded to this active coordinator: resolves the bot's Home chat, sends the
+ * prompt through the orchestrator, waits for its reply, and returns deterministic history events
+ * plus the current memory files so H can mirror both back.
+ */
+export const makeExecuteLocalTurn =
+  (options: {
+    readonly localMachineId: string;
+    readonly repository: BotRepository.BotRepository["Service"];
+    readonly conversation: BotConversationService.BotConversationService["Service"];
+    readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  }) =>
+  (
+    input: BotSwitchPeerExecuteLocalTurnInput,
+  ): Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const failure = (reason: string, code?: string) =>
+        new BotSwitchPeerError({
+          machineId: options.localMachineId,
+          operation: "executeLocalTurn",
+          reason,
+          ...(code === undefined ? {} : { code }),
+        });
+      const errorText = (cause: unknown): string =>
+        cause instanceof Error && cause.message.length > 0 ? cause.message : String(cause);
+      const chats = yield* options.repository
+        .listChats(input.botId)
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_lookup_failed")));
+      const chat =
+        (input.chatId === undefined
+          ? undefined
+          : chats.find((candidate) => candidate.chatId === input.chatId)) ??
+        chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
+        chats.find((candidate) => candidate.kind === "home");
+      if (chat === undefined) {
+        return yield* failure(
+          `Bot ${input.botId} has no Home chat to execute the turn in`,
+          "chat_missing",
+        );
+      }
+      const ready = yield* options.conversation
+        .ensureChatReady(input.botId, chat.chatId)
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_not_ready")));
+      if (ready.threadId === null) {
+        return yield* failure(
+          `Chat ${ready.chat.chatId} has no bound T3 thread yet`,
+          "chat_not_ready",
+        );
+      }
+      const threadId = ThreadId.make(String(ready.threadId));
+      const shell = yield* options.threadManagement
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "thread_lookup_failed")));
+      if (shell === null) {
+        return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
+      }
+      const userMessageId = `bot-switch-user-message:${input.commandId}`;
+      const sent = yield* options.threadManagement
+        .sendToThread({
+          projectId: shell.projectId,
+          commandId: CommandId.make(input.commandId),
+          threadId,
+          messageId: MessageId.make(userMessageId),
+          text: input.text,
+          attachments: [],
+          mode: "queue",
+          createdBy: "user",
+          creationSource: "server",
+        })
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_send_failed")));
+      const runId = String(sent.run.id);
+      const waited = yield* options.threadManagement
+        .waitForThread({
+          projectId: shell.projectId,
+          threadId,
+          runId: sent.run.id,
+          timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
+        })
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_wait_failed")));
+      if (waited.timedOut) {
+        return yield* failure(
+          `Turn ${runId} timed out on ${options.localMachineId}`,
+          "turn_timed_out",
+        );
+      }
+      const projection = yield* options.threadManagement
+        .getThreadProjection(threadId)
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "projection_failed")));
+      const reply = [...projection.messages]
+        .reverse()
+        .find(
+          (message) =>
+            message.role === "assistant" &&
+            message.runId !== null &&
+            String(message.runId) === runId,
+        );
+      const replyText = reply?.text.trim() ?? "";
+      const occurredAt = DateTime.formatIso(yield* DateTime.now);
+      const events: ReadonlyArray<Record<string, unknown>> = [
+        {
+          originEventId: `${input.commandId}:user`,
+          originSeq: 0,
+          role: "user",
+          commandId: input.commandId,
+          messageId: userMessageId,
+          text: input.text,
+          status: "complete",
+          occurredAt,
+        },
+        {
+          originEventId: `${input.commandId}:assistant`,
+          originSeq: 1,
+          role: "assistant",
+          commandId: input.commandId,
+          messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
+          text: replyText,
+          status: "complete",
+          occurredAt,
+        },
+      ];
+      const memoryFiles: Array<{
+        readonly path: string;
+        readonly content: string;
+        readonly revision: number;
+      }> = [];
+      for (const path of ["MEMORY.md", "SOUL.md"] as const) {
+        const file = yield* options.repository
+          .readHomeFile(input.botId, path)
+          .pipe(Effect.orElseSucceed(() => null));
+        memoryFiles.push({ path, content: file?.content ?? "", revision: file?.revision ?? 0 });
+      }
+      return {
+        chatId: ready.chat.chatId,
+        threadId: String(threadId),
+        runId,
+        replyText,
+        events,
+        memoryFiles,
+      };
+    });
+
+/**
  * Runs the local turn executor behind the coordinator check, so a revoked or replaced process can
  * never execute a turn even when a session was already prepared for it.
  */
@@ -1020,6 +1164,11 @@ export const layer = Layer.unwrap(
     const localMachineId = String(machineId);
     const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
     const mirror = yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror);
+    const conversation = yield* Effect.serviceOption(BotConversationService.BotConversationService);
+    const repository = yield* Effect.serviceOption(BotRepository.BotRepository);
+    const threadManagement = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
     const usableDatabase =
       Option.isSome(database) && database.value.enabled ? database.value : undefined;
     const revokeLocalCoordinator =
@@ -1029,7 +1178,22 @@ export const layer = Layer.unwrap(
     const executeLocalTurn =
       usableDatabase === undefined
         ? undefined
-        : makeExecuteLocalTurnGate({ database: usableDatabase, localMachineId });
+        : makeExecuteLocalTurnGate({
+            database: usableDatabase,
+            localMachineId,
+            ...(Option.isSome(conversation) &&
+            Option.isSome(repository) &&
+            Option.isSome(threadManagement)
+              ? {
+                  execute: makeExecuteLocalTurn({
+                    localMachineId,
+                    repository: repository.value,
+                    conversation: conversation.value,
+                    threadManagement: threadManagement.value,
+                  }),
+                }
+              : {}),
+          });
     const ingestMirrorEvents = Option.isNone(mirror)
       ? undefined
       : makeIngestMirrorEvents({
