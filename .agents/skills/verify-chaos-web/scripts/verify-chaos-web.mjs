@@ -104,16 +104,35 @@ function log(message) {
   process.stderr.write(`[verify] ${message}\n`);
 }
 
+const MODES = [
+  "smoke",
+  "bot-create",
+  "bot-create-template",
+  "bot-memory",
+  "bot-handoff-control",
+  "bot-automations-groups-connectors",
+  "restart",
+];
+
 function usage() {
   process.stdout.write(
     [
-      "Usage: node .agents/skills/verify-chaos-web/scripts/verify-chaos-web.mjs --mode <smoke|bot-create|restart>",
-      "         [--keep-artifacts] [--artifacts-dir <dir>] [--home-dir <dir>] [--timeout <seconds>]",
+      "Usage: node .agents/skills/verify-chaos-web/scripts/verify-chaos-web.mjs --mode <mode>",
+      "         [--real-model] [--keep-artifacts] [--artifacts-dir <dir>] [--home-dir <dir>] [--timeout <seconds>]",
       "",
-      "  smoke        app boots cleanly, Bot sidebar and top bar render, zero console/page errors.",
-      "  bot-create   blank Bot created through the UI dialog, native thread bound, one real turn.",
-      "  restart      bot-create, then a full stack restart on the same home: history persists and",
-      "               a follow-up turn still answers.",
+      "Modes:",
+      "  smoke                             app boots cleanly, Bot sidebar and top bar render, zero console/page errors.",
+      "  bot-create                        blank Bot created through the UI dialog, native thread bound, one real turn.",
+      "  bot-create-template               template Bot seeded with Home files and a paused schedule, native thread bound.",
+      "  bot-memory                        Home memory write, read-back, stale-write conflict and revision undo.",
+      "  bot-handoff-control               native thread handed to a Bot, user takeover and hand-back transitions.",
+      "  bot-automations-groups-connectors automation create/pause/resume/run, group room and connector surfaces.",
+      "  restart                           bot-create, then a full stack restart on the same home: history persists and",
+      "                                    a follow-up turn still answers.",
+      "",
+      "  --real-model routes every model turn through the local magpie gateway ([::]:3425,",
+      "               model magpie/auto/deepseek-v4.1-flash) instead of Replay (dev). It fails closed",
+      "               (exit 1) when the gateway is unreachable; it never silently falls back to replay.",
       "",
       "Screenshots and report.json default to <tmpdir>/chaos-verify-web-artifacts/<runId>, which",
       "survives teardown; --artifacts-dir puts them somewhere durable. --keep-artifacts also keeps",
@@ -133,6 +152,7 @@ function parseArgs(argv) {
   const options = {
     mode: null,
     keepArtifacts: false,
+    realModel: false,
     artifactsDir: null,
     homeDir: null,
     timeoutSeconds: 240,
@@ -144,7 +164,8 @@ function parseArgs(argv) {
     else if (arg === "--home-dir") options.homeDir = argv[++index] ?? null;
     else if (arg === "--timeout") options.timeoutSeconds = Number(argv[++index] ?? "240");
     else if (arg === "--keep-artifacts") options.keepArtifacts = true;
-    else if (options.mode === null && ["smoke", "bot-create", "restart"].includes(arg)) {
+    else if (arg === "--real-model") options.realModel = true;
+    else if (options.mode === null && MODES.includes(arg)) {
       options.mode = arg;
     } else if (arg === "--help" || arg === "-h") {
       usage();
@@ -153,10 +174,8 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  if (!["smoke", "bot-create", "restart"].includes(options.mode ?? "")) {
-    throw new Error(
-      `--mode must be one of smoke, bot-create, restart (got ${String(options.mode)})`,
-    );
+  if (!MODES.includes(options.mode ?? "")) {
+    throw new Error(`--mode must be one of ${MODES.join(", ")} (got ${String(options.mode)})`);
   }
   return options;
 }
@@ -537,7 +556,12 @@ function readBotSnapshot(home, botName) {
         db,
         "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
       ).map((row) => row.name);
-      const bot = queryOne(db, "SELECT bot_id, name, status FROM bots WHERE name = ?", botName);
+      const bot = queryOne(
+        db,
+        `SELECT bot_id, name, status, template_id, default_time_zone, kickoff_source, kickoff_status, mascot
+           FROM bots WHERE name = ?`,
+        botName,
+      );
       if (bot !== null) {
         snapshot.bot = bot;
         snapshot.binding = queryOne(
@@ -551,7 +575,8 @@ function readBotSnapshot(home, botName) {
         );
         snapshot.session = queryOne(
           db,
-          `SELECT binding_id, environment_id, thread_id, provider_instance_id, status
+          `SELECT binding_id, environment_id, thread_id, provider_instance_id,
+                  provider_session_id, role_kind, control_version, status
              FROM bot_session_bindings
             WHERE bot_id = ?
             ORDER BY created_at DESC LIMIT 1`,
@@ -579,6 +604,117 @@ async function waitForBinding(home, botName, timeoutMs) {
     await sleep(500);
   }
   return snapshot;
+}
+
+/** Opens the throwaway bots.sqlite read-only for one query batch, always closing the handle. */
+async function withBotsDb(home, use) {
+  const { db, dbPath } = await openBotsDb(home);
+  if (db === null) return { dbPath, exists: false, value: null };
+  try {
+    return { dbPath, exists: true, value: use(db) };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // A closed handle must not fail the report.
+    }
+  }
+}
+
+async function queryBots(home, use) {
+  const result = await withBotsDb(home, use);
+  return result.value;
+}
+
+async function waitForValue(read, predicate, timeoutMs, intervalMs = 500) {
+  const deadline = Date.now() + timeoutMs;
+  let value = await read();
+  while (!predicate(value)) {
+    if (Date.now() >= deadline) return { value, timedOut: true };
+    await sleep(intervalMs);
+    value = await read();
+  }
+  return { value, timedOut: false };
+}
+
+function sha256Hex(text) {
+  return NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+const MAGPIE_MODEL_SLUG = "auto/deepseek-v4.1-flash";
+const MAGPIE_INSTANCE_ID = "magpie";
+const MAGPIE_GATEWAY_CANDIDATES = ["http://[::1]:3425", "http://127.0.0.1:3425"];
+
+/** Probes the local magpie gateway; --real-model fails closed when none answers /v1/models. */
+async function probeMagpieGateway() {
+  const failures = [];
+  const configured = process.env.MAGPIE_GATEWAY_URL?.trim();
+  const candidates =
+    configured === undefined || configured === "" ? MAGPIE_GATEWAY_CANDIDATES : [configured];
+  for (const baseUrl of candidates) {
+    try {
+      const response = await fetch(`${baseUrl}/v1/models`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      const body = await response.text();
+      if (!response.ok) {
+        failures.push(`${baseUrl}: HTTP ${response.status}`);
+        continue;
+      }
+      const parsed = JSON.parse(body);
+      const ids = Array.isArray(parsed?.data)
+        ? parsed.data.map((entry) => String(entry?.id ?? ""))
+        : [];
+      return {
+        reachable: true,
+        url: baseUrl,
+        models: ids,
+        modelListed: ids.includes(MAGPIE_MODEL_SLUG),
+        failures,
+      };
+    } catch (cause) {
+      failures.push(`${baseUrl}: ${String(cause instanceof Error ? cause.message : cause)}`);
+    }
+  }
+  return { reachable: false, url: null, models: [], modelListed: false, failures };
+}
+
+function resolveCodexBinary() {
+  if (typeof process.env.CODEX_BINARY === "string" && process.env.CODEX_BINARY.trim() !== "") {
+    return process.env.CODEX_BINARY.trim();
+  }
+  try {
+    const found = NodeChildProcess.execFileSync("which", ["codex"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (found !== "") return found;
+  } catch {
+    // Fall through to the name lookup by the server process.
+  }
+  return "codex";
+}
+
+function writeMagpieCodexHome(codexHome, gatewayUrl) {
+  NodeFS.mkdirSync(codexHome, { recursive: true });
+  const gatewayOrigin = gatewayUrl.replace(/\/$/u, "");
+  NodeFS.writeFileSync(
+    NodePath.join(codexHome, "config.toml"),
+    [
+      `model = ${JSON.stringify(MAGPIE_MODEL_SLUG)}`,
+      'model_provider = "magpie"',
+      'model_reasoning_effort = "low"',
+      'approval_policy = "never"',
+      'sandbox_mode = "read-only"',
+      "",
+      "[model_providers.magpie]",
+      'name = "Magpie"',
+      `base_url = ${JSON.stringify(`${gatewayOrigin}/v1`)}`,
+      'wire_api = "responses"',
+      "requires_openai_auth = false",
+      "",
+    ].join("\n"),
+  );
 }
 
 /**
@@ -801,6 +937,65 @@ function check(checks, name, ok, detail) {
   return ok;
 }
 
+/** Records the layout invariant at every key screen: the app never scrolls sideways at 1440px. */
+async function assertNoHorizontalOverflow(page, checks, label) {
+  const metrics = await page
+    .evaluate(() => ({
+      viewport: window.innerWidth,
+      document: document.documentElement.scrollWidth,
+      body: document.body ? document.body.scrollWidth : 0,
+    }))
+    .catch(() => null);
+  const ok =
+    metrics !== null &&
+    metrics.viewport > 0 &&
+    metrics.document <= metrics.viewport + 1 &&
+    metrics.body <= metrics.viewport + 1;
+  check(
+    checks,
+    `${label}: no horizontal overflow`,
+    ok,
+    metrics === null
+      ? "could not measure layout"
+      : `viewport=${metrics.viewport} document=${metrics.document} body=${metrics.body}`,
+  );
+  return ok;
+}
+
+async function assertNoDeveloperJargon(page, checks, label) {
+  const text = await page.locator("body").innerText();
+  const jargon = ["From bots.now.get", "Operation → action", "waiting_chat"];
+  const found = jargon.filter((term) => text.includes(term));
+  check(
+    checks,
+    `${label}: primary UI contains zero developer jargon`,
+    found.length === 0,
+    found.length === 0 ? `checked ${jargon.length} terms` : found.join(", "),
+  );
+}
+
+/** Screenshot plus the layout invariant, so each multi-state capture also proves no overflow. */
+async function captureState(page, artifactsDir, label, shots, checks) {
+  const target = await screenshot(page, artifactsDir, label, shots);
+  await assertNoHorizontalOverflow(page, checks, label);
+  return target;
+}
+
+async function confirmAlertDialog(page, checks, label) {
+  const dialog = page.getByRole("alertdialog");
+  const visible = await dialog
+    .waitFor({ state: "visible", timeout: 10_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!visible) {
+    check(checks, `${label}: confirmation dialog appeared`, false, "alertdialog did not appear");
+    return false;
+  }
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  check(checks, `${label}: confirmation dialog appeared`, true, undefined);
+  return true;
+}
+
 function collapseWhitespace(text) {
   return String(text ?? "")
     .replace(/\s+/gu, " ")
@@ -867,15 +1062,29 @@ async function waitForAnchorStable(page, anchor, timeoutMs) {
 }
 
 async function signIn(context, origin, token) {
-  const response = await context.request.post(`${origin}/api/auth/browser-session`, {
-    data: { credential: token },
-  });
-  if (!response.ok()) {
-    throw new Error(
-      `Sign-in failed: HTTP ${response.status()} ${await response.text().catch(() => "")}`.trim(),
-    );
+  let lastFailure = "";
+  for (let attempt = 1; attempt <= 10; attempt += 1) {
+    try {
+      const response = await context.request.post(`${origin}/api/auth/browser-session`, {
+        data: { credential: token },
+      });
+      if (response.ok()) return await response.json();
+      if ([502, 503, 504].includes(response.status())) {
+        // The dev server can restart under the stack right as the run signs in; wait it out.
+        lastFailure = `HTTP ${response.status()} ${await response.text().catch(() => "")}`.trim();
+        await sleep(750);
+        continue;
+      }
+      throw new Error(
+        `Sign-in failed: HTTP ${response.status()} ${await response.text().catch(() => "")}`.trim(),
+      );
+    } catch (cause) {
+      if (cause instanceof Error && cause.message.startsWith("Sign-in failed:")) throw cause;
+      lastFailure = String(cause instanceof Error ? cause.message : cause);
+      await sleep(750);
+    }
   }
-  return response.json();
+  throw new Error(`Sign-in failed after retries: ${lastFailure}`);
 }
 
 async function waitForEnvironment(origin, timeoutMs) {
@@ -974,6 +1183,7 @@ async function runSmoke({ page, origin, artifactsDir, checks, shots, home, state
     (await page.getByRole("tab", { name: "Projects" }).getAttribute("aria-selected")) === "true",
     undefined,
   );
+  await captureState(page, artifactsDir, "smoke-00-sidebar-projects", shots, checks);
   await page.getByRole("tab", { name: "Workers" }).click();
   check(
     checks,
@@ -993,7 +1203,7 @@ async function runSmoke({ page, origin, artifactsDir, checks, shots, home, state
     await page.getByTestId("bots-create-button").isVisible(),
     undefined,
   );
-  await screenshot(page, artifactsDir, "smoke-01-sidebar-workers", shots);
+  await captureState(page, artifactsDir, "smoke-01-sidebar-workers", shots, checks);
 
   const snapshot = await readBotSnapshot(home, "__smoke__");
   check(checks, "bots.sqlite exists", snapshot.exists, snapshot.dbPath);
@@ -1007,7 +1217,7 @@ async function runSmoke({ page, origin, artifactsDir, checks, shots, home, state
   return { botSnapshot: snapshot };
 }
 
-async function createBlankBot({
+async function createBotFromDialog({
   page,
   origin,
   artifactsDir,
@@ -1017,17 +1227,59 @@ async function createBlankBot({
   botName,
   timeZone,
   state,
+  prefix = "",
+  templateId = null,
+  purpose = null,
+  showApp = true,
+  dialogScreenshot = "bot-01-create-dialog",
+  chipScreenshot = "bot-02-chip-created",
 }) {
-  await openApp(page, origin, state);
+  if (showApp) await openApp(page, origin, state);
   await page.getByTestId("bots-create-button").click();
   const dialog = page.getByTestId("bot-create-dialog");
   await dialog.waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .locator('[data-testid="bot-create-template-blank"]')
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .catch(() => {});
+
+  let templatePrefill = null;
+  if (templateId !== null) {
+    const templateButton = page.locator(`[data-testid="bot-create-template-${templateId}"]`);
+    if (!(await templateButton.isVisible().catch(() => false))) {
+      await page.getByTestId("bot-create-template-more").click();
+    }
+    await templateButton.waitFor({ state: "visible", timeout: 15_000 });
+    await templateButton.click();
+    check(
+      checks,
+      `${prefix}create dialog: template ${templateId} is selected`,
+      (await templateButton.getAttribute("aria-checked")) === "true",
+      templateId,
+    );
+    templatePrefill = await page.locator("#bot-create-name").inputValue();
+    check(
+      checks,
+      `${prefix}create dialog: template prefilled the Bot name`,
+      templatePrefill.trim().length > 0,
+      JSON.stringify(templatePrefill),
+    );
+  }
+
   await fillInputWithReadback({
     locator: page.locator("#bot-create-name"),
     value: botName,
-    label: "create dialog: Bot name",
+    label: `${prefix}create dialog: Bot name`,
     checks,
   });
+  if (purpose !== null) {
+    await fillInputWithReadback({
+      locator: page.locator("#bot-create-purpose"),
+      value: purpose,
+      label: `${prefix}create dialog: purpose`,
+      checks,
+    });
+  }
   if (timeZone !== null) {
     const timezoneInput = page.locator("#bot-create-timezone");
     if (!(await timezoneInput.isVisible().catch(() => false))) {
@@ -1037,11 +1289,12 @@ async function createBlankBot({
     await fillInputWithReadback({
       locator: timezoneInput,
       value: timeZone,
-      label: "create dialog: time zone",
+      label: `${prefix}create dialog: time zone`,
       checks,
     });
   }
-  await screenshot(page, artifactsDir, "bot-01-create-dialog", shots);
+  await captureState(page, artifactsDir, dialogScreenshot, shots, checks);
+
   // The dialog re-renders while the template list streams in, which keeps the submit button from
   // ever looking "stable" to Playwright. Enter in the name field is the same form submission.
   let submittedWith = "button";
@@ -1056,39 +1309,75 @@ async function createBlankBot({
   const errors = await page.getByTestId("bot-create-error").allTextContents();
   check(
     checks,
-    "create dialog accepted the Bot",
+    `${prefix}create dialog accepted the Bot`,
     errors.length === 0,
     errors.join(" | ") || `submitted via ${submittedWith}`,
   );
-  await page
-    .locator('[data-testid^="bot-chip-"]')
-    .first()
-    .waitFor({ state: "visible", timeout: 120_000 });
-  await screenshot(page, artifactsDir, "bot-02-chip-created", shots);
+  const chip = page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
+  await chip.waitFor({ state: "visible", timeout: 120_000 });
+  await captureState(page, artifactsDir, chipScreenshot, shots, checks);
 
   const snapshot = await waitForBinding(home, botName, 120_000);
   const binding = snapshot?.binding ?? null;
   check(
     checks,
-    "bot row exists in bots.sqlite",
+    `${prefix}bot row exists in bots.sqlite`,
     snapshot?.bot !== null,
     JSON.stringify(snapshot?.bot),
   );
   check(
     checks,
-    "home chat binding is current and ready",
+    `${prefix}home chat binding is current and ready`,
     binding?.is_current === 1 && binding?.status === "ready" && Boolean(binding?.thread_id),
     JSON.stringify(binding),
   );
   if (!binding?.thread_id || !binding?.environment_id) {
     throw new Error("No native thread was bound to the new Bot's home chat; see binding above.");
   }
-  return { snapshot, binding };
+  return {
+    snapshot,
+    binding,
+    chip,
+    templatePrefill,
+  };
+}
+
+async function createBlankBot({
+  page,
+  origin,
+  artifactsDir,
+  checks,
+  shots,
+  home,
+  botName,
+  timeZone,
+  state,
+}) {
+  return createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix: "",
+    templateId: null,
+    purpose: null,
+    showApp: true,
+    dialogScreenshot: "bot-01-create-dialog",
+    chipScreenshot: "bot-02-chip-created",
+  });
 }
 
 /** Bot chip -> bound native thread directly; workspace "Open thread" and retry stay as fallbacks. */
-async function openHomeThreadFromBotWorkspace(page, binding) {
-  const chip = page.locator('[data-testid^="bot-chip-"]').first();
+async function openHomeThreadFromBotWorkspace(page, binding, botName = null) {
+  const chip =
+    botName === null
+      ? page.locator('[data-testid^="bot-chip-"]').first()
+      : page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
   await chip.waitFor({ state: "visible", timeout: 120_000 });
   if ((await chip.getAttribute("aria-pressed")) !== "true") await chip.click();
   const composer = page.getByTestId("composer-editor");
@@ -1119,6 +1408,123 @@ async function openHomeThreadFromBotWorkspace(page, binding) {
       binding === null ||
       (pathname.includes(binding.environment_id) && pathname.includes(binding.thread_id)),
   };
+}
+
+/**
+ * The fork's chat-first invariant: a Bot chip opens its real native thread, the native composer is
+ * the primary chat surface, and the Bot's Home panel sits beside that thread (no bot-only composer).
+ */
+async function openBotThreadAndAssertChatFirst({
+  page,
+  artifactsDir,
+  checks,
+  shots,
+  botName,
+  binding,
+  label,
+}) {
+  const opened = await openHomeThreadFromBotWorkspace(page, binding, botName);
+  check(
+    checks,
+    `${label}: chip opens the bound native thread directly`,
+    opened.onBoundThread,
+    opened.threadUrl,
+  );
+  const homePanel = page.getByTestId("bot-home-panel");
+  await homePanel.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+  check(
+    checks,
+    `${label}: native thread composer is the primary chat surface`,
+    await page.getByTestId("composer-editor").isVisible(),
+    opened.threadUrl,
+  );
+  check(
+    checks,
+    `${label}: Bot home panel renders beside the native thread`,
+    await homePanel.isVisible(),
+    undefined,
+  );
+  await assertNoDeveloperJargon(page, checks, label);
+  if (artifactsDir !== null && shots !== null) {
+    await captureState(page, artifactsDir, `${label}-01-thread-home`, shots, checks);
+  }
+  return opened;
+}
+
+/** Enters the Bot workspace (via the Home panel's settings button) and selects a settings tab. */
+async function openBotWorkspaceSection({ page, botName, binding, section, checks, label }) {
+  const workspace = page.getByTestId("bot-workspace");
+  if (!(await workspace.isVisible().catch(() => false))) {
+    const onBotThread =
+      (await page
+        .getByTestId("composer-editor")
+        .isVisible()
+        .catch(() => false)) &&
+      (await page
+        .getByTestId("bot-home-panel")
+        .isVisible()
+        .catch(() => false));
+    if (!onBotThread) {
+      const opened = await openHomeThreadFromBotWorkspace(page, binding, botName);
+      check(
+        checks,
+        `${label}: chip opens the bound native thread directly`,
+        opened.onBoundThread,
+        opened.threadUrl,
+      );
+    }
+    await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+    await page.getByTestId("bot-home-settings").click();
+    await workspace.waitFor({ state: "visible", timeout: 30_000 });
+  }
+  if (section !== null && section !== undefined) {
+    const tab = page
+      .getByRole("tablist", { name: "Bot settings sections" })
+      .getByRole("tab", { name: section, exact: true });
+    await tab.click();
+  }
+}
+
+/**
+ * Sends one message in a native thread and waits until the composer cleared and a settled
+ * assistant reply persisted, without requiring the Bot session-binding check.
+ */
+async function sendBasicNativeTurn({ page, home, threadId, message, checks, label }) {
+  const composer = page.getByTestId("composer-editor");
+  await composer.waitFor({ state: "visible", timeout: 90_000 });
+  const before = await readPersistedThread(home, threadId);
+  const baselineSettled = before.assistantMessages.filter(
+    (entry) => entry.streaming === 0 && String(entry.text ?? "").trim() !== "",
+  ).length;
+  await composer.click();
+  await page.keyboard.type(message, { delay: 5 });
+  await page.keyboard.press("Enter");
+  const bubble = page.locator("[data-user-message-bubble]").filter({ hasText: message });
+  await bubble.first().waitFor({ state: "visible", timeout: 60_000 });
+  const draftLeft = collapseWhitespace(await composer.innerText());
+  check(
+    checks,
+    `${label}: native thread accepted the prompt`,
+    !draftLeft.includes(collapseWhitespace(message)),
+    draftLeft.slice(0, 160) || "(composer cleared)",
+  );
+  const persisted = await waitForPersistedReply(home, threadId, {
+    baselineSettled,
+    timeoutMs: 180_000,
+  });
+  check(
+    checks,
+    `${label}: statev2.sqlite persisted a settled assistant reply`,
+    !persisted.timedOut && persisted.settledCount > baselineSettled,
+    `${persisted.settledCount} settled assistant messages (was ${baselineSettled})`,
+  );
+  check(
+    checks,
+    `${label}: exactly one user bubble for this turn`,
+    (await bubble.count()) === 1,
+    `${await bubble.count()} bubble(s)`,
+  );
+  return { persisted, baselineSettled };
 }
 
 /**
@@ -1249,6 +1655,1387 @@ async function sendThreadTurn({
   };
 }
 
+async function runTemplateFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  timeZone,
+}) {
+  const prefix = "template: ";
+  const created = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix,
+    templateId: "dependency-updates",
+    purpose: null,
+    showApp: true,
+    dialogScreenshot: "template-01-create-dialog",
+    chipScreenshot: "template-02-chip-created",
+  });
+  const bot = created.snapshot.bot;
+  check(
+    checks,
+    `${prefix}bots.template_id records the built-in template`,
+    bot?.template_id === "dependency-updates",
+    JSON.stringify({ template_id: bot?.template_id }),
+  );
+  check(
+    checks,
+    `${prefix}default_time_zone records the device zone`,
+    bot?.default_time_zone === timeZone,
+    `${String(bot?.default_time_zone)} (wanted ${timeZone})`,
+  );
+  check(
+    checks,
+    `${prefix}kickoff_source is template`,
+    bot?.kickoff_source === "template",
+    String(bot?.kickoff_source),
+  );
+
+  const details = await queryBots(home, (db) => ({
+    files: queryAll(
+      db,
+      `SELECT path, content, revision, sha256, bytes, source
+         FROM bot_home_files WHERE bot_id = ? ORDER BY path`,
+      bot.bot_id,
+    ),
+    snapshots: queryAll(
+      db,
+      `SELECT path, revision, sha256, bytes
+         FROM bot_home_snapshot_files WHERE bot_id = ? ORDER BY path`,
+      bot.bot_id,
+    ),
+    snapshotState: queryOne(
+      db,
+      "SELECT version, updated_at FROM bot_home_snapshot_state WHERE bot_id = ?",
+      bot.bot_id,
+    ),
+    automations: queryAll(
+      db,
+      `SELECT automation_id, name, schedule, time_zone, enabled, status, config_json
+         FROM automations WHERE bot_id = ? ORDER BY created_at ASC`,
+      bot.bot_id,
+    ),
+  }));
+  const paths = details.files.map((file) => file.path);
+  const setupFile = details.files.find((file) => file.path === "template/setup.json");
+  const skillFile = details.files.find(
+    (file) => file.path === "skills/dependency-upgrade/SKILL.md",
+  );
+  check(
+    checks,
+    `${prefix}template/setup.json is seeded into bot_home_files`,
+    setupFile !== undefined && setupFile.content.length > 0,
+    paths.join(", ") || "(no files)",
+  );
+  check(
+    checks,
+    `${prefix}template skill file is present`,
+    skillFile !== undefined && skillFile.content.length > 0,
+    skillFile?.path ?? "(missing)",
+  );
+  const snapshotByPath = new Map(details.snapshots.map((row) => [row.path, row]));
+  const snapshotDigestOk =
+    details.snapshots.length > 0 &&
+    details.files.every((file) => {
+      const snapshot = snapshotByPath.get(file.path);
+      return (
+        snapshot !== undefined &&
+        snapshot.sha256 === sha256Hex(file.content) &&
+        Number(snapshot.bytes) === Buffer.byteLength(file.content, "utf8")
+      );
+    });
+  const fileColumnsOk = details.files.every(
+    (file) =>
+      (file.sha256 === null || file.sha256 === sha256Hex(file.content)) &&
+      (file.bytes === null || Number(file.bytes) === Buffer.byteLength(file.content, "utf8")),
+  );
+  check(
+    checks,
+    `${prefix}every seeded Home file matches its snapshot digest and byte length`,
+    snapshotDigestOk && fileColumnsOk,
+    `${details.files.length} files`,
+  );
+  check(
+    checks,
+    `${prefix}Home snapshot manifest matches every seeded file digest`,
+    snapshotDigestOk && details.snapshotState !== null,
+    `snapshot version ${String(details.snapshotState?.version)} for ${details.snapshots.length} files`,
+  );
+
+  const automation = details.automations[0] ?? null;
+  check(
+    checks,
+    `${prefix}template schedule is seeded paused with the Bot time zone`,
+    automation !== null &&
+      automation.name === "New advisories and major versions" &&
+      automation.schedule === "0 9 * * 1" &&
+      automation.time_zone === timeZone &&
+      Number(automation.enabled) === 0 &&
+      automation.status === "paused",
+    JSON.stringify(automation),
+  );
+
+  const opened = await openBotThreadAndAssertChatFirst({
+    page,
+    artifactsDir: null,
+    shots: null,
+    checks,
+    botName,
+    binding: created.binding,
+    label: "template",
+  });
+  await captureState(page, artifactsDir, "template-03-thread-home", shots, checks);
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: created.binding,
+    section: "Automations",
+    checks,
+    artifactsDir,
+    shots,
+    label: "template",
+  });
+  await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const panelText = await page.getByTestId("bot-automations-panel").innerText();
+  check(
+    checks,
+    `${prefix}seeded automation is visible in the workspace with its paused status`,
+    automation !== null && panelText.includes(automation.name) && panelText.includes("Paused"),
+    panelText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  check(
+    checks,
+    `${prefix}seeded automation is paused and enabled flag is off`,
+    automation !== null && Number(automation.enabled) === 0 && automation.status === "paused",
+    JSON.stringify({ enabled: automation?.enabled, status: automation?.status }),
+  );
+  await captureState(page, artifactsDir, "template-04-paused-automation", shots, checks);
+
+  return { created, opened, details, automation };
+}
+
+async function readMemoryDb(home, botId) {
+  return queryBots(home, (db) => ({
+    file: queryOne(
+      db,
+      `SELECT path, content, revision, sha256, bytes, source
+         FROM bot_home_files WHERE bot_id = ? AND path = 'MEMORY.md'`,
+      botId,
+    ),
+    revisions: queryAll(
+      db,
+      `SELECT revision, path, digest, kind, reverted_from_revision, source
+         FROM bot_memory_revisions
+        WHERE bot_id = ? AND path = 'MEMORY.md'
+        ORDER BY revision ASC`,
+      botId,
+    ),
+    snapshotFile: queryOne(
+      db,
+      `SELECT path, revision, sha256, bytes
+         FROM bot_home_snapshot_files WHERE bot_id = ? AND path = 'MEMORY.md'`,
+      botId,
+    ),
+    snapshotState: queryOne(
+      db,
+      "SELECT version, updated_at FROM bot_home_snapshot_state WHERE bot_id = ?",
+      botId,
+    ),
+  }));
+}
+
+async function runMemoryFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "memory: ";
+  const created = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix,
+    templateId: null,
+    purpose: null,
+    showApp: true,
+    dialogScreenshot: "memory-01-create-dialog",
+    chipScreenshot: "memory-02-chip-created",
+  });
+  const bot = created.snapshot.bot;
+  const botId = bot.bot_id;
+  const opened = await openBotThreadAndAssertChatFirst({
+    page,
+    artifactsDir: null,
+    shots: null,
+    checks,
+    botName,
+    binding: created.binding,
+    label: "memory",
+  });
+  await captureState(page, artifactsDir, "memory-03-thread-home", shots, checks);
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: created.binding,
+    section: "SOUL & Memory",
+    checks,
+    artifactsDir,
+    shots,
+    label: "memory",
+  });
+  const panel = page.getByTestId("bot-memory-panel");
+  await panel.waitFor({ state: "visible", timeout: 30_000 });
+  const textarea = page.locator('textarea[aria-label="MEMORY.md"]');
+  await textarea.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForFunction(
+    () => {
+      const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+      return area !== null && !area.disabled;
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  check(
+    checks,
+    `${prefix}empty MEMORY.md starts at revision 0 with no saved revisions`,
+    (await textarea.inputValue()) === "" &&
+      (await panel.innerText()).includes("No revisions for MEMORY.md yet."),
+    (await panel.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "memory-04-initial-empty", shots, checks);
+
+  const marker = `验收记忆 ${runSuffix}`;
+  const content1 = `# Memory\n\n- ${marker}\n- First saved line.\n`;
+  await fillInputWithReadback({
+    locator: textarea,
+    value: content1,
+    label: `${prefix}MEMORY.md draft`,
+    checks,
+  });
+  const saveButton = panel.getByRole("button", { name: "Save changes", exact: true });
+  await saveButton.click();
+  const savedOne = await waitForValue(
+    () => readMemoryDb(home, botId),
+    (db) =>
+      db.file?.content === content1 &&
+      db.revisions.length === 1 &&
+      db.snapshotFile?.sha256 === sha256Hex(content1) &&
+      Number(db.snapshotFile?.bytes) === Buffer.byteLength(content1, "utf8"),
+    30_000,
+  );
+  const rev1 = savedOne.value.revisions[0]?.revision ?? null;
+  check(
+    checks,
+    `${prefix}first write persisted with read-back content, revision and snapshot digest`,
+    !savedOne.timedOut &&
+      savedOne.value.file?.content === content1 &&
+      rev1 !== null &&
+      Number(savedOne.value.file?.revision) === Number(rev1) &&
+      savedOne.value.revisions[0]?.kind === "write" &&
+      typeof savedOne.value.revisions[0]?.digest === "string" &&
+      savedOne.value.revisions[0].digest.length > 0,
+    JSON.stringify({
+      revision: savedOne.value.file?.revision,
+      snapshotSha256: savedOne.value.snapshotFile?.sha256,
+      snapshotBytes: savedOne.value.snapshotFile?.bytes,
+      revisions: savedOne.value.revisions.length,
+    }),
+  );
+  check(
+    checks,
+    `${prefix}first write created a snapshot matching the saved content`,
+    savedOne.value.snapshotFile?.sha256 === sha256Hex(content1) &&
+      Number(savedOne.value.snapshotFile?.bytes) === Buffer.byteLength(content1, "utf8"),
+    JSON.stringify(savedOne.value.snapshotFile),
+  );
+  await panel
+    .getByText(`Revision ${String(rev1)}`)
+    .first()
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .catch(() => {});
+  check(
+    checks,
+    `${prefix}panel shows the saved revision and no conflict`,
+    (await panel.innerText()).includes(`Revision ${String(rev1)}`) &&
+      (await page.getByTestId("bot-memory-conflict").count()) === 0,
+    `revision ${String(rev1)}`,
+  );
+  await captureState(page, artifactsDir, "memory-05-first-saved", shots, checks);
+
+  // A second tab loads the same revision, then the first tab writes past it. The stale tab's
+  // save must surface a conflict and leave the authoritative row untouched.
+  let rev2 = null;
+  const pageB = await page.context().newPage();
+  watchPage(pageB, state);
+  try {
+    await openApp(pageB, origin, state);
+    await openBotWorkspaceSection({
+      page: pageB,
+      botName,
+      binding: created.binding,
+      section: "SOUL & Memory",
+      checks,
+      artifactsDir,
+      shots,
+      label: "memory tab B",
+    });
+    const panelB = pageB.getByTestId("bot-memory-panel");
+    await panelB.waitFor({ state: "visible", timeout: 30_000 });
+    const textareaB = pageB.locator('textarea[aria-label="MEMORY.md"]');
+    await pageB.waitForFunction(
+      (expected) => {
+        const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+        return area !== null && !area.disabled && area.value === expected;
+      },
+      content1,
+      { timeout: 30_000 },
+    );
+    check(
+      checks,
+      `${prefix}second tab loaded revision ${String(rev1)} before the newer write`,
+      (await textareaB.inputValue()) === content1,
+      "read-back matches first save",
+    );
+
+    const content2 = `# Memory\n\n- ${marker}\n- Second revision wins.\n`;
+    await fillInputWithReadback({
+      locator: textarea,
+      value: content2,
+      label: `${prefix}MEMORY.md second draft`,
+      checks,
+    });
+    await saveButton.click();
+    const savedTwo = await waitForValue(
+      () => readMemoryDb(home, botId),
+      (db) =>
+        db.file?.content === content2 &&
+        db.revisions.length === 2 &&
+        db.snapshotFile?.sha256 === sha256Hex(content2) &&
+        Number(db.snapshotFile?.bytes) === Buffer.byteLength(content2, "utf8"),
+      30_000,
+    );
+    rev2 = savedTwo.value.revisions.at(-1)?.revision ?? null;
+    check(
+      checks,
+      `${prefix}second write advanced the revision and snapshot`,
+      !savedTwo.timedOut && rev2 !== null && Number(rev2) > Number(rev1),
+      `revision ${String(rev1)} -> ${String(rev2)}`,
+    );
+    await captureState(page, artifactsDir, "memory-06-second-revision", shots, checks);
+
+    const staleDraft = `# Memory\n\n- Stale tab draft ${runSuffix}\n`;
+    await fillInputWithReadback({
+      locator: textareaB,
+      value: staleDraft,
+      label: `${prefix}stale tab draft`,
+      checks,
+    });
+    await panelB.getByRole("button", { name: "Save changes", exact: true }).click();
+    const conflict = pageB.getByTestId("bot-memory-conflict");
+    await conflict.waitFor({ state: "visible", timeout: 30_000 });
+    const conflictText = await conflict.innerText();
+    check(
+      checks,
+      `${prefix}stale write surfaces the conflict alert instead of overwriting`,
+      conflictText.length > 0 && (await textareaB.inputValue()) === staleDraft,
+      conflictText.replace(/\s+/gu, " ").slice(0, 180),
+    );
+    const afterConflict = await readMemoryDb(home, botId);
+    check(
+      checks,
+      `${prefix}conflict left the authoritative row at the newer content`,
+      afterConflict.file?.content === content2 &&
+        afterConflict.revisions.length === 2 &&
+        afterConflict.revisions.at(-1)?.revision === rev2,
+      JSON.stringify({
+        revision: afterConflict.file?.revision,
+        content: afterConflict.file?.content?.slice(0, 80),
+      }),
+    );
+    await captureState(pageB, artifactsDir, "memory-07-conflict", shots, checks);
+
+    await conflict.getByRole("button", { name: "Reload latest", exact: true }).click();
+    await confirmAlertDialog(pageB, checks, `${prefix}discard stale draft`);
+    await pageB.waitForFunction(
+      (expected) => {
+        const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+        return area !== null && !area.disabled && area.value === expected;
+      },
+      content2,
+      { timeout: 30_000 },
+    );
+    check(
+      checks,
+      `${prefix}reloading the conflict restores the latest content`,
+      (await pageB.getByTestId("bot-memory-conflict").count()) === 0 &&
+        (await textareaB.inputValue()) === content2,
+      "latest content reloaded",
+    );
+  } finally {
+    await pageB.close().catch(() => {});
+  }
+
+  // Restore the first MEMORY.md revision (oldest row, last Restore button) and prove the undo
+  // lands as a new revision.
+  const restoreButtons = panel.getByRole("button", { name: "Restore", exact: true });
+  await restoreButtons.last().waitFor({ state: "visible", timeout: 30_000 });
+  await restoreButtons.last().click();
+  await confirmAlertDialog(page, checks, `${prefix}restore revision ${String(rev1)}`);
+  const undone = await waitForValue(
+    () => readMemoryDb(home, botId),
+    (db) =>
+      db.file?.content === content1 &&
+      db.revisions.length === 3 &&
+      db.revisions.at(-1)?.kind === "undo" &&
+      db.snapshotFile?.sha256 === sha256Hex(content1) &&
+      Number(db.snapshotFile?.bytes) === Buffer.byteLength(content1, "utf8"),
+    30_000,
+  );
+  const undoRow = undone.value.revisions.at(-1) ?? null;
+  check(
+    checks,
+    `${prefix}restore writes a new undo revision pointing at revision ${String(rev1)}`,
+    !undone.timedOut &&
+      undoRow?.kind === "undo" &&
+      Number(undoRow?.reverted_from_revision) === Number(rev1) &&
+      undone.value.file?.content === content1 &&
+      undone.value.snapshotFile?.sha256 === sha256Hex(content1) &&
+      Number(undone.value.snapshotFile?.bytes) === Buffer.byteLength(content1, "utf8"),
+    JSON.stringify({
+      revision: undone.value.file?.revision,
+      undo: undoRow,
+    }),
+  );
+  await page.waitForFunction(
+    (expected) => {
+      const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+      return area !== null && area.value === expected;
+    },
+    content1,
+    { timeout: 30_000 },
+  );
+  check(
+    checks,
+    `${prefix}panel shows the restored content and a Restored revision row`,
+    (await textarea.inputValue()) === content1 &&
+      (await panel.innerText()).includes("Restored") &&
+      (await page.getByTestId("bot-memory-conflict").count()) === 0,
+    `revision ${String(undone.value.file?.revision)}`,
+  );
+  await captureState(page, artifactsDir, "memory-08-undone", shots, checks);
+
+  return {
+    created,
+    opened,
+    memory: {
+      rev1,
+      rev2,
+      undoRevision: undone.value.file?.revision ?? null,
+      file: undone.value.file,
+    },
+  };
+}
+
+async function runHandoffFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "handoff: ";
+  const created = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix,
+    templateId: null,
+    purpose: "Receive handed-off threads and report back.",
+    showApp: true,
+    dialogScreenshot: "handoff-01-create-dialog",
+    chipScreenshot: "handoff-02-bot-created",
+  });
+  const bot = created.snapshot.bot;
+  await openBotThreadAndAssertChatFirst({
+    page,
+    artifactsDir: null,
+    shots: null,
+    checks,
+    botName,
+    binding: created.binding,
+    label: "handoff",
+  });
+
+  // Start a normal native thread without a project; this is the thread that gets handed off.
+  // Creating the Bot already navigated to its bound chat, so return to the home surface first.
+  await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+  const startWithoutProject = page.getByRole("button", {
+    name: "Start without a project",
+    exact: true,
+  });
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="composer-editor"]') !== null ||
+      [...document.querySelectorAll("button")].some(
+        (button) => button.textContent?.trim() === "Start without a project",
+      ),
+    undefined,
+    { timeout: 30_000 },
+  );
+  if (await startWithoutProject.isVisible().catch(() => false)) {
+    await startWithoutProject.click();
+  }
+  const composer = page.getByTestId("composer-editor");
+  await composer.waitFor({ state: "visible", timeout: 60_000 });
+  const sourceMessage = `Handoff source ${runSuffix}`;
+  await composer.click();
+  await page.keyboard.type(sourceMessage, { delay: 5 });
+  await page.keyboard.press("Enter");
+  await page
+    .locator("[data-user-message-bubble]")
+    .filter({ hasText: sourceMessage })
+    .first()
+    .waitFor({ state: "visible", timeout: 60_000 });
+  await page.waitForFunction(
+    () => {
+      const parts = location.pathname.split("/").filter(Boolean);
+      return parts.length >= 2 && parts[0] !== "draft" && parts[0] !== "welcome";
+    },
+    undefined,
+    { timeout: 60_000 },
+  );
+  const pathname = decodeURIComponent(new URL(page.url()).pathname);
+  const [sourceEnvironmentId, sourceThreadId] = pathname.split("/").filter(Boolean);
+  check(
+    checks,
+    `${prefix}source thread promoted to a real native thread URL`,
+    Boolean(sourceEnvironmentId) && Boolean(sourceThreadId),
+    page.url(),
+  );
+  const sourceReply = await waitForPersistedReply(home, sourceThreadId, {
+    baselineSettled: 0,
+    timeoutMs: 180_000,
+  });
+  check(
+    checks,
+    `${prefix}source thread has a settled turn before handoff`,
+    !sourceReply.timedOut && sourceReply.settledCount >= 1,
+    `${sourceReply.settledCount} settled assistant messages, run ${String(sourceReply.latestRun?.status)}`,
+  );
+  await captureState(page, artifactsDir, "handoff-03-source-thread", shots, checks);
+
+  const trigger = page.getByTestId("hand-to-bot-trigger");
+  await trigger.waitFor({ state: "visible", timeout: 30_000 });
+  await trigger.click();
+  const dialog = page.getByTestId("hand-to-bot-dialog");
+  await dialog.waitFor({ state: "visible", timeout: 30_000 });
+  const targetOption = dialog
+    .getByRole("listbox", { name: "Target Bot" })
+    .getByRole("option")
+    .filter({ hasText: botName })
+    .first();
+  await targetOption.waitFor({ state: "visible", timeout: 30_000 });
+  await targetOption.click();
+  const goal = `Review the handed-off thread ${runSuffix}`;
+  await fillInputWithReadback({
+    locator: page.locator("#handoff-goal"),
+    value: goal,
+    label: `${prefix}goal`,
+    checks,
+  });
+  await captureState(page, artifactsDir, "handoff-04-handoff-dialog", shots, checks);
+  await dialog.getByTestId("handoff-submit").click();
+  const dialogClosed = await dialog
+    .waitFor({ state: "hidden", timeout: 120_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!dialogClosed) {
+    const text = await dialog.innerText().catch(() => "");
+    check(checks, `${prefix}dialog accepted the handoff`, false, text.slice(0, 240));
+  } else {
+    check(checks, `${prefix}dialog accepted the handoff`, true, "dialog closed");
+  }
+
+  const handoffWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT handoff_id, client_request_id, status, bot_id, binding_id, item_id, chat_id,
+                  goal, delivery_status, failure_stage, failure_reason
+             FROM bot_handoffs
+            WHERE source_thread_id = ?
+            ORDER BY created_at DESC LIMIT 1`,
+          sourceThreadId,
+        ),
+      ),
+    (row) =>
+      row !== null &&
+      (row.status === "completed" || row.status === "pending_delivery" || row.status === "failed"),
+    90_000,
+  );
+  const handoff = handoffWait.value;
+  check(
+    checks,
+    `${prefix}bot_handoffs records a resolved handoff outcome without failure`,
+    !handoffWait.timedOut &&
+      handoff !== null &&
+      (handoff.status === "completed" || handoff.status === "pending_delivery") &&
+      handoff.bot_id === bot.bot_id &&
+      Boolean(handoff.binding_id) &&
+      Boolean(handoff.chat_id) &&
+      handoff.failure_reason === null,
+    JSON.stringify(handoff),
+  );
+  if (
+    handoff === null ||
+    (handoff.status !== "completed" && handoff.status !== "pending_delivery")
+  ) {
+    throw new Error(
+      `Handoff did not resolve for thread ${sourceThreadId}: ${JSON.stringify(handoff)}`,
+    );
+  }
+  const notifyAction =
+    handoff.status === "pending_delivery"
+      ? await queryBots(home, (db) =>
+          queryOne(
+            db,
+            `SELECT action_id, command_type, status
+               FROM bot_outbox_actions WHERE action_id = ?`,
+            `handoff-notify:${handoff.handoff_id}`,
+          ),
+        )
+      : null;
+  check(
+    checks,
+    `${prefix}pending_delivery is backed by a real queued handoff.notify outbox action`,
+    handoff.status === "completed" ||
+      (notifyAction !== null &&
+        notifyAction.command_type === "handoff.notify" &&
+        ["pending", "claimed", "accepted", "completed"].includes(notifyAction.status)),
+    handoff.status === "completed" ? "delivered synchronously" : JSON.stringify(notifyAction),
+  );
+  if (handoff.status !== "completed") {
+    const sideChatBinding = await queryBots(home, (db) =>
+      queryOne(
+        db,
+        `SELECT chat_id, status, failure_json
+           FROM chat_bindings WHERE chat_id = ? ORDER BY generation DESC LIMIT 1`,
+        handoff.chat_id,
+      ),
+    );
+    check(
+      checks,
+      `${prefix}receiving side chat has a recorded binding row while delivery is queued`,
+      sideChatBinding !== null && typeof sideChatBinding.failure_json !== "undefined",
+      JSON.stringify({
+        status: sideChatBinding?.status ?? null,
+        failed: sideChatBinding?.failure_json !== null,
+      }),
+    );
+  }
+
+  const controlWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT environment_id, thread_id, state, bot_id, binding_id, control_version
+             FROM bot_thread_control WHERE thread_id = ?`,
+          sourceThreadId,
+        ),
+      ),
+    (row) => row !== null && row.state === "bot_managed",
+    60_000,
+  );
+  const control1 = controlWait.value;
+  check(
+    checks,
+    `${prefix}thread control starts bot_managed with the target Bot binding`,
+    !controlWait.timedOut &&
+      control1 !== null &&
+      control1.state === "bot_managed" &&
+      control1.bot_id === bot.bot_id &&
+      control1.binding_id === handoff.binding_id &&
+      Number(control1.control_version) >= 1,
+    JSON.stringify(control1),
+  );
+  const bindings = await queryBots(home, (db) =>
+    queryAll(
+      db,
+      `SELECT binding_id, role_kind, status
+         FROM bot_session_bindings WHERE thread_id = ? ORDER BY created_at ASC`,
+      sourceThreadId,
+    ),
+  );
+  const workBinding = bindings.find((row) => row.role_kind === "work");
+  const activeConversationBindings = bindings.filter(
+    (row) => row.role_kind === "conversation" && row.status === "active",
+  );
+  check(
+    checks,
+    `${prefix}handoff records a work session binding without a duplicate active conversation binding`,
+    workBinding !== undefined && activeConversationBindings.length <= 1,
+    JSON.stringify(bindings),
+  );
+
+  // Workers sidebar scans thread control state; the handed-off thread shows up with Take over.
+  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  const workerRow = page.getByTestId(`worker-row-${sourceThreadId}`);
+  await workerRow.waitFor({ state: "visible", timeout: 60_000 });
+  check(
+    checks,
+    `${prefix}Workers view lists the handed-off thread with a Take over control`,
+    (await workerRow.innerText()).includes(botName) &&
+      (await workerRow.getByRole("button", { name: "Take over", exact: true }).isVisible()),
+    (await workerRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "handoff-05-worker-bot-managed", shots, checks);
+
+  await workerRow.getByRole("button", { name: "Take over", exact: true }).click();
+  const control2Wait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT environment_id, thread_id, state, bot_id, binding_id, control_version
+             FROM bot_thread_control WHERE thread_id = ?`,
+          sourceThreadId,
+        ),
+      ),
+    (row) => row !== null && row.state === "user_taken_over",
+    30_000,
+  );
+  const control2 = control2Wait.value;
+  check(
+    checks,
+    `${prefix}Take over flips thread control to user_taken_over and bumps control_version`,
+    !control2Wait.timedOut &&
+      control2 !== null &&
+      control2.state === "user_taken_over" &&
+      Number(control2.control_version) > Number(control1.control_version),
+    `v${String(control1?.control_version)} -> v${String(control2?.control_version)}`,
+  );
+  const stateBadge = page.getByTestId(`worker-control-state-${sourceThreadId}`);
+  await stateBadge.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}worker row shows Taken over and offers Hand back`,
+    (await stateBadge.innerText()).trim() === "Taken over" &&
+      (await workerRow.getByRole("button", { name: "Hand back", exact: true }).isVisible()),
+    (await workerRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "handoff-06-taken-over", shots, checks);
+
+  // A human turn on the taken-over thread is accepted while the Bot is not writing.
+  await workerRow.getByRole("button", { name: "Open thread", exact: true }).click();
+  await composer.waitFor({ state: "visible", timeout: 60_000 });
+  const userTurnMessage = `Owner turn while taken over ${runSuffix}`;
+  await sendBasicNativeTurn({
+    page,
+    home,
+    threadId: sourceThreadId,
+    message: userTurnMessage,
+    checks,
+    label: `${prefix}user turn while taken over`,
+  });
+  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  await workerRow.waitFor({ state: "visible", timeout: 60_000 });
+  await workerRow.getByRole("button", { name: "Hand back", exact: true }).click();
+  const control3Wait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT environment_id, thread_id, state, bot_id, binding_id, control_version
+             FROM bot_thread_control WHERE thread_id = ?`,
+          sourceThreadId,
+        ),
+      ),
+    (row) => row !== null && row.state === "bot_managed",
+    30_000,
+  );
+  const control3 = control3Wait.value;
+  check(
+    checks,
+    `${prefix}Hand back returns control to bot_managed and bumps control_version again`,
+    !control3Wait.timedOut &&
+      control3 !== null &&
+      control3.state === "bot_managed" &&
+      control3.bot_id === bot.bot_id &&
+      Number(control3.control_version) > Number(control2.control_version),
+    `v${String(control2?.control_version)} -> v${String(control3?.control_version)}`,
+  );
+  await workerRow
+    .getByRole("button", { name: "Take over", exact: true })
+    .waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}worker row returns to the Bot-managed Take over control`,
+    (await page.getByTestId(`worker-control-state-${sourceThreadId}`).count()) === 0 &&
+      (await workerRow.getByRole("button", { name: "Take over", exact: true }).isVisible()),
+    (await workerRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "handoff-07-handed-back", shots, checks);
+
+  return {
+    created,
+    opened: { threadUrl: page.url() },
+    handoff,
+    control: { initial: control1, takenOver: control2, handedBack: control3 },
+    sourceThreadId,
+    sourceEnvironmentId,
+  };
+}
+
+async function runAutomationsGroupsConnectorsFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  secondBotName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "workspace: ";
+  const botA = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix,
+    templateId: null,
+    purpose: null,
+    showApp: true,
+    dialogScreenshot: "workspace-01-create-bot-a",
+    chipScreenshot: "workspace-02-bot-a-chip",
+  });
+  const botB = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName: secondBotName,
+    timeZone,
+    state,
+    prefix: `${prefix}second bot: `,
+    templateId: null,
+    purpose: null,
+    showApp: false,
+    dialogScreenshot: "workspace-03-create-bot-b",
+    chipScreenshot: "workspace-04-bots-chips",
+  });
+  const botId = botA.snapshot.bot.bot_id;
+  const secondBotId = botB.snapshot.bot.bot_id;
+
+  const opened = await openBotThreadAndAssertChatFirst({
+    page,
+    artifactsDir: null,
+    shots: null,
+    checks,
+    botName,
+    binding: botA.binding,
+    label: "workspace",
+  });
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: botA.binding,
+    section: "Automations",
+    checks,
+    artifactsDir,
+    shots,
+    label: "workspace",
+  });
+  const automationsPanel = page.getByTestId("bot-automations-panel");
+  await automationsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  await captureState(page, artifactsDir, "workspace-05-automations-empty", shots, checks);
+
+  const automationTitle = `Verification automation ${runSuffix}`;
+  const automationPrompt = `Summarize the verification marker ${runSuffix} in one short sentence.`;
+  await fillInputWithReadback({
+    locator: page.getByLabel("Automation title"),
+    value: automationTitle,
+    label: `${prefix}automation title`,
+    checks,
+  });
+  await page.getByTestId("bot-automation-schedule-preset-daily").click();
+  const scheduleSummary = await page.getByTestId("bot-automation-schedule-summary").innerText();
+  check(
+    checks,
+    `${prefix}schedule preset produced a recurring schedule summary`,
+    scheduleSummary.trim().length > 0,
+    scheduleSummary,
+  );
+  await page.locator('[data-testid="bot-automation-schedule-advanced"] summary').click();
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-automation-schedule-timezone"),
+    value: timeZone,
+    label: `${prefix}automation time zone`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByLabel("Automation prompt"),
+    value: automationPrompt,
+    label: `${prefix}automation prompt`,
+    checks,
+  });
+  await automationsPanel.getByRole("button", { name: "Create automation", exact: true }).click();
+  const automationWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT automation_id, bot_id, name, description, schedule, time_zone, enabled, status, config_json
+             FROM automations WHERE bot_id = ? AND name = ? LIMIT 1`,
+          botId,
+          automationTitle,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const automation = automationWait.value;
+  check(
+    checks,
+    `${prefix}automation persisted with schedule, time zone and active status`,
+    !automationWait.timedOut &&
+      automation !== null &&
+      automation.schedule === "0 9 * * *" &&
+      automation.time_zone === timeZone &&
+      Number(automation.enabled) === 1 &&
+      automation.status === "active",
+    JSON.stringify(automation),
+  );
+  if (automation === null) {
+    throw new Error(`Automation ${automationTitle} was not persisted.`);
+  }
+  const automationRow = page.getByTestId(`bot-automation-${automation.automation_id}`);
+  await automationRow.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}automation row renders the title and humanized schedule`,
+    (await automationRow.innerText()).includes(automationTitle) &&
+      (await automationRow.innerText()).includes("Every day at 9:00 AM"),
+    (await automationRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "workspace-06-automation-created", shots, checks);
+
+  await automationRow.getByRole("button", { name: "Pause", exact: true }).click();
+  const pausedWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT enabled, status FROM automations WHERE automation_id = ?",
+          automation.automation_id,
+        ),
+      ),
+    (row) => row !== null && Number(row.enabled) === 0 && row.status === "paused",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Pause sets the automation paused`,
+    !pausedWait.timedOut,
+    JSON.stringify(pausedWait.value),
+  );
+  await automationRow
+    .getByRole("button", { name: "Resume", exact: true })
+    .waitFor({ state: "visible", timeout: 15_000 });
+  await captureState(page, artifactsDir, "workspace-07-automation-paused", shots, checks);
+  await automationRow.getByRole("button", { name: "Resume", exact: true }).click();
+  const resumedWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT enabled, status FROM automations WHERE automation_id = ?",
+          automation.automation_id,
+        ),
+      ),
+    (row) => row !== null && Number(row.enabled) === 1 && row.status === "active",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Resume sets the automation active again`,
+    !resumedWait.timedOut,
+    JSON.stringify(resumedWait.value),
+  );
+
+  await automationRow.getByRole("button", { name: "Run now", exact: true }).click();
+  const runWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT run_id, automation_id, bot_id, trigger, status, delivery_status,
+                  error_code, error_message, result_note, finished_at
+             FROM bot_automation_runs
+            WHERE automation_id = ?
+            ORDER BY created_at DESC LIMIT 1`,
+          automation.automation_id,
+        ),
+      ),
+    (row) =>
+      row !== null && ["completed", "failed", "cancelled", "dispatch_failed"].includes(row.status),
+    180_000,
+  );
+  const run = runWait.value;
+  check(
+    checks,
+    `${prefix}Run now creates an automation run that completes`,
+    !runWait.timedOut && run !== null && run.trigger === "manual" && run.status === "completed",
+    JSON.stringify(run),
+  );
+  await page
+    .getByRole("button", { name: "Refresh automations", exact: true })
+    .click()
+    .catch(() => {});
+  await captureState(page, artifactsDir, "workspace-08-automation-run-completed", shots, checks);
+
+  await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .getByRole("tab", { name: "Groups", exact: true })
+    .click();
+  const groupsPanel = page.getByTestId("bot-groups-panel");
+  await groupsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  await captureState(page, artifactsDir, "workspace-09-groups-empty", shots, checks);
+
+  const groupName = `Verification group ${runSuffix}`;
+  const groupDescription = "Group flow verification";
+  await fillInputWithReadback({
+    locator: groupsPanel.getByLabel("Group name"),
+    value: groupName,
+    label: `${prefix}group name`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: groupsPanel.getByLabel("Group description"),
+    value: groupDescription,
+    label: `${prefix}group description`,
+    checks,
+  });
+  for (const memberName of [botName, secondBotName]) {
+    const memberButton = groupsPanel.getByRole("button", { name: memberName, exact: true });
+    await memberButton.click();
+    check(
+      checks,
+      `${prefix}group member ${memberName} selected`,
+      (await memberButton.getAttribute("aria-pressed")) === "true",
+      undefined,
+    );
+  }
+  await groupsPanel.getByRole("button", { name: "Create group", exact: true }).click();
+  const groupWait = await waitForValue(
+    () =>
+      queryBots(home, (db) => {
+        const group = queryOne(
+          db,
+          `SELECT group_id, name, reply_mode_json, scope
+             FROM bot_groups WHERE name = ? ORDER BY created_at DESC LIMIT 1`,
+          groupName,
+        );
+        if (group === null) return null;
+        const members = queryAll(
+          db,
+          `SELECT machine_id, bot_id, handle, active
+             FROM bot_group_members WHERE group_id = ? AND active = 1 ORDER BY bot_id`,
+          group.group_id,
+        );
+        return { group, members };
+      }),
+    (value) => value !== null && value.members.length >= 2,
+    30_000,
+  );
+  const groupData = groupWait.value;
+  check(
+    checks,
+    `${prefix}group persisted with both active Bot members`,
+    !groupWait.timedOut &&
+      groupData !== null &&
+      groupData.members.length === 2 &&
+      groupData.members.some((member) => member.bot_id === botId) &&
+      groupData.members.some((member) => member.bot_id === secondBotId),
+    JSON.stringify(groupData),
+  );
+  if (groupData === null) throw new Error(`Group ${groupName} was not persisted.`);
+  const groupRow = page
+    .locator('[data-testid^="bot-group-"]')
+    .filter({ hasText: groupName })
+    .first();
+  await groupRow.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}group row renders and is selected`,
+    (await groupRow.getAttribute("aria-pressed")) === "true",
+    (await groupRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "workspace-10-group-created", shots, checks);
+
+  const groupThreadTitle = `Room ${runSuffix}`;
+  await fillInputWithReadback({
+    locator: groupsPanel.getByLabel("Group thread title"),
+    value: groupThreadTitle,
+    label: `${prefix}group thread title`,
+    checks,
+  });
+  await groupsPanel.getByRole("button", { name: "New thread", exact: true }).click();
+  const groupThreadWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT group_id, thread_id, title
+             FROM bot_group_threads WHERE group_id = ? AND title = ? LIMIT 1`,
+          groupData.group.group_id,
+          groupThreadTitle,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const groupThread = groupThreadWait.value;
+  check(
+    checks,
+    `${prefix}group thread persisted and is selected`,
+    !groupThreadWait.timedOut && groupThread !== null,
+    JSON.stringify(groupThread),
+  );
+  if (groupThread === null) throw new Error(`Group thread ${groupThreadTitle} was not created.`);
+  await groupsPanel
+    .getByRole("button", { name: groupThreadTitle, exact: true })
+    .waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  await captureState(page, artifactsDir, "workspace-11-group-thread", shots, checks);
+
+  const groupMessage = `Hello room ${runSuffix}`;
+  await fillInputWithReadback({
+    locator: groupsPanel.getByLabel("Group message text"),
+    value: groupMessage,
+    label: `${prefix}group message`,
+    checks,
+  });
+  await groupsPanel.getByRole("button", { name: "Send message", exact: true }).click();
+  const messageWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                  text, scope, targets_json, turn_generation
+             FROM bot_group_messages
+            WHERE group_id = ? AND thread_id = ? AND text = ?
+            ORDER BY sequence DESC LIMIT 1`,
+          groupData.group.group_id,
+          groupThread.thread_id,
+          groupMessage,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const messageRow = messageWait.value;
+  await page
+    .waitForFunction(
+      (expected) => {
+        const panel = document.querySelector('[data-testid="bot-groups-panel"]');
+        return panel !== null && panel.innerText.includes(expected);
+      },
+      groupMessage,
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
+  const messagePanelText = await groupsPanel.innerText();
+  check(
+    checks,
+    `${prefix}group message persisted as an owner room message and rendered`,
+    !messageWait.timedOut &&
+      messageRow !== null &&
+      messageRow.sender_kind === "user" &&
+      messageRow.scope === "group_room" &&
+      messagePanelText.includes(groupMessage),
+    JSON.stringify({
+      row: messageRow,
+      timedOut: messageWait.timedOut,
+      panelHasMessage: messagePanelText.includes(groupMessage),
+      panelTail: messagePanelText.replace(/\s+/gu, " ").slice(-160),
+    }),
+  );
+  await captureState(page, artifactsDir, "workspace-12-group-message", shots, checks);
+
+  await groupsPanel.getByRole("button", { name: "Stop run", exact: true }).click();
+  const turnWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT group_id, thread_id, turn_generation, active_turns_json, updated_at
+             FROM bot_group_turn_state WHERE group_id = ? AND thread_id = ?`,
+          groupData.group.group_id,
+          groupThread.thread_id,
+        ),
+      ),
+    (row) => row !== null && Number(row.turn_generation) >= 1,
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Stop run advances the group turn generation`,
+    !turnWait.timedOut && Number(turnWait.value?.turn_generation) >= 1,
+    JSON.stringify(turnWait.value),
+  );
+  await groupsPanel
+    .getByText(/Stopped \d+ active turns\./u)
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .catch(() => {});
+  await captureState(page, artifactsDir, "workspace-13-group-stopped", shots, checks);
+
+  await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .getByRole("tab", { name: "Connectors", exact: true })
+    .click();
+  const connectorsPanel = page.getByTestId("bot-connectors-panel");
+  await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  await captureState(page, artifactsDir, "workspace-14-connectors-empty", shots, checks);
+
+  const accountId = `verify-connector-${runSuffix}`;
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: accountId,
+    label: `${prefix}connector account id`,
+    checks,
+  });
+  await page.locator('[data-testid="bot-connector-advanced"] summary').click();
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-display-name"),
+    value: `Connector ${runSuffix}`,
+    label: `${prefix}connector display name`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-submit").click();
+  const connectorWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT account_id, bot_id, platform, external_account_id, display_name, status
+             FROM connector_accounts WHERE account_id = ?`,
+          accountId,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const connector = connectorWait.value;
+  check(
+    checks,
+    `${prefix}connector account is configured without claiming paired`,
+    !connectorWait.timedOut &&
+      connector !== null &&
+      connector.platform === "telegram" &&
+      connector.status === "configured",
+    JSON.stringify(connector),
+  );
+  if (connector === null) throw new Error(`Connector ${accountId} was not created.`);
+  const connectorRow = page.getByTestId(`bot-connector-${accountId}`);
+  await connectorRow.waitFor({ state: "visible", timeout: 30_000 });
+  const connectorRowText = await connectorRow.innerText();
+  check(
+    checks,
+    `${prefix}connector row renders without a fake Paired badge`,
+    connectorRowText.includes(`Connector ${runSuffix}`) && !connectorRowText.includes("Paired"),
+    connectorRowText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await captureState(page, artifactsDir, "workspace-15-connector-configured", shots, checks);
+
+  await connectorRow.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await confirmAlertDialog(page, checks, `${prefix}disconnect connector`);
+  const disconnectedWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(db, "SELECT status FROM connector_accounts WHERE account_id = ?", accountId),
+      ),
+    (row) => row !== null && row.status === "revoked",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Disconnect revokes the connector account`,
+    !disconnectedWait.timedOut && disconnectedWait.value?.status === "revoked",
+    JSON.stringify(disconnectedWait.value),
+  );
+  await page
+    .getByTestId(`bot-connector-${accountId}`)
+    .getByText("Removed", { exact: true })
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .catch(() => {});
+  await captureState(page, artifactsDir, "workspace-16-connector-disconnected", shots, checks);
+
+  return {
+    created: { botA, botB },
+    opened,
+    automation,
+    automationRun: run,
+    group: groupData,
+    groupThread,
+    groupMessage: messageRow,
+    connector,
+  };
+}
+
 async function main() {
   let options;
   try {
@@ -1293,9 +3080,11 @@ async function main() {
     stackRestarts: [],
     sqlite: [],
     stack: { booted: false, restarts: 0, log: NodePath.join(artifactsDir, "dev-stack.log") },
+    realModel: null,
     teardown: null,
     error: null,
   };
+  let codexHome = null;
   const reservation = await reservePortPair(runId, previousManifest);
   const ports = [reservation.serverPort, reservation.webPort];
   report.ports = { server: reservation.serverPort, web: reservation.webPort };
@@ -1400,9 +3189,11 @@ async function main() {
       report.teardown.portClaimsReleased = ports.every((port) => releasePortClaim(port, runId));
       const keepHome = options.keepArtifacts || options.homeDir !== null;
       report.teardown.tempDirRemoved = keepHome ? false : await removeHomeWhenSettled(home);
+      report.teardown.codexHomeRemoved =
+        codexHome === null ? true : await removeHomeWhenSettled(codexHome);
       report.teardown.portsStillOpen = report.teardown.portsReleased ? [] : ports;
       log(
-        `teardown: portsReleased=${report.teardown.portsReleased} portClaimsReleased=${report.teardown.portClaimsReleased} tempDirRemoved=${report.teardown.tempDirRemoved} orphans=${report.teardown.orphanPidsKilled.length}`,
+        `teardown: portsReleased=${report.teardown.portsReleased} portClaimsReleased=${report.teardown.portClaimsReleased} tempDirRemoved=${report.teardown.tempDirRemoved} orphanPids=${report.teardown.orphanPidsKilled.length}${codexHome === null ? "" : ` codexHomeRemoved=${report.teardown.codexHomeRemoved}`}`,
       );
     }
   };
@@ -1416,6 +3207,89 @@ async function main() {
   process.once("SIGTERM", () => void onSignal("SIGTERM"));
 
   try {
+    if (options.realModel) {
+      const gateway = await probeMagpieGateway();
+      report.realModel = {
+        enabled: true,
+        instanceId: MAGPIE_INSTANCE_ID,
+        model: MAGPIE_MODEL_SLUG,
+        gateway,
+      };
+      check(
+        report.checks,
+        "real-model: magpie gateway reachable on [::]:3425",
+        gateway.reachable,
+        gateway.reachable
+          ? `${gateway.url} (${gateway.models.length} models)`
+          : gateway.failures.join(" | "),
+      );
+      if (!gateway.reachable) {
+        throw new Error(
+          `--real-model requires the local magpie gateway on [::]:3425, but /v1/models was unreachable (${gateway.failures.join("; ")}). It never falls back to Replay (dev).`,
+        );
+      }
+      check(
+        report.checks,
+        `real-model: gateway lists ${MAGPIE_INSTANCE_ID}/${MAGPIE_MODEL_SLUG}`,
+        gateway.modelListed,
+        gateway.models.slice(0, 6).join(", "),
+      );
+      if (!gateway.modelListed) {
+        throw new Error(
+          `--real-model expects model ${MAGPIE_MODEL_SLUG} on the magpie gateway, but /v1/models did not list it.`,
+        );
+      }
+      const codexBinary = resolveCodexBinary();
+      codexHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "chaos-verify-codex-"));
+      writeMagpieCodexHome(codexHome, gateway.url);
+      report.realModel = {
+        ...report.realModel,
+        gatewayUrl: gateway.url,
+        codexBinary,
+        codexHome,
+      };
+      NodeFS.writeFileSync(
+        NodePath.join(userdata, "settings.json"),
+        JSON.stringify(
+          {
+            defaultModelSelection: {
+              instanceId: MAGPIE_INSTANCE_ID,
+              model: MAGPIE_MODEL_SLUG,
+            },
+            providerInstances: {
+              ...Object.fromEntries(
+                REAL_PROVIDER_DRIVERS.map((driver) => [
+                  driver,
+                  {
+                    driver,
+                    enabled: false,
+                    ...(driver === "codex" ? { config: { binaryPath: NO_MODEL_BINARY } } : {}),
+                  },
+                ]),
+              ),
+              [MAGPIE_INSTANCE_ID]: {
+                driver: "codex",
+                displayName: "Magpie (local gateway)",
+                enabled: true,
+                config: {
+                  binaryPath: codexBinary,
+                  homePath: codexHome,
+                  customModels: [{ slug: MAGPIE_MODEL_SLUG, name: "DeepSeek V4.1 Flash (Magpie)" }],
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      check(
+        report.checks,
+        "real-model: magpie provider configured as the server default",
+        true,
+        `${MAGPIE_INSTANCE_ID}/${MAGPIE_MODEL_SLUG} via ${codexBinary}`,
+      );
+    }
     stack = startStack({
       home,
       serverPort: reservation.serverPort,
@@ -1473,6 +3347,120 @@ async function main() {
         exists: botSnapshot.exists,
         tables: botSnapshot.tables,
       });
+    } else if (options.mode === "bot-create-template") {
+      const result = await runTemplateFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `Template Bot ${runId.slice(-6)}`,
+        timeZone,
+      });
+      report.flow = {
+        bot: result.created.snapshot.bot,
+        files: result.details.files.map((file) => ({
+          path: file.path,
+          revision: file.revision,
+          sha256: file.sha256,
+          bytes: file.bytes,
+        })),
+        snapshotState: result.details.snapshotState,
+        automation: result.automation,
+      };
+      report.sqlite.push({
+        path: result.created.snapshot.dbPath,
+        bot: result.created.snapshot.bot,
+        binding: result.created.binding,
+        files: report.flow.files,
+        snapshotState: result.details.snapshotState,
+        automation: result.automation,
+      });
+    } else if (options.mode === "bot-memory") {
+      const result = await runMemoryFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `Memory Bot ${runId.slice(-6)}`,
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.flow = {
+        bot: result.created.snapshot.bot,
+        memory: result.memory,
+      };
+      report.sqlite.push({
+        path: result.created.snapshot.dbPath,
+        bot: result.created.snapshot.bot,
+        binding: result.created.binding,
+        memory: result.memory,
+      });
+    } else if (options.mode === "bot-handoff-control") {
+      const result = await runHandoffFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `Handoff Bot ${runId.slice(-6)}`,
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.flow = {
+        bot: result.created.snapshot.bot,
+        sourceThreadId: result.sourceThreadId,
+        handoff: result.handoff,
+        control: result.control,
+      };
+      report.sqlite.push({
+        path: result.created.snapshot.dbPath,
+        bot: result.created.snapshot.bot,
+        binding: result.created.binding,
+        handoff: result.handoff,
+        control: result.control,
+      });
+    } else if (options.mode === "bot-automations-groups-connectors") {
+      const result = await runAutomationsGroupsConnectorsFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `Automation Bot ${runId.slice(-6)}`,
+        secondBotName: `Group Bot ${runId.slice(-6)}`,
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.flow = {
+        botA: result.created.botA.snapshot.bot,
+        botB: result.created.botB.snapshot.bot,
+        automation: result.automation,
+        automationRun: result.automationRun,
+        group: result.group,
+        groupThread: result.groupThread,
+        groupMessage: result.groupMessage,
+        connector: result.connector,
+      };
+      report.sqlite.push({
+        path: result.created.botA.snapshot.dbPath,
+        bots: [result.created.botA.snapshot.bot, result.created.botB.snapshot.bot],
+        automation: result.automation,
+        automationRun: result.automationRun,
+        group: result.group,
+        groupThread: result.groupThread,
+        groupMessage: result.groupMessage,
+        connector: result.connector,
+      });
     } else {
       const created = await createBlankBot({
         page,
@@ -1491,7 +3479,7 @@ async function main() {
         binding: created.binding,
         tables: created.snapshot.tables,
       });
-      const opened = await openHomeThreadFromBotWorkspace(page, created.binding);
+      const opened = await openHomeThreadFromBotWorkspace(page, created.binding, botName);
       check(
         report.checks,
         "bot: chip opens the bound native thread directly",
@@ -1507,6 +3495,18 @@ async function main() {
         foundJargon.length === 0,
         foundJargon.length === 0 ? `checked ${jargon.length} terms` : foundJargon.join(", "),
       );
+      await page
+        .getByTestId("bot-home-panel")
+        .waitFor({ state: "visible", timeout: 60_000 })
+        .catch(() => {});
+      check(
+        report.checks,
+        "bot: chat-first surface keeps the native composer and Bot home panel together",
+        (await page.getByTestId("composer-editor").isVisible()) &&
+          (await page.getByTestId("bot-home-panel").isVisible()),
+        opened.threadUrl,
+      );
+      await assertNoHorizontalOverflow(page, report.checks, "bot thread");
       const turn = await sendThreadTurn({
         page,
         message: marker,
@@ -1568,6 +3568,17 @@ async function main() {
           .getByTestId("composer-editor")
           .waitFor({ state: "visible", timeout: 90_000 });
         await reloaded
+          .getByTestId("bot-home-panel")
+          .waitFor({ state: "visible", timeout: 60_000 })
+          .catch(() => {});
+        check(
+          report.checks,
+          "restart: chat-first thread returns with its native composer and Bot home panel",
+          (await reloaded.getByTestId("composer-editor").isVisible()) &&
+            (await reloaded.getByTestId("bot-home-panel").isVisible()),
+          reloaded.url(),
+        );
+        await reloaded
           .locator("[data-user-message-bubble]")
           .filter({ hasText: marker })
           .first()
@@ -1590,7 +3601,13 @@ async function main() {
           persistedCount >= turn.assistantCount && persistedText.length > 0,
           `${persistedCount} assistant rows, first: ${persistedText.slice(0, 120)}`,
         );
-        await screenshot(reloaded, artifactsDir, "restart-01-thread-history", report.screenshots);
+        await captureState(
+          reloaded,
+          artifactsDir,
+          "restart-01-thread-history",
+          report.screenshots,
+          report.checks,
+        );
 
         const afterRestart = await readBotSnapshot(home, botName);
         check(
