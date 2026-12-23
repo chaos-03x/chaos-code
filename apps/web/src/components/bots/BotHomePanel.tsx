@@ -196,7 +196,7 @@ export function BotMachineSwitcher({
             data-testid="bot-machine-switcher"
             aria-label={gt`Run on machine`}
             disabled={!canSwitch || machines.length === 0}
-            className={cn("h-7 min-w-0", compact ? "max-w-36" : "max-w-48")}
+            className={cn("h-7 min-w-0", compact ? "max-w-56" : "max-w-48")}
           >
             <ServerIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
             <SelectValue placeholder={gt`Choose a machine`} />
@@ -436,6 +436,15 @@ export function BotHomePanel({
   }, []);
 
   const boundBotId = binding?.botId ?? null;
+  const boundThreadKey = `${String(threadRef.environmentId)}:${String(threadRef.threadId)}`;
+  const noticeScope = `${boundBotId ?? ""}:${boundThreadKey}`;
+  const [syncedNoticeScope, setSyncedNoticeScope] = useState(noticeScope);
+
+  // Bot A's "Started ..." notice must not linger on Bot B's panel.
+  if (syncedNoticeScope !== noticeScope) {
+    setSyncedNoticeScope(noticeScope);
+    setSuggestionNotice(null);
+  }
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bound Bot's suggestions from the environment RPC
   useEffect(() => {

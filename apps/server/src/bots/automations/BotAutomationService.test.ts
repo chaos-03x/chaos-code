@@ -3978,6 +3978,116 @@ describe("BotAutomationService", () => {
       ),
   );
 
+  it.effect(
+    "R4: a tidy-up on default proactive settings keeps undo across reloads and restores every file",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Default Proactive Undo Bot" });
+            const memory = [
+              "# Memory",
+              "- 2026-12-01 09:00 Fact alpha",
+              "- 2026-12-01 10:00 Fact beta",
+              "- 2026-12-01 11:00 Fact gamma",
+              "- 2026-12-01 12:00 Fact delta",
+              "- 2026-12-01 13:00 Fact epsilon",
+              "- 2026-12-01 14:00 Fact zeta",
+              "- 2026-12-01 15:00 Fact eta",
+              "- 2026-12-01 16:00 Fact theta",
+            ].join("\n");
+            const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+            const ref = (index: number): string => snapshot[index]!.ref;
+            const priorTopic = "# Release Steps\n\n## 2026-11-01\n\n- Existing step\n";
+            const priorArchive = "# Memory Archive\n\n## 2026-11-01\n\n- Old archived fact\n";
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "memory/release-steps.md",
+              content: priorTopic,
+              baseVersion: 0,
+              clientRequestId: "seed-topic",
+            });
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "memory/archive.md",
+              content: priorArchive,
+              baseVersion: 0,
+              clientRequestId: "seed-archive",
+            });
+            const seededMemory = yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-memory",
+            });
+            assert.equal(seededMemory.revision, 3);
+
+            // The owner never saves settings: Tidy now runs straight from the defaults.
+            const defaults = yield* service.getProactiveSettings(bot.botId);
+            assert.equal(defaults?.lookAround?.on, false);
+            assert.equal(defaults?.tidyUp?.on, false);
+            assert.equal(defaults?.tidyUp?.at, "03:00");
+            assert.isNull(defaults?.updatedAt ?? null);
+            assert.isNull(defaults?.lastTidyRevisionId ?? null);
+
+            const tidy = yield* service.runTidyUp(bot.botId, {
+              opsReplyJson: JSON.stringify([
+                { op: "retire", line: ref(0), reason: "stale" },
+                { op: "merge", lines: [ref(1), ref(2)], keep: ref(1) },
+                { op: "demote", lines: [ref(3), ref(4)], topic: "release-steps" },
+              ]),
+              nowMillis: BASE,
+            });
+            assert.equal(tidy.unchanged, false);
+            // Topic (4), archive (5), then MEMORY.md (6) in one transaction.
+            assert.equal(tidy.revision, 6);
+            assert.deepStrictEqual(tidy.demotedPaths, ["memory/release-steps.md"]);
+
+            const settingsRows = yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly bot_id: string }>`
+                  SELECT bot_id FROM bot_proactive_settings WHERE bot_id = ${bot.botId} LIMIT 1
+                `,
+              ),
+            );
+            assert.lengthOf(settingsRows, 0);
+
+            // A reload still sees the tidy-up it may undo, not just the untouched defaults.
+            const hydrated = yield* service.getProactiveSettings(bot.botId);
+            assert.equal(hydrated?.lookAround?.on, false);
+            assert.equal(hydrated?.lastTidyRevisionId, tidy.revision);
+            const undoRevisionId = hydrated?.lastTidyRevisionId ?? 0;
+
+            // The client passes the tidy-up's own revision, so undo must restore the one before it.
+            const undone = yield* service.undoTidyUp(bot.botId, undoRevisionId);
+            assert.equal(undone.undo.content, memory);
+            assert.equal(undone.undo.revertedFromRevision, 3);
+            assert.equal(undone.run.context.kind, "tidy-up-undo");
+            assert.equal(undone.run.context.revertedRevision, 3);
+            assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, memory);
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/release-steps.md")).content,
+              priorTopic,
+            );
+            assert.equal(
+              (yield* repository.readHomeFile(bot.botId, "memory/archive.md")).content,
+              priorArchive,
+            );
+            assert.isNull(
+              (yield* service.getProactiveSettings(bot.botId))?.lastTidyRevisionId ?? null,
+            );
+          }),
+        ),
+      ),
+  );
+
   it.effect("R4: a proactive tick processes at most one due tidy-up", () =>
     withTempDir((stateDir) => {
       const calls: Array<string> = [];

@@ -2892,6 +2892,10 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(dialog).toContain("What is this bot responsible for? You can change it later.");
     expect(dialog).toContain("grid-cols-[5rem_minmax(0,1fr)]");
     expect(dialog).toContain("group-open:rotate-180");
+    expect(dialog).toContain("TEMPLATE_CHIP_LIMIT = 10");
+    expect(dialog).toContain('data-testid="bot-create-template-more"');
+    expect(dialog).toContain("More templates");
+    expect(dialog).toContain("Show fewer");
     expect(dialog).toContain('data-testid="bot-create-submit"');
     expect(dialog).toContain('data-testid="bot-create-error"');
     expect(dialog).not.toContain("No templates from server");
@@ -4007,8 +4011,8 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     const focusedHtml = renderToStaticMarkup(
       createElement(AutomationsPanel, { controller: focusedController, botId: BOT_ID }),
     );
-    expect(focusedHtml).toContain("Every day at 9:00 AM PT");
-    expect(focusedHtml).toContain("Every day at 3:00 AM PT");
+    expect(focusedHtml).toContain("Every day at 9:00 AM UTC");
+    expect(focusedHtml).toContain("Every day at 3:00 AM UTC");
     expect(focusedHtml).not.toContain("America/Los_Angeles");
     expect(effectiveBotTimeZone(botRecord({ timeZone: "America/Los_Angeles" }))).toBe(
       "America/Los_Angeles",
@@ -4317,6 +4321,8 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(homeSource).toContain("Show more");
     expect(homeSource).toContain("Show less");
     expect(homeSource).toContain("suggestionNotice.title");
+    expect(homeSource).toContain("setSuggestionNotice(null);");
+    expect(homeSource).toContain("boundThreadKey");
     expect(homeSource).not.toContain("function safeSuggestionLink");
   });
 
@@ -4413,8 +4419,8 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(panelHtml).toContain('autoComplete="off"');
     expect(panelHtml).toContain("Create a bot with @BotFather and paste its token here.");
     expect(panelHtml).toContain('data-testid="bot-connector-advanced"');
-    expect(panelHtml).toContain("Short label for this bot account, e.g. main-lark-bot");
-    expect(panelHtml).toContain('placeholder="main-lark-bot"');
+    expect(panelHtml).toContain("Short label used in the webhook URL path.");
+    expect(panelHtml).toContain('placeholder="my-lark-bot"');
     expect(panelHtml).toContain('data-testid="bot-connector-reset"');
     expect(panelHtml).not.toContain("&lt;accountId&gt;");
 
@@ -4432,6 +4438,19 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(viewSource).toContain('data-testid="bot-connector-copy-webhook"');
     expect(viewSource).toContain('data-testid="bot-connector-lark-verification-error"');
     expect(viewSource).toContain("Verification token is required for Lark.");
+    expect(viewSource).toContain(
+      "App ID, App secret and verification token are required for Lark.",
+    );
+    expect(viewSource).toContain('data-testid="bot-connector-lark-app-id-error"');
+    expect(viewSource).toContain('data-testid="bot-connector-lark-app-secret-error"');
+    // A failed connect keeps every field, secrets included, so a typo costs nothing to fix.
+    const connectSource = viewSource.slice(
+      viewSource.indexOf("const connect = async"),
+      viewSource.indexOf("const webhookOrigin"),
+    );
+    expect(connectSource.length).toBeGreaterThan(0);
+    expect(connectSource).not.toContain("clearSecretFields");
+    expect(connectSource).toContain("resetForm();");
     expect(viewSource).toContain("App secret");
     expect(viewSource).toContain("Verification token");
     expect(viewSource).toContain("Signing secret");

@@ -94,6 +94,9 @@ function categoryLabel(gt: ReturnType<typeof useGT>, category: BotTemplateCatego
   }
 }
 
+/** Enough template chips to show the range without pushing Mascot, Name, and Purpose off screen. */
+const TEMPLATE_CHIP_LIMIT = 10;
+
 export function BotCreateDialog({
   open,
   templates,
@@ -110,6 +113,7 @@ export function BotCreateDialog({
   const [wasOpen, setWasOpen] = useState(open);
   const [requestId, setRequestId] = useState(() => randomUUID());
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [showAllTemplates, setShowAllTemplates] = useState(false);
   const [mascot, setMascot] = useState("");
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
@@ -125,6 +129,7 @@ export function BotCreateDialog({
     if (open) {
       setRequestId(randomUUID());
       setSelectedTemplateId(null);
+      setShowAllTemplates(false);
       setMascot("");
       setName("");
       setNameTouched(false);
@@ -141,6 +146,13 @@ export function BotCreateDialog({
     selectedTemplateId === null
       ? null
       : (templates.find((template) => template.id === selectedTemplateId) ?? null);
+  const visibleTemplates = showAllTemplates ? templates : templates.slice(0, TEMPLATE_CHIP_LIMIT);
+  // A template picked from the expanded list stays on screen when the list collapses again.
+  const templateChips =
+    selectedTemplate !== null && !visibleTemplates.includes(selectedTemplate)
+      ? [...visibleTemplates, selectedTemplate]
+      : visibleTemplates;
+  const canCollapseTemplates = templates.length > TEMPLATE_CHIP_LIMIT;
   const busy = submitting || disabled;
   const canSubmit = !busy && (selectedTemplate !== null || name.trim().length > 0);
   const machineItems = machines.map((machine) => ({
@@ -244,7 +256,7 @@ export function BotCreateDialog({
                     <BotIcon aria-hidden className="size-3 shrink-0" />
                     <T>Blank</T>
                   </button>
-                  {templates.map((template) => {
+                  {templateChips.map((template) => {
                     const selected = selectedTemplateId === template.id;
                     return (
                       <button
@@ -274,6 +286,24 @@ export function BotCreateDialog({
                       </button>
                     );
                   })}
+                  {canCollapseTemplates ? (
+                    <button
+                      type="button"
+                      aria-expanded={showAllTemplates}
+                      data-testid="bot-create-template-more"
+                      onClick={() => setShowAllTemplates((value) => !value)}
+                      className="flex items-center gap-1.5 rounded-full border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      {showAllTemplates ? <T>Show fewer</T> : <T>More templates</T>}
+                      <ChevronDownIcon
+                        aria-hidden
+                        className={cn(
+                          "size-3 shrink-0 transition-transform",
+                          showAllTemplates && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  ) : null}
                 </div>
                 {selectedTemplate ? (
                   <p className="text-muted-foreground text-xs">{selectedTemplate.line}</p>

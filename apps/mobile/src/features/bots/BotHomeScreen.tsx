@@ -264,6 +264,7 @@ function SchedulePresetPicker(props: {
   };
 
   const toggleDay = (day: number) => {
+    if (props.draft.days.includes(day) && props.draft.days.length <= 1) return;
     const days = props.draft.days.includes(day)
       ? props.draft.days.filter((candidate) => candidate !== day)
       : [...props.draft.days, day].sort((left, right) => left - right);
@@ -292,15 +293,18 @@ function SchedulePresetPicker(props: {
         <View className="gap-2">
           {props.draft.kind === "weekly" ? (
             <View className="flex-row flex-wrap gap-2">
-              {WEEKDAY_PILLS.map((day) => (
-                <BotPill
-                  key={day}
-                  label={weekdayLabels[day] ?? ""}
-                  selected={props.draft.days.includes(day)}
-                  disabled={props.disabled}
-                  onPress={() => toggleDay(day)}
-                />
-              ))}
+              {WEEKDAY_PILLS.map((day) => {
+                const selected = props.draft.days.includes(day);
+                return (
+                  <BotPill
+                    key={day}
+                    label={weekdayLabels[day] ?? ""}
+                    selected={selected}
+                    disabled={props.disabled || (selected && props.draft.days.length <= 1)}
+                    onPress={() => toggleDay(day)}
+                  />
+                );
+              })}
             </View>
           ) : null}
           <View className="flex-row items-center gap-2">
@@ -2079,6 +2083,8 @@ function ConnectorsCard(props: {
   const [appSecret, setAppSecret] = useState("");
   const [verificationToken, setVerificationToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
+  const [appIdError, setAppIdError] = useState<string | null>(null);
+  const [appSecretError, setAppSecretError] = useState<string | null>(null);
   const [verificationError, setVerificationError] = useState<string | null>(null);
   const [allowedSenderIds, setAllowedSenderIds] = useState("");
   const [pairingCode, setPairingCode] = useState("");
@@ -2096,6 +2102,8 @@ function ConnectorsCard(props: {
       setAppSecret("");
       setVerificationToken("");
       setSigningSecret("");
+      setAppIdError(null);
+      setAppSecretError(null);
       setVerificationError(null);
       setCopiedWebhook(false);
     };
@@ -2115,11 +2123,20 @@ function ConnectorsCard(props: {
       setError(gt`Open a saved bot before connecting an account.`);
       return;
     }
-    if (platform === "lark" && verificationToken.trim().length === 0) {
-      setError(null);
-      setVerificationError(gt`Enter the Lark verification token.`);
-      return;
+    if (platform === "lark") {
+      const missingAppId = appId.trim().length === 0;
+      const missingAppSecret = appSecret.trim().length === 0;
+      const missingVerification = verificationToken.trim().length === 0;
+      if (missingAppId || missingAppSecret || missingVerification) {
+        setError(null);
+        setAppIdError(missingAppId ? gt`Enter the Lark app ID.` : null);
+        setAppSecretError(missingAppSecret ? gt`Enter the Lark app secret.` : null);
+        setVerificationError(missingVerification ? gt`Enter the Lark verification token.` : null);
+        return;
+      }
     }
+    setAppIdError(null);
+    setAppSecretError(null);
     setVerificationError(null);
     setBusy("connect");
     setError(null);
@@ -2206,7 +2223,6 @@ function ConnectorsCard(props: {
               {botConnectorAccountCanDisconnect(account.status) ? (
                 <Button
                   label={gt`Disconnect`}
-                  size="compact"
                   tone="secondary"
                   loading={busy === account.accountId}
                   disabled={busy !== null}
@@ -2249,7 +2265,7 @@ function ConnectorsCard(props: {
             }}
           />
           <Text className="text-xs text-foreground-muted">
-            {gt`Short label for this bot account, e.g. main-lark-bot.`}
+            {gt`Short label used in the webhook URL path.`}
           </Text>
         </View>
         {platform === "telegram" ? (
@@ -2269,23 +2285,39 @@ function ConnectorsCard(props: {
           </View>
         ) : (
           <View className="gap-2">
-            <AppTextInput
-              accessibilityLabel={gt`Lark App ID`}
-              placeholder={gt`App ID`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={appId}
-              onChangeText={setAppId}
-            />
-            <AppTextInput
-              accessibilityLabel={gt`Lark App secret`}
-              placeholder={gt`App secret`}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={appSecret}
-              onChangeText={setAppSecret}
-            />
+            <View className="gap-1">
+              <AppTextInput
+                accessibilityLabel={gt`Lark App ID`}
+                placeholder={gt`App ID (required)`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={appId}
+                onChangeText={(value) => {
+                  setAppId(value);
+                  setAppIdError(null);
+                }}
+              />
+              {appIdError === null ? null : (
+                <Text className="text-xs text-danger-foreground">{appIdError}</Text>
+              )}
+            </View>
+            <View className="gap-1">
+              <AppTextInput
+                accessibilityLabel={gt`Lark App secret`}
+                placeholder={gt`App secret (required)`}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={appSecret}
+                onChangeText={(value) => {
+                  setAppSecret(value);
+                  setAppSecretError(null);
+                }}
+              />
+              {appSecretError === null ? null : (
+                <Text className="text-xs text-danger-foreground">{appSecretError}</Text>
+              )}
+            </View>
             <View className="gap-1">
               <AppTextInput
                 accessibilityLabel={gt`Lark verification token`}
@@ -2385,7 +2417,6 @@ function ConnectorsCard(props: {
         ) : null}
         <Button
           label={gt`Connect`}
-          size="compact"
           loading={busy === "connect"}
           disabled={busy !== null || props.botId === null || accountId.trim().length === 0}
           onPress={() => void connect()}

@@ -3184,8 +3184,10 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(screenSource).toContain("Lark verification token");
     expect(screenSource).toContain("Lark signing secret");
     expect(screenSource).toContain("Verification token (required)");
+    expect(screenSource).toContain("App ID (required)");
+    expect(screenSource).toContain("App secret (required)");
     expect(screenSource).toContain("botLarkWebhookUrl(accountId, props.serverBaseUrl)");
-    expect(screenSource).toContain("Short label for this bot account, e.g. main-lark-bot.");
+    expect(screenSource).toContain("Short label used in the webhook URL path.");
     expect(screenSource).toContain("Allowed sender IDs");
     expect(screenSource).toContain("Pairing code");
     expect(screenSource).toContain("accessibilityState={{ expanded: advancedOpen }}");
@@ -3747,5 +3749,28 @@ describe("R4 mobile closeout fixes", () => {
     expect(suggestions).not.toContain('size="compact"');
     const folders = section(screenSource, "function FoldersCard", "function automationStatusLabel");
     expect(folders).not.toContain('size="compact"');
+    // Connecting an account is a standalone Bot card action too, so it keeps the 44pt Button.
+    const connectors = section(
+      screenSource,
+      "function ConnectorsCard",
+      "type BotProfileUpdateInput",
+    );
+    expect(connectors).not.toContain('size="compact"');
+    expect(connectors).toContain("label={gt`Connect`}");
+    expect(connectors).toContain("label={gt`Disconnect`}");
+  });
+
+  it("never lets the weekly picker drop its last selected day", () => {
+    const picker = section(
+      screenSource,
+      "function SchedulePresetPicker",
+      "function connectorPlatformLabel",
+    );
+    expect(picker).toContain(
+      "if (props.draft.days.includes(day) && props.draft.days.length <= 1) return;",
+    );
+    expect(picker).toContain(
+      "disabled={props.disabled || (selected && props.draft.days.length <= 1)}",
+    );
   });
 });

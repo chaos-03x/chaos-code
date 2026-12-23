@@ -225,9 +225,12 @@ export function BotTopBar({
       className="flex shrink-0 flex-col gap-2 px-2 pt-1 pb-2"
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <BotIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-          <span className="truncate text-xs font-medium text-sidebar-muted-foreground">
+          <span
+            data-testid="bots-label"
+            className="whitespace-nowrap text-xs font-medium text-sidebar-muted-foreground"
+          >
             <T>Bots</T>
           </span>
           <Button
@@ -256,51 +259,53 @@ export function BotTopBar({
           ) : null}
           {busy ? <Spinner size="xs" tone="muted" /> : null}
         </div>
-        <Select
-          modal={false}
-          items={machineItems}
-          value={environmentId}
-          onValueChange={(value) => {
-            if (typeof value === "string" && value.length > 0) {
-              onSelectEnvironment(value as EnvironmentId);
-            }
-          }}
-        >
-          <SharedTooltipTrigger
-            render={
-              <SelectTrigger
-                size="xs"
-                variant="ghost"
-                aria-label={gt`Environment`}
-                data-testid="bots-machine-selector"
-                className="max-w-40 min-w-0"
-                disabled={machines.length === 0}
-              >
-                <EnvironmentMachineIcon
-                  kind={selectedMachine?.machine ?? "server"}
-                  className="size-3 shrink-0"
-                />
-                <SelectValue />
-              </SelectTrigger>
-            }
-            label={
-              selectedMachine
-                ? gt`Environment: ${{ machine: selectedMachine.label }}`
-                : gt`Environment`
-            }
-          />
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {machines.map((machine) => (
-              <SelectItem key={machine.environmentId} value={machine.environmentId}>
-                <EnvironmentMachineIcon kind={machine.machine} className="size-3.5 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{machine.label}</span>
-                {!machine.connected ? (
-                  <span className="text-muted-foreground text-xs">{gt`Offline`}</span>
-                ) : null}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
+        <div className="min-w-0 flex-1">
+          <Select
+            modal={false}
+            items={machineItems}
+            value={environmentId}
+            onValueChange={(value) => {
+              if (typeof value === "string" && value.length > 0) {
+                onSelectEnvironment(value as EnvironmentId);
+              }
+            }}
+          >
+            <SharedTooltipTrigger
+              render={
+                <SelectTrigger
+                  size="xs"
+                  variant="ghost"
+                  aria-label={gt`Environment`}
+                  data-testid="bots-machine-selector"
+                  className="w-full max-w-40 min-w-0"
+                  disabled={machines.length === 0}
+                >
+                  <EnvironmentMachineIcon
+                    kind={selectedMachine?.machine ?? "server"}
+                    className="size-3 shrink-0"
+                  />
+                  <SelectValue />
+                </SelectTrigger>
+              }
+              label={
+                selectedMachine
+                  ? gt`Environment: ${{ machine: selectedMachine.label }}`
+                  : gt`Environment`
+              }
+            />
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {machines.map((machine) => (
+                <SelectItem key={machine.environmentId} value={machine.environmentId}>
+                  <EnvironmentMachineIcon kind={machine.machine} className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{machine.label}</span>
+                  {!machine.connected ? (
+                    <span className="text-muted-foreground text-xs">{gt`Offline`}</span>
+                  ) : null}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
         <SharedTooltipTrigger
           render={
             <Button

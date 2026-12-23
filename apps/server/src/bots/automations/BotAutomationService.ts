@@ -589,7 +589,8 @@ export interface BotProactiveSettingsRecord {
   readonly tidyUp: BotTidyUpSetting | null;
   /** Memory revision the newest changed tidy-up wrote, cleared by an undo or an unchanged run. */
   readonly lastTidyRevisionId?: number | null | undefined;
-  readonly updatedAt: string;
+  /** Null until the owner saves settings: the record then carries the documented defaults. */
+  readonly updatedAt: string | null;
 }
 
 export interface PrWatchAutomationEventInput {
@@ -2038,6 +2039,19 @@ const getProactiveSettingsSql = Effect.fnUntraced(function* (
     SELECT * FROM bot_proactive_settings WHERE bot_id = ${botId} LIMIT 1
   `;
   return rows[0] === undefined ? null : rowToProactiveSettings(rows[0]);
+});
+
+/** The record a Bot with no saved row reads: the same defaults the editors start from. */
+const defaultProactiveSettings = (
+  botId: string,
+  lastTidyRevisionId: number | null,
+): BotProactiveSettingsRecord => ({
+  botId,
+  // `ws.ts` maps these to the same "0 9 * * *" and "0 3 * * *" schedules a null read produced.
+  lookAround: { on: false, focus: "" },
+  tidyUp: { on: false, at: "03:00" },
+  lastTidyRevisionId,
+  updatedAt: null,
 });
 
 const getLookState = Effect.fn("BotAutomationService.getLookState")(function* (
@@ -5196,11 +5210,11 @@ export const layerWithOptions = (
             Effect.flatMap(SqlClient.SqlClient, (sql) =>
               Effect.gen(function* () {
                 const settings = yield* getProactiveSettingsSql(sql, botId);
-                if (settings === null) return null;
-                return {
-                  ...settings,
-                  lastTidyRevisionId: yield* readLastTidyRevisionId(sql, botId),
-                };
+                const lastTidyRevisionId = yield* readLastTidyRevisionId(sql, botId);
+                // A Bot whose owner never saved settings still reports the tidy-up a client may
+                // undo, so `Undo last tidy` survives a reload.
+                if (settings === null) return defaultProactiveSettings(botId, lastTidyRevisionId);
+                return { ...settings, lastTidyRevisionId };
               }),
             ),
           );
@@ -6559,8 +6573,12 @@ export const layerWithOptions = (
 
       const runTidyUp: BotAutomationService["Service"]["runTidyUp"] = performTidyUp;
 
-      /** The non-MEMORY.md files a matching tidy-up wrote, so an undo reverts them too. */
-      const findTidyUpTouchedFiles = Effect.fnUntraced(function* (botId: string, revision: number) {
+      /**
+       * The tidy-up run a client may undo: the non-MEMORY.md files it wrote and the MEMORY.md
+       * revision it started from. Clients holding `lastTidyRevisionId` pass the run's own result
+       * revision; older callers pass that earlier revision directly.
+       */
+      const findTidyUpRunForUndo = Effect.fnUntraced(function* (botId: string, revision: number) {
         const runs = yield* withSql(
           Effect.flatMap(
             SqlClient.SqlClient,
@@ -6574,40 +6592,54 @@ export const layerWithOptions = (
           ),
         );
         const contexts = runs.map((row) => parseJsonObject(row.context_json));
-        // The tidy-up that came after the restored revision is the one being undone.
+        const written =
+          contexts.find((context) => context.kind === "tidy-up" && context.revision === revision) ??
+          null;
         const match =
+          written ??
           contexts.find(
             (context) => context.kind === "tidy-up" && context.previousRevision === revision,
           ) ??
-          contexts.find((context) => context.kind === "tidy-up" && context.revision === revision);
+          null;
         const raw = match?.touchedFiles;
-        if (!Array.isArray(raw)) return [] as ReadonlyArray<TidyUpTouchedFile>;
-        const entries: TidyUpTouchedFile[] = [];
-        for (const value of raw) {
-          if (typeof value !== "object" || value === null) continue;
-          const record = value as {
-            readonly path?: unknown;
-            readonly revision?: unknown;
-            readonly previousRevision?: unknown;
-          };
-          if (
-            typeof record.path !== "string" ||
-            record.path.length === 0 ||
-            record.path === "MEMORY.md" ||
-            typeof record.revision !== "number" ||
-            !Number.isInteger(record.revision) ||
-            record.revision < 1
-          ) {
-            continue;
+        const touchedFiles: TidyUpTouchedFile[] = [];
+        if (Array.isArray(raw)) {
+          for (const value of raw) {
+            if (typeof value !== "object" || value === null) continue;
+            const record = value as {
+              readonly path?: unknown;
+              readonly revision?: unknown;
+              readonly previousRevision?: unknown;
+            };
+            if (
+              typeof record.path !== "string" ||
+              record.path.length === 0 ||
+              record.path === "MEMORY.md" ||
+              typeof record.revision !== "number" ||
+              !Number.isInteger(record.revision) ||
+              record.revision < 1
+            ) {
+              continue;
+            }
+            touchedFiles.push({
+              path: record.path,
+              revision: record.revision,
+              previousRevision:
+                typeof record.previousRevision === "number" ? record.previousRevision : 0,
+            });
           }
-          entries.push({
-            path: record.path,
-            revision: record.revision,
-            previousRevision:
-              typeof record.previousRevision === "number" ? record.previousRevision : 0,
-          });
         }
-        return entries;
+        const previousRevision =
+          typeof match?.previousRevision === "number" &&
+          Number.isInteger(match.previousRevision) &&
+          match.previousRevision >= 0
+            ? match.previousRevision
+            : null;
+        return {
+          touchedFiles,
+          /** Set only when `revision` is the tidy-up's own result revision. */
+          restoreFromPrevious: written === null ? null : previousRevision,
+        };
       });
 
       const undoTidyUp: BotAutomationService["Service"]["undoTidyUp"] = Effect.fnUntraced(
@@ -6620,7 +6652,8 @@ export const layerWithOptions = (
             return yield* new BotRepository.BotMemoryRevisionNotFoundError({ botId, revision });
           }
           const beforeFile = yield* repository.readHomeFile(botId, target.path);
-          const touchedFiles = yield* findTidyUpTouchedFiles(botId, revision);
+          const tidyRun = yield* findTidyUpRunForUndo(botId, revision);
+          const touchedFiles = tidyRun.touchedFiles;
           const revertedFiles: Array<{
             readonly path: string;
             readonly revision: number;
@@ -6662,13 +6695,30 @@ export const layerWithOptions = (
               revertedRevision: 0,
             });
           }
-          const undo = yield* repository.undoMemoryRevision({
-            botId,
-            revision,
-            ...(undoOptions?.clientRequestId === undefined
-              ? {}
-              : { clientRequestId: undoOptions.clientRequestId }),
-          });
+          // A tidy-up's own revision holds its result, so undo restores the revision before it;
+          // `0` means MEMORY.md did not exist yet. Older callers pass that earlier revision.
+          const restoreFrom = tidyRun.restoreFromPrevious;
+          const restoredFrom = restoreFrom ?? revision;
+          const undo: BotRepository.UndoMemoryRevisionResult =
+            restoreFrom === null || restoreFrom > 0
+              ? yield* repository.undoMemoryRevision({
+                  botId,
+                  revision: restoreFrom ?? revision,
+                  ...(undoOptions?.clientRequestId === undefined
+                    ? {}
+                    : { clientRequestId: undoOptions.clientRequestId }),
+                })
+              : yield* repository
+                  .writeHomeFile({
+                    botId,
+                    path: target.path,
+                    content: "",
+                    baseVersion: beforeFile.revision,
+                    ...(undoOptions?.clientRequestId === undefined
+                      ? {}
+                      : { clientRequestId: undoOptions.clientRequestId }),
+                  })
+                  .pipe(Effect.map((written) => ({ ...written, revertedFromRevision: 0 })));
           yield* syncHomeFile(botId, undo.path, undo.content);
           const previous = beforeFile.content;
           const diff = memoryDiff(previous, undo.content);
@@ -6692,8 +6742,8 @@ export const layerWithOptions = (
                   kind: "tidy-up-undo",
                   path: undo.path,
                   revision: undo.revision,
-                  revertedRevision: revision,
-                  revertedFromRevision: revision,
+                  revertedRevision: restoredFrom,
+                  revertedFromRevision: undo.revertedFromRevision,
                   revertedFiles,
                   previousContent: previous,
                   content: undo.content,

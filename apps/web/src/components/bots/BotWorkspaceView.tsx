@@ -95,7 +95,6 @@ import {
   botItemSummaryStatusToServer,
   createMemoryEditorState,
   defaultAutomationTimeZone,
-  effectiveBotTimeZone,
   makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
   useBotsStore,
@@ -1899,6 +1898,9 @@ const RECURRING_SCHEDULE_KINDS: ReadonlyArray<BotSchedulePreset["kind"]> = [
   "custom",
 ];
 
+/** The server evaluates proactive schedules in UTC, whatever zone the Bot otherwise runs in. */
+const PROACTIVE_SCHEDULE_TIME_ZONE = "UTC";
+
 const EVENT_PRESET_SOURCES = ["pr.changed", "pr.approved", "ci.failed"] as const;
 
 function formatTimeInputValue(hour: number, minute: number): string {
@@ -1985,10 +1987,7 @@ function presetForKind(
     case "weekly":
       return {
         kind: "weekly",
-        days:
-          current.kind === "weekly" && current.days.length > 0
-            ? [...current.days]
-            : [1, 2, 3, 4, 5],
+        days: current.kind === "weekly" && current.days.length > 0 ? [...current.days] : [1],
         hour: time.hour,
         minute: time.minute,
       };
@@ -2153,6 +2152,14 @@ function ScheduleEditor({
               update(withHourMinute(draft, hour, minute));
             }}
           />
+          {onTimeZoneChange === undefined ? (
+            <span
+              className="rounded border border-border/70 px-1.5 py-0.5 text-2xs text-muted-foreground"
+              data-testid={`${testIdPrefix}-utc`}
+            >
+              {gt`UTC`}
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -2358,14 +2365,12 @@ function ProactivePanel({
     controller.proactive !== null && controller.proactive.botId === botId
       ? controller.proactive
       : null;
-  const timeZone = effectiveBotTimeZone(controller.selectedBot);
   return (
     <ProactiveSettingsEditor
       key={botId}
       controller={controller}
       botId={botId}
       settings={settings}
-      timeZone={timeZone}
     />
   );
 }
@@ -2374,12 +2379,10 @@ function ProactiveSettingsEditor({
   controller,
   botId,
   settings,
-  timeZone,
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
   readonly settings: BotProactiveSettingsView | null;
-  readonly timeZone: string;
 }) {
   const gt = useGT();
   const [lookEnabled, setLookEnabled] = useState(settings?.lookAround.enabled ?? false);
@@ -2393,7 +2396,6 @@ function ProactiveSettingsEditor({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmingUndo, setConfirmingUndo] = useState(false);
   const [syncedSettings, setSyncedSettings] = useState(settings);
-  const defaultTimeZone = defaultAutomationTimeZone();
   const schedulesValid = lookSchedule.trim().length > 0 && tidySchedule.trim().length > 0;
 
   if (settings !== syncedSettings) {
@@ -2527,8 +2529,8 @@ function ProactiveSettingsEditor({
         <ScheduleEditor
           key={`look:${botId}`}
           value={lookSchedule}
-          timeZone={timeZone}
-          defaultTimeZone={defaultTimeZone}
+          timeZone={PROACTIVE_SCHEDULE_TIME_ZONE}
+          defaultTimeZone={PROACTIVE_SCHEDULE_TIME_ZONE}
           kinds={RECURRING_SCHEDULE_KINDS}
           testIdPrefix="bot-proactive-look-schedule"
           disabled={busy !== null}
@@ -2592,8 +2594,8 @@ function ProactiveSettingsEditor({
         <ScheduleEditor
           key={`tidy:${botId}`}
           value={tidySchedule}
-          timeZone={timeZone}
-          defaultTimeZone={defaultTimeZone}
+          timeZone={PROACTIVE_SCHEDULE_TIME_ZONE}
+          defaultTimeZone={PROACTIVE_SCHEDULE_TIME_ZONE}
           kinds={RECURRING_SCHEDULE_KINDS}
           testIdPrefix="bot-proactive-tidy-schedule"
           disabled={busy !== null}
@@ -3173,6 +3175,8 @@ export function ConnectorsPanel({
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [appIdMissing, setAppIdMissing] = useState(false);
+  const [appSecretMissing, setAppSecretMissing] = useState(false);
   const [verificationMissing, setVerificationMissing] = useState(false);
   const connectorScopeKey = `${botId}:${controller.environmentId ?? ""}`;
   const [syncedConnectorScopeKey, setSyncedConnectorScopeKey] = useState(connectorScopeKey);
@@ -3185,6 +3189,8 @@ export function ConnectorsPanel({
     setAllowedSenderIds("");
     setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
     setError(null);
+    setAppIdMissing(false);
+    setAppSecretMissing(false);
     setVerificationMissing(false);
   }
 
@@ -3200,7 +3206,10 @@ export function ConnectorsPanel({
 
   const updateCredential = (key: keyof BotConnectorCredentialFields, value: string) => {
     setCredentials((current) => ({ ...current, [key]: value }));
-    if (key === "verificationToken" && value.trim().length > 0) setVerificationMissing(false);
+    const filled = value.trim().length > 0;
+    if (key === "appId" && filled) setAppIdMissing(false);
+    if (key === "appSecret" && filled) setAppSecretMissing(false);
+    if (key === "verificationToken" && filled) setVerificationMissing(false);
   };
 
   const clearSecretFields = () => {
@@ -3214,6 +3223,8 @@ export function ConnectorsPanel({
     setAllowedSenderIds("");
     setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
     setError(null);
+    setAppIdMissing(false);
+    setAppSecretMissing(false);
     setVerificationMissing(false);
   };
 
@@ -3224,18 +3235,26 @@ export function ConnectorsPanel({
       setError(gt`Account ID is required.`);
       return;
     }
-    if (platform === "lark" && credentials.verificationToken.trim().length === 0) {
-      setVerificationMissing(true);
-      setError(gt`Verification token is required for Lark.`);
-      return;
+    if (platform === "lark") {
+      const missingAppId = credentials.appId.trim().length === 0;
+      const missingAppSecret = credentials.appSecret.trim().length === 0;
+      const missingVerification = credentials.verificationToken.trim().length === 0;
+      if (missingAppId || missingAppSecret || missingVerification) {
+        setAppIdMissing(missingAppId);
+        setAppSecretMissing(missingAppSecret);
+        setVerificationMissing(missingVerification);
+        setError(gt`App ID, App secret and verification token are required for Lark.`);
+        return;
+      }
     }
+    setAppIdMissing(false);
+    setAppSecretMissing(false);
     setVerificationMissing(false);
     const senderIds = allowedSenderIds
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
     const nextCredentials = buildBotConnectorCredentials(platform, credentials);
-    clearSecretFields();
     setBusy("connect");
     setError(null);
     try {
@@ -3248,13 +3267,12 @@ export function ConnectorsPanel({
         ...(nextCredentials === undefined ? {} : { credentials: nextCredentials }),
       });
       if (!result.ok) {
-        // Keep non-secret fields so a typo can be fixed without retyping everything.
+        // Keep every field so a typo can be fixed without retyping the secrets.
         setError(result.error.message);
         return;
       }
       resetForm();
     } finally {
-      clearSecretFields();
       setBusy(null);
     }
   };
@@ -3360,6 +3378,8 @@ export function ConnectorsPanel({
             if (value !== "telegram" && value !== "lark") return;
             if (value !== platform) {
               clearSecretFields();
+              setAppIdMissing(false);
+              setAppSecretMissing(false);
               setVerificationMissing(false);
             }
             setPlatform(value);
@@ -3384,12 +3404,12 @@ export function ConnectorsPanel({
             value={accountId}
             disabled={busy !== null}
             onChange={(event) => setAccountId(event.currentTarget.value)}
-            placeholder="main-lark-bot"
+            placeholder="my-lark-bot"
             aria-label={gt`Connector account ID`}
             data-testid="bot-connector-account-id"
           />
           <p className="text-muted-foreground text-2xs">
-            {gt`Short label for this bot account, e.g. main-lark-bot`}
+            {gt`Short label used in the webhook URL path.`}
           </p>
         </div>
 
@@ -3414,30 +3434,64 @@ export function ConnectorsPanel({
         ) : (
           <>
             <div className="flex flex-col gap-1">
-              <Label htmlFor="bot-connector-lark-app-id">{gt`App ID`}</Label>
+              <Label htmlFor="bot-connector-lark-app-id">
+                {gt`App ID`}
+                <span aria-hidden className="text-destructive">
+                  *
+                </span>
+              </Label>
               <Input
                 id="bot-connector-lark-app-id"
                 size="compact"
+                required
+                aria-required="true"
+                aria-invalid={appIdMissing || undefined}
                 value={credentials.appId}
                 disabled={busy !== null}
                 onChange={(event) => updateCredential("appId", event.currentTarget.value)}
                 placeholder={gt`App ID`}
                 data-testid="bot-connector-lark-app-id"
               />
+              {appIdMissing ? (
+                <p
+                  role="alert"
+                  className="text-destructive text-2xs"
+                  data-testid="bot-connector-lark-app-id-error"
+                >
+                  {gt`App ID is required for Lark.`}
+                </p>
+              ) : null}
             </div>
             <div className="flex flex-col gap-1">
-              <Label htmlFor="bot-connector-lark-app-secret">{gt`App secret`}</Label>
+              <Label htmlFor="bot-connector-lark-app-secret">
+                {gt`App secret`}
+                <span aria-hidden className="text-destructive">
+                  *
+                </span>
+              </Label>
               <Input
                 id="bot-connector-lark-app-secret"
                 size="compact"
                 type="password"
                 autoComplete="off"
+                required
+                aria-required="true"
+                aria-invalid={appSecretMissing || undefined}
                 value={credentials.appSecret}
                 disabled={busy !== null}
                 onChange={(event) => updateCredential("appSecret", event.currentTarget.value)}
                 placeholder={gt`App secret`}
                 data-testid="bot-connector-lark-app-secret"
               />
+              {appSecretMissing ? (
+                <p
+                  role="alert"
+                  className="text-destructive text-2xs"
+                  data-testid="bot-connector-lark-app-secret-error"
+                >
+                  {gt`App secret is required for Lark.`}
+                </p>
+              ) : null}
             </div>
             <div className="flex flex-col gap-1">
               <Label htmlFor="bot-connector-lark-verification">

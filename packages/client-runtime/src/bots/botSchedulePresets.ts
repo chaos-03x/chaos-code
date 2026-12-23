@@ -231,6 +231,10 @@ function parseCronSchedule(trimmed: string): BotSchedulePreset | undefined {
   }
   const days = parseCronDayField(dayOfWeek);
   if (days === undefined) return undefined;
+  // Mon–Fri is the Weekdays preset; a five-day Weekly pill would contradict its own label.
+  if (days.length === 5 && days.every((day, index) => day === index + 1)) {
+    return { kind: "weekdays", hour, minute: minuteValue };
+  }
   return { kind: "weekly", days, hour, minute: minuteValue };
 }
 

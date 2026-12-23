@@ -81,6 +81,22 @@ describe("parseScheduleToPreset", () => {
       hour: 9,
       minute: 30,
     });
+    // A spelled-out Mon–Fri list is the same schedule, so it highlights Weekdays, not Weekly.
+    expect(parseScheduleToPreset("0 9 * * 1,2,3,4,5")).toEqual({
+      kind: "weekdays",
+      hour: 9,
+      minute: 0,
+    });
+    expect(parseScheduleToPreset("0 9 * * MON,TUE,WED,THU,FRI")).toEqual({
+      kind: "weekdays",
+      hour: 9,
+      minute: 0,
+    });
+    expect(parseScheduleToPreset("0 9 * * 5,4,3,2,1")).toEqual({
+      kind: "weekdays",
+      hour: 9,
+      minute: 0,
+    });
     expect(parseScheduleToPreset("0 18 * * 1,3,5")).toEqual({
       kind: "weekly",
       days: [1, 3, 5],
