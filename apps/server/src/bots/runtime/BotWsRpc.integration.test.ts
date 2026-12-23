@@ -5296,6 +5296,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "after-old",
             path: "MEMORY.md",
             content: "former coordinator wrote this (old session)",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(oldSessionResult));
@@ -5328,6 +5329,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "after",
             path: "MEMORY.md",
             content: "former coordinator wrote this",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(result));
@@ -5419,6 +5421,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "review-worker-write",
             path: "MEMORY.md",
             content: "worker must not write memory",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(workerWrite));
@@ -5483,6 +5486,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
           clientRequestId: "review-b-write",
           path: "MEMORY.md",
           content: "written by verified B",
+          baseVersion: 1,
         });
         const finalContent = yield* client[WS_METHODS.botHomeFileRead]({
           botId,

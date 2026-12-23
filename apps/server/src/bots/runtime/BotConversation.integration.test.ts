@@ -449,6 +449,7 @@ it.live(
             clientRequestId: "memory-write-1",
             path: "MEMORY.md",
             content: "The acceptance number is 47.",
+            baseVersion: 0,
           },
           threadScope(homeThreadId, providerSessionId),
         );
