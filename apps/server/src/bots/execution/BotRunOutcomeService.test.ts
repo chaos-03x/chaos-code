@@ -1069,6 +1069,107 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect(
+    "follows restart, usage-limit and multi-level continuations to the run that answered",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const restart = yield* registerOutcome(service, {
+            commandId: "cmd-restart",
+            runId: "run-root",
+          });
+          const usage = yield* registerOutcome(service, {
+            commandId: "cmd-usage",
+            runId: "run-limit-root",
+          });
+          // Root is interrupted, then a restart continued it; the restart itself hit a usage limit
+          // and a second continuation finished the work (two levels).
+          const readProjection = () =>
+            Effect.succeed(
+              projection({
+                runs: [
+                  { id: "run-root", status: "interrupted" },
+                  {
+                    id: "run-restarted",
+                    status: "interrupted",
+                    restartContinuationOfRunId: "run-root",
+                  },
+                  {
+                    id: "run-continued",
+                    status: "completed",
+                    usageLimitContinuationOfRunId: "run-restarted",
+                  },
+                  { id: "run-limit-root", status: "interrupted" },
+                  {
+                    id: "run-after-limit",
+                    status: "completed",
+                    usageLimitContinuationOfRunId: "run-limit-root",
+                  },
+                ],
+                messages: [
+                  {
+                    id: "a-continued",
+                    role: "assistant",
+                    runId: "run-continued",
+                    text: "Finished after a restart and a limit",
+                  },
+                  {
+                    id: "a-limit",
+                    role: "assistant",
+                    runId: "run-after-limit",
+                    text: "Finished after the limit",
+                  },
+                ],
+              }),
+            );
+          const result = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            missingGraceMs: 0,
+            readProjection,
+          });
+          assert.equal(result.settled, 2);
+          const restarted = yield* service.getOutcome(restart.outcomeId);
+          assert.equal(restarted?.resultState, "success");
+          assert.equal(restarted?.finalText, "Finished after a restart and a limit");
+          // The root is the original run; the answering run is the last hop.
+          assert.equal(restarted?.rootRunId, "run-root");
+          assert.equal(restarted?.answeringRunId, "run-continued");
+          assert.deepStrictEqual(
+            restarted?.continuations.map((hop) => [hop.runId, hop.relation]),
+            [
+              ["run-restarted", "restart"],
+              ["run-continued", "usage_limit"],
+            ],
+          );
+          const limited = yield* service.getOutcome(usage.outcomeId);
+          assert.equal(limited?.resultState, "success");
+          assert.equal(limited?.answeringRunId, "run-after-limit");
+        }),
+      ),
+  );
+
+  it.effect("settles an interrupted root from its continuation instead of the interruption", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const row = yield* registerOutcome(service, {
+          commandId: "cmd-interrupted-root",
+          runId: "run-gone",
+        });
+        // No continuation ever appears: an interrupted root is `interrupted`, never `failed`.
+        const result = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          missingGraceMs: 0,
+          readProjection: () =>
+            Effect.succeed(projection({ runs: [{ id: "run-gone", status: "interrupted" }] })),
+        });
+        assert.equal(result.interrupted, 1);
+        assert.equal((yield* service.getOutcome(row.outcomeId))?.resultState, "interrupted");
+      }),
+    ),
+  );
+
   it.effect("a repeated scan keeps timer B's anchor instead of restarting the reply wait", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {
