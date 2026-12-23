@@ -20,7 +20,6 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import * as PeerGrantKey from "../peer/PeerGrantKey.ts";
 import { resolveServerInstallation } from "../cli/invocation.ts";
 import { readAlwaysOn } from "../cloud/alwaysOn.ts";
 import { readAgentActivityPublishingActive } from "../cloud/config.ts";
@@ -197,7 +196,6 @@ export const make = Effect.gen(function* () {
   const hostArchitecture = yield* HostProcess.Architecture;
   const hostLibc = hostPlatform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
   const environmentId = yield* identity.getEnvironmentId;
-  const peerGrantPublicKey = yield* PeerGrantKey.loadPublicKey(secrets);
   const cwdBaseName = path.basename(serverConfig.cwd).trim();
   // Host label and machine probes spawn OS commands; run them concurrently with startup and join on descriptor reads.
   const hostMetadataFiber = yield* Effect.all(
@@ -227,7 +225,6 @@ export const make = Effect.gen(function* () {
     serverVersion: packageJson.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     ...(databaseMigration === undefined ? {} : { databaseMigration }),
-    peerGrantPublicKey,
     capabilities: {
       repositoryIdentity: true,
       connectionProbe: true,

@@ -43,8 +43,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as PeerGrantKey from "./PeerGrantKey.ts";
-import * as PeerLinkPins from "./PeerLinkPins.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
@@ -153,10 +151,6 @@ interface PeerLinkRow {
   readonly last_reached_at: string | null;
   readonly last_error: string | null;
   readonly fenced: number;
-  readonly peer_environment_id: string | null;
-  readonly pinned_peer_environment_id: string | null;
-  readonly pinned_grant_public_key: string | null;
-  readonly inbound: number;
 }
 
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -259,12 +253,8 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
-  const grantKey = yield* PeerGrantKey.EnvironmentGrantKey;
   const isOwnLoopback = yield* LoopbackHost;
   const disabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
-
-  // The peer-link pin columns live beside the outbound link rows in the peer schema path.
-  yield* PeerLinkPins.ensurePeerLinkPinSchema(sql).pipe(Effect.orDie);
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -346,23 +336,17 @@ const make = Effect.gen(function* () {
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
 
+  // Rows without a stored credential are tombstones left by the retired pin system; they are not links.
   const readRows = sql<PeerLinkRow>`
-    SELECT * FROM peer_environment_links WHERE inbound = 0 ORDER BY label, environment_id
+    SELECT * FROM peer_environment_links
+    WHERE secret_name <> ''
+    ORDER BY label, environment_id
   `.pipe(NodeSqliteClient.readOnly, Effect.catch(failStorage));
 
   const readRow = (environmentId: EnvironmentId) =>
     sql<PeerLinkRow>`
       SELECT * FROM peer_environment_links
-      WHERE environment_id = ${environmentId} AND inbound = 0
-    `.pipe(
-      NodeSqliteClient.readOnly,
-      Effect.catch(failStorage),
-      Effect.map((rows) => Option.fromNullishOr(rows[0])),
-    );
-
-  const readAnyRow = (environmentId: EnvironmentId) =>
-    sql<PeerLinkRow>`
-      SELECT * FROM peer_environment_links WHERE environment_id = ${environmentId}
+      WHERE environment_id = ${environmentId} AND secret_name <> ''
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.catch(failStorage),
@@ -383,7 +367,6 @@ const make = Effect.gen(function* () {
             redirect_uris: [LINK_REDIRECT_URI],
             software_id: MCP_PEER_LINK_SOFTWARE_ID,
             peer_environment_id: peerEnvironmentId,
-            peer_grant_public_key: grantKey.publicKey,
           },
         })
         .pipe(
@@ -602,27 +585,28 @@ const make = Effect.gen(function* () {
         message: `${peer.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
       });
     }
-    const ownEnvironmentId = String(yield* environment.getEnvironmentId);
-    const existingPin = yield* readAnyRow(peer.environmentId);
-    if (Option.isSome(existingPin)) {
-      const pinned = existingPin.value;
-      if (pinned.peer_environment_id !== null && pinned.peer_environment_id !== ownEnvironmentId) {
-        return yield* new PeerLinkError({
-          reason: "pairing_rejected",
-          message:
-            "This link already pins another environment id for this machine. Forget the link first, then link again.",
-        });
-      }
-      if (
-        pinned.pinned_grant_public_key !== null &&
-        pinned.pinned_grant_public_key !== (peer.peerGrantPublicKey ?? null)
-      ) {
-        return yield* new PeerLinkError({
-          reason: "pairing_rejected",
-          message:
-            "This link already pins another grant signing key for that environment. Forget the link first, then link again.",
-        });
-      }
+    // A device environment id change is a new identity: an address whose old link named another
+    // environment is never silently re-bound or inherited. The user has to name the old link to
+    // replace, and only then is its link (and session there) forgotten.
+    const replacedId = input.replacesEnvironmentId;
+    if (replacedId !== undefined && String(replacedId) === String(peer.environmentId)) {
+      return yield* new PeerLinkError({
+        reason: "pairing_rejected",
+        message: `${peer.label} still answers as its linked environment. Link it again without replacing it.`,
+      });
+    }
+    for (const existing of yield* readRows) {
+      if (existing.environment_id === String(peer.environmentId)) continue;
+      if (existing.environment_id === String(replacedId ?? "")) continue;
+      const existingUrls = yield* decodeUrls(existing.urls_json).pipe(
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
+      if (!existingUrls.includes(primary)) continue;
+      return yield* new PeerLinkError({
+        reason: "identity_changed",
+        message: `${primary} used to answer as ${existing.label}, but now answers as ${peer.label} with a new environment id. If that machine was reinstalled or restored, re-bind it explicitly, naming the old link to replace.`,
+        previousEnvironmentId: EnvironmentId.make(existing.environment_id),
+      });
     }
     const issued = yield* signIn(primary, input, `${LINK_CLIENT_NAME_PREFIX}${self.label}`);
     const now = yield* DateTime.now;
@@ -649,13 +633,11 @@ const make = Effect.gen(function* () {
       yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
-          last_reached_at, last_error, fenced, peer_environment_id,
-          pinned_peer_environment_id, pinned_grant_public_key, inbound
+          last_reached_at, last_error, fenced
         ) VALUES (
           ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
           ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-          ${DateTime.formatIso(now)}, NULL, 1, ${ownEnvironmentId},
-          ${linked.environmentId}, ${peer.peerGrantPublicKey ?? null}, 0
+          ${DateTime.formatIso(now)}, NULL, 1
         )
         ON CONFLICT (environment_id) DO UPDATE SET
           secret_name = excluded.secret_name,
@@ -666,20 +648,7 @@ const make = Effect.gen(function* () {
           linked_at = excluded.linked_at,
           expires_at = excluded.expires_at,
           last_reached_at = excluded.last_reached_at,
-          last_error = NULL,
-          peer_environment_id = COALESCE(
-            peer_environment_links.peer_environment_id,
-            excluded.peer_environment_id
-          ),
-          pinned_peer_environment_id = COALESCE(
-            peer_environment_links.pinned_peer_environment_id,
-            excluded.pinned_peer_environment_id
-          ),
-          pinned_grant_public_key = COALESCE(
-            peer_environment_links.pinned_grant_public_key,
-            excluded.pinned_grant_public_key
-          ),
-          inbound = 0
+          last_error = NULL
       `.pipe(Effect.catch(failStorage));
       return previous;
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
@@ -698,6 +667,13 @@ const make = Effect.gen(function* () {
         );
       }
     }
+    if (replacedId !== undefined && String(replacedId) !== String(linked.environmentId)) {
+      yield* forgetStoredLink(EnvironmentId.make(String(replacedId))).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not forget the replaced peer link", { cause }),
+        ),
+      );
+    }
     return { link: linked, alreadyLinked: false };
   });
 
@@ -712,7 +688,7 @@ const make = Effect.gen(function* () {
       ? Effect.succeed(link)
       : sql`
           UPDATE peer_environment_links SET label = ${label}
-          WHERE environment_id = ${link.environmentId} AND inbound = 0
+          WHERE environment_id = ${link.environmentId}
         `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
 
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
@@ -795,43 +771,28 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const unlink: PeerLinks["Service"]["unlink"] = Effect.fn("PeerLinks.unlink")(
-    function* (environmentId) {
-      const existing = yield* readRow(environmentId);
-      if (Option.isNone(existing)) return { removed: false, endedThere: false };
-      const row = existing.value;
-      const hasPin =
-        row.pinned_peer_environment_id !== null || row.pinned_grant_public_key !== null;
-      if (hasPin) {
-        // Keep the approval pin so the other direction's sessions still fail closed against it.
-        yield* sql`
-          UPDATE peer_environment_links
-          SET secret_name = '',
-            urls_json = '[]',
-            inbound = 1
-          WHERE environment_id = ${environmentId} AND inbound = 0
-        `.pipe(Effect.catch(failStorage));
-      } else {
-        yield* sql`
-          DELETE FROM peer_environment_links WHERE environment_id = ${environmentId} AND inbound = 0
-        `.pipe(Effect.catch(failStorage));
-      }
-      let endedThere = false;
-      const token =
-        row.secret_name.length === 0
-          ? Option.none<Uint8Array>()
-          : yield* secrets
-              .get(row.secret_name)
-              .pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not read the unlinked peer's token", { cause }).pipe(
-                    Effect.as(Option.none()),
-                  ),
-                ),
-              );
-      if (row.secret_name.length > 0) {
-        yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
-      }
+  /** Deletes the link's row and token, then asks the peer to end its session there. */
+  const forgetStoredLink = Effect.fn("PeerLinks.forgetStoredLink")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const deleted = yield* sql<{ readonly secret_name: string; readonly urls_json: string }>`
+      DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
+      RETURNING secret_name, urls_json
+    `.pipe(Effect.catch(failStorage));
+    let endedThere = false;
+    for (const row of deleted) {
+      if (row.secret_name.length === 0) continue;
+      // Unreadable only skips the revocation; the secret is still removed below.
+      const token = yield* secrets
+        .get(row.secret_name)
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not read the unlinked peer's token", { cause }).pipe(
+              Effect.as(Option.none()),
+            ),
+          ),
+        );
+      yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isSome(token)) {
         endedThere = yield* revokeAtPeer(
           environmentId,
@@ -839,9 +800,11 @@ const make = Effect.gen(function* () {
           new TextDecoder().decode(token.value),
         );
       }
-      return { removed: true, endedThere };
-    },
-  );
+    }
+    return { removed: deleted.length > 0, endedThere };
+  });
+
+  const unlink: PeerLinks["Service"]["unlink"] = (environmentId) => forgetStoredLink(environmentId);
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
     function* (environmentId) {
@@ -931,11 +894,11 @@ const make = Effect.gen(function* () {
           ? sql`
               UPDATE peer_environment_links
               SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
-              WHERE environment_id = ${environmentId} AND inbound = 0
+              WHERE environment_id = ${environmentId}
             `
           : sql`
               UPDATE peer_environment_links SET last_error = ${outcome.error}
-              WHERE environment_id = ${environmentId} AND inbound = 0
+              WHERE environment_id = ${environmentId}
             `,
       ),
       Effect.asVoid,
@@ -945,7 +908,7 @@ const make = Effect.gen(function* () {
   const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
     sql`
       UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
-      WHERE environment_id = ${environmentId} AND inbound = 0
+      WHERE environment_id = ${environmentId}
         AND expires_at < ${DateTime.formatIso(expiresAt)}
     `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
 
@@ -963,4 +926,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(PeerLinks, make).pipe(Layer.provideMerge(PeerGrantKey.layer));
+export const layer = Layer.effect(PeerLinks, make);

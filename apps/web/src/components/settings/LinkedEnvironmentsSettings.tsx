@@ -15,6 +15,7 @@ import {
   AuthAccessWriteScope,
   type AuthMcpClientAccess,
   type EnvironmentId,
+  type PeerLinkCreateInput,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
 import {
@@ -100,6 +101,15 @@ const linkFailureToast = (title: string, failure: unknown, message: string) =>
       "_tag" in failure &&
       failure._tag === "PeerLinkError",
   );
+
+/** The old link an addressed machine's changed environment identity replaces, when that is the refusal. */
+const previousLinkIdentity = (failure: unknown): EnvironmentId | null => {
+  if (typeof failure !== "object" || failure === null) return null;
+  const record = failure as Record<string, unknown>;
+  if (record["_tag"] !== "PeerLinkError" || record["reason"] !== "identity_changed") return null;
+  const previous = record["previousEnvironmentId"];
+  return typeof previous === "string" && previous.length > 0 ? (previous as EnvironmentId) : null;
+};
 
 export function LinkedEnvironmentsSettings({
   environmentId,
@@ -489,32 +499,28 @@ export function LinkEnvironmentDialog({
             prefilledAddress && prefill?.saved ? [url, ...alternateUrls] : null,
           );
     const code = through === null ? await resolvePairingCode() : null;
-    const result =
-      through !== null
-        ? throughInput === null
-          ? null
-          : await link({ environmentId, input: { ...throughInput, access } })
-        : code === null
-          ? null
-          : await link({
-              environmentId,
-              input: {
-                url,
-                ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
-                // A typed address links alone: only this app's own addresses, or the machine the
-                // dialog opened for at its address, name a machine.
-                ...(machine !== null && !needsAddress
-                  ? { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }
-                  : prefilledExpected !== null
-                    ? {
-                        expectedEnvironmentId: prefilledExpected.environmentId,
-                        expectedLabel: prefilledExpected.label,
-                      }
-                    : {}),
-                pairingCode: code,
-                access,
-              },
-            });
+    const directInput: PeerLinkCreateInput | null =
+      code === null
+        ? null
+        : {
+            url,
+            ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
+            // A typed address links alone: only this app's own addresses, or the machine the
+            // dialog opened for at its address, name a machine.
+            ...(machine !== null && !needsAddress
+              ? { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }
+              : prefilledExpected !== null
+                ? {
+                    expectedEnvironmentId: prefilledExpected.environmentId,
+                    expectedLabel: prefilledExpected.label,
+                  }
+                : {}),
+            pairingCode: code,
+            access,
+          };
+    const linkInput: PeerLinkCreateInput | null =
+      through !== null ? (throughInput === null ? null : { ...throughInput, access }) : directInput;
+    const result = linkInput === null ? null : await link({ environmentId, input: linkInput });
     // The link back is its own link, made on the other machine: it never undoes this one.
     const back =
       result?._tag === "Success" &&
@@ -556,9 +562,41 @@ export function LinkEnvironmentDialog({
       }
       handleOpenChange(false);
     } else if (!isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      const previousEnvironmentId = previousLinkIdentity(failure);
+      if (previousEnvironmentId !== null && linkInput !== null) {
+        const confirmed = await (requestConfirmDialog(
+          gt`This address now answers as a different environment identity. Replace the old link with it? The old link is forgotten on both sides, and the new link keeps only the access you picked.`,
+          { variant: "destructive" },
+        ) ?? Promise.resolve(false));
+        if (confirmed) {
+          inFlight.current = true;
+          setBusy(true);
+          const rebound = await link({
+            environmentId,
+            input: { ...linkInput, replacesEnvironmentId: previousEnvironmentId },
+          });
+          inFlight.current = false;
+          setBusy(false);
+          if (rebound._tag === "Success") {
+            toastManager.add({
+              type: "success",
+              title: gt`Linked ${{ label: rebound.value.label }}`,
+            });
+            handleOpenChange(false);
+          } else if (!isAtomCommandInterrupted(rebound)) {
+            linkFailureToast(
+              gt`Could not link the environment`,
+              squashAtomCommandFailure(rebound),
+              atomCommandFailureMessage(rebound, await getMessages()),
+            );
+          }
+          return;
+        }
+      }
       linkFailureToast(
         gt`Could not link the environment`,
-        squashAtomCommandFailure(result),
+        failure,
         atomCommandFailureMessage(result, await getMessages()),
       );
     }

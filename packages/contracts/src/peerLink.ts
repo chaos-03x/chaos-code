@@ -57,6 +57,13 @@ export const PeerLinkCreateInput = Schema.Struct({
   expectedEnvironmentId: Schema.optionalKey(EnvironmentId),
   /** What the user calls that environment, to name it when it cannot be reached. */
   expectedLabel: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
+   * The old identity whose link this one replaces because that machine's environment id changed.
+   * The old link is forgotten and its session ended only after the new link succeeds; nothing of
+   * its access or credentials carries over. Required when the address answers as another
+   * environment than the one linked there before.
+   */
+  replacesEnvironmentId: Schema.optionalKey(EnvironmentId),
 });
 export type PeerLinkCreateInput = typeof PeerLinkCreateInput.Type;
 
@@ -82,10 +89,14 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
     "unknown_link",
     "storage",
     "disabled",
+    /** The address now answers as a new environment identity; a link must name the old one to replace it. */
+    "identity_changed",
   ]),
   message: Schema.String,
   /** The environment that answered at the addresses of the one the user picked, when one did. */
   answeredAs: Schema.optionalKey(Schema.String),
+  /** With `identity_changed`: the old link at that address whose identity changed. */
+  previousEnvironmentId: Schema.optionalKey(EnvironmentId),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {}
 

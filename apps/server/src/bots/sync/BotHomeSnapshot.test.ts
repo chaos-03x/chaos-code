@@ -17,7 +17,6 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as Home from "./BotHomeSnapshot.ts";
-import * as BotSwitchGrant from "./BotSwitchGrant.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -28,7 +27,6 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
-import * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
@@ -1626,10 +1624,10 @@ it.effect(
         yield* sql`
           INSERT INTO bot_coordinator_state (
             bot_id, active_machine_id, active_epoch, status, pending_switch_id,
-            updated_at, active_switch_id, home_machine_id, home_grant_public_key
+            updated_at, active_switch_id, home_machine_id
           ) VALUES (
             ${botId}, 'machine-B', 1, 'active', NULL, ${nowIso}, 'switch-old',
-            'machine-HOME', 'old-grant-key'
+            'machine-HOME'
           )
         `;
         const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
@@ -1657,9 +1655,8 @@ it.effect(
           readonly active_epoch: number;
           readonly status: string;
           readonly home_machine_id: string | null;
-          readonly home_grant_public_key: string | null;
         }>`
-          SELECT active_machine_id, active_epoch, status, home_machine_id, home_grant_public_key
+          SELECT active_machine_id, active_epoch, status, home_machine_id
           FROM bot_coordinator_state WHERE bot_id = ${botId}
         `;
         assert.deepStrictEqual(state, [
@@ -1668,7 +1665,6 @@ it.effect(
             active_epoch: 1,
             status: "active",
             home_machine_id: "machine-HOME",
-            home_grant_public_key: "old-grant-key",
           },
         ]);
         const prepareTables = yield* sql`
@@ -1688,8 +1684,7 @@ it.effect(
         if (foreignCommit._tag === "BotSwitchPeerError") {
           assert.equal(foreignCommit.code, "home_authority_mismatch");
         }
-        // Reinstalling the same home changes its signing key; recorded home identity stays stable
-        // and the old inert key column is neither required nor overwritten by prepare.
+        // Reinstalling the same home keeps its recorded home identity stable across prepare.
         const sameHomePrepared = yield* prepare({
           machineId: "machine-B",
           botId,
@@ -1708,14 +1703,11 @@ it.effect(
         assert.isTrue(sameHomePrepared.prepared);
         const sameHomeState = yield* sql<{
           readonly home_machine_id: string | null;
-          readonly home_grant_public_key: string | null;
         }>`
-          SELECT home_machine_id, home_grant_public_key
+          SELECT home_machine_id
           FROM bot_coordinator_state WHERE bot_id = ${botId}
         `;
-        assert.deepStrictEqual(sameHomeState, [
-          { home_machine_id: "machine-HOME", home_grant_public_key: "old-grant-key" },
-        ]);
+        assert.deepStrictEqual(sameHomeState, [{ home_machine_id: "machine-HOME" }]);
       }),
     ),
 );
@@ -1734,10 +1726,10 @@ it.effect(
         yield* sql`
           INSERT INTO bot_coordinator_state (
             bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
-            active_switch_id, home_machine_id, home_grant_public_key
+            active_switch_id, home_machine_id
           ) VALUES (
             ${botId}, 'machine-A', 2, 'active', NULL, ${nowIso}, 'switch-to-b',
-            'machine-H', 'old-key'
+            'machine-H'
           )
         `;
         yield* sql`
@@ -1984,7 +1976,6 @@ it.effect("activation routes answer a stable 503 bots_disabled when the bots DB 
             sessionId: "disabled-peer",
             label: "disabled peer",
             peerEnvironmentId: "machine-H",
-            pinnedPeerEnvironmentId: "machine-H",
           },
         });
         assert.equal(response.status, 503, request.path);
@@ -2170,7 +2161,6 @@ it.effect("mirror-events fences mirror writes to the proven active coordinator",
         sessionId: "peer-session",
         label: "T3 Code · EX",
         peerEnvironmentId: "machine-EX",
-        pinnedPeerEnvironmentId: "machine-EX",
       };
       const request = (
         overrides: Record<string, unknown> = {},
@@ -2242,14 +2232,6 @@ it.effect("mirror-events fences mirror writes to the proven active coordinator",
       );
       assert.equal(wrongPeer.status, 409);
       assert.equal((wrongPeer.body as { readonly error: string }).error, "coordinator_not_active");
-      const wrongPinned = yield* configured(
-        request({}, { ...matchingPeer, pinnedPeerEnvironmentId: "machine-OTHER" }),
-      );
-      assert.equal(wrongPinned.status, 409);
-      assert.equal(
-        (wrongPinned.body as { readonly error: string }).error,
-        "coordinator_not_active",
-      );
       const crowded = yield* configured(
         request({
           events: Array.from({ length: Home.BOT_SWITCH_MAX_MIRROR_EVENTS + 1 }, (_, index) => ({
@@ -2544,183 +2526,175 @@ it.effect(
     ),
 );
 
-it.live("peer routes refuse read-only sessions and unverifiable grants before any mutation", () =>
-  withTestEnv((env) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const stateDir = path.join(env.root, "route-state");
-      const grantKey = yield* Effect.scoped(Layer.build(PeerGrantKey.layerTest())).pipe(
-        Effect.map((context) => Context.get(context, PeerGrantKey.EnvironmentGrantKey)),
-      );
-      const wrongGrantKey = yield* Effect.scoped(
-        Layer.build(PeerGrantKey.layerTest(new Uint8Array(32).fill(9))),
-      ).pipe(Effect.map((context) => Context.get(context, PeerGrantKey.EnvironmentGrantKey)));
-      let capturedAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
-      let capturedDb: BotPersistence.BotDatabase["Service"] | undefined;
-      const ingestCalls: Array<unknown> = [];
-      const mirror = {
-        attachmentDir: path.join(env.root, "route-mirror"),
-        ingestRemoteEvents: (input: unknown) =>
-          Effect.sync(() => {
-            ingestCalls.push(input);
-            return {
-              chatId: "chat-home",
-              generation: 1,
-              environmentId: "machine-H",
-              threadId: "thread-H",
-              inserted: 1,
-              duplicates: 0,
-              upgraded: 0,
-              storedAttachments: 0,
-              cursor: Option.none(),
-            };
-          }),
-        readChatHistory: () => Effect.succeed([]),
-        readAttachmentBlob: () => Effect.succeed(new Uint8Array()),
-        getCursor: () => Effect.succeedNone,
-      } as unknown as BotChatHistoryMirror.BotChatHistoryMirrorShape;
-      const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-http-" });
-      const nodeLayers = Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer);
-      const secretLayer = ServerSecretStore.layer.pipe(
-        Layer.provide(configLayer),
-        Layer.provide(nodeLayers),
-      );
-      const authLayer = EnvironmentAuth.layer.pipe(
-        Layer.provide(ManagedPolicy.layerTest()),
-        Layer.provide(Sqlite.layerMemory),
-        Layer.provideMerge(secretLayer),
-        Layer.provideMerge(
-          Layer.succeed(
-            ServerEnvironment.ServerEnvironmentIdentity,
-            ServerEnvironment.ServerEnvironmentIdentity.of({
-              getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-A")),
+it.live(
+  "peer routes accept only a structured unsigned request whose issuer is the session's penv",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "route-state");
+        let capturedAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
+        let capturedDb: BotPersistence.BotDatabase["Service"] | undefined;
+        const ingestCalls: Array<unknown> = [];
+        const mirror = {
+          attachmentDir: path.join(env.root, "route-mirror"),
+          ingestRemoteEvents: (input: unknown) =>
+            Effect.sync(() => {
+              ingestCalls.push(input);
+              return {
+                chatId: "chat-home",
+                generation: 1,
+                environmentId: "machine-H",
+                threadId: "thread-H",
+                inserted: 1,
+                duplicates: 0,
+                upgraded: 0,
+                storedAttachments: 0,
+                cursor: Option.none(),
+              };
             }),
-          ),
-        ),
-        Layer.provide(configLayer),
-      );
-      const databaseLayer = BotPersistence.layerBotDatabaseFromSqlClient({
-        stateDir,
-        dbPath: path.join(env.root, "route-bots.sqlite"),
-        migrations: BotSchema.BOT_FULL_MIGRATIONS,
-      }).pipe(Layer.provide(Sqlite.layerMemory));
-      const serverEnvironment = ServerEnvironment.ServerEnvironment.of({
-        getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-A")),
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("machine-A"),
-          label: "A",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "test",
-          peerGrantPublicKey: grantKey.publicKey,
-          capabilities: {},
-        } as never),
-      });
-      const routeLayer = Layer.mergeAll(BotSwitchPeerHttp.layer).pipe(
-        Layer.provideMerge(authLayer),
-        Layer.provideMerge(databaseLayer),
-        Layer.provideMerge(configLayer),
-        Layer.provideMerge(Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvironment)),
-        Layer.provideMerge(ServerSettings.layerTest()),
-        Layer.provideMerge(Layer.succeed(BotChatHistoryMirror.BotChatHistoryMirror, mirror)),
-        Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
-        Layer.provideMerge(nodeLayers),
-        Layer.tap((context) =>
-          Effect.sync(() => {
-            capturedAuth = Context.get(context, EnvironmentAuth.EnvironmentAuth);
-            capturedDb = Context.get(context, BotPersistence.BotDatabase);
-          }),
-        ),
-      );
-      const { handler, dispose } = HttpRouter.toWebHandler(routeLayer, {
-        disableLogger: true,
-      });
-      const post = (route: string, body: unknown, token: string | undefined) =>
-        Effect.promise(() =>
-          handler(
-            new Request(`http://127.0.0.1${route}`, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
-              },
-              body: JSON.stringify(body),
-            }),
-          ),
-        ).pipe(
-          Effect.flatMap((response) =>
-            Effect.promise(async () => ({
-              status: response.status,
-              body: (await response.json()) as Record<string, unknown>,
-            })),
-          ),
+          readChatHistory: () => Effect.succeed([]),
+          readAttachmentBlob: () => Effect.succeed(new Uint8Array()),
+          getCursor: () => Effect.succeedNone,
+        } as unknown as BotChatHistoryMirror.BotChatHistoryMirrorShape;
+        const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-http-" });
+        const nodeLayers = Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer);
+        const secretLayer = ServerSecretStore.layer.pipe(
+          Layer.provide(configLayer),
+          Layer.provide(nodeLayers),
         );
-      yield* Effect.gen(function* () {
-        const warm = yield* post("/bot-switch/probe", {}, undefined);
-        assert.equal(warm.status, 401);
-        if (capturedAuth === undefined || capturedDb === undefined) {
-          return yield* Effect.die("peer route layer did not capture its services");
-        }
-        const auth = capturedAuth;
-        const db = capturedDb;
-        const readOnly = yield* auth.issueMcpClientSession({
-          label: "read-only peer",
-          access: "read-only",
-          peerLink: true,
-          peerEnvironmentId: "machine-H",
-          peerGrantPublicKey: grantKey.publicKey,
-          client: { deviceType: "bot" },
-        });
-        const readOnlyCheck = yield* auth
-          .authenticateMcpClient(
-            HttpServerRequest.fromWeb(
-              new Request("http://127.0.0.1/mcp", {
-                headers: { authorization: `Bearer ${readOnly.token}` },
+        const authLayer = EnvironmentAuth.layer.pipe(
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(Sqlite.layerMemory),
+          Layer.provideMerge(secretLayer),
+          Layer.provideMerge(
+            Layer.succeed(
+              ServerEnvironment.ServerEnvironmentIdentity,
+              ServerEnvironment.ServerEnvironmentIdentity.of({
+                getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-A")),
               }),
             ),
-          )
-          .pipe(Effect.result);
-        assert.equal(
-          readOnlyCheck._tag,
-          "Success",
-          readOnlyCheck._tag === "Failure" ? String(readOnlyCheck.failure) : undefined,
+          ),
+          Layer.provide(configLayer),
         );
-        const selfClaim = yield* auth
-          .issueMcpClientSession({
-            label: "self-claiming peer",
+        const databaseLayer = BotPersistence.layerBotDatabaseFromSqlClient({
+          stateDir,
+          dbPath: path.join(env.root, "route-bots.sqlite"),
+          migrations: BotSchema.BOT_FULL_MIGRATIONS,
+        }).pipe(Layer.provide(Sqlite.layerMemory));
+        const serverEnvironment = ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("machine-A")),
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("machine-A"),
+            label: "A",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "test",
+            capabilities: {},
+          } as never),
+        });
+        const routeLayer = Layer.mergeAll(BotSwitchPeerHttp.layer).pipe(
+          Layer.provideMerge(authLayer),
+          Layer.provideMerge(databaseLayer),
+          Layer.provideMerge(configLayer),
+          Layer.provideMerge(Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvironment)),
+          Layer.provideMerge(ServerSettings.layerTest()),
+          Layer.provideMerge(Layer.succeed(BotChatHistoryMirror.BotChatHistoryMirror, mirror)),
+          Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
+          Layer.provideMerge(nodeLayers),
+          Layer.tap((context) =>
+            Effect.sync(() => {
+              capturedAuth = Context.get(context, EnvironmentAuth.EnvironmentAuth);
+              capturedDb = Context.get(context, BotPersistence.BotDatabase);
+            }),
+          ),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(routeLayer, {
+          disableLogger: true,
+        });
+        const post = (route: string, body: unknown, token: string | undefined) =>
+          Effect.promise(() =>
+            handler(
+              new Request(`http://127.0.0.1${route}`, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+                },
+                body: JSON.stringify(body),
+              }),
+            ),
+          ).pipe(
+            Effect.flatMap((response) =>
+              Effect.promise(async () => ({
+                status: response.status,
+                body: (await response.json()) as Record<string, unknown>,
+              })),
+            ),
+          );
+        yield* Effect.gen(function* () {
+          const warm = yield* post("/bot-switch/probe", {}, undefined);
+          assert.equal(warm.status, 401);
+          if (capturedAuth === undefined || capturedDb === undefined) {
+            return yield* Effect.die("peer route layer did not capture its services");
+          }
+          const auth = capturedAuth;
+          const db = capturedDb;
+          const readOnly = yield* auth.issueMcpClientSession({
+            label: "read-only peer",
+            access: "read-only",
+            peerLink: true,
+            peerEnvironmentId: "machine-H",
+            client: { deviceType: "bot" },
+          });
+          const readOnlyCheck = yield* auth
+            .authenticateMcpClient(
+              HttpServerRequest.fromWeb(
+                new Request("http://127.0.0.1/mcp", {
+                  headers: { authorization: `Bearer ${readOnly.token}` },
+                }),
+              ),
+            )
+            .pipe(Effect.result);
+          assert.equal(
+            readOnlyCheck._tag,
+            "Success",
+            readOnlyCheck._tag === "Failure" ? String(readOnlyCheck.failure) : undefined,
+          );
+          const selfClaim = yield* auth
+            .issueMcpClientSession({
+              label: "self-claiming peer",
+              access: "auto",
+              peerLink: true,
+              peerEnvironmentId: "machine-A",
+              client: { deviceType: "bot" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(selfClaim._tag, "ServerAuthInvalidCredentialError");
+          const operate = yield* auth.issueMcpClientSession({
+            label: "operate peer",
             access: "auto",
             peerLink: true,
-            peerEnvironmentId: "machine-A",
-            peerGrantPublicKey: grantKey.publicKey,
+            peerEnvironmentId: "machine-H",
             client: { deviceType: "bot" },
-          })
-          .pipe(Effect.flip);
-        assert.equal(selfClaim._tag, "ServerAuthInvalidCredentialError");
-        const operate = yield* auth.issueMcpClientSession({
-          label: "operate peer",
-          access: "auto",
-          peerLink: true,
-          peerEnvironmentId: "machine-H",
-          peerGrantPublicKey: grantKey.publicKey,
-          client: { deviceType: "bot" },
-        });
-        yield* db.transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            Effect.gen(function* () {
-              yield* sql`
+          });
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
                   INSERT INTO bots (bot_id, name, created_at, updated_at, status, active_epoch)
                   VALUES (
                     'bot-guard', 'Guard', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z',
                     'active', 2
                   )
                 `;
-              yield* sql`
+                yield* sql`
                   INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
                   VALUES (
                     'bot-guard', 'SOUL.md', '# Original\n', '2026-01-01T00:00:00.000Z', 1
                   )
                 `;
-              yield* sql`
+                yield* sql`
                   INSERT INTO bot_coordinator_state (
                     bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
                     active_switch_id
@@ -2729,57 +2703,342 @@ it.live("peer routes refuse read-only sessions and unverifiable grants before an
                     'switch-1'
                   )
                 `;
-              yield* sql`
+                yield* sql`
                   INSERT INTO bots (bot_id, name, created_at, updated_at, status, active_epoch)
                   VALUES (
                     'bot-revoke', 'Revoke', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z',
                     'active', 2
                   )
                 `;
-              yield* sql`
+                yield* sql`
                   INSERT INTO bot_coordinator_state (
                     bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
-                    active_switch_id, home_machine_id, home_grant_public_key
+                    active_switch_id, home_machine_id
                   ) VALUES (
                     'bot-revoke', 'machine-A', 2, 'active', NULL, '2026-01-01T00:00:00.000Z',
-                    'switch-2', 'machine-H', ${grantKey.publicKey}
+                    'switch-2', 'machine-H'
                   )
                 `;
-            }),
-          ),
-        );
-        const readOnlyCases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
-          [
-            Home.BOT_SWITCH_TRANSFER_PATH,
-            {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedNewEpoch: 3,
-              manifest: {
+              }),
+            ),
+          );
+          const readOnlyCases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+            [
+              Home.BOT_SWITCH_TRANSFER_PATH,
+              {
+                targetMachineId: "machine-A",
                 botId: "bot-guard",
-                version: 1,
-                files: [],
-                manifestDigest: Home.computeManifestDigest({
+                switchId: "switch-1",
+                expectedNewEpoch: 3,
+                manifest: {
                   botId: "bot-guard",
                   version: 1,
                   files: [],
-                }),
+                  manifestDigest: Home.computeManifestDigest({
+                    botId: "bot-guard",
+                    version: 1,
+                    files: [],
+                  }),
+                },
+                blobs: {},
               },
-              blobs: {},
-            },
-          ],
-          [
-            Home.BOT_SWITCH_EXECUTE_TURN_PATH,
+            ],
+            [
+              Home.BOT_SWITCH_EXECUTE_TURN_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                expectedEpoch: 2,
+                commandId: "cmd-1",
+                text: "hello",
+              },
+            ],
+            [
+              Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
+              {
+                botId: "bot-guard",
+                chatId: "chat-home",
+                sourceMachineId: "machine-H",
+                epoch: 2,
+                events: [
+                  {
+                    originEventId: "event-1",
+                    originSeq: 1,
+                    role: "user",
+                    text: "hi",
+                    occurredAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ],
+                homeFiles: [{ path: "SOUL.md", content: "# Overwritten\n" }],
+              },
+            ],
+            [
+              Home.BOT_SWITCH_REVOKE_PATH,
+              {
+                machineId: "machine-A",
+                botId: "bot-guard",
+                supersededByEpoch: 3,
+                switchId: "switch-1",
+              },
+            ],
+            [
+              Home.BOT_SWITCH_COMMIT_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedEpoch: 3,
+                snapshotDigest: "a".repeat(64),
+              },
+            ],
+            [
+              Home.BOT_SWITCH_ABORT_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedNewEpoch: 3,
+                snapshotDigest: "a".repeat(64),
+              },
+            ],
+            [
+              Home.BOT_SWITCH_RENEW_LEASE_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedNewEpoch: 3,
+                snapshotDigest: "a".repeat(64),
+              },
+            ],
+            [
+              Home.BOT_SWITCH_CONFIRM_COORDINATOR_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedEpoch: 2,
+              },
+            ],
+            [
+              Home.BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
+              {
+                machineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedEpoch: 2,
+              },
+            ],
+            [
+              Home.BOT_SWITCH_RESTORE_SCHEDULES_PATH,
+              {
+                machineId: "machine-A",
+                botId: "bot-guard",
+                switchId: "switch-1",
+                expectedEpoch: 2,
+              },
+            ],
+          ];
+          for (const [route, body] of readOnlyCases) {
+            const response = yield* post(route, body, readOnly.token);
+            assert.equal(response.status, 403, `${route} must refuse a read-only link`);
+            assert.equal(response.body["error"], "insufficient_scope");
+          }
+          const probe = yield* post(
+            Home.BOT_SWITCH_PROBE_PATH,
+            { targetMachineId: "machine-A", botId: "bot-guard", sourceEpoch: 2 },
+            readOnly.token,
+          );
+          assert.equal(probe.status, 200);
+          const untouched = yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const files = yield* sql<{ readonly path: string; readonly content: string }>`
+                  SELECT path, content FROM bot_home_files WHERE bot_id = 'bot-guard'
+                `;
+                const coordinator = yield* sql<{
+                  readonly active_machine_id: string;
+                  readonly status: string;
+                  readonly active_epoch: number;
+                }>`
+                  SELECT active_machine_id, status, active_epoch
+                  FROM bot_coordinator_state WHERE bot_id = 'bot-guard'
+                `;
+                const bots = yield* sql<{ readonly count: number }>`
+                  SELECT COUNT(*) AS count FROM bots
+                `;
+                return { files, coordinator, bots: Number(bots[0]?.count ?? 0) };
+              }),
+            ),
+          );
+          assert.deepEqual(untouched.files, [{ path: "SOUL.md", content: "# Original\n" }]);
+          assert.equal(untouched.coordinator[0]?.active_machine_id, "machine-H");
+          assert.equal(untouched.coordinator[0]?.status, "active");
+          assert.equal(untouched.coordinator[0]?.active_epoch, 2);
+          assert.equal(untouched.bots, 2);
+          assert.lengthOf(ingestCalls, 0);
+          assert.isFalse(yield* fs.exists(path.join(stateDir, "snapshots")));
+
+          const nowMs = yield* Clock.currentTimeMillis;
+          const revokeBody = {
+            machineId: "machine-A",
+            botId: "bot-revoke",
+            supersededByEpoch: 3,
+            switchId: "switch-2",
+          };
+          const requestFor = (overrides: Record<string, unknown> = {}) => ({
+            v: 2,
+            purpose: "revoke",
+            issuer: "machine-H",
+            targetMachineId: "machine-A",
+            botId: "bot-revoke",
+            epoch: 3,
+            switchId: "switch-2",
+            expiresAt: nowMs + 60_000,
+            ...overrides,
+          });
+          // An old peer that still sends a signed grant gets a specific version-mismatch message.
+          const legacy = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
+            { ...revokeBody, grant: "cGF5bG9hZA.c2lnbmF0dXJl" },
+            operate.token,
+          );
+          assert.equal(legacy.status, 409);
+          assert.equal(legacy.body["error"], "protocol_version_mismatch");
+          assert.match(String(legacy.body["message"]), /Update both machines/);
+          const wrongVersion = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
+            { ...revokeBody, request: requestFor({ v: 1 }) },
+            operate.token,
+          );
+          assert.equal(wrongVersion.status, 409);
+          assert.equal(wrongVersion.body["error"], "protocol_version_mismatch");
+          assert.match(String(wrongVersion.body["message"]), /protocol v2/);
+          const missing = yield* post(Home.BOT_SWITCH_REVOKE_PATH, revokeBody, operate.token);
+          assert.equal(missing.status, 400);
+          assert.equal(missing.body["error"], "invalid_request");
+          const wrongIssuer = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
+            { ...revokeBody, request: requestFor({ issuer: "machine-OTHER" }) },
+            operate.token,
+          );
+          assert.equal(wrongIssuer.status, 403);
+          assert.equal(wrongIssuer.body["error"], "issuer_mismatch");
+          assert.match(String(wrongIssuer.body["message"]), /environment id changed/);
+          const expired = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
+            { ...revokeBody, request: requestFor({ expiresAt: nowMs - 1_000 }) },
+            operate.token,
+          );
+          assert.equal(expired.status, 403);
+          assert.equal(expired.body["error"], "request_expired");
+          for (const [label, override] of [
+            ["botId", { botId: "bot-guard" }],
+            ["purpose", { purpose: "execute-turn" }],
+            ["epoch", { epoch: 4 }],
+            ["switchId", { switchId: "switch-other" }],
+          ] as const) {
+            const mismatch = yield* post(
+              Home.BOT_SWITCH_REVOKE_PATH,
+              { ...revokeBody, request: requestFor(override) },
+              operate.token,
+            );
+            assert.equal(mismatch.status, 403, label);
+            assert.equal(mismatch.body["error"], "request_scope_mismatch", label);
+          }
+          const stillActive = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly active_machine_id: string; readonly status: string }>`
+                SELECT active_machine_id, status FROM bot_coordinator_state
+                WHERE bot_id = 'bot-revoke'
+              `,
+            ),
+          );
+          assert.equal(stillActive[0]?.active_machine_id, "machine-A");
+          assert.equal(stillActive[0]?.status, "active");
+
+          // An unsigned request whose issuer equals the session's penv is accepted.
+          const revoked = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
+            { ...revokeBody, request: requestFor() },
+            operate.token,
+          );
+          assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
+          assert.deepEqual(revoked.body, { revoked: true, enforcedLocally: true });
+          const afterRevoke = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly active_machine_id: string;
+                  readonly status: string;
+                  readonly active_epoch: number;
+                }>`
+                SELECT active_machine_id, status, active_epoch FROM bot_coordinator_state
+                WHERE bot_id = 'bot-revoke'
+              `,
+            ),
+          );
+          assert.equal(afterRevoke[0]?.active_machine_id, "revoked-superseded");
+          assert.equal(afterRevoke[0]?.status, "recovering");
+          assert.equal(Number(afterRevoke[0]?.active_epoch), 3);
+
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                INSERT INTO bots (bot_id, name, created_at, updated_at, status, active_epoch)
+                VALUES (
+                  'bot-foreign', 'Foreign', '2026-01-01T00:00:00.000Z',
+                  '2026-01-01T00:00:00.000Z', 'active', 3
+                )
+              `;
+                yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  'bot-foreign', 'machine-A', 3, 'active', NULL, '2026-01-01T00:00:00.000Z',
+                  'switch-3', 'machine-OTHER'
+                )
+              `;
+              }),
+            ),
+          );
+          const foreignRevoke = yield* post(
+            Home.BOT_SWITCH_REVOKE_PATH,
             {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              expectedEpoch: 2,
-              commandId: "cmd-1",
-              text: "hello",
+              machineId: "machine-A",
+              botId: "bot-foreign",
+              supersededByEpoch: 4,
+              switchId: "switch-3",
+              request: requestFor({ botId: "bot-foreign", epoch: 4, switchId: "switch-3" }),
             },
-          ],
-          [
+            operate.token,
+          );
+          assert.equal(foreignRevoke.status, 403);
+          assert.equal(foreignRevoke.body["error"], "home_authority_mismatch");
+          const foreignState = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly active_machine_id: string;
+                  readonly status: string;
+                  readonly active_epoch: number;
+                }>`
+              SELECT active_machine_id, status, active_epoch FROM bot_coordinator_state
+              WHERE bot_id = 'bot-foreign'
+            `,
+            ),
+          );
+          assert.equal(foreignState[0]?.active_machine_id, "machine-A");
+          assert.equal(foreignState[0]?.status, "active");
+          assert.equal(Number(foreignState[0]?.active_epoch), 3);
+
+          const mirrored = yield* post(
             Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
             {
               botId: "bot-guard",
@@ -2788,308 +3047,22 @@ it.live("peer routes refuse read-only sessions and unverifiable grants before an
               epoch: 2,
               events: [
                 {
-                  originEventId: "event-1",
-                  originSeq: 1,
-                  role: "user",
-                  text: "hi",
-                  occurredAt: "2026-01-01T00:00:00.000Z",
+                  originEventId: "event-2",
+                  originSeq: 2,
+                  role: "assistant",
+                  text: "reply",
+                  occurredAt: "2026-01-01T00:00:01.000Z",
+                  generation: 1,
+                  environmentId: "machine-H",
+                  threadId: "thread-H",
                 },
               ],
-              homeFiles: [{ path: "SOUL.md", content: "# Overwritten\n" }],
             },
-          ],
-          [
-            Home.BOT_SWITCH_REVOKE_PATH,
-            {
-              machineId: "machine-A",
-              botId: "bot-guard",
-              supersededByEpoch: 3,
-              switchId: "switch-1",
-            },
-          ],
-          [
-            Home.BOT_SWITCH_COMMIT_PATH,
-            {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedEpoch: 3,
-              snapshotDigest: "a".repeat(64),
-            },
-          ],
-          [
-            Home.BOT_SWITCH_ABORT_PATH,
-            {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedNewEpoch: 3,
-              snapshotDigest: "a".repeat(64),
-            },
-          ],
-          [
-            Home.BOT_SWITCH_RENEW_LEASE_PATH,
-            {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedNewEpoch: 3,
-              snapshotDigest: "a".repeat(64),
-            },
-          ],
-          [
-            Home.BOT_SWITCH_CONFIRM_COORDINATOR_PATH,
-            {
-              targetMachineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedEpoch: 2,
-            },
-          ],
-          [
-            Home.BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
-            {
-              machineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedEpoch: 2,
-            },
-          ],
-          [
-            Home.BOT_SWITCH_RESTORE_SCHEDULES_PATH,
-            {
-              machineId: "machine-A",
-              botId: "bot-guard",
-              switchId: "switch-1",
-              expectedEpoch: 2,
-            },
-          ],
-        ];
-        for (const [route, body] of readOnlyCases) {
-          const response = yield* post(route, body, readOnly.token);
-          assert.equal(response.status, 403, `${route} must refuse a read-only link`);
-          assert.equal(response.body["error"], "insufficient_scope");
-        }
-        const probe = yield* post(
-          Home.BOT_SWITCH_PROBE_PATH,
-          { targetMachineId: "machine-A", botId: "bot-guard", sourceEpoch: 2 },
-          readOnly.token,
-        );
-        assert.equal(probe.status, 200);
-        const untouched = yield* db.transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            Effect.gen(function* () {
-              const files = yield* sql<{ readonly path: string; readonly content: string }>`
-                  SELECT path, content FROM bot_home_files WHERE bot_id = 'bot-guard'
-                `;
-              const coordinator = yield* sql<{
-                readonly active_machine_id: string;
-                readonly status: string;
-                readonly active_epoch: number;
-              }>`
-                  SELECT active_machine_id, status, active_epoch
-                  FROM bot_coordinator_state WHERE bot_id = 'bot-guard'
-                `;
-              const bots = yield* sql<{ readonly count: number }>`
-                  SELECT COUNT(*) AS count FROM bots
-                `;
-              return { files, coordinator, bots: Number(bots[0]?.count ?? 0) };
-            }),
-          ),
-        );
-        assert.deepEqual(untouched.files, [{ path: "SOUL.md", content: "# Original\n" }]);
-        assert.equal(untouched.coordinator[0]?.active_machine_id, "machine-H");
-        assert.equal(untouched.coordinator[0]?.status, "active");
-        assert.equal(untouched.coordinator[0]?.active_epoch, 2);
-        assert.equal(untouched.bots, 2);
-        assert.lengthOf(ingestCalls, 0);
-        assert.isFalse(yield* fs.exists(path.join(stateDir, "snapshots")));
-
-        for (const [route, body] of [readOnlyCases[0]!, readOnlyCases[1]!, readOnlyCases[3]!]) {
-          const missing = yield* post(route, body, operate.token);
-          assert.equal(missing.status, 403);
-          assert.equal(missing.body["error"], "grant_required");
-        }
-        const revokeBody = {
-          machineId: "machine-A",
-          botId: "bot-revoke",
-          supersededByEpoch: 3,
-          switchId: "switch-2",
-        };
-        const nowMs = yield* Clock.currentTimeMillis;
-        const signRevoke = (
-          key: typeof grantKey,
-          overrides: Partial<{
-            readonly botId: string;
-            readonly targetMachineId: string;
-            readonly epoch: number;
-            readonly switchId: string;
-            readonly expiresAt: number;
-          }> = {},
-        ) =>
-          BotSwitchGrant.signBotSwitchGrant(key, {
-            purpose: "revoke",
-            issuer: "machine-H",
-            targetMachineId: overrides.targetMachineId ?? "machine-A",
-            botId: overrides.botId ?? "bot-revoke",
-            epoch: overrides.epoch ?? 3,
-            switchId: overrides.switchId ?? "switch-2",
-            expiresAt: overrides.expiresAt ?? nowMs + 60_000,
-          });
-        const wrongKey = yield* signRevoke(wrongGrantKey);
-        const withWrongKey = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          { ...revokeBody, grant: wrongKey },
-          operate.token,
-        );
-        assert.equal(withWrongKey.status, 403);
-        assert.equal(withWrongKey.body["error"], "grant_invalid");
-        const expired = yield* signRevoke(grantKey, { expiresAt: nowMs - 1_000 });
-        const withExpired = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          { ...revokeBody, grant: expired },
-          operate.token,
-        );
-        assert.equal(withExpired.status, 403);
-        assert.equal(withExpired.body["error"], "grant_invalid");
-        const wrongBot = yield* signRevoke(grantKey, { botId: "bot-guard" });
-        const withWrongBot = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          { ...revokeBody, grant: wrongBot },
-          operate.token,
-        );
-        assert.equal(withWrongBot.status, 403);
-        assert.equal(withWrongBot.body["error"], "grant_invalid");
-        const wrongSwitch = yield* signRevoke(grantKey, { switchId: "switch-other" });
-        const withWrongSwitch = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          { ...revokeBody, grant: wrongSwitch },
-          operate.token,
-        );
-        assert.equal(withWrongSwitch.status, 403);
-        assert.equal(withWrongSwitch.body["error"], "grant_invalid");
-        const stillActive = yield* db.transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{ readonly active_machine_id: string; readonly status: string }>`
-                SELECT active_machine_id, status FROM bot_coordinator_state
-                WHERE bot_id = 'bot-revoke'
-              `,
-          ),
-        );
-        assert.equal(stillActive[0]?.active_machine_id, "machine-A");
-        assert.equal(stillActive[0]?.status, "active");
-
-        const validGrant = yield* signRevoke(grantKey);
-        const revoked = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          { ...revokeBody, grant: validGrant },
-          operate.token,
-        );
-        assert.equal(revoked.status, 200);
-        assert.deepEqual(revoked.body, { revoked: true, enforcedLocally: true });
-        const afterRevoke = yield* db.transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{
-                readonly active_machine_id: string;
-                readonly status: string;
-                readonly active_epoch: number;
-              }>`
-                SELECT active_machine_id, status, active_epoch FROM bot_coordinator_state
-                WHERE bot_id = 'bot-revoke'
-              `,
-          ),
-        );
-        assert.equal(afterRevoke[0]?.active_machine_id, "revoked-superseded");
-        assert.equal(afterRevoke[0]?.status, "recovering");
-        assert.equal(Number(afterRevoke[0]?.active_epoch), 3);
-
-        yield* db.transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            Effect.gen(function* () {
-              yield* sql`
-                INSERT INTO bots (bot_id, name, created_at, updated_at, status, active_epoch)
-                VALUES (
-                  'bot-foreign', 'Foreign', '2026-01-01T00:00:00.000Z',
-                  '2026-01-01T00:00:00.000Z', 'active', 3
-                )
-              `;
-              yield* sql`
-                INSERT INTO bot_coordinator_state (
-                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
-                  active_switch_id, home_machine_id, home_grant_public_key
-                ) VALUES (
-                  'bot-foreign', 'machine-A', 3, 'active', NULL, '2026-01-01T00:00:00.000Z',
-                  'switch-3', 'machine-OTHER', ${wrongGrantKey.publicKey}
-                )
-              `;
-            }),
-          ),
-        );
-        const foreignGrant = yield* signRevoke(grantKey, {
-          botId: "bot-foreign",
-          epoch: 4,
-          switchId: "switch-3",
-        });
-        const foreignRevoke = yield* post(
-          Home.BOT_SWITCH_REVOKE_PATH,
-          {
-            machineId: "machine-A",
-            botId: "bot-foreign",
-            supersededByEpoch: 4,
-            switchId: "switch-3",
-            grant: foreignGrant,
-          },
-          operate.token,
-        );
-        assert.equal(foreignRevoke.status, 403);
-        assert.equal(foreignRevoke.body["error"], "home_authority_mismatch");
-        const foreignState = yield* db.transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{
-                readonly active_machine_id: string;
-                readonly status: string;
-                readonly active_epoch: number;
-              }>`
-              SELECT active_machine_id, status, active_epoch FROM bot_coordinator_state
-              WHERE bot_id = 'bot-foreign'
-            `,
-          ),
-        );
-        assert.equal(foreignState[0]?.active_machine_id, "machine-A");
-        assert.equal(foreignState[0]?.status, "active");
-        assert.equal(Number(foreignState[0]?.active_epoch), 3);
-
-        const mirrored = yield* post(
-          Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
-          {
-            botId: "bot-guard",
-            chatId: "chat-home",
-            sourceMachineId: "machine-H",
-            epoch: 2,
-            events: [
-              {
-                originEventId: "event-2",
-                originSeq: 2,
-                role: "assistant",
-                text: "reply",
-                occurredAt: "2026-01-01T00:00:01.000Z",
-                generation: 1,
-                environmentId: "machine-H",
-                threadId: "thread-H",
-              },
-            ],
-          },
-          operate.token,
-        );
-        assert.equal(mirrored.status, 200, JSON.stringify(mirrored.body));
-        assert.lengthOf(ingestCalls, 1);
-      }).pipe(Effect.ensuring(Effect.promise(() => dispose())));
-    }),
-  ),
+            operate.token,
+          );
+          assert.equal(mirrored.status, 200, JSON.stringify(mirrored.body));
+          assert.lengthOf(ingestCalls, 1);
+        }).pipe(Effect.ensuring(Effect.promise(() => dispose())));
+      }),
+    ),
 );

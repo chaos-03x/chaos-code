@@ -405,7 +405,7 @@ export interface BotSwitchPeerActivateLocalCoordinatorInput {
   readonly botProfile?: BotSwitchTransferBotProfile;
   readonly homeChatId?: string;
   readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
-  /** The verified grant issuer's home machine id; future turns/revokes must match. */
+  /** The verified request issuer's home machine id; future turns/revokes must match. */
   readonly homeMachineId?: string;
   /** Lease expiry from a matching prepare, when this activation came through commit. */
   readonly leaseExpiresAt?: number;
@@ -427,10 +427,10 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
   readonly text: string;
   readonly chatId?: string;
   readonly timeoutMs?: number;
-  /** The grant-verified switch this turn belongs to; checked against local coordinator state. */
+  /** The verified request's switch; checked against local coordinator state. */
   readonly switchId?: string;
-  /** The verified grant's issuer; must match the bot's recorded home authority. */
-  readonly grantIssuer?: string;
+  /** The verified request's issuer; must match the bot's recorded home authority. */
+  readonly issuer?: string;
 }
 
 export interface BotSwitchPeerExecuteLocalTurnOutput {
@@ -478,12 +478,8 @@ export interface BotSwitchPeerMirrorEventsResult {
 export interface BotSwitchAuthenticatedPeer {
   readonly sessionId: string;
   readonly label: string;
-  /** The caller's own environment id, verified against its link pin by EnvironmentAuth. */
+  /** The caller's own environment id, sealed into its link session as the `penv` claim. */
   readonly peerEnvironmentId?: string;
-  /** The caller's grant signing public key, verified against its link pin by EnvironmentAuth. */
-  readonly peerGrantPublicKey?: string;
-  /** The id pinned to the caller's approved link; must equal the coordinator row for mirror-ingest. */
-  readonly pinnedPeerEnvironmentId?: string;
 }
 
 export interface BotSwitchPeerHttpRequest {
@@ -494,8 +490,8 @@ export interface BotSwitchPeerHttpRequest {
   readonly body: string;
   /** Present when the HTTP layer admitted a peer-link session for this request. */
   readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
-  /** Present when the HTTP layer verified the mutating call's signed grant. */
-  readonly verifiedGrant?: {
+  /** Present when the HTTP layer verified the mutating call's structured execution request. */
+  readonly verifiedRequest?: {
     readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
     readonly switchId: string;
     readonly issuer: string;
@@ -2214,7 +2210,9 @@ export const createBotSwitchPeerHttpHandler = (
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
       const homeContext =
-        request.verifiedGrant === undefined ? {} : { homeMachineId: request.verifiedGrant.issuer };
+        request.verifiedRequest === undefined
+          ? {}
+          : { homeMachineId: request.verifiedRequest.issuer };
       if (options.precheckLocalPrepare !== undefined) {
         const replay = yield* options.precheckLocalPrepare({
           machineId: payload.targetMachineId,
@@ -2227,7 +2225,7 @@ export const createBotSwitchPeerHttpHandler = (
         if (replay !== null) return peerHttpResponse(200, replay);
       }
       const leaseExpiresAt =
-        request.verifiedGrant?.expiresAt ??
+        request.verifiedRequest?.expiresAt ??
         DateTime.toEpochMillis(yield* DateTime.now) + 5 * 60 * 1000;
       const prepare = (transfer: BotSwitchPeerSnapshotTransfer) =>
         options.prepareLocalCoordinator!({
@@ -2494,11 +2492,11 @@ export const createBotSwitchPeerHttpHandler = (
         text: payload.text,
         ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
-        ...(request.verifiedGrant === undefined
+        ...(request.verifiedRequest === undefined
           ? {}
           : {
-              switchId: request.verifiedGrant.switchId,
-              grantIssuer: request.verifiedGrant.issuer,
+              switchId: request.verifiedRequest.switchId,
+              issuer: request.verifiedRequest.issuer,
             }),
       });
       return peerHttpResponse(200, {
@@ -2538,17 +2536,10 @@ export const createBotSwitchPeerHttpHandler = (
         return peerHttpResponse(400, { error: "invalid_epoch" });
       }
       const authenticatedSource = request.authenticatedPeer?.peerEnvironmentId;
-      const pinnedSource = request.authenticatedPeer?.pinnedPeerEnvironmentId;
-      if (
-        authenticatedSource === undefined ||
-        pinnedSource === undefined ||
-        authenticatedSource !== payload.sourceMachineId ||
-        pinnedSource !== payload.sourceMachineId
-      ) {
+      if (authenticatedSource === undefined || authenticatedSource !== payload.sourceMachineId) {
         return peerHttpResponse(409, {
           error: "coordinator_not_active",
-          reason:
-            "mirror-events requires the authenticated, pin-verified peer identity to match sourceMachineId",
+          reason: "mirror-events requires the authenticated peer identity to match sourceMachineId",
         });
       }
       if (payload.events.length > BOT_SWITCH_MAX_MIRROR_EVENTS) {
@@ -2605,9 +2596,9 @@ export const createBotSwitchPeerHttpHandler = (
         machineId: input.value.machineId,
         botId: input.value.botId,
         supersededByEpoch: input.value.supersededByEpoch,
-        ...(request.verifiedGrant === undefined
+        ...(request.verifiedRequest === undefined
           ? {}
-          : { homeMachineId: request.verifiedGrant.issuer }),
+          : { homeMachineId: request.verifiedRequest.issuer }),
       });
       return peerHttpResponse(200, { revoked: true, enforcedLocally: true });
     }

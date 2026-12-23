@@ -18,9 +18,8 @@ import type {
   BotHomeSnapshotShape,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
-import type * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
-import * as BotSwitchGrant from "./BotSwitchGrant.ts";
+import * as BotSwitchRequest from "./BotSwitchRequest.ts";
 
 export const COORDINATOR_STATUSES = ["active", "paused_switching", "recovering"] as const;
 export type CoordinatorStatus = (typeof COORDINATOR_STATUSES)[number];
@@ -484,8 +483,7 @@ export interface BotSwitchPeerTransportOptions {
   readonly authToken?: string;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
-  /** Signs the per-call grant the receiving machine verifies; absent in protocol tests. */
-  readonly grantKey?: PeerGrantKey.EnvironmentGrantKey["Service"];
+  /** This machine's environment id, sent as the structured request's issuer; absent in protocol tests. */
   readonly issuerMachineId?: string;
 }
 
@@ -757,6 +755,19 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
   }
   if (!response.ok) {
     const errorCode = decodePeerErrorPayload(text);
+    if (
+      Option.isSome(errorCode) &&
+      (errorCode.value.error === "grant_required" ||
+        errorCode.value.error === "grant_invalid" ||
+        errorCode.value.error === "grant_missing")
+    ) {
+      return yield* new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: input.operation,
+        reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}. That machine runs an older Chaos Code that still requires signed bot-switch grants; update both machines to the same version.`,
+        code: "protocol_version_mismatch",
+      });
+    }
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
       operation: input.operation,
@@ -784,7 +795,7 @@ export const executeRemoteBotTurn = (
     readonly url: string;
     readonly token?: string;
     readonly fetchImpl?: typeof fetch;
-    readonly grant?: string;
+    readonly request?: BotSwitchRequest.BotSwitchRequest;
   },
   input: BotSwitchExecuteTurnInput,
 ): Effect.Effect<BotSwitchExecuteTurnResult, BotSwitchPeerError> =>
@@ -801,7 +812,7 @@ export const executeRemoteBotTurn = (
       text: input.text,
       ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-      ...(target.grant === undefined ? {} : { grant: target.grant }),
+      ...(target.request === undefined ? {} : { request: target.request }),
     },
     decode: decodeExecuteTurnResult,
     fetchImpl: target.fetchImpl ?? fetch,
@@ -942,48 +953,32 @@ export const createHttpBotSwitchPeerTransport = (
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.floor(options.timeoutMs)
       : undefined;
-  const grantFor = (
-    machineId: string,
-    operation: string,
-    fields: {
-      readonly purpose: BotSwitchGrant.BotSwitchGrantPurpose;
-      readonly targetMachineId: string;
-      readonly botId: string;
-      readonly epoch: number;
-      readonly switchId: string;
-      readonly commandId?: string;
-      readonly textSha256?: string;
-    },
-  ): Effect.Effect<string | undefined, BotSwitchPeerError> => {
-    const grantKey = options.grantKey;
+  const requestFor = (fields: {
+    readonly purpose: BotSwitchRequest.BotSwitchRequestPurpose;
+    readonly targetMachineId: string;
+    readonly botId: string;
+    readonly epoch: number;
+    readonly switchId: string;
+    readonly commandId?: string;
+    readonly textSha256?: string;
+  }): Effect.Effect<BotSwitchRequest.BotSwitchRequest | undefined> => {
     const issuerMachineId = options.issuerMachineId;
-    if (grantKey === undefined || issuerMachineId === undefined) {
+    if (issuerMachineId === undefined) {
       return Effect.undefined;
     }
     return Effect.gen(function* () {
       const now = yield* DateTime.now;
-      const expiresAt = DateTime.toEpochMillis(now) + 5 * 60 * 1000;
-      return yield* BotSwitchGrant.signBotSwitchGrant(grantKey, {
+      return BotSwitchRequest.makeBotSwitchRequest({
         purpose: fields.purpose,
         issuer: issuerMachineId,
         targetMachineId: fields.targetMachineId,
         botId: fields.botId,
         epoch: fields.epoch,
         switchId: fields.switchId,
-        expiresAt,
+        expiresAt: DateTime.toEpochMillis(now) + 5 * 60 * 1000,
         ...(fields.commandId === undefined ? {} : { commandId: fields.commandId }),
         ...(fields.textSha256 === undefined ? {} : { textSha256: fields.textSha256 }),
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new BotSwitchPeerError({
-              machineId,
-              operation,
-              reason: `Could not sign the bot-switch grant: ${cause.message}`,
-              code: "grant_signing_failed",
-            }),
-        ),
-      );
+      });
     });
   };
   const post = Effect.fnUntraced(function* <A>(input: {
@@ -1034,7 +1029,7 @@ export const createHttpBotSwitchPeerTransport = (
       "BotSwitchPeerTransport.transferSnapshotAndMaterialize",
     )((input) =>
       Effect.gen(function* () {
-        const grant = yield* grantFor(input.targetMachineId, "transferSnapshotAndMaterialize", {
+        const request = yield* requestFor({
           purpose: "transfer-snapshot",
           targetMachineId: input.targetMachineId,
           botId: input.botId,
@@ -1055,7 +1050,7 @@ export const createHttpBotSwitchPeerTransport = (
             ...(input.botProfile === undefined ? {} : { botProfile: input.botProfile }),
             ...(input.homeChatId === undefined ? {} : { homeChatId: input.homeChatId }),
             ...(input.openWaits === undefined ? {} : { openWaits: input.openWaits }),
-            ...(grant === undefined ? {} : { grant }),
+            ...(request === undefined ? {} : { request }),
           },
           decode: decodeVerifiedSnapshot,
         });
@@ -1152,7 +1147,7 @@ export const createHttpBotSwitchPeerTransport = (
     ),
     revokeOldCoordinator: Effect.fn("BotSwitchPeerTransport.revokeOldCoordinator")((input) =>
       Effect.gen(function* () {
-        const grant = yield* grantFor(input.machineId, "revokeOldCoordinator", {
+        const request = yield* requestFor({
           purpose: "revoke",
           targetMachineId: input.machineId,
           botId: input.botId,
@@ -1168,7 +1163,7 @@ export const createHttpBotSwitchPeerTransport = (
             botId: input.botId,
             supersededByEpoch: input.supersededByEpoch,
             switchId: input.switchId,
-            ...(grant === undefined ? {} : { grant }),
+            ...(request === undefined ? {} : { request }),
           },
           decode: decodeRevokeAck,
         });
@@ -1414,12 +1409,6 @@ export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, Sq
       yield* sql`
         ALTER TABLE bot_coordinator_state
         ADD COLUMN home_machine_id TEXT
-      `;
-    }
-    if (!stateColumns.some((column) => column.name === "home_grant_public_key")) {
-      yield* sql`
-        ALTER TABLE bot_coordinator_state
-        ADD COLUMN home_grant_public_key TEXT
       `;
     }
     yield* sql`

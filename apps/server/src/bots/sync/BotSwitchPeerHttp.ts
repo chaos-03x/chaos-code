@@ -16,7 +16,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { verifyBotSwitchGrant } from "./BotSwitchGrant.ts";
+import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotChatHistoryMirror from "../runtime/BotChatHistoryMirror.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
@@ -82,13 +82,17 @@ export { BOT_SWITCH_PEER_MAX_BODY_BYTES };
 
 const NO_STORE = { "cache-control": "no-store" };
 
-const refusal = (status: number, error: string) =>
-  HttpServerResponse.jsonUnsafe({ error }, { status, headers: NO_STORE });
+const refusal = (status: number, error: string, message?: string) =>
+  HttpServerResponse.jsonUnsafe(message === undefined ? { error } : { error, message }, {
+    status,
+    headers: NO_STORE,
+  });
 
 /**
  * Admits a peer link's session on a bot switch endpoint, as `/mcp` and the linked-thread routes
  * do: no browser origin, the link's own bearer, and no managed policy turning links off here.
- * Mutating routes default to requiring an operate-capable session and a pin-verified peer identity.
+ * Mutating routes default to requiring an operate-capable session that carries the peer's
+ * environment id (`penv`), which proves the origin of its structured execution requests.
  */
 const admitPeer = Effect.fn("BotSwitchPeerHttp.admitPeer")(function* (
   options: { readonly allowReadOnly?: boolean; readonly requireIdentity?: boolean } = {},
@@ -106,10 +110,7 @@ const admitPeer = Effect.fn("BotSwitchPeerHttp.admitPeer")(function* (
   if (options.allowReadOnly !== true && client.value.access === "read-only") {
     return refusal(403, "insufficient_scope");
   }
-  if (
-    options.requireIdentity !== false &&
-    (client.value.peerEnvironmentId === undefined || client.value.peerGrantPublicKey === undefined)
-  ) {
+  if (options.requireIdentity !== false && client.value.peerEnvironmentId === undefined) {
     return refusal(403, "peer_identity_required");
   }
   return {
@@ -117,13 +118,7 @@ const admitPeer = Effect.fn("BotSwitchPeerHttp.admitPeer")(function* (
     label: client.value.label,
     ...(client.value.peerEnvironmentId === undefined
       ? {}
-      : {
-          peerEnvironmentId: String(client.value.peerEnvironmentId),
-          pinnedPeerEnvironmentId: String(client.value.peerEnvironmentId),
-        }),
-    ...(client.value.peerGrantPublicKey === undefined
-      ? {}
-      : { peerGrantPublicKey: client.value.peerGrantPublicKey }),
+      : { peerEnvironmentId: String(client.value.peerEnvironmentId) }),
   } satisfies BotSwitchAuthenticatedPeer;
 });
 
@@ -194,7 +189,7 @@ const route = (
   policy: {
     readonly allowReadOnly?: boolean;
     readonly requireIdentity?: boolean;
-    readonly grantPurpose?: "transfer-snapshot" | "execute-turn" | "revoke";
+    readonly requestPurpose?: BotSwitchRequestPurpose;
   } = {},
 ) =>
   HttpRouter.add(
@@ -211,15 +206,15 @@ const route = (
       const request = yield* HttpServerRequest.HttpServerRequest;
       const body = yield* readBoundedBody(request);
       if (Option.isNone(body)) return refusal(413, "body_too_large_or_unreadable");
-      let verifiedGrant: BotSwitchPeerHttpRequestGrant | undefined;
-      if (policy.grantPurpose !== undefined) {
-        const grantCheck = yield* verifyRequestGrant({
-          purpose: policy.grantPurpose,
+      let verifiedRequest: BotSwitchPeerHttpRequestVerification | undefined;
+      if (policy.requestPurpose !== undefined) {
+        const requestCheck = yield* verifyExecutionRequest({
+          purpose: policy.requestPurpose,
           body: body.value,
           peer: admitted,
         });
-        if (HttpServerResponse.isHttpServerResponse(grantCheck)) return grantCheck;
-        verifiedGrant = grantCheck;
+        if (HttpServerResponse.isHttpServerResponse(requestCheck)) return requestCheck;
+        verifiedRequest = requestCheck;
       }
       const answer = yield* handler({
         method: request.method,
@@ -227,7 +222,7 @@ const route = (
         headers: request.headers,
         body: body.value,
         authenticatedPeer: admitted,
-        ...(verifiedGrant === undefined ? {} : { verifiedGrant }),
+        ...(verifiedRequest === undefined ? {} : { verifiedRequest }),
       });
       return HttpServerResponse.jsonUnsafe(answer.body, {
         status: answer.status,
@@ -236,8 +231,8 @@ const route = (
     }),
   );
 
-type BotSwitchPeerHttpRequestGrant = {
-  readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
+type BotSwitchPeerHttpRequestVerification = {
+  readonly purpose: BotSwitchRequestPurpose;
   readonly switchId: string;
   readonly issuer: string;
   readonly expiresAt: number;
@@ -264,45 +259,131 @@ const bodyInteger = (record: Readonly<Record<string, unknown>>, key: string): nu
   return typeof value === "number" && Number.isInteger(value) ? value : null;
 };
 
-const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(function* (input: {
-  readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
-  readonly body: string;
-  readonly peer: BotSwitchAuthenticatedPeer;
-}): Effect.fn.Return<BotSwitchPeerHttpRequestGrant | HttpServerResponse.HttpServerResponse> {
-  const record = parseBodyRecord(input.body);
-  if (record === null) return refusal(400, "invalid_request");
-  const token = typeof record["grant"] === "string" ? record["grant"] : undefined;
-  if (token === undefined || token.trim().length === 0) {
-    return refusal(403, "grant_required");
-  }
-  if (input.peer.peerEnvironmentId === undefined || input.peer.peerGrantPublicKey === undefined) {
-    return refusal(403, "peer_identity_required");
-  }
-  const issuer = input.peer.peerEnvironmentId;
-  const publicKey = input.peer.peerGrantPublicKey;
-  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-  if (input.purpose === "transfer-snapshot") {
+const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionRequest")(
+  function* (input: {
+    readonly purpose: BotSwitchRequestPurpose;
+    readonly body: string;
+    readonly peer: BotSwitchAuthenticatedPeer;
+  }): Effect.fn.Return<
+    BotSwitchPeerHttpRequestVerification | HttpServerResponse.HttpServerResponse
+  > {
+    const record = parseBodyRecord(input.body);
+    if (record === null) return refusal(400, "invalid_request");
+    const rawRequest = record["request"];
+    if (rawRequest === undefined && typeof record["grant"] === "string") {
+      // Old peers still send a signed grant token; refuse it with a version-specific message.
+      return refusal(
+        409,
+        "protocol_version_mismatch",
+        "The other machine still sends signed bot-switch grants (protocol v1). Update both machines to the same Chaos Code version; signed grants are no longer accepted.",
+      );
+    }
+    if (rawRequest === undefined) {
+      return refusal(
+        400,
+        "invalid_request",
+        "This route needs a structured bot-switch execution request.",
+      );
+    }
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const reject = (
+      verified: Extract<ReturnType<typeof verifyBotSwitchRequest>, { readonly ok: false }>,
+    ) =>
+      refusal(
+        verified.code === "protocol_version_mismatch"
+          ? 409
+          : verified.code === "request_invalid"
+            ? 400
+            : 403,
+        verified.code,
+        verified.message,
+      );
+    if (input.purpose === "transfer-snapshot") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const switchId = bodyString(record, "switchId");
+      const expectedNewEpoch = bodyInteger(record, "expectedNewEpoch");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        switchId === null ||
+        expectedNewEpoch === null
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: expectedNewEpoch,
+          switchId,
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+          }
+        : reject(verified);
+    }
+    if (input.purpose === "execute-turn") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const commandId = bodyString(record, "commandId");
+      const text = typeof record["text"] === "string" ? record["text"] : null;
+      const expectedEpoch = bodyInteger(record, "expectedEpoch");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        commandId === null ||
+        text === null ||
+        expectedEpoch === null
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: expectedEpoch,
+          commandId,
+          textSha256: sha256Hex(new TextEncoder().encode(text)),
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+          }
+        : reject(verified);
+    }
     const botId = bodyString(record, "botId");
-    const targetMachineId = bodyString(record, "targetMachineId");
+    const machineId = bodyString(record, "machineId");
     const switchId = bodyString(record, "switchId");
-    const expectedNewEpoch = bodyInteger(record, "expectedNewEpoch");
-    if (
-      botId === null ||
-      targetMachineId === null ||
-      switchId === null ||
-      expectedNewEpoch === null
-    ) {
+    const supersededByEpoch = bodyInteger(record, "supersededByEpoch");
+    if (botId === null || machineId === null || switchId === null || supersededByEpoch === null) {
       return refusal(400, "invalid_request");
     }
-    const verified = verifyBotSwitchGrant({
-      token,
-      publicKey,
+    const verified = verifyBotSwitchRequest({
+      raw: rawRequest,
+      sessionIssuer: input.peer.peerEnvironmentId,
       expected: {
         purpose: input.purpose,
-        issuer,
-        targetMachineId,
+        targetMachineId: machineId,
         botId,
-        epoch: expectedNewEpoch,
+        epoch: supersededByEpoch,
         switchId,
       },
       nowMs,
@@ -310,79 +391,13 @@ const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(fun
     return verified.ok
       ? {
           purpose: input.purpose,
-          switchId: verified.grant.switchId,
-          issuer,
-          expiresAt: verified.grant.expiresAt,
+          switchId: verified.request.switchId,
+          issuer: verified.request.issuer,
+          expiresAt: verified.request.expiresAt,
         }
-      : refusal(403, "grant_invalid");
-  }
-  if (input.purpose === "execute-turn") {
-    const botId = bodyString(record, "botId");
-    const targetMachineId = bodyString(record, "targetMachineId");
-    const commandId = bodyString(record, "commandId");
-    const text = typeof record["text"] === "string" ? record["text"] : null;
-    const expectedEpoch = bodyInteger(record, "expectedEpoch");
-    if (
-      botId === null ||
-      targetMachineId === null ||
-      commandId === null ||
-      text === null ||
-      expectedEpoch === null
-    ) {
-      return refusal(400, "invalid_request");
-    }
-    const verified = verifyBotSwitchGrant({
-      token,
-      publicKey,
-      expected: {
-        purpose: input.purpose,
-        issuer,
-        targetMachineId,
-        botId,
-        epoch: expectedEpoch,
-        commandId,
-        textSha256: sha256Hex(new TextEncoder().encode(text)),
-      },
-      nowMs,
-    });
-    return verified.ok
-      ? {
-          purpose: input.purpose,
-          switchId: verified.grant.switchId,
-          issuer,
-          expiresAt: verified.grant.expiresAt,
-        }
-      : refusal(403, "grant_invalid");
-  }
-  const botId = bodyString(record, "botId");
-  const machineId = bodyString(record, "machineId");
-  const switchId = bodyString(record, "switchId");
-  const supersededByEpoch = bodyInteger(record, "supersededByEpoch");
-  if (botId === null || machineId === null || switchId === null || supersededByEpoch === null) {
-    return refusal(400, "invalid_request");
-  }
-  const verified = verifyBotSwitchGrant({
-    token,
-    publicKey,
-    expected: {
-      purpose: input.purpose,
-      issuer,
-      targetMachineId: machineId,
-      botId,
-      epoch: supersededByEpoch,
-      switchId,
-    },
-    nowMs,
-  });
-  return verified.ok
-    ? {
-        purpose: input.purpose,
-        switchId: verified.grant.switchId,
-        issuer,
-        expiresAt: verified.grant.expiresAt,
-      }
-    : refusal(403, "grant_invalid");
-});
+      : reject(verified);
+  },
+);
 
 type BotSwitchDatabase = Pick<BotPersistence.BotDatabase["Service"], "transaction">;
 
@@ -1728,9 +1743,6 @@ export const makeActivateLocalCoordinator =
               if (!columns.has("home_machine_id")) {
                 yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_machine_id TEXT`;
               }
-              if (!columns.has("home_grant_public_key")) {
-                yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_grant_public_key TEXT`;
-              }
               yield* sql`
                 INSERT INTO bot_coordinator_state (
                   bot_id, active_machine_id, active_epoch, status, pending_switch_id,
@@ -2697,7 +2709,7 @@ export const checkLocalCoordinatorActive = (
         if (input.expectedSwitchId !== undefined) {
           if (!stateColumns.has("active_switch_id")) {
             return yield* notActive(
-              `bot ${input.botId} has no recorded active switch for grant ${input.expectedSwitchId}`,
+              `bot ${input.botId} has no recorded active switch for ${input.expectedSwitchId}`,
             );
           }
           if (activeSwitchId !== input.expectedSwitchId) {
@@ -2914,7 +2926,7 @@ export const makeExecuteLocalTurnGate =
       botId: input.botId,
       expectedEpoch: input.expectedEpoch,
       ...(input.switchId === undefined ? {} : { expectedSwitchId: input.switchId }),
-      ...(input.grantIssuer === undefined ? {} : { expectedHomeMachineId: input.grantIssuer }),
+      ...(input.issuer === undefined ? {} : { expectedHomeMachineId: input.issuer }),
     }).pipe(
       Effect.flatMap((active) => {
         const homeMachineId = active.homeMachineId;
@@ -3355,15 +3367,15 @@ export const layer = Layer.unwrap(
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
-      route(BOT_SWITCH_TRANSFER_PATH, handler, { grantPurpose: "transfer-snapshot" }),
+      route(BOT_SWITCH_TRANSFER_PATH, handler, { requestPurpose: "transfer-snapshot" }),
       route(BOT_SWITCH_COMMIT_PATH, handler, {}),
       route(BOT_SWITCH_ABORT_PATH, handler, {}),
       route(BOT_SWITCH_RENEW_LEASE_PATH, handler, {}),
       route(BOT_SWITCH_CONFIRM_COORDINATOR_PATH, handler, {}),
       route(BOT_SWITCH_DEMOTE_SCHEDULES_PATH, handler, {}),
       route(BOT_SWITCH_RESTORE_SCHEDULES_PATH, handler, {}),
-      route(BOT_SWITCH_REVOKE_PATH, handler, { grantPurpose: "revoke" }),
-      route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { grantPurpose: "execute-turn" }),
+      route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
+      route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
       route(BOT_SWITCH_MIRROR_EVENTS_PATH, handler, {}),
     );
   }),

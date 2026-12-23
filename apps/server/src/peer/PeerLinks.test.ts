@@ -154,21 +154,6 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       );
       expect(authenticated.peerLink).toBe(true);
       expect(authenticated.peerEnvironmentId).toBe(laptop.environmentId);
-      // The linking record pins both the claimed id we sent and the peer id we verified.
-      const storedPin = yield* a.sql<{
-        readonly peer_environment_id: string | null;
-        readonly pinned_peer_environment_id: string | null;
-      }>`
-        SELECT peer_environment_id, pinned_peer_environment_id
-        FROM peer_environment_links
-        WHERE environment_id = ${box.environmentId}
-      `;
-      expect(storedPin).toEqual([
-        {
-          peer_environment_id: laptop.environmentId,
-          pinned_peer_environment_id: box.environmentId,
-        },
-      ]);
       // B lists the link under A's name, where it can be revoked.
       expect((yield* linkedSessions(b)).map((session) => session.client.label)).toEqual([
         "T3 Code · Laptop",
@@ -210,6 +195,101 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "re-pairing the same environment after a reinstall with fresh key material works without forgetting the link",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        // A first installation links; then the same machine is reinstalled: same environment id,
+        // brand new secret store and database, so its session material is all new.
+        const first = yield* makeA(laptop);
+        const pairing = yield* b.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        });
+        yield* first.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+        const reinstalled = yield* makeA(laptop);
+        const again = yield* b.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        });
+        const linked = yield* reinstalled.links.link({
+          url: b.url,
+          pairingCode: again.credential,
+          access: "auto",
+        });
+        expect(linked.environmentId).toBe(box.environmentId);
+        expect((yield* reinstalled.links.list).map(({ environmentId }) => environmentId)).toEqual([
+          box.environmentId,
+        ]);
+        const resolved = yield* reinstalled.links.resolve(box.environmentId);
+        const authenticated = yield* b.auth.authenticateMcpClient(
+          HttpServerRequest.fromWeb(
+            new Request("http://127.0.0.1/mcp", {
+              headers: { authorization: `Bearer ${resolved.token}` },
+            }),
+          ),
+        );
+        expect(authenticated.peerEnvironmentId).toBe(laptop.environmentId);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "an environment-id change requires naming the old link and does not inherit its identity or access",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        const a = yield* makeA(laptop);
+        yield* a.links.link({
+          url: b.url,
+          pairingCode: (yield* b.auth.issuePairingCredential({
+            access: "auto",
+            purpose: "peer-link",
+          })).credential,
+          access: "auto",
+        });
+        // The same address now answers as a new environment identity (reinstalled/restored).
+        const box2 = descriptorOf("environment-box-2", "Box");
+        yield* Ref.set(b.descriptor, box2);
+        const code = yield* b.auth.issuePairingCredential({
+          access: "read-only",
+          purpose: "peer-link",
+        });
+        const unacknowledged = yield* a.links
+          .link({ url: b.url, pairingCode: code.credential, access: "read-only" })
+          .pipe(Effect.flip);
+        expect(unacknowledged.reason).toBe("identity_changed");
+        expect(unacknowledged.previousEnvironmentId).toBe(box.environmentId);
+        // Nothing changed: the old link is still the only one, pointing at the old identity.
+        expect((yield* a.links.list).map(({ environmentId }) => environmentId)).toEqual([
+          box.environmentId,
+        ]);
+        const reboundCode = yield* b.auth.issuePairingCredential({
+          access: "read-only",
+          purpose: "peer-link",
+        });
+        const rebound = yield* a.links.link({
+          url: b.url,
+          pairingCode: reboundCode.credential,
+          access: "read-only",
+          replacesEnvironmentId: box.environmentId,
+        });
+        expect(rebound).toMatchObject({ environmentId: box2.environmentId, access: "read-only" });
+        const listed = yield* a.links.list;
+        expect(listed.map(({ environmentId, access }) => [environmentId, access])).toEqual([
+          [box2.environmentId, "read-only"],
+        ]);
+        const rows = yield* a.sql<{ readonly environment_id: string }>`
+          SELECT environment_id FROM peer_environment_links ORDER BY environment_id
+        `;
+        expect(rows).toEqual([{ environment_id: String(box2.environmentId) }]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("the peer names a linked environment by its current name after it is renamed", () =>

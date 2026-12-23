@@ -586,8 +586,6 @@ export const AuthMcpClientRegistration = Schema.Struct({
   token_endpoint_auth_method: Schema.optionalKey(Schema.String),
   /** A linked environment declares its own id, sealed into its peer-link session. */
   peer_environment_id: Schema.optionalKey(TrimmedNonEmptyString),
-  /** Public key the linked environment signs bot-switch grants with, pinned at approval. */
-  peer_grant_public_key: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type AuthMcpClientRegistration = typeof AuthMcpClientRegistration.Type;
 

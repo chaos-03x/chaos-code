@@ -41,7 +41,6 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
-import * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
@@ -64,7 +63,7 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
-import * as BotSwitchGrant from "../sync/BotSwitchGrant.ts";
+import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
@@ -598,9 +597,6 @@ export const makeBotConnectorInboundDispatcher = (
         conversation: botConversation,
         threadManagement,
         peerLinks: Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks)),
-        grantKey: Option.getOrUndefined(
-          yield* Effect.serviceOption(PeerGrantKey.EnvironmentGrantKey),
-        ),
         mirror: Option.getOrUndefined(
           yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
         ),
@@ -2453,7 +2449,6 @@ interface BotCoordinatorTurnServices {
   readonly database: BotPersistence.BotDatabase["Service"];
   readonly repository: BotRepository.BotRepository["Service"];
   readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
-  readonly grantKey: PeerGrantKey.EnvironmentGrantKey["Service"] | undefined;
   readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
   readonly conversation: BotConversationService.BotConversationService["Service"] | undefined;
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined;
@@ -2947,14 +2942,6 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         "peer_link_unavailable",
       );
     }
-    const grantKey = services.grantKey;
-    if (grantKey === undefined) {
-      return yield* botCoordinatorTurnFailure(
-        activeMachineId,
-        "no grant signing key is available on this machine",
-        "grant_signer_unavailable",
-      );
-    }
     const activeSwitchId =
       coordinator.active_switch_id !== null && coordinator.active_switch_id.trim().length > 0
         ? coordinator.active_switch_id
@@ -2989,33 +2976,25 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
                   botCoordinatorTurnFailure(
                     activeMachineId,
                     `bot ${input.botId} has no switch authorizing a turn on ${activeMachineId}`,
-                    "grant_unavailable",
+                    "switch_unavailable",
                   ),
               ),
             );
-    const grantExpiresAt =
+    const requestExpiresAt =
       DateTime.toEpochMillis(yield* DateTime.now) +
       Math.max(120_000, Math.min(5 * 60_000, (input.timeoutMs ?? 30_000) + 60_000));
     const textSha256 = NodeCrypto.createHash("sha256").update(input.text, "utf8").digest("hex");
-    const grant = yield* BotSwitchGrant.signBotSwitchGrant(grantKey, {
+    const request = BotSwitchRequest.makeBotSwitchRequest({
       purpose: "execute-turn",
       issuer: machineId,
       targetMachineId: activeMachineId,
       botId: input.botId,
       epoch: Number(coordinator.active_epoch),
       switchId: activeSwitchId,
-      expiresAt: grantExpiresAt,
+      expiresAt: requestExpiresAt,
       commandId,
       textSha256,
-    }).pipe(
-      Effect.mapError((cause) =>
-        botCoordinatorTurnFailure(
-          activeMachineId,
-          `the turn grant could not be signed: ${cause.message}`,
-          "grant_signing_failed",
-        ),
-      ),
-    );
+    });
     const peer = yield* services.peerLinks
       .resolve(EnvironmentId.make(activeMachineId))
       .pipe(
@@ -3032,7 +3011,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         url: peer.url,
         token: peer.token,
         fetchImpl: peer.fetchImpl,
-        grant,
+        request,
       },
       {
         targetMachineId: activeMachineId,
@@ -3085,9 +3064,6 @@ export const executeBotTurnOnActiveCoordinator = Effect.fn(
       database,
       repository,
       peerLinks: Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks)),
-      grantKey: Option.getOrUndefined(
-        yield* Effect.serviceOption(PeerGrantKey.EnvironmentGrantKey),
-      ),
       mirror: Option.getOrUndefined(
         yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
       ),
@@ -4541,9 +4517,6 @@ export const layerServerIntegrations: Layer.Layer<
       conversation: botConversation,
       threadManagement,
       peerLinks: Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks)),
-      grantKey: Option.getOrUndefined(
-        yield* Effect.serviceOption(PeerGrantKey.EnvironmentGrantKey),
-      ),
       mirror: Option.getOrUndefined(
         yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
       ),
@@ -5190,7 +5163,6 @@ export const layerServerIntegrations: Layer.Layer<
 export const makePeerLinksBotSwitchTransport = (input: {
   readonly peerLinks: PeerLinks.PeerLinks["Service"];
   readonly environmentId: EnvironmentId;
-  readonly grantKey: PeerGrantKey.EnvironmentGrantKey["Service"];
 }): BotCoordinatorSwitch.BotSwitchPeerTransport => {
   const currentEnvironmentId = input.environmentId;
   const supportsMachine = (machineId: string) => machineId !== String(currentEnvironmentId);
@@ -5215,7 +5187,6 @@ export const makePeerLinksBotSwitchTransport = (input: {
           resolveBaseUrl: () => resolved.url,
           authToken: resolved.token,
           fetchImpl: resolved.fetchImpl,
-          grantKey: input.grantKey,
           issuerMachineId: String(currentEnvironmentId),
         }),
       ),

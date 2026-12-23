@@ -360,7 +360,6 @@ const mintPeerLinkCode = async (origin: string, sessionToken: string): Promise<s
 interface TestPeerSession {
   readonly token: string;
   readonly peerEnvironmentId: string;
-  readonly privateKey: NodeCrypto.KeyObject;
 }
 
 const sha256HexText = (text: string): string =>
@@ -372,10 +371,6 @@ const mintPeerLinkSession = async (
   peerEnvironmentId = "takeover-proof-peer",
 ): Promise<TestPeerSession> => {
   const redirectUri = "http://127.0.0.1/t3code-peer-link";
-  const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
-  const peerGrantPublicKey = publicKey
-    .export({ type: "spki", format: "der" })
-    .toString("base64url");
   const registered = await jsonRequest(`${origin}/oauth/mcp/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -384,7 +379,6 @@ const mintPeerLinkSession = async (
       redirect_uris: [redirectUri],
       software_id: "t3code-peer-link",
       peer_environment_id: peerEnvironmentId,
-      peer_grant_public_key: peerGrantPublicKey,
     }),
   });
   if (registered.status !== 201) {
@@ -444,13 +438,13 @@ const mintPeerLinkSession = async (
   if (typeof accessToken !== "string" || accessToken.length === 0) {
     throw proofError("oauth token returned no access_token");
   }
-  return { token: accessToken, peerEnvironmentId, privateKey };
+  return { token: accessToken, peerEnvironmentId };
 };
 
-const signPeerGrant = (
+const makePeerRequest = (
   session: TestPeerSession,
   fields: {
-    readonly purpose: "transfer-snapshot" | "execute-turn";
+    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
     readonly targetMachineId: string;
     readonly botId: string;
     readonly epoch: number;
@@ -459,38 +453,27 @@ const signPeerGrant = (
     readonly commandId?: string;
     readonly textSha256?: string;
   },
-): string => {
-  const payload = Buffer.from(
-    JSON.stringify({
-      v: 1,
-      purpose: fields.purpose,
-      issuer: session.peerEnvironmentId,
-      targetMachineId: fields.targetMachineId,
-      botId: fields.botId,
-      epoch: fields.epoch,
-      switchId: fields.switchId,
-      expiresAt: fields.expiresAt ?? 4_102_444_800_000,
-      ...(fields.commandId === undefined ? {} : { commandId: fields.commandId }),
-      ...(fields.textSha256 === undefined ? {} : { textSha256: fields.textSha256 }),
-    }),
-    "utf8",
-  ).toString("base64url");
-  const signature = NodeCrypto.sign(
-    null,
-    Buffer.from(payload, "utf8"),
-    session.privateKey,
-  ).toString("base64url");
-  return `${payload}.${signature}`;
-};
+) => ({
+  v: 2,
+  purpose: fields.purpose,
+  issuer: session.peerEnvironmentId,
+  targetMachineId: fields.targetMachineId,
+  botId: fields.botId,
+  epoch: fields.epoch,
+  switchId: fields.switchId,
+  expiresAt: fields.expiresAt ?? 4_102_444_800_000,
+  ...(fields.commandId === undefined ? {} : { commandId: fields.commandId }),
+  ...(fields.textSha256 === undefined ? {} : { textSha256: fields.textSha256 }),
+});
 
-const signTestGrant = (session: TestPeerSession, body: Record<string, unknown>): string => {
+const testPeerRequest = (session: TestPeerSession, body: Record<string, unknown>) => {
   const text = String(body["text"] ?? "");
   const commandId = String(body["commandId"] ?? "");
   const switchId =
     typeof body["switchId"] === "string" && body["switchId"].length > 0
       ? body["switchId"]
       : "takeover-proof-switch";
-  return signPeerGrant(session, {
+  return makePeerRequest(session, {
     purpose: "execute-turn",
     targetMachineId: String(body["targetMachineId"] ?? ""),
     botId: String(body["botId"] ?? ""),
@@ -513,7 +496,7 @@ const postExecuteTurn = async (
       ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer.token}` }),
     },
     body: JSON.stringify(
-      bearer === undefined ? body : { ...body, grant: signTestGrant(bearer, body) },
+      bearer === undefined ? body : { ...body, request: testPeerRequest(bearer, body) },
     ),
   });
 
@@ -1130,8 +1113,8 @@ it.live(
             db.prepare(
               "INSERT INTO bot_coordinator_state (" +
                 "bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at, " +
-                "active_switch_id, home_machine_id, home_grant_public_key" +
-                ") VALUES (?, 'machine-OTHER', 1, 'recovering', NULL, ?, 'switch-conflict', 'machine-OTHER-HOME', NULL)",
+                "active_switch_id, home_machine_id" +
+                ") VALUES (?, 'machine-OTHER', 1, 'recovering', NULL, ?, 'switch-conflict', 'machine-OTHER-HOME')",
             ).run(bot2Id, "2025-01-01T00:00:00.000Z");
           });
           const failedMove = yield* clientH[WS_METHODS.botSwitchMove]({
@@ -1484,10 +1467,10 @@ it.live(
               }),
             }),
           );
-          assert.equal(missingGrant.status, 403);
+          assert.equal(missingGrant.status, 400);
           assert.equal(
-            parseJson("missing-grant execute-turn", missingGrant.text)["error"],
-            "grant_required",
+            parseJson("missing-request execute-turn", missingGrant.text)["error"],
+            "invalid_request",
           );
           const invalidGrant = yield* tryPromise(() =>
             jsonRequest(`${procA2.origin}/bot-switch/execute-turn`, {
@@ -1507,10 +1490,14 @@ it.live(
               }),
             }),
           );
-          assert.equal(invalidGrant.status, 403);
+          assert.equal(invalidGrant.status, 409);
           assert.equal(
-            parseJson("invalid-grant execute-turn", invalidGrant.text)["error"],
-            "grant_invalid",
+            parseJson("legacy-grant execute-turn", invalidGrant.text)["error"],
+            "protocol_version_mismatch",
+          );
+          assert.match(
+            String(parseJson("legacy-grant execute-turn", invalidGrant.text)["message"]),
+            /Update both machines/,
           );
 
           const staleBot2StateA2 = queryRows<CoordinatorRow>(
@@ -1603,7 +1590,7 @@ it.live(
                 commandId: pausedTurnCommand,
                 text: pausedTurnText,
                 timeoutMs: 5_000,
-                grant: signPeerGrant(coldHome, {
+                request: makePeerRequest(coldHome, {
                   purpose: "execute-turn",
                   targetMachineId: envB,
                   botId: bot3Id,
@@ -1639,7 +1626,7 @@ it.live(
             blobs: bundle.blobs,
             botProfile: { name: "Cold Replay Bot", status: "active" },
             homeChatId: `home:${coldBotId}`,
-            grant: signPeerGrant(coldHome, {
+            request: makePeerRequest(coldHome, {
               purpose: "transfer-snapshot",
               targetMachineId: envB,
               botId: coldBotId,
@@ -1817,7 +1804,7 @@ it.live(
               expectedNewEpoch: 2,
               manifest: disabledBundle.manifest,
               blobs: disabledBundle.blobs,
-              grant: signPeerGrant(disabledPeer, {
+              request: makePeerRequest(disabledPeer, {
                 purpose: "transfer-snapshot",
                 targetMachineId: envDisabled,
                 botId: "disabled-bot",

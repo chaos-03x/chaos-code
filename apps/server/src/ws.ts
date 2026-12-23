@@ -22,7 +22,6 @@ import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts"
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
-import * as PeerGrantKey from "./peer/PeerGrantKey.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
@@ -3810,7 +3809,6 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const peerLinks = yield* PeerLinks.PeerLinks;
-      const peerGrantKey = yield* PeerGrantKey.EnvironmentGrantKey;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const config = yield* ServerConfig.ServerConfig;
       const botAnswer = yield* BotAnswerService.BotAnswerService;
@@ -5268,7 +5266,6 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   const transport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
                     peerLinks,
                     environmentId: currentEnvironmentId,
-                    grantKey: peerGrantKey,
                   });
                   const state = yield* botCoordinatorSwitch
                     .getCoordinatorState(input.botId)
@@ -5382,7 +5379,6 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   : BotRuntimeLayer.makePeerLinksBotSwitchTransport({
                       peerLinks,
                       environmentId: currentEnvironmentId,
-                      grantKey: peerGrantKey,
                     });
               const result = yield* botCoordinatorSwitch.moveBot({
                 botId: input.botId,

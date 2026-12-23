@@ -25,7 +25,6 @@ import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
-import * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
 
@@ -95,7 +94,6 @@ const appLayer = (env: ForwardingEnv, peerUrl: string) => {
     database,
     serverEnvironmentLayer,
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
-    PeerGrantKey.layerTest(),
   ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
 };
 
