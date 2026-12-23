@@ -1656,6 +1656,20 @@ it.effect(
                 reason: "a refused move must never transfer a snapshot",
               }),
             ),
+          commitSnapshotActivation: (input) =>
+            Effect.succeed({
+              activated: true as const,
+              snapshotDigest: input.snapshotDigest,
+              materializedDir: "/refused",
+              verifiedFiles: 0,
+              leaseExpiresAt: 4_102_444_800_000,
+              ready: true,
+              activeSessionBindings: 1,
+            }),
+          abortSnapshotActivation: () =>
+            Effect.succeed({ aborted: true as const, clearedCoordinator: false }),
+          demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+          restoreSourceSchedules: () => Effect.void,
         };
         yield* coordinator.registerCoordinator("bot-1", "machine-A");
         yield* home.syncFile("bot-1", "SOUL.md", "# Soul\n");
@@ -2157,6 +2171,20 @@ it.effect("moveBot sends the bot profile, Home chat and open waits but never a s
               verifiedFiles: input.manifest.files.length,
             };
           }),
+        commitSnapshotActivation: (input) =>
+          Effect.succeed({
+            activated: true as const,
+            snapshotDigest: input.snapshotDigest,
+            materializedDir: `${env.root}/materialized`,
+            verifiedFiles: 3,
+            leaseExpiresAt: 4_102_444_800_000,
+            ready: true,
+            activeSessionBindings: 1,
+          }),
+        abortSnapshotActivation: () =>
+          Effect.succeed({ aborted: true as const, clearedCoordinator: false }),
+        demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+        restoreSourceSchedules: () => Effect.void,
       };
       const moved = yield* coordinator.moveBot({
         botId: "bot-1",

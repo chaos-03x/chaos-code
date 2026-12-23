@@ -2270,6 +2270,19 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
           "coordinator_not_active",
         );
       }
+      yield* confirmLocalCoordinatorLease({
+        database,
+        environmentId: input.environmentId,
+        botId: input.botId,
+        coordinator,
+      }).pipe(
+        Effect.mapError((cause) =>
+          dispatchError(
+            `Bot ${input.botId} coordinator lease could not be confirmed: ${cause.reason}`,
+            cause.code ?? "coordinator_unconfirmed",
+          ),
+        ),
+      );
     }
   }
   // The conversation role is read from `chat_bindings` before any control state: a chat thread
@@ -2451,6 +2464,7 @@ interface BotCoordinatorTurnRow {
   readonly active_epoch: number;
   readonly status: string;
   readonly active_switch_id: string | null;
+  readonly home_machine_id: string | null;
 }
 
 const BOT_COORDINATOR_SENTINEL_MACHINES = new Set(["restore-pending", "revoked-superseded"]);
@@ -2476,7 +2490,7 @@ const readBotCoordinatorTurnState = (
         SqlClient.SqlClient,
         (sql) =>
           sql<BotCoordinatorTurnRow>`
-            SELECT active_machine_id, active_epoch, status, active_switch_id
+            SELECT active_machine_id, active_epoch, status, active_switch_id, home_machine_id
             FROM bot_coordinator_state
             WHERE bot_id = ${botId}
             LIMIT 1
@@ -2484,6 +2498,66 @@ const readBotCoordinatorTurnState = (
       ),
     )
     .pipe(Effect.map((rows) => rows[0] ?? null));
+
+const coordinatorLeaseCaches = new WeakMap<object, Map<string, number>>();
+const coordinatorLeaseCacheFor = (database: object): Map<string, number> => {
+  let cache = coordinatorLeaseCaches.get(database);
+  if (cache === undefined) {
+    cache = new Map<string, number>();
+    coordinatorLeaseCaches.set(database, cache);
+  }
+  return cache;
+};
+
+const confirmLocalCoordinatorLease = Effect.fnUntraced(function* (input: {
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly environmentId: EnvironmentId;
+  readonly botId: string;
+  readonly coordinator: Pick<
+    BotCoordinatorTurnRow,
+    "active_epoch" | "active_switch_id" | "home_machine_id"
+  >;
+}) {
+  const localMachineId = String(input.environmentId);
+  const homeMachineId = input.coordinator.home_machine_id;
+  if (homeMachineId === null || homeMachineId === localMachineId) return;
+  const switchId = input.coordinator.active_switch_id;
+  if (switchId === null || switchId.trim().length === 0) {
+    return yield* botCoordinatorTurnFailure(
+      localMachineId,
+      `bot ${input.botId} has no switch authorizing its coordinator lease`,
+      "coordinator_not_active",
+    );
+  }
+  const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+  if (peerLinks === undefined) {
+    return yield* botCoordinatorTurnFailure(
+      homeMachineId,
+      `bot ${input.botId} cannot re-confirm its coordinator lease with ${homeMachineId}`,
+      "coordinator_unconfirmed",
+    );
+  }
+  const confirm = BotCoordinatorSwitch.makeCoordinatorConfirmation({
+    cache: coordinatorLeaseCacheFor(input.database),
+    localMachineId,
+    peerLinks,
+  });
+  yield* confirm({
+    homeMachineId,
+    botId: input.botId,
+    expectedEpoch: Number(input.coordinator.active_epoch),
+    switchId,
+  }).pipe(
+    Effect.asVoid,
+    Effect.mapError((cause) =>
+      botCoordinatorTurnFailure(
+        homeMachineId,
+        `bot ${input.botId} coordinator lease could not be confirmed: ${cause.reason}`,
+        cause.code ?? "coordinator_unconfirmed",
+      ),
+    ),
+  );
+});
 
 const resolveBotTurnChat = (
   repository: BotRepository.BotRepository["Service"],
@@ -2857,6 +2931,12 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
       );
     }
     if (coordinator.active_machine_id === machineId) {
+      yield* confirmLocalCoordinatorLease({
+        database: services.database,
+        environmentId: services.environmentId,
+        botId: input.botId,
+        coordinator,
+      });
       return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
     }
     const activeMachineId = coordinator.active_machine_id;
@@ -5162,6 +5242,45 @@ export const makePeerLinksBotSwitchTransport = (input: {
       overPeer(request.targetMachineId, "transferSnapshotAndMaterialize", (transport) =>
         transport.transferSnapshotAndMaterialize(request),
       ),
+    ),
+    commitSnapshotActivation: Effect.fn("BotSwitchPeerTransport.commitSnapshotActivation")(
+      (request) =>
+        overPeer(request.targetMachineId, "commitSnapshotActivation", (transport) =>
+          transport.commitSnapshotActivation(request),
+        ),
+    ),
+    abortSnapshotActivation: Effect.fn("BotSwitchPeerTransport.abortSnapshotActivation")(
+      (request) =>
+        overPeer(request.targetMachineId, "abortSnapshotActivation", (transport) =>
+          transport.abortSnapshotActivation(request),
+        ),
+    ),
+    renewSnapshotLease: Effect.fn("BotSwitchPeerTransport.renewSnapshotLease")((request) =>
+      overPeer(request.targetMachineId, "renewSnapshotLease", (transport) =>
+        transport.renewSnapshotLease === undefined
+          ? Effect.fail(
+              new BotCoordinatorSwitch.BotSwitchPeerError({
+                machineId: request.targetMachineId,
+                operation: "renewSnapshotLease",
+                reason: "the transport cannot renew snapshot leases",
+              }),
+            )
+          : transport.renewSnapshotLease(request),
+      ),
+    ),
+    demoteSourceSchedules: Effect.fn("BotSwitchPeerTransport.demoteSourceSchedules")((request) =>
+      request.machineId === String(currentEnvironmentId)
+        ? Effect.succeed({ demoted: false })
+        : overPeer(request.machineId, "demoteSourceSchedules", (transport) =>
+            transport.demoteSourceSchedules(request),
+          ),
+    ),
+    restoreSourceSchedules: Effect.fn("BotSwitchPeerTransport.restoreSourceSchedules")((request) =>
+      request.machineId === String(currentEnvironmentId)
+        ? Effect.void
+        : overPeer(request.machineId, "restoreSourceSchedules", (transport) =>
+            transport.restoreSourceSchedules(request),
+          ),
     ),
     revokeOldCoordinator: Effect.fn("BotSwitchPeerTransport.revokeOldCoordinator")((request) =>
       request.machineId === String(currentEnvironmentId)

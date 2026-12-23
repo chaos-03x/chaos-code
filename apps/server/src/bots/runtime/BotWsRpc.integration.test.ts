@@ -5043,6 +5043,22 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
               manifest: input.manifest,
               blobs: input.blobs,
             }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
+          commitSnapshotActivation: (
+            input: BotCoordinatorSwitch.BotSwitchPeerCommitSnapshotInput,
+          ) =>
+            Effect.succeed({
+              activated: true as const,
+              snapshotDigest: input.snapshotDigest,
+              materializedDir: stateDir + "/target",
+              verifiedFiles: 1,
+              leaseExpiresAt: 4_102_444_800_000,
+              ready: true,
+              activeSessionBindings: 1,
+            }),
+          abortSnapshotActivation: () =>
+            Effect.succeed({ aborted: true as const, clearedCoordinator: false }),
+          demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+          restoreSourceSchedules: () => Effect.void,
         };
         const moved = yield* c.moveBot({
           botId,

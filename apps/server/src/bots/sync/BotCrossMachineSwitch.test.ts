@@ -3,6 +3,7 @@ import * as NodeBuffer from "node:buffer";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -57,6 +58,8 @@ interface PeerServerMode {
   readonly probe: MutableProbeCapabilities;
   transfer: TransferBehavior;
   revokeCalls: number;
+  commitCalls: number;
+  abortCalls: number;
   revokeLegacyAck: boolean;
 }
 
@@ -154,6 +157,8 @@ const freshMode = (
   },
   transfer: "healthy",
   revokeCalls: 0,
+  commitCalls: 0,
+  abortCalls: 0,
   revokeLegacyAck: false,
 });
 
@@ -165,10 +170,96 @@ const startPeerServer = (input: {
 }): Effect.Effect<PeerServerHandle, PeerServerError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.gen(function* () {
+      const prepared = new Map<
+        string,
+        {
+          readonly botId: string;
+          readonly targetMachineId: string;
+          readonly expectedEpoch: number;
+          readonly snapshotDigest: string;
+          readonly materializedDir: string;
+          readonly verifiedFiles: number;
+          readonly leaseExpiresAt: number;
+        }
+      >();
       const handler = Home.createBotSwitchPeerHttpHandler({
         machineId: input.machineId,
         snapshotTarget: { stateDir: input.stateDir },
         probeLocalCapabilities: () => Effect.succeed(input.mode.probe),
+        prepareLocalCoordinator: (request) =>
+          Effect.sync(() => {
+            const existing = prepared.get(request.switchId);
+            if (
+              existing !== undefined &&
+              existing.snapshotDigest !== request.transfer.snapshotDigest
+            ) {
+              throw new Home.BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "prepareLocalCoordinator",
+                reason: "switchId already exists with a different snapshot digest",
+                code: "snapshot_digest_mismatch",
+              });
+            }
+            if (existing === undefined) {
+              prepared.set(request.switchId, {
+                botId: request.botId,
+                targetMachineId: request.machineId,
+                expectedEpoch: request.expectedNewEpoch,
+                snapshotDigest: request.transfer.snapshotDigest,
+                materializedDir: request.transfer.materializedDir,
+                verifiedFiles: request.transfer.verifiedFiles,
+                leaseExpiresAt: request.leaseExpiresAt,
+              });
+            }
+            const stored = prepared.get(request.switchId)!;
+            return {
+              prepared: true as const,
+              snapshotDigest: stored.snapshotDigest,
+              materializedDir: stored.materializedDir,
+              verifiedFiles: stored.verifiedFiles,
+              leaseExpiresAt: stored.leaseExpiresAt,
+            };
+          }),
+        commitLocalCoordinator: (request) =>
+          Effect.gen(function* () {
+            const stored = prepared.get(request.switchId);
+            if (stored === undefined) {
+              return yield* new Home.BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: "switch was never prepared",
+                code: "activation_not_prepared",
+              });
+            }
+            if (stored.snapshotDigest !== request.snapshotDigest) {
+              return yield* new Home.BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: "snapshot digest does not match the prepared switch",
+                code: "snapshot_digest_mismatch",
+              });
+            }
+            input.mode.commitCalls += 1;
+            return {
+              activated: true as const,
+              homeChatId: `home:${request.botId}`,
+              homeThreadId: `thread:${request.botId}`,
+              snapshotDigest: stored.snapshotDigest,
+              materializedDir: stored.materializedDir,
+              verifiedFiles: stored.verifiedFiles,
+              leaseExpiresAt: stored.leaseExpiresAt,
+              ready: true,
+              activeSessionBindings: 1,
+            };
+          }),
+        abortLocalCoordinator: (request) =>
+          Effect.sync(() => {
+            prepared.delete(request.switchId);
+            input.mode.abortCalls += 1;
+            return { aborted: true as const, clearedCoordinator: true };
+          }),
+        demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+        restoreSourceSchedules: () => Effect.void,
         ...(input.revokeLocalCoordinator === false
           ? {}
           : {
@@ -249,6 +340,12 @@ const listen = (
               path: requestPath,
               headers,
               body,
+              authenticatedPeer: {
+                sessionId: "test-peer-session",
+                label: "test peer",
+                peerEnvironmentId: "machine-A",
+                pinnedPeerEnvironmentId: "machine-A",
+              },
             }),
             NodeServices.layer,
           ),
@@ -297,6 +394,7 @@ const serverDir = NodePath.resolve(NodePath.dirname(new URL(import.meta.url).pat
 const peerProcessScript = String.raw`
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeUrl from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -307,6 +405,7 @@ const homeModule = await import(
 );
 const stateDir = process.env.PEER_STATE_DIR;
 const machineId = process.env.PEER_MACHINE_ID;
+const prepared = new Map();
 const handler = homeModule.createBotSwitchPeerHttpHandler({
   machineId,
   snapshotTarget: { stateDir },
@@ -317,6 +416,50 @@ const handler = homeModule.createBotSwitchPeerHttpHandler({
       availableTools: ["read_file", "write_file"],
       authValid: true,
     }),
+  prepareLocalCoordinator: (input) =>
+    Effect.sync(() => {
+      if (!prepared.has(input.switchId)) {
+        prepared.set(input.switchId, {
+          snapshotDigest: input.transfer.snapshotDigest,
+          materializedDir: input.transfer.materializedDir,
+          verifiedFiles: input.transfer.verifiedFiles,
+          leaseExpiresAt: input.leaseExpiresAt,
+        });
+      }
+      const stored = prepared.get(input.switchId);
+      return {
+        prepared: true,
+        snapshotDigest: stored.snapshotDigest,
+        materializedDir: stored.materializedDir,
+        verifiedFiles: stored.verifiedFiles,
+        leaseExpiresAt: stored.leaseExpiresAt,
+      };
+    }),
+  commitLocalCoordinator: (input) =>
+    Effect.sync(() => {
+      const stored = prepared.get(input.switchId);
+      if (stored === undefined || stored.snapshotDigest !== input.snapshotDigest) {
+        return { activated: false };
+      }
+      return {
+        activated: true,
+        homeChatId: "home:" + input.botId,
+        homeThreadId: "thread:" + input.botId,
+        snapshotDigest: stored.snapshotDigest,
+        materializedDir: stored.materializedDir,
+        verifiedFiles: stored.verifiedFiles,
+        leaseExpiresAt: stored.leaseExpiresAt,
+        ready: true,
+        activeSessionBindings: 1,
+      };
+    }),
+  abortLocalCoordinator: (input) =>
+    Effect.sync(() => {
+      prepared.delete(input.switchId);
+      return { aborted: true, clearedCoordinator: true };
+    }),
+  demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+  restoreSourceSchedules: () => Effect.void,
 });
 
 const server = NodeHttp.createServer((request, response) => {
@@ -336,6 +479,12 @@ const server = NodeHttp.createServer((request, response) => {
           path: request.url ?? "/",
           headers,
           body: Buffer.concat(chunks).toString("utf8"),
+          authenticatedPeer: {
+            sessionId: "test-peer-session",
+            label: "test peer",
+            peerEnvironmentId: "machine-A",
+            pinnedPeerEnvironmentId: "machine-A",
+          },
         }),
         NodeServices.layer,
       ),
@@ -1291,4 +1440,128 @@ it.effect("moveBot reports revokedSource false when a legacy source omits enforc
       assert.equal(moved.state.activeEpoch, 2);
     }),
   ),
+);
+
+it.effect(
+  "lost commit response compensates the target and leaves the source active at its original epoch",
+  () =>
+    withSwitchEnv((env, { peers, transport }) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const home = yield* Home.BotHomeSnapshot;
+        yield* seedHome;
+        yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+        const modeB = freshMode();
+        const serverB = yield* startPeerServer({
+          machineId: "machine-B",
+          stateDir: env.dirB,
+          mode: modeB,
+        });
+        peers.set("machine-B", serverB.url);
+        let abortWrapperCalls = 0;
+        const lostResponseTransport: Coordinator.BotSwitchPeerTransport = {
+          ...transport,
+          commitSnapshotActivation: (input) =>
+            transport.commitSnapshotActivation(input).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new Coordinator.BotSwitchPeerError({
+                    machineId: "machine-B",
+                    operation: "commitSnapshotActivation",
+                    reason: "simulated lost commit response",
+                  }),
+                ),
+              ),
+            ),
+          abortSnapshotActivation: (input) =>
+            transport.abortSnapshotActivation(input).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  abortWrapperCalls += 1;
+                }),
+              ),
+            ),
+        };
+        const failed = yield* coordinator
+          .moveBot({
+            botId: BOT_ID,
+            targetMachineId: "machine-B",
+            switchId: "switch-lost-commit",
+            expectedEpoch: 1,
+            homeSnapshot: home,
+            peerTransport: lostResponseTransport,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failed._tag, "BotSwitchPeerError");
+        assert.equal(modeB.commitCalls, 1);
+        assert.equal(modeB.abortCalls, 1);
+        assert.equal(abortWrapperCalls, 1);
+        const restored = yield* activeMachine(BOT_ID);
+        assert.equal(restored.status, "active");
+        assert.equal(restored.activeMachineId, "machine-A");
+        assert.equal(restored.activeEpoch, 1);
+        assert.isNull(restored.pendingSwitchId);
+        const switchRecord = Option.getOrThrow(yield* coordinator.getSwitch("switch-lost-commit"));
+        assert.equal(switchRecord.status, "failed");
+        assert.isNull(switchRecord.newEpoch);
+      }),
+    ),
+);
+
+it.effect(
+  "markTargetReady failure aborts the activated target and rolls the source back at a new epoch",
+  () =>
+    withSwitchEnv((env, { peers, transport }) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const home = yield* Home.BotHomeSnapshot;
+        yield* seedHome;
+        yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+        const modeB = freshMode();
+        const serverB = yield* startPeerServer({
+          machineId: "machine-B",
+          stateDir: env.dirB,
+          mode: modeB,
+        });
+        peers.set("machine-B", serverB.url);
+        const db = new NodeSqlite.DatabaseSync(env.dbH);
+        try {
+          db.exec(
+            `CREATE TRIGGER fail_mark_target_ready
+             AFTER UPDATE OF status ON bot_coordinator_state
+             WHEN NEW.status = 'recovering' AND NEW.bot_id = '${BOT_ID}'
+             BEGIN
+               UPDATE bot_switch_preflights
+               SET snapshot_digest = '${"0".repeat(64)}'
+               WHERE bot_id = NEW.bot_id;
+             END`,
+          );
+        } finally {
+          db.close();
+        }
+        const failed = yield* coordinator
+          .moveBot({
+            botId: BOT_ID,
+            targetMachineId: "machine-B",
+            switchId: "switch-mark-ready-fails",
+            expectedEpoch: 1,
+            homeSnapshot: home,
+            peerTransport: transport,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failed._tag, "BotPreflightFailedError");
+        assert.equal(modeB.commitCalls, 1);
+        assert.equal(modeB.abortCalls, 1);
+        const rolledBack = yield* activeMachine(BOT_ID);
+        assert.equal(rolledBack.status, "active");
+        assert.equal(rolledBack.activeMachineId, "machine-A");
+        assert.equal(rolledBack.activeEpoch, 3);
+        assert.isNull(rolledBack.pendingSwitchId);
+        const switchRecord = Option.getOrThrow(
+          yield* coordinator.getSwitch("switch-mark-ready-fails"),
+        );
+        assert.equal(switchRecord.status, "failed");
+        assert.equal(switchRecord.newEpoch, 3);
+      }),
+    ),
 );

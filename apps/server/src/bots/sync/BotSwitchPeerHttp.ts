@@ -7,12 +7,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { verifyBotSwitchGrant } from "./BotSwitchGrant.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
@@ -24,11 +26,21 @@ import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegist
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../../serverSettings.ts";
-import { BOT_SWITCH_PEER_MAX_BODY_BYTES } from "./BotCoordinatorSwitch.ts";
 import {
+  BOT_SWITCH_PEER_MAX_BODY_BYTES,
+  makeCoordinatorConfirmation,
+  type CoordinatorConfirmationRequest,
+} from "./BotCoordinatorSwitch.ts";
+import {
+  BOT_SWITCH_ABORT_PATH,
+  BOT_SWITCH_COMMIT_PATH,
+  BOT_SWITCH_CONFIRM_COORDINATOR_PATH,
+  BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
   BOT_SWITCH_EXECUTE_TURN_PATH,
   BOT_SWITCH_MIRROR_EVENTS_PATH,
   BOT_SWITCH_PROBE_PATH,
+  BOT_SWITCH_RENEW_LEASE_PATH,
+  BOT_SWITCH_RESTORE_SCHEDULES_PATH,
   BOT_SWITCH_REVOKE_PATH,
   BOT_SWITCH_TRANSFER_PATH,
   BotSwitchPeerError,
@@ -37,15 +49,28 @@ import {
   sha256Hex,
   validateBotHomePath,
   type BotSwitchAuthenticatedPeer,
+  type BotSwitchPeerAbortLocalCoordinatorInput,
+  type BotSwitchPeerAbortLocalCoordinatorResult,
   type BotSwitchPeerActivateLocalCoordinatorInput,
   type BotSwitchPeerActivateLocalCoordinatorResult,
+  type BotSwitchPeerCommitLocalCoordinatorInput,
+  type BotSwitchPeerCommitLocalCoordinatorResult,
+  type BotSwitchPeerConfirmCoordinatorInput,
+  type BotSwitchPeerConfirmCoordinatorResult,
+  type BotSwitchPeerDemoteSchedulesResult,
   type BotSwitchPeerExecuteLocalTurnInput,
   type BotSwitchPeerExecuteLocalTurnOutput,
   type BotSwitchPeerHttpHandler,
   type BotSwitchPeerMirrorEventsInput,
   type BotSwitchPeerMirrorEventsResult,
+  type BotSwitchPeerPrepareLocalCoordinatorInput,
+  type BotSwitchPeerPrepareLocalCoordinatorResult,
+  type BotSwitchPeerPreparePrecheckInput,
   type BotSwitchPeerProbeCapabilities,
   type BotSwitchPeerProbeInput,
+  type BotSwitchPeerRenewLocalCoordinatorLeaseInput,
+  type BotSwitchPeerRenewLocalCoordinatorLeaseResult,
+  type BotSwitchPeerSourceSchedulesInput,
   createBotSwitchPeerHttpHandler,
 } from "./BotHomeSnapshot.ts";
 
@@ -215,7 +240,7 @@ type BotSwitchPeerHttpRequestGrant = {
   readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
   readonly switchId: string;
   readonly issuer: string;
-  readonly publicKey: string;
+  readonly expiresAt: number;
 };
 
 const parseBodyRecord = (body: string): Readonly<Record<string, unknown>> | null => {
@@ -283,7 +308,12 @@ const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(fun
       nowMs,
     });
     return verified.ok
-      ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+      ? {
+          purpose: input.purpose,
+          switchId: verified.grant.switchId,
+          issuer,
+          expiresAt: verified.grant.expiresAt,
+        }
       : refusal(403, "grant_invalid");
   }
   if (input.purpose === "execute-turn") {
@@ -316,7 +346,12 @@ const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(fun
       nowMs,
     });
     return verified.ok
-      ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+      ? {
+          purpose: input.purpose,
+          switchId: verified.grant.switchId,
+          issuer,
+          expiresAt: verified.grant.expiresAt,
+        }
       : refusal(403, "grant_invalid");
   }
   const botId = bodyString(record, "botId");
@@ -340,7 +375,12 @@ const verifyRequestGrant = Effect.fn("BotSwitchPeerHttp.verifyRequestGrant")(fun
     nowMs,
   });
   return verified.ok
-    ? { purpose: input.purpose, switchId: verified.grant.switchId, issuer, publicKey }
+    ? {
+        purpose: input.purpose,
+        switchId: verified.grant.switchId,
+        issuer,
+        expiresAt: verified.grant.expiresAt,
+      }
     : refusal(403, "grant_invalid");
 });
 
@@ -384,7 +424,6 @@ export const makeRevokeLocalCoordinator =
     readonly botId: string;
     readonly supersededByEpoch: number;
     readonly homeMachineId?: string;
-    readonly homeGrantPublicKey?: string;
   }): Effect.Effect<void, BotSwitchPeerError> =>
     database
       .transaction(
@@ -393,7 +432,7 @@ export const makeRevokeLocalCoordinator =
           const revokedAtIso = DateTime.formatIso(yield* DateTime.now);
           if (input.homeMachineId !== undefined) {
             const columns = yield* tableColumns(sql, "bot_coordinator_state");
-            if (!columns.has("home_machine_id") || !columns.has("home_grant_public_key")) {
+            if (!columns.has("home_machine_id")) {
               return yield* new BotSwitchPeerError({
                 machineId: input.machineId,
                 operation: "revokeLocalCoordinator",
@@ -401,21 +440,14 @@ export const makeRevokeLocalCoordinator =
                 code: "home_authority_mismatch",
               });
             }
-            const homeRows = yield* sql<{
-              readonly home_machine_id: string | null;
-              readonly home_grant_public_key: string | null;
-            }>`
-              SELECT home_machine_id, home_grant_public_key
+            const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
+              SELECT home_machine_id
               FROM bot_coordinator_state
               WHERE bot_id = ${input.botId}
               LIMIT 1
             `;
             const home = homeRows[0];
-            if (
-              home === undefined ||
-              home.home_machine_id !== input.homeMachineId ||
-              home.home_grant_public_key !== (input.homeGrantPublicKey ?? null)
-            ) {
+            if (home === undefined || home.home_machine_id !== input.homeMachineId) {
               return yield* new BotSwitchPeerError({
                 machineId: input.machineId,
                 operation: "revokeLocalCoordinator",
@@ -569,62 +601,1068 @@ const upsertBotHomeFile = Effect.fn("BotSwitchPeerHttp.upsertBotHomeFile")(funct
   return revision;
 });
 
+const PREPARE_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS bot_switch_prepares (
+  switch_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  target_machine_id TEXT NOT NULL,
+  expected_epoch INTEGER NOT NULL,
+  snapshot_digest TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('prepared', 'activated', 'aborted', 'failed')),
+  lease_expires_at INTEGER NOT NULL,
+  manifest_json TEXT NOT NULL,
+  blobs_json TEXT NOT NULL,
+  bot_profile_json TEXT,
+  home_chat_id TEXT,
+  open_waits_json TEXT,
+  materialized_dir TEXT NOT NULL,
+  verified_files INTEGER NOT NULL,
+  home_machine_id TEXT,
+  result_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)
+`.trim();
+
+const ensurePrepareSchema = (sql: SqlClient.SqlClient) =>
+  sql.unsafe(PREPARE_TABLE_SQL).pipe(Effect.asVoid);
+
+interface PrepareRow {
+  readonly switch_id: string;
+  readonly bot_id: string;
+  readonly target_machine_id: string;
+  readonly expected_epoch: number;
+  readonly snapshot_digest: string;
+  readonly status: string;
+  readonly lease_expires_at: number;
+  readonly manifest_json: string;
+  readonly blobs_json: string;
+  readonly bot_profile_json: string | null;
+  readonly home_chat_id: string | null;
+  readonly open_waits_json: string | null;
+  readonly materialized_dir: string;
+  readonly verified_files: number;
+  readonly home_machine_id: string | null;
+  readonly result_json: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const getPrepareRow = (
+  sql: SqlClient.SqlClient,
+  switchId: string,
+): Effect.Effect<PrepareRow | undefined, import("effect/sql/SqlError").SqlError> =>
+  sql<PrepareRow>`
+    SELECT switch_id, bot_id, target_machine_id, expected_epoch, snapshot_digest, status,
+      lease_expires_at, manifest_json, blobs_json, bot_profile_json, home_chat_id,
+      open_waits_json, materialized_dir, verified_files, home_machine_id,
+      result_json, created_at, updated_at
+    FROM bot_switch_prepares
+    WHERE switch_id = ${switchId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const StoredSnapshotFileSchema = Schema.Struct({
+  path: Schema.String,
+  sha256: Schema.String,
+  bytes: Schema.Int,
+  revision: Schema.Int,
+});
+const StoredManifestSchema = Schema.Struct({
+  botId: Schema.String,
+  version: Schema.Int,
+  files: Schema.Array(StoredSnapshotFileSchema),
+  manifestDigest: Schema.String,
+});
+const StoredProfileSchema = Schema.Struct({
+  name: Schema.String,
+  templateId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  mascot: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  projectBindings: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  status: Schema.optionalKey(Schema.String),
+  pausedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const StoredBlobsSchema = Schema.Record(Schema.String, Schema.String);
+const StoredWaitsSchema = Schema.Array(Schema.Record(Schema.String, Schema.Unknown));
+const StoredActivationResultSchema = Schema.Struct({
+  activated: Schema.Literal(true),
+  homeChatId: Schema.optionalKey(Schema.String),
+  homeThreadId: Schema.optionalKey(Schema.String),
+  snapshotDigest: Schema.String,
+  materializedDir: Schema.String,
+  verifiedFiles: Schema.Int,
+  leaseExpiresAt: Schema.Number,
+  ready: Schema.Boolean,
+  activeSessionBindings: Schema.Int,
+});
+
+const decodeStoredManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(StoredManifestSchema),
+);
+const decodeStoredProfile = Schema.decodeUnknownOption(Schema.fromJsonString(StoredProfileSchema));
+const decodeStoredBlobs = Schema.decodeUnknownOption(Schema.fromJsonString(StoredBlobsSchema));
+const decodeStoredWaits = Schema.decodeUnknownOption(Schema.fromJsonString(StoredWaitsSchema));
+const decodeStoredActivationResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(StoredActivationResultSchema),
+);
+
+const prepareResultFromRow = (row: PrepareRow): BotSwitchPeerPrepareLocalCoordinatorResult => ({
+  prepared: true,
+  snapshotDigest: row.snapshot_digest,
+  materializedDir: row.materialized_dir,
+  verifiedFiles: Number(row.verified_files),
+  leaseExpiresAt: Number(row.lease_expires_at),
+});
+
+const assertRecordedHomeAuthority = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly homeMachineId?: string;
+    readonly operation: string;
+  },
+) {
+  if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
+  const columns = yield* tableColumns(sql, "bot_coordinator_state");
+  if (!columns.has("home_machine_id")) return;
+  const rows = yield* sql<{ readonly home_machine_id: string | null }>`
+    SELECT home_machine_id
+    FROM bot_coordinator_state
+    WHERE bot_id = ${input.botId}
+    LIMIT 1
+  `;
+  const existing = rows[0];
+  if (existing === undefined) return;
+  const expectedMachine = input.homeMachineId ?? null;
+  if (existing.home_machine_id !== null && existing.home_machine_id !== expectedMachine) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: `bot ${input.botId} is homed on ${existing.home_machine_id}, not ${expectedMachine ?? "unknown"}`,
+      code: "home_authority_mismatch",
+    });
+  }
+});
+
+const assertTargetEpochAcceptable = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly expectedNewEpoch: number;
+    readonly operation: string;
+  },
+) {
+  if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
+  const rows = yield* sql<{
+    readonly active_machine_id: string;
+    readonly active_epoch: number;
+  }>`
+    SELECT active_machine_id, active_epoch
+    FROM bot_coordinator_state
+    WHERE bot_id = ${input.botId}
+    LIMIT 1
+  `;
+  const existing = rows[0];
+  if (existing === undefined) return;
+  const activeEpoch = Number(existing.active_epoch);
+  if (activeEpoch > input.expectedNewEpoch) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: `this machine already holds a newer coordinator epoch ${activeEpoch} for ${input.botId}`,
+      code: "epoch_stale",
+    });
+  }
+  if (
+    activeEpoch === input.expectedNewEpoch &&
+    existing.active_machine_id !== input.machineId &&
+    !SENTINEL_MACHINE_IDS.has(existing.active_machine_id)
+  ) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: `coordinator epoch ${activeEpoch} of ${input.botId} belongs to ${existing.active_machine_id}, not ${input.machineId}`,
+      code: "epoch_stale",
+    });
+  }
+});
+
+const assertPrepareMatches = (
+  row: PrepareRow,
+  input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly switchId: string;
+    readonly expectedNewEpoch: number;
+    readonly snapshotDigest?: string;
+    readonly homeMachineId?: string;
+    readonly operation: string;
+    readonly allowTerminal?: boolean;
+  },
+): Effect.Effect<void, BotSwitchPeerError> => {
+  const fail = (reason: string, code: string) =>
+    Effect.fail(
+      new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: input.operation,
+        reason,
+        code,
+      }),
+    );
+  if (input.snapshotDigest !== undefined && row.snapshot_digest !== input.snapshotDigest) {
+    return fail(
+      `switch ${input.switchId} was prepared with digest ${row.snapshot_digest}, not ${input.snapshotDigest}`,
+      "snapshot_digest_mismatch",
+    );
+  }
+  if (
+    row.bot_id !== input.botId ||
+    row.target_machine_id !== input.machineId ||
+    Number(row.expected_epoch) !== input.expectedNewEpoch
+  ) {
+    return fail(
+      `switch ${input.switchId} belongs to bot ${row.bot_id} target ${row.target_machine_id} epoch ${row.expected_epoch}`,
+      "switch_conflict",
+    );
+  }
+  const expectedMachine = input.homeMachineId ?? null;
+  if (row.home_machine_id !== null && row.home_machine_id !== expectedMachine) {
+    return fail(
+      `switch ${input.switchId} was prepared by another home authority`,
+      "home_authority_mismatch",
+    );
+  }
+  if ((row.status === "aborted" || row.status === "failed") && input.allowTerminal !== true) {
+    return fail(`switch ${input.switchId} preparation is ${row.status}`, "activation_aborted");
+  }
+  return Effect.void;
+};
+
+const peerSwitchFailure = (
+  machineId: string,
+  operation: string,
+  cause: unknown,
+  fallbackCode?: string,
+): BotSwitchPeerError => {
+  if (isBotSwitchPeerError(cause)) return cause;
+  const base = peerFailure(machineId, operation, cause, fallbackCode);
+  if (fallbackCode !== undefined && base.code === undefined) {
+    return new BotSwitchPeerError({
+      machineId: base.machineId,
+      operation: base.operation,
+      reason: base.reason,
+      code: fallbackCode,
+    });
+  }
+  return base;
+};
+
+const SCHEDULE_DEMOTIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS bot_switch_schedule_demotions (
+  switch_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)
+`.trim();
+
+const DemotionAutomationSchema = Schema.Struct({
+  automationId: Schema.String,
+  enabled: Schema.Int,
+  status: Schema.String,
+  updatedAt: Schema.String,
+});
+const DemotionProactiveSchema = Schema.Struct({
+  lookAroundJson: Schema.Union([Schema.String, Schema.Null]),
+  tidyUpJson: Schema.Union([Schema.String, Schema.Null]),
+  updatedAt: Schema.String,
+});
+const DemotionRecordSchema = Schema.Struct({
+  botId: Schema.String,
+  demoted: Schema.Boolean,
+  automations: Schema.Array(DemotionAutomationSchema),
+  proactive: Schema.Union([DemotionProactiveSchema, Schema.Null]),
+  demotedAt: Schema.String,
+});
+type DemotionRecord = typeof DemotionRecordSchema.Type;
+const decodeDemotionRecord = Schema.decodeUnknownOption(
+  Schema.fromJsonString(DemotionRecordSchema),
+);
+const decodeProactiveObject = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+
+const ensureScheduleDemotionsSchema = (sql: SqlClient.SqlClient) =>
+  sql.unsafe(SCHEDULE_DEMOTIONS_TABLE_SQL).pipe(Effect.asVoid);
+
+const readDemotionRecord = (
+  sql: SqlClient.SqlClient,
+  switchId: string,
+): Effect.Effect<Option.Option<DemotionRecord>, SqlError.SqlError> =>
+  sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM bot_switch_schedule_demotions
+    WHERE switch_id = ${switchId}
+    LIMIT 1
+  `.pipe(
+    Effect.map((rows) =>
+      rows[0] === undefined ? Option.none() : decodeDemotionRecord(rows[0].payload_json),
+    ),
+  );
+
 /**
- * The receiving machine's durable activation for a transferred bot. Everything happens in one
- * SQLite transaction so a half-materialized bot never becomes the active coordinator.
+ * Demotes only enabled/active schedule rows on a non-H source machine and records the exact prior
+ * values so a compensated failure restores them byte for byte. H's rows are never touched.
+ */
+export const makeDemoteSourceSchedules =
+  (database: BotSwitchDatabase, localMachineId: string) =>
+  (
+    input: BotSwitchPeerSourceSchedulesInput,
+  ): Effect.Effect<BotSwitchPeerDemoteSchedulesResult, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fail = (reason: string, code: string) =>
+            new BotSwitchPeerError({
+              machineId: localMachineId,
+              operation: "demoteSourceSchedules",
+              reason,
+              code,
+            });
+          if (input.machineId !== localMachineId) {
+            return yield* fail(
+              `expected local machine ${localMachineId}, got ${input.machineId}`,
+              "wrong_machine",
+            );
+          }
+          if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
+            return yield* fail(
+              `bot ${input.botId} has no recorded home authority on ${localMachineId}`,
+              "home_authority_unknown",
+            );
+          }
+          const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
+          if (!stateColumns.has("home_machine_id")) {
+            return yield* fail(
+              `bot ${input.botId} has no recorded home authority on ${localMachineId}`,
+              "home_authority_unknown",
+            );
+          }
+          const stateRows = yield* sql.unsafe<{
+            readonly active_machine_id: string;
+            readonly active_epoch: number;
+            readonly status: string;
+            readonly home_machine_id: string | null;
+          }>(
+            "SELECT active_machine_id, active_epoch, status, home_machine_id FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+            [input.botId],
+          );
+          const state = stateRows[0];
+          if (state === undefined || state.home_machine_id === null) {
+            return yield* fail(
+              `bot ${input.botId} has no recorded home authority on ${localMachineId}`,
+              "home_authority_unknown",
+            );
+          }
+          if (state.home_machine_id === localMachineId) {
+            return { demoted: false } satisfies BotSwitchPeerDemoteSchedulesResult;
+          }
+          if (
+            state.active_machine_id !== localMachineId ||
+            state.status !== "active" ||
+            Number(state.active_epoch) !== input.expectedEpoch
+          ) {
+            return yield* fail(
+              `bot ${input.botId} is not the active coordinator on ${localMachineId} at epoch ${input.expectedEpoch}`,
+              "coordinator_not_active",
+            );
+          }
+          yield* ensureScheduleDemotionsSchema(sql);
+          const existing = yield* readDemotionRecord(sql, input.switchId);
+          if (Option.isSome(existing)) {
+            if (existing.value.botId !== input.botId) {
+              return yield* fail(
+                `switch ${input.switchId} already demoted another bot`,
+                "switch_conflict",
+              );
+            }
+            return { demoted: existing.value.demoted };
+          }
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const automations: Array<{
+            readonly automationId: string;
+            readonly enabled: number;
+            readonly status: string;
+            readonly updatedAt: string;
+          }> = [];
+          if (yield* tableExists(sql, "automations")) {
+            const cols = yield* tableColumns(sql, "automations");
+            if (cols.has("enabled") && cols.has("status") && cols.has("updated_at")) {
+              const rows = yield* sql.unsafe<{
+                readonly automation_id: string;
+                readonly enabled: number;
+                readonly status: string;
+                readonly updated_at: string;
+              }>(
+                "SELECT automation_id, enabled, status, updated_at FROM automations " +
+                  "WHERE bot_id = ? AND enabled = 1 AND status = 'active' ORDER BY automation_id",
+                [input.botId],
+              );
+              for (const row of rows) {
+                automations.push({
+                  automationId: row.automation_id,
+                  enabled: Number(row.enabled),
+                  status: row.status,
+                  updatedAt: row.updated_at,
+                });
+                yield* sql`
+                  UPDATE automations
+                  SET enabled = 0,
+                    status = 'paused',
+                    updated_at = ${nowIso}
+                  WHERE bot_id = ${input.botId}
+                    AND automation_id = ${row.automation_id}
+                    AND enabled = 1
+                    AND status = 'active'
+                `;
+              }
+            }
+          }
+          let proactive: {
+            readonly lookAroundJson: string | null;
+            readonly tidyUpJson: string | null;
+            readonly updatedAt: string;
+          } | null = null;
+          if (yield* tableExists(sql, "bot_proactive_settings")) {
+            const rows = yield* sql.unsafe<{
+              readonly look_around_json: string | null;
+              readonly tidy_up_json: string | null;
+              readonly updated_at: string;
+            }>(
+              "SELECT look_around_json, tidy_up_json, updated_at FROM bot_proactive_settings WHERE bot_id = ? LIMIT 1",
+              [input.botId],
+            );
+            const row = rows[0];
+            if (row !== undefined) {
+              const lookDecoded =
+                row.look_around_json === null
+                  ? Option.none()
+                  : decodeProactiveObject(row.look_around_json);
+              const tidyDecoded =
+                row.tidy_up_json === null ? Option.none() : decodeProactiveObject(row.tidy_up_json);
+              const pauseLook = Option.isSome(lookDecoded) && lookDecoded.value["on"] === true;
+              const pauseTidy = Option.isSome(tidyDecoded) && tidyDecoded.value["on"] === true;
+              if (pauseLook || pauseTidy) {
+                const nextLook = pauseLook
+                  ? encodeJsonValue({ ...lookDecoded.value, on: false })
+                  : row.look_around_json;
+                const nextTidy = pauseTidy
+                  ? encodeJsonValue({ ...tidyDecoded.value, on: false })
+                  : row.tidy_up_json;
+                proactive = {
+                  lookAroundJson: row.look_around_json,
+                  tidyUpJson: row.tidy_up_json,
+                  updatedAt: row.updated_at,
+                };
+                yield* sql`
+                  UPDATE bot_proactive_settings
+                  SET look_around_json = ${nextLook},
+                    tidy_up_json = ${nextTidy},
+                    updated_at = ${nowIso}
+                  WHERE bot_id = ${input.botId}
+                `;
+              }
+            }
+          }
+          const record: DemotionRecord = {
+            botId: input.botId,
+            demoted: automations.length > 0 || proactive !== null,
+            automations,
+            proactive,
+            demotedAt: nowIso,
+          };
+          yield* sql`
+            INSERT INTO bot_switch_schedule_demotions (
+              switch_id, bot_id, payload_json, created_at
+            ) VALUES (
+              ${input.switchId}, ${input.botId}, ${encodeJsonValue(record)}, ${nowIso}
+            )
+          `;
+          return { demoted: record.demoted } satisfies BotSwitchPeerDemoteSchedulesResult;
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(localMachineId, "demoteSourceSchedules", cause),
+        ),
+      );
+
+export const makeRestoreSourceSchedules =
+  (database: BotSwitchDatabase) =>
+  (input: BotSwitchPeerSourceSchedulesInput): Effect.Effect<void, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (!(yield* tableExists(sql, "bot_switch_schedule_demotions"))) return;
+          const existing = yield* readDemotionRecord(sql, input.switchId);
+          if (Option.isNone(existing)) return;
+          const record = existing.value;
+          if (record.botId !== input.botId) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "restoreSourceSchedules",
+              reason: `switch ${input.switchId} demotion record belongs to bot ${record.botId}`,
+              code: "switch_conflict",
+            });
+          }
+          if (record.automations.length > 0 && (yield* tableExists(sql, "automations"))) {
+            for (const automation of record.automations) {
+              yield* sql`
+                UPDATE automations
+                SET enabled = ${automation.enabled},
+                  status = ${automation.status},
+                  updated_at = ${automation.updatedAt}
+                WHERE bot_id = ${input.botId}
+                  AND automation_id = ${automation.automationId}
+              `;
+            }
+          }
+          if (record.proactive !== null && (yield* tableExists(sql, "bot_proactive_settings"))) {
+            yield* sql`
+              UPDATE bot_proactive_settings
+              SET look_around_json = ${record.proactive.lookAroundJson},
+                tidy_up_json = ${record.proactive.tidyUpJson},
+                updated_at = ${record.proactive.updatedAt}
+              WHERE bot_id = ${input.botId}
+            `;
+          }
+          yield* sql`
+            DELETE FROM bot_switch_schedule_demotions WHERE switch_id = ${input.switchId}
+          `;
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(input.machineId, "restoreSourceSchedules", cause),
+        ),
+      );
+
+export const makePrecheckLocalPrepare =
+  (database: BotSwitchDatabase) =>
+  (
+    input: BotSwitchPeerPreparePrecheckInput,
+  ): Effect.Effect<BotSwitchPeerPrepareLocalCoordinatorResult | null, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* assertRecordedHomeAuthority(sql, {
+            ...input,
+            operation: "prepareLocalCoordinator",
+          });
+          yield* assertTargetEpochAcceptable(sql, {
+            machineId: input.machineId,
+            botId: input.botId,
+            expectedNewEpoch: input.expectedNewEpoch,
+            operation: "prepareLocalCoordinator",
+          });
+          if (!(yield* tableExists(sql, "bot_switch_prepares"))) return null;
+          const row = yield* getPrepareRow(sql, input.switchId);
+          if (row === undefined) return null;
+          yield* assertPrepareMatches(row, {
+            ...input,
+            operation: "prepareLocalCoordinator",
+          });
+          return prepareResultFromRow(row);
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(input.machineId, "prepareLocalCoordinator", cause),
+        ),
+      );
+
+export const makePrepareLocalCoordinator =
+  (database: BotSwitchDatabase) =>
+  (
+    input: BotSwitchPeerPrepareLocalCoordinatorInput,
+  ): Effect.Effect<BotSwitchPeerPrepareLocalCoordinatorResult, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const leaseExpiresAt = Math.floor(Number(input.leaseExpiresAt));
+      return yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* assertRecordedHomeAuthority(sql, {
+              ...input,
+              operation: "prepareLocalCoordinator",
+            });
+            yield* assertTargetEpochAcceptable(sql, {
+              machineId: input.machineId,
+              botId: input.botId,
+              expectedNewEpoch: input.expectedNewEpoch,
+              operation: "prepareLocalCoordinator",
+            });
+            yield* ensurePrepareSchema(sql);
+            const existing = yield* getPrepareRow(sql, input.switchId);
+            if (existing !== undefined) {
+              yield* assertPrepareMatches(existing, {
+                ...input,
+                snapshotDigest: input.transfer.snapshotDigest,
+                operation: "prepareLocalCoordinator",
+              });
+              return prepareResultFromRow(existing);
+            }
+            if (input.transfer.snapshotDigest !== input.manifest.manifestDigest) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "prepareLocalCoordinator",
+                reason: "the transfer digest does not match the manifest digest",
+                code: "snapshot_digest_mismatch",
+              });
+            }
+            if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= 0) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "prepareLocalCoordinator",
+                reason: "the prepare lease expiry is invalid",
+                code: "lease_expired",
+              });
+            }
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              INSERT INTO bot_switch_prepares (
+                switch_id, bot_id, target_machine_id, expected_epoch, snapshot_digest, status,
+                lease_expires_at, manifest_json, blobs_json, bot_profile_json, home_chat_id,
+                open_waits_json, materialized_dir, verified_files, home_machine_id,
+                result_json, created_at, updated_at
+              ) VALUES (
+                ${input.switchId}, ${input.botId}, ${input.machineId},
+                ${input.expectedNewEpoch}, ${input.transfer.snapshotDigest}, 'prepared',
+                ${leaseExpiresAt}, ${encodeJsonValue(input.manifest)},
+                ${encodeJsonValue(input.blobs)},
+                ${input.botProfile === undefined ? null : encodeJsonValue(input.botProfile)},
+                ${input.homeChatId ?? null},
+                ${input.openWaits === undefined ? null : encodeJsonValue(input.openWaits)},
+                ${input.transfer.materializedDir}, ${input.transfer.verifiedFiles},
+                ${input.homeMachineId ?? null},
+                NULL, ${nowIso}, ${nowIso}
+              )
+            `;
+            return {
+              prepared: true,
+              snapshotDigest: input.transfer.snapshotDigest,
+              materializedDir: input.transfer.materializedDir,
+              verifiedFiles: input.transfer.verifiedFiles,
+              leaseExpiresAt,
+            } satisfies BotSwitchPeerPrepareLocalCoordinatorResult;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(input.machineId, "prepareLocalCoordinator", cause),
+          ),
+        );
+    });
+
+const decodePreparedActivation = (
+  row: PrepareRow,
+  input: BotSwitchPeerCommitLocalCoordinatorInput,
+): Effect.Effect<BotSwitchPeerActivateLocalCoordinatorInput, BotSwitchPeerError> => {
+  const manifest = decodeStoredManifest(row.manifest_json);
+  const blobs = decodeStoredBlobs(row.blobs_json);
+  const waits =
+    row.open_waits_json === null ? Option.none() : decodeStoredWaits(row.open_waits_json);
+  const profile =
+    row.bot_profile_json === null ? Option.none() : decodeStoredProfile(row.bot_profile_json);
+  if (
+    Option.isNone(manifest) ||
+    Option.isNone(blobs) ||
+    (row.open_waits_json !== null && Option.isNone(waits)) ||
+    (row.bot_profile_json !== null && Option.isNone(profile))
+  ) {
+    return Effect.fail(
+      new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: "commitLocalCoordinator",
+        reason: `switch ${input.switchId} has a malformed prepared payload`,
+        code: "activation_prepare_mismatch",
+      }),
+    );
+  }
+  return Effect.succeed({
+    machineId: input.machineId,
+    botId: input.botId,
+    switchId: input.switchId,
+    expectedNewEpoch: input.expectedNewEpoch,
+    transfer: {
+      snapshotDigest: row.snapshot_digest,
+      materializedDir: row.materialized_dir,
+      verifiedFiles: Number(row.verified_files),
+    },
+    manifest: manifest.value,
+    blobs: blobs.value,
+    ...(Option.isSome(profile) ? { botProfile: profile.value } : {}),
+    ...(row.home_chat_id === null ? {} : { homeChatId: row.home_chat_id }),
+    ...(Option.isSome(waits) && waits.value.length > 0 ? { openWaits: waits.value } : {}),
+    ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+    leaseExpiresAt: Number(row.lease_expires_at),
+  });
+};
+
+const readCoordinatorRawRow = Effect.fn("BotSwitchPeerHttp.readCoordinatorRawRow")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  if (!(yield* tableExists(sql, "bot_coordinator_state"))) return null;
+  const rows = yield* sql.unsafe<Record<string, unknown>>(
+    "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+    [botId],
+  );
+  return rows[0] ?? null;
+});
+
+const restoreCoordinatorRawRow = Effect.fn("BotSwitchPeerHttp.restoreCoordinatorRawRow")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  row: Record<string, unknown> | null,
+) {
+  if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
+  yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;
+  if (row === null) return;
+  const columns = Object.keys(row).filter((column) => /^[a-z_][a-z0-9_]*$/.test(column));
+  if (columns.length === 0) return;
+  const placeholders = columns.map(() => "?").join(", ");
+  const values = columns.map((column) => row[column]);
+  yield* sql.unsafe(
+    `INSERT INTO bot_coordinator_state (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${placeholders})`,
+    values,
+  );
+});
+
+export interface ActivateLocalCoordinatorOptions {
+  readonly requireReady?: boolean;
+  readonly ensureReady?: (input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly homeChatId: string;
+    readonly expectedNewEpoch: number;
+  }) => Effect.Effect<
+    { readonly homeChatId: string; readonly homeThreadId?: string },
+    BotSwitchPeerError
+  >;
+}
+
+const decodeChatMetadata = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      modelSelection: Schema.optionalKey(
+        Schema.Struct({
+          instanceId: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
+
+const recordReadinessBinding = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly homeChatId: string;
+    readonly homeThreadId: string;
+    readonly expectedNewEpoch: number;
+    readonly nowIso: string;
+  },
+) {
+  const notReady = (reason: string) =>
+    new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: "activateLocalCoordinator",
+      reason,
+      code: "target_not_ready",
+    });
+  if (!(yield* tableExists(sql, "chat_bindings"))) {
+    return yield* notReady("the target has no chat binding table");
+  }
+  const bindings = yield* sql<{ readonly generation: number; readonly thread_id: string }>`
+    SELECT generation, thread_id
+    FROM chat_bindings
+    WHERE chat_id = ${input.homeChatId}
+      AND bot_id = ${input.botId}
+      AND environment_id = ${input.machineId}
+      AND status = 'ready'
+      AND is_current = 1
+      AND trim(thread_id) <> ''
+    LIMIT 1
+  `;
+  const chatBinding = bindings[0];
+  if (chatBinding === undefined || chatBinding.thread_id !== input.homeThreadId) {
+    return yield* notReady("the target Home chat is not ready at the new epoch");
+  }
+  if (!(yield* tableExists(sql, "bot_session_bindings"))) {
+    return yield* notReady("the target has no bot session binding table");
+  }
+  const columns = yield* tableColumns(sql, "bot_session_bindings");
+  if (!columns.has("status") || !columns.has("bot_epoch") || !columns.has("environment_id")) {
+    return yield* notReady("the target session binding schema cannot prove readiness");
+  }
+  const revokedFilter = columns.has("revoked_at") ? "AND revoked_at IS NULL" : "";
+  const activeQuery = `SELECT COUNT(*) AS count FROM bot_session_bindings
+    WHERE bot_id = ? AND environment_id = ? AND status = 'active'
+      AND bot_epoch = ? ${revokedFilter}`;
+  const readCount = () =>
+    sql.unsafe<{ readonly count: number }>(activeQuery, [
+      input.botId,
+      input.machineId,
+      input.expectedNewEpoch,
+    ]);
+  const before = yield* readCount();
+  if (Number(before[0]?.count ?? 0) === 0) {
+    if (!columns.has("session_id"))
+      return yield* notReady("session bindings have no identity column");
+    const metadataRows = yield* sql<{ readonly metadata_json: string }>`
+      SELECT metadata_json FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
+    `;
+    const decodedMetadata = decodeChatMetadata(metadataRows[0]?.metadata_json ?? "{}");
+    const providerInstanceId = Option.isSome(decodedMetadata)
+      ? (decodedMetadata.value.modelSelection?.instanceId ?? "bot-switch-readiness")
+      : "bot-switch-readiness";
+    const sessionId = `bot-switch-readiness:${input.botId}:${input.expectedNewEpoch}:${input.homeThreadId}`;
+    const writable = [
+      "bot_id",
+      "session_id",
+      "created_at",
+      "environment_id",
+      "thread_id",
+      "provider_instance_id",
+      "provider_session_id",
+      "epoch",
+      "binding_id",
+      "bot_epoch",
+      "role_kind",
+      "control_version",
+      "status",
+      "revoked_at",
+      "updated_at",
+    ].filter((column) => columns.has(column));
+    const values: Array<unknown> = [];
+    for (const column of writable) {
+      switch (column) {
+        case "bot_id":
+          values.push(input.botId);
+          break;
+        case "session_id":
+        case "provider_session_id":
+          values.push(sessionId);
+          break;
+        case "created_at":
+        case "updated_at":
+          values.push(input.nowIso);
+          break;
+        case "environment_id":
+          values.push(input.machineId);
+          break;
+        case "thread_id":
+          values.push(input.homeThreadId);
+          break;
+        case "provider_instance_id":
+          values.push(providerInstanceId);
+          break;
+        case "epoch":
+        case "bot_epoch":
+          values.push(input.expectedNewEpoch);
+          break;
+        case "binding_id":
+          values.push(`chat:${input.homeChatId}:g${Number(chatBinding.generation)}`);
+          break;
+        case "role_kind":
+          values.push("conversation");
+          break;
+        case "control_version":
+          values.push(0);
+          break;
+        case "status":
+          values.push("active");
+          break;
+        default:
+          values.push(null);
+      }
+    }
+    yield* sql.unsafe(
+      `INSERT OR REPLACE INTO bot_session_bindings (${writable.join(", ")}) VALUES (${writable.map(() => "?").join(", ")})`,
+      values,
+    );
+  }
+  const after = yield* readCount();
+  const count = Number(after[0]?.count ?? 0);
+  if (count < 1) {
+    return yield* notReady("the target has no active bot session binding at the new epoch");
+  }
+  return count;
+});
+
+/**
+ * The receiving machine's durable activation for a transferred bot. The coordinator row stays
+ * non-active until Home readiness and an active `bot_session_bindings` row at the new epoch are
+ * proven; a failure restores the previous coordinator row so the target never looks active.
  */
 export const makeActivateLocalCoordinator =
-  (database: BotSwitchDatabase) =>
+  (database: BotSwitchDatabase, options: ActivateLocalCoordinatorOptions = {}) =>
   (
     input: BotSwitchPeerActivateLocalCoordinatorInput,
   ): Effect.Effect<BotSwitchPeerActivateLocalCoordinatorResult, BotSwitchPeerError> =>
     Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const nowIso = DateTime.formatIso(now);
+      const expectedSwitchHome = {
+        machineId: input.machineId,
+        botId: input.botId,
+        ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+      };
+
+      const early = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* assertRecordedHomeAuthority(sql, {
+              ...expectedSwitchHome,
+              operation: "activateLocalCoordinator",
+            });
+            yield* assertTargetEpochAcceptable(sql, {
+              machineId: input.machineId,
+              botId: input.botId,
+              expectedNewEpoch: input.expectedNewEpoch,
+              operation: "activateLocalCoordinator",
+            });
+            if (!(yield* tableExists(sql, "bot_switch_prepares"))) return Option.none();
+            const row = yield* getPrepareRow(sql, input.switchId);
+            if (row === undefined) return Option.none();
+            yield* assertPrepareMatches(row, {
+              machineId: input.machineId,
+              botId: input.botId,
+              switchId: input.switchId,
+              expectedNewEpoch: input.expectedNewEpoch,
+              snapshotDigest: input.transfer.snapshotDigest,
+              ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+              operation: "activateLocalCoordinator",
+            });
+            if (row.status === "activated") {
+              const stored = decodeStoredActivationResult(row.result_json ?? "");
+              if (Option.isSome(stored)) return Option.some(stored.value);
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "activateLocalCoordinator",
+                reason: `activated switch ${input.switchId} has no stored result`,
+                code: "coordinator_unavailable",
+              });
+            }
+            if (row.status === "prepared" && Number(row.lease_expires_at) <= nowMs) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "activateLocalCoordinator",
+                reason: `the activation lease for switch ${input.switchId} expired`,
+                code: "lease_expired",
+              });
+            }
+            return Option.none();
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(input.machineId, "activateLocalCoordinator", cause),
+          ),
+        );
+      if (Option.isSome(early)) {
+        const stored = early.value;
+        return {
+          activated: stored.activated,
+          ...(stored.homeChatId === undefined ? {} : { homeChatId: stored.homeChatId }),
+          ...(stored.homeThreadId === undefined ? {} : { homeThreadId: stored.homeThreadId }),
+          ready: stored.ready,
+          activeSessionBindings: stored.activeSessionBindings,
+        };
+      }
+
+      let previousCoordinatorRow: Record<string, unknown> | null = null;
+      let staged = false;
       const activation = yield* database
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            const activatedAt = DateTime.formatIso(yield* DateTime.now);
-            const epochStale = (reason: string) =>
-              new BotSwitchPeerError({
+            yield* assertRecordedHomeAuthority(sql, {
+              ...expectedSwitchHome,
+              operation: "activateLocalCoordinator",
+            });
+            yield* assertTargetEpochAcceptable(sql, {
+              machineId: input.machineId,
+              botId: input.botId,
+              expectedNewEpoch: input.expectedNewEpoch,
+              operation: "activateLocalCoordinator",
+            });
+            const previous = yield* readCoordinatorRawRow(sql, input.botId);
+            yield* ensurePrepareSchema(sql);
+            const existingPrepare = yield* getPrepareRow(sql, input.switchId);
+            if (existingPrepare !== undefined) {
+              yield* assertPrepareMatches(existingPrepare, {
                 machineId: input.machineId,
+                botId: input.botId,
+                switchId: input.switchId,
+                expectedNewEpoch: input.expectedNewEpoch,
+                snapshotDigest: input.transfer.snapshotDigest,
+                ...(input.homeMachineId === undefined
+                  ? {}
+                  : { homeMachineId: input.homeMachineId }),
                 operation: "activateLocalCoordinator",
-                reason,
-                code: "epoch_stale",
               });
-
-            // 1. Never activate over a newer epoch, or over another live machine at this epoch.
-            if (yield* tableExists(sql, "bot_coordinator_state")) {
-              const stateRows = yield* sql<{
-                readonly active_machine_id: string;
-                readonly active_epoch: number;
-              }>`
-                SELECT active_machine_id, active_epoch
-                FROM bot_coordinator_state
-                WHERE bot_id = ${input.botId}
-                LIMIT 1
-              `;
-              const existing = stateRows[0];
-              if (existing !== undefined) {
-                const activeEpoch = Number(existing.active_epoch);
-                const activeMachineId = existing.active_machine_id;
-                if (activeEpoch > input.expectedNewEpoch) {
-                  return yield* epochStale(
-                    `this machine already holds a newer coordinator epoch ${activeEpoch} for ${input.botId}`,
-                  );
-                }
-                if (
-                  activeEpoch === input.expectedNewEpoch &&
-                  activeMachineId !== input.machineId &&
-                  !SENTINEL_MACHINE_IDS.has(activeMachineId)
-                ) {
-                  return yield* epochStale(
-                    `coordinator epoch ${activeEpoch} of ${input.botId} belongs to ${activeMachineId}, not ${input.machineId}`,
-                  );
-                }
+              if (
+                existingPrepare.status === "prepared" &&
+                Number(existingPrepare.lease_expires_at) <= nowMs
+              ) {
+                return yield* new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "activateLocalCoordinator",
+                  reason: `the activation lease for switch ${input.switchId} expired`,
+                  code: "lease_expired",
+                });
               }
+            } else {
+              if (input.transfer.snapshotDigest !== input.manifest.manifestDigest) {
+                return yield* new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "activateLocalCoordinator",
+                  reason: "the transfer digest does not match the manifest digest",
+                  code: "snapshot_digest_mismatch",
+                });
+              }
+              const leaseExpiresAt = Math.floor(input.leaseExpiresAt ?? nowMs + 5 * 60 * 1000);
+              yield* sql`
+                INSERT INTO bot_switch_prepares (
+                  switch_id, bot_id, target_machine_id, expected_epoch, snapshot_digest, status,
+                  lease_expires_at, manifest_json, blobs_json, bot_profile_json, home_chat_id,
+                  open_waits_json, materialized_dir, verified_files, home_machine_id,
+                  result_json, created_at, updated_at
+                ) VALUES (
+                  ${input.switchId}, ${input.botId}, ${input.machineId},
+                  ${input.expectedNewEpoch}, ${input.transfer.snapshotDigest}, 'prepared',
+                  ${leaseExpiresAt}, ${encodeJsonValue(input.manifest)},
+                  ${encodeJsonValue(input.blobs)},
+                  ${input.botProfile === undefined ? null : encodeJsonValue(input.botProfile)},
+                  ${input.homeChatId ?? null},
+                  ${input.openWaits === undefined ? null : encodeJsonValue(input.openWaits)},
+                  ${input.transfer.materializedDir}, ${input.transfer.verifiedFiles},
+                  ${input.homeMachineId ?? null},
+                  NULL, ${nowIso}, ${nowIso}
+                )
+              `;
             }
 
-            // 2. The bot itself: profile, Home pointer, coordinator epoch. Schedules stay on H.
+            // The bot itself: profile, Home pointer and coordinator epoch. Schedules stay on H.
             if (yield* tableExists(sql, "bots")) {
               const columns = yield* tableColumns(sql, "bots");
               const profile = input.botProfile;
@@ -632,8 +1670,8 @@ export const makeActivateLocalCoordinator =
                 bot_id: input.botId,
                 name: profile?.name ?? input.botId,
               };
-              if (columns.has("created_at")) values["created_at"] = activatedAt;
-              values["updated_at"] = activatedAt;
+              if (columns.has("created_at")) values["created_at"] = nowIso;
+              values["updated_at"] = nowIso;
               if (columns.has("template_id")) values["template_id"] = profile?.templateId ?? null;
               if (columns.has("mascot")) values["mascot"] = profile?.mascot ?? null;
               if (columns.has("default_machine")) values["default_machine"] = input.machineId;
@@ -641,9 +1679,28 @@ export const makeActivateLocalCoordinator =
                 values["project_bindings_json"] = encodeJsonValue(profile?.projectBindings ?? []);
               }
               if (columns.has("active_epoch")) values["active_epoch"] = input.expectedNewEpoch;
-              // This machine is now the bot's only coordinator, so the bot is active here.
-              if (columns.has("status")) values["status"] = "active";
-              if (columns.has("paused_at")) values["paused_at"] = null;
+              // A transferred pause/archive state wins; otherwise the target's existing state is
+              // kept, so an activation never resurrects a paused or archived bot.
+              const existingRows = yield* sql<{
+                readonly status: string | null;
+                readonly paused_at: string | null;
+              }>`
+                SELECT status, paused_at FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+              `;
+              const existing = existingRows[0];
+              if (columns.has("status")) {
+                const preservedStatus =
+                  profile?.status !== undefined && profile.status.trim().length > 0
+                    ? profile.status
+                    : (existing?.status ?? "active");
+                values["status"] = preservedStatus;
+              }
+              if (columns.has("paused_at")) {
+                values["paused_at"] =
+                  profile?.pausedAt !== undefined
+                    ? profile.pausedAt
+                    : (existing?.paused_at ?? null);
+              }
               if (columns.has("home_version")) values["home_version"] = input.manifest.version;
               // The bot already had its first run on H: never replay kickoff here.
               if (columns.has("kickoff_status")) values["kickoff_status"] = "delivered";
@@ -659,7 +1716,7 @@ export const makeActivateLocalCoordinator =
               );
             }
 
-            // 3. The coordinator row this machine now owns, including the transferred Home version.
+            // Stage the coordinator row as recovering: nobody treats it as active before readiness.
             if (yield* tableExists(sql, "bot_coordinator_state")) {
               const columns = yield* tableColumns(sql, "bot_coordinator_state");
               if (!columns.has("home_snapshot_version")) {
@@ -676,50 +1733,34 @@ export const makeActivateLocalCoordinator =
               }
               yield* sql`
                 INSERT INTO bot_coordinator_state (
-                  bot_id,
-                  active_machine_id,
-                  active_epoch,
-                  status,
-                  pending_switch_id,
-                  home_snapshot_version,
-                  active_switch_id,
-                  home_machine_id,
-                  home_grant_public_key,
-                  updated_at
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                  home_snapshot_version, active_switch_id, home_machine_id, updated_at
                 ) VALUES (
-                  ${input.botId},
-                  ${input.machineId},
-                  ${input.expectedNewEpoch},
-                  'active',
-                  NULL,
-                  ${input.manifest.version},
-                  ${input.switchId},
-                  ${input.homeMachineId ?? null},
-                  ${input.homeGrantPublicKey ?? null},
-                  ${activatedAt}
+                  ${input.botId}, ${input.machineId}, ${input.expectedNewEpoch}, 'recovering',
+                  ${input.switchId}, ${input.manifest.version}, ${input.switchId},
+                  ${input.homeMachineId ?? null}, ${nowIso}
                 )
                 ON CONFLICT(bot_id) DO UPDATE SET
                   active_machine_id = excluded.active_machine_id,
                   active_epoch = excluded.active_epoch,
-                  status = excluded.status,
-                  pending_switch_id = NULL,
+                  status = 'recovering',
+                  pending_switch_id = excluded.pending_switch_id,
                   home_snapshot_version = excluded.home_snapshot_version,
                   active_switch_id = excluded.active_switch_id,
-                  home_machine_id = excluded.home_machine_id,
-                  home_grant_public_key = excluded.home_grant_public_key,
+                  home_machine_id = COALESCE(bot_coordinator_state.home_machine_id, excluded.home_machine_id),
                   updated_at = excluded.updated_at
               `;
             }
 
-            // 4. Anything bound to an older epoch here is dead: revoke it before it can act again.
+            // Anything bound to an older epoch here is dead: revoke it before it can act again.
             if (yield* tableExists(sql, "bot_session_bindings")) {
               const columns = yield* tableColumns(sql, "bot_session_bindings");
               if (columns.has("role_kind") && columns.has("bot_epoch") && columns.has("status")) {
                 yield* sql`
                   UPDATE bot_session_bindings
                   SET status = 'revoked',
-                    revoked_at = COALESCE(revoked_at, ${activatedAt}),
-                    updated_at = ${activatedAt}
+                    revoked_at = COALESCE(revoked_at, ${nowIso}),
+                    updated_at = ${nowIso}
                   WHERE bot_id = ${input.botId}
                     AND role_kind = 'conversation'
                     AND status = 'active'
@@ -728,7 +1769,7 @@ export const makeActivateLocalCoordinator =
               }
             }
 
-            // 5. Home files first, so MEMORY.md/SOUL.md are readable the moment the bot turns here.
+            // Home files first, so MEMORY.md/SOUL.md are readable the moment the bot turns here.
             let homeFilesWritten = 0;
             if (yield* tableExists(sql, "bot_home_files")) {
               const columns = yield* tableColumns(sql, "bot_home_files");
@@ -743,9 +1784,21 @@ export const makeActivateLocalCoordinator =
                   sha256: file.sha256,
                   bytes: decoded.bytes.byteLength,
                   minimumRevision: Number(file.revision),
-                  nowIso: activatedAt,
+                  nowIso,
                 });
                 homeFilesWritten += 1;
+              }
+              const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
+              const existingFiles = yield* sql<{ readonly path: string }>`
+                SELECT path FROM bot_home_files WHERE bot_id = ${input.botId}
+              `;
+              for (const existingFile of existingFiles) {
+                if (!manifestPaths.has(existingFile.path)) {
+                  yield* sql`
+                    DELETE FROM bot_home_files
+                    WHERE bot_id = ${input.botId} AND path = ${existingFile.path}
+                  `;
+                }
               }
             }
             if (
@@ -755,7 +1808,7 @@ export const makeActivateLocalCoordinator =
             ) {
               yield* sql`
                 INSERT INTO bot_home_snapshot_state (bot_id, version, updated_at)
-                VALUES (${input.botId}, ${input.manifest.version}, ${activatedAt})
+                VALUES (${input.botId}, ${input.manifest.version}, ${nowIso})
                 ON CONFLICT(bot_id) DO UPDATE SET
                   version = MAX(bot_home_snapshot_state.version, excluded.version),
                   updated_at = excluded.updated_at
@@ -765,12 +1818,8 @@ export const makeActivateLocalCoordinator =
                   INSERT INTO bot_home_snapshot_files (
                     bot_id, path, revision, sha256, bytes, updated_at
                   ) VALUES (
-                    ${input.botId},
-                    ${file.path},
-                    ${file.revision},
-                    ${file.sha256},
-                    ${file.bytes},
-                    ${activatedAt}
+                    ${input.botId}, ${file.path}, ${file.revision}, ${file.sha256},
+                    ${file.bytes}, ${nowIso}
                   )
                   ON CONFLICT(bot_id, path) DO UPDATE SET
                     revision = MAX(bot_home_snapshot_files.revision, excluded.revision),
@@ -779,9 +1828,21 @@ export const makeActivateLocalCoordinator =
                     updated_at = excluded.updated_at
                 `;
               }
+              const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
+              const staleSnapshotFiles = yield* sql<{ readonly path: string }>`
+                SELECT path FROM bot_home_snapshot_files WHERE bot_id = ${input.botId}
+              `;
+              for (const stale of staleSnapshotFiles) {
+                if (!manifestPaths.has(stale.path)) {
+                  yield* sql`
+                    DELETE FROM bot_home_snapshot_files
+                    WHERE bot_id = ${input.botId} AND path = ${stale.path}
+                  `;
+                }
+              }
             }
 
-            // 6. One open Home chat, whichever id H last used there.
+            // One open Home chat, whichever id H last used there.
             let resolvedHomeChatId = input.homeChatId ?? `home:${input.botId}`;
             if (yield* tableExists(sql, "chats")) {
               const columns = yield* tableColumns(sql, "chats");
@@ -807,13 +1868,13 @@ export const makeActivateLocalCoordinator =
               if (openHomeChatId !== undefined && openHomeChatId !== resolvedHomeChatId) {
                 yield* sql`
                   UPDATE chats
-                  SET status = 'archived', updated_at = ${activatedAt}
+                  SET status = 'archived', updated_at = ${nowIso}
                   WHERE chat_id = ${openHomeChatId}
                 `;
                 if (columns.has("archived_at")) {
                   yield* sql`
                     UPDATE chats
-                    SET archived_at = COALESCE(archived_at, ${activatedAt})
+                    SET archived_at = COALESCE(archived_at, ${nowIso})
                     WHERE chat_id = ${openHomeChatId}
                   `;
                 }
@@ -844,9 +1905,8 @@ export const makeActivateLocalCoordinator =
                     case "status":
                       return "open";
                     case "created_at":
-                      return activatedAt;
                     case "updated_at":
-                      return activatedAt;
+                      return nowIso;
                     case "title":
                       return "Home";
                     case "metadata_json":
@@ -863,7 +1923,7 @@ export const makeActivateLocalCoordinator =
               } else {
                 yield* sql`
                   UPDATE chats
-                  SET status = 'open', updated_at = ${activatedAt}
+                  SET status = 'open', updated_at = ${nowIso}
                   WHERE chat_id = ${resolvedHomeChatId}
                 `;
                 if (columns.has("archived_at")) {
@@ -879,7 +1939,7 @@ export const makeActivateLocalCoordinator =
               }
             }
 
-            // 7. Outstanding waits, idempotently; ids are only kept when B has the row they point at.
+            // Outstanding waits, idempotently; ids are only kept when B has the row they point at.
             if (yield* tableExists(sql, "waits")) {
               const columns = yield* tableColumns(sql, "waits");
               for (const record of input.openWaits ?? []) {
@@ -945,7 +2005,7 @@ export const makeActivateLocalCoordinator =
                       values.push(encodeJsonValue(wait.metadata));
                       break;
                     default:
-                      values.push(activatedAt);
+                      values.push(nowIso);
                   }
                 }
                 yield* sql.unsafe(
@@ -957,6 +2017,7 @@ export const makeActivateLocalCoordinator =
               }
             }
 
+            previousCoordinatorRow = previous;
             return { homeChatId: resolvedHomeChatId } satisfies {
               readonly homeChatId: string;
             };
@@ -964,38 +2025,588 @@ export const makeActivateLocalCoordinator =
         )
         .pipe(
           Effect.mapError((cause) =>
-            peerFailure(input.machineId, "activateLocalCoordinator", cause),
+            peerSwitchFailure(input.machineId, "activateLocalCoordinator", cause),
           ),
+          Effect.tapError(() => Effect.void),
         );
+      staged = true;
 
-      // The rows are committed: opening B's Home thread is best effort, never a rollback.
-      const conversationService = yield* Effect.serviceOption(
-        BotConversationService.BotConversationService,
-      );
-      if (Option.isNone(conversationService)) {
-        yield* Effect.logWarning(
-          "Bot activated without launching its Home thread: no conversation service here",
-          { botId: input.botId, homeChatId: activation.homeChatId },
-        );
-        return { activated: true, homeChatId: activation.homeChatId };
-      }
-      const ready = yield* conversationService.value
-        .ensureChatReady(input.botId, activation.homeChatId)
-        .pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Bot activated, but its Home thread could not be launched", {
+      const cleanup = database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const current = yield* readCoordinatorRawRow(sql, input.botId);
+            if (
+              current !== null &&
+              current["active_machine_id"] === input.machineId &&
+              Number(current["active_epoch"]) === input.expectedNewEpoch &&
+              current["status"] === "recovering"
+            ) {
+              yield* restoreCoordinatorRawRow(sql, input.botId, previousCoordinatorRow);
+            }
+            if (yield* tableExists(sql, "bot_session_bindings")) {
+              const columns = yield* tableColumns(sql, "bot_session_bindings");
+              if (columns.has("status") && columns.has("bot_epoch")) {
+                yield* sql`
+                  UPDATE bot_session_bindings
+                  SET status = 'revoked',
+                    updated_at = ${nowIso}
+                  WHERE bot_id = ${input.botId}
+                    AND environment_id = ${input.machineId}
+                    AND bot_epoch = ${input.expectedNewEpoch}
+                    AND status = 'active'
+                `;
+              }
+            }
+            if (yield* tableExists(sql, "bot_switch_prepares")) {
+              yield* sql`
+                UPDATE bot_switch_prepares
+                SET status = 'failed',
+                  updated_at = ${nowIso}
+                WHERE switch_id = ${input.switchId}
+                  AND status = 'prepared'
+              `;
+            }
+          }),
+        )
+        .pipe(Effect.ignore);
+
+      return yield* Effect.gen(function* () {
+        let resolvedHomeChatId = activation.homeChatId;
+        let homeThreadId: string | undefined;
+        let ready = false;
+        let activeSessionBindings = 0;
+        if (options.requireReady === true) {
+          if (options.ensureReady === undefined) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "activateLocalCoordinator",
+              reason: "the target cannot prove Home readiness",
+              code: "target_not_ready",
+            });
+          }
+          const ensured = yield* options
+            .ensureReady({
+              machineId: input.machineId,
               botId: input.botId,
-              homeChatId: activation.homeChatId,
-              cause: error,
-            }).pipe(Effect.as(null)),
+              homeChatId: resolvedHomeChatId,
+              expectedNewEpoch: input.expectedNewEpoch,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                peerSwitchFailure(
+                  input.machineId,
+                  "activateLocalCoordinator",
+                  cause,
+                  "target_not_ready",
+                ),
+              ),
+            );
+          resolvedHomeChatId = ensured.homeChatId;
+          if (ensured.homeThreadId === undefined || ensured.homeThreadId.trim().length === 0) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "activateLocalCoordinator",
+              reason: "the target Home chat has no bound thread",
+              code: "target_not_ready",
+            });
+          }
+          const resolvedThreadId = ensured.homeThreadId;
+          homeThreadId = resolvedThreadId;
+          activeSessionBindings = yield* database
+            .transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                recordReadinessBinding(sql, {
+                  machineId: input.machineId,
+                  botId: input.botId,
+                  homeChatId: resolvedHomeChatId,
+                  homeThreadId: resolvedThreadId,
+                  expectedNewEpoch: input.expectedNewEpoch,
+                  nowIso,
+                }),
+              ),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                peerSwitchFailure(
+                  input.machineId,
+                  "activateLocalCoordinator",
+                  cause,
+                  "target_not_ready",
+                ),
+              ),
+            );
+          ready = true;
+        }
+
+        const finalized = yield* database
+          .transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* assertRecordedHomeAuthority(sql, {
+                ...expectedSwitchHome,
+                operation: "activateLocalCoordinator",
+              });
+              const current = yield* readCoordinatorRawRow(sql, input.botId);
+              if (
+                current === null ||
+                current["active_machine_id"] !== input.machineId ||
+                Number(current["active_epoch"]) !== input.expectedNewEpoch ||
+                current["status"] !== "recovering"
+              ) {
+                return yield* new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "activateLocalCoordinator",
+                  reason: `coordinator state for ${input.botId} changed before activation completed`,
+                  code: "switch_conflict",
+                });
+              }
+              const existingHomeMachine =
+                typeof current["home_machine_id"] === "string" ? current["home_machine_id"] : null;
+              const homeMachine = existingHomeMachine ?? input.homeMachineId ?? null;
+              yield* sql`
+                UPDATE bot_coordinator_state
+                SET status = 'active',
+                  pending_switch_id = NULL,
+                  active_switch_id = ${input.switchId},
+                  home_snapshot_version = ${input.manifest.version},
+                  home_machine_id = ${homeMachine},
+                  updated_at = ${nowIso}
+                WHERE bot_id = ${input.botId}
+                  AND active_machine_id = ${input.machineId}
+                  AND active_epoch = ${input.expectedNewEpoch}
+                  AND status = 'recovering'
+              `;
+              const prepareRow = yield* getPrepareRow(sql, input.switchId);
+              if (prepareRow === undefined) {
+                return yield* new BotSwitchPeerError({
+                  machineId: input.machineId,
+                  operation: "activateLocalCoordinator",
+                  reason: `prepared switch ${input.switchId} disappeared before activation`,
+                  code: "coordinator_unavailable",
+                });
+              }
+              const result: BotSwitchPeerCommitLocalCoordinatorResult = {
+                activated: true,
+                homeChatId: resolvedHomeChatId,
+                ...(homeThreadId === undefined ? {} : { homeThreadId }),
+                snapshotDigest: prepareRow.snapshot_digest,
+                materializedDir: prepareRow.materialized_dir,
+                verifiedFiles: Number(prepareRow.verified_files),
+                leaseExpiresAt: Number(prepareRow.lease_expires_at),
+                ready,
+                activeSessionBindings,
+              };
+              yield* sql`
+                UPDATE bot_switch_prepares
+                SET status = 'activated',
+                  result_json = ${encodeJsonValue(result)},
+                  updated_at = ${nowIso}
+                WHERE switch_id = ${input.switchId}
+              `;
+              return result;
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              peerSwitchFailure(input.machineId, "activateLocalCoordinator", cause),
+            ),
+          );
+        return {
+          activated: true,
+          homeChatId: finalized.homeChatId ?? resolvedHomeChatId,
+          ...(finalized.homeThreadId === undefined ? {} : { homeThreadId: finalized.homeThreadId }),
+          ready: finalized.ready,
+          activeSessionBindings: finalized.activeSessionBindings,
+        } satisfies BotSwitchPeerActivateLocalCoordinatorResult;
+      }).pipe(Effect.onError(() => (staged ? cleanup : Effect.void)));
+    });
+
+export const makeCommitLocalCoordinator =
+  (database: BotSwitchDatabase, options: ActivateLocalCoordinatorOptions = {}) =>
+  (
+    input: BotSwitchPeerCommitLocalCoordinatorInput,
+  ): Effect.Effect<BotSwitchPeerCommitLocalCoordinatorResult, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const prepared = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* assertRecordedHomeAuthority(sql, {
+              machineId: input.machineId,
+              botId: input.botId,
+              ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+              operation: "commitLocalCoordinator",
+            });
+            if (!(yield* tableExists(sql, "bot_switch_prepares"))) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: `switch ${input.switchId} was never prepared on this machine`,
+                code: "activation_not_prepared",
+              });
+            }
+            const row = yield* getPrepareRow(sql, input.switchId);
+            if (row === undefined) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: `switch ${input.switchId} was never prepared on this machine`,
+                code: "activation_not_prepared",
+              });
+            }
+            yield* assertPrepareMatches(row, {
+              ...input,
+              operation: "commitLocalCoordinator",
+            });
+            if (row.status === "activated") {
+              const stored = decodeStoredActivationResult(row.result_json ?? "");
+              if (Option.isSome(stored)) return { kind: "replay" as const, result: stored.value };
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: `activated switch ${input.switchId} has no stored result`,
+                code: "coordinator_unavailable",
+              });
+            }
+            if (Number(row.lease_expires_at) <= nowMs) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: `the activation lease for switch ${input.switchId} expired`,
+                code: "lease_expired",
+              });
+            }
+            if (row.status !== "prepared") {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "commitLocalCoordinator",
+                reason: `switch ${input.switchId} is ${row.status}`,
+                code: "activation_aborted",
+              });
+            }
+            return { kind: "prepared" as const, row };
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(input.machineId, "commitLocalCoordinator", cause),
           ),
         );
-      const threadId = ready === null || ready.threadId === null ? null : String(ready.threadId);
+      if (prepared.kind === "replay") return prepared.result;
+      const activationInput = yield* decodePreparedActivation(prepared.row, input);
+      const activated = yield* makeActivateLocalCoordinator(database, options)(activationInput);
+      const stored = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const row = yield* getPrepareRow(sql, input.switchId);
+            return row === undefined
+              ? Option.none()
+              : decodeStoredActivationResult(row.result_json ?? "");
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(input.machineId, "commitLocalCoordinator", cause),
+          ),
+        );
+      if (Option.isSome(stored)) return stored.value;
       return {
         activated: true,
-        homeChatId: activation.homeChatId,
-        ...(threadId === null || threadId.length === 0 ? {} : { homeThreadId: threadId }),
+        ...(activated.homeChatId === undefined ? {} : { homeChatId: activated.homeChatId }),
+        ...(activated.homeThreadId === undefined ? {} : { homeThreadId: activated.homeThreadId }),
+        snapshotDigest: prepared.row.snapshot_digest,
+        materializedDir: prepared.row.materialized_dir,
+        verifiedFiles: Number(prepared.row.verified_files),
+        leaseExpiresAt: Number(prepared.row.lease_expires_at),
+        ready: activated.ready === true,
+        activeSessionBindings: activated.activeSessionBindings ?? 0,
       };
+    });
+
+export const makeAbortLocalCoordinator =
+  (database: BotSwitchDatabase) =>
+  (
+    input: BotSwitchPeerAbortLocalCoordinatorInput,
+  ): Effect.Effect<BotSwitchPeerAbortLocalCoordinatorResult, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const changedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* assertRecordedHomeAuthority(sql, {
+            machineId: input.machineId,
+            botId: input.botId,
+            ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+            operation: "abortLocalCoordinator",
+          });
+          if (yield* tableExists(sql, "bot_switch_prepares")) {
+            const row = yield* getPrepareRow(sql, input.switchId);
+            if (row !== undefined) {
+              yield* assertPrepareMatches(row, {
+                machineId: input.machineId,
+                botId: input.botId,
+                switchId: input.switchId,
+                expectedNewEpoch: input.expectedNewEpoch,
+                ...(input.snapshotDigest === undefined
+                  ? {}
+                  : { snapshotDigest: input.snapshotDigest }),
+                ...(input.homeMachineId === undefined
+                  ? {}
+                  : { homeMachineId: input.homeMachineId }),
+                operation: "abortLocalCoordinator",
+                allowTerminal: true,
+              });
+              if (row.status !== "aborted") {
+                yield* sql`
+                  UPDATE bot_switch_prepares
+                  SET status = 'aborted',
+                    updated_at = ${changedAt}
+                  WHERE switch_id = ${input.switchId}
+                `;
+              }
+            }
+          }
+          let clearedCoordinator = false;
+          if (yield* tableExists(sql, "bot_coordinator_state")) {
+            const columns = yield* tableColumns(sql, "bot_coordinator_state");
+            const current = yield* readCoordinatorRawRow(sql, input.botId);
+            const matches =
+              current !== null &&
+              current["active_machine_id"] === input.machineId &&
+              Number(current["active_epoch"]) === input.expectedNewEpoch &&
+              ((columns.has("active_switch_id") &&
+                current["active_switch_id"] === input.switchId) ||
+                (!columns.has("active_switch_id") && true));
+            if (matches) {
+              yield* sql`
+                DELETE FROM bot_coordinator_state WHERE bot_id = ${input.botId}
+              `;
+              clearedCoordinator = true;
+              if (yield* tableExists(sql, "bot_session_bindings")) {
+                const bindingColumns = yield* tableColumns(sql, "bot_session_bindings");
+                if (
+                  bindingColumns.has("status") &&
+                  bindingColumns.has("bot_epoch") &&
+                  bindingColumns.has("environment_id")
+                ) {
+                  yield* sql`
+                    UPDATE bot_session_bindings
+                    SET status = 'revoked',
+                      updated_at = ${changedAt}
+                    WHERE bot_id = ${input.botId}
+                      AND environment_id = ${input.machineId}
+                      AND bot_epoch = ${input.expectedNewEpoch}
+                      AND status = 'active'
+                  `;
+                }
+              }
+              if (yield* tableExists(sql, "chat_bindings")) {
+                yield* sql`
+                  UPDATE chat_bindings
+                  SET status = 'closed',
+                    is_current = 0,
+                    updated_at = ${changedAt}
+                  WHERE bot_id = ${input.botId}
+                    AND environment_id = ${input.machineId}
+                    AND status = 'ready'
+                    AND is_current = 1
+                `;
+              }
+            }
+          }
+          return {
+            aborted: true,
+            clearedCoordinator,
+          } satisfies BotSwitchPeerAbortLocalCoordinatorResult;
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(input.machineId, "abortLocalCoordinator", cause),
+        ),
+      );
+
+export const makeRenewLocalCoordinatorLease =
+  (database: BotSwitchDatabase) =>
+  (
+    input: BotSwitchPeerRenewLocalCoordinatorLeaseInput,
+  ): Effect.Effect<BotSwitchPeerRenewLocalCoordinatorLeaseResult, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const changedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* assertRecordedHomeAuthority(sql, {
+            machineId: input.machineId,
+            botId: input.botId,
+            ...(input.homeMachineId === undefined ? {} : { homeMachineId: input.homeMachineId }),
+            operation: "renewLocalCoordinatorLease",
+          });
+          if (!(yield* tableExists(sql, "bot_switch_prepares"))) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "renewLocalCoordinatorLease",
+              reason: `switch ${input.switchId} was never prepared on this machine`,
+              code: "activation_not_prepared",
+            });
+          }
+          const row = yield* getPrepareRow(sql, input.switchId);
+          if (row === undefined) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "renewLocalCoordinatorLease",
+              reason: `switch ${input.switchId} was never prepared on this machine`,
+              code: "activation_not_prepared",
+            });
+          }
+          yield* assertPrepareMatches(row, {
+            ...input,
+            operation: "renewLocalCoordinatorLease",
+          });
+          if (row.status === "activated") {
+            return {
+              renewed: true,
+              leaseExpiresAt: Number(row.lease_expires_at),
+            } satisfies BotSwitchPeerRenewLocalCoordinatorLeaseResult;
+          }
+          if (row.status !== "prepared") {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "renewLocalCoordinatorLease",
+              reason: `switch ${input.switchId} is ${row.status}`,
+              code: "activation_aborted",
+            });
+          }
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const leaseExpiresAt = Math.max(Number(row.lease_expires_at), nowMs + 5 * 60 * 1000);
+          if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= 0) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.machineId,
+              operation: "renewLocalCoordinatorLease",
+              reason: "the renewed lease expiry is invalid",
+              code: "lease_expired",
+            });
+          }
+          yield* sql`
+            UPDATE bot_switch_prepares
+            SET lease_expires_at = ${leaseExpiresAt},
+              updated_at = ${changedAt}
+            WHERE switch_id = ${input.switchId}
+              AND status = 'prepared'
+          `;
+          return {
+            renewed: true,
+            leaseExpiresAt,
+          } satisfies BotSwitchPeerRenewLocalCoordinatorLeaseResult;
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(input.machineId, "renewLocalCoordinatorLease", cause),
+        ),
+      );
+
+export const makeConfirmHomeCoordinator =
+  (database: BotSwitchDatabase, localMachineId: string, leaseTtlMs = 60_000) =>
+  (
+    input: BotSwitchPeerConfirmCoordinatorInput,
+  ): Effect.Effect<BotSwitchPeerConfirmCoordinatorResult, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const confirmed = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const deny = (reason: string, code = "coordinator_not_active") =>
+              Effect.fail(
+                new BotSwitchPeerError({
+                  machineId: localMachineId,
+                  operation: "confirmHomeCoordinator",
+                  reason,
+                  code,
+                }),
+              );
+            if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
+              return yield* deny(`bot ${input.botId} has no coordinator state here`);
+            }
+            const columns = yield* tableColumns(sql, "bot_coordinator_state");
+            const rows = yield* sql.unsafe<Record<string, unknown>>(
+              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+              [input.botId],
+            );
+            const state = rows[0];
+            if (
+              state === undefined ||
+              state["status"] !== "active" ||
+              state["active_machine_id"] !== input.machineId ||
+              Number(state["active_epoch"]) !== input.expectedEpoch
+            ) {
+              return yield* deny(
+                `bot ${input.botId} is not active on ${input.machineId} at epoch ${input.expectedEpoch}`,
+              );
+            }
+            if (!columns.has("active_switch_id") || state["active_switch_id"] !== input.switchId) {
+              return yield* deny(
+                `bot ${input.botId} active switch is ${String(state["active_switch_id"] ?? "none")}, not ${input.switchId}`,
+              );
+            }
+            if (yield* tableExists(sql, "bot_switch_log")) {
+              const switchRows = yield* sql<{
+                readonly switch_id: string;
+                readonly status: string;
+                readonly to_machine_id: string;
+                readonly new_epoch: number | null;
+              }>`
+                SELECT switch_id, status, to_machine_id, new_epoch
+                FROM bot_switch_log
+                WHERE switch_id = ${input.switchId}
+                LIMIT 1
+              `;
+              const switchRow = switchRows[0];
+              if (
+                switchRow === undefined ||
+                switchRow.status !== "ready" ||
+                switchRow.to_machine_id !== input.machineId ||
+                Number(switchRow.new_epoch) !== input.expectedEpoch
+              ) {
+                return yield* deny(
+                  `switch ${input.switchId} is not ready for ${input.machineId} at epoch ${input.expectedEpoch}`,
+                );
+              }
+            }
+            if (yield* tableExists(sql, "bots")) {
+              const botColumns = yield* tableColumns(sql, "bots");
+              if (botColumns.has("status")) {
+                const botRows = yield* sql<{ readonly status: string }>`
+                  SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+                `;
+                const status = botRows[0]?.status;
+                if (status === "paused" || status === "archived") {
+                  return yield* deny(
+                    `bot ${input.botId} is ${status}; it takes no turns`,
+                    "bot_not_active",
+                  );
+                }
+              }
+            }
+            return {
+              confirmed: true,
+              activeMachineId: input.machineId,
+              activeEpoch: input.expectedEpoch,
+              activeSwitchId: input.switchId,
+              leaseExpiresAt: nowMs + leaseTtlMs,
+            } satisfies BotSwitchPeerConfirmCoordinatorResult;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(localMachineId, "confirmHomeCoordinator", cause),
+          ),
+        );
+      return confirmed;
     });
 
 /**
@@ -1010,13 +2621,14 @@ export const checkLocalCoordinatorActive = (
     readonly expectedEpoch: number;
     readonly expectedSwitchId?: string;
     readonly expectedHomeMachineId?: string;
-    readonly expectedHomeGrantPublicKey?: string;
   },
 ): Effect.Effect<
   {
     readonly activeMachineId: string;
     readonly activeEpoch: number;
     readonly status: string;
+    readonly activeSwitchId: string | null;
+    readonly homeMachineId: string | null;
   },
   BotSwitchPeerError
 > =>
@@ -1034,28 +2646,33 @@ export const checkLocalCoordinatorActive = (
         if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
           return yield* notActive("this machine has no coordinator state for any bot");
         }
-        const rows = yield* sql<{
-          readonly active_machine_id: string;
-          readonly active_epoch: number;
-          readonly status: string;
-        }>`
-          SELECT active_machine_id, active_epoch, status
-          FROM bot_coordinator_state
-          WHERE bot_id = ${input.botId}
-          LIMIT 1
-        `;
+        const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
+        const rows = yield* sql.unsafe<Record<string, unknown>>(
+          "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+          [input.botId],
+        );
         const row = rows[0];
         if (row === undefined) {
           return yield* notActive(`bot ${input.botId} is not registered here`);
         }
-        const activeEpoch = Number(row.active_epoch);
-        if (row.active_machine_id !== localMachineId) {
+        const activeMachineId = String(row["active_machine_id"] ?? "");
+        const activeEpoch = Number(row["active_epoch"] ?? 0);
+        const status = String(row["status"] ?? "");
+        const activeSwitchId =
+          stateColumns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
+            ? row["active_switch_id"]
+            : null;
+        const homeMachineId =
+          stateColumns.has("home_machine_id") && typeof row["home_machine_id"] === "string"
+            ? row["home_machine_id"]
+            : null;
+        if (activeMachineId !== localMachineId) {
           return yield* notActive(
-            `bot ${input.botId} is coordinated by ${row.active_machine_id}, not ${localMachineId}`,
+            `bot ${input.botId} is coordinated by ${activeMachineId}, not ${localMachineId}`,
           );
         }
-        if (row.status !== "active") {
-          return yield* notActive(`bot ${input.botId} is ${row.status}, not active`);
+        if (status !== "active") {
+          return yield* notActive(`bot ${input.botId} is ${status}, not active`);
         }
         if (activeEpoch !== input.expectedEpoch) {
           return yield* notActive(
@@ -1078,46 +2695,25 @@ export const checkLocalCoordinatorActive = (
           }
         }
         if (input.expectedSwitchId !== undefined) {
-          const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
           if (!stateColumns.has("active_switch_id")) {
             return yield* notActive(
               `bot ${input.botId} has no recorded active switch for grant ${input.expectedSwitchId}`,
             );
           }
-          const switchRows = yield* sql<{ readonly active_switch_id: string | null }>`
-            SELECT active_switch_id FROM bot_coordinator_state
-            WHERE bot_id = ${input.botId}
-            LIMIT 1
-          `;
-          if (switchRows[0]?.active_switch_id !== input.expectedSwitchId) {
+          if (activeSwitchId !== input.expectedSwitchId) {
             return yield* notActive(
-              `bot ${input.botId} active switch is ${switchRows[0]?.active_switch_id ?? "none"}, not ${input.expectedSwitchId}`,
+              `bot ${input.botId} active switch is ${activeSwitchId ?? "none"}, not ${input.expectedSwitchId}`,
             );
           }
         }
         if (input.expectedHomeMachineId !== undefined) {
-          const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
-          if (!stateColumns.has("home_machine_id") || !stateColumns.has("home_grant_public_key")) {
+          if (!stateColumns.has("home_machine_id")) {
             return yield* notActive(
               `bot ${input.botId} has no recorded home authority`,
               "home_authority_mismatch",
             );
           }
-          const homeRows = yield* sql<{
-            readonly home_machine_id: string | null;
-            readonly home_grant_public_key: string | null;
-          }>`
-            SELECT home_machine_id, home_grant_public_key
-            FROM bot_coordinator_state
-            WHERE bot_id = ${input.botId}
-            LIMIT 1
-          `;
-          const home = homeRows[0];
-          if (
-            home === undefined ||
-            home.home_machine_id !== input.expectedHomeMachineId ||
-            home.home_grant_public_key !== (input.expectedHomeGrantPublicKey ?? null)
-          ) {
+          if (homeMachineId !== input.expectedHomeMachineId) {
             return yield* notActive(
               `bot ${input.botId} is not homed on ${input.expectedHomeMachineId}`,
               "home_authority_mismatch",
@@ -1125,9 +2721,11 @@ export const checkLocalCoordinatorActive = (
           }
         }
         return {
-          activeMachineId: row.active_machine_id,
+          activeMachineId,
           activeEpoch,
-          status: row.status,
+          status,
+          activeSwitchId,
+          homeMachineId,
         };
       }),
     )
@@ -1302,6 +2900,9 @@ export const makeExecuteLocalTurnGate =
   (options: {
     readonly database: BotSwitchDatabase;
     readonly localMachineId: string;
+    readonly confirmCoordinator?: (
+      request: CoordinatorConfirmationRequest,
+    ) => Effect.Effect<{ readonly leaseExpiresAt: number }, BotSwitchPeerError>;
     readonly execute?: (
       input: BotSwitchPeerExecuteLocalTurnInput,
     ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
@@ -1314,10 +2915,39 @@ export const makeExecuteLocalTurnGate =
       expectedEpoch: input.expectedEpoch,
       ...(input.switchId === undefined ? {} : { expectedSwitchId: input.switchId }),
       ...(input.grantIssuer === undefined ? {} : { expectedHomeMachineId: input.grantIssuer }),
-      ...(input.grantPublicKey === undefined
-        ? {}
-        : { expectedHomeGrantPublicKey: input.grantPublicKey }),
     }).pipe(
+      Effect.flatMap((active) => {
+        const homeMachineId = active.homeMachineId;
+        if (homeMachineId === null || homeMachineId === options.localMachineId) return Effect.void;
+        const switchId = input.switchId ?? active.activeSwitchId;
+        if (switchId === null || switchId.trim().length === 0) {
+          return Effect.fail(
+            new BotSwitchPeerError({
+              machineId: options.localMachineId,
+              operation: "executeLocalTurn",
+              reason: `bot ${input.botId} has no switch authorizing its coordinator lease`,
+              code: "coordinator_not_active",
+            }),
+          );
+        }
+        if (options.confirmCoordinator === undefined) {
+          return Effect.fail(
+            new BotSwitchPeerError({
+              machineId: options.localMachineId,
+              operation: "executeLocalTurn",
+              reason: `bot ${input.botId} cannot re-confirm its coordinator lease with ${homeMachineId}`,
+              code: "coordinator_unconfirmed",
+            }),
+          );
+        }
+        return options.confirmCoordinator({
+          homeMachineId,
+          botId: input.botId,
+          expectedEpoch: input.expectedEpoch,
+          switchId,
+        });
+      }),
+      Effect.asVoid,
       Effect.andThen(
         options.execute === undefined
           ? Effect.fail(
@@ -1581,18 +3211,111 @@ export const layer = Layer.unwrap(
     const threadManagement = yield* Effect.serviceOption(
       ThreadManagementService.ThreadManagementService,
     );
+    const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const usableDatabase =
       Option.isSome(database) && database.value.enabled ? database.value : undefined;
     const revokeLocalCoordinator =
       usableDatabase === undefined ? undefined : makeRevokeLocalCoordinator(usableDatabase);
-    const activateLocalCoordinator =
-      usableDatabase === undefined ? undefined : makeActivateLocalCoordinator(usableDatabase);
+    const precheckLocalPrepare =
+      usableDatabase === undefined ? undefined : makePrecheckLocalPrepare(usableDatabase);
+    const prepareLocalCoordinator =
+      usableDatabase === undefined ? undefined : makePrepareLocalCoordinator(usableDatabase);
+    const abortLocalCoordinator =
+      usableDatabase === undefined ? undefined : makeAbortLocalCoordinator(usableDatabase);
+    const renewLocalCoordinatorLease =
+      usableDatabase === undefined ? undefined : makeRenewLocalCoordinatorLease(usableDatabase);
+    const confirmLocalCoordinator =
+      usableDatabase === undefined
+        ? undefined
+        : makeConfirmHomeCoordinator(usableDatabase, localMachineId);
+    const demoteSourceSchedules =
+      usableDatabase === undefined
+        ? undefined
+        : makeDemoteSourceSchedules(usableDatabase, localMachineId);
+    const restoreSourceSchedules =
+      usableDatabase === undefined ? undefined : makeRestoreSourceSchedules(usableDatabase);
+    const activationOptions: ActivateLocalCoordinatorOptions = {
+      requireReady: true,
+      ensureReady: (input) => {
+        if (Option.isNone(conversation)) {
+          return Effect.fail(
+            new BotSwitchPeerError({
+              machineId: localMachineId,
+              operation: "activateLocalCoordinator",
+              reason: "no conversation service is available to open the Home chat",
+              code: "target_not_ready",
+            }),
+          );
+        }
+        return conversation.value.ensureChatReady(input.botId, input.homeChatId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: localMachineId,
+                operation: "activateLocalCoordinator",
+                reason: `the Home chat could not be made ready: ${cause.message}`,
+                code: "target_not_ready",
+              }),
+          ),
+          Effect.flatMap((ready) => {
+            const threadId = ready.threadId === null ? null : String(ready.threadId);
+            if (threadId === null || threadId.trim().length === 0) {
+              return Effect.fail(
+                new BotSwitchPeerError({
+                  machineId: localMachineId,
+                  operation: "activateLocalCoordinator",
+                  reason: "the Home chat has no bound thread",
+                  code: "target_not_ready",
+                }),
+              );
+            }
+            if (Option.isNone(threadManagement)) {
+              return Effect.succeed({ homeChatId: ready.chat.chatId, homeThreadId: threadId });
+            }
+            return threadManagement.value.getThreadShell(ThreadId.make(threadId)).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new BotSwitchPeerError({
+                    machineId: localMachineId,
+                    operation: "activateLocalCoordinator",
+                    reason: `the Home thread could not be read: ${cause.message}`,
+                    code: "target_not_ready",
+                  }),
+              ),
+              Effect.flatMap((shell) =>
+                shell === null
+                  ? Effect.fail(
+                      new BotSwitchPeerError({
+                        machineId: localMachineId,
+                        operation: "activateLocalCoordinator",
+                        reason: "the Home thread was not found",
+                        code: "target_not_ready",
+                      }),
+                    )
+                  : Effect.succeed({ homeChatId: ready.chat.chatId, homeThreadId: threadId }),
+              ),
+            );
+          }),
+        );
+      },
+    };
+    const commitLocalCoordinator =
+      usableDatabase === undefined
+        ? undefined
+        : makeCommitLocalCoordinator(usableDatabase, activationOptions);
+    const coordinatorConfirmCache = new Map<string, number>();
+    const confirmCoordinator = makeCoordinatorConfirmation({
+      cache: coordinatorConfirmCache,
+      localMachineId,
+      ...(Option.isSome(peerLinks) ? { peerLinks: peerLinks.value } : {}),
+    });
     const executeLocalTurn =
       usableDatabase === undefined
         ? undefined
         : makeExecuteLocalTurnGate({
             database: usableDatabase,
             localMachineId,
+            confirmCoordinator,
             ...(Option.isSome(conversation) &&
             Option.isSome(repository) &&
             Option.isSome(threadManagement)
@@ -1619,13 +3342,26 @@ export const layer = Layer.unwrap(
       snapshotTarget: { stateDir: BotRuntimeLayer.resolveBotsStateDir(config) },
       probeLocalCapabilities: makeLocalCapabilityProbe(fileSystem, path, registry),
       ...(revokeLocalCoordinator === undefined ? {} : { revokeLocalCoordinator }),
-      ...(activateLocalCoordinator === undefined ? {} : { activateLocalCoordinator }),
+      ...(precheckLocalPrepare === undefined ? {} : { precheckLocalPrepare }),
+      ...(prepareLocalCoordinator === undefined ? {} : { prepareLocalCoordinator }),
+      ...(commitLocalCoordinator === undefined ? {} : { commitLocalCoordinator }),
+      ...(abortLocalCoordinator === undefined ? {} : { abortLocalCoordinator }),
+      ...(renewLocalCoordinatorLease === undefined ? {} : { renewLocalCoordinatorLease }),
+      ...(confirmLocalCoordinator === undefined ? {} : { confirmLocalCoordinator }),
+      ...(demoteSourceSchedules === undefined ? {} : { demoteSourceSchedules }),
+      ...(restoreSourceSchedules === undefined ? {} : { restoreSourceSchedules }),
       ...(executeLocalTurn === undefined ? {} : { executeLocalTurn }),
       ...(ingestMirrorEvents === undefined ? {} : { ingestMirrorEvents }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
       route(BOT_SWITCH_TRANSFER_PATH, handler, { grantPurpose: "transfer-snapshot" }),
+      route(BOT_SWITCH_COMMIT_PATH, handler, {}),
+      route(BOT_SWITCH_ABORT_PATH, handler, {}),
+      route(BOT_SWITCH_RENEW_LEASE_PATH, handler, {}),
+      route(BOT_SWITCH_CONFIRM_COORDINATOR_PATH, handler, {}),
+      route(BOT_SWITCH_DEMOTE_SCHEDULES_PATH, handler, {}),
+      route(BOT_SWITCH_RESTORE_SCHEDULES_PATH, handler, {}),
       route(BOT_SWITCH_REVOKE_PATH, handler, { grantPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { grantPurpose: "execute-turn" }),
       route(BOT_SWITCH_MIRROR_EVENTS_PATH, handler, {}),

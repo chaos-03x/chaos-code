@@ -20,12 +20,15 @@ import {
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { RpcClient, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
+
+import * as BotHomeSnapshot from "./BotHomeSnapshot.ts";
 
 const TakeoverRpcGroup = WsRpcGroup.merge(BotWsRpcGroup);
 
@@ -138,7 +141,12 @@ const prepareBaseDir = (baseDir: string): void => {
   NodeFS.writeFileSync(NodePath.join(userdata, "settings.json"), JSON.stringify(settings));
 };
 
-const spawnServer = (label: string, baseDir: string, port: number): Promise<ServerHandle> =>
+const spawnServer = (
+  label: string,
+  baseDir: string,
+  port: number,
+  extraEnv: Readonly<Record<string, string>> = {},
+): Promise<ServerHandle> =>
   new Promise((resolve, reject) => {
     const child = NodeChildProcess.spawn(
       process.execPath,
@@ -158,7 +166,7 @@ const spawnServer = (label: string, baseDir: string, port: number): Promise<Serv
       ],
       {
         cwd: REPO_ROOT,
-        env: serverEnv(),
+        env: { ...serverEnv(), ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -361,13 +369,13 @@ const sha256HexText = (text: string): string =>
 const mintPeerLinkSession = async (
   origin: string,
   pairingCode: string,
+  peerEnvironmentId = "takeover-proof-peer",
 ): Promise<TestPeerSession> => {
   const redirectUri = "http://127.0.0.1/t3code-peer-link";
   const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
   const peerGrantPublicKey = publicKey
     .export({ type: "spki", format: "der" })
     .toString("base64url");
-  const peerEnvironmentId = "takeover-proof-peer";
   const registered = await jsonRequest(`${origin}/oauth/mcp/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -439,24 +447,31 @@ const mintPeerLinkSession = async (
   return { token: accessToken, peerEnvironmentId, privateKey };
 };
 
-const signTestGrant = (session: TestPeerSession, body: Record<string, unknown>): string => {
-  const targetMachineId = String(body["targetMachineId"] ?? "");
-  const botId = String(body["botId"] ?? "");
-  const epoch = Number(body["expectedEpoch"] ?? 0);
-  const commandId = String(body["commandId"] ?? "");
-  const text = String(body["text"] ?? "");
+const signPeerGrant = (
+  session: TestPeerSession,
+  fields: {
+    readonly purpose: "transfer-snapshot" | "execute-turn";
+    readonly targetMachineId: string;
+    readonly botId: string;
+    readonly epoch: number;
+    readonly switchId: string;
+    readonly expiresAt?: number;
+    readonly commandId?: string;
+    readonly textSha256?: string;
+  },
+): string => {
   const payload = Buffer.from(
     JSON.stringify({
       v: 1,
-      purpose: "execute-turn",
+      purpose: fields.purpose,
       issuer: session.peerEnvironmentId,
-      targetMachineId,
-      botId,
-      epoch,
-      switchId: "takeover-proof-switch",
-      expiresAt: 4_102_444_800_000,
-      commandId,
-      textSha256: sha256HexText(text),
+      targetMachineId: fields.targetMachineId,
+      botId: fields.botId,
+      epoch: fields.epoch,
+      switchId: fields.switchId,
+      expiresAt: fields.expiresAt ?? 4_102_444_800_000,
+      ...(fields.commandId === undefined ? {} : { commandId: fields.commandId }),
+      ...(fields.textSha256 === undefined ? {} : { textSha256: fields.textSha256 }),
     }),
     "utf8",
   ).toString("base64url");
@@ -466,6 +481,24 @@ const signTestGrant = (session: TestPeerSession, body: Record<string, unknown>):
     session.privateKey,
   ).toString("base64url");
   return `${payload}.${signature}`;
+};
+
+const signTestGrant = (session: TestPeerSession, body: Record<string, unknown>): string => {
+  const text = String(body["text"] ?? "");
+  const commandId = String(body["commandId"] ?? "");
+  const switchId =
+    typeof body["switchId"] === "string" && body["switchId"].length > 0
+      ? body["switchId"]
+      : "takeover-proof-switch";
+  return signPeerGrant(session, {
+    purpose: "execute-turn",
+    targetMachineId: String(body["targetMachineId"] ?? ""),
+    botId: String(body["botId"] ?? ""),
+    epoch: Number(body["expectedEpoch"] ?? 0),
+    switchId,
+    commandId,
+    textSha256: sha256HexText(text),
+  });
 };
 
 const postExecuteTurn = async (
@@ -508,6 +541,173 @@ const queryRows = <Row>(
     db.close();
   }
 };
+
+const mutateDb = (dbPath: string, run: (db: NodeSqlite.DatabaseSync) => void): void => {
+  const db = new NodeSqlite.DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    run(db);
+  } finally {
+    db.close();
+  }
+};
+
+interface AutomationRow {
+  readonly automation_id: string;
+  readonly bot_id: string;
+  readonly name: string;
+  readonly schedule: string | null;
+  readonly time_zone: string;
+  readonly enabled: number;
+  readonly status: string;
+  readonly next_run_at: string | null;
+  readonly last_run_at: string | null;
+  readonly updated_at: string;
+}
+
+interface ProactiveRow {
+  readonly bot_id: string;
+  readonly look_around_json: string | null;
+  readonly tidy_up_json: string | null;
+  readonly updated_at: string;
+}
+
+const scheduleSnapshots = (baseDir: string, botId: string) => {
+  const dbPath = botsDbPath(baseDir);
+  return {
+    automations: queryRows<AutomationRow>(
+      dbPath,
+      "SELECT automation_id, bot_id, name, schedule, time_zone, enabled, status, next_run_at, last_run_at, updated_at " +
+        "FROM automations WHERE bot_id = ? ORDER BY automation_id",
+      [botId],
+    ),
+    proactive: queryRows<ProactiveRow>(
+      dbPath,
+      "SELECT bot_id, look_around_json, tidy_up_json, updated_at " +
+        "FROM bot_proactive_settings WHERE bot_id = ? ORDER BY bot_id",
+      [botId],
+    ),
+  };
+};
+
+const insertStaleHomeRows = (baseDir: string, botId: string): void => {
+  const soul = "# Stale soul on A\n";
+  const stale = "# Deleted before arrival\n";
+  mutateDb(botsDbPath(baseDir), (db) => {
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare(
+      "INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision, sha256, bytes) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      botId,
+      "SOUL.md",
+      soul,
+      "2025-01-01T00:00:00.000Z",
+      7,
+      sha256HexText(soul),
+      Buffer.byteLength(soul, "utf8"),
+    );
+    db.prepare(
+      "INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision, sha256, bytes) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      botId,
+      "STALE.md",
+      stale,
+      "2025-01-01T00:00:00.000Z",
+      3,
+      sha256HexText(stale),
+      Buffer.byteLength(stale, "utf8"),
+    );
+  });
+};
+
+const insertArchivedAutomation = (baseDir: string, botId: string, automationId: string): void => {
+  mutateDb(botsDbPath(baseDir), (db) => {
+    db.prepare(
+      "INSERT INTO automations (automation_id, bot_id, name, schedule, time_zone, enabled, status, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, 'UTC', 1, 'archived', ?, ?)",
+    ).run(
+      automationId,
+      botId,
+      "Archived schedule",
+      "0 1 * * *",
+      "2025-01-01T00:00:00.000Z",
+      "2025-01-01T00:00:00.000Z",
+    );
+  });
+};
+
+const insertNonHScheduleRows = (baseDir: string, botId: string): void => {
+  const nowIso = "2025-01-01T00:00:00.000Z";
+  mutateDb(botsDbPath(baseDir), (db) => {
+    db.prepare(
+      "INSERT INTO automations (automation_id, bot_id, name, schedule, time_zone, enabled, status, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, 'UTC', 1, 'active', ?, ?)",
+    ).run(`${botId}-active`, botId, "Active source schedule", "0 2 * * *", nowIso, nowIso);
+    db.prepare(
+      "INSERT INTO automations (automation_id, bot_id, name, schedule, time_zone, enabled, status, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, 'UTC', 1, 'archived', ?, ?)",
+    ).run(`${botId}-archived`, botId, "Archived source schedule", "0 3 * * *", nowIso, nowIso);
+    db.prepare(
+      "INSERT INTO bot_proactive_settings (bot_id, look_around_json, tidy_up_json, updated_at) " +
+        "VALUES (?, ?, ?, ?)",
+    ).run(
+      botId,
+      '{"on":true,"every":"every-4h","focus":"source"}',
+      '{"on":false,"at":"03:00"}',
+      nowIso,
+    );
+  });
+};
+
+const buildColdTransferBundle = (
+  botId: string,
+  files: ReadonlyArray<{ readonly path: string; readonly content: string }>,
+) => {
+  const entries = files.map((file, index) => {
+    const bytes = new TextEncoder().encode(file.content);
+    return {
+      file: {
+        path: file.path,
+        sha256: BotHomeSnapshot.sha256Hex(bytes),
+        bytes: bytes.byteLength,
+        revision: index + 1,
+      },
+      payload: BotHomeSnapshot.encodeSnapshotBlobPayload(bytes),
+    };
+  });
+  const manifestFiles = entries.map((entry) => entry.file);
+  const version = manifestFiles.length;
+  const manifest = {
+    botId,
+    version,
+    files: manifestFiles,
+    manifestDigest: BotHomeSnapshot.computeManifestDigest({
+      botId,
+      version,
+      files: manifestFiles,
+    }),
+  };
+  const blobs: Record<string, string> = {};
+  for (const entry of entries) blobs[entry.file.sha256] = entry.payload;
+  return { manifest, blobs };
+};
+
+const postPeerRoute = async (
+  origin: string,
+  session: TestPeerSession,
+  path: string,
+  body: Record<string, unknown>,
+): Promise<ExecResult> =>
+  jsonRequest(`${origin}${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${session.token}`,
+    },
+    body: JSON.stringify(body),
+  });
 
 interface CoordinatorRow {
   readonly active_machine_id: string;
@@ -595,9 +795,14 @@ it.live(
         const dirB = NodePath.join(root, "B");
         for (const dir of [dirH, dirA, dirB]) prepareBaseDir(dir);
         const spawned: ServerHandle[] = [];
-        const spawnTracked = (label: string, baseDir: string, port: number) =>
+        const spawnTracked = (
+          label: string,
+          baseDir: string,
+          port: number,
+          extraEnv: Readonly<Record<string, string>> = {},
+        ) =>
           tryPromise(async () => {
-            const handle = await spawnServer(label, baseDir, port);
+            const handle = await spawnServer(label, baseDir, port, extraEnv);
             spawned.push(handle);
             return handle;
           });
@@ -774,6 +979,21 @@ it.live(
           yield* note(
             `created bot=${botId} homeChat=${homeChatId} on H with one cron row and an open wait`,
           );
+          const proactiveBefore = yield* clientH[WS_METHODS.botProactiveSave]({
+            botId,
+            lookAround: {
+              enabled: true,
+              schedule: "0 9 * * *",
+              focus: "before the switch",
+            },
+            tidyUp: { enabled: false, schedule: "0 3 * * *" },
+          });
+          assert.equal(proactiveBefore.lookAround.focus, "before the switch");
+          insertArchivedAutomation(dirH, botId, `${botId}-archived-on-h`);
+          insertStaleHomeRows(dirA, botId);
+          const hSchedulesBeforeSwitch = scheduleSnapshots(dirH, botId);
+          assert.equal(hSchedulesBeforeSwitch.automations.length, 2);
+          assert.equal(hSchedulesBeforeSwitch.proactive.length, 1);
 
           const moveHA = yield* clientH[WS_METHODS.botSwitchMove]({
             botId,
@@ -825,9 +1045,21 @@ it.live(
               ["MEMORY.md", MEMORY_CONTENT],
               ["SOUL.md", SOUL_CONTENT],
             ],
+            "stale Home rows on A were pruned and manifest rows transferred",
+          );
+          const soulRevisionA = queryRows<{ readonly revision: number }>(
+            botsDbPath(dirA),
+            "SELECT revision FROM bot_home_files WHERE bot_id = ? AND path = 'SOUL.md'",
+            [botId],
+          )[0]?.revision;
+          assert.isAtLeast(Number(soulRevisionA), 8, "A's Home revision never goes backwards");
+          assert.deepEqual(
+            scheduleSnapshots(dirH, botId),
+            hSchedulesBeforeSwitch,
+            "a successful switch leaves H's schedules byte-for-byte unchanged",
           );
           yield* note(
-            `move H->A epoch 1->2 active on A with 0 automations, transferred wait and home files`,
+            `move H->A epoch 1->2 active on A with 0 automations, transferred wait and pruned stale home files`,
           );
 
           const proactive1 = yield* clientH[WS_METHODS.botProactiveSave]({
@@ -876,6 +1108,68 @@ it.live(
           yield* note(
             `Turn 1 via H ran native devReplay on A pid=${procA.pid} thread=${aUser.thread_id} run=${runId1}; H mirror ingested ${mirrorA.length} events`,
           );
+
+          // A second bot exercises source demotion on a non-H machine and the restarted-source fence.
+          const bot2Created = yield* clientH[WS_METHODS.botCreate]({
+            name: "Fence Bot",
+            timeZone: "UTC",
+          });
+          const bot2Id = bot2Created.bot.botId;
+          const moveBot2HA = yield* clientH[WS_METHODS.botSwitchMove]({
+            botId: bot2Id,
+            targetEnvironmentId: EnvironmentId.make(envA),
+            expectedEpoch: 1,
+            clientRequestId: "takeover-move-bot2-h-to-a",
+          });
+          assert.equal(moveBot2HA.newEpoch, 2);
+          assert.equal(moveBot2HA.state.activeMachineId, envA);
+          insertNonHScheduleRows(dirA, bot2Id);
+          const bot2SourceSchedulesBefore = scheduleSnapshots(dirA, bot2Id);
+          // A conflicting home authority on B makes the prepare fail before any target mutation.
+          mutateDb(botsDbPath(dirB), (db) => {
+            db.prepare(
+              "INSERT INTO bot_coordinator_state (" +
+                "bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at, " +
+                "active_switch_id, home_machine_id, home_grant_public_key" +
+                ") VALUES (?, 'machine-OTHER', 1, 'recovering', NULL, ?, 'switch-conflict', 'machine-OTHER-HOME', NULL)",
+            ).run(bot2Id, "2025-01-01T00:00:00.000Z");
+          });
+          const failedMove = yield* clientH[WS_METHODS.botSwitchMove]({
+            botId: bot2Id,
+            targetEnvironmentId: EnvironmentId.make(envB),
+            expectedEpoch: 2,
+            clientRequestId: "takeover-move-bot2-failed",
+          }).pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(failedMove), "home-authority mismatch must fail the move");
+          const failedBot2State = queryRows<CoordinatorRow>(
+            botsDbPath(dirH),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [bot2Id],
+          )[0];
+          assert.equal(failedBot2State?.active_machine_id, envA);
+          assert.equal(Number(failedBot2State?.active_epoch), 2);
+          assert.equal(failedBot2State?.status, "active");
+          assert.isNull(failedBot2State?.pending_switch_id);
+          assert.deepEqual(
+            scheduleSnapshots(dirA, bot2Id),
+            bot2SourceSchedulesBefore,
+            "a compensated switch restores the non-H source rows exactly",
+          );
+          const conflictingB = queryRows<CoordinatorRow>(
+            botsDbPath(dirB),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [bot2Id],
+          )[0];
+          assert.equal(conflictingB?.active_machine_id, "machine-OTHER");
+          assert.equal(conflictingB?.status, "recovering");
+          mutateDb(botsDbPath(dirB), (db) => {
+            db.prepare("DELETE FROM bot_coordinator_state WHERE bot_id = ?").run(bot2Id);
+          });
+
+          // Non-H source rows for bot1 must be demoted on success, leaving archived rows untouched.
+          insertNonHScheduleRows(dirA, botId);
+          const bot1SourceSchedulesBefore = scheduleSnapshots(dirA, botId);
+          const bot1HSchedulesBefore = scheduleSnapshots(dirH, botId);
 
           const moveAB = yield* clientH[WS_METHODS.botSwitchMove]({
             botId,
@@ -973,6 +1267,41 @@ it.live(
           assert.equal(stateHAfter?.active_machine_id, envB);
           assert.equal(Number(stateHAfter?.active_epoch), 3);
           assert.equal(stateHAfter?.status, "active");
+          assert.deepEqual(
+            scheduleSnapshots(dirH, botId),
+            bot1HSchedulesBefore,
+            "switching the source bot on A never touches H's schedules",
+          );
+          const bot1SourceAfter = scheduleSnapshots(dirA, botId);
+          const activeAfter = bot1SourceAfter.automations.find(
+            (row) => row.automation_id === `${botId}-active`,
+          );
+          const archivedAfter = bot1SourceAfter.automations.find(
+            (row) => row.automation_id === `${botId}-archived`,
+          );
+          assert.equal(Number(activeAfter?.enabled), 0);
+          assert.equal(activeAfter?.status, "paused");
+          assert.notEqual(
+            activeAfter?.updated_at,
+            bot1SourceSchedulesBefore.automations.find(
+              (row) => row.automation_id === `${botId}-active`,
+            )?.updated_at,
+          );
+          assert.deepEqual(
+            archivedAfter,
+            bot1SourceSchedulesBefore.automations.find(
+              (row) => row.automation_id === `${botId}-archived`,
+            ),
+            "a non-H machine's archived schedule row stays untouched",
+          );
+          const proactiveOnA = JSON.parse(
+            bot1SourceAfter.proactive[0]?.look_around_json ?? "{}",
+          ) as { readonly on?: boolean };
+          assert.isFalse(proactiveOnA.on, "a non-H machine's proactive look-around is paused");
+          assert.equal(
+            bot1SourceAfter.proactive[0]?.tidy_up_json,
+            bot1SourceSchedulesBefore.proactive[0]?.tidy_up_json,
+          );
           yield* note(
             `move A->B epoch 2->3 active on B pid=${procB.pid} thread=${bindingB.thread_id} with files, wait, ready binding and 0 automations; A revoked`,
           );
@@ -983,6 +1312,38 @@ it.live(
           yield* note(
             `SIGKILL A pid=${procA.pid} port=${portA} exit signal=${String(exitA.signal)}`,
           );
+
+          const moveBot2AB = yield* clientH[WS_METHODS.botSwitchMove]({
+            botId: bot2Id,
+            targetEnvironmentId: EnvironmentId.make(envB),
+            expectedEpoch: 2,
+            sourceOffline: true,
+            clientRequestId: "takeover-move-bot2-a-to-b-offline",
+          });
+          assert.equal(moveBot2AB.fromMachineId, envA);
+          assert.equal(moveBot2AB.toMachineId, envB);
+          assert.equal(moveBot2AB.newEpoch, 3);
+          assert.isFalse(moveBot2AB.revokedSource);
+          const bot2StateB = queryRows<CoordinatorRow>(
+            botsDbPath(dirB),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [bot2Id],
+          )[0];
+          assert.equal(bot2StateB?.active_machine_id, envB);
+          assert.equal(Number(bot2StateB?.active_epoch), 3);
+          assert.equal(bot2StateB?.status, "active");
+          const staleBot2A = queryRows<CoordinatorRow>(
+            botsDbPath(dirA),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [bot2Id],
+          )[0];
+          assert.equal(
+            staleBot2A?.active_machine_id,
+            envA,
+            "A was offline for revoke, so its local row still looks active",
+          );
+          assert.equal(Number(staleBot2A?.active_epoch), 2);
+          assert.equal(staleBot2A?.status, "active");
 
           const proactive2 = yield* clientH[WS_METHODS.botProactiveSave]({
             botId,
@@ -1054,6 +1415,7 @@ it.live(
           assert.isNull(stateA2.pending_switch_id);
 
           const tokenA2 = yield* tryPromise(() => issueSession(dirA));
+          const clientA2 = yield* connectRpcClient(procA2.origin, tokenA2);
           const codeA2 = yield* tryPromise(() => mintPeerLinkCode(procA2.origin, tokenA2));
           const peerSessionA2 = yield* tryPromise(() => mintPeerLinkSession(procA2.origin, codeA2));
 
@@ -1151,6 +1513,32 @@ it.live(
             "grant_invalid",
           );
 
+          const staleBot2StateA2 = queryRows<CoordinatorRow>(
+            botsDbPath(dirA),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [bot2Id],
+          )[0];
+          assert.equal(staleBot2StateA2?.active_machine_id, envA);
+          assert.equal(Number(staleBot2StateA2?.active_epoch), 2);
+          assert.equal(staleBot2StateA2?.status, "active");
+          const selfFenceRun = yield* clientA2[WS_METHODS.botProactiveRunNow]({
+            botId: bot2Id,
+            kind: "look_around",
+          });
+          assert.equal(
+            selfFenceRun.run.status,
+            "dispatch_failed",
+            "restarted A's stale active row must fail closed on H confirmation",
+          );
+          assert.deepEqual(
+            queryRows<CoordinatorRow>(
+              botsDbPath(dirA),
+              "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+              [bot2Id],
+            )[0],
+            staleBot2StateA2,
+          );
+
           const stateA2After = queryRows<CoordinatorRow>(
             botsDbPath(dirA),
             "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
@@ -1158,7 +1546,372 @@ it.live(
           )[0];
           assert.deepEqual(stateA2After, stateA2);
           yield* note(
-            `restarted A pid=${procA2.pid} kept revoked state; expectedEpoch 2 and expectedEpoch 3 both answered HTTP 409 coordinator_not_active`,
+            `restarted A pid=${procA2.pid} kept bot1 revoked and fenced bot2's stale active row; expectedEpoch 2 and expectedEpoch 3 both answered HTTP 409`,
+          );
+
+          const [coldPairingCode, otherPairingCode] = yield* tryPromise(() =>
+            Promise.all([
+              mintPeerLinkCode(procB.origin, tokenB),
+              mintPeerLinkCode(procB.origin, tokenB),
+            ]),
+          );
+          const coldHome = yield* tryPromise(() =>
+            mintPeerLinkSession(procB.origin, coldPairingCode, "cold-home-peer"),
+          );
+          const otherHome = yield* tryPromise(() =>
+            mintPeerLinkSession(procB.origin, otherPairingCode, "other-home-peer"),
+          );
+
+          // Paused state survives activation and still refuses turns.
+          const bot3Created = yield* clientH[WS_METHODS.botCreate]({
+            name: "Paused Bot",
+            timeZone: "UTC",
+          });
+          const bot3Id = bot3Created.bot.botId;
+          yield* clientH[WS_METHODS.botUpdate]({ botId: bot3Id, status: "paused" });
+          const pausedSource = queryRows<{
+            readonly status: string;
+            readonly paused_at: string | null;
+          }>(botsDbPath(dirH), "SELECT status, paused_at FROM bots WHERE bot_id = ?", [bot3Id])[0];
+          assert.equal(pausedSource?.status, "paused");
+          assert.ok(pausedSource?.paused_at, "pausing on H recorded a timestamp");
+          const moveBot3HB = yield* clientH[WS_METHODS.botSwitchMove]({
+            botId: bot3Id,
+            targetEnvironmentId: EnvironmentId.make(envB),
+            expectedEpoch: 1,
+            clientRequestId: "takeover-move-paused-bot3",
+          });
+          assert.equal(moveBot3HB.newEpoch, 2);
+          const pausedTarget = queryRows<{
+            readonly status: string;
+            readonly paused_at: string | null;
+          }>(botsDbPath(dirB), "SELECT status, paused_at FROM bots WHERE bot_id = ?", [bot3Id])[0];
+          assert.deepEqual(pausedTarget, pausedSource, "paused status and paused_at survive");
+          const pausedTurnCommand = "takeover-paused-turn";
+          const pausedTurnText = "paused bot must not execute";
+          const pausedTurnRefused = yield* tryPromise(() =>
+            jsonRequest(`${procB.origin}/bot-switch/execute-turn`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: `Bearer ${coldHome.token}`,
+              },
+              body: JSON.stringify({
+                targetMachineId: envB,
+                botId: bot3Id,
+                expectedEpoch: 2,
+                commandId: pausedTurnCommand,
+                text: pausedTurnText,
+                timeoutMs: 5_000,
+                grant: signPeerGrant(coldHome, {
+                  purpose: "execute-turn",
+                  targetMachineId: envB,
+                  botId: bot3Id,
+                  epoch: 2,
+                  switchId: moveBot3HB.switchId,
+                  commandId: pausedTurnCommand,
+                  textSha256: sha256HexText(pausedTurnText),
+                }),
+              }),
+            }),
+          );
+          assert.equal(pausedTurnRefused.status, 409);
+          assert.equal(
+            parseJson("paused execute-turn", pausedTurnRefused.text)["error"],
+            "bot_not_active",
+          );
+
+          // Cold target: prepare, lease expiry, renew, commit, replay and digest refusal.
+          const coldBotId = "cold-replay-bot";
+          const coldSwitchId = "cold-switch-1";
+          const coldBundle = buildColdTransferBundle(coldBotId, [
+            { path: "SOUL.md", content: "# Cold soul\n" },
+          ]);
+          const coldBundleOther = buildColdTransferBundle(coldBotId, [
+            { path: "SOUL.md", content: "# Different cold soul\n" },
+          ]);
+          const coldPrepareBody = (bundle: ReturnType<typeof buildColdTransferBundle>) => ({
+            targetMachineId: envB,
+            botId: coldBotId,
+            switchId: coldSwitchId,
+            expectedNewEpoch: 2,
+            manifest: bundle.manifest,
+            blobs: bundle.blobs,
+            botProfile: { name: "Cold Replay Bot", status: "active" },
+            homeChatId: `home:${coldBotId}`,
+            grant: signPeerGrant(coldHome, {
+              purpose: "transfer-snapshot",
+              targetMachineId: envB,
+              botId: coldBotId,
+              epoch: 2,
+              switchId: coldSwitchId,
+            }),
+          });
+          const coldPreparedResponse = yield* tryPromise(() =>
+            postPeerRoute(
+              procB.origin,
+              coldHome,
+              "/bot-switch/transfer-snapshot",
+              coldPrepareBody(coldBundle),
+            ),
+          );
+          assert.equal(coldPreparedResponse.status, 200, coldPreparedResponse.text.slice(0, 400));
+          const coldPrepared = parseJson("cold prepare", coldPreparedResponse.text);
+          assert.equal(coldPrepared["prepared"], true);
+          assert.equal(coldPrepared["snapshotDigest"], coldBundle.manifest.manifestDigest);
+          const coldPreparedReplay = yield* tryPromise(() =>
+            postPeerRoute(
+              procB.origin,
+              coldHome,
+              "/bot-switch/transfer-snapshot",
+              coldPrepareBody(coldBundle),
+            ),
+          );
+          assert.equal(coldPreparedReplay.status, 200);
+          assert.deepEqual(
+            parseJson("cold prepare replay", coldPreparedReplay.text),
+            coldPrepared,
+            "replaying the same (switchId, digest) returns the original prepare result",
+          );
+          const coldDifferentDigest = yield* tryPromise(() =>
+            postPeerRoute(
+              procB.origin,
+              coldHome,
+              "/bot-switch/transfer-snapshot",
+              coldPrepareBody(coldBundleOther),
+            ),
+          );
+          assert.equal(coldDifferentDigest.status, 409);
+          assert.equal(
+            parseJson("cold different digest", coldDifferentDigest.text)["error"],
+            "snapshot_digest_mismatch",
+          );
+
+          mutateDb(botsDbPath(dirB), (db) => {
+            db.prepare(
+              "UPDATE bot_switch_prepares SET lease_expires_at = 0 WHERE switch_id = ?",
+            ).run(coldSwitchId);
+          });
+          const coldCommitBody = {
+            targetMachineId: envB,
+            botId: coldBotId,
+            switchId: coldSwitchId,
+            expectedEpoch: 2,
+            snapshotDigest: coldBundle.manifest.manifestDigest,
+          };
+          const coldExpired = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, coldHome, "/bot-switch/commit-activation", coldCommitBody),
+          );
+          assert.equal(coldExpired.status, 409);
+          assert.equal(parseJson("cold expired", coldExpired.text)["error"], "lease_expired");
+          assert.lengthOf(
+            queryRows<CoordinatorRow>(
+              botsDbPath(dirB),
+              "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+              [coldBotId],
+            ),
+            0,
+          );
+          const coldRenew = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, coldHome, "/bot-switch/renew-lease", {
+              targetMachineId: envB,
+              botId: coldBotId,
+              switchId: coldSwitchId,
+              expectedNewEpoch: 2,
+              snapshotDigest: coldBundle.manifest.manifestDigest,
+            }),
+          );
+          assert.equal(coldRenew.status, 200, coldRenew.text.slice(0, 400));
+          assert.isTrue(parseJson("cold renew", coldRenew.text)["renewed"]);
+          const coldCommittedResponse = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, coldHome, "/bot-switch/commit-activation", coldCommitBody),
+          );
+          assert.equal(coldCommittedResponse.status, 200, coldCommittedResponse.text.slice(0, 400));
+          const coldCommitted = parseJson("cold commit", coldCommittedResponse.text);
+          assert.equal(coldCommitted["activated"], true);
+          assert.equal(coldCommitted["ready"], true);
+          assert.isAtLeast(Number(coldCommitted["activeSessionBindings"]), 1);
+          const coldCommitReplay = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, coldHome, "/bot-switch/commit-activation", coldCommitBody),
+          );
+          assert.equal(coldCommitReplay.status, 200);
+          assert.deepEqual(
+            parseJson("cold commit replay", coldCommitReplay.text),
+            coldCommitted,
+            "replaying the same committed (switchId, digest) is a no-op with the same result",
+          );
+          const coldCommitOtherDigest = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, coldHome, "/bot-switch/commit-activation", {
+              ...coldCommitBody,
+              snapshotDigest: coldBundleOther.manifest.manifestDigest,
+            }),
+          );
+          assert.equal(coldCommitOtherDigest.status, 409);
+          assert.equal(
+            parseJson("cold commit other digest", coldCommitOtherDigest.text)["error"],
+            "snapshot_digest_mismatch",
+          );
+          const coldState = queryRows<{
+            readonly active_machine_id: string;
+            readonly active_epoch: number;
+            readonly home_machine_id: string | null;
+          }>(
+            botsDbPath(dirB),
+            "SELECT active_machine_id, active_epoch, home_machine_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [coldBotId],
+          )[0];
+          assert.equal(coldState?.active_machine_id, envB);
+          assert.equal(Number(coldState?.active_epoch), 2);
+          assert.equal(coldState?.home_machine_id, "cold-home-peer");
+          const coldForeignCommit = yield* tryPromise(() =>
+            postPeerRoute(procB.origin, otherHome, "/bot-switch/commit-activation", {
+              targetMachineId: envB,
+              botId: coldBotId,
+              switchId: "foreign-switch",
+              expectedEpoch: 3,
+              snapshotDigest: coldBundle.manifest.manifestDigest,
+            }),
+          );
+          assert.equal(coldForeignCommit.status, 403, "a mismatched home authority is refused");
+          assert.equal(
+            parseJson("cold foreign home", coldForeignCommit.text)["error"],
+            "home_authority_mismatch",
+          );
+          assert.deepEqual(
+            queryRows<{
+              readonly active_machine_id: string;
+              readonly active_epoch: number;
+              readonly home_machine_id: string | null;
+            }>(
+              botsDbPath(dirB),
+              "SELECT active_machine_id, active_epoch, home_machine_id FROM bot_coordinator_state WHERE bot_id = ?",
+              [coldBotId],
+            )[0],
+            coldState,
+            "the refused request leaves the recorded home authority unchanged",
+          );
+
+          // A bots-DB-disabled target answers a stable 503 bots_disabled, never 200.
+          const dirDisabled = NodePath.join(root, "Disabled");
+          prepareBaseDir(dirDisabled);
+          const portDisabled = yield* tryPromise(() => reservePort());
+          const procDisabled = yield* spawnTracked("Disabled", dirDisabled, portDisabled, {
+            CHAOS_BOTS_DISABLED: "1",
+          });
+          const envDisabled = readEnvironmentId(dirDisabled);
+          const tokenDisabled = yield* tryPromise(() => issueSession(dirDisabled));
+          const codeDisabled = yield* tryPromise(() =>
+            mintPeerLinkCode(procDisabled.origin, tokenDisabled),
+          );
+          const disabledPeer = yield* tryPromise(() =>
+            mintPeerLinkSession(procDisabled.origin, codeDisabled, "disabled-peer"),
+          );
+          const disabledBundle = buildColdTransferBundle("disabled-bot", [
+            { path: "SOUL.md", content: "# Disabled\n" },
+          ]);
+          const disabledPrepare = yield* tryPromise(() =>
+            postPeerRoute(procDisabled.origin, disabledPeer, "/bot-switch/transfer-snapshot", {
+              targetMachineId: envDisabled,
+              botId: "disabled-bot",
+              switchId: "disabled-switch",
+              expectedNewEpoch: 2,
+              manifest: disabledBundle.manifest,
+              blobs: disabledBundle.blobs,
+              grant: signPeerGrant(disabledPeer, {
+                purpose: "transfer-snapshot",
+                targetMachineId: envDisabled,
+                botId: "disabled-bot",
+                epoch: 2,
+                switchId: "disabled-switch",
+              }),
+            }),
+          );
+          assert.equal(disabledPrepare.status, 503);
+          assert.equal(
+            parseJson("disabled prepare", disabledPrepare.text)["error"],
+            "bots_disabled",
+          );
+          const disabledCommit = yield* tryPromise(() =>
+            postPeerRoute(procDisabled.origin, disabledPeer, "/bot-switch/commit-activation", {
+              targetMachineId: envDisabled,
+              botId: "disabled-bot",
+              switchId: "disabled-switch",
+              expectedEpoch: 2,
+              snapshotDigest: disabledBundle.manifest.manifestDigest,
+            }),
+          );
+          assert.equal(disabledCommit.status, 503);
+          assert.equal(parseJson("disabled commit", disabledCommit.text)["error"], "bots_disabled");
+
+          // Commit failure (readiness cannot be proven) compensates the target and leaves H rows alone.
+          const botFailCreated = yield* clientH[WS_METHODS.botCreate]({
+            name: "Compensated Bot",
+            timeZone: "UTC",
+          });
+          const botFailId = botFailCreated.bot.botId;
+          yield* clientH[WS_METHODS.botAutomationsUpsert]({
+            botId: botFailId,
+            title: "Compensated schedule",
+            prompt: "Keep this schedule intact.",
+            schedule: "0 8 * * *",
+            timeZone: "UTC",
+          });
+          insertArchivedAutomation(dirH, botFailId, `${botFailId}-archived-on-h`);
+          yield* clientH[WS_METHODS.botProactiveSave]({
+            botId: botFailId,
+            lookAround: {
+              enabled: true,
+              schedule: "0 8 * * *",
+              focus: "compensation check",
+            },
+            tidyUp: { enabled: false, schedule: "0 3 * * *" },
+          });
+          const failedHSchedulesBefore = scheduleSnapshots(dirH, botFailId);
+          mutateDb(botsDbPath(dirB), (db) => {
+            db.exec("DROP TABLE bot_session_bindings");
+          });
+          const failedCommitMove = yield* clientH[WS_METHODS.botSwitchMove]({
+            botId: botFailId,
+            targetEnvironmentId: EnvironmentId.make(envB),
+            expectedEpoch: 1,
+            clientRequestId: "takeover-move-compensated-commit",
+          }).pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(failedCommitMove), "commit without readiness must fail");
+          const compensatedHState = queryRows<CoordinatorRow>(
+            botsDbPath(dirH),
+            "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+            [botFailId],
+          )[0];
+          assert.equal(compensatedHState?.active_machine_id, envH);
+          assert.equal(Number(compensatedHState?.active_epoch), 1);
+          assert.equal(compensatedHState?.status, "active");
+          assert.isNull(compensatedHState?.pending_switch_id);
+          assert.lengthOf(
+            queryRows<CoordinatorRow>(
+              botsDbPath(dirB),
+              "SELECT active_machine_id, active_epoch, status, pending_switch_id FROM bot_coordinator_state WHERE bot_id = ?",
+              [botFailId],
+            ),
+            0,
+            "a failed commit leaves no active coordinator row on the target",
+          );
+          const compensatedSwitchRow = queryRows<{
+            readonly status: string;
+            readonly new_epoch: number | null;
+          }>(
+            botsDbPath(dirH),
+            "SELECT status, new_epoch FROM bot_switch_log WHERE bot_id = ? ORDER BY created_at DESC LIMIT 1",
+            [botFailId],
+          )[0];
+          assert.equal(compensatedSwitchRow?.status, "failed");
+          assert.isNull(compensatedSwitchRow?.new_epoch);
+          assert.deepEqual(
+            scheduleSnapshots(dirH, botFailId),
+            failedHSchedulesBefore,
+            "a compensated switch leaves H's automations and proactive settings byte-for-byte unchanged",
+          );
+          yield* note(
+            `verified paused preservation, cold-target replay/home-authority/lease renewal, disabled target 503, and commit-failure compensation`,
           );
         }).pipe(
           Effect.ensuring(

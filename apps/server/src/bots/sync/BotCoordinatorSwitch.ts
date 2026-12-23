@@ -7,6 +7,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import { EnvironmentId } from "@t3tools/contracts";
 
 import type {
   BotHomeConflictUnresolvedError,
@@ -18,6 +19,7 @@ import type {
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import type * as PeerGrantKey from "../../peer/PeerGrantKey.ts";
+import type * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotSwitchGrant from "./BotSwitchGrant.ts";
 
 export const COORDINATOR_STATUSES = ["active", "paused_switching", "recovering"] as const;
@@ -372,6 +374,64 @@ export interface BotSwitchPeerVerifiedSnapshot {
   readonly snapshotDigest: string;
   readonly materializedDir: string;
   readonly verifiedFiles: number;
+  readonly leaseExpiresAt?: number;
+}
+
+export interface BotSwitchPeerCommitSnapshotInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedEpoch: number;
+  readonly snapshotDigest: string;
+}
+
+export interface BotSwitchPeerCommitSnapshotResult {
+  readonly activated: true;
+  readonly homeChatId?: string;
+  readonly homeThreadId?: string;
+  readonly snapshotDigest: string;
+  readonly materializedDir: string;
+  readonly verifiedFiles: number;
+  readonly leaseExpiresAt: number;
+  readonly ready: boolean;
+  readonly activeSessionBindings: number;
+}
+
+export interface BotSwitchPeerAbortSnapshotInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedEpoch: number;
+  readonly snapshotDigest?: string;
+}
+
+export interface BotSwitchPeerAbortSnapshotResult {
+  readonly aborted: true;
+  readonly clearedCoordinator: boolean;
+}
+
+export interface BotSwitchPeerRenewSnapshotLeaseInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedEpoch: number;
+  readonly snapshotDigest: string;
+}
+
+export interface BotSwitchPeerRenewSnapshotLeaseResult {
+  readonly renewed: true;
+  readonly leaseExpiresAt: number;
+}
+
+export interface BotSwitchPeerSourceSchedulesInput {
+  readonly machineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedEpoch: number;
+}
+
+export interface BotSwitchPeerDemoteSchedulesResult {
+  readonly demoted: boolean;
 }
 
 export interface BotSwitchPeerRevokeInput {
@@ -393,6 +453,25 @@ export interface BotSwitchPeerTransport {
   readonly transferSnapshotAndMaterialize: (
     input: BotSwitchPeerTransferSnapshotInput,
   ) => Effect.Effect<BotSwitchPeerVerifiedSnapshot, BotSwitchPeerError>;
+  /** Commits a prepared target activation after verifying its lease, digest and readiness. */
+  readonly commitSnapshotActivation: (
+    input: BotSwitchPeerCommitSnapshotInput,
+  ) => Effect.Effect<BotSwitchPeerCommitSnapshotResult, BotSwitchPeerError>;
+  /** Compensation: aborts the target's prepare/activation and clears any active coordinator row. */
+  readonly abortSnapshotActivation: (
+    input: BotSwitchPeerAbortSnapshotInput,
+  ) => Effect.Effect<BotSwitchPeerAbortSnapshotResult, BotSwitchPeerError>;
+  readonly renewSnapshotLease?: (
+    input: BotSwitchPeerRenewSnapshotLeaseInput,
+  ) => Effect.Effect<BotSwitchPeerRenewSnapshotLeaseResult, BotSwitchPeerError>;
+  /** Demotes only a non-H machine's enabled schedule rows before preparing the target. */
+  readonly demoteSourceSchedules: (
+    input: BotSwitchPeerSourceSchedulesInput,
+  ) => Effect.Effect<BotSwitchPeerDemoteSchedulesResult, BotSwitchPeerError>;
+  /** Restores the exact prior schedule rows after a compensated failure. */
+  readonly restoreSourceSchedules: (
+    input: BotSwitchPeerSourceSchedulesInput,
+  ) => Effect.Effect<void, BotSwitchPeerError>;
   readonly revokeOldCoordinator?: (
     input: BotSwitchPeerRevokeInput,
   ) => Effect.Effect<void, BotSwitchPeerError>;
@@ -439,9 +518,41 @@ const ProbeChecksPayloadSchema = Schema.Struct({
 });
 
 const VerifiedSnapshotPayloadSchema = Schema.Struct({
+  prepared: Schema.optionalKey(Schema.Boolean),
   snapshotDigest: Schema.String,
   materializedDir: Schema.String,
   verifiedFiles: Schema.Int,
+  leaseExpiresAt: Schema.optionalKey(Schema.Number),
+});
+
+const CommitSnapshotPayloadSchema = Schema.Struct({
+  activated: Schema.Literal(true),
+  homeChatId: Schema.optionalKey(Schema.String),
+  homeThreadId: Schema.optionalKey(Schema.String),
+  snapshotDigest: Schema.String,
+  materializedDir: Schema.String,
+  verifiedFiles: Schema.Int,
+  leaseExpiresAt: Schema.Number,
+  ready: Schema.Boolean,
+  activeSessionBindings: Schema.Int,
+});
+
+const AbortSnapshotPayloadSchema = Schema.Struct({
+  aborted: Schema.Literal(true),
+  clearedCoordinator: Schema.Boolean,
+});
+
+const RenewLeasePayloadSchema = Schema.Struct({
+  renewed: Schema.Literal(true),
+  leaseExpiresAt: Schema.Number,
+});
+
+const DemoteSchedulesPayloadSchema = Schema.Struct({
+  demoted: Schema.Boolean,
+});
+
+const RestoreSchedulesPayloadSchema = Schema.Struct({
+  restored: Schema.Literal(true),
 });
 
 const RevokeAckPayloadSchema = Schema.Struct({
@@ -449,11 +560,30 @@ const RevokeAckPayloadSchema = Schema.Struct({
   enforcedLocally: Schema.Boolean,
 });
 
+const PeerErrorPayloadSchema = Schema.Struct({
+  error: Schema.String,
+});
+const decodePeerErrorPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PeerErrorPayloadSchema),
+);
 const decodeProbeChecks = Schema.decodeUnknownOption(
   Schema.fromJsonString(ProbeChecksPayloadSchema),
 );
 const decodeVerifiedSnapshot = Schema.decodeUnknownOption(
   Schema.fromJsonString(VerifiedSnapshotPayloadSchema),
+);
+const decodeCommitSnapshot = Schema.decodeUnknownOption(
+  Schema.fromJsonString(CommitSnapshotPayloadSchema),
+);
+const decodeAbortSnapshot = Schema.decodeUnknownOption(
+  Schema.fromJsonString(AbortSnapshotPayloadSchema),
+);
+const decodeRenewLease = Schema.decodeUnknownOption(Schema.fromJsonString(RenewLeasePayloadSchema));
+const decodeDemoteSchedules = Schema.decodeUnknownOption(
+  Schema.fromJsonString(DemoteSchedulesPayloadSchema),
+);
+const decodeRestoreSchedules = Schema.decodeUnknownOption(
+  Schema.fromJsonString(RestoreSchedulesPayloadSchema),
 );
 const decodeRevokeAck = Schema.decodeUnknownOption(Schema.fromJsonString(RevokeAckPayloadSchema));
 
@@ -486,18 +616,35 @@ const MirrorEventsAckPayloadSchema = Schema.Struct({
   cursor: Schema.NullOr(Schema.Int),
 });
 
+const ConfirmCoordinatorPayloadSchema = Schema.Struct({
+  confirmed: Schema.Literal(true),
+  activeMachineId: Schema.String,
+  activeEpoch: Schema.Int,
+  activeSwitchId: Schema.NullOr(Schema.String),
+  leaseExpiresAt: Schema.Number,
+});
+
 const decodeExecuteTurnResult = Schema.decodeUnknownOption(
   Schema.fromJsonString(ExecuteTurnPayloadSchema),
 );
 const decodeMirrorEventsAck = Schema.decodeUnknownOption(
   Schema.fromJsonString(MirrorEventsAckPayloadSchema),
 );
+const decodeConfirmCoordinator = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ConfirmCoordinatorPayloadSchema),
+);
 
 const BotSwitchProbePath = "/bot-switch/probe";
 const BotSwitchTransferPath = "/bot-switch/transfer-snapshot";
+const BotSwitchCommitPath = "/bot-switch/commit-activation";
+const BotSwitchAbortPath = "/bot-switch/abort-activation";
+const BotSwitchRenewLeasePath = "/bot-switch/renew-lease";
+const BotSwitchDemoteSchedulesPath = "/bot-switch/demote-schedules";
+const BotSwitchRestoreSchedulesPath = "/bot-switch/restore-schedules";
 const BotSwitchRevokePath = "/bot-switch/revoke";
 const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
 const BotSwitchMirrorEventsPath = "/bot-switch/mirror-events";
+const BotSwitchConfirmPath = "/bot-switch/confirm-coordinator";
 
 const PEER_RESPONSE_TOO_LARGE = Symbol("peer_response_too_large");
 interface PeerResponseTooLarge {
@@ -609,10 +756,12 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
     });
   }
   if (!response.ok) {
+    const errorCode = decodePeerErrorPayload(text);
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
       operation: input.operation,
       reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}`,
+      ...(Option.isSome(errorCode) ? { code: errorCode.value.error } : {}),
     });
   }
   const decoded = input.decode(text);
@@ -684,6 +833,101 @@ export const pushRemoteMirrorEvents = (
     decode: decodeMirrorEventsAck,
     fetchImpl: target.fetchImpl ?? fetch,
   });
+
+export interface CoordinatorConfirmationRequest {
+  readonly homeMachineId: string;
+  readonly botId: string;
+  readonly expectedEpoch: number;
+  readonly switchId: string;
+}
+
+/**
+ * The source-side self-fence: before the first execution after boot and whenever its cached lease
+ * expires, the active machine asks H whether it is still the active coordinator at this exact
+ * epoch and switch. Any failure to get a fresh lease is a refusal to execute.
+ */
+export const makeCoordinatorConfirmation = (input: {
+  readonly cache: Map<string, number>;
+  readonly localMachineId: string;
+  readonly peerLinks?: PeerLinks.PeerLinks["Service"];
+}) => {
+  const confirm = Effect.fn("BotCoordinatorSwitch.confirmCoordinator")(function* (
+    request: CoordinatorConfirmationRequest,
+  ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const cacheKey = [
+      input.localMachineId,
+      request.homeMachineId,
+      request.botId,
+      request.expectedEpoch,
+      request.switchId,
+    ].join("\0");
+    const cached = input.cache.get(cacheKey);
+    if (cached !== undefined && cached > nowMs) return { leaseExpiresAt: cached };
+    const fail = (reason: string, code = "coordinator_unconfirmed") =>
+      new BotSwitchPeerError({
+        machineId: request.homeMachineId,
+        operation: "confirmCoordinator",
+        reason,
+        code,
+      });
+    const peerLinks = input.peerLinks;
+    if (peerLinks === undefined) {
+      return yield* fail("no peer link service is available to confirm the coordinator lease");
+    }
+    const peer = yield* peerLinks
+      .resolve(EnvironmentId.make(request.homeMachineId))
+      .pipe(
+        Effect.mapError((cause) =>
+          fail(`no usable peer link to ${request.homeMachineId}: ${peerErrorMessageOf(cause)}`),
+        ),
+      );
+    const answer = yield* postPeerJson({
+      url: joinPeerUrl(peer.url, BotSwitchConfirmPath),
+      ...(peer.token === undefined ? {} : { token: peer.token }),
+      machineId: request.homeMachineId,
+      operation: "confirmCoordinator",
+      payload: {
+        targetMachineId: request.homeMachineId,
+        botId: request.botId,
+        switchId: request.switchId,
+        expectedEpoch: request.expectedEpoch,
+      },
+      decode: decodeConfirmCoordinator,
+      fetchImpl: peer.fetchImpl ?? fetch,
+      timeoutMs: 10_000,
+    }).pipe(
+      Effect.mapError((error) => {
+        const code = error.reason.includes("HTTP 409")
+          ? error.reason.includes("bot_not_active")
+            ? "bot_not_active"
+            : "coordinator_not_active"
+          : "coordinator_unconfirmed";
+        return new BotSwitchPeerError({
+          machineId: request.homeMachineId,
+          operation: "confirmCoordinator",
+          reason: error.reason,
+          code,
+        });
+      }),
+    );
+    const confirmedAt = DateTime.toEpochMillis(yield* DateTime.now);
+    if (answer.leaseExpiresAt <= confirmedAt) {
+      return yield* fail(
+        "home answered with an already expired coordinator lease",
+        "lease_expired",
+      );
+    }
+    input.cache.set(cacheKey, answer.leaseExpiresAt);
+    if (input.cache.size > 256) {
+      for (const [key, expiresAt] of input.cache) {
+        if (expiresAt <= confirmedAt) input.cache.delete(key);
+      }
+    }
+    return { leaseExpiresAt: answer.leaseExpiresAt };
+  });
+  return confirm;
+};
 
 /**
  * The sender half of the cross-machine protocol over Node `fetch`, so H can switch a bot between
@@ -816,6 +1060,95 @@ export const createHttpBotSwitchPeerTransport = (
           decode: decodeVerifiedSnapshot,
         });
       }),
+    ),
+    commitSnapshotActivation: Effect.fn("BotSwitchPeerTransport.commitSnapshotActivation")(
+      (input) =>
+        Effect.gen(function* () {
+          const committed = yield* post({
+            machineId: input.targetMachineId,
+            operation: "commitSnapshotActivation",
+            path: BotSwitchCommitPath,
+            payload: {
+              targetMachineId: input.targetMachineId,
+              botId: input.botId,
+              switchId: input.switchId,
+              expectedEpoch: input.expectedEpoch,
+              snapshotDigest: input.snapshotDigest,
+            },
+            decode: decodeCommitSnapshot,
+          });
+          if (
+            committed.ready !== true ||
+            committed.activeSessionBindings < 1 ||
+            committed.snapshotDigest !== input.snapshotDigest
+          ) {
+            return yield* new BotSwitchPeerError({
+              machineId: input.targetMachineId,
+              operation: "commitSnapshotActivation",
+              reason: `Target answered committed=${String(committed.activated)} ready=${String(committed.ready)} activeSessionBindings=${committed.activeSessionBindings} digest=${committed.snapshotDigest}`,
+              code: "target_not_ready",
+            });
+          }
+          return committed;
+        }),
+    ),
+    abortSnapshotActivation: Effect.fn("BotSwitchPeerTransport.abortSnapshotActivation")((input) =>
+      post({
+        machineId: input.targetMachineId,
+        operation: "abortSnapshotActivation",
+        path: BotSwitchAbortPath,
+        payload: {
+          targetMachineId: input.targetMachineId,
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedNewEpoch: input.expectedEpoch,
+          ...(input.snapshotDigest === undefined ? {} : { snapshotDigest: input.snapshotDigest }),
+        },
+        decode: decodeAbortSnapshot,
+      }),
+    ),
+    renewSnapshotLease: Effect.fn("BotSwitchPeerTransport.renewSnapshotLease")((input) =>
+      post({
+        machineId: input.targetMachineId,
+        operation: "renewSnapshotLease",
+        path: BotSwitchRenewLeasePath,
+        payload: {
+          targetMachineId: input.targetMachineId,
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedNewEpoch: input.expectedEpoch,
+          snapshotDigest: input.snapshotDigest,
+        },
+        decode: decodeRenewLease,
+      }),
+    ),
+    demoteSourceSchedules: Effect.fn("BotSwitchPeerTransport.demoteSourceSchedules")((input) =>
+      post({
+        machineId: input.machineId,
+        operation: "demoteSourceSchedules",
+        path: BotSwitchDemoteSchedulesPath,
+        payload: {
+          machineId: input.machineId,
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedEpoch: input.expectedEpoch,
+        },
+        decode: decodeDemoteSchedules,
+      }),
+    ),
+    restoreSourceSchedules: Effect.fn("BotSwitchPeerTransport.restoreSourceSchedules")((input) =>
+      post({
+        machineId: input.machineId,
+        operation: "restoreSourceSchedules",
+        path: BotSwitchRestoreSchedulesPath,
+        payload: {
+          machineId: input.machineId,
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedEpoch: input.expectedEpoch,
+        },
+        decode: decodeRestoreSchedules,
+      }).pipe(Effect.asVoid),
     ),
     revokeOldCoordinator: Effect.fn("BotSwitchPeerTransport.revokeOldCoordinator")((input) =>
       Effect.gen(function* () {
@@ -971,6 +1304,7 @@ CREATE TABLE IF NOT EXISTS bot_switch_log (
   in_flight_json TEXT NOT NULL,
   snapshot_digest TEXT,
   preflight_verified_at TEXT,
+  result_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1041,6 +1375,7 @@ export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, Sq
       in_flight_json TEXT NOT NULL,
       snapshot_digest TEXT,
       preflight_verified_at TEXT,
+      result_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
@@ -1052,6 +1387,12 @@ export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, Sq
       yield* sql`
         ALTER TABLE bot_switch_log
         ADD COLUMN preflight_verified_at TEXT
+      `;
+    }
+    if (!switchColumns.some((column) => column.name === "result_json")) {
+      yield* sql`
+        ALTER TABLE bot_switch_log
+        ADD COLUMN result_json TEXT
       `;
     }
     const stateColumns = yield* sql<{ readonly name: string }>`
@@ -2758,6 +3099,7 @@ const readBotSwitchTransferHomeContext = Effect.fn(
       const templateId = readRecordString(row, "template_id");
       const mascot = readRecordString(row, "mascot");
       const status = readRecordString(row, "status");
+      const pausedAt = readRecordString(row, "paused_at");
       let projectBindings: ReadonlyArray<unknown> | undefined;
       const bindingsJson = readRecordString(row, "project_bindings_json");
       if (bindingsJson !== null) {
@@ -2770,6 +3112,7 @@ const readBotSwitchTransferHomeContext = Effect.fn(
         ...(mascot === null ? {} : { mascot }),
         ...(projectBindings === undefined ? {} : { projectBindings }),
         ...(status === null ? {} : { status }),
+        ...(pausedAt === null ? {} : { pausedAt }),
       };
     }
   }
@@ -2793,6 +3136,42 @@ const readBotSwitchTransferHomeContext = Effect.fn(
     if (rows.length > 0) openWaits = rows;
   }
   return { botProfile, homeChatId, openWaits };
+});
+
+const readStoredSwitchResult = Effect.fn("BotCoordinatorSwitch.readStoredSwitchResult")(function* (
+  sql: SqlClient.SqlClient,
+  switchId: string,
+) {
+  const columns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_switch_log"})
+    `;
+  if (!columns.some((column) => column.name === "result_json")) return Option.none();
+  const rows = yield* sql<{ readonly result_json: string | null }>`
+      SELECT result_json FROM bot_switch_log WHERE switch_id = ${switchId} LIMIT 1
+    `;
+  const resultJson = rows[0]?.result_json;
+  if (resultJson === null || resultJson === undefined) return Option.none();
+  return decodeMoveBotResult(resultJson);
+});
+
+const storeSwitchResult = Effect.fn("BotCoordinatorSwitch.storeSwitchResult")(function* (
+  sql: SqlClient.SqlClient,
+  switchId: string,
+  result: MoveBotResult,
+  nowIso: string,
+) {
+  const columns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_switch_log"})
+  `;
+  if (!columns.some((column) => column.name === "result_json")) {
+    yield* sql`ALTER TABLE bot_switch_log ADD COLUMN result_json TEXT`;
+  }
+  yield* sql`
+    UPDATE bot_switch_log
+    SET result_json = ${encodeMoveBotResult(result)},
+      updated_at = ${nowIso}
+    WHERE switch_id = ${switchId}
+  `;
 });
 
 const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
@@ -2865,6 +3244,34 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     }
   }
 
+  // Replaying an already completed `(switchId, snapshotDigest)` is a no-op returning the
+  // original result; reusing the switch id with another digest is refused before any mutation.
+  const existingSwitchRow = yield* getSwitchRow(sql, input.switchId);
+  if (existingSwitchRow !== undefined && existingSwitchRow.status === "ready") {
+    if (
+      existingSwitchRow.bot_id !== input.botId ||
+      existingSwitchRow.to_machine_id !== input.targetMachineId ||
+      (input.expectedEpoch !== undefined &&
+        Number(existingSwitchRow.expected_epoch) !== input.expectedEpoch)
+    ) {
+      return yield* new BotSwitchConflictError({
+        botId: input.botId,
+        switchId: input.switchId,
+        reason: "switchId already exists with a different request payload",
+      });
+    }
+    const replayBundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
+    if (replayBundle.manifest.manifestDigest !== existingSwitchRow.snapshot_digest) {
+      return yield* new BotSwitchConflictError({
+        botId: input.botId,
+        switchId: input.switchId,
+        reason: "switchId already exists with a different snapshot digest",
+      });
+    }
+    const stored = yield* readStoredSwitchResult(sql, input.switchId);
+    if (Option.isSome(stored)) return { ...stored.value, replayed: true };
+  }
+
   // A stale, non-active or same-machine request is refused before the reservation, the target
   // probe and `bot_switch_preflights`; nothing remote is contacted for a move that cannot run.
   const state = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
@@ -2928,9 +3335,17 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       ? Effect.void
       : releaseMoveRequest(sql, callerNamespace, clientRequestId).pipe(Effect.ignore);
 
-  // Set the moment `commitSwitch` succeeds: from then on the bot is on a new epoch, so the
-  // idempotency reservation must survive a later interruption instead of inviting a re-run.
+  // Set once the target committed successfully: the reservation must then survive a later
+  // interruption instead of inviting a re-run against the source epoch.
   let committed = false;
+  let switchReady = false;
+  let initiatedFlag = false;
+  let targetAttempted = false;
+  let fromMachineId = state.activeMachineId;
+  let newEpoch = state.activeEpoch + 1;
+  let targetDigest: string | undefined;
+  let sourceEpoch = state.activeEpoch;
+  let sourceDemotionAttempted = false;
 
   return yield* Effect.gen(function* () {
     const expectedEpoch = input.expectedEpoch ?? state.activeEpoch;
@@ -2968,58 +3383,88 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       expectedEpoch,
       sourceOffline,
     });
+    initiatedFlag = true;
+    fromMachineId = initiated.fromMachineId;
+    sourceEpoch = initiated.expectedEpoch;
+    newEpoch = initiated.expectedEpoch + 1;
 
-    const restoreSource = runCancelSwitch(sql, input.botId, input.switchId).pipe(Effect.ignore);
-    const preCommit = Effect.gen(function* () {
-      const bundle: BotHomeSnapshotBundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
-      const homeContext = yield* readBotSwitchTransferHomeContext(sql, input.botId);
-      const transfer = yield* transport.transferSnapshotAndMaterialize({
-        targetMachineId: input.targetMachineId,
+    // Demote only a reachable non-H source machine's enabled schedules before prepare. H's own
+    // schedule rows are never touched, and a source that cannot determine its identity fails closed.
+    if (
+      !sourceOffline &&
+      (transport.supportsMachine === undefined || transport.supportsMachine(fromMachineId))
+    ) {
+      sourceDemotionAttempted = true;
+      yield* transport.demoteSourceSchedules({
+        machineId: fromMachineId,
         botId: input.botId,
         switchId: input.switchId,
-        expectedNewEpoch: initiated.expectedEpoch + 1,
-        manifest: bundle.manifest,
-        blobs: bundle.blobs,
-        ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
-        ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
-        ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
+        expectedEpoch: initiated.expectedEpoch,
       });
-      if (
-        !SNAPSHOT_DIGEST_PATTERN.test(transfer.snapshotDigest) ||
-        transfer.snapshotDigest !== bundle.manifest.manifestDigest
-      ) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.targetMachineId,
-          operation: "verifySnapshotDigest",
-          reason: `Target verified ${transfer.snapshotDigest}, but the exported manifest is ${bundle.manifest.manifestDigest}.`,
-        });
-      }
-      return transfer;
-    }).pipe(Effect.onError(() => restoreSource));
-    const transfer = yield* preCommit;
+    }
 
+    const bundle: BotHomeSnapshotBundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
+    targetDigest = bundle.manifest.manifestDigest;
+    const homeContext = yield* readBotSwitchTransferHomeContext(sql, input.botId);
+    targetAttempted = true;
+    const transfer = yield* transport.transferSnapshotAndMaterialize({
+      targetMachineId: input.targetMachineId,
+      botId: input.botId,
+      switchId: input.switchId,
+      expectedNewEpoch: newEpoch,
+      manifest: bundle.manifest,
+      blobs: bundle.blobs,
+      ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
+      ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
+      ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
+    });
+    if (
+      !SNAPSHOT_DIGEST_PATTERN.test(transfer.snapshotDigest) ||
+      transfer.snapshotDigest !== bundle.manifest.manifestDigest
+    ) {
+      return yield* new BotSwitchPeerError({
+        machineId: input.targetMachineId,
+        operation: "verifySnapshotDigest",
+        reason: `Target verified ${transfer.snapshotDigest}, but the exported manifest is ${bundle.manifest.manifestDigest}.`,
+      });
+    }
+    const commitResult = yield* transport.commitSnapshotActivation({
+      targetMachineId: input.targetMachineId,
+      botId: input.botId,
+      switchId: input.switchId,
+      expectedEpoch: newEpoch,
+      snapshotDigest: transfer.snapshotDigest,
+    });
+    if (
+      !commitResult.activated ||
+      !commitResult.ready ||
+      commitResult.activeSessionBindings < 1 ||
+      commitResult.snapshotDigest !== transfer.snapshotDigest
+    ) {
+      return yield* new BotSwitchPeerError({
+        machineId: input.targetMachineId,
+        operation: "verifyTargetReadiness",
+        reason: `Target activation is not ready at epoch ${newEpoch} with active session bindings.`,
+        code: "target_not_ready",
+      });
+    }
     const committedSwitch = yield* runCommitSwitch(
       sql,
       input.botId,
       input.switchId,
       input.targetMachineId,
-    ).pipe(Effect.onError(() => restoreSource));
+    );
     committed = true;
-    const newEpoch = committedSwitch.newEpoch ?? initiated.expectedEpoch + 1;
-    yield* runMarkTargetReady(
+    const committedEpoch = committedSwitch.newEpoch ?? newEpoch;
+    const readySwitch = yield* runMarkTargetReady(
       sql,
       input.botId,
       input.switchId,
       input.targetMachineId,
-      newEpoch,
+      committedEpoch,
       transfer.snapshotDigest,
-    ).pipe(
-      Effect.onError(() =>
-        runRollbackSwitch(sql, input.botId, input.switchId, initiated.fromMachineId).pipe(
-          Effect.ignore,
-        ),
-      ),
     );
+    switchReady = true;
 
     const revokedSource =
       transport.revokeOldCoordinator === undefined
@@ -3028,7 +3473,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
             .revokeOldCoordinator({
               machineId: initiated.fromMachineId,
               botId: input.botId,
-              supersededByEpoch: newEpoch,
+              supersededByEpoch: committedEpoch,
               switchId: input.switchId,
             })
             .pipe(
@@ -3037,25 +3482,106 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
             );
 
     const finalState = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
-    return {
+    const result = {
       replayed: false,
       botId: input.botId,
       switchId: input.switchId,
       fromMachineId: initiated.fromMachineId,
       toMachineId: input.targetMachineId,
       expectedEpoch: initiated.expectedEpoch,
-      newEpoch,
+      newEpoch: committedEpoch,
       snapshotDigest: transfer.snapshotDigest,
-      materializedDir: transfer.materializedDir,
-      verifiedFiles: transfer.verifiedFiles,
+      materializedDir: commitResult.materializedDir || transfer.materializedDir,
+      verifiedFiles: commitResult.verifiedFiles || transfer.verifiedFiles,
       revokedSource,
       state: finalState,
       preflight,
     } satisfies MoveBotResult;
+    yield* storeSwitchResult(
+      sql,
+      input.switchId,
+      result,
+      DateTime.formatIso(yield* DateTime.now),
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Bot move completed but its switch replay result could not be stored", {
+          botId: input.botId,
+          switchId: input.switchId,
+          cause: error,
+        }),
+      ),
+    );
+    void readySwitch;
+    return result;
   }).pipe(
-    // Runs on fail, die and interrupt; an interruption can leave the switch paused, so the source
-    // is restored and the reservation released while the bot is still on its original epoch.
-    Effect.onError(() => (committed ? Effect.void : releaseReservation)),
+    // Every failure path compensates both sides: abort the target's activation (clearing any
+    // target coordinator row), restore the source coordinator, and release an uncommitted key.
+    Effect.onError(() =>
+      Effect.gen(function* () {
+        if (targetAttempted && !switchReady) {
+          yield* transport
+            .abortSnapshotActivation({
+              targetMachineId: input.targetMachineId,
+              botId: input.botId,
+              switchId: input.switchId,
+              expectedEpoch: newEpoch,
+              ...(targetDigest === undefined ? {} : { snapshotDigest: targetDigest }),
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Bot move compensation could not abort the target activation", {
+                  botId: input.botId,
+                  switchId: input.switchId,
+                  targetMachineId: input.targetMachineId,
+                  cause,
+                }),
+              ),
+            );
+        }
+        if (initiatedFlag && !switchReady) {
+          if (committed) {
+            yield* runRollbackSwitch(sql, input.botId, input.switchId, fromMachineId).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Bot move compensation could not roll the source switch back", {
+                  botId: input.botId,
+                  switchId: input.switchId,
+                  cause,
+                }),
+              ),
+            );
+          } else {
+            yield* runCancelSwitch(sql, input.botId, input.switchId).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Bot move compensation could not cancel the source switch", {
+                  botId: input.botId,
+                  switchId: input.switchId,
+                  cause,
+                }),
+              ),
+            );
+          }
+          if (sourceDemotionAttempted) {
+            yield* transport
+              .restoreSourceSchedules({
+                machineId: fromMachineId,
+                botId: input.botId,
+                switchId: input.switchId,
+                expectedEpoch: sourceEpoch,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Bot move compensation could not restore source schedules", {
+                    botId: input.botId,
+                    switchId: input.switchId,
+                    cause,
+                  }),
+                ),
+              );
+          }
+        }
+        if (!committed) yield* releaseReservation;
+      }),
+    ),
     Effect.tap((result) =>
       clientRequestId === null
         ? Effect.void
