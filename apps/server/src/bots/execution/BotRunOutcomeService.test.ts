@@ -868,6 +868,157 @@ describe("BotRunOutcomeService", () => {
   );
 
   it.effect(
+    "settles one result exactly once when two settlers race, and lets a stop win only from pending",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const row = yield* registerOutcome(service, {
+            commandId: "cmd-cas",
+            runId: "run-cas",
+          });
+          const applied: Array<string> = [];
+          const settle = (state: "success" | "interrupted") =>
+            service.settleOutcome({
+              outcomeId: row.outcomeId,
+              resultState: state,
+              answeringRunId: "run-cas",
+              finalText: state === "success" ? "Answer" : null,
+              errorCode: state === "interrupted" ? "cancelled" : null,
+              apply: () =>
+                Effect.sync(() => {
+                  applied.push(state);
+                }),
+            });
+          const [first, second] = yield* Effect.all([settle("success"), settle("interrupted")], {
+            concurrency: "unbounded",
+          });
+          const outcomes = [first, second];
+          // Exactly one winner writes the business effect and bumps the revision by one.
+          assert.lengthOf(applied, 1);
+          const settled = yield* service.getOutcome(row.outcomeId);
+          assert.equal(settled?.resultRevision, 1);
+          assert.oneOf(settled?.resultState, ["success", "interrupted"]);
+          assert.isTrue(outcomes.some((outcome) => outcome.status === "settled"));
+          assert.isTrue(outcomes.some((outcome) => outcome.status === "stale"));
+
+          // A stop that arrives after a terminal result never rewrites it.
+          const interrupted = yield* service.markInterruptedForBot("bot-1", "stopped late");
+          assert.equal(interrupted, 0);
+          const after = yield* service.getOutcome(row.outcomeId);
+          assert.equal(after?.resultRevision, 1);
+        }),
+      ),
+  );
+
+  it.effect("corrects an unknown result once and archives it without losing the evidence", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const row = yield* registerOutcome(service, {
+          commandId: "cmd-unknown",
+          runId: "run-unknown",
+        });
+        const unknown = yield* service.settleOutcome({
+          outcomeId: row.outcomeId,
+          resultState: "unknown",
+          errorCode: "execution_environment_changed",
+          evidence: { source: "projection", detail: "machine moved" },
+        });
+        assert.equal(unknown.status, "settled");
+        if (unknown.status === "settled") {
+          assert.equal(unknown.outcome.resultState, "unknown");
+          assert.isNull(unknown.outcome.settledAt);
+          assert.isNotNull(unknown.outcome.terminalObservedAt);
+        }
+        // `unknown` stops automatic retries: it is not scanned as pending work.
+        const scanned = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          readProjection: () => Effect.succeed(projection({ runs: [], messages: [] })),
+        });
+        assert.equal(scanned.scanned, 0);
+
+        const corrected = yield* service.correctOutcome({
+          outcomeId: row.outcomeId,
+          resultState: "success",
+          answeringRunId: "run-unknown",
+          finalText: "Late but real",
+          evidence: { source: "late_report", runId: "run-unknown" },
+        });
+        assert.equal(corrected.status, "settled");
+        if (corrected.status === "settled") {
+          assert.equal(corrected.outcome.resultState, "success");
+          assert.equal(corrected.outcome.resultRevision, 2);
+          assert.equal(corrected.outcome.finalText, "Late but real");
+          const last = corrected.outcome.evidence.lastSettlement as Record<string, unknown>;
+          assert.equal(last.previousResultState, "unknown");
+        }
+        // A second correction is refused: each revision settles once.
+        const again = yield* service.correctOutcome({
+          outcomeId: row.outcomeId,
+          resultState: "failed",
+          errorCode: "late_failure",
+        });
+        assert.equal(again.status, "stale");
+
+        const unknownRow = yield* registerOutcome(service, {
+          commandId: "cmd-archive",
+          runId: "run-archive",
+        });
+        yield* service.settleOutcome({
+          outcomeId: unknownRow.outcomeId,
+          resultState: "unknown",
+          errorCode: "execution_environment_changed",
+        });
+        assert.lengthOf(yield* service.listOpenOutcomes(), 1);
+        assert.isTrue(yield* service.archiveOutcome(unknownRow.outcomeId));
+        assert.lengthOf(yield* service.listOpenOutcomes(), 0);
+        assert.lengthOf(yield* service.listOpenOutcomes({ includeArchived: true }), 1);
+        const archived = yield* service.getOutcome(unknownRow.outcomeId);
+        assert.equal(archived?.resultState, "unknown");
+        assert.isNotNull(archived?.archivedAt);
+      }),
+    ),
+  );
+
+  it.effect("turns the old environment's open results unknown and leaves terminal ones alone", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const open = yield* registerOutcome(service, {
+          commandId: "cmd-move-open",
+          environmentId: "env-old",
+          runId: "run-move-open",
+        });
+        const done = yield* registerOutcome(service, {
+          commandId: "cmd-move-done",
+          environmentId: "env-old",
+          runId: "run-move-done",
+        });
+        yield* service.settleOutcome({
+          outcomeId: done.outcomeId,
+          resultState: "success",
+          answeringRunId: "run-move-done",
+          finalText: "Done here",
+        });
+        const moved = yield* service.markEnvironmentOutcomesUnknown({
+          botId: "bot-1",
+          fromEnvironmentId: "env-old",
+          toEnvironmentId: "env-new",
+          newEpoch: 2,
+        });
+        assert.lengthOf(moved, 1);
+        assert.equal(moved[0]?.outcomeId, open.outcomeId);
+        assert.equal(moved[0]?.resultState, "unknown");
+        assert.equal(moved[0]?.errorCode, "execution_environment_changed");
+        const stillDone = yield* service.getOutcome(done.outcomeId);
+        assert.equal(stillDone?.resultState, "success");
+        assert.equal(stillDone?.finalText, "Done here");
+      }),
+    ),
+  );
+
+  it.effect(
     "V5 schema adds the outcome tables and native automation columns and repairs a v5 rerun",
     () =>
       withOutcomeEnv(() =>
