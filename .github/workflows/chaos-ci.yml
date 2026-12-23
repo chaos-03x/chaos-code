@@ -1,10 +1,14 @@
 name: Chaos CI
 
-# Public-repository CI: every runner is a GitHub-hosted runner and no secret is
-# used anywhere. Third-party actions are pinned to commit SHAs. Linux verifies
-# Node 26 (the repo's engines requirement) on every push and pull request;
-# Android and macOS work is dispatch-only so an ordinary run stays cheap,
-# because the macOS minutes are ~6.7x a Linux minute.
+# Public-repository CI for four artifacts:
+#   node26-linux-server  Node 26 full test suite + desktop/server/web bundle
+#   android-debug-apk    unsigned Debug Android APK
+#   desktop-mac-x64      unsigned macOS x64 DMG + ZIP
+#   desktop-win-x64      unsigned Windows x64 NSIS installer
+#
+# Every job runs on a GitHub-hosted runner. No credential, token, signing
+# identity, or certificate is used anywhere; third-party actions are pinned
+# to full commit SHAs.
 #
 # `.repos/` is a vendored tree of orphaned gitlinks with no .gitmodules entry,
 # so checkout fetches the commit and sparse-checkouts everything except it.
@@ -17,22 +21,6 @@ on:
       - main
   pull_request:
   workflow_dispatch:
-    inputs:
-      build_android:
-        description: Build the unsigned Android debug APK
-        required: false
-        default: true
-        type: boolean
-      run_macos_jobs:
-        description: Run the macOS mobile lint and desktop bundle jobs
-        required: false
-        default: false
-        type: boolean
-      build_ios_simulator:
-        description: Also build the iOS app for the simulator (macOS job only)
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -42,10 +30,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  node26-verify:
-    name: Node 26 verify
+  node26-linux-server:
+    name: Node 26 Linux server
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - name: Checkout
         shell: bash
@@ -81,28 +69,28 @@ jobs:
       - name: Install dependencies
         run: vp install --frozen-lockfile
 
-      - name: Check bots across contracts, server, web and mobile
-        run: >-
-          vp exec effect-tsgo vp check
-          packages/contracts/src/bots.ts
-          packages/contracts/src/rpc.ts
-          packages/client-runtime/src/bots
-          apps/server/src/bots
-          apps/web/src/components/bots
-          apps/mobile/src/features/bots
+      # Web browser tests and server browser integration tests both drive
+      # Playwright's headless Chromium shell.
+      - name: Install Chromium for browser tests
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
-      - name: Test bots across contracts, server, web and mobile
-        run: >-
-          vp test run
-          apps/server/src/bots/
-          apps/server/src/mcp/BotMcpToolkit.integration.test.ts
-          packages/client-runtime/src/bots/
-          apps/web/src/components/bots/
-          apps/mobile/src/features/bots/
-          apps/mobile/src/reactCompilerCoverage.test.ts
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
 
-      # These read `StatementSync.stat`, which only Node 26 exposes.
-      - name: Test upstream orchestration on Node 26
+      # The desktop package's test globalSetup downloads the pinned Electron
+      # runtime, so browser/Electron tests need public network only.
+      - name: Test all workspace packages
+        run: vp run -r test
+
+      # Node 26's `StatementSync.stat` is required by these orchestration tests.
+      # The full suite above already includes them; this keeps them explicit in
+      # the job log so a regression is never hidden behind a workspace filter.
+      - name: Test orchestration control reads and projection store on Node 26
         run: >-
           vp test run
           apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
@@ -111,11 +99,21 @@ jobs:
       - name: Build the desktop, server and web bundles
         run: vp run build:desktop:bundle
 
+      - name: Upload server and web bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-server-web-bundle
+          path: |
+            apps/server/dist
+            apps/web/dist
+            apps/desktop/dist-electron
+          if-no-files-found: error
+          retention-days: 7
+
   android-debug-apk:
     name: Android debug APK
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_android == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout
         shell: bash
@@ -127,8 +125,6 @@ jobs:
           set -euo pipefail
           git init .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          # A fork PR's head commit is not addressable by SHA from this repository, but its
-          # pull ref is; everything else fetches the commit that triggered the run.
           if [ -n "$PR_NUMBER" ]; then
             checkout_ref="refs/pull/$PR_NUMBER/head"
           else
@@ -167,8 +163,9 @@ jobs:
           EXPO_NO_GIT_STATUS: "1"
         run: vp exec expo prebuild --clean --platform android --no-install
 
-      # A debug APK is signed with the checked-in debug keystore, so this needs no secret.
-      - name: Assemble the unsigned debug APK
+      # assembleDebug uses Gradle's automatic debug signing; no release
+      # signing configuration or signing credential is supplied.
+      - name: Assemble the debug APK
         working-directory: apps/mobile/android
         run: ./gradlew :app:assembleDebug --no-daemon
 
@@ -180,11 +177,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  macos-mobile-lint-and-desktop:
-    name: macOS mobile lint and desktop bundle
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true }}
+  desktop-mac-x64:
+    name: Desktop macOS x64
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - name: Checkout
         shell: bash
@@ -196,8 +192,6 @@ jobs:
           set -euo pipefail
           git init .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          # A fork PR's head commit is not addressable by SHA from this repository, but its
-          # pull ref is; everything else fetches the commit that triggered the run.
           if [ -n "$PR_NUMBER" ]; then
             checkout_ref="refs/pull/$PR_NUMBER/head"
           else
@@ -218,68 +212,96 @@ jobs:
         run: vp install --frozen-lockfile
 
       - name: Install mobile native static analysis tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          for tool in swiftlint ktlint detekt; do
-            if command -v "$tool" >/dev/null 2>&1; then
-              echo "$tool is already installed"
-            else
-              brew install "$tool"
-            fi
-          done
+        run: brew bundle install --file apps/mobile/Brewfile
 
       - name: Lint mobile native sources
         run: vp run lint:mobile
 
-      - name: Build the desktop, server and web bundles
-        run: vp run build:desktop:bundle
+      - name: Add macOS x64 Rust target
+        run: rustup target add x86_64-apple-darwin
 
-      # Best effort on a public runner: packaging stages Electron and the native
-      # runtime, which the bundle build above does not. It is unsigned, so it
-      # needs no Apple secret, and a failure here does not hide a bundle failure.
-      - name: Package an unsigned macOS app directory
-        continue-on-error: true
+      # The selected Xcode supplies the macOS 26 SDK used by the packaged
+      # speech helper built during desktop packaging.
+      - name: Select Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(ls -d /Applications/Xcode_26*.app | sort | tail -n 1)"
+          test -n "$latest"
+          sudo xcode-select --switch "$latest/Contents/Developer"
+          xcodebuild -version
+
+      - name: Ensure Rosetta for macOS x64 bytecode generation
+        shell: bash
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]] && ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Build unsigned macOS x64 DMG and ZIP
         env:
           T3CODE_DESKTOP_SIGNED: "false"
-        run: >-
-          node scripts/build-desktop-artifact.ts
-          --platform mac
-          --target dir
-          --arch arm64
-          --output-dir dist-unsigned-desktop
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: vp run dist:desktop:dmg:x64
 
-      - name: Prebuild the iOS project
-        if: ${{ inputs.build_ios_simulator == true }}
-        working-directory: apps/mobile
+      - name: Upload the macOS x64 desktop artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-desktop-mac-x64
+          path: |
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  desktop-win-x64:
+    name: Desktop Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        shell: bash
         env:
-          APP_VARIANT: development
-          EXPO_NO_GIT_STATUS: "1"
-        run: vp exec expo prebuild --clean --platform ios --no-install
-
-      # prebuild skips native installs, so the workspace xcodebuild reads comes from here.
-      - name: Install iOS pods
-        if: ${{ inputs.build_ios_simulator == true }}
-        working-directory: apps/mobile/ios
-        shell: bash
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          pod install
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_NUMBER" ]; then
+            checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            checkout_ref="$COMMIT_SHA"
+          fi
+          git fetch --no-tags --depth=1 origin "$checkout_ref"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
 
-      - name: Build the iOS app for the simulator without signing
-        if: ${{ inputs.build_ios_simulator == true }}
-        working-directory: apps/mobile
+      # setup-vp's cache restores a Linux-shaped store on Windows (windows-tests.yml).
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Add Windows x64 Rust target
         shell: bash
-        run: |
-          set -euo pipefail
-          workspace="$(ls -d ios/*.xcworkspace | head -n 1)"
-          scheme="$(xcodebuild -list -workspace "$workspace" -json | jq -r '.workspace.schemes[0]')"
-          echo "Building $scheme from $workspace"
-          xcodebuild \
-            -workspace "$workspace" \
-            -scheme "$scheme" \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Build unsigned Windows x64 installer
+        env:
+          T3CODE_DESKTOP_SIGNED: "false"
+        run: vp run dist:desktop:win:x64
+
+      - name: Upload the Windows x64 desktop artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-desktop-win-x64
+          path: release/*.exe
+          if-no-files-found: error
+          retention-days: 7
