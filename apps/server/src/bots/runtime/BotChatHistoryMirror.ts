@@ -390,7 +390,9 @@ const rowToSegment = (row: SegmentRow): ChatHistorySegment => {
         ? null
         : row.home_order_state === "recovered"
           ? "recovered"
-          : "assigned",
+          : row.home_order_state === "late"
+            ? "late"
+            : "assigned",
     homeSeqOrigin:
       row.home_seq_origin === null
         ? null

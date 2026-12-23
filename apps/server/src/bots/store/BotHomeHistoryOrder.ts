@@ -8,8 +8,16 @@ import type * as SqlError from "effect/sql/SqlError";
  * assigned once and never changed. A placed row is skipped on replay and on re-backfill, so
  * history can neither be renumbered nor duplicated.
  */
-export const HOME_ORDER_STATES = ["assigned", "recovered"] as const;
+export const HOME_ORDER_STATES = ["assigned", "recovered", "late"] as const;
 export type HomeOrderState = (typeof HOME_ORDER_STATES)[number];
+
+/**
+ * A row is `late` when it arrived after the chat's history had already moved past the instant it
+ * reports: the executor produced it earlier, but it reached H last. `home_seq` still appends it in
+ * arrival order (assigned sequences are never renumbered), and the flag is what makes the gap
+ * visible instead of silently claiming the row's own turn happened after the one before it.
+ */
+export const HOME_LATE_TOLERANCE_MS = 5_000;
 
 export const HOME_SEQ_ORIGINS = ["arrival", "legacy_backfill"] as const;
 export type HomeSeqOrigin = (typeof HOME_SEQ_ORIGINS)[number];
@@ -87,6 +95,8 @@ interface UnplacedSegmentRow {
 export interface AssignHomeSeqResult {
   readonly placed: number;
   readonly firstSeq: number | null;
+  /** Rows appended after the chat's history had already moved past them (append-only, marked). */
+  readonly late?: number | undefined;
 }
 
 /**
@@ -115,6 +125,13 @@ export const assignHomeSeqForChat = Effect.fn("BotHomeHistoryOrder.assignHomeSeq
     const existing = yield* sql<{ readonly max_seq: number | null }>`
       SELECT MAX(home_seq) AS max_seq FROM bot_chat_history_segments WHERE chat_id = ${input.chatId}
     `;
+    // The newest instant already placed in this chat. A segment that reports an earlier time is
+    // arriving after history moved past it, so it is marked late rather than presented as current.
+    const placedLatest = yield* sql<{ readonly latest: string | null }>`
+      SELECT MAX(occurred_at) AS latest FROM bot_chat_history_segments
+      WHERE chat_id = ${input.chatId} AND home_seq IS NOT NULL
+    `;
+    const placedLatestMillis = Date.parse(placedLatest[0]?.latest ?? "");
     const firstSeq = Number(existing[0]?.max_seq ?? 0) + 1;
     let next = firstSeq;
     const candidates = unplaced.map((row) => ({
@@ -129,10 +146,18 @@ export const assignHomeSeqForChat = Effect.fn("BotHomeHistoryOrder.assignHomeSeq
     }));
     const ordered =
       input.ordering === "insertion" ? candidates : orderHistoryCandidates(candidates);
+    let late = 0;
     for (const candidate of ordered) {
+      const occurredMillis = Date.parse(candidate.occurredAt);
+      const isLate =
+        Number.isFinite(placedLatestMillis) &&
+        Number.isFinite(occurredMillis) &&
+        occurredMillis + HOME_LATE_TOLERANCE_MS < placedLatestMillis;
+      if (isLate) late += 1;
       yield* sql`
         UPDATE bot_chat_history_segments
-        SET home_seq = ${next}, home_order_state = ${input.state}, home_seq_origin = ${input.origin}
+        SET home_seq = ${next}, home_order_state = ${isLate ? "late" : input.state},
+          home_seq_origin = ${input.origin}
         WHERE chat_id = ${input.chatId}
           AND generation = ${candidate.generation}
           AND environment_id = ${candidate.environmentId}
@@ -142,7 +167,7 @@ export const assignHomeSeqForChat = Effect.fn("BotHomeHistoryOrder.assignHomeSeq
       `;
       next += 1;
     }
-    return { placed: ordered.length, firstSeq };
+    return { placed: ordered.length, firstSeq, late };
   },
 );
 

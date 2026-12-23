@@ -1049,3 +1049,64 @@ it.effect(
       }),
     ),
 );
+
+it.effect("appends a late report after history moved on and marks it instead of renumbering", () =>
+  withCrossMachineEnv((_env) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const mirror = yield* Mirror.BotChatHistoryMirror;
+      const db = yield* BotPersistence.BotDatabase;
+      const chatId = yield* seedHostBot;
+      const insertSegment = (input: {
+        readonly eventId: string;
+        readonly role: string;
+        readonly text: string;
+        readonly occurredAt: string;
+      }) =>
+        sql`
+            INSERT INTO bot_chat_history_segments (
+              chat_id, generation, environment_id, thread_id, origin_event_id, origin_seq, role,
+              command_id, message_id, text, attachments_json, status, occurred_at, synced_at
+            ) VALUES (
+              ${chatId}, 1, 'env-E', 'thread-E', ${input.eventId}, 0, ${input.role}, NULL,
+              ${`msg-${input.eventId}`}, ${input.text}, '[]', 'complete', ${input.occurredAt},
+              ${input.occurredAt}
+            )
+          `;
+
+      // The current turn is placed first, with a newer instant.
+      yield* insertSegment({
+        eventId: "evt-current",
+        role: "user",
+        text: "now",
+        occurredAt: "2026-01-01T12:00:00.000Z",
+      });
+      yield* mirror.backfillHomeOrder();
+
+      // The old machine's report arrives afterwards but describes an earlier turn. The chat's
+      // backfill marker is already written, so this exercises the live placement path, which is
+      // the only path a late report actually takes.
+      yield* insertSegment({
+        eventId: "evt-late",
+        role: "assistant",
+        text: "an answer from hours ago",
+        occurredAt: "2026-01-01T09:00:00.000Z",
+      });
+      yield* sql`
+        DELETE FROM bot_chat_history_migrations WHERE chat_id = ${chatId}
+      `;
+      yield* mirror.backfillHomeOrder();
+
+      const history = yield* mirror.readChatHistory({ chatId });
+      // Append-only: the late row keeps the next sequence and nothing is renumbered.
+      assert.deepStrictEqual(
+        history.map((segment) => [segment.text, segment.homeSeq, segment.homeOrderState]),
+        [
+          ["now", 1, "recovered"],
+          ["an answer from hours ago", 2, "late"],
+        ],
+      );
+      assert.equal(yield* countHistoryRows(db, "bot_chat_history_segments"), 2);
+    }),
+  ),
+);

@@ -5105,6 +5105,9 @@ export const layerServerIntegrations: Layer.Layer<
         if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
         return true;
       });
+      // A chat qualifies when its newest segment is inside the window. A row that arrived late is
+      // still read: it is marked `late` and its arrival time is what counts for the window, so a
+      // delayed report can never be skipped just because its own timestamp is older.
       const perChat = yield* database
         .transaction(
           Effect.flatMap(
@@ -5112,9 +5115,11 @@ export const layerServerIntegrations: Layer.Layer<
             (sql) =>
               sql<{
                 readonly chat_id: string;
-                readonly max_occurred_at: string | null;
+                readonly latest_at: string | null;
               }>`
-              SELECT chat_id, MAX(occurred_at) AS max_occurred_at
+              SELECT chat_id, MAX(
+                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
+              ) AS latest_at
               FROM bot_chat_history_segments
               GROUP BY chat_id
             `,
@@ -5122,7 +5127,7 @@ export const layerServerIntegrations: Layer.Layer<
         )
         .pipe(Effect.orElseSucceed(() => []));
       const latestByChat = new Map(
-        perChat.map((row) => [row.chat_id, Date.parse(row.max_occurred_at ?? "")]),
+        perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
       );
       const mirror = Option.getOrUndefined(
         yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
