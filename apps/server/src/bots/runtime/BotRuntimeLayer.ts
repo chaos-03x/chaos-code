@@ -1250,7 +1250,7 @@ const makeBotRunOutcomeDeliverers = (
     if (automations === undefined) {
       return { status: "retry" as const, errorCode: "automation_service_unavailable" };
     }
-    if (outcome.status === "settled") {
+    if (outcome.resultState === "success" || outcome.resultState === "quiet") {
       yield* automations.completeRun(automationRunId, {
         resultNote: outcome.quiet ? "NO_REPLY (quiet)" : (outcome.finalText ?? "").slice(0, 500),
         quiet: outcome.quiet,
@@ -1259,14 +1259,17 @@ const makeBotRunOutcomeDeliverers = (
       });
       return { status: "delivered" as const };
     }
-    if (outcome.status === "failed") {
+    if (
+      outcome.resultState === "failed" ||
+      outcome.resultState === "interrupted" ||
+      outcome.resultState === "unknown"
+    ) {
+      // An interrupted or unknown result still ends the automation run it was dispatched for, but
+      // its `execution_status` keeps the four values an automation run understands.
       yield* automations.failDispatchedRun(automationRunId, {
         errorCode: outcome.errorCode ?? "native_run_failed",
         errorMessage: outcome.errorMessage ?? "Native automation run failed",
-        executionStatus:
-          outcome.errorCode === "run_cancelled" || outcome.errorCode === "run_canceled"
-            ? "cancelled"
-            : "failed",
+        executionStatus: outcome.resultState === "interrupted" ? "cancelled" : "failed",
       });
       return { status: "delivered" as const };
     }
@@ -1297,7 +1300,10 @@ const makeBotRunOutcomeDeliverers = (
       Number.isFinite(outcome.consumerRef.nextDueAt)
         ? outcome.consumerRef.nextDueAt
         : undefined;
-    const failed = outcome.status === "failed" || outcome.status === "cancelled";
+    const failed =
+      outcome.resultState === "failed" ||
+      outcome.resultState === "interrupted" ||
+      outcome.resultState === "unknown";
     const quiet = !failed && outcome.quiet;
     const error = failed
       ? (outcome.errorMessage ?? outcome.errorCode ?? "Look around failed.")
@@ -1376,7 +1382,10 @@ const makeBotRunOutcomeDeliverers = (
       inboundEventId,
       finalText: outcome.finalText ?? "",
       quiet: outcome.quiet,
-      failed: outcome.status === "failed",
+      failed:
+        outcome.resultState === "failed" ||
+        outcome.resultState === "interrupted" ||
+        outcome.resultState === "unknown",
       errorCode: outcome.errorCode,
     });
     if (
@@ -1389,9 +1398,12 @@ const makeBotRunOutcomeDeliverers = (
     if (result.status === "reply_pending") {
       return { status: "retry" as const, errorCode: result.status };
     }
+    // `reply_unknown` is not a refusal: the send may have reached the platform, so it stops
+    // automatic re-sending and stays for review instead of being reported as delivered (§9.2).
     return {
       status: "permanent_failure" as const,
-      errorCode: result.status,
+      errorCode:
+        result.status === "reply_unknown" ? "unknown_outcome_requires_review" : result.status,
       errorMessage: `Connector reply ended in ${result.status}.`,
     };
   }),
@@ -1422,7 +1434,7 @@ const makeBotRunOutcomeDeliverers = (
     if (botGroups === undefined) {
       return { status: "retry" as const, errorCode: "group_service_unavailable" };
     }
-    if (outcome.status === "settled") {
+    if (outcome.resultState === "success" || outcome.resultState === "quiet") {
       return yield* Effect.gen(function* () {
         if (outcome.quiet) {
           yield* botGroups.settleQuietBotTurn({
@@ -3720,11 +3732,20 @@ const makeBotGroupTurnExecutor = (
 
 interface BotGroupDispatchedTurnCheckerServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  /**
+   * The two timers the turn's registered outcome owns: timer A's registration instant and timer B's
+   * first terminal observation. Without them the turn's own `startedAt` anchors both, so the
+   * checker and the reconciler can never disagree about the window by much.
+   */
+  readonly readOutcomeTimers?:
+    | ((turn: BotGroupService.BotGroupDispatchTurn) => Effect.Effect<{
+        readonly runWaitStartedAt: string;
+        readonly terminalObservedAt: string | null;
+      } | null>)
+    | undefined;
   /** Test seam for the two grace windows; production reads the same defaults as reconciliation. */
   readonly modelStartGraceMs?: number | undefined;
   readonly finalReplyGraceMs?: number | undefined;
-  /** Test seam for the dispatch instant that timer A counts from. */
-  readonly nowMillis?: ((now: number) => number) | undefined;
 }
 
 const BOT_GROUP_TURN_MESSAGE_PREFIX = "bot-group-turn-message:";
@@ -3744,7 +3765,13 @@ const makeBotGroupDispatchedTurnChecker = (
       return { status: "failed" as const, error: "dispatched_turn_without_thread" };
     }
     const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
-    const dispatchedAtMillis = services.nowMillis?.(nowMillis) ?? nowMillis;
+    const timers =
+      services.readOutcomeTimers === undefined
+        ? null
+        : yield* services
+            .readOutcomeTimers(turn)
+            .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const dispatchedAtMillis = Date.parse(timers?.runWaitStartedAt ?? turn.turn.startedAt);
     const projection = yield* services.threadManagement
       .getThreadProjection(ThreadId.make(threadId))
       .pipe(
@@ -3778,7 +3805,10 @@ const makeBotGroupDispatchedTurnChecker = (
       case "pending":
         return { status: "pending" as const };
       case "run_not_found": {
-        if (dispatchedAtMillis !== null && nowMillis - dispatchedAtMillis < modelStartGraceMs) {
+        if (
+          !Number.isFinite(dispatchedAtMillis) ||
+          nowMillis - dispatchedAtMillis < modelStartGraceMs
+        ) {
           return { status: "pending" as const };
         }
         return { status: "failed" as const, error: "dispatched_run_missing" };
@@ -3787,17 +3817,19 @@ const makeBotGroupDispatchedTurnChecker = (
         return { status: "failed" as const, error: `run_${observation.runStatus}` };
       case "run_interrupted": {
         // A continuation may still answer inside timer B; only then is the turn interrupted.
-        const anchor = Math.max(
+        const anchor = BotRunOutcomeService.finalReplyAnchorMs(
+          observation.completedAt,
+          timers?.terminalObservedAt,
           nowMillis,
-          BotRunOutcomeService.finalReplyAnchorMs(observation.completedAt, null, nowMillis),
         );
         if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
         return { status: "failed" as const, error: `run_${observation.runStatus}` };
       }
       case "run_completed_no_reply": {
-        const anchor = Math.max(
+        const anchor = BotRunOutcomeService.finalReplyAnchorMs(
+          observation.completedAt,
+          timers?.terminalObservedAt,
           nowMillis,
-          BotRunOutcomeService.finalReplyAnchorMs(observation.completedAt, null, nowMillis),
         );
         if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
         return { status: "failed" as const, error: "missing_run_assistant_reply" };
@@ -4445,7 +4477,38 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   const groupChecker =
     threadManagement === undefined
       ? undefined
-      : makeBotGroupDispatchedTurnChecker({ threadManagement });
+      : makeBotGroupDispatchedTurnChecker({
+          threadManagement,
+          // The registered outcome is the durable timer-A anchor for this turn's run.
+          readOutcomeTimers: (turn) =>
+            database
+              .transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{
+                      readonly run_wait_started_at: string;
+                      readonly terminal_observed_at: string | null;
+                    }>`
+                    SELECT run_wait_started_at, terminal_observed_at FROM bot_run_outcomes
+                    WHERE command_id = ${`bot-group-turn:${turn.turn.turnId}`}
+                      AND consumer_kind = 'group'
+                    LIMIT 1
+                  `,
+                ),
+              )
+              .pipe(
+                Effect.map((rows) =>
+                  rows[0] === undefined
+                    ? null
+                    : {
+                        runWaitStartedAt: rows[0].run_wait_started_at,
+                        terminalObservedAt: rows[0].terminal_observed_at,
+                      },
+                ),
+                Effect.orElseSucceed(() => null),
+              ),
+        });
   const groupTurns = database.enabled
     ? yield* botGroups
         .drivePendingGroupTurns({

@@ -1529,15 +1529,20 @@ export const layerWithOptions = (
               }
             }
             if (yield* tableExistsOnSql(sql, "bot_run_outcomes")) {
+              // Deleting the room retires only results that could still change; a finished reply
+              // keeps its verdict and its delivery evidence (spec M2 / §19.2).
               yield* sql`
                 UPDATE bot_run_outcomes
                 SET
-                  status = 'cancelled',
+                  result_state = 'interrupted',
+                  result_revision = result_revision + 1,
                   error_code = 'group_deleted',
                   error_message = 'The group was deleted',
+                  settled_at = COALESCE(settled_at, ${nowIso}),
+                  next_check_at = NULL,
                   updated_at = ${nowIso}
                 WHERE consumer_kind = 'group'
-                  AND status IN ('pending', 'settled')
+                  AND result_state IN ('pending', 'unknown')
                   AND json_extract(consumer_ref_json, '$.groupId') = ${groupId}
               `;
             }

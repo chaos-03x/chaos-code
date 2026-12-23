@@ -1771,22 +1771,19 @@ const make = Effect.gen(function* () {
           `;
         }
         if (yield* tableExistsWithSql(sql, "bot_run_outcomes")) {
-          if (yield* tableHasColumnWithSql(sql, "bot_run_outcomes", "error_code")) {
-            yield* sql`
-              UPDATE bot_run_outcomes
-              SET
-                status = 'cancelled',
-                error_code = COALESCE(error_code, 'bot_deleted'),
-                updated_at = ${nowIso}
-              WHERE bot_id = ${botId} AND status IN ('pending', 'settled')
-            `;
-          } else {
-            yield* sql`
-              UPDATE bot_run_outcomes
-              SET status = 'cancelled', updated_at = ${nowIso}
-              WHERE bot_id = ${botId} AND status IN ('pending', 'settled')
-            `;
-          }
+          // Deleting a bot retires only the results that could still change; a terminal result is
+          // audit history and keeps its verdict (V9 result model, spec §19.2).
+          yield* sql`
+            UPDATE bot_run_outcomes
+            SET
+              result_state = 'interrupted',
+              result_revision = result_revision + 1,
+              error_code = COALESCE(error_code, 'bot_deleted'),
+              settled_at = COALESCE(settled_at, ${nowIso}),
+              next_check_at = NULL,
+              updated_at = ${nowIso}
+            WHERE bot_id = ${botId} AND result_state IN ('pending', 'unknown')
+          `;
         }
         // Connector accounts cascade with the bot, so their unsent intents are failed while the
         // accounts still exist to name them.

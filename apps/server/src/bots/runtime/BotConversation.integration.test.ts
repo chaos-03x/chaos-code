@@ -2022,7 +2022,8 @@ it.live(
             (sql) =>
               sql`
               UPDATE bot_run_outcomes
-              SET status = 'settled', final_text = 'Non-owner reply', quiet = 0,
+              SET result_state = 'success', result_revision = result_revision + 1,
+                  final_text = 'Non-owner reply',
                   settled_at = '2026-01-01T00:00:00.000Z'
               WHERE outcome_id = ${outcome.outcomeId}
             `,
@@ -2048,10 +2049,11 @@ it.live(
           hasAssistantReply: false,
         });
         assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+        // The success was settled before the hook ran; the later failed hook is not evidence
+        // about it, so the recorded verdict stands.
         const after = yield* outcomes.getOutcome(outcome.outcomeId);
-        assert.equal(after?.status, "failed");
-        assert.equal(after?.errorCode, "group_not_found");
-        assert.isNotNull(after?.deliveredAt);
+        assert.equal(after?.resultState, "success");
+        assert.equal(after?.finalText, "Non-owner reply");
       }),
     ),
 );

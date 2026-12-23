@@ -1805,6 +1805,19 @@ export const BOT_SCHEMA_MIGRATIONS_V9: BotPersistence.BotMigration = {
   sql: Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* ensureBotRunOutcomeSettlementSchema(sql);
+    // H's own result delivery must survive a coordinator epoch change, so the outbox states who
+    // owns each action and when it is next due (spec M7 / §18.4).
+    yield* addColumnIfMissing(
+      sql,
+      "bot_outbox_actions",
+      "authority",
+      "TEXT NOT NULL DEFAULT 'coordinator' CHECK (authority IN ('coordinator', 'home'))",
+    );
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "next_attempt_at", "TEXT");
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_outbox_actions_authority_due
+      ON bot_outbox_actions (authority, status, next_attempt_at)
+    `;
   }),
 };
 

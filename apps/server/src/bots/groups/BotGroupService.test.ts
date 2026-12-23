@@ -1250,7 +1250,8 @@ describe("BotGroupService", () => {
           assert.lengthOf(state.activeTurns, 0);
           assert.lengthOf(yield* service.listMessages("empty-reply"), 1);
 
-          // A checker that throws is a failed run, never a turn that stays dispatched.
+          // F9: a checker that cannot read the thread is not proof the run failed. The turn stays
+          // dispatched so a transient read failure can never swallow a reply that still arrives.
           yield* service.sendMessage({
             groupId: "empty-reply",
             senderKind: "user",
@@ -1264,8 +1265,19 @@ describe("BotGroupService", () => {
             executor: () => Effect.die("nothing to run"),
             checkDispatchedTurn: () => Effect.die(new Error("projection unavailable")),
           });
-          assert.equal(thrown.failed, 1);
-          assert.equal((yield* service.getTurnState("empty-reply")).turns[1]?.status, "failed");
+          assert.equal(thrown.failed, 0);
+          assert.equal((yield* service.getTurnState("empty-reply")).turns[1]?.status, "dispatched");
+
+          // Once the projection is readable again the same turn settles normally.
+          const recovered = yield* service.drivePendingGroupTurns({
+            executor: () => Effect.die("nothing to run"),
+            checkDispatchedTurn: () =>
+              Effect.succeed({ status: "completed" as const, text: "Recovered reply" }),
+          });
+          assert.equal(recovered.replied, 1);
+          const recoveredState = yield* service.getTurnState("empty-reply");
+          assert.equal(recoveredState.turns[1]?.status, "completed");
+          assert.lengthOf(yield* service.listMessages("empty-reply"), 3);
         }),
       ),
     ),
@@ -2020,10 +2032,10 @@ describe("BotGroupService", () => {
             "INSERT INTO bot_group_member_chats (group_id, group_thread_id, machine_id, bot_id, chat_id, created_at, updated_at) VALUES ('group-delete', 'thread-group-delete', 'machine-a', 'bot-delete', 'chat-group-delete', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
           );
           yield* runSql(
-            "INSERT INTO bot_run_outcomes (outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind, consumer_ref_json, status, quiet, created_at, updated_at) VALUES ('outcome-delete-group', 'bot-delete', 'env-test', 'thread-group-delete', 'cmd-delete-group', 'group', '{\"groupId\":\"group-delete\"}', 'pending', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO bot_run_outcomes (outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind, consumer_ref_json, result_state, run_wait_started_at, created_at, updated_at) VALUES ('outcome-delete-group', 'bot-delete', 'env-test', 'thread-group-delete', 'cmd-delete-group', 'group', '{\"groupId\":\"group-delete\"}', 'pending', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
           );
           yield* runSql(
-            "INSERT INTO bot_run_outcomes (outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind, consumer_ref_json, status, quiet, created_at, updated_at) VALUES ('outcome-keep-group', 'bot-delete', 'env-test', 'thread-group-delete', 'cmd-keep-group', 'group', '{\"groupId\":\"other-group\"}', 'pending', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            "INSERT INTO bot_run_outcomes (outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind, consumer_ref_json, result_state, run_wait_started_at, created_at, updated_at) VALUES ('outcome-keep-group', 'bot-delete', 'env-test', 'thread-group-delete', 'cmd-keep-group', 'group', '{\"groupId\":\"other-group\"}', 'pending', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
           );
 
           assert.isTrue(yield* service.deleteGroup("group-delete"));
@@ -2040,10 +2052,10 @@ describe("BotGroupService", () => {
                 `,
                 outcomes: sql<{
                   readonly outcome_id: string;
-                  readonly status: string;
+                  readonly result_state: string;
                   readonly error_code: string | null;
                 }>`
-                  SELECT outcome_id, status, error_code FROM bot_run_outcomes
+                  SELECT outcome_id, result_state, error_code FROM bot_run_outcomes
                   ORDER BY outcome_id ASC
                 `,
               }),
@@ -2056,10 +2068,10 @@ describe("BotGroupService", () => {
           const deletedOutcome = rows.outcomes.find(
             (row) => row.outcome_id === "outcome-delete-group",
           );
-          assert.equal(deletedOutcome?.status, "cancelled");
+          assert.equal(deletedOutcome?.result_state, "interrupted");
           assert.equal(deletedOutcome?.error_code, "group_deleted");
           const keptOutcome = rows.outcomes.find((row) => row.outcome_id === "outcome-keep-group");
-          assert.equal(keptOutcome?.status, "pending");
+          assert.equal(keptOutcome?.result_state, "pending");
         }),
       ),
     ),

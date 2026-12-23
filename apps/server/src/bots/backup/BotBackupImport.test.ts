@@ -292,7 +292,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 8);
+        assert.equal(verification.manifest.db.schemaVersion, 9);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1686,7 +1686,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 8);
+        assert.equal(outcome.restored.schemaVersion, 9);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -1929,20 +1929,21 @@ it.effect(
               Effect.gen(function* () {
                 const rows = [
                   ["outcome-freeze-pending", "pending", null],
-                  ["outcome-freeze-settled", "settled", null],
+                  ["outcome-freeze-settled", "success", null],
                   ["outcome-freeze-failed-undelivered", "failed", null],
                   ["outcome-freeze-failed-delivered", "failed", nowIso],
+                  ["outcome-freeze-unknown", "unknown", null],
                 ] as const;
-                for (const [outcomeId, status, deliveredAt] of rows) {
+                for (const [outcomeId, resultState, deliveredAt] of rows) {
                   yield* sql`
                     INSERT INTO bot_run_outcomes (
                       outcome_id, bot_id, environment_id, thread_id, command_id,
-                      consumer_kind, consumer_ref_json, status, final_text, quiet,
-                      created_at, updated_at, delivered_at
+                      consumer_kind, consumer_ref_json, result_state, run_wait_started_at,
+                      final_text, created_at, updated_at, delivered_at
                     ) VALUES (
-                      ${outcomeId}, 'bot-outcome-freeze', 'env-old', 'thread-old', ${`cmd-${outcomeId}`},
-                      'group', '{"groupId":"group-old"}', ${status}, NULL, 0,
-                      ${nowIso}, ${nowIso}, ${deliveredAt}
+                      ${outcomeId}, 'bot-outcome-freeze', 'env-old', 'thread-old',
+                      ${`cmd-${outcomeId}`}, 'group', '{"groupId":"group-old"}', ${resultState},
+                      ${nowIso}, NULL, ${nowIso}, ${nowIso}, ${deliveredAt}
                     )
                   `;
                 }
@@ -1970,12 +1971,12 @@ it.effect(
               (sql) =>
                 sql<{
                   readonly outcome_id: string;
-                  readonly status: string;
+                  readonly result_state: string;
                   readonly error_code: string | null;
                   readonly error_message: string | null;
                   readonly delivered_at: string | null;
                 }>`
-                SELECT outcome_id, status, error_code, error_message, delivered_at
+                SELECT outcome_id, result_state, error_code, error_message, delivered_at
                 FROM bot_run_outcomes
                 ORDER BY outcome_id ASC
               `,
@@ -1983,20 +1984,28 @@ it.effect(
           );
         }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
 
-        for (const id of [
-          "outcome-freeze-pending",
-          "outcome-freeze-settled",
-          "outcome-freeze-failed-undelivered",
-        ]) {
+        // Everything that could still resume becomes interrupted; a finished result keeps its
+        // verdict and its delivery evidence.
+        for (const id of ["outcome-freeze-pending", "outcome-freeze-unknown"]) {
           const row = outcomes.find((candidate) => candidate.outcome_id === id);
-          assert.equal(row?.status, "cancelled");
+          assert.equal(row?.result_state, "interrupted");
           assert.equal(row?.error_code, "frozen_after_restore");
           assert.equal(row?.error_message, "Frozen after backup restore");
         }
+        assert.equal(
+          outcomes.find((candidate) => candidate.outcome_id === "outcome-freeze-settled")
+            ?.result_state,
+          "success",
+        );
+        assert.equal(
+          outcomes.find((candidate) => candidate.outcome_id === "outcome-freeze-failed-undelivered")
+            ?.result_state,
+          "failed",
+        );
         const delivered = outcomes.find(
           (candidate) => candidate.outcome_id === "outcome-freeze-failed-delivered",
         );
-        assert.equal(delivered?.status, "failed");
+        assert.equal(delivered?.result_state, "failed");
         assert.equal(delivered?.delivered_at, nowIso);
       }),
     ),

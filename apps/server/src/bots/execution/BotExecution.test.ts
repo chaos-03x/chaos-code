@@ -659,6 +659,20 @@ it.effect("releasePreSendFailure refuses an expired lease and keeps attempt_numb
       });
       assert.equal(released.status, "pending");
       assert.equal(released.attemptNumber, 1);
+      // A released action waits out its backoff, so the immediate next claim finds nothing due.
+      const notDue = yield* outbox.claimPending(action.actionId, 1, {
+        leaseId: "lease-release-too-early",
+        leaseDurationMs: 60_000,
+      });
+      assert.lengthOf(notDue, 0);
+      const database0 = yield* BotPersistence.BotDatabase;
+      yield* database0.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${action.actionId}`,
+        ),
+      );
 
       // Claim, mark dispatched and move the lease into the past before releasing.
       const secondClaim = yield* outbox.claimPending(action.actionId, 1, {
@@ -709,7 +723,17 @@ it.effect("releasePreSendFailure stops retrying at the cap and rejects the actio
       });
       yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
       const maxAttempts = BotActionOutbox.BOT_OUTBOX_MAX_PRE_SEND_ATTEMPTS;
+      const database = yield* BotPersistence.BotDatabase;
+      const clearBackoff = () =>
+        database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${action.actionId}`,
+          ),
+        );
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        yield* clearBackoff();
         const claimed = yield* outbox.claimPending(action.actionId, 1, {
           leaseId: `lease-cap-${attempt}`,
           leaseDurationMs: 60_000,
