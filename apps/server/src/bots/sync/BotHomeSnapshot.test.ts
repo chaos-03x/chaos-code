@@ -2494,6 +2494,84 @@ it.effect(
     ),
 );
 
+it.effect(
+  "forwarded local turns apply the intent's session mode on the machine that executes them",
+  () =>
+    withTestEnv(() =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const repository = yield* BotRepository.BotRepository;
+        const bot = yield* repository.createBot({ botId: "bot-mode", name: "Mode" });
+        const chat = yield* repository.getHomeChat(bot.botId);
+        yield* sql`
+          INSERT INTO bot_session_bindings (
+            bot_id, session_id, environment_id, thread_id, session_mode, status, created_at,
+            updated_at
+          ) VALUES (
+            ${bot.botId}, 'session-mode', 'machine-A', 'thread-mode', '', 'active',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+        const waits: Array<number | undefined> = [];
+        const execute = BotSwitchPeerHttp.makeExecuteLocalTurn({
+          localMachineId: "machine-A",
+          repository,
+          conversation: {
+            ensureChatReady: () => Effect.succeed({ threadId: "thread-mode", chat }),
+            getChatLocation: () => Effect.succeedNone,
+          } as unknown as Parameters<
+            typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+          >[0]["conversation"],
+          threadManagement: {
+            getThreadShell: () => Effect.succeed({ projectId: "project-mode" }),
+            sendToThread: () => Effect.succeed({ run: { id: "run-mode" } }),
+            waitForThread: (input: unknown) => {
+              waits.push((input as { readonly timeoutMs?: number }).timeoutMs);
+              return Effect.succeed({ timedOut: false, messages: [] });
+            },
+            getThreadProjection: () =>
+              Effect.succeed({
+                runs: [{ id: "run-mode", status: "completed" as const }],
+                messages: [
+                  {
+                    id: "message-mode",
+                    role: "assistant" as const,
+                    runId: "run-mode",
+                    text: "Looked around",
+                    streaming: false,
+                  },
+                ],
+              }),
+          } as unknown as Parameters<
+            typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+          >[0]["threadManagement"],
+        });
+        yield* execute({
+          targetMachineId: "machine-A",
+          botId: bot.botId,
+          expectedEpoch: 1,
+          commandId: "cmd-mode",
+          text: "look around",
+          target: { chatId: chat.chatId, kind: "home" },
+          sessionMode: "look_around",
+        });
+        const binding = yield* sql<{ readonly session_mode: string }>`
+          SELECT session_mode FROM bot_session_bindings
+          WHERE bot_id = ${bot.botId} AND thread_id = 'thread-mode'
+        `;
+        // The tool restriction is what keeps a moved bot safe: it must be on this machine, not
+        // only on the one that sent the intent.
+        assert.equal(binding[0]?.session_mode, "look_around");
+        const chatRow = yield* sql<{ readonly metadata_json: string }>`
+          SELECT metadata_json FROM chats WHERE chat_id = ${chat.chatId}
+        `;
+        assert.include(chatRow[0]?.metadata_json ?? "", "look_around");
+        // The same runner serves this path, so the intent's timeout bounds the wait here too.
+        assert.deepEqual(waits, [30_000]);
+      }),
+    ),
+);
+
 it.effect("forwarded local turns refuse paused and archived bots", () =>
   withTestEnv(() =>
     Effect.gen(function* () {
