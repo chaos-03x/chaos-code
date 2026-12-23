@@ -2488,13 +2488,20 @@ export const layerWithOptions = (
             );
             return settled ? ("failed" as const) : ("stopped" as const);
           }
+          // F9: a checker that could not read the thread or threw is not proof the run failed.
+          // Only the checker's own terminal verdicts (provider failure, an expired grace window)
+          // may fail the turn; anything else keeps it dispatched for the next tick.
           const checked = yield* reconciledBy(
             dispatchContext(prepared, turn, candidate.threadKey),
           ).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.interrupt
-                : Effect.succeed({ status: "failed" as const, error: causeMessage(cause) }),
+                : Effect.logWarning("Bot group turn checker could not decide the turn", {
+                    groupId: candidate.groupId,
+                    turnId: turn.turnId,
+                    cause: causeMessage(cause),
+                  }).pipe(Effect.as({ status: "pending" as const })),
             ),
           );
           if (checked.status === "pending") return "skipped" as const;

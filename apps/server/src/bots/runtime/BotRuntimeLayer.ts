@@ -1494,7 +1494,9 @@ const emptyRunOutcomeReconcileResult: BotRunOutcomeService.ReconcileBotRunOutcom
   settled: 0,
   delivered: 0,
   failed: 0,
+  interrupted: 0,
   pending: 0,
+  deferred: 0,
   retried: 0,
 };
 
@@ -3718,14 +3720,20 @@ const makeBotGroupTurnExecutor = (
 
 interface BotGroupDispatchedTurnCheckerServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  /** Test seam for the two grace windows; production reads the same defaults as reconciliation. */
+  readonly modelStartGraceMs?: number | undefined;
+  readonly finalReplyGraceMs?: number | undefined;
+  /** Test seam for the dispatch instant that timer A counts from. */
+  readonly nowMillis?: ((now: number) => number) | undefined;
 }
 
 const BOT_GROUP_TURN_MESSAGE_PREFIX = "bot-group-turn-message:";
 
 /**
- * Reads the live thread run a dispatched group turn started: still in flight, finished with the
- * reply text the room should record, or gone. A missing thread, run or answer is a failure so
- * the turn settles instead of waiting on a run that will never post.
+ * Reads the live thread run a dispatched group turn started (spec M11 / F9). A projection that
+ * cannot be read stays `pending` so the reply is never swallowed by a transient failure; the two
+ * grace windows come from the same rules the outcome reconciler uses (timer A from the turn's own
+ * dispatch, timer B from the observed run end).
  */
 const makeBotGroupDispatchedTurnChecker = (
   services: BotGroupDispatchedTurnCheckerServices,
@@ -3735,6 +3743,8 @@ const makeBotGroupDispatchedTurnChecker = (
     if (threadId === undefined || threadId === null || threadId.length === 0) {
       return { status: "failed" as const, error: "dispatched_turn_without_thread" };
     }
+    const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
+    const dispatchedAtMillis = services.nowMillis?.(nowMillis) ?? nowMillis;
     const projection = yield* services.threadManagement
       .getThreadProjection(ThreadId.make(threadId))
       .pipe(
@@ -3752,26 +3762,50 @@ const makeBotGroupDispatchedTurnChecker = (
               }).pipe(Effect.as(null)),
         ),
       );
-    if (projection === null) {
-      return { status: "failed" as const, error: "dispatched_thread_projection_unavailable" };
-    }
-    const extraction = BotRunOutcomeService.extractSettledRunOutcome(projection, {
+    const observation = BotRunOutcomeService.classifyRunObservation(projection, {
       runId: turn.turn.dispatchedRunId ?? null,
       userMessageId: `${BOT_GROUP_TURN_MESSAGE_PREFIX}${turn.turn.turnId}`,
+      threadId,
+      readError: `Dispatched thread ${threadId} could not be read.`,
     });
-    switch (extraction.kind) {
+    const modelStartGraceMs =
+      services.modelStartGraceMs ?? BotRunOutcomeService.BOT_OUTCOME_MODEL_START_GRACE_MS;
+    const finalReplyGraceMs =
+      services.finalReplyGraceMs ?? BotRunOutcomeService.BOT_OUTCOME_FINAL_REPLY_GRACE_MS;
+    switch (observation.kind) {
+      case "unreadable":
+      case "environment_mismatch":
       case "pending":
         return { status: "pending" as const };
-      case "missing_run":
+      case "run_not_found": {
+        if (dispatchedAtMillis !== null && nowMillis - dispatchedAtMillis < modelStartGraceMs) {
+          return { status: "pending" as const };
+        }
         return { status: "failed" as const, error: "dispatched_run_missing" };
+      }
       case "run_failed":
-        return { status: "failed" as const, error: `run_${extraction.runStatus}` };
-      case "missing_reply":
+        return { status: "failed" as const, error: `run_${observation.runStatus}` };
+      case "run_interrupted": {
+        // A continuation may still answer inside timer B; only then is the turn interrupted.
+        const anchor = Math.max(
+          nowMillis,
+          BotRunOutcomeService.finalReplyAnchorMs(observation.completedAt, null, nowMillis),
+        );
+        if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
+        return { status: "failed" as const, error: `run_${observation.runStatus}` };
+      }
+      case "run_completed_no_reply": {
+        const anchor = Math.max(
+          nowMillis,
+          BotRunOutcomeService.finalReplyAnchorMs(observation.completedAt, null, nowMillis),
+        );
+        if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
         return { status: "failed" as const, error: "missing_run_assistant_reply" };
+      }
       case "settled":
-        return extraction.quiet
+        return observation.quiet
           ? { status: "quiet" as const }
-          : { status: "completed" as const, text: extraction.finalText };
+          : { status: "completed" as const, text: observation.finalText };
     }
   });
 

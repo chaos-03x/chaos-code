@@ -79,11 +79,19 @@ describe("extractSettledRunOutcome", () => {
       BotRunOutcomeService.extractSettledRunOutcome(running, { runId: "run-1" }),
       { kind: "pending" },
     );
-    for (const status of ["failed", "cancelled", "canceled", "interrupted", "aborted", "error"]) {
+    for (const status of ["failed", "error"]) {
       const failed = projection({ runs: [{ id: "run-1", status }] });
       assert.deepStrictEqual(
         BotRunOutcomeService.extractSettledRunOutcome(failed, { runId: "run-1" }),
         { kind: "run_failed", runId: "run-1", runStatus: status },
+      );
+    }
+    // An interruption is not a provider failure: it is its own outcome (spec §5.1).
+    for (const status of ["cancelled", "canceled", "interrupted", "aborted"]) {
+      const interrupted = projection({ runs: [{ id: "run-1", status }] });
+      assert.deepStrictEqual(
+        BotRunOutcomeService.extractSettledRunOutcome(interrupted, { runId: "run-1" }),
+        { kind: "run_interrupted", runId: "run-1", runStatus: status },
       );
     }
   });
@@ -353,96 +361,93 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
-  it.effect(
-    "lists pending or settled outcomes with filters and cancels a bot's open outcomes",
-    () =>
-      withOutcomeEnv(() =>
-        Effect.gen(function* () {
-          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
-          const pendingA = yield* registerOutcome(service, {
-            commandId: "cmd-a-pending",
-            botId: "bot-a",
-            runId: "run-running",
-          });
-          const pendingB = yield* registerOutcome(service, {
-            commandId: "cmd-b-pending",
-            botId: "bot-b",
-            environmentId: "env-2",
-            threadId: "thread-2",
-            consumerKind: "first_run",
-          });
-          const settledA = yield* registerOutcome(service, {
-            commandId: "cmd-a-settled",
-            botId: "bot-a",
-            consumerKind: "automation",
-            runId: "run-a",
-          });
-          const deliveredA = yield* registerOutcome(service, {
-            commandId: "cmd-a-delivered",
-            botId: "bot-a",
-            runId: "run-b",
-          });
-          const failedA = yield* registerOutcome(service, {
-            commandId: "cmd-a-failed",
-            botId: "bot-a",
-            runId: "run-missing",
-          });
+  it.effect("lists open outcomes with filters and interrupts only a bot's pending ones", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const pendingA = yield* registerOutcome(service, {
+          commandId: "cmd-a-pending",
+          botId: "bot-a",
+          runId: "run-running",
+        });
+        const pendingB = yield* registerOutcome(service, {
+          commandId: "cmd-b-pending",
+          botId: "bot-b",
+          environmentId: "env-2",
+          threadId: "thread-2",
+          consumerKind: "first_run",
+        });
+        const settledA = yield* registerOutcome(service, {
+          commandId: "cmd-a-settled",
+          botId: "bot-a",
+          consumerKind: "automation",
+          runId: "run-a",
+        });
+        const deliveredA = yield* registerOutcome(service, {
+          commandId: "cmd-a-delivered",
+          botId: "bot-a",
+          runId: "run-b",
+        });
+        const failedA = yield* registerOutcome(service, {
+          commandId: "cmd-a-failed",
+          botId: "bot-a",
+          runId: "run-missing",
+        });
 
-          const readProjection = () =>
-            Effect.succeed(
-              projection({
-                runs: [
-                  { id: "run-running", status: "running" },
-                  { id: "run-a", status: "completed" },
-                  { id: "run-b", status: "completed" },
-                ],
-                messages: [
-                  { id: "a-1", role: "assistant", runId: "run-a", text: "Reply A" },
-                  { id: "a-2", role: "assistant", runId: "run-b", text: "Reply B" },
-                ],
-              }),
-            );
-          yield* service.reconcileOutcomes({
-            environmentId: ENV,
-            missingGraceMs: 0,
-            readProjection,
-          });
-          yield* service.reconcileOutcomes({
-            environmentId: ENV,
-            missingGraceMs: 0,
-            readProjection,
-            deliverers: { group: () => Effect.succeed({ status: "delivered" }) },
-          });
-
-          const open = yield* service.listPendingOrSettled();
-          assert.deepStrictEqual(
-            open.map((row) => row.outcomeId).sort(),
-            [pendingA.outcomeId, pendingB.outcomeId, settledA.outcomeId].sort(),
+        const readProjection = () =>
+          Effect.succeed(
+            projection({
+              runs: [
+                { id: "run-running", status: "running" },
+                { id: "run-a", status: "completed" },
+                { id: "run-b", status: "completed" },
+              ],
+              messages: [
+                { id: "a-1", role: "assistant", runId: "run-a", text: "Reply A" },
+                { id: "a-2", role: "assistant", runId: "run-b", text: "Reply B" },
+              ],
+            }),
           );
-          const envFiltered = yield* service.listPendingOrSettled({ environmentId: ENV });
-          assert.isFalse(envFiltered.some((row) => row.outcomeId === pendingB.outcomeId));
-          const kindFiltered = yield* service.listPendingOrSettled({
-            consumerKind: "first_run",
-          });
-          assert.deepStrictEqual(
-            kindFiltered.map((row) => row.outcomeId),
-            [pendingB.outcomeId],
-          );
-          const limited = yield* service.listPendingOrSettled({ environmentId: ENV, limit: 1 });
-          assert.lengthOf(limited, 1);
+        yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          missingGraceMs: 0,
+          readProjection,
+          deliverers: { group: () => Effect.succeed({ status: "delivered" }) },
+        });
 
-          const cancelled = yield* service.markCancelledForBot("bot-a", "The bot was paused.");
-          assert.equal(cancelled, 2);
-          assert.equal((yield* service.getOutcome(pendingA.outcomeId))?.status, "cancelled");
-          const cancelledSettled = yield* service.getOutcome(settledA.outcomeId);
-          assert.equal(cancelledSettled?.status, "cancelled");
-          assert.equal(cancelledSettled?.errorCode, "cancelled");
-          assert.equal(cancelledSettled?.errorMessage, "The bot was paused.");
-          assert.equal((yield* service.getOutcome(deliveredA.outcomeId))?.status, "delivered");
-          assert.equal((yield* service.getOutcome(failedA.outcomeId))?.status, "failed");
-          assert.equal((yield* service.getOutcome(pendingB.outcomeId))?.status, "pending");
-        }),
-      ),
+        // Only results that can still change are open: a terminal verdict is not one of them.
+        const open = yield* service.listOpenOutcomes();
+        assert.deepStrictEqual(
+          open.map((row) => row.outcomeId).sort(),
+          [pendingA.outcomeId, pendingB.outcomeId].sort(),
+        );
+        const envFiltered = yield* service.listOpenOutcomes({ environmentId: ENV });
+        assert.isFalse(envFiltered.some((row) => row.outcomeId === pendingB.outcomeId));
+        const kindFiltered = yield* service.listOpenOutcomes({
+          consumerKind: "first_run",
+        });
+        assert.deepStrictEqual(
+          kindFiltered.map((row) => row.outcomeId),
+          [pendingB.outcomeId],
+        );
+        const limited = yield* service.listOpenOutcomes({ environmentId: ENV, limit: 1 });
+        assert.lengthOf(limited, 1);
+
+        const interrupted = yield* service.markInterruptedForBot("bot-a", "The bot was paused.");
+        // A terminal result keeps its own verdict; only the open rows become interrupted.
+        assert.equal(interrupted, 1);
+        assert.equal((yield* service.getOutcome(pendingA.outcomeId))?.status, "cancelled");
+        const settledKept = yield* service.getOutcome(settledA.outcomeId);
+        assert.equal(settledKept?.status, "settled");
+        assert.equal(settledKept?.errorCode, null);
+        assert.equal((yield* service.getOutcome(deliveredA.outcomeId))?.status, "delivered");
+        // The failure notice reached its consumer, so the run still settled as failed but delivered.
+        const failedADelivered = yield* service.getOutcome(failedA.outcomeId);
+        assert.equal(failedADelivered?.resultState, "failed");
+        assert.equal(failedADelivered?.status, "delivered");
+        assert.equal((yield* service.getOutcome(pendingB.outcomeId))?.status, "pending");
+      }),
+    ),
   );
 
   it.effect(
@@ -506,7 +511,9 @@ describe("BotRunOutcomeService", () => {
             settled: 2,
             delivered: 0,
             failed: 3,
+            interrupted: 0,
             pending: 1,
+            deferred: 0,
             retried: 0,
           });
 
@@ -574,7 +581,9 @@ describe("BotRunOutcomeService", () => {
             settled: 0,
             delivered: 0,
             failed: 0,
+            interrupted: 0,
             pending: 1,
+            deferred: 0,
             retried: 0,
           });
           assert.equal((yield* service.getOutcome(threadOne.outcomeId))?.status, "pending");
@@ -698,7 +707,7 @@ describe("BotRunOutcomeService", () => {
   );
 
   it.effect(
-    "reconcileOutcomes delivers, retries, and permanently fails through consumer deliverers",
+    "reconcileOutcomes settles and delivers in one pass, retries a transient failure, and keeps the reply on a permanent one",
     () =>
       withOutcomeEnv(() =>
         Effect.gen(function* () {
@@ -720,7 +729,7 @@ describe("BotRunOutcomeService", () => {
           });
           const failedEffectRow = yield* registerOutcome(service, {
             commandId: "cmd-effect-fail",
-            consumerKind: "sidechat_close",
+            consumerKind: "connector",
             runId: "run-4",
           });
           const thrownRow = yield* registerOutcome(service, {
@@ -735,7 +744,7 @@ describe("BotRunOutcomeService", () => {
           });
           const noDelivererRow = yield* registerOutcome(service, {
             commandId: "cmd-no-deliverer",
-            consumerKind: "tidy_up",
+            consumerKind: "group",
             runId: "run-6",
           });
 
@@ -752,28 +761,23 @@ describe("BotRunOutcomeService", () => {
               { id: "a-1", role: "assistant", runId: "run-1", text: "Group reply" },
               { id: "a-2", role: "assistant", runId: "run-2", text: "NO_REPLY" },
               { id: "a-3", role: "assistant", runId: "run-3", text: "Connector reply" },
-              { id: "a-4", role: "assistant", runId: "run-4", text: "Sidechat reply" },
+              { id: "a-4", role: "assistant", runId: "run-4", text: "Effect failure reply" },
               { id: "a-5", role: "assistant", runId: "run-5", text: "First run reply" },
-              { id: "a-6", role: "assistant", runId: "run-6", text: "Tidy reply" },
+              { id: "a-6", role: "assistant", runId: "run-6", text: "No deliverer reply" },
             ],
           });
-          const settling = yield* service.reconcileOutcomes({
-            environmentId: ENV,
-            missingGraceMs: 0,
-            readProjection: () => Effect.succeed(replyProjection),
-          });
-          assert.equal(settling.settled, 6);
-          assert.equal(settling.failed, 1);
-          assert.equal(settling.delivered, 0);
 
           const calls: Array<string> = [];
           const delivered = yield* service.reconcileOutcomes({
             environmentId: ENV,
+            missingGraceMs: 0,
             readProjection: () => Effect.succeed(replyProjection),
             deliverers: {
               group: (outcome) => {
                 calls.push(`group:${outcome.outcomeId}`);
-                return Effect.succeed({ status: "delivered" });
+                return outcome.outcomeId === noDelivererRow.outcomeId
+                  ? Effect.succeed({ status: "retry" as const })
+                  : Effect.succeed({ status: "delivered" as const });
               },
               automation: (outcome) => {
                 calls.push(`automation:${outcome.outcomeId}`);
@@ -785,15 +789,13 @@ describe("BotRunOutcomeService", () => {
               },
               connector: (outcome) => {
                 calls.push(`connector:${outcome.outcomeId}`);
-                return Effect.succeed({
-                  status: "permanent_failure",
-                  errorCode: "chat_gone",
-                  errorMessage: "The chat no longer exists.",
-                });
-              },
-              sidechat_close: (outcome) => {
-                calls.push(`sidechat_close:${outcome.outcomeId}`);
-                return Effect.fail(new TestOutcomeFailure({ detail: "boom" }));
+                return outcome.outcomeId === failedEffectRow.outcomeId
+                  ? Effect.fail(new TestOutcomeFailure({ detail: "boom" }))
+                  : Effect.succeed({
+                      status: "permanent_failure" as const,
+                      errorCode: "chat_gone",
+                      errorMessage: "The chat no longer exists.",
+                    });
               },
               first_run: (outcome) => {
                 calls.push(`first_run:${outcome.outcomeId}`);
@@ -807,13 +809,17 @@ describe("BotRunOutcomeService", () => {
           });
           assert.deepStrictEqual(delivered, {
             scanned: 7,
-            settled: 0,
+            settled: 6,
+            // The group reply, plus the look-around failure notice its consumer delivers.
             delivered: 2,
             failed: 1,
+            interrupted: 0,
             pending: 0,
-            retried: 3,
+            deferred: 0,
+            // automation, the no-deliverer group row, the failing connector and the throwing hook.
+            retried: 4,
           });
-          assert.lengthOf(calls, 6);
+          assert.lengthOf(calls, 7);
 
           const deliveredRecord = yield* service.getOutcome(deliveredRow.outcomeId);
           assert.equal(deliveredRecord?.status, "delivered");
@@ -822,7 +828,7 @@ describe("BotRunOutcomeService", () => {
           assert.isNull(deliveredRecord?.errorCode);
 
           const retriedRecord = yield* service.getOutcome(retriedRow.outcomeId);
-          assert.equal(retriedRecord?.status, "settled");
+          assert.equal(retriedRecord?.resultState, "quiet");
           assert.isTrue(retriedRecord?.quiet);
           assert.equal(retriedRecord?.finalText, "");
           assert.equal(retriedRecord?.errorCode, "deliver_retry");
@@ -830,44 +836,33 @@ describe("BotRunOutcomeService", () => {
           assert.isNull(retriedRecord?.deliveredAt);
 
           const permanentRecord = yield* service.getOutcome(permanentRow.outcomeId);
-          assert.equal(permanentRecord?.status, "failed");
+          // A permanent delivery failure never rewrites the run result: the reply stays readable.
+          assert.equal(permanentRecord?.resultState, "success");
           assert.equal(permanentRecord?.errorCode, "chat_gone");
           assert.equal(permanentRecord?.errorMessage, "The chat no longer exists.");
-          assert.isNotNull(permanentRecord?.deliveredAt);
+          assert.isNull(permanentRecord?.deliveredAt);
           assert.equal(permanentRecord?.finalText, "Connector reply");
 
           const effectFailRecord = yield* service.getOutcome(failedEffectRow.outcomeId);
-          assert.equal(effectFailRecord?.status, "settled");
+          assert.equal(effectFailRecord?.resultState, "success");
           assert.equal(effectFailRecord?.errorCode, "deliverer_error");
-          assert.equal(effectFailRecord?.errorMessage, "boom");
-          assert.equal(effectFailRecord?.finalText, "Sidechat reply");
+          assert.equal(effectFailRecord?.finalText, "Effect failure reply");
+          assert.isNull(effectFailRecord?.deliveredAt);
 
           const thrownRecord = yield* service.getOutcome(thrownRow.outcomeId);
-          assert.equal(thrownRecord?.status, "settled");
+          assert.equal(thrownRecord?.resultState, "success");
           assert.equal(thrownRecord?.errorCode, "deliverer_error");
-          assert.include(thrownRecord?.errorMessage ?? "", "thrown synchronously");
+          assert.isNull(thrownRecord?.deliveredAt);
 
           const failedDeliveryRecord = yield* service.getOutcome(failedDeliveryRow.outcomeId);
-          assert.equal(failedDeliveryRecord?.status, "failed");
+          assert.equal(failedDeliveryRecord?.resultState, "failed");
           assert.equal(failedDeliveryRecord?.errorCode, "run_not_found");
+          // Delivering a failure notice is a delivery of the failed result, not a success.
           assert.isNotNull(failedDeliveryRecord?.deliveredAt);
 
           const noDelivererRecord = yield* service.getOutcome(noDelivererRow.outcomeId);
-          assert.equal(noDelivererRecord?.status, "settled");
+          assert.equal(noDelivererRecord?.resultState, "success");
           assert.isNull(noDelivererRecord?.deliveredAt);
-
-          const secondPass = yield* service.reconcileOutcomes({
-            environmentId: ENV,
-            readProjection: () => Effect.succeed(replyProjection),
-            deliverers: {
-              automation: () => Effect.succeed({ status: "delivered" }),
-              group: () => Effect.succeed({ status: "delivered" }),
-            },
-          });
-          assert.equal(secondPass.scanned, 4);
-          assert.equal(secondPass.delivered, 1);
-          assert.equal((yield* service.getOutcome(retriedRow.outcomeId))?.status, "delivered");
-          assert.isNull((yield* service.getOutcome(noDelivererRow.outcomeId))?.deliveredAt);
         }),
       ),
   );
@@ -904,20 +899,39 @@ describe("BotRunOutcomeService", () => {
             "thread_id",
             "command_id",
             "user_message_id",
-            "run_id",
             "consumer_kind",
             "consumer_ref_json",
-            "status",
+            "result_state",
+            "result_revision",
             "final_text",
-            "quiet",
             "error_code",
             "error_message",
             "created_at",
             "updated_at",
             "settled_at",
             "delivered_at",
+            "run_wait_started_at",
+            "terminal_observed_at",
+            "root_run_id",
+            "answering_run_id",
+            "continuations_json",
+            "execution_environment_id",
+            "execution_epoch",
+            "execution_generation",
+            "binding_id",
+            "binding_version",
+            "control_version",
+            "origin_action_id",
+            "delivery_action_id",
+            "next_check_at",
+            "archived_at",
+            "evidence_json",
           ]) {
             assert.include(outcomeColumns, column);
+          }
+          // V9 drops the columns whose semantics moved into `result_state` / `answering_run_id`.
+          for (const dropped of ["status", "quiet", "run_id"]) {
+            assert.notInclude(outcomeColumns, dropped);
           }
           assert.deepStrictEqual(yield* indexesOf("bot_run_outcomes"), [
             "bot_run_outcomes_command_consumer_uidx",
