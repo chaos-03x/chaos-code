@@ -61,6 +61,9 @@ interface PeerServerMode {
   commitCalls: number;
   abortCalls: number;
   revokeLegacyAck: boolean;
+  /** Home authority ids the peer was told about, in request order. */
+  readonly homeMachineIds: Array<string | undefined>;
+  readonly revokeHomeMachineIds: Array<string | undefined>;
 }
 
 interface PeerServerHandle {
@@ -88,7 +91,10 @@ const hostLayer = (env: SwitchEnv, transport: Coordinator.BotSwitchPeerTransport
   });
   return Layer.mergeAll(
     Home.layer(`${env.dirH}/home`),
-    Coordinator.layerWithOptions({ peerTransport: transport }),
+    Coordinator.layerWithOptions({
+      peerTransport: transport,
+      localMachineId: "machine-H",
+    }),
     BotRepository.layer.pipe(Layer.provide(database)),
     database,
   ).pipe(
@@ -160,6 +166,8 @@ const freshMode = (
   commitCalls: 0,
   abortCalls: 0,
   revokeLegacyAck: false,
+  homeMachineIds: [],
+  revokeHomeMachineIds: [],
 });
 
 const startPeerServer = (input: {
@@ -188,6 +196,7 @@ const startPeerServer = (input: {
         probeLocalCapabilities: () => Effect.succeed(input.mode.probe),
         prepareLocalCoordinator: (request) =>
           Effect.sync(() => {
+            input.mode.homeMachineIds.push(request.homeMachineId);
             const existing = prepared.get(request.switchId);
             if (
               existing !== undefined &&
@@ -222,6 +231,7 @@ const startPeerServer = (input: {
           }),
         commitLocalCoordinator: (request) =>
           Effect.gen(function* () {
+            input.mode.homeMachineIds.push(request.homeMachineId);
             const stored = prepared.get(request.switchId);
             if (stored === undefined) {
               return yield* new Home.BotSwitchPeerError({
@@ -263,9 +273,10 @@ const startPeerServer = (input: {
         ...(input.revokeLocalCoordinator === false
           ? {}
           : {
-              revokeLocalCoordinator: () =>
+              revokeLocalCoordinator: (request) =>
                 Effect.sync(() => {
                   input.mode.revokeCalls += 1;
+                  input.mode.revokeHomeMachineIds.push(request.homeMachineId);
                 }),
             }),
       });
@@ -959,6 +970,95 @@ it.effect(
           .rollbackSwitch(BOT_ID, "switch-happy", "machine-A")
           .pipe(Effect.flip);
         assert.equal(rolledBackAfterReady._tag, "BotSwitchIllegalStateError");
+      }),
+    ),
+);
+
+it.effect(
+  "a round trip A→B→A and A→B→C keeps the recorded Home authority instead of the sender identity",
+  () =>
+    withSwitchEnv((env, { peers }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const home = yield* Home.BotHomeSnapshot;
+        yield* seedHome;
+        yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+        const modeA = freshMode();
+        const modeB = freshMode();
+        const modeC = freshMode();
+        const serverA = yield* startPeerServer({
+          machineId: "machine-A",
+          stateDir: env.dirA,
+          mode: modeA,
+        });
+        const serverB = yield* startPeerServer({
+          machineId: "machine-B",
+          stateDir: env.dirB,
+          mode: modeB,
+        });
+        const dirC = path.join(env.root, "C");
+        yield* fs.makeDirectory(dirC, { recursive: true });
+        const serverC = yield* startPeerServer({
+          machineId: "machine-C",
+          stateDir: dirC,
+          mode: modeC,
+        });
+        peers.set("machine-A", serverA.url);
+        peers.set("machine-B", serverB.url);
+        peers.set("machine-C", serverC.url);
+
+        // A→B: this machine is the original Home, and registerCoordinator records no Home
+        // authority for it, so the fallback (its own environment id) travels with the request.
+        const toB = yield* coordinator.moveBot({
+          botId: BOT_ID,
+          targetMachineId: "machine-B",
+          switchId: "switch-round-trip-1",
+          homeSnapshot: home,
+        });
+        assert.equal(toB.state.activeMachineId, "machine-B");
+        assert.deepStrictEqual(modeB.homeMachineIds, ["machine-H", "machine-H"]);
+        assert.deepStrictEqual(modeA.revokeHomeMachineIds, ["machine-H"]);
+
+        // B→A: the source is now B, but the Home authority recorded for this bot is still the
+        // original Home; a relayed switch must never record the relay as Home.
+        const backToA = yield* coordinator.moveBot({
+          botId: BOT_ID,
+          targetMachineId: "machine-A",
+          switchId: "switch-round-trip-2",
+          homeSnapshot: home,
+        });
+        assert.equal(backToA.state.activeMachineId, "machine-A");
+        assert.deepStrictEqual(modeA.homeMachineIds, ["machine-H", "machine-H"]);
+        assert.deepStrictEqual(modeB.revokeHomeMachineIds, ["machine-H"]);
+
+        // A→B→C: once a Home authority is recorded on the source store, that recorded value is
+        // what travels. The local identity must not overwrite it.
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET home_machine_id = 'machine-original-home'
+          WHERE bot_id = ${BOT_ID}
+        `;
+        yield* coordinator.moveBot({
+          botId: BOT_ID,
+          targetMachineId: "machine-B",
+          switchId: "switch-round-trip-3",
+          homeSnapshot: home,
+        });
+        const toC = yield* coordinator.moveBot({
+          botId: BOT_ID,
+          targetMachineId: "machine-C",
+          switchId: "switch-round-trip-4",
+          homeSnapshot: home,
+        });
+        assert.equal(toC.state.activeMachineId, "machine-C");
+        assert.deepStrictEqual(modeC.homeMachineIds, [
+          "machine-original-home",
+          "machine-original-home",
+        ]);
+        assert.deepStrictEqual(modeB.revokeHomeMachineIds, ["machine-H", "machine-original-home"]);
       }),
     ),
 );

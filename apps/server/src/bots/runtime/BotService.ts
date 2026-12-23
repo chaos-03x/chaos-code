@@ -745,6 +745,8 @@ const make = Effect.gen(function* () {
   const writeHomeFileWithSnapshot = Effect.fn("BotService.writeHomeFileWithSnapshot")(function* (
     input: BotRepository.WriteHomeFileInput,
   ) {
+    // The repository refuses a write this machine is not the Home writer for, so creation-time
+    // seeding, the ws RPC and every other caller share one gate.
     const result = yield* repository.writeHomeFile(input);
     // A replayed request returns the stored revision without writing, so syncing it would push
     // an old payload over newer snapshot state.

@@ -1909,6 +1909,11 @@ const TransferRequestPayloadSchema = Schema.Struct({
   homeChatId: Schema.optionalKey(Schema.String),
   openWaits: Schema.optionalKey(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
   grant: Schema.optionalKey(Schema.String),
+  /**
+   * The Home authority the sender has recorded. Absent only from peers that predate this field;
+   * identity (`penv`) is used for those alone and never overrides a transferred value.
+   */
+  homeMachineId: Schema.optionalKey(Schema.String),
 });
 
 const CommitActivationRequestPayloadSchema = Schema.Struct({
@@ -1917,6 +1922,7 @@ const CommitActivationRequestPayloadSchema = Schema.Struct({
   switchId: Schema.String,
   expectedEpoch: Schema.Int,
   snapshotDigest: Schema.String,
+  homeMachineId: Schema.optionalKey(Schema.String),
 });
 
 const AbortActivationRequestPayloadSchema = Schema.Struct({
@@ -1925,6 +1931,7 @@ const AbortActivationRequestPayloadSchema = Schema.Struct({
   switchId: Schema.String,
   expectedNewEpoch: Schema.Int,
   snapshotDigest: Schema.optionalKey(Schema.String),
+  homeMachineId: Schema.optionalKey(Schema.String),
 });
 
 const RenewLeaseRequestPayloadSchema = Schema.Struct({
@@ -1933,6 +1940,7 @@ const RenewLeaseRequestPayloadSchema = Schema.Struct({
   switchId: Schema.String,
   expectedNewEpoch: Schema.Int,
   snapshotDigest: Schema.String,
+  homeMachineId: Schema.optionalKey(Schema.String),
 });
 
 const ConfirmCoordinatorRequestPayloadSchema = Schema.Struct({
@@ -1955,6 +1963,7 @@ const RevokeRequestPayloadSchema = Schema.Struct({
   supersededByEpoch: Schema.Int,
   switchId: Schema.optionalKey(Schema.String),
   grant: Schema.optionalKey(Schema.String),
+  homeMachineId: Schema.optionalKey(Schema.String),
 });
 
 const ExecuteTurnTargetPayloadSchema = Schema.Struct({
@@ -2173,6 +2182,25 @@ export const createBotSwitchPeerHttpHandler = (
 ): BotSwitchPeerHttpHandler => {
   const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
     isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
+  /**
+   * The Home authority a switch request names. A payload value is the sender's recorded authority
+   * and is used as-is after a safety check; only a peer that predates the field falls back to the
+   * authenticated session's identity. Identity therefore never overwrites what was transferred.
+   */
+  const resolveExpectedHomeMachineId = (
+    payloadHomeMachineId: string | undefined,
+    request: BotSwitchPeerHttpRequest,
+  ): string | undefined => payloadHomeMachineId ?? request.authenticatedPeer?.peerEnvironmentId;
+  /**
+   * A payload Home id that is present but unsafe is refused rather than ignored: silently falling
+   * back to the caller's identity is exactly the bug this field exists to stop.
+   */
+  const unsafePayloadHomeMachineId = (
+    payloadHomeMachineId: string | undefined,
+  ): BotSwitchPeerHttpResponse | null =>
+    payloadHomeMachineId === undefined || isBotSwitchPeerIdSafe(payloadHomeMachineId)
+      ? null
+      : peerHttpResponse(400, { error: "invalid_home_machine_id" });
   const handle = Effect.fnUntraced(function* (request: BotSwitchPeerHttpRequest) {
     if (request.method !== "POST") {
       return peerHttpResponse(405, { error: "method_not_allowed" });
@@ -2222,6 +2250,8 @@ export const createBotSwitchPeerHttpHandler = (
       }
       const unsafeBotId = rejectUnsafeBotId(payload.botId);
       if (unsafeBotId !== null) return unsafeBotId;
+      const unsafeHome = unsafePayloadHomeMachineId(payload.homeMachineId);
+      if (unsafeHome !== null) return unsafeHome;
       if (payload.homeChatId !== undefined && !isBotSwitchPeerIdSafe(payload.homeChatId)) {
         return peerHttpResponse(400, { error: "invalid_home_chat_id" });
       }
@@ -2248,10 +2278,9 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.prepareLocalCoordinator === undefined) {
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
+      const expectedHomeMachineId = resolveExpectedHomeMachineId(payload.homeMachineId, request);
       const homeContext =
-        request.verifiedRequest === undefined
-          ? {}
-          : { homeMachineId: request.verifiedRequest.issuer };
+        expectedHomeMachineId === undefined ? {} : { homeMachineId: expectedHomeMachineId };
       if (options.precheckLocalPrepare !== undefined) {
         const replay = yield* options.precheckLocalPrepare({
           machineId: payload.targetMachineId,
@@ -2331,7 +2360,9 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.commitLocalCoordinator === undefined) {
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
-      const homeMachineId = request.authenticatedPeer?.peerEnvironmentId;
+      const unsafeHome = unsafePayloadHomeMachineId(payload.homeMachineId);
+      if (unsafeHome !== null) return unsafeHome;
+      const homeMachineId = resolveExpectedHomeMachineId(payload.homeMachineId, request);
       if (homeMachineId === undefined) {
         return peerHttpResponse(403, { error: "peer_identity_required" });
       }
@@ -2366,7 +2397,9 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.abortLocalCoordinator === undefined) {
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
-      const homeMachineId = request.authenticatedPeer?.peerEnvironmentId;
+      const unsafeHome = unsafePayloadHomeMachineId(payload.homeMachineId);
+      if (unsafeHome !== null) return unsafeHome;
+      const homeMachineId = resolveExpectedHomeMachineId(payload.homeMachineId, request);
       if (homeMachineId === undefined) {
         return peerHttpResponse(403, { error: "peer_identity_required" });
       }
@@ -2401,7 +2434,9 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.renewLocalCoordinatorLease === undefined) {
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
-      const homeMachineId = request.authenticatedPeer?.peerEnvironmentId;
+      const unsafeHome = unsafePayloadHomeMachineId(payload.homeMachineId);
+      if (unsafeHome !== null) return unsafeHome;
+      const homeMachineId = resolveExpectedHomeMachineId(payload.homeMachineId, request);
       if (homeMachineId === undefined) {
         return peerHttpResponse(403, { error: "peer_identity_required" });
       }
@@ -2629,13 +2664,17 @@ export const createBotSwitchPeerHttpHandler = (
           error: "revoke_handler_not_configured",
         });
       }
+      const unsafeHome = unsafePayloadHomeMachineId(input.value.homeMachineId);
+      if (unsafeHome !== null) return unsafeHome;
+      const expectedHomeMachineId = resolveExpectedHomeMachineId(
+        input.value.homeMachineId,
+        request,
+      );
       yield* options.revokeLocalCoordinator({
         machineId: input.value.machineId,
         botId: input.value.botId,
         supersededByEpoch: input.value.supersededByEpoch,
-        ...(request.verifiedRequest === undefined
-          ? {}
-          : { homeMachineId: request.verifiedRequest.issuer }),
+        ...(expectedHomeMachineId === undefined ? {} : { homeMachineId: expectedHomeMachineId }),
       });
       return peerHttpResponse(200, { revoked: true, enforcedLocally: true });
     }

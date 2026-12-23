@@ -2585,6 +2585,97 @@ it.effect(
     ),
 );
 
+it.effect(
+  "Home file writes and memory undo over ws are refused on a machine that only executes the bot",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Homed Elsewhere" });
+        const botId = created.bot.botId;
+        // A bot with no coordinator row is single-machine and stays writable.
+        const initial = yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory v1\n",
+          clientRequestId: "homed-ws-1",
+        });
+        const database = yield* BotDatabase.BotDatabase;
+        const now = "2026-01-01T01:00:00.000Z";
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${botId}, ${String(environmentId)}, 2, 'active', NULL, ${now}, 'switch-ws-home',
+                'machine-H'
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET
+                active_machine_id = excluded.active_machine_id,
+                active_epoch = excluded.active_epoch,
+                status = excluded.status,
+                pending_switch_id = excluded.pending_switch_id,
+                active_switch_id = excluded.active_switch_id,
+                home_machine_id = excluded.home_machine_id,
+                updated_at = excluded.updated_at
+            `,
+          ),
+        );
+
+        const refusedWrite = yield* Effect.exit(
+          client[WS_METHODS.botHomeFileWrite]({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory v2\n",
+            baseVersion: initial.revision,
+            clientRequestId: "homed-ws-2",
+          }),
+        );
+        expectFailureTag(refusedWrite, "BotConflictError");
+        const refusedUndo = yield* Effect.exit(
+          client[WS_METHODS.botMemoryRevisionUndo]({
+            botId,
+            revision: initial.revision,
+          }),
+        );
+        expectFailureTag(refusedUndo, "BotConflictError");
+        const afterRefusal = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(afterRefusal.content, "# Memory v1\n");
+        assert.equal(afterRefusal.revision, initial.revision);
+
+        // On the Home machine (its own machine id) the same RPCs succeed.
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE bot_coordinator_state
+              SET home_machine_id = ${String(environmentId)}
+              WHERE bot_id = ${botId}
+            `,
+          ),
+        );
+        const allowedWrite = yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory v2\n",
+          baseVersion: initial.revision,
+          clientRequestId: "homed-ws-3",
+        });
+        assert.equal(allowedWrite.revision, initial.revision + 1);
+        const allowedUndo = yield* client[WS_METHODS.botMemoryRevisionUndo]({
+          botId,
+          revision: initial.revision,
+        });
+        assert.equal(allowedUndo.content, "# Memory v1\n");
+      }),
+    ),
+);
+
 it.effect("returns ok false from bots.switch.preflight for an unknown target environment", () =>
   withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
     Effect.gen(function* () {

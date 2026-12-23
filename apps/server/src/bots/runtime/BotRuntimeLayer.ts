@@ -287,6 +287,13 @@ export const toBotRpcError = (error: {
         message,
         ...(typeof record.path === "string" ? { field: "path" } : {}),
       });
+    case "BotHomeWriteNotHomeError":
+      // Not a validation failure: the request is well formed, but this machine is not the writer.
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "not_home_writer",
+      });
     case "BotHandoffFlowError":
       return new BotConflictError({
         message,
@@ -3238,6 +3245,16 @@ const layerEnabledRuntime = (
         options.stateDir,
         homeDir,
       );
+      // Resolved once: switch requests name the Home authority with it, so a move made from here
+      // records this machine when the bot's own coordinator row records none.
+      const environmentOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      const localMachineId = Option.isSome(environmentOption)
+        ? yield* environmentOption.value.getEnvironmentId.pipe(
+            Effect.map((id) => String(id).trim()),
+            Effect.orElseSucceed(() => ""),
+          )
+        : "";
+      const localMachineIdentifier = localMachineId.length > 0 ? localMachineId : undefined;
       yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true }).pipe(
         Effect.mapError(
           (cause) =>
@@ -3262,9 +3279,12 @@ const layerEnabledRuntime = (
       });
       // Storage schemas run after the shared database has migrated its tables.
       const layerStorage = Layer.mergeAll(
-        BotCoordinatorSwitch.layerWithOptions(
-          options.peerTransport === undefined ? {} : { peerTransport: options.peerTransport },
-        ),
+        BotCoordinatorSwitch.layerWithOptions({
+          ...(options.peerTransport === undefined ? {} : { peerTransport: options.peerTransport }),
+          ...(localMachineIdentifier === undefined
+            ? {}
+            : { localMachineId: localMachineIdentifier }),
+        }),
         BotActionOutbox.layer,
         BotHomeSnapshot.layer(`${stateDir}/${BOT_HOME_BLOBS_DIRNAME}`),
         BotChatHistoryMirror.layer(`${stateDir}/${BOT_CHAT_HISTORY_DIRNAME}`),

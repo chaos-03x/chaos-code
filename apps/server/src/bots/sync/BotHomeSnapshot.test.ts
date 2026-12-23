@@ -1711,6 +1711,248 @@ it.effect(
 );
 
 it.effect(
+  "the payload's Home authority is recorded instead of the sender identity, and revoke accepts an unrecorded Home",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const botId = "bot-home-authority-payload";
+        const nowIso = "2026-01-01T00:00:00.000Z";
+        const bundle = buildTransferBundle(botId);
+        const stateDir = `${env.root}/peer-authority-payload`;
+
+        // B starts with no coordinator row at all: the original Home (A) has home=NULL, and this
+        // transfer names A as the Home authority while the peer session belongs to someone else.
+        const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
+        const commit = BotSwitchPeerHttp.makeCommitLocalCoordinator(database);
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          precheckLocalPrepare: BotSwitchPeerHttp.makePrecheckLocalPrepare(database),
+          prepareLocalCoordinator: prepare,
+          commitLocalCoordinator: commit,
+          revokeLocalCoordinator: BotSwitchPeerHttp.makeRevokeLocalCoordinator(database),
+        });
+        const transferBody = JSON.stringify({
+          targetMachineId: "machine-B",
+          botId,
+          switchId: "switch-authority-payload",
+          expectedNewEpoch: 2,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          homeMachineId: "machine-A",
+        });
+        const prepared = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body: transferBody,
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-B",
+          },
+        });
+        assert.equal(prepared.status, 200);
+        const committed = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_COMMIT_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId,
+            switchId: "switch-authority-payload",
+            expectedEpoch: 2,
+            snapshotDigest: bundle.manifest.manifestDigest,
+            homeMachineId: "machine-A",
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-B",
+          },
+        });
+        assert.equal(committed.status, 200);
+        const recorded = yield* sql<{ readonly home_machine_id: string | null }>`
+          SELECT home_machine_id FROM bot_coordinator_state WHERE bot_id = ${botId}
+        `;
+        assert.deepStrictEqual(recorded, [{ home_machine_id: "machine-A" }]);
+
+        // An unsafe Home id in the payload is refused instead of falling back to the identity.
+        const invalidHome = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_COMMIT_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId,
+            switchId: "switch-authority-payload",
+            expectedEpoch: 2,
+            snapshotDigest: bundle.manifest.manifestDigest,
+            homeMachineId: "../escape",
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-B",
+          },
+        });
+        assert.equal(invalidHome.status, 400);
+        assert.deepStrictEqual(invalidHome.body, { error: "invalid_home_machine_id" });
+
+        // A legacy peer without the field still works: its authenticated identity is the fallback.
+        const legacyBotId = "bot-home-authority-legacy";
+        const legacyBundle = buildTransferBundle(legacyBotId);
+        const legacyPrepared = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: legacyBotId,
+            switchId: "switch-authority-legacy",
+            expectedNewEpoch: 2,
+            manifest: legacyBundle.manifest,
+            blobs: legacyBundle.blobs,
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-A",
+          },
+        });
+        assert.equal(legacyPrepared.status, 200);
+        const legacyCommitted = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_COMMIT_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: legacyBotId,
+            switchId: "switch-authority-legacy",
+            expectedEpoch: 2,
+            snapshotDigest: legacyBundle.manifest.manifestDigest,
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-A",
+          },
+        });
+        assert.equal(legacyCommitted.status, 200);
+        const legacyRecorded = yield* sql<{ readonly home_machine_id: string | null }>`
+          SELECT home_machine_id FROM bot_coordinator_state WHERE bot_id = ${legacyBotId}
+        `;
+        assert.deepStrictEqual(legacyRecorded, [{ home_machine_id: "machine-A" }]);
+
+        // Revoke on a machine whose recorded Home is NULL succeeds: the original Home never
+        // recorded itself, so a non-Home sender's revoke must not fail on that unset column.
+        const revokeBotId = "bot-revoke-null-home";
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id, home_machine_id
+          ) VALUES (
+            ${revokeBotId}, 'machine-B', 1, 'active', NULL, ${nowIso}, 'switch-revoke-null',
+            NULL
+          )
+        `;
+        const nullHomeRevoke = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_REVOKE_PATH,
+          headers: {},
+          body: JSON.stringify({
+            machineId: "machine-B",
+            botId: revokeBotId,
+            supersededByEpoch: 2,
+            switchId: "switch-revoke-null",
+            homeMachineId: "machine-H",
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-A",
+          },
+        });
+        assert.equal(nullHomeRevoke.status, 200);
+        assert.deepStrictEqual(nullHomeRevoke.body, { revoked: true, enforcedLocally: true });
+
+        // Revoke on a machine whose recorded Home matches the expected authority also succeeds.
+        const matchingBotId = "bot-revoke-matching-home";
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id, home_machine_id
+          ) VALUES (
+            ${matchingBotId}, 'machine-B', 1, 'active', NULL, ${nowIso}, 'switch-revoke-match',
+            'machine-H'
+          )
+        `;
+        const matchingRevoke = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_REVOKE_PATH,
+          headers: {},
+          body: JSON.stringify({
+            machineId: "machine-B",
+            botId: matchingBotId,
+            supersededByEpoch: 2,
+            switchId: "switch-revoke-match",
+            homeMachineId: "machine-H",
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-A",
+          },
+        });
+        assert.equal(matchingRevoke.status, 200);
+
+        // A recorded Home that names another machine is still a mismatch.
+        const mismatchBotId = "bot-revoke-mismatch-home";
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id, home_machine_id
+          ) VALUES (
+            ${mismatchBotId}, 'machine-B', 1, 'active', NULL, ${nowIso}, 'switch-revoke-mismatch',
+            'machine-HOME'
+          )
+        `;
+        const mismatch = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_REVOKE_PATH,
+          headers: {},
+          body: JSON.stringify({
+            machineId: "machine-B",
+            botId: mismatchBotId,
+            supersededByEpoch: 2,
+            switchId: "switch-revoke-mismatch",
+            homeMachineId: "machine-OTHER",
+          }),
+          authenticatedPeer: {
+            sessionId: "peer-session",
+            label: "peer",
+            peerEnvironmentId: "machine-OTHER",
+          },
+        });
+        assert.equal(mismatch.status, 403);
+        assert.equal(
+          (mismatch.body as { readonly error: string }).error,
+          "home_authority_mismatch",
+        );
+      }),
+    ),
+);
+
+it.effect(
   "demotes only enabled active schedule rows on a non-H machine and restores them exactly",
   () =>
     withTestEnv(() =>

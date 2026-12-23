@@ -37,6 +37,7 @@ import {
 } from "../domain/mailRouting.ts";
 import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -2494,6 +2495,26 @@ export const layerWithOptions = (
         );
       });
 
+      /**
+       * Home memory writes must happen on the Home machine. Judging at the operation's entry keeps
+       * a tidy-up or its undo from doing half its work before failing; the repository write itself
+       * stays the last line of defense.
+       */
+      const assertLocalHomeWriterFor = Effect.fnUntraced(function* (
+        operation: string,
+        botId: string,
+      ) {
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            assertLocalHomeWriter(sql, {
+              botId,
+              localMachineId: localMachineId ?? null,
+              operation,
+            }),
+          ),
+        );
+      });
+
       const getEligibility = Effect.fnUntraced(function* (botId: string) {
         return yield* withSql(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -3336,6 +3357,7 @@ export const layerWithOptions = (
 
       const performTidyUp = Effect.fnUntraced(function* (botId: string, input: TidyUpInput = {}) {
         yield* assertExpectedEpoch(botId, input.expectedEpoch);
+        yield* assertLocalHomeWriterFor("runTidyUp", botId);
         const bot = yield* repository.getBot(botId);
         const path = input.path?.trim() || "MEMORY.md";
         const before = yield* repository.readHomeFile(botId, path);
@@ -6554,6 +6576,14 @@ export const layerWithOptions = (
                 id: suggestionId,
               });
             }
+            // Accepting a suggestion starts Home work; only the Home machine may take it on.
+            if (status === "accepted") {
+              yield* assertLocalHomeWriter(sql, {
+                botId: existing.bot_id,
+                localMachineId: localMachineId ?? null,
+                operation: "acceptSuggestion",
+              });
+            }
             if (existing.status !== "open") {
               return rowToSuggestion(existing);
             }
@@ -6646,6 +6676,7 @@ export const layerWithOptions = (
       const undoTidyUp: BotAutomationService["Service"]["undoTidyUp"] = Effect.fnUntraced(
         function* (botId: string, revision: number, undoOptions?: TidyUpUndoOptions) {
           yield* assertExpectedEpoch(botId, undoOptions?.expectedEpoch);
+          yield* assertLocalHomeWriterFor("undoTidyUp", botId);
           const bot = yield* repository.getBot(botId);
           const revisions = yield* repository.listMemoryRevisions(botId);
           const target = revisions.find((entry) => entry.revision === revision);

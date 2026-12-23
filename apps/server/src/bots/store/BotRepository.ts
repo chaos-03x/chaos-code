@@ -6,6 +6,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -13,6 +14,8 @@ import { isKnownTimeZone } from "../automations/scheduleParsing.ts";
 import { releaseAllForBotWithSql } from "../control/ThreadControlStore.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { assertLocalHomeWriter, BotHomeWriteNotHomeError } from "./BotHomeWriterGuard.ts";
 
 export const BOT_STATUSES = ["active", "paused", "archived"] as const;
 export type BotStatus = (typeof BOT_STATUSES)[number];
@@ -159,6 +162,7 @@ export const BotRepositoryDomainError = Schema.Union([
   BotMemoryRevisionNotFoundError,
   BotItemVersionConflictError,
   BotInvalidTimeZoneError,
+  BotHomeWriteNotHomeError,
 ]);
 export type BotRepositoryDomainError = typeof BotRepositoryDomainError.Type;
 
@@ -1182,6 +1186,38 @@ const appendBotChangeWithSql = Effect.fnUntraced(function* (
 
 const make = Effect.gen(function* () {
   const database = yield* BotPersistence.BotDatabase;
+  // The environment id is optional here so isolated harnesses (module tests, migration proofs)
+  // can build the repository without a server graph. When present it is what the Home-authority
+  // guard compares a recorded Home machine against.
+  const environmentAtMake = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const localMachineIdAtMake = Option.isSome(environmentAtMake)
+    ? yield* environmentAtMake.value.getEnvironmentId.pipe(
+        Effect.map((id) => String(id)),
+        Effect.orElseSucceed(() => null),
+      )
+    : null;
+  const resolveLocalMachineId = Effect.fnUntraced(function* () {
+    if (localMachineIdAtMake !== null) return localMachineIdAtMake;
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    if (Option.isNone(environment)) return null;
+    return yield* environment.value.getEnvironmentId.pipe(
+      Effect.map((id) => String(id)),
+      Effect.orElseSucceed(() => null),
+    );
+  });
+
+  /**
+   * One Home, one writer. Every local Home file write and memory undo runs this first, so a
+   * machine that only executes for a moved bot can never mint a forked revision there.
+   */
+  const assertLocalHomeWriteWithSql = Effect.fn("BotRepository.assertLocalHomeWrite")(function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+    operation: string,
+  ) {
+    const localMachineId = yield* resolveLocalMachineId();
+    yield* assertLocalHomeWriter(sql, { botId, localMachineId, operation });
+  });
 
   const transaction: BotRepository["Service"]["transaction"] = (operation, effect) =>
     database
@@ -2257,6 +2293,7 @@ const make = Effect.gen(function* () {
       "writeHomeFile",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        yield* assertLocalHomeWriteWithSql(sql, input.botId, "writeHomeFile");
         if (input.path.trim().length === 0) {
           return yield* new BotValidationError({ field: "path", reason: "must not be empty" });
         }
@@ -2396,6 +2433,7 @@ const make = Effect.gen(function* () {
       "writeHomeFilesAtomic",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        yield* assertLocalHomeWriteWithSql(sql, input.botId, "writeHomeFilesAtomic");
         yield* requireBotRow(sql, input.botId);
         if (input.writes.length === 0) return [];
 
@@ -2607,6 +2645,7 @@ const make = Effect.gen(function* () {
       "undoMemoryRevision",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        yield* assertLocalHomeWriteWithSql(sql, input.botId, "undoMemoryRevision");
         if (!Number.isInteger(input.revision) || input.revision < 1) {
           return yield* new BotValidationError({
             field: "revision",
