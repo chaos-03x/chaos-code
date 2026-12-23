@@ -282,11 +282,13 @@ const registerOutcome = (
     readonly consumerKind?: BotRunOutcomeService.BotRunOutcomeConsumerKind;
     readonly runId?: string | null;
     readonly userMessageId?: string | null;
+    readonly executionEnvironmentId?: string;
   },
 ) =>
   service.registerPending({
     botId: input.botId ?? "bot-1",
     environmentId: input.environmentId ?? ENV,
+    executionEnvironmentId: input.executionEnvironmentId,
     threadId: input.threadId ?? THREAD,
     commandId: input.commandId,
     consumerKind: input.consumerKind ?? "group",
@@ -361,6 +363,51 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect("settles a forwarded run's row where the business record lives", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        // A forwarded row is recorded with the executor's own environment, so only the new scan
+        // clause finds it (its business record still lives in this database).
+        const forwarded = yield* registerOutcome(service, {
+          commandId: "cmd-forwarded",
+          environmentId: "env-executor",
+          consumerKind: "automation",
+          runId: "run-remote",
+          executionEnvironmentId: "env-executor",
+        });
+        const local = yield* registerOutcome(service, {
+          commandId: "cmd-local",
+          consumerKind: "automation",
+          runId: "run-local",
+        });
+        const results = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          missingGraceMs: 0,
+          // This machine is not the coordinator of the bot any more, which only gates local runs.
+          canReconcileBot: () => Effect.succeed(false),
+          readProjection: () =>
+            Effect.succeed(
+              projection({
+                runs: [{ id: "run-remote", status: "completed" }],
+                messages: [
+                  { id: "a-remote", role: "assistant", runId: "run-remote", text: "From afar" },
+                ],
+              }),
+            ),
+          deliverers: { automation: () => Effect.succeed({ status: "delivered" }) },
+        });
+        const settled = yield* service.getOutcome(forwarded.outcomeId);
+        assert.equal(settled?.resultState, "success");
+        assert.equal(settled?.finalText, "From afar");
+        // The local row is still gated by coordination and waits instead of guessing.
+        const stillLocal = yield* service.getOutcome(local.outcomeId);
+        assert.equal(stillLocal?.resultState, "pending");
+        assert.equal(results.deferred, 1);
+      }),
+    ),
+  );
+
   it.effect("lists open outcomes with filters and interrupts only a bot's pending ones", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {
@@ -370,12 +417,15 @@ describe("BotRunOutcomeService", () => {
           botId: "bot-a",
           runId: "run-running",
         });
+        // A row for another environment still lives in this database only if this machine
+        // registered it, so it is scanned; its run is simply still active here.
         const pendingB = yield* registerOutcome(service, {
           commandId: "cmd-b-pending",
           botId: "bot-b",
           environmentId: "env-2",
           threadId: "thread-2",
           consumerKind: "first_run",
+          runId: "run-other-env",
         });
         const settledA = yield* registerOutcome(service, {
           commandId: "cmd-a-settled",
@@ -399,6 +449,7 @@ describe("BotRunOutcomeService", () => {
             projection({
               runs: [
                 { id: "run-running", status: "running" },
+                { id: "run-other-env", status: "running" },
                 { id: "run-a", status: "completed" },
                 { id: "run-b", status: "completed" },
               ],

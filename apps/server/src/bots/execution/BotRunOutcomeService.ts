@@ -1364,14 +1364,13 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         const sql = yield* SqlClient.SqlClient;
         const threadId = input.threadId ?? null;
         const nowIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
-        // Every row that may not progress moves its own `next_check_at`, so a stuck row never sits
-        // at the head of the queue forever (U3). A row waiting on timer B is the exception: its
-        // run already ended, so an arriving reply is picked up on the next scan instead of after
-        // the whole window. Only recently finished runs can be in that state, so the set is small.
+        // Every row that may not progress moves its own `next_check_at` so it never blocks the
+        // queue (U3); rows waiting on timer B stay scannable because their run already ended.
+        // Rows whose run happened on another machine are scanned here too: their business record
+        // is in this database, and the machines' separate databases still settle each row once.
         return yield* sql<BotRunOutcomeRow>`
             SELECT * FROM bot_run_outcomes
-            WHERE environment_id = ${input.environmentId}
-              AND (${threadId} IS NULL OR thread_id = ${threadId})
+            WHERE (${threadId} IS NULL OR thread_id = ${threadId})
               AND result_state = 'pending'
               AND (
                 next_check_at IS NULL
@@ -1463,7 +1462,11 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
 
     for (const candidate of candidates) {
       let row = rowToOutcome(candidate);
-      if (input.canReconcileBot !== undefined) {
+      // Only a local run needs this machine to be the bot's active coordinator; a forwarded one
+      // is reconciled where its business record lives.
+      const remoteExecution =
+        row.executionEnvironmentId !== null && row.executionEnvironmentId !== input.environmentId;
+      if (input.canReconcileBot !== undefined && !remoteExecution) {
         const canReconcileBot = input.canReconcileBot;
         const allowed = yield* Effect.suspend(() => canReconcileBot(row.botId)).pipe(
           Effect.catchCause(() => Effect.succeed(false)),
