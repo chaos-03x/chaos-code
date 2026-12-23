@@ -2026,3 +2026,182 @@ it.effect(
       }),
     ),
 );
+
+it.effect("moveBot sends the bot profile, Home chat and open waits but never a schedule", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const home = yield* Home.BotHomeSnapshot;
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      const now = "2026-01-01T00:00:00.000Z";
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      yield* home.syncFile("bot-1", "SOUL.md", "# Soul\n");
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+              CREATE TABLE IF NOT EXISTS bots (
+                bot_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                active_epoch INTEGER NOT NULL DEFAULT 1,
+                template_id TEXT,
+                mascot TEXT,
+                project_bindings_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'active'
+              )
+            `;
+          yield* sql`
+              CREATE TABLE IF NOT EXISTS chats (
+                chat_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            `;
+          yield* sql`
+              CREATE TABLE IF NOT EXISTS waits (
+                wait_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                chat_id TEXT,
+                item_id TEXT,
+                kind TEXT NOT NULL DEFAULT 'event',
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                due_at TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            `;
+          yield* sql`
+              CREATE TABLE IF NOT EXISTS automations (
+                automation_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                time_zone TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            `;
+          yield* sql`
+              CREATE TABLE IF NOT EXISTS bot_automation_runs (
+                run_id TEXT PRIMARY KEY,
+                automation_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            `;
+          yield* sql`
+              INSERT INTO bots (
+                bot_id, name, created_at, updated_at, active_epoch, template_id, mascot,
+                project_bindings_json, status
+              ) VALUES (
+                'bot-1', 'Moved Bot', ${now}, ${now}, 1, 'tpl-1', 'fox',
+                '[{"projectId":"p1"}]', 'active'
+              )
+            `;
+          yield* sql`
+              INSERT INTO chats (chat_id, bot_id, kind, title, status, created_at, updated_at)
+              VALUES ('chat-home-1', 'bot-1', 'home', 'Home', 'open', ${now}, ${now})
+            `;
+          yield* sql`
+              INSERT INTO waits (
+                wait_id, bot_id, chat_id, kind, reason, status, metadata_json, created_at, updated_at
+              ) VALUES (
+                'wait-1', 'bot-1', 'chat-home-1', 'event', 'Need the owner', 'active', '{}',
+                ${now}, ${now}
+              )
+            `;
+          yield* sql`
+              INSERT INTO automations (automation_id, bot_id, name, time_zone, created_at, updated_at)
+              VALUES ('automation-h-only', 'bot-1', 'H schedule', 'UTC', ${now}, ${now})
+            `;
+          yield* sql`
+              INSERT INTO bot_automation_runs (
+                run_id, automation_id, bot_id, trigger, dedupe_key, status, created_at, updated_at
+              ) VALUES (
+                'run-h-only', 'automation-h-only', 'bot-1', 'schedule', 'dedupe-h', 'scheduled',
+                ${now}, ${now}
+              )
+            `;
+        }),
+      );
+
+      const transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput> = [];
+      const transport: Coordinator.BotSwitchPeerTransport = {
+        probeTarget: () =>
+          Effect.succeed({
+            connected: true,
+            modelAvailable: true,
+            repoMapped: true,
+            requiredTools: [],
+            availableTools: [],
+            authValid: true,
+            unresolvedHomeConflicts: [],
+          } satisfies Coordinator.PreflightChecks),
+        transferSnapshotAndMaterialize: (input) =>
+          Effect.sync(() => {
+            transfers.push(input);
+            return {
+              snapshotDigest: input.manifest.manifestDigest,
+              materializedDir: `${env.root}/materialized`,
+              verifiedFiles: input.manifest.files.length,
+            };
+          }),
+      };
+      const moved = yield* coordinator.moveBot({
+        botId: "bot-1",
+        targetMachineId: "machine-B",
+        switchId: "switch-move-context",
+        expectedEpoch: 1,
+        peerTransport: transport,
+        homeSnapshot: home,
+      });
+      assert.equal(moved.replayed, false);
+      assert.equal(moved.newEpoch, 2);
+      assert.equal(moved.toMachineId, "machine-B");
+
+      assert.lengthOf(transfers, 1);
+      const transfer = transfers[0];
+      assert.equal(transfer?.expectedNewEpoch, 2);
+      assert.deepStrictEqual(transfer?.botProfile, {
+        name: "Moved Bot",
+        templateId: "tpl-1",
+        mascot: "fox",
+        projectBindings: [{ projectId: "p1" }],
+        status: "active",
+      });
+      assert.equal(transfer?.homeChatId, "chat-home-1");
+      assert.lengthOf(transfer?.openWaits ?? [], 1);
+      assert.equal(transfer?.openWaits?.[0]?.["wait_id"], "wait-1");
+      assert.isFalse(
+        Object.hasOwn(transfer ?? {}, "automations"),
+        "a move never carries the schedule authority",
+      );
+
+      const untouched = yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const automations = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM automations WHERE bot_id = 'bot-1'
+            `;
+          const runs = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM bot_automation_runs WHERE bot_id = 'bot-1'
+            `;
+          return [Number(automations[0]?.count ?? 0), Number(runs[0]?.count ?? 0)];
+        }),
+      );
+      assert.deepStrictEqual(untouched, [1, 1]);
+    }),
+  ),
+);

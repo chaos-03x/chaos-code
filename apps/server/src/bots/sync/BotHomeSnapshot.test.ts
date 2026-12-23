@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -824,4 +825,827 @@ it.effect(
         assert.equal(Number(bots[0]?.active_epoch), 2);
       }),
     ),
+);
+
+interface TransferBundle {
+  readonly manifest: Home.BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+}
+
+const buildTransferBundle = (botId: string): TransferBundle => {
+  const contents: ReadonlyArray<{ readonly path: string; readonly content: string }> = [
+    { path: "MEMORY.md", content: "# Memory\n" },
+    { path: "SOUL.md", content: "# Soul\n" },
+    { path: "memory/notes.md", content: "nested note\n" },
+  ];
+  const entries = contents.map((file, index) => {
+    const bytes = new TextEncoder().encode(file.content);
+    return {
+      file: {
+        path: file.path,
+        sha256: Home.sha256Hex(bytes),
+        bytes: bytes.byteLength,
+        revision: index + 1,
+      },
+      payload: Home.encodeSnapshotBlobPayload(bytes),
+    };
+  });
+  const files = entries.map((entry) => entry.file);
+  const version = files.reduce((max, file) => Math.max(max, file.revision), 1);
+  const manifest: Home.BotHomeSnapshotManifest = {
+    botId,
+    version,
+    files,
+    manifestDigest: Home.computeManifestDigest({ botId, version, files }),
+  };
+  const blobs: Record<string, string> = {};
+  for (const entry of entries) blobs[entry.file.sha256] = entry.payload;
+  return { manifest, blobs };
+};
+
+it.effect(
+  "transfer handler activates the received bot and maps a stale coordinator epoch to 409",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const botId = "bot-transfer-activate";
+        const bundle = buildTransferBundle(botId);
+        const stateDir = path.join(env.root, "peer-transfer-state");
+        const activations: Array<Home.BotSwitchPeerActivateLocalCoordinatorInput> = [];
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          activateLocalCoordinator: (input) =>
+            Effect.sync(() => {
+              activations.push(input);
+            }).pipe(
+              Effect.as({
+                activated: true,
+                homeChatId: "chat-home-1",
+                homeThreadId: "thread-home-1",
+              }),
+            ),
+        });
+        const body = JSON.stringify({
+          targetMachineId: "machine-B",
+          botId,
+          switchId: "switch-activate",
+          expectedNewEpoch: 3,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            templateId: "template-1",
+            mascot: "fox",
+            projectBindings: [{ projectId: "project-1" }],
+            status: "active",
+          },
+          homeChatId: "chat-home-1",
+          openWaits: [
+            {
+              wait_id: "wait-1",
+              kind: "event",
+              reason: "Need the owner",
+              status: "active",
+              metadata_json: "{}",
+              created_at: "2026-01-01T00:00:00.000Z",
+              updated_at: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        });
+        const response = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body,
+        });
+        assert.equal(response.status, 200);
+        const answer = response.body as {
+          readonly snapshotDigest: string;
+          readonly activated: boolean;
+          readonly homeChatId: string;
+          readonly homeThreadId: string;
+        };
+        assert.equal(answer.snapshotDigest, bundle.manifest.manifestDigest);
+        assert.isTrue(answer.activated);
+        assert.equal(answer.homeChatId, "chat-home-1");
+        assert.equal(answer.homeThreadId, "thread-home-1");
+        assert.lengthOf(activations, 1);
+        assert.equal(activations[0]?.machineId, "machine-B");
+        assert.equal(activations[0]?.botId, botId);
+        assert.equal(activations[0]?.switchId, "switch-activate");
+        assert.equal(activations[0]?.expectedNewEpoch, 3);
+        assert.equal(activations[0]?.botProfile?.name, "Moved Bot");
+        assert.equal(activations[0]?.homeChatId, "chat-home-1");
+        assert.deepStrictEqual(activations[0]?.openWaits, [
+          {
+            wait_id: "wait-1",
+            kind: "event",
+            reason: "Need the owner",
+            status: "active",
+            metadata_json: "{}",
+            created_at: "2026-01-01T00:00:00.000Z",
+            updated_at: "2026-01-01T00:00:00.000Z",
+          },
+        ]);
+
+        const stale = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          activateLocalCoordinator: () =>
+            Effect.fail(
+              new Home.BotSwitchPeerError({
+                machineId: "machine-B",
+                operation: "activateLocalCoordinator",
+                reason: "coordinator epoch 5 belongs to machine-C",
+                code: "epoch_stale",
+              }),
+            ),
+        });
+        const staleResponse = yield* stale({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body,
+        });
+        assert.equal(staleResponse.status, 409);
+        assert.equal((staleResponse.body as { readonly error: string }).error, "epoch_stale");
+
+        const tooManyWaits = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: `${botId}-waits`,
+            switchId: "switch-waits",
+            expectedNewEpoch: 3,
+            manifest: { ...bundle.manifest, botId: `${botId}-waits` },
+            blobs: bundle.blobs,
+            openWaits: Array.from(
+              { length: Home.BOT_SWITCH_MAX_TRANSFER_WAITS + 1 },
+              (_, index) => ({
+                wait_id: `wait-${index}`,
+                reason: "x",
+              }),
+            ),
+          }),
+        });
+        assert.equal(tooManyWaits.status, 400);
+        assert.equal((tooManyWaits.body as { readonly error: string }).error, "too_many_waits");
+
+        const unsafeWait = yield* handler({
+          method: "POST",
+          path: Home.BOT_SWITCH_TRANSFER_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-B",
+            botId: `${botId}-unsafe`,
+            switchId: "switch-unsafe",
+            expectedNewEpoch: 3,
+            manifest: { ...bundle.manifest, botId: `${botId}-unsafe` },
+            blobs: bundle.blobs,
+            openWaits: [{ wait_id: "../escape", reason: "x" }],
+          }),
+        });
+        assert.equal(unsafeWait.status, 400);
+        assert.equal((unsafeWait.body as { readonly error: string }).error, "invalid_wait_record");
+      }),
+    ),
+);
+
+it.effect(
+  "makeActivateLocalCoordinator durably activates a bot without ever writing a schedule",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const botId = "bot-activated";
+        const now = "2026-01-01T00:00:00.000Z";
+        const bundle = buildTransferBundle(botId);
+
+        // Pre-existing H-owned state on B: a stale bot row, an old conversation binding, and a
+        // schedule that must never be copied or re-created here.
+        yield* sql`
+          INSERT INTO bots (bot_id, name, created_at, updated_at)
+          VALUES (${botId}, 'Stale name', ${now}, ${now})
+        `;
+        yield* sql`
+          INSERT INTO bot_session_bindings (
+            bot_id, session_id, created_at, environment_id, thread_id, provider_instance_id,
+            provider_session_id, bot_epoch, role_kind, status, updated_at
+          )
+          VALUES
+            (${botId}, 'session-old-conversation', ${now}, 'machine-A', 'thread-old',
+              'codex', 'provider-old', 1, 'conversation', 'active', ${now}),
+            (${botId}, 'session-old-work', ${now}, 'machine-A', 'thread-work',
+              'codex', 'provider-work', 1, 'work', 'active', ${now})
+        `;
+        yield* sql`
+          INSERT INTO automations (automation_id, bot_id, name, time_zone, created_at, updated_at)
+          VALUES ('automation-h-only', ${botId}, 'H schedule', 'UTC', ${now}, ${now})
+        `;
+        yield* sql`
+          INSERT INTO bot_automation_runs (
+            run_id, automation_id, bot_id, trigger, dedupe_key, status, created_at, updated_at
+          ) VALUES (
+            'run-h-only', 'automation-h-only', ${botId}, 'schedule', 'dedupe-h', 'scheduled',
+            ${now}, ${now}
+          )
+        `;
+
+        const activate = BotSwitchPeerHttp.makeActivateLocalCoordinator(database);
+        const first = yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-activate",
+          expectedNewEpoch: 3,
+          transfer: {
+            snapshotDigest: bundle.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: bundle.manifest.files.length,
+          },
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            templateId: "template-1",
+            mascot: "fox",
+            projectBindings: [{ projectId: "project-1" }],
+            status: "active",
+          },
+          homeChatId: "chat-home-1",
+          openWaits: [
+            {
+              wait_id: "wait-1",
+              kind: "event",
+              reason: "Need the owner",
+              status: "active",
+              metadata_json: '{"itemId":"ignored"}',
+              created_at: now,
+              updated_at: now,
+            },
+            { wait_id: "wait-2", kind: "event", reason: "Already done", status: "resolved" },
+          ],
+        });
+        assert.isTrue(first.activated);
+        assert.equal(first.homeChatId, "chat-home-1");
+
+        const bots = yield* sql<{
+          readonly name: string;
+          readonly template_id: string | null;
+          readonly mascot: string | null;
+          readonly default_machine: string | null;
+          readonly project_bindings_json: string;
+          readonly active_epoch: number;
+          readonly status: string;
+          readonly home_version: number;
+          readonly kickoff_status: string | null;
+        }>`
+          SELECT name, template_id, mascot, default_machine, project_bindings_json,
+            active_epoch, status, home_version, kickoff_status
+          FROM bots WHERE bot_id = ${botId}
+        `;
+        assert.equal(bots[0]?.name, "Moved Bot");
+        assert.equal(bots[0]?.template_id, "template-1");
+        assert.equal(bots[0]?.mascot, "fox");
+        assert.equal(bots[0]?.default_machine, "machine-B");
+        assert.deepStrictEqual(JSON.parse(bots[0]?.project_bindings_json ?? "[]"), [
+          { projectId: "project-1" },
+        ]);
+        assert.equal(Number(bots[0]?.active_epoch), 3);
+        assert.equal(bots[0]?.status, "active");
+        assert.equal(Number(bots[0]?.home_version), bundle.manifest.version);
+        assert.equal(bots[0]?.kickoff_status, "delivered");
+
+        const states = yield* sql<{
+          readonly active_machine_id: string;
+          readonly active_epoch: number;
+          readonly status: string;
+          readonly pending_switch_id: string | null;
+          readonly home_snapshot_version: number | null;
+        }>`
+          SELECT active_machine_id, active_epoch, status, pending_switch_id, home_snapshot_version
+          FROM bot_coordinator_state WHERE bot_id = ${botId}
+        `;
+        assert.deepStrictEqual(
+          states.map((row) => ({
+            machine: row.active_machine_id,
+            epoch: Number(row.active_epoch),
+            status: row.status,
+            pending: row.pending_switch_id,
+            homeVersion: Number(row.home_snapshot_version),
+          })),
+          [
+            {
+              machine: "machine-B",
+              epoch: 3,
+              status: "active",
+              pending: null,
+              homeVersion: bundle.manifest.version,
+            },
+          ],
+        );
+
+        const homeFiles = yield* sql<{
+          readonly path: string;
+          readonly content: string;
+          readonly revision: number;
+        }>`
+          SELECT path, content, revision FROM bot_home_files
+          WHERE bot_id = ${botId} ORDER BY path ASC
+        `;
+        assert.deepStrictEqual(
+          homeFiles.map((row) => [row.path, row.content]),
+          [
+            ["MEMORY.md", "# Memory\n"],
+            ["SOUL.md", "# Soul\n"],
+            ["memory/notes.md", "nested note\n"],
+          ],
+        );
+        for (const row of homeFiles) {
+          const expected = bundle.manifest.files.find((file) => file.path === row.path);
+          assert.isAtLeast(Number(row.revision), Number(expected?.revision ?? 0));
+        }
+
+        const chats = yield* sql<{
+          readonly chat_id: string;
+          readonly kind: string;
+          readonly status: string;
+        }>`
+          SELECT chat_id, kind, status FROM chats WHERE bot_id = ${botId}
+        `;
+        assert.deepStrictEqual(
+          chats.map((row) => [row.chat_id, row.kind, row.status]),
+          [["chat-home-1", "home", "open"]],
+        );
+
+        const waits = yield* sql<{
+          readonly wait_id: string;
+          readonly status: string;
+          readonly chat_id: string | null;
+        }>`
+          SELECT wait_id, status, chat_id FROM waits WHERE bot_id = ${botId} ORDER BY wait_id ASC
+        `;
+        assert.deepStrictEqual(
+          waits.map((row) => [row.wait_id, row.status]),
+          [
+            ["wait-1", "active"],
+            // An existing terminal wait is never resurrected by a replayed activation.
+            ["wait-2", "resolved"],
+          ],
+        );
+
+        const bindings = yield* sql<{
+          readonly session_id: string;
+          readonly role_kind: string;
+          readonly status: string;
+          readonly revoked_at: string | null;
+        }>`
+          SELECT session_id, role_kind, status, revoked_at FROM bot_session_bindings
+          WHERE bot_id = ${botId} ORDER BY session_id ASC
+        `;
+        assert.equal(
+          bindings.find((row) => row.session_id === "session-old-conversation")?.status,
+          "revoked",
+        );
+        assert.isString(
+          bindings.find((row) => row.session_id === "session-old-conversation")?.revoked_at,
+        );
+        assert.equal(
+          bindings.find((row) => row.session_id === "session-old-work")?.status,
+          "active",
+        );
+
+        const automations = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM automations WHERE bot_id = ${botId}
+        `;
+        const automationRuns = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM bot_automation_runs WHERE bot_id = ${botId}
+        `;
+        assert.equal(Number(automations[0]?.count), 1, "activation never duplicates a schedule");
+        assert.equal(Number(automationRuns[0]?.count), 1, "activation never copies schedule runs");
+
+        // A replay at the same epoch is idempotent: same chat, same waits, same file revisions.
+        yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-activate",
+          expectedNewEpoch: 3,
+          transfer: {
+            snapshotDigest: bundle.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: bundle.manifest.files.length,
+          },
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          homeChatId: "chat-home-1",
+          openWaits: [{ wait_id: "wait-1", kind: "event", reason: "Need the owner" }],
+        });
+        const replayedChats = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM chats WHERE bot_id = ${botId}
+        `;
+        const replayedWaits = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM waits WHERE bot_id = ${botId}
+        `;
+        const replayedFiles = yield* sql<{ readonly path: string; readonly revision: number }>`
+          SELECT path, revision FROM bot_home_files WHERE bot_id = ${botId} ORDER BY path ASC
+        `;
+        assert.equal(Number(replayedChats[0]?.count), 1);
+        assert.equal(Number(replayedWaits[0]?.count), 2);
+        assert.deepStrictEqual(
+          replayedFiles.map((row) => [row.path, Number(row.revision)]),
+          homeFiles.map((row) => [row.path, Number(row.revision)]),
+        );
+
+        // A newer local epoch, or another live machine at the same epoch, is never overwritten.
+        const staleEpoch = yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-activate",
+          expectedNewEpoch: 2,
+          transfer: {
+            snapshotDigest: bundle.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: bundle.manifest.files.length,
+          },
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+        }).pipe(Effect.flip);
+        assert.equal(staleEpoch._tag, "BotSwitchPeerError");
+        if (staleEpoch._tag === "BotSwitchPeerError") {
+          assert.equal(staleEpoch.code, "epoch_stale");
+        }
+        const busyEpoch = yield* activate({
+          machineId: "machine-C",
+          botId,
+          switchId: "switch-activate",
+          expectedNewEpoch: 3,
+          transfer: {
+            snapshotDigest: bundle.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: bundle.manifest.files.length,
+          },
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+        }).pipe(Effect.flip);
+        assert.equal(busyEpoch._tag, "BotSwitchPeerError");
+        if (busyEpoch._tag === "BotSwitchPeerError") {
+          assert.equal(busyEpoch.code, "epoch_stale");
+        }
+        const finalState = yield* sql<{ readonly active_machine_id: string }>`
+          SELECT active_machine_id FROM bot_coordinator_state WHERE bot_id = ${botId}
+        `;
+        assert.equal(finalState[0]?.active_machine_id, "machine-B");
+      }),
+    ),
+);
+
+it.effect(
+  "execute-turn refuses an unconfigured handler, a wrong machine, and any non-active coordinator",
+  () =>
+    withTestEnv(() =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const now = "2026-01-01T00:00:00.000Z";
+        const request = (overrides: Record<string, unknown> = {}) => ({
+          method: "POST",
+          path: Home.BOT_SWITCH_EXECUTE_TURN_PATH,
+          headers: {},
+          body: JSON.stringify({
+            targetMachineId: "machine-A",
+            botId: "bot-gate",
+            expectedEpoch: 2,
+            commandId: "command-1",
+            text: "Say hello",
+            ...overrides,
+          }),
+        });
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+
+        const unconfigured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-A",
+          snapshotTarget: { stateDir: "/tmp/unused" },
+          probeLocalCapabilities: probe,
+        });
+        const refused = yield* unconfigured(request());
+        assert.equal(refused.status, 501);
+        assert.equal(
+          (refused.body as { readonly error: string }).error,
+          "execute_handler_not_configured",
+        );
+
+        const turns: Array<Home.BotSwitchPeerExecuteLocalTurnInput> = [];
+        const configured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-A",
+          snapshotTarget: { stateDir: "/tmp/unused" },
+          probeLocalCapabilities: probe,
+          executeLocalTurn: (input) =>
+            Effect.sync(() => {
+              turns.push(input);
+            }).pipe(
+              Effect.as({
+                chatId: "chat-home-1",
+                threadId: "thread-1",
+                runId: "run-1",
+                replyText: "Hello",
+                events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
+                memoryFiles: [{ path: "MEMORY.md", content: "# Memory\n", revision: 2 }],
+              }),
+            ),
+        });
+        const wrongMachine = yield* configured(request({ targetMachineId: "machine-B" }));
+        assert.equal(wrongMachine.status, 409);
+        assert.equal((wrongMachine.body as { readonly error: string }).error, "wrong_machine");
+        const unsafeBot = yield* configured(request({ botId: "../escape" }));
+        assert.equal(unsafeBot.status, 400);
+        assert.equal((unsafeBot.body as { readonly error: string }).error, "invalid_bot_id");
+        const emptyText = yield* configured(request({ text: "   " }));
+        assert.equal(emptyText.status, 400);
+        assert.equal((emptyText.body as { readonly error: string }).error, "invalid_text");
+        const invalidEpoch = yield* configured(request({ expectedEpoch: 0 }));
+        assert.equal(invalidEpoch.status, 400);
+        assert.equal((invalidEpoch.body as { readonly error: string }).error, "invalid_epoch");
+        const accepted = yield* configured(request());
+        assert.equal(accepted.status, 200);
+        assert.deepStrictEqual(accepted.body, {
+          ok: true,
+          machineId: "machine-A",
+          botId: "bot-gate",
+          botEpoch: 2,
+          chatId: "chat-home-1",
+          threadId: "thread-1",
+          runId: "run-1",
+          replyText: "Hello",
+          events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
+          memoryFiles: [{ path: "MEMORY.md", content: "# Memory\n", revision: 2 }],
+        });
+        assert.lengthOf(turns, 1);
+
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+          ) VALUES ('bot-gate', 'machine-A', 2, 'active', NULL, ${now})
+        `;
+        const gated = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-A",
+          snapshotTarget: { stateDir: "/tmp/unused" },
+          probeLocalCapabilities: probe,
+          executeLocalTurn: BotSwitchPeerHttp.makeExecuteLocalTurnGate({
+            database,
+            localMachineId: "machine-A",
+            execute: (input) =>
+              Effect.succeed({
+                chatId: input.chatId ?? "chat-home-1",
+                threadId: "thread-gated",
+                runId: "run-gated",
+                replyText: "gated reply",
+                events: [{ originEventId: "event-gated", role: "assistant" }],
+              }),
+          }),
+        });
+        const staleEpoch = yield* gated(request({ expectedEpoch: 1 }));
+        assert.equal(staleEpoch.status, 409);
+        assert.equal(
+          (staleEpoch.body as { readonly error: string }).error,
+          "coordinator_not_active",
+        );
+        const active = yield* gated(request());
+        assert.equal(active.status, 200);
+        const activeBody = active.body as { readonly threadId: string; readonly botEpoch: number };
+        assert.equal(activeBody.threadId, "thread-gated");
+        assert.equal(activeBody.botEpoch, 2);
+
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET active_machine_id = 'revoked-superseded', status = 'recovering', active_epoch = 2
+          WHERE bot_id = 'bot-gate'
+        `;
+        const revoked = yield* gated(request());
+        assert.equal(revoked.status, 409);
+        assert.equal((revoked.body as { readonly error: string }).error, "coordinator_not_active");
+
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET active_machine_id = 'machine-C', status = 'active', active_epoch = 4
+          WHERE bot_id = 'bot-gate'
+        `;
+        const otherMachine = yield* gated(request({ expectedEpoch: 4 }));
+        assert.equal(otherMachine.status, 409);
+        assert.equal(
+          (otherMachine.body as { readonly error: string }).error,
+          "coordinator_not_active",
+        );
+
+        yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = 'bot-gate'`;
+        const unknownBot = yield* gated(request());
+        assert.equal(unknownBot.status, 409);
+        assert.equal(
+          (unknownBot.body as { readonly error: string }).error,
+          "coordinator_not_active",
+        );
+      }),
+    ),
+);
+
+it.effect("mirror-events validates ids and bounds, then ingests through the mirror", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const now = "2026-01-01T00:00:00.000Z";
+      const probe = () =>
+        Effect.succeed({
+          modelAvailable: true,
+          repoMapped: true,
+          availableTools: [],
+          authValid: true,
+        });
+      const request = (overrides: Record<string, unknown> = {}) => ({
+        method: "POST",
+        path: Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
+        headers: {},
+        body: JSON.stringify({
+          botId: "bot-mirror",
+          chatId: "chat-home-1",
+          sourceMachineId: "machine-EX",
+          events: [
+            {
+              originEventId: "event-1",
+              originSeq: 1,
+              role: "user",
+              text: "hi",
+              occurredAt: now,
+            },
+          ],
+          ...overrides,
+        }),
+      });
+
+      const unconfigured = Home.createBotSwitchPeerHttpHandler({
+        machineId: "machine-A",
+        snapshotTarget: { stateDir: "/tmp/unused" },
+        probeLocalCapabilities: probe,
+      });
+      const missing = yield* unconfigured(request());
+      assert.equal(missing.status, 501);
+      assert.equal(
+        (missing.body as { readonly error: string }).error,
+        "mirror_handler_not_configured",
+      );
+
+      const batches: Array<Home.BotSwitchPeerMirrorEventsInput> = [];
+      const configured = Home.createBotSwitchPeerHttpHandler({
+        machineId: "machine-A",
+        snapshotTarget: { stateDir: "/tmp/unused" },
+        probeLocalCapabilities: probe,
+        ingestMirrorEvents: (input) =>
+          Effect.sync(() => {
+            batches.push(input);
+          }).pipe(Effect.as({ accepted: 1, deduplicated: 0, cursor: 1 })),
+      });
+      const unsafeBot = yield* configured(request({ botId: "../escape" }));
+      assert.equal(unsafeBot.status, 400);
+      assert.equal((unsafeBot.body as { readonly error: string }).error, "invalid_bot_id");
+      const unsafeChat = yield* configured(request({ chatId: "" }));
+      assert.equal(unsafeChat.status, 400);
+      assert.equal((unsafeChat.body as { readonly error: string }).error, "invalid_chat_id");
+      const unsafeSource = yield* configured(request({ sourceMachineId: "../escape" }));
+      assert.equal(unsafeSource.status, 400);
+      assert.equal(
+        (unsafeSource.body as { readonly error: string }).error,
+        "invalid_source_machine_id",
+      );
+      const crowded = yield* configured(
+        request({
+          events: Array.from({ length: Home.BOT_SWITCH_MAX_MIRROR_EVENTS + 1 }, (_, index) => ({
+            originEventId: `event-${index}`,
+            originSeq: index,
+            role: "user",
+            text: "x",
+            occurredAt: now,
+          })),
+        }),
+      );
+      assert.equal(crowded.status, 400);
+      assert.equal((crowded.body as { readonly error: string }).error, "too_many_events");
+      const unsafeHomeFile = yield* configured(
+        request({ homeFiles: [{ path: "../escape.md", content: "x" }] }),
+      );
+      assert.equal(unsafeHomeFile.status, 400);
+      assert.equal((unsafeHomeFile.body as { readonly error: string }).error, "invalid_path");
+      const ok = yield* configured(
+        request({ homeFiles: [{ path: "MEMORY.md", content: "# Memory\n" }] }),
+      );
+      assert.equal(ok.status, 200);
+      assert.deepStrictEqual(ok.body, { ok: true, accepted: 1, deduplicated: 0, cursor: 1 });
+      assert.lengthOf(batches, 1);
+      assert.equal(batches[0]?.botId, "bot-mirror");
+      assert.equal(batches[0]?.chatId, "chat-home-1");
+      assert.equal(batches[0]?.sourceMachineId, "machine-EX");
+      assert.deepStrictEqual(batches[0]?.homeFiles, [{ path: "MEMORY.md", content: "# Memory\n" }]);
+
+      interface MirrorScope {
+        readonly chatId: string;
+        readonly generation: number;
+        readonly environmentId: string;
+        readonly threadId: string;
+        readonly events: number;
+      }
+      const scopes: Array<MirrorScope> = [];
+      const mirror: Parameters<typeof BotSwitchPeerHttp.makeIngestMirrorEvents>[0]["mirror"] = {
+        attachmentDir: "/tmp/attachments",
+        ingestRemoteEvents: (input) =>
+          Effect.sync(() => {
+            scopes.push({
+              chatId: input.chatId,
+              generation: input.generation,
+              environmentId: input.environmentId,
+              threadId: input.threadId,
+              events: input.events.length,
+            });
+          }).pipe(
+            Effect.as({
+              chatId: input.chatId,
+              generation: input.generation,
+              environmentId: input.environmentId,
+              threadId: input.threadId,
+              inserted: 2,
+              duplicates: 1,
+              upgraded: 0,
+              storedAttachments: 0,
+              cursor: Option.some({
+                chatId: input.chatId,
+                generation: input.generation,
+                environmentId: input.environmentId,
+                threadId: input.threadId,
+                lastOriginSeq: 7,
+                lastOriginEventId: "event-7",
+                updatedAt: now,
+              }),
+            }),
+          ),
+        readChatHistory: () => Effect.succeed([]),
+        readAttachmentBlob: () => Effect.succeed(new Uint8Array()),
+        getCursor: () => Effect.succeedNone,
+      };
+      const real = Home.createBotSwitchPeerHttpHandler({
+        machineId: "machine-A",
+        snapshotTarget: { stateDir: "/tmp/unused" },
+        probeLocalCapabilities: probe,
+        ingestMirrorEvents: BotSwitchPeerHttp.makeIngestMirrorEvents({ mirror }),
+      });
+      const ingested = yield* real(
+        request({
+          events: [
+            {
+              originEventId: "event-1",
+              originSeq: 1,
+              role: "user",
+              text: "hi",
+              occurredAt: now,
+              generation: 5,
+              environmentId: "machine-EX",
+              threadId: "thread-EX",
+            },
+          ],
+        }),
+      );
+      assert.equal(ingested.status, 200);
+      assert.deepStrictEqual(ingested.body, { ok: true, accepted: 2, deduplicated: 1, cursor: 7 });
+      assert.deepStrictEqual(scopes, [
+        {
+          chatId: "chat-home-1",
+          generation: 5,
+          environmentId: "machine-EX",
+          threadId: "thread-EX",
+          events: 1,
+        },
+      ]);
+      const scopeMissing = yield* real(request());
+      assert.equal(scopeMissing.status, 400);
+      assert.equal((scopeMissing.body as { readonly error: string }).error, "peer_error");
+    }),
+  ),
 );

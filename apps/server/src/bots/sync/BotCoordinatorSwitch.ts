@@ -272,6 +272,11 @@ export class BotSwitchPeerError extends Schema.TaggedError<BotSwitchPeerError>()
     machineId: Schema.String,
     operation: Schema.String,
     reason: Schema.String,
+    /**
+     * A machine-readable cause the receiving handler can turn into a specific HTTP status:
+     * `epoch_stale`, `coordinator_not_active`, `wrong_machine`, or `*_handler_not_configured`.
+     */
+    code: Schema.optionalKey(Schema.String),
   },
 ) {
   override get message(): string {
@@ -295,6 +300,64 @@ export interface BotSwitchPeerTransferSnapshotInput {
   readonly manifest: BotHomeSnapshotManifest;
   /** `sha256 -> "utf8:…" | "base64:…"`, as `BotHomeSnapshot.exportSnapshotBundle` returns it. */
   readonly blobs: Readonly<Record<string, string>>;
+  readonly botProfile?: BotHomeSnapshotBotProfile;
+  readonly homeChatId?: string;
+  readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
+}
+
+export interface BotHomeSnapshotBotProfile {
+  readonly name: string;
+  readonly templateId?: string | null;
+  readonly mascot?: string | null;
+  readonly projectBindings?: ReadonlyArray<unknown>;
+  readonly status?: string;
+}
+
+export interface BotSwitchExecuteTurnInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly expectedEpoch: number;
+  readonly commandId: string;
+  readonly text: string;
+  readonly chatId?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface BotSwitchExecuteTurnResult {
+  readonly ok: true;
+  readonly machineId: string;
+  readonly botId: string;
+  readonly botEpoch: number;
+  readonly chatId: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly replyText: string;
+  readonly events: ReadonlyArray<Record<string, unknown>>;
+  readonly memoryFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly content: string;
+    readonly revision: number;
+  }>;
+}
+
+export interface BotSwitchMirrorEventFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+export interface BotSwitchMirrorEventsInput {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly sourceMachineId: string;
+  readonly events: ReadonlyArray<Record<string, unknown>>;
+  readonly homeFiles?: ReadonlyArray<BotSwitchMirrorEventFile>;
+}
+
+export interface BotSwitchMirrorEventsResult {
+  readonly ok: true;
+  readonly accepted: number;
+  readonly deduplicated: number;
+  readonly cursor: number | null;
 }
 
 export interface BotSwitchPeerVerifiedSnapshot {
@@ -350,6 +413,9 @@ const joinPeerUrl = (baseUrl: string, path: string): string =>
   `${baseUrl.replace(/\/+$/, "")}${path}`;
 
 const encodePeerJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeProjectBindingsJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+);
 
 const ProbeChecksPayloadSchema = Schema.Struct({
   connected: Schema.Boolean,
@@ -380,9 +446,153 @@ const decodeVerifiedSnapshot = Schema.decodeUnknownOption(
 );
 const decodeRevokeAck = Schema.decodeUnknownOption(Schema.fromJsonString(RevokeAckPayloadSchema));
 
+const ExecuteTurnPayloadSchema = Schema.Struct({
+  ok: Schema.Literal(true),
+  machineId: Schema.String,
+  botId: Schema.String,
+  botEpoch: Schema.Int,
+  chatId: Schema.String,
+  threadId: Schema.String,
+  runId: Schema.String,
+  replyText: Schema.String,
+  events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+  memoryFiles: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        path: Schema.String,
+        content: Schema.String,
+        revision: Schema.Int,
+      }),
+    ),
+  ),
+});
+
+const MirrorEventsAckPayloadSchema = Schema.Struct({
+  ok: Schema.Literal(true),
+  accepted: Schema.Int,
+  deduplicated: Schema.Int,
+  cursor: Schema.NullOr(Schema.Int),
+});
+
+const decodeExecuteTurnResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ExecuteTurnPayloadSchema),
+);
+const decodeMirrorEventsAck = Schema.decodeUnknownOption(
+  Schema.fromJsonString(MirrorEventsAckPayloadSchema),
+);
+
 const BotSwitchProbePath = "/bot-switch/probe";
 const BotSwitchTransferPath = "/bot-switch/transfer-snapshot";
 const BotSwitchRevokePath = "/bot-switch/revoke";
+const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
+const BotSwitchMirrorEventsPath = "/bot-switch/mirror-events";
+
+/** One POST with a bearer token, a timeout and a typed body; every failure is a peer error. */
+const postPeerJson = Effect.fnUntraced(function* <A>(input: {
+  readonly url: string;
+  readonly token?: string;
+  readonly machineId: string;
+  readonly operation: string;
+  readonly payload: unknown;
+  readonly decode: (text: string) => Option.Option<A>;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs?: number;
+}) {
+  const response = yield* Effect.tryPromise({
+    try: (signal) =>
+      input.fetchImpl(input.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(input.token === undefined ? {} : { authorization: `Bearer ${input.token}` }),
+        },
+        body: encodePeerJson(input.payload),
+        signal:
+          input.timeoutMs === undefined
+            ? signal
+            : AbortSignal.any([signal, AbortSignal.timeout(input.timeoutMs)]),
+      }),
+    catch: (cause) =>
+      new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: input.operation,
+        reason: `Request failed: ${truncatePeerText(peerErrorMessageOf(cause))}`,
+      }),
+  });
+  const text = yield* Effect.tryPromise({
+    try: () => response.text(),
+    catch: (cause) =>
+      new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: input.operation,
+        reason: `Response could not be read: ${truncatePeerText(peerErrorMessageOf(cause))}`,
+      }),
+  });
+  if (!response.ok) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}`,
+    });
+  }
+  const decoded = input.decode(text);
+  if (Option.isNone(decoded)) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: "Target answered with a malformed body.",
+    });
+  }
+  return decoded.value;
+});
+
+/**
+ * Asks the machine that owns the bot to run one turn. The caller keeps the reply and its events;
+ * the receiver refuses with `409` when it is no longer the active coordinator at that epoch.
+ */
+export const executeRemoteBotTurn = (
+  target: { readonly url: string; readonly token?: string },
+  input: BotSwitchExecuteTurnInput,
+): Effect.Effect<BotSwitchExecuteTurnResult, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchExecuteTurnPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.targetMachineId,
+    operation: "executeRemoteBotTurn",
+    payload: {
+      targetMachineId: input.targetMachineId,
+      botId: input.botId,
+      expectedEpoch: input.expectedEpoch,
+      commandId: input.commandId,
+      text: input.text,
+      ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    },
+    decode: decodeExecuteTurnResult,
+    fetchImpl: fetch,
+    timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
+  });
+
+/** Mirrors the executor's chat events (and optional Home files) back onto the bot's Home. */
+export const pushRemoteMirrorEvents = (
+  target: { readonly url: string; readonly token?: string },
+  input: BotSwitchMirrorEventsInput,
+): Effect.Effect<BotSwitchMirrorEventsResult, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchMirrorEventsPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.sourceMachineId,
+    operation: "pushRemoteMirrorEvents",
+    payload: {
+      botId: input.botId,
+      chatId: input.chatId,
+      sourceMachineId: input.sourceMachineId,
+      events: input.events,
+      ...(input.homeFiles === undefined ? {} : { homeFiles: input.homeFiles }),
+    },
+    decode: decodeMirrorEventsAck,
+    fetchImpl: fetch,
+  });
 
 /**
  * The sender half of the cross-machine protocol over Node `fetch`, so H can switch a bot between
@@ -397,10 +607,6 @@ export const createHttpBotSwitchPeerTransport = (
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.floor(options.timeoutMs)
       : undefined;
-  const headers = (): Record<string, string> => ({
-    "content-type": "application/json",
-    ...(options.authToken === undefined ? {} : { authorization: `Bearer ${options.authToken}` }),
-  });
   const post = Effect.fnUntraced(function* <A>(input: {
     readonly machineId: string;
     readonly operation: string;
@@ -416,50 +622,16 @@ export const createHttpBotSwitchPeerTransport = (
         reason: "No address is configured for this machine.",
       });
     }
-    const url = joinPeerUrl(baseUrl, input.path);
-    const response = yield* Effect.tryPromise({
-      try: (signal) =>
-        fetchImpl(url, {
-          method: "POST",
-          headers: headers(),
-          body: encodePeerJson(input.payload),
-          signal:
-            timeoutMs === undefined
-              ? signal
-              : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-        }),
-      catch: (cause) =>
-        new BotSwitchPeerError({
-          machineId: input.machineId,
-          operation: input.operation,
-          reason: `Request failed: ${truncatePeerText(peerErrorMessageOf(cause))}`,
-        }),
+    return yield* postPeerJson({
+      url: joinPeerUrl(baseUrl, input.path),
+      ...(options.authToken === undefined ? {} : { token: options.authToken }),
+      machineId: input.machineId,
+      operation: input.operation,
+      payload: input.payload,
+      decode: input.decode,
+      fetchImpl,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
     });
-    const text = yield* Effect.tryPromise({
-      try: () => response.text(),
-      catch: (cause) =>
-        new BotSwitchPeerError({
-          machineId: input.machineId,
-          operation: input.operation,
-          reason: `Response could not be read: ${truncatePeerText(peerErrorMessageOf(cause))}`,
-        }),
-    });
-    if (!response.ok) {
-      return yield* new BotSwitchPeerError({
-        machineId: input.machineId,
-        operation: input.operation,
-        reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}`,
-      });
-    }
-    const decoded = input.decode(text);
-    if (Option.isNone(decoded)) {
-      return yield* new BotSwitchPeerError({
-        machineId: input.machineId,
-        operation: input.operation,
-        reason: "Target answered with a malformed body.",
-      });
-    }
-    return decoded.value;
   });
 
   return {
@@ -493,6 +665,9 @@ export const createHttpBotSwitchPeerTransport = (
           expectedNewEpoch: input.expectedNewEpoch,
           manifest: input.manifest,
           blobs: input.blobs,
+          ...(input.botProfile === undefined ? {} : { botProfile: input.botProfile }),
+          ...(input.homeChatId === undefined ? {} : { homeChatId: input.homeChatId }),
+          ...(input.openWaits === undefined ? {} : { openWaits: input.openWaits }),
         },
         decode: decodeVerifiedSnapshot,
       }),
@@ -724,6 +899,15 @@ export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, Sq
       yield* sql`
         ALTER TABLE bot_switch_log
         ADD COLUMN preflight_verified_at TEXT
+      `;
+    }
+    const stateColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+    `;
+    if (!stateColumns.some((column) => column.name === "home_snapshot_version")) {
+      yield* sql`
+        ALTER TABLE bot_coordinator_state
+        ADD COLUMN home_snapshot_version INTEGER
       `;
     }
     yield* sql`
@@ -2367,6 +2551,78 @@ const runProbePeerTarget = Effect.fn("BotCoordinatorSwitch.runProbePeerTarget")(
     );
 });
 
+/** H's transferable bot state: profile, open Home chat and outstanding waits. Never schedules. */
+const BOT_SWITCH_TRANSFER_WAITS_LIMIT = 200;
+
+const switchTableExists = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ${table} LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
+const readRecordString = (
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): string | null => {
+  const value = record[key];
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+};
+
+/**
+ * Reads only what travels with a bot: its `bots` row, its open Home chat and its open waits. The
+ * `automations` and `bot_automation_runs` tables are never read or sent, because H keeps the only
+ * schedule authority and a copied schedule could fire twice.
+ */
+const readBotSwitchTransferHomeContext = Effect.fn(
+  "BotCoordinatorSwitch.readBotSwitchTransferHomeContext",
+)(function* (sql: SqlClient.SqlClient, botId: string) {
+  let botProfile: BotHomeSnapshotBotProfile | undefined;
+  if (yield* switchTableExists(sql, "bots")) {
+    const rows = yield* sql.unsafe<Record<string, unknown>>(
+      "SELECT * FROM bots WHERE bot_id = ? LIMIT 1",
+      [botId],
+    );
+    const row = rows[0];
+    if (row !== undefined) {
+      const templateId = readRecordString(row, "template_id");
+      const mascot = readRecordString(row, "mascot");
+      const status = readRecordString(row, "status");
+      let projectBindings: ReadonlyArray<unknown> | undefined;
+      const bindingsJson = readRecordString(row, "project_bindings_json");
+      if (bindingsJson !== null) {
+        const decoded = decodeProjectBindingsJson(bindingsJson);
+        if (Option.isSome(decoded)) projectBindings = decoded.value;
+      }
+      botProfile = {
+        name: readRecordString(row, "name") ?? botId,
+        ...(templateId === null ? {} : { templateId }),
+        ...(mascot === null ? {} : { mascot }),
+        ...(projectBindings === undefined ? {} : { projectBindings }),
+        ...(status === null ? {} : { status }),
+      };
+    }
+  }
+  let homeChatId: string | undefined;
+  if (yield* switchTableExists(sql, "chats")) {
+    const rows = yield* sql.unsafe<{ readonly chat_id: string }>(
+      "SELECT chat_id FROM chats WHERE bot_id = ? AND kind = 'home' AND status = 'open' " +
+        "ORDER BY updated_at DESC, chat_id ASC LIMIT 1",
+      [botId],
+    );
+    const chatId = rows[0]?.chat_id;
+    if (typeof chatId === "string" && chatId.trim().length > 0) homeChatId = chatId;
+  }
+  let openWaits: ReadonlyArray<Record<string, unknown>> | undefined;
+  if (yield* switchTableExists(sql, "waits")) {
+    const rows = yield* sql.unsafe<Record<string, unknown>>(
+      "SELECT * FROM waits WHERE bot_id = ? AND status IN ('active', 'open') " +
+        `ORDER BY created_at ASC, wait_id ASC LIMIT ${BOT_SWITCH_TRANSFER_WAITS_LIMIT}`,
+      [botId],
+    );
+    if (rows.length > 0) openWaits = rows;
+  }
+  return { botProfile, homeChatId, openWaits };
+});
+
 const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
   sql: SqlClient.SqlClient,
   preflightTtlMs: number,
@@ -2544,6 +2800,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     const restoreSource = runCancelSwitch(sql, input.botId, input.switchId).pipe(Effect.ignore);
     const preCommit = Effect.gen(function* () {
       const bundle: BotHomeSnapshotBundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
+      const homeContext = yield* readBotSwitchTransferHomeContext(sql, input.botId);
       const transfer = yield* transport.transferSnapshotAndMaterialize({
         targetMachineId: input.targetMachineId,
         botId: input.botId,
@@ -2551,6 +2808,9 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
         expectedNewEpoch: initiated.expectedEpoch + 1,
         manifest: bundle.manifest,
         blobs: bundle.blobs,
+        ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
+        ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
+        ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
       });
       if (
         !SNAPSHOT_DIGEST_PATTERN.test(transfer.snapshotDigest) ||

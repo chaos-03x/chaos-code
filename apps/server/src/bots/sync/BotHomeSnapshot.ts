@@ -181,6 +181,19 @@ export interface BotSwitchPeerProbeCapabilities {
   readonly authValid: boolean;
 }
 
+/**
+ * Enough of H's own `bots` row for the receiving machine to open the same bot: the profile the
+ * owner sees, the Home chat id they last used, and the waits that were still outstanding. Schedules
+ * are deliberately absent, because H stays the only machine that may fire them.
+ */
+export interface BotSwitchTransferBotProfile {
+  readonly name: string;
+  readonly templateId?: string | null;
+  readonly mascot?: string | null;
+  readonly projectBindings?: ReadonlyArray<unknown>;
+  readonly status?: string;
+}
+
 export interface BotSwitchPeerSnapshotTransferInput {
   readonly targetMachineId: string;
   readonly botId: string;
@@ -188,6 +201,9 @@ export interface BotSwitchPeerSnapshotTransferInput {
   readonly expectedNewEpoch: number;
   readonly manifest: BotHomeSnapshotManifest;
   readonly blobs: Readonly<Record<string, string>>;
+  readonly botProfile?: BotSwitchTransferBotProfile;
+  readonly homeChatId?: string;
+  readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
 }
 
 export interface BotSwitchPeerSnapshotTransfer {
@@ -223,7 +239,90 @@ export interface BotSwitchPeerHttpHandlerOptions {
     readonly botId: string;
     readonly supersededByEpoch: number;
   }) => Effect.Effect<void, BotSwitchPeerError>;
+  /**
+   * Makes the transferred bot runnable here: its `bots` row, coordinator state, Home files, Home
+   * chat and waits. Called only after the bundle verified, and a failure rolls H's `moveBot` back.
+   */
+  readonly activateLocalCoordinator?: (
+    input: BotSwitchPeerActivateLocalCoordinatorInput,
+  ) => Effect.Effect<BotSwitchPeerActivateLocalCoordinatorResult, BotSwitchPeerError>;
+  /** Executes one turn on this machine; absent (or unconfigured) answers `501`. */
+  readonly executeLocalTurn?: (
+    input: BotSwitchPeerExecuteLocalTurnInput,
+  ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
+  /** Accepts mirrored chat history (and optional Home files) from the machine that ran the turn. */
+  readonly ingestMirrorEvents?: (
+    input: BotSwitchPeerMirrorEventsInput,
+  ) => Effect.Effect<BotSwitchPeerMirrorEventsResult, BotSwitchPeerError>;
   readonly authToken?: string;
+}
+
+export interface BotSwitchPeerActivateLocalCoordinatorInput {
+  readonly machineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly expectedNewEpoch: number;
+  readonly transfer: BotSwitchPeerSnapshotTransfer;
+  readonly manifest: BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+  readonly botProfile?: BotSwitchTransferBotProfile;
+  readonly homeChatId?: string;
+  readonly openWaits?: ReadonlyArray<Record<string, unknown>>;
+}
+
+export interface BotSwitchPeerActivateLocalCoordinatorResult {
+  readonly activated: boolean;
+  readonly homeChatId?: string;
+  readonly homeThreadId?: string;
+}
+
+export interface BotSwitchPeerExecuteLocalTurnInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly expectedEpoch: number;
+  readonly commandId: string;
+  readonly text: string;
+  readonly chatId?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface BotSwitchPeerExecuteLocalTurnOutput {
+  readonly chatId: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly replyText: string;
+  readonly events: ReadonlyArray<Record<string, unknown>>;
+  readonly memoryFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly content: string;
+    readonly revision: number;
+  }>;
+}
+
+export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLocalTurnOutput {
+  readonly ok: true;
+  readonly machineId: string;
+  readonly botId: string;
+  readonly botEpoch: number;
+}
+
+export interface BotSwitchPeerMirrorHomeFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+export interface BotSwitchPeerMirrorEventsInput {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly sourceMachineId: string;
+  readonly events: ReadonlyArray<Record<string, unknown>>;
+  readonly homeFiles?: ReadonlyArray<BotSwitchPeerMirrorHomeFile>;
+}
+
+export interface BotSwitchPeerMirrorEventsResult {
+  readonly accepted: number;
+  readonly deduplicated: number;
+  readonly cursor: number | null;
 }
 
 export interface BotSwitchPeerHttpRequest {
@@ -246,6 +345,15 @@ export type BotSwitchPeerHttpHandler = (
 export const BOT_SWITCH_PROBE_PATH = "/bot-switch/probe";
 export const BOT_SWITCH_TRANSFER_PATH = "/bot-switch/transfer-snapshot";
 export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
+export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
+export const BOT_SWITCH_MIRROR_EVENTS_PATH = "/bot-switch/mirror-events";
+
+/** Bounds on the non-file state a transfer may carry, so a peer cannot flood a receiver. */
+export const BOT_SWITCH_MAX_TRANSFER_WAITS = 200;
+export const BOT_SWITCH_MAX_MIRROR_EVENTS = 500;
+export const BOT_SWITCH_MAX_MIRROR_HOME_FILES = 200;
+export const BOT_SWITCH_MAX_EXECUTE_TURN_TEXT_CHARS = 200_000;
+export const BOT_SWITCH_MAX_COMMAND_ID_CHARS = 200;
 
 export const SNAPSHOT_BLOB_UTF8_PREFIX = "utf8:";
 export const SNAPSHOT_BLOB_BASE64_PREFIX = "base64:";
@@ -361,6 +469,91 @@ export const validateSnapshotBotId = (
             "bot id must be a single path segment of 1-128 letters, digits, dots, underscores or hyphens, starting with a letter or digit",
         }),
       );
+
+/** Chat, wait and command ids travel inside SQL and JSON, so they stay one printable token. */
+const BOT_SWITCH_PEER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
+
+export const isBotSwitchPeerIdSafe = (value: string): boolean =>
+  BOT_SWITCH_PEER_ID_PATTERN.test(value);
+
+export interface BotSwitchTransferWait {
+  readonly waitId: string;
+  readonly chatId: string | null;
+  readonly itemId: string | null;
+  readonly kind: string;
+  readonly reason: string;
+  readonly status: string;
+  readonly dueAt: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly createdAt: string | null;
+  readonly updatedAt: string | null;
+}
+
+const readRecordField = (
+  record: Readonly<Record<string, unknown>>,
+  ...names: ReadonlyArray<string>
+): unknown => {
+  for (const name of names) {
+    if (Object.hasOwn(record, name)) return record[name];
+  }
+  return undefined;
+};
+
+const readOptionalRecordString = (
+  record: Readonly<Record<string, unknown>>,
+  ...names: ReadonlyArray<string>
+): string | null => {
+  const value = readRecordField(record, ...names);
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+};
+
+/**
+ * Accepts a wait row either as H's SQLite columns or as camelCase fields, and returns `null` for
+ * anything that is not an identifiable open wait. Nothing from the row reaches SQL unchecked.
+ */
+export const decodeBotSwitchTransferWait = (
+  record: Readonly<Record<string, unknown>>,
+): BotSwitchTransferWait | null => {
+  const waitId = readOptionalRecordString(record, "waitId", "wait_id");
+  if (waitId === null || !isBotSwitchPeerIdSafe(waitId)) return null;
+  const reason = readOptionalRecordString(record, "reason") ?? "event";
+  const chatId = readOptionalRecordString(record, "chatId", "chat_id");
+  const itemId = readOptionalRecordString(record, "itemId", "item_id");
+  if (chatId !== null && !isBotSwitchPeerIdSafe(chatId)) return null;
+  if (itemId !== null && !isBotSwitchPeerIdSafe(itemId)) return null;
+  const status = readOptionalRecordString(record, "status") ?? "active";
+  if (!["active", "open", "resolved", "cancelled", "expired"].includes(status)) return null;
+  const metadataValue = readRecordField(record, "metadata", "metadata_json");
+  let metadata: Readonly<Record<string, unknown>> = {};
+  if (typeof metadataValue === "string") {
+    try {
+      const parsed: unknown = JSON.parse(metadataValue);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        metadata = parsed as Readonly<Record<string, unknown>>;
+      }
+    } catch {
+      metadata = {};
+    }
+  } else if (
+    typeof metadataValue === "object" &&
+    metadataValue !== null &&
+    !Array.isArray(metadataValue)
+  ) {
+    metadata = metadataValue as Readonly<Record<string, unknown>>;
+  }
+  return {
+    waitId,
+    chatId,
+    itemId,
+    kind: readOptionalRecordString(record, "kind") ?? "event",
+    reason,
+    status,
+    dueAt: readOptionalRecordString(record, "dueAt", "due_at"),
+    metadata,
+    createdAt: readOptionalRecordString(record, "createdAt", "created_at"),
+    updatedAt: readOptionalRecordString(record, "updatedAt", "updated_at"),
+  };
+};
 
 export const initBotHomeSnapshotSchema: Effect.Effect<
   void,
@@ -1507,6 +1700,14 @@ const ProbeRequestPayloadSchema = Schema.Struct({
   requiredRepoPaths: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 
+const TransferBotProfilePayloadSchema = Schema.Struct({
+  name: Schema.String,
+  templateId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  mascot: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  projectBindings: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  status: Schema.optionalKey(Schema.String),
+});
+
 const TransferRequestPayloadSchema = Schema.Struct({
   targetMachineId: Schema.String,
   botId: Schema.String,
@@ -1514,12 +1715,38 @@ const TransferRequestPayloadSchema = Schema.Struct({
   expectedNewEpoch: Schema.Int,
   manifest: SnapshotManifestPayloadSchema,
   blobs: Schema.Record(Schema.String, Schema.String),
+  botProfile: Schema.optionalKey(TransferBotProfilePayloadSchema),
+  homeChatId: Schema.optionalKey(Schema.String),
+  openWaits: Schema.optionalKey(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
 });
 
 const RevokeRequestPayloadSchema = Schema.Struct({
   machineId: Schema.String,
   botId: Schema.String,
   supersededByEpoch: Schema.Int,
+});
+
+const ExecuteTurnRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  expectedEpoch: Schema.Int,
+  commandId: Schema.String,
+  text: Schema.String,
+  chatId: Schema.optionalKey(Schema.String),
+  timeoutMs: Schema.optionalKey(Schema.Number),
+});
+
+const MirrorHomeFilePayloadSchema = Schema.Struct({
+  path: Schema.String,
+  content: Schema.String,
+});
+
+const MirrorEventsRequestPayloadSchema = Schema.Struct({
+  botId: Schema.String,
+  chatId: Schema.String,
+  sourceMachineId: Schema.String,
+  events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+  homeFiles: Schema.optionalKey(Schema.Array(MirrorHomeFilePayloadSchema)),
 });
 
 const decodeProbeRequestPayload = Schema.decodeUnknownOption(
@@ -1530,6 +1757,12 @@ const decodeTransferRequestPayload = Schema.decodeUnknownOption(
 );
 const decodeRevokeRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(RevokeRequestPayloadSchema),
+);
+const decodeExecuteTurnRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ExecuteTurnRequestPayloadSchema),
+);
+const decodeMirrorEventsRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(MirrorEventsRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -1571,6 +1804,31 @@ const peerHttpFailure = (
         message: error.message,
       });
     case "BotSwitchPeerError":
+      // A stale epoch, a coordinator that is no longer active here, or a turn for another machine
+      // is a conflict H must see as one: it rolls `moveBot` back instead of treating it as a bad body.
+      if (error.code === "epoch_stale") {
+        return peerHttpResponse(409, {
+          error: "epoch_stale",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "coordinator_not_active") {
+        return peerHttpResponse(409, {
+          error: "coordinator_not_active",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "wrong_machine") {
+        return peerHttpResponse(409, { error: "wrong_machine", reason: error.reason });
+      }
+      if (error.code === "execute_handler_not_configured") {
+        return peerHttpResponse(501, { error: "execute_handler_not_configured" });
+      }
+      if (error.code === "mirror_handler_not_configured") {
+        return peerHttpResponse(501, { error: "mirror_handler_not_configured" });
+      }
       return peerHttpResponse(400, {
         error: "peer_error",
         reason: error.reason,
@@ -1673,46 +1931,192 @@ export const createBotSwitchPeerHttpHandler = (
     if (pathname === BOT_SWITCH_TRANSFER_PATH) {
       const input = decodeTransferRequestPayload(request.body);
       if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
-      if (input.value.targetMachineId !== options.machineId) {
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
         return peerHttpResponse(409, { error: "wrong_machine" });
       }
       if (
-        !Number.isInteger(input.value.expectedNewEpoch) ||
-        input.value.expectedNewEpoch < 1 ||
-        input.value.switchId.trim().length === 0
+        !Number.isInteger(payload.expectedNewEpoch) ||
+        payload.expectedNewEpoch < 1 ||
+        payload.switchId.trim().length === 0
       ) {
         return peerHttpResponse(400, { error: "invalid_request" });
       }
-      const unsafeBotId = rejectUnsafeBotId(input.value.botId);
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
       if (unsafeBotId !== null) return unsafeBotId;
-      const tooLarge = checkSnapshotBundleLimits(
-        input.value.botId,
-        input.value.manifest,
-        input.value.blobs,
-      );
+      if (payload.homeChatId !== undefined && !isBotSwitchPeerIdSafe(payload.homeChatId)) {
+        return peerHttpResponse(400, { error: "invalid_home_chat_id" });
+      }
+      if (
+        payload.botProfile !== undefined &&
+        (payload.botProfile.name.trim().length === 0 || payload.botProfile.name.length > 200)
+      ) {
+        return peerHttpResponse(400, { error: "invalid_bot_profile" });
+      }
+      const rawWaits = payload.openWaits ?? [];
+      if (rawWaits.length > BOT_SWITCH_MAX_TRANSFER_WAITS) {
+        return peerHttpResponse(400, {
+          error: "too_many_waits",
+          limit: BOT_SWITCH_MAX_TRANSFER_WAITS,
+        });
+      }
+      for (const record of rawWaits) {
+        if (decodeBotSwitchTransferWait(record) === null) {
+          return peerHttpResponse(400, { error: "invalid_wait_record" });
+        }
+      }
+      const tooLarge = checkSnapshotBundleLimits(payload.botId, payload.manifest, payload.blobs);
       if (tooLarge !== null) return peerHttpFailure(tooLarge);
+      const activate = (transfer: BotSwitchPeerSnapshotTransfer) =>
+        options.activateLocalCoordinator === undefined
+          ? Effect.succeed<BotSwitchPeerSnapshotTransfer>(transfer)
+          : options
+              .activateLocalCoordinator({
+                machineId: payload.targetMachineId,
+                botId: payload.botId,
+                switchId: payload.switchId,
+                expectedNewEpoch: payload.expectedNewEpoch,
+                transfer,
+                manifest: payload.manifest,
+                blobs: payload.blobs,
+                ...(payload.botProfile === undefined ? {} : { botProfile: payload.botProfile }),
+                ...(payload.homeChatId === undefined ? {} : { homeChatId: payload.homeChatId }),
+                ...(rawWaits.length === 0 ? {} : { openWaits: rawWaits }),
+              })
+              .pipe(Effect.map((activation) => ({ ...transfer, ...activation })));
       if ("receiveAndMaterialize" in options.snapshotTarget) {
         const result = yield* options.snapshotTarget.receiveAndMaterialize({
-          targetMachineId: input.value.targetMachineId,
-          botId: input.value.botId,
-          switchId: input.value.switchId,
-          expectedNewEpoch: input.value.expectedNewEpoch,
-          manifest: input.value.manifest,
-          blobs: input.value.blobs,
+          targetMachineId: payload.targetMachineId,
+          botId: payload.botId,
+          switchId: payload.switchId,
+          expectedNewEpoch: payload.expectedNewEpoch,
+          manifest: payload.manifest,
+          blobs: payload.blobs,
+          ...(payload.botProfile === undefined ? {} : { botProfile: payload.botProfile }),
+          ...(payload.homeChatId === undefined ? {} : { homeChatId: payload.homeChatId }),
+          ...(rawWaits.length === 0 ? {} : { openWaits: rawWaits }),
         });
-        return peerHttpResponse(200, result);
+        return peerHttpResponse(200, yield* activate(result));
       }
       const received = yield* receiveSnapshotBundle({
         stateDir: options.snapshotTarget.stateDir,
-        botId: input.value.botId,
-        manifest: input.value.manifest,
-        blobs: input.value.blobs,
+        botId: payload.botId,
+        manifest: payload.manifest,
+        blobs: payload.blobs,
+      });
+      return peerHttpResponse(
+        200,
+        yield* activate({
+          snapshotDigest: received.snapshotDigest,
+          materializedDir: received.materializedDir,
+          verifiedFiles: received.verifiedFiles,
+        } satisfies BotSwitchPeerSnapshotTransfer),
+      );
+    }
+
+    if (pathname === BOT_SWITCH_EXECUTE_TURN_PATH) {
+      const input = decodeExecuteTurnRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!Number.isInteger(payload.expectedEpoch) || payload.expectedEpoch < 1) {
+        return peerHttpResponse(400, { error: "invalid_epoch" });
+      }
+      if (
+        payload.commandId.trim().length === 0 ||
+        payload.commandId.length > BOT_SWITCH_MAX_COMMAND_ID_CHARS
+      ) {
+        return peerHttpResponse(400, { error: "invalid_command_id" });
+      }
+      if (
+        payload.text.trim().length === 0 ||
+        payload.text.length > BOT_SWITCH_MAX_EXECUTE_TURN_TEXT_CHARS
+      ) {
+        return peerHttpResponse(400, { error: "invalid_text" });
+      }
+      if (payload.chatId !== undefined && !isBotSwitchPeerIdSafe(payload.chatId)) {
+        return peerHttpResponse(400, { error: "invalid_chat_id" });
+      }
+      if (
+        payload.timeoutMs !== undefined &&
+        (!Number.isFinite(payload.timeoutMs) || payload.timeoutMs <= 0)
+      ) {
+        return peerHttpResponse(400, { error: "invalid_timeout" });
+      }
+      if (options.executeLocalTurn === undefined) {
+        return peerHttpResponse(501, { error: "execute_handler_not_configured" });
+      }
+      const output = yield* options.executeLocalTurn({
+        targetMachineId: payload.targetMachineId,
+        botId: payload.botId,
+        expectedEpoch: payload.expectedEpoch,
+        commandId: payload.commandId,
+        text: payload.text,
+        ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
+        ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
       });
       return peerHttpResponse(200, {
-        snapshotDigest: received.snapshotDigest,
-        materializedDir: received.materializedDir,
-        verifiedFiles: received.verifiedFiles,
-      } satisfies BotSwitchPeerSnapshotTransfer);
+        ok: true,
+        machineId: options.machineId,
+        botId: payload.botId,
+        botEpoch: payload.expectedEpoch,
+        chatId: output.chatId,
+        threadId: output.threadId,
+        runId: output.runId,
+        replyText: output.replyText,
+        events: output.events,
+        ...(output.memoryFiles === undefined ? {} : { memoryFiles: output.memoryFiles }),
+      } satisfies BotSwitchPeerExecuteTurnResult);
+    }
+
+    if (pathname === BOT_SWITCH_MIRROR_EVENTS_PATH) {
+      const input = decodeMirrorEventsRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.chatId)) {
+        return peerHttpResponse(400, { error: "invalid_chat_id" });
+      }
+      if (!isBotSwitchPeerIdSafe(payload.sourceMachineId)) {
+        return peerHttpResponse(400, { error: "invalid_source_machine_id" });
+      }
+      if (payload.events.length > BOT_SWITCH_MAX_MIRROR_EVENTS) {
+        return peerHttpResponse(400, {
+          error: "too_many_events",
+          limit: BOT_SWITCH_MAX_MIRROR_EVENTS,
+        });
+      }
+      const homeFiles = payload.homeFiles ?? [];
+      if (homeFiles.length > BOT_SWITCH_MAX_MIRROR_HOME_FILES) {
+        return peerHttpResponse(400, {
+          error: "too_many_home_files",
+          limit: BOT_SWITCH_MAX_MIRROR_HOME_FILES,
+        });
+      }
+      for (const file of homeFiles) {
+        yield* validateBotHomePath(file.path);
+      }
+      if (options.ingestMirrorEvents === undefined) {
+        return peerHttpResponse(501, { error: "mirror_handler_not_configured" });
+      }
+      const result = yield* options.ingestMirrorEvents({
+        botId: payload.botId,
+        chatId: payload.chatId,
+        sourceMachineId: payload.sourceMachineId,
+        events: payload.events,
+        ...(homeFiles.length === 0 ? {} : { homeFiles }),
+      });
+      return peerHttpResponse(200, {
+        ok: true,
+        accepted: result.accepted,
+        deduplicated: result.deduplicated,
+        cursor: result.cursor,
+      });
     }
 
     if (pathname === BOT_SWITCH_REVOKE_PATH) {
