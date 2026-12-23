@@ -1,6 +1,10 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+
+import type * as BotDatabase from "../persistence/BotDatabase.ts";
 
 import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 
@@ -44,6 +48,63 @@ export type BotTurnRunResult =
       readonly timedOut: boolean;
     }
   | { readonly status: "rejected"; readonly code: string; readonly reason: string };
+
+/**
+ * Applies the per-turn session mode on the machine that runs the turn, before its thread is used
+ * (#7). The mode is written to both the session binding and the chat metadata, so a proactive chat
+ * keeps it and a moved bot re-applies it from the intent instead of a stale local row.
+ */
+const decodeJsonRecord = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeJsonValue = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+export const applyBotTurnSessionMode = (
+  database: BotDatabase.BotDatabase["Service"],
+  input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly chatId: string | null | undefined;
+    readonly mode: "look_around" | "reply_only" | null;
+  },
+): Effect.Effect<
+  void,
+  BotDatabase.BotDatabaseError | BotDatabase.BotDatabaseDisabledError | SqlError.SqlError
+> =>
+  database.transaction(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      // No mode means "clear": the column is NOT NULL, so an empty string is the absence marker.
+      const mode = input.mode ?? "";
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET session_mode = ${mode}, updated_at = ${nowIso}
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND status = 'active'
+      `;
+      const chatId = input.chatId?.trim();
+      if (chatId === undefined || chatId.length === 0) return;
+      const rows = yield* sql<{ readonly metadata_json: string }>`
+        SELECT metadata_json FROM chats WHERE chat_id = ${chatId} LIMIT 1
+      `;
+      const decoded = decodeJsonRecord(rows[0]?.metadata_json ?? "{}");
+      const parsed = decoded._tag === "Some" ? decoded.value : undefined;
+      const metadata: Record<string, unknown> =
+        typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      const next: Record<string, unknown> = { ...metadata };
+      if (input.mode === null) delete next.sessionMode;
+      else next.sessionMode = input.mode;
+      yield* sql`
+        UPDATE chats
+        SET metadata_json = ${encodeJsonValue(next)}, updated_at = ${nowIso}
+        WHERE chat_id = ${chatId}
+      `;
+    }),
+  );
 
 export interface BotTurnSendResult {
   readonly runId: string | null;

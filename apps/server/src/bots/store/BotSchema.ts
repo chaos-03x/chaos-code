@@ -1814,6 +1814,10 @@ export const BOT_SCHEMA_MIGRATIONS_V9: BotPersistence.BotMigration = {
       "TEXT NOT NULL DEFAULT 'coordinator' CHECK (authority IN ('coordinator', 'home'))",
     );
     yield* addColumnIfMissing(sql, "bot_outbox_actions", "next_attempt_at", "TEXT");
+    // Tidy-up's read position: `through` is the last successfully processed instant, `first_from`
+    // the start of the first run that did not finish. A failed run never moves either (M10).
+    yield* addColumnIfMissing(sql, "bot_look_around_state", "tidy_through_ms", "INTEGER");
+    yield* addColumnIfMissing(sql, "bot_look_around_state", "tidy_first_from_ms", "INTEGER");
     yield* sql`
       CREATE INDEX IF NOT EXISTS bot_outbox_actions_authority_due
       ON bot_outbox_actions (authority, status, next_attempt_at)

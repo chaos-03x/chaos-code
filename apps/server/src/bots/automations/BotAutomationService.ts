@@ -734,6 +734,25 @@ export interface BotLookAroundDispatchInput {
 export interface BotTidyUpModelTurnInput {
   readonly botId: string;
   readonly prompt: string;
+  /** The model run's own limit; the executor interrupts first, then settles (spec §18.8). */
+  readonly timeoutMs?: number | undefined;
+}
+
+/**
+ * The chats a tidy-up reads (spec M10 / F6): the owner's lines and the bot's replies to them, from
+ * the owner's own chats only, newest first. Internal proactive chats and group rooms are excluded
+ * by the reader, so a look-around or another room's conversation never becomes personal memory.
+ */
+export interface BotTidyUpChatsInput {
+  readonly botId: string;
+  /**
+   * Only chats whose history moved after this instant. The caller advances it to the instant it
+   * actually processed, so a failed run never skips unread content.
+   */
+  readonly fromMillis: number;
+  /** Upper bound captured before the chats are read, so a run never misses what arrives during it. */
+  readonly throughMillis: number;
+  readonly nowMillis: number;
 }
 
 export interface BotAutomationServiceOptions {
@@ -761,6 +780,15 @@ export interface BotAutomationServiceOptions {
   /** Runs one tool-free Tidy-up model turn and returns its raw JSON ops reply. */
   readonly runTidyUpModelTurn?:
     | ((input: BotTidyUpModelTurnInput) => Effect.Effect<string, BotAutomationDispatchError>)
+    | undefined;
+  /**
+   * Reads the owner chats a tidy-up should consider, out of H's authoritative history. Absent means
+   * no recent chat input is available on this machine; the tidy-up still runs on MEMORY.md alone.
+   */
+  readonly readTidyUpChats?:
+    | ((
+        input: BotTidyUpChatsInput,
+      ) => Effect.Effect<ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>, never>)
     | undefined;
   /** The open threads of every project the bot is not in, for a look to read. */
   readonly observeOpenThreads?:
@@ -3143,6 +3171,79 @@ export const layerWithOptions = (
         return inserted.run;
       });
 
+      // An empty window is pinned once, before the first read: a failed run must resume from that
+      // start, and only a successful apply may advance the ceiling (spec M10 / §18.3).
+
+      const readTidyUpWindow = Effect.fnUntraced(function* (
+        botId: string,
+        nowMillis: number,
+      ): Effect.fn.Return<
+        | { readonly kind: "ok"; readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> }
+        | { readonly kind: "unreadable"; readonly reason: string }
+        | {
+            readonly kind: "no_reader";
+            readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>;
+          }
+      > {
+        const state = yield* withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly tidy_through_ms: number | null;
+                readonly tidy_first_from_ms: number | null;
+              }>`
+              SELECT tidy_through_ms, tidy_first_from_ms FROM bot_look_around_state
+              WHERE bot_id = ${botId} AND kind = 'tidy-up'
+            `,
+          ),
+        ).pipe(Effect.orElseSucceed(() => []));
+        const through = Number(state[0]?.tidy_through_ms ?? 0);
+        const firstFrom = Number(
+          state[0]?.tidy_first_from_ms ?? nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS,
+        );
+        const readFrom = Math.max(
+          0,
+          Number.isFinite(through) && through > 0
+            ? through
+            : Number.isFinite(firstFrom)
+              ? firstFrom
+              : nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS,
+        );
+        if (readFrom <= 0) {
+          // First run: pin the window start so a failed run resumes from here, never later.
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                INSERT INTO bot_look_around_state (bot_id, kind, updated_at, tidy_first_from_ms)
+                VALUES (${botId}, 'tidy-up', ${isoFromMillis(nowMillis)}, ${nowMillis})
+                ON CONFLICT(bot_id, kind) DO UPDATE SET
+                  tidy_first_from_ms = COALESCE(
+                    bot_look_around_state.tidy_first_from_ms,
+                    excluded.tidy_first_from_ms
+                  ),
+                  updated_at = excluded.updated_at
+              `,
+            ),
+          ).pipe(Effect.ignore);
+        }
+        if (options.readTidyUpChats === undefined) {
+          return { kind: "no_reader" as const, chats: [] };
+        }
+        const chats = yield* options
+          .readTidyUpChats({ botId, fromMillis: readFrom, throughMillis: nowMillis, nowMillis })
+          .pipe(
+            Effect.catchCause(() =>
+              Effect.succeed(null as ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> | null),
+            ),
+          );
+        if (chats === null) {
+          return { kind: "unreadable" as const, reason: "the chat history read failed" };
+        }
+        return { kind: "ok" as const, chats };
+      });
+
       const applyTidyUpOpsToHome = Effect.fnUntraced(function* (
         bot: BotRepository.BotRecord,
         path: string,
@@ -3168,16 +3269,27 @@ export const layerWithOptions = (
         } else if (input.opsReplyJson !== undefined) {
           ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(input.opsReplyJson);
         } else if (options.runTidyUpModelTurn !== undefined) {
+          // F6: recent owner chats are the input a tidy-up reasons over, not an empty list.
+          const window = yield* readTidyUpWindow(botId, nowMillis);
+          if (window.kind === "unreadable") {
+            return yield* new BotAutomationDispatchError({
+              reason: `The tidy-up could not read its recent chats: ${window.reason}`,
+            });
+          }
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
             files: Object.entries(beforeMemoryFiles.contents).map(([name, text]) => ({
               name,
               text,
             })),
-            chats: [],
+            chats: window.chats,
           });
           // A failed model turn is a failed tidy-up, never an unchanged memory.
-          const reply = yield* options.runTidyUpModelTurn({ botId, prompt });
+          const reply = yield* options.runTidyUpModelTurn({
+            botId,
+            prompt,
+            timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
+          });
           ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(reply);
           if (ops === null) {
             return yield* new BotAutomationDispatchError({
@@ -3313,6 +3425,26 @@ export const layerWithOptions = (
         const diff = changed ? memoryDiff(freshMemory.content, nextMemory) : "";
         const appliedCount = applied?.appliedCount ?? 0;
         const unchanged = writes.length === 0;
+        // A model-driven tidy-up that reached this point read its chats and applied (or accepted)
+        // its ops, so the window advances to the instant captured before the read. A no-op run
+        // counts as success too: nothing worth changing is not a failure.
+        if (input.ops === undefined && options.runTidyUpModelTurn !== undefined) {
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                INSERT INTO bot_look_around_state (bot_id, kind, updated_at, tidy_through_ms)
+                VALUES (${botId}, 'tidy-up', ${nowIso}, ${nowMillis})
+                ON CONFLICT(bot_id, kind) DO UPDATE SET
+                  tidy_through_ms = MAX(
+                    COALESCE(bot_look_around_state.tidy_through_ms, 0),
+                    excluded.tidy_through_ms
+                  ),
+                  updated_at = excluded.updated_at
+              `,
+            ),
+          ).pipe(Effect.ignore);
+        }
         const run = yield* recordTidyUpRun({
           botId,
           epoch: bot.activeEpoch,

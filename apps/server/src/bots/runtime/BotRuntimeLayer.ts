@@ -45,6 +45,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
@@ -1224,6 +1225,39 @@ const setThreadSessionMode = (
       `;
     }),
   );
+
+/**
+ * The owner's own turns and the bot's replies to them, in order. A reply with no owner turn before
+ * it belongs to another context and is left out; a turn is identified by its `commandId`.
+ */
+const ownerChatLines = (
+  segments: ReadonlyArray<BotChatHistoryMirror.ChatHistorySegment>,
+): ReadonlyArray<BotMemoryTidyUpOps.TidyUpChatLine> => {
+  const lines: Array<BotMemoryTidyUpOps.TidyUpChatLine> = [];
+  const ownerTurnCommands = new Set<string>();
+  let currentCommand: string | null = null;
+  for (const segment of segments) {
+    const text = segment.text.replace(/\s+/g, " ").trim();
+    if (segment.commandId !== null && segment.commandId.length > 0) {
+      currentCommand = segment.commandId;
+    }
+    if (segment.role === "user") {
+      if (currentCommand !== null) ownerTurnCommands.add(currentCommand);
+      if (text.length > 0) lines.push({ by: "owner", text });
+      continue;
+    }
+    if (segment.role !== "assistant") continue;
+    if (currentCommand === null || !ownerTurnCommands.has(currentCommand)) continue;
+    if (text.length > 0) lines.push({ by: "bot", text });
+  }
+  return lines;
+};
+
+/**
+ * Tidy-up's own run limit, aligned with Orca's: memory tidy-up reads several files and a long run
+ * is normal, so the old 45s hard-coded timeout cut real work short (spec §18.8).
+ */
+const TIDY_UP_RUN_LIMIT_MS = 10 * 60_000;
 
 const makeBotRunOutcomeDeliverers = (
   services: BotRunOutcomeDelivererServices,
@@ -2453,7 +2487,15 @@ export interface BotCoordinatorTurnInput {
   /** The logical chat the turn answers in. Required: no chat is ever assumed in its place. */
   readonly chatId: string;
   readonly timeoutMs?: number | undefined;
+  /**
+   * The turn's session mode (`look_around` / `reply_only`). It is applied on whichever machine runs
+   * the turn, so a moved bot keeps its tool restrictions (#7).
+   */
+  readonly sessionMode?: BotTurnSessionMode | null | undefined;
 }
+
+/** The two per-turn session modes the tool policy understands. */
+export type BotTurnSessionMode = "look_around" | "reply_only";
 
 export interface BotCoordinatorTurnResult {
   readonly botId: string;
@@ -3081,6 +3123,8 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         text: input.text,
         target: botTurnTargetFromChat(targetChat, targetGeneration),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        // The per-turn session mode travels with the intent so B applies it locally (#7).
+        ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
@@ -4848,6 +4892,72 @@ export const layerServerIntegrations: Layer.Layer<
         ),
       );
 
+    /**
+     * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
+     * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
+     * group rooms are excluded, since they are not personal memory (spec M10).
+     */
+    const readTidyUpChats: NonNullable<
+      BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
+    > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
+      const chats = yield* repository
+        .listChats(input.botId)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+      const eligible = chats.filter((chat) => {
+        if (chat.kind === "group" || chat.status !== "open") return false;
+        // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
+        const metadata = chat.metadata ?? {};
+        if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
+        return true;
+      });
+      const perChat = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly chat_id: string;
+                readonly max_occurred_at: string | null;
+              }>`
+              SELECT chat_id, MAX(occurred_at) AS max_occurred_at
+              FROM bot_chat_history_segments
+              GROUP BY chat_id
+            `,
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => []));
+      const latestByChat = new Map(
+        perChat.map((row) => [row.chat_id, Date.parse(row.max_occurred_at ?? "")]),
+      );
+      const mirror = Option.getOrUndefined(
+        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+      );
+      if (mirror === undefined) return [];
+      const selected = eligible
+        .filter((chat) => {
+          const latest = latestByChat.get(chat.chatId);
+          return (
+            latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis
+          );
+        })
+        .sort((left, right) => {
+          const leftAt = latestByChat.get(left.chatId) ?? 0;
+          const rightAt = latestByChat.get(right.chatId) ?? 0;
+          return rightAt - leftAt;
+        })
+        .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
+      const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
+      for (const chat of selected) {
+        const segments = yield* mirror
+          .readChatHistory({ chatId: chat.chatId })
+          .pipe(Effect.orElseSucceed(() => []));
+        const lines = ownerChatLines(segments);
+        if (lines.length === 0) continue;
+        result.push({ title: chat.title ?? null, lines });
+      }
+      return result;
+    });
+
     const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
 
     const OBSERVED_OPEN_THREAD_LIMIT = 8;
@@ -4997,6 +5107,8 @@ export const layerServerIntegrations: Layer.Layer<
             text,
             commandId,
             chatId: home.chatId,
+            // A look keeps its read-only mode on whichever machine runs it.
+            sessionMode: "look_around",
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           return {
             environmentId: forwarded.executedOnMachineId,
@@ -5148,12 +5260,14 @@ export const layerServerIntegrations: Layer.Layer<
           const upkeepChat = yield* botConversation
             .ensureProactiveChat(bot.botId, "tidy_up")
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          // `reply_only` travels with the intent, so the relocated bot keeps its tool-free mode.
           const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
             botId: bot.botId,
             text: input.prompt,
             commandId: `bot-tidy-up:${NodeCrypto.randomUUID()}`,
             chatId: upkeepChat.chatId,
-            timeoutMs: 45_000,
+            sessionMode: "reply_only",
+            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           return forwarded.replyText;
         }
@@ -5212,7 +5326,7 @@ export const layerServerIntegrations: Layer.Layer<
             projectId: shell.projectId,
             threadId: ThreadId.make(threadId),
             runId: nativeRunId,
-            timeoutMs: 45_000,
+            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
           })
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         if (waited.timedOut) {
@@ -5278,6 +5392,7 @@ export const layerServerIntegrations: Layer.Layer<
         observeOpenThreads,
         dispatchLookAround,
         runTidyUpModelTurn,
+        readTidyUpChats,
       }),
       Layer.succeed(ThreadObserverService.ThreadObserverService, threadObserver),
     ).pipe(

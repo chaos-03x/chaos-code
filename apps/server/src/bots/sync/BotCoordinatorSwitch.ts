@@ -349,6 +349,8 @@ export interface BotSwitchExecuteTurnInput {
   readonly text: string;
   readonly target: BotSwitchExecuteTurnTarget;
   readonly timeoutMs?: number;
+  /** The turn's session mode, applied on the executing machine before its thread is used (#7). */
+  readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
 }
 
 export interface BotSwitchExecuteTurnResult {
@@ -361,6 +363,7 @@ export interface BotSwitchExecuteTurnResult {
   readonly generation?: number;
   readonly runId: string;
   readonly replyText: string;
+  readonly settlement?: string | undefined;
   readonly events: ReadonlyArray<Record<string, unknown>>;
 }
 
@@ -637,6 +640,7 @@ const ExecuteTurnPayloadSchema = Schema.Struct({
   generation: Schema.optionalKey(Schema.Int),
   runId: Schema.String,
   replyText: Schema.String,
+  settlement: Schema.optionalKey(Schema.String),
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
 });
 
@@ -847,6 +851,7 @@ export const executeRemoteBotTurn = (
       text: input.text,
       target: input.target,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+      ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
       ...(target.request === undefined ? {} : { request: target.request }),
     },
     decode: decodeExecuteTurnResult,

@@ -2877,6 +2877,26 @@ export const makeExecuteLocalTurn =
         return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
       }
       const userMessageId = `bot-switch-user-message:${input.commandId}`;
+      // The intent's session mode lands on this machine before the turn is sent, so a moved bot
+      // keeps its per-turn tool restrictions (#7).
+      if (input.sessionMode !== undefined && input.sessionMode !== null) {
+        yield* BotTurnRunner.applyBotTurnSessionMode(
+          yield* Effect.serviceOption(BotPersistence.BotDatabase).pipe(
+            Effect.flatMap((option) =>
+              Option.isSome(option) && option.value.enabled
+                ? Effect.succeed(option.value)
+                : Effect.fail(failure("bot persistence is unavailable", "storage_unavailable")),
+            ),
+          ),
+          {
+            botId: input.botId,
+            environmentId: options.localMachineId,
+            threadId: String(threadId),
+            chatId: ready.chat.chatId,
+            mode: input.sessionMode,
+          },
+        ).pipe(Effect.mapError((cause) => failure(errorText(cause), "session_mode_failed")));
+      }
       // The same runner H's local path uses: it owns the timeout-interrupt rule and decides what
       // the run actually produced, so a failed or partial remote run is never reported as success.
       const turn = yield* BotTurnRunner.runBotTurn({

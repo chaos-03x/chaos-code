@@ -457,7 +457,12 @@ export interface TidyUpChat {
   readonly lines: readonly TidyUpChatLine[];
 }
 
-const TIDY_UP_CHATS = { max: 20, chars: 4_000, total: 40_000 } as const;
+/** Source: stablyai/orca @ fd496e64a (MIT) `bot-memory-tidy-up.ts:46`. */
+export const TIDY_UP_CHATS = { max: 20, chars: 4_000, total: 40_000 } as const;
+/** Source: stablyai/orca @ fd496e64a (MIT) `bot-memory-tidy-up.ts:50`: first look-back is 24h. */
+export const TIDY_UP_FIRST_LOOKBACK_MS = 24 * 60 * 60 * 1_000;
+/** Source: stablyai/orca @ fd496e64a (MIT) `bot-memory-tidy-up.ts:35`: a run's own limit. */
+export const TIDY_UP_RUN_LIMIT_MS = 10 * 60_000;
 const TIDY_UP_FILES = { topic: 3_000, topics: 12_000, archive: 6_000 } as const;
 
 const memoryFilesText = (

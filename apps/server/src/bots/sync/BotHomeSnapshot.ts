@@ -447,7 +447,22 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
   readonly switchId?: string;
   /** The verified request's issuer; must match the bot's recorded home authority. */
   readonly issuer?: string;
+  /**
+   * The turn's session mode, applied on this machine before the turn is sent. It travels with the
+   * intent so a moved bot keeps its tool restrictions instead of inheriting a stale local binding
+   * row (#7).
+   */
+  readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
 }
+
+/** What the executing machine's runner decided a finished run produced. */
+export type BotSwitchPeerTurnSettlement =
+  | "success"
+  | "quiet"
+  | "failed"
+  | "interrupted"
+  | "unknown"
+  | "pending";
 
 export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly chatId: string;
@@ -475,6 +490,7 @@ export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLoca
   readonly machineId: string;
   readonly botId: string;
   readonly botEpoch: number;
+  readonly settlement?: BotSwitchPeerTurnSettlement | undefined;
 }
 
 /**
@@ -1997,6 +2013,7 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   chatId: Schema.optionalKey(Schema.String),
   target: Schema.optionalKey(Schema.NullOr(ExecuteTurnTargetPayloadSchema)),
   timeoutMs: Schema.optionalKey(Schema.Number),
+  sessionMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
   grant: Schema.optionalKey(Schema.String),
 });
 
@@ -2570,6 +2587,10 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.executeLocalTurn === undefined) {
         return peerHttpResponse(501, { error: "execute_handler_not_configured" });
       }
+      const sessionMode =
+        payload.sessionMode === "look_around" || payload.sessionMode === "reply_only"
+          ? payload.sessionMode
+          : null;
       const output = yield* options.executeLocalTurn({
         targetMachineId: payload.targetMachineId,
         botId: payload.botId,
@@ -2579,6 +2600,7 @@ export const createBotSwitchPeerHttpHandler = (
         ...(payload.target === undefined || payload.target === null
           ? {}
           : { target: payload.target }),
+        sessionMode,
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
         ...(request.verifiedRequest === undefined
           ? {}
@@ -2597,6 +2619,7 @@ export const createBotSwitchPeerHttpHandler = (
         runId: output.runId,
         generation: output.generation,
         replyText: output.replyText,
+        ...(output.settlement === undefined ? {} : { settlement: output.settlement }),
         events: output.events,
       } satisfies BotSwitchPeerExecuteTurnResult);
     }
