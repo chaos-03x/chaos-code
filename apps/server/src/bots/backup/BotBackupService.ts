@@ -853,6 +853,15 @@ const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
            next_check_at = NULL,
            updated_at = ${at}
        WHERE result_state IN ('pending', 'unknown')`,
+    // A backup taken before V9 still has the old `status`; freezing it here keeps an offline
+    // restore possible, and the migration on open maps `cancelled` to `interrupted`.
+    freezeLegacyRunOutcomes: `UPDATE ${schema}bot_run_outcomes
+       SET status = 'cancelled',
+           error_code = 'frozen_after_restore',
+           error_message = 'Frozen after backup restore',
+           settled_at = COALESCE(settled_at, ${at}),
+           updated_at = ${at}
+       WHERE status = 'pending'`,
   };
 };
 
@@ -887,7 +896,18 @@ const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => 
       }
       if (hasTable("bot_automation_runs")) db.exec(statements.freezeAutomationRuns);
       if (hasTable("bot_connector_outbound_intents")) db.exec(statements.freezeConnectorIntents);
-      if (hasTable("bot_run_outcomes")) db.exec(statements.freezeRunOutcomes);
+      if (hasTable("bot_run_outcomes")) {
+        // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
+        const outcomeColumns = db
+          .prepare("SELECT name FROM pragma_table_info('bot_run_outcomes')")
+          .all()
+          .map((row) => String((row as { readonly name: unknown }).name));
+        db.exec(
+          outcomeColumns.includes("result_state")
+            ? statements.freezeRunOutcomes
+            : statements.freezeLegacyRunOutcomes,
+        );
+      }
       if (hasTable("bot_coordinator_state") && hasTable("bots")) {
         for (const statement of statements.reconfirmCoordinator) db.exec(statement);
       }
@@ -967,7 +987,14 @@ const freezeRestoredInFlightStateWithSql = Effect.fn(
     yield* sql.unsafe(statements.freezeConnectorIntents);
   }
   if (yield* mainTableExistsWithSql(sql, "bot_run_outcomes")) {
-    yield* sql.unsafe(statements.freezeRunOutcomes);
+    // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
+    const outcomeColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info('bot_run_outcomes', 'main')
+    `;
+    const hasResultState = outcomeColumns.some((column) => column.name === "result_state");
+    yield* sql.unsafe(
+      hasResultState ? statements.freezeRunOutcomes : statements.freezeLegacyRunOutcomes,
+    );
   }
   if (
     (yield* mainTableExistsWithSql(sql, "bot_coordinator_state")) &&
