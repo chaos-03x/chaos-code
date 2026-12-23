@@ -1222,6 +1222,67 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect(
+    "keeps a row pending, unsettled and undelivered while this machine does not coordinate its bot",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const row = yield* registerOutcome(service, {
+            commandId: "cmd-mismatch",
+            runId: "run-mismatch",
+          });
+          const delivered: Array<string> = [];
+          let reads = 0;
+          // The projection here is perfectly readable and even shows a finished run: the machine
+          // simply no longer coordinates this bot, so none of it is evidence.
+          const result = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            missingGraceMs: 0,
+            canReconcileBot: () => Effect.succeed(false),
+            readProjection: () => {
+              reads += 1;
+              return Effect.succeed(
+                projection({
+                  runs: [{ id: "run-mismatch", status: "completed" }],
+                  messages: [
+                    {
+                      id: "a-mismatch",
+                      role: "assistant",
+                      runId: "run-mismatch",
+                      text: "Answer that must not be used here",
+                    },
+                  ],
+                }),
+              );
+            },
+            deliverers: {
+              group: (outcome) =>
+                Effect.sync(() => {
+                  delivered.push(outcome.outcomeId);
+                  return { status: "delivered" as const };
+                }),
+            },
+          });
+          assert.equal(result.deferred, 1);
+          assert.equal(result.settled, 0);
+          assert.equal(result.delivered, 0);
+          // It never even read the projection: a mismatch short-circuits before evidence.
+          assert.equal(reads, 0);
+          assert.deepStrictEqual(delivered, []);
+          const after = yield* service.getOutcome(row.outcomeId);
+          assert.equal(after?.resultState, "pending");
+          assert.isNull(after?.settledAt);
+          assert.isNull(after?.deliveredAt);
+          assert.isNull(after?.finalText);
+          // The evidence records why it is waiting, and the row stays open for a later switch.
+          const last = after?.evidence.lastObservation as Record<string, unknown> | undefined;
+          assert.equal(last?.["kind"], "environment_mismatch");
+          assert.lengthOf(yield* service.listOpenOutcomes(), 1);
+        }),
+      ),
+  );
+
   it.effect("a backlog with an unreadable head still settles ready work behind it", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {

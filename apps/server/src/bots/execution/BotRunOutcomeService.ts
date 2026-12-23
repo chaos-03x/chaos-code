@@ -1472,9 +1472,12 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           Effect.catchCause(() => Effect.succeed(false)),
         );
         if (!allowed) {
-          // A bot this environment may not reconcile is not evidence about its run.
+          // Spec M3's second mismatch condition: this environment does not coordinate the bot, so
+          // what it can read says nothing about the run. Keep it pending; only a switch (M9) may
+          // turn it unknown, and it must never be settled or delivered from here.
           yield* scheduleNextCheck(row, recheckBackoffMs(attemptCountOf(row)), {
-            kind: "not_reconcilable",
+            kind: "environment_mismatch",
+            detail: `This machine does not coordinate bot ${row.botId}, so it cannot settle that run.`,
           });
           deferredCount += 1;
           continue;
