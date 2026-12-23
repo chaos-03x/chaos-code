@@ -451,7 +451,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 65);
+    assert.equal(tags.length, 75);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1916,6 +1916,12 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
             messages: options.nativeProjections?.[String(threadId)]?.messages ?? [],
           });
         },
+        waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: unknown }) =>
+          Effect.succeed({
+            threadId: input.threadId,
+            run: { id: input.runId ?? "run:bots-ws-test", status: "completed" },
+            timedOut: false,
+          }),
         dispatch: (command: {
           readonly type: string;
           readonly commandId: string;
@@ -6538,3 +6544,457 @@ it.effect(
     );
   },
 );
+
+const startTelegramMockServer = () =>
+  Effect.acquireRelease(
+    Effect.callback<{
+      readonly baseUrl: string;
+      readonly paths: Array<string>;
+      readonly close: () => Promise<void>;
+    }>((resume) => {
+      const paths: Array<string> = [];
+      const server = NodeHttp.createServer((request, response) => {
+        paths.push(request.url ?? "/");
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: true, result: [] }));
+      });
+      server.listen(0, "127.0.0.1", () => {
+        resume(
+          Effect.succeed({
+            baseUrl: `http://127.0.0.1:${(server.address() as { readonly port: number }).port}`,
+            paths,
+            close: () =>
+              new Promise<void>((done) => {
+                server.closeAllConnections();
+                server.close(() => done());
+              }),
+          }),
+        );
+      });
+    }),
+    (mock) =>
+      Effect.sync(() => {
+        void mock.close();
+      }),
+  );
+
+it.effect(
+  "R4: folders, placement, proactive settings, suggestions and tidy-up undo over the bot RPCs",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "R4 RPC Bot",
+          clientRequestId: "r4-rpc-bot",
+        });
+        decodeWire(WS_METHODS.botCreate, created);
+        const botId = created.bot.botId;
+
+        const emptyFolders = yield* client[WS_METHODS.botFoldersList]({});
+        decodeWire(WS_METHODS.botFoldersList, emptyFolders);
+        assert.deepStrictEqual(emptyFolders.folders, []);
+
+        const createdFolder = yield* client[WS_METHODS.botFoldersUpsert]({
+          name: "Work",
+          position: 2,
+          collapsed: true,
+        });
+        decodeWire(WS_METHODS.botFoldersUpsert, createdFolder);
+        const folderId = createdFolder.folder.folderId;
+        assert.equal(createdFolder.folder.position, 2);
+        assert.isTrue(createdFolder.folder.collapsed);
+
+        const renamedFolder = yield* client[WS_METHODS.botFoldersUpsert]({
+          folderId,
+          name: "Work in progress",
+          position: 1,
+          collapsed: false,
+        });
+        decodeWire(WS_METHODS.botFoldersUpsert, renamedFolder);
+        assert.equal(renamedFolder.folder.name, "Work in progress");
+        assert.equal(renamedFolder.folder.position, 1);
+        assert.isFalse(renamedFolder.folder.collapsed);
+
+        const placed = yield* client[WS_METHODS.botUpdate]({
+          botId,
+          folderId,
+          position: 3,
+          pinned: true,
+        });
+        decodeWire(WS_METHODS.botUpdate, placed);
+        assert.equal(placed.bot.folderId, folderId);
+        assert.equal(placed.bot.position, 3);
+        assert.isTrue(placed.bot.pinned);
+        const fetched = yield* client[WS_METHODS.botGet]({ botId });
+        decodeWire(WS_METHODS.botGet, fetched);
+        assert.equal(fetched.bot.folderId, folderId);
+        assert.equal(fetched.bot.position, 3);
+        assert.isTrue(fetched.bot.pinned);
+        const listedBots = yield* client[WS_METHODS.botList]({});
+        decodeWire(WS_METHODS.botList, listedBots);
+        const listedBot = listedBots.bots.find((bot) => bot.botId === botId);
+        assert.equal(listedBot?.folderId, folderId);
+        assert.equal(listedBot?.position, 3);
+        assert.isTrue(listedBot?.pinned);
+
+        const defaultProactive = yield* client[WS_METHODS.botProactiveGet]({ botId });
+        decodeWire(WS_METHODS.botProactiveGet, defaultProactive);
+        assert.isFalse(defaultProactive.lookAround.enabled);
+        assert.isFalse(defaultProactive.tidyUp.enabled);
+        const savedProactive = yield* client[WS_METHODS.botProactiveSave]({
+          botId,
+          lookAround: { enabled: true, schedule: "0 9 * * *", focus: "reviews waiting" },
+          tidyUp: { enabled: true, schedule: "0 3 * * *" },
+        });
+        decodeWire(WS_METHODS.botProactiveSave, savedProactive);
+        assert.isTrue(savedProactive.lookAround.enabled);
+        assert.equal(savedProactive.lookAround.schedule, "0 9 * * *");
+        assert.equal(savedProactive.lookAround.focus, "reviews waiting");
+        assert.isTrue(savedProactive.tidyUp.enabled);
+        assert.equal(savedProactive.tidyUp.schedule, "0 3 * * *");
+
+        const look = yield* client[WS_METHODS.botProactiveRunNow]({
+          botId,
+          kind: "look_around",
+        });
+        decodeWire(WS_METHODS.botProactiveRunNow, look);
+        assert.equal(look.run.trigger, "look-around");
+        assert.isTrue(look.run.modelWoken);
+
+        const automation = yield* BotAutomationService.BotAutomationService;
+        const acceptedSuggestion = yield* automation.recordSuggestionFromTool(botId, {
+          runId: look.run.runId,
+          title: "Review PR #12",
+          why: "Checks are red on the open pull request.",
+          ask: "Review it?",
+        });
+        const dismissedSuggestion = yield* automation.recordSuggestionFromTool(botId, {
+          runId: look.run.runId,
+          title: "Tidy stale branches",
+          why: "Old branches are piling up.",
+          ask: "Tidy them?",
+        });
+        assert.isTrue(acceptedSuggestion.ok);
+        assert.isTrue(dismissedSuggestion.ok);
+        if (!acceptedSuggestion.ok || !dismissedSuggestion.ok) return;
+
+        const suggestions = yield* client[WS_METHODS.botSuggestionsList]({ botId });
+        decodeWire(WS_METHODS.botSuggestionsList, suggestions);
+        assert.lengthOf(suggestions.suggestions, 2);
+        const openSuggestions = yield* client[WS_METHODS.botSuggestionsList]({
+          botId,
+          status: "open",
+        });
+        decodeWire(WS_METHODS.botSuggestionsList, openSuggestions);
+        assert.lengthOf(openSuggestions.suggestions, 2);
+        const accepted = yield* client[WS_METHODS.botSuggestionsAccept]({
+          suggestionId: acceptedSuggestion.suggestion.suggestionId,
+        });
+        decodeWire(WS_METHODS.botSuggestionsAccept, accepted);
+        assert.equal(accepted.suggestion.status, "accepted");
+        assert.isNotNull(accepted.suggestion.resolvedAt);
+        const dismissed = yield* client[WS_METHODS.botSuggestionsDismiss]({
+          suggestionId: dismissedSuggestion.suggestion.suggestionId,
+        });
+        decodeWire(WS_METHODS.botSuggestionsDismiss, dismissed);
+        assert.equal(dismissed.suggestion.status, "dismissed");
+
+        const firstMemory = yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory v1\n",
+          clientRequestId: "r4-memory-1",
+        });
+        yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory v2\n",
+          baseVersion: firstMemory.revision,
+          clientRequestId: "r4-memory-2",
+        });
+        const undone = yield* client[WS_METHODS.botTidyUpUndo]({
+          botId,
+          revisionId: firstMemory.revision,
+        });
+        decodeWire(WS_METHODS.botTidyUpUndo, undone);
+        assert.equal(undone.botId, botId);
+        assert.equal(undone.content, "# Memory v1\n");
+        assert.equal(undone.revertedFromRevision, firstMemory.revision);
+        assert.equal(undone.run?.trigger, "tidy-up");
+        assert.isDefined(undone.diff);
+        const restored = yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" });
+        assert.equal(restored.content, "# Memory v1\n");
+
+        const deletedFolder = yield* client[WS_METHODS.botFoldersDelete]({ folderId });
+        decodeWire(WS_METHODS.botFoldersDelete, deletedFolder);
+        assert.equal(deletedFolder.folderId, folderId);
+        assert.isTrue(deletedFolder.deleted);
+        const afterDelete = yield* client[WS_METHODS.botGet]({ botId });
+        assert.isNull(afterDelete.bot.folderId);
+      }),
+    ),
+);
+
+it.effect("R4: connector credentials are write-only, live, and redacted on connect and list", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const mock = yield* startTelegramMockServer();
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "R4 Connector Bot",
+        clientRequestId: "r4-connector-bot",
+      });
+      const botId = created.bot.botId;
+      const telegramToken = "tg-r4-write-only-token";
+      const larkAppId = "cli_r4_write_only";
+      const larkSecret = "lark-r4-write-only-secret";
+      const larkVerify = "lark-r4-verify-token";
+      const larkSigning = "lark-r4-signing-secret";
+      const larkSecretRef = "secret-ref:lark-r4";
+
+      const telegram = yield* client[WS_METHODS.botConnectorsConnect]({
+        botId,
+        platform: "telegram",
+        accountId: "r4-telegram-account",
+        displayName: "R4 Telegram",
+        credentials: { botToken: telegramToken, apiBaseUrl: mock.baseUrl },
+      });
+      decodeWire(WS_METHODS.botConnectorsConnect, telegram);
+      assert.equal(telegram.account.status, "paired");
+      assert.notInclude(JSON.stringify(telegram), telegramToken);
+      assert.isUndefined(telegram.account.config["botToken"]);
+      assert.equal(telegram.account.config["apiBaseUrl"], mock.baseUrl);
+
+      const host = yield* LocalConnectorHostService.LocalConnectorHostService;
+      const polled = yield* host.pollTelegramOnce("r4-telegram-account");
+      assert.lengthOf(polled.events, 0);
+      assert.include(mock.paths, `/bot${telegramToken}/getUpdates`);
+
+      const lark = yield* client[WS_METHODS.botConnectorsConnect]({
+        botId,
+        platform: "lark",
+        accountId: "r4-lark-account",
+        displayName: "R4 Lark",
+        credentials: {
+          appId: larkAppId,
+          appSecret: larkSecret,
+          verificationToken: larkVerify,
+          signingSecret: larkSigning,
+          secretRef: larkSecretRef,
+        },
+      });
+      decodeWire(WS_METHODS.botConnectorsConnect, lark);
+      assert.equal(lark.account.status, "paired");
+      assert.equal(lark.account.config["appId"], larkAppId);
+      for (const secret of [larkSecret, larkVerify, larkSigning, larkSecretRef]) {
+        assert.isUndefined(lark.account.config[secret]);
+        assert.notInclude(JSON.stringify(lark), secret);
+      }
+      const challenge = yield* host.ingestLarkWebhook({
+        accountId: "r4-lark-account",
+        payload: { type: "url_verification", challenge: "r4-challenge", token: larkVerify },
+      });
+      assert.equal(challenge.kind, "challenge");
+
+      const listed = yield* client[WS_METHODS.botConnectorsList]({ botId });
+      decodeWire(WS_METHODS.botConnectorsList, listed);
+      assert.lengthOf(listed.accounts, 2);
+      const listedText = JSON.stringify(listed);
+      for (const secret of [telegramToken, larkSecret, larkVerify, larkSigning, larkSecretRef]) {
+        assert.notInclude(listedText, secret);
+      }
+      for (const account of listed.accounts) {
+        assert.isUndefined(account.config["botToken"]);
+        assert.isUndefined(account.config["appSecret"]);
+        assert.isUndefined(account.config["verificationToken"]);
+        assert.isUndefined(account.config["signingSecret"]);
+        assert.isUndefined(account.config["secretRef"]);
+      }
+    }).pipe(Effect.scoped),
+  ),
+);
+
+it.effect(
+  "R4: look-around outcome delivery settles NO_REPLY quietly through BotRunOutcomeService",
+  () => {
+    const projections: Record<
+      string,
+      {
+        readonly runs?: ReadonlyArray<Record<string, unknown>>;
+        readonly messages?: ReadonlyArray<Record<string, unknown>>;
+      }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "R4 Look Outcome Bot",
+            clientRequestId: "r4-look-outcome",
+          });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const threadId = String(created.homeChat.threadId);
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId: String(environmentId),
+                threadId,
+                providerInstanceId: "codex",
+                providerSessionId: "session:r4-look",
+                bindingId: `chat:${chatId}:g1`,
+                botEpoch: 1,
+                roleKind: "conversation",
+                controlVersion: 0,
+              }),
+            ),
+          );
+
+          const look = yield* client[WS_METHODS.botProactiveRunNow]({
+            botId,
+            kind: "look_around",
+          });
+          decodeWire(WS_METHODS.botProactiveRunNow, look);
+          assert.equal(look.run.status, "dispatched");
+          assert.isTrue(look.run.modelWoken);
+          const sent = sendCalls.find((call) =>
+            String(call["text"] ?? "").includes("Look around: find what is waiting on your owner"),
+          );
+          assert.equal(sent?.["mode"], "queue");
+
+          const bindings = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly session_mode: string }>`
+                SELECT session_mode FROM bot_session_bindings
+                WHERE bot_id = ${botId} AND thread_id = ${threadId} AND status = 'active'
+              `,
+            ),
+          );
+          assert.equal(bindings[0]?.session_mode, "look_around");
+          const chatRows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = ${chatId}
+              `,
+            ),
+          );
+          assert.equal(JSON.parse(chatRows[0]?.metadata_json ?? "{}").sessionMode, "look_around");
+
+          const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const pending = yield* runOutcomes.getByCommand(
+            `bot-look-around:${look.run.runId}`,
+            "look_around",
+          );
+          assert.equal(pending?.status, "pending");
+          assert.equal(pending?.consumerRef["automationRunId"], look.run.runId);
+          assert.equal(pending?.consumerRef["chatId"], chatId);
+          const nativeRunId = pending?.runId ?? "run:bots-ws-test";
+          projections[threadId] = {
+            runs: [{ id: nativeRunId, status: "completed" }],
+            messages: [
+              {
+                id: "message:r4-look-reply",
+                role: "assistant",
+                runId: nativeRunId,
+                text: "NO_REPLY",
+                streaming: false,
+              },
+            ],
+          };
+
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.isAtLeast(tick.runOutcomes.delivered, 1);
+          const settled = yield* runOutcomes.getOutcome(pending?.outcomeId ?? "");
+          assert.equal(settled?.status, "delivered");
+          assert.isTrue(settled?.quiet);
+
+          const automation = yield* BotAutomationService.BotAutomationService;
+          const runs = yield* automation.listRuns(`look-around:${botId}`);
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.runId, look.run.runId);
+          assert.equal(runs[0]?.status, "completed");
+          assert.equal(runs[0]?.executionStatus, "quiet");
+          assert.equal(runs[0]?.resultNote, "Look around finished quietly.");
+
+          const clearedBindings = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly session_mode: string }>`
+                SELECT session_mode FROM bot_session_bindings
+                WHERE bot_id = ${botId} AND thread_id = ${threadId} AND status = 'active'
+              `,
+            ),
+          );
+          assert.notEqual(clearedBindings[0]?.session_mode, "look_around");
+          const clearedChats = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = ${chatId}
+              `,
+            ),
+          );
+          assert.isUndefined(JSON.parse(clearedChats[0]?.metadata_json ?? "{}").sessionMode);
+        }),
+      { nativeProjections: projections },
+    );
+  },
+);
+
+it.effect("R4: proactive tidy-up runs a real reply-only turn before it records its run", () => {
+  const projections: Record<
+    string,
+    {
+      readonly runs?: ReadonlyArray<Record<string, unknown>>;
+      readonly messages?: ReadonlyArray<Record<string, unknown>>;
+    }
+  > = {};
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "R4 Tidy Runner Bot",
+          clientRequestId: "r4-tidy-runner",
+        });
+        const botId = created.bot.botId;
+        const threadId = String(created.homeChat.threadId);
+        yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+          clientRequestId: "r4-tidy-memory",
+        });
+        projections[threadId] = {
+          runs: [{ id: "run:bots-ws-test", status: "completed" }],
+          messages: [
+            {
+              id: "message:r4-tidy-reply",
+              role: "assistant",
+              runId: "run:bots-ws-test",
+              text: "MEMORY.md unchanged",
+              streaming: false,
+            },
+          ],
+        };
+
+        const tidy = yield* client[WS_METHODS.botProactiveRunNow]({
+          botId,
+          kind: "tidy_up",
+        });
+        decodeWire(WS_METHODS.botProactiveRunNow, tidy);
+        assert.equal(tidy.run.trigger, "tidy-up");
+        assert.equal(tidy.run.status, "completed");
+        const sent = sendCalls.find((call) =>
+          String(call["text"] ?? "").includes("You have no tools in this run"),
+        );
+        assert.isDefined(sent);
+        const read = yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" });
+        assert.equal(read.content, "# Memory\n- 2026-12-01 09:00 Fact alpha\n");
+      }),
+    { nativeProjections: projections },
+  );
+});

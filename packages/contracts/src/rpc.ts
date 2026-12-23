@@ -543,6 +543,8 @@ import {
   BotChatStatus,
   BotConnectorPlatform,
   BotCreateInput,
+  BotFolderId,
+  BotFolderView,
   BotRpcError,
   BotUpdateInput,
 } from "./bots.ts";
@@ -775,6 +777,16 @@ export const WS_METHODS = {
   botConnectorsList: "bots.connectors.list",
   botConnectorsConnect: "bots.connectors.connect",
   botConnectorsDisconnect: "bots.connectors.disconnect",
+  botFoldersList: "bots.folders.list",
+  botFoldersUpsert: "bots.folders.upsert",
+  botFoldersDelete: "bots.folders.delete",
+  botProactiveGet: "bots.proactive.get",
+  botProactiveSave: "bots.proactive.save",
+  botProactiveRunNow: "bots.proactive.runNow",
+  botSuggestionsList: "bots.suggestions.list",
+  botSuggestionsAccept: "bots.suggestions.accept",
+  botSuggestionsDismiss: "bots.suggestions.dismiss",
+  botTidyUpUndo: "bots.tidyUp.undo",
   botGroupsList: "bots.groups.list",
   botGroupsCreate: "bots.groups.create",
   botGroupsThreadNew: "bots.groups.thread.new",
@@ -2876,9 +2888,13 @@ const BotRecordView = Schema.Struct({
     }),
   ),
   mascot: Schema.NullOr(Schema.String),
+  position: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  pinned: Schema.optionalKey(Schema.Boolean),
+  folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
+export type BotRecordView = typeof BotRecordView.Type;
 
 const BotChatView = Schema.Struct({
   chatId: TrimmedNonEmptyString,
@@ -3467,6 +3483,7 @@ const BotConnectorAccountView = Schema.Struct({
   externalAccountId: TrimmedNonEmptyString,
   displayName: Schema.NullOr(Schema.String),
   status: BotConnectorAccountStatusView,
+  /** Redacted view config; connector credentials are write-only and never echoed. */
   config: Schema.Record(Schema.String, Schema.Unknown),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -3904,19 +3921,167 @@ const BotAutomationIdInput = Schema.Struct({
   automationId: TrimmedNonEmptyString,
 });
 
+export const BotProactiveKind = Schema.Literals(["look_around", "tidy_up"]);
+export type BotProactiveKind = typeof BotProactiveKind.Type;
+
+export const BotProactiveLookAroundSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  /** Five-field cron expression or RRULE for the Look Around pass. */
+  schedule: Schema.String,
+  focus: Schema.String,
+});
+export type BotProactiveLookAroundSettings = typeof BotProactiveLookAroundSettings.Type;
+
+export const BotProactiveTidyUpSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  /** Five-field cron expression or RRULE for memory upkeep. */
+  schedule: Schema.String,
+});
+export type BotProactiveTidyUpSettings = typeof BotProactiveTidyUpSettings.Type;
+
+export const BotProactiveSettingsView = Schema.Struct({
+  botId: BotId,
+  lookAround: BotProactiveLookAroundSettings,
+  tidyUp: BotProactiveTidyUpSettings,
+  updatedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotProactiveSettingsView = typeof BotProactiveSettingsView.Type;
+
+export const BotProactiveSaveInput = Schema.Struct({
+  botId: BotId,
+  lookAround: Schema.optionalKey(BotProactiveLookAroundSettings),
+  tidyUp: Schema.optionalKey(BotProactiveTidyUpSettings),
+});
+export type BotProactiveSaveInput = typeof BotProactiveSaveInput.Type;
+
+export const BotProactiveRunNowInput = Schema.Struct({
+  botId: BotId,
+  kind: BotProactiveKind,
+});
+export type BotProactiveRunNowInput = typeof BotProactiveRunNowInput.Type;
+
+export const BotProactiveRunNowResult = Schema.Struct({
+  run: BotAutomationRunView,
+});
+export type BotProactiveRunNowResult = typeof BotProactiveRunNowResult.Type;
+
+export const BotSuggestionStatus = Schema.Literals(["open", "accepted", "dismissed"]);
+export type BotSuggestionStatus = typeof BotSuggestionStatus.Type;
+
+export const BotSuggestionView = Schema.Struct({
+  suggestionId: TrimmedNonEmptyString,
+  botId: BotId,
+  runId: Schema.NullOr(TrimmedNonEmptyString),
+  title: TrimmedNonEmptyString,
+  why: Schema.String,
+  ask: Schema.String,
+  link: Schema.NullOr(Schema.String),
+  source: Schema.NullOr(Schema.String),
+  status: BotSuggestionStatus,
+  createdAt: IsoDateTime,
+  resolvedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotSuggestionView = typeof BotSuggestionView.Type;
+
+export const BotSuggestionsListInput = Schema.Struct({
+  botId: BotId,
+  status: Schema.optionalKey(BotSuggestionStatus),
+});
+export type BotSuggestionsListInput = typeof BotSuggestionsListInput.Type;
+
+export const BotSuggestionsListResult = Schema.Struct({
+  suggestions: Schema.Array(BotSuggestionView),
+});
+export type BotSuggestionsListResult = typeof BotSuggestionsListResult.Type;
+
+export const BotSuggestionActionInput = Schema.Struct({
+  suggestionId: TrimmedNonEmptyString,
+});
+export type BotSuggestionActionInput = typeof BotSuggestionActionInput.Type;
+
+export const BotSuggestionActionResult = Schema.Struct({
+  suggestion: BotSuggestionView,
+});
+export type BotSuggestionActionResult = typeof BotSuggestionActionResult.Type;
+
+export const BotTidyUpUndoInput = Schema.Struct({
+  botId: BotId,
+  revisionId: PositiveInt,
+});
+export type BotTidyUpUndoInput = typeof BotTidyUpUndoInput.Type;
+
+export const BotTidyUpUndoResult = Schema.Struct({
+  botId: BotId,
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  content: Schema.String,
+  revertedFromRevision: PositiveInt,
+  createdAt: IsoDateTime,
+  replayed: Schema.Boolean,
+  diff: Schema.optionalKey(Schema.String),
+  run: Schema.optionalKey(BotAutomationRunView),
+});
+export type BotTidyUpUndoResult = typeof BotTidyUpUndoResult.Type;
+
+export const BotFoldersListInput = Schema.Struct({});
+export type BotFoldersListInput = typeof BotFoldersListInput.Type;
+
+export const BotFoldersListResult = Schema.Struct({
+  folders: Schema.Array(BotFolderView),
+});
+export type BotFoldersListResult = typeof BotFoldersListResult.Type;
+
+export const BotFolderUpsertInput = Schema.Struct({
+  folderId: Schema.optionalKey(BotFolderId),
+  name: TrimmedNonEmptyString,
+  position: Schema.optionalKey(NonNegativeInt),
+  collapsed: Schema.optionalKey(Schema.Boolean),
+});
+export type BotFolderUpsertInput = typeof BotFolderUpsertInput.Type;
+
+export const BotFolderUpsertResult = Schema.Struct({
+  folder: BotFolderView,
+});
+export type BotFolderUpsertResult = typeof BotFolderUpsertResult.Type;
+
+export const BotFolderDeleteInput = Schema.Struct({
+  folderId: BotFolderId,
+});
+export type BotFolderDeleteInput = typeof BotFolderDeleteInput.Type;
+
+export const BotFolderDeleteResult = Schema.Struct({
+  folderId: BotFolderId,
+  deleted: Schema.Boolean,
+});
+export type BotFolderDeleteResult = typeof BotFolderDeleteResult.Type;
+
 const BotConnectorsListInput = Schema.Struct({
   botId: Schema.optionalKey(BotId),
   platform: Schema.optionalKey(BotConnectorPlatform),
 });
 
-const BotConnectorsConnectInput = Schema.Struct({
+/** Write-only connector secrets; account views never echo these fields. */
+export const BotConnectorCredentials = Schema.Struct({
+  botToken: Schema.optionalKey(Schema.String),
+  appId: Schema.optionalKey(Schema.String),
+  appSecret: Schema.optionalKey(Schema.String),
+  verificationToken: Schema.optionalKey(Schema.String),
+  signingSecret: Schema.optionalKey(Schema.String),
+  apiBaseUrl: Schema.optionalKey(Schema.String),
+  secretRef: Schema.optionalKey(Schema.String),
+});
+export type BotConnectorCredentials = typeof BotConnectorCredentials.Type;
+
+export const BotConnectorsConnectInput = Schema.Struct({
   botId: BotId,
   platform: BotConnectorPlatform,
   accountId: TrimmedNonEmptyString,
   displayName: Schema.optionalKey(Schema.NullOr(Schema.String)),
   pairingCode: Schema.optionalKey(Schema.String),
   allowedSenderIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  credentials: Schema.optionalKey(BotConnectorCredentials),
 });
+export type BotConnectorsConnectInput = typeof BotConnectorsConnectInput.Type;
 
 const BotConnectorsDisconnectInput = Schema.Struct({
   platform: BotConnectorPlatform,
@@ -4184,6 +4349,66 @@ const WsBotConnectorsDisconnectRpc = Rpc.make(WS_METHODS.botConnectorsDisconnect
   error: BotRpcFailure,
 });
 
+const WsBotFoldersListRpc = Rpc.make(WS_METHODS.botFoldersList, {
+  payload: BotFoldersListInput,
+  success: BotFoldersListResult,
+  error: BotRpcFailure,
+});
+
+const WsBotFoldersUpsertRpc = Rpc.make(WS_METHODS.botFoldersUpsert, {
+  payload: BotFolderUpsertInput,
+  success: BotFolderUpsertResult,
+  error: BotRpcFailure,
+});
+
+const WsBotFoldersDeleteRpc = Rpc.make(WS_METHODS.botFoldersDelete, {
+  payload: BotFolderDeleteInput,
+  success: BotFolderDeleteResult,
+  error: BotRpcFailure,
+});
+
+const WsBotProactiveGetRpc = Rpc.make(WS_METHODS.botProactiveGet, {
+  payload: BotIdInput,
+  success: BotProactiveSettingsView,
+  error: BotRpcFailure,
+});
+
+const WsBotProactiveSaveRpc = Rpc.make(WS_METHODS.botProactiveSave, {
+  payload: BotProactiveSaveInput,
+  success: BotProactiveSettingsView,
+  error: BotRpcFailure,
+});
+
+const WsBotProactiveRunNowRpc = Rpc.make(WS_METHODS.botProactiveRunNow, {
+  payload: BotProactiveRunNowInput,
+  success: BotProactiveRunNowResult,
+  error: BotRpcFailure,
+});
+
+const WsBotSuggestionsListRpc = Rpc.make(WS_METHODS.botSuggestionsList, {
+  payload: BotSuggestionsListInput,
+  success: BotSuggestionsListResult,
+  error: BotRpcFailure,
+});
+
+const WsBotSuggestionsAcceptRpc = Rpc.make(WS_METHODS.botSuggestionsAccept, {
+  payload: BotSuggestionActionInput,
+  success: BotSuggestionActionResult,
+  error: BotRpcFailure,
+});
+
+const WsBotSuggestionsDismissRpc = Rpc.make(WS_METHODS.botSuggestionsDismiss, {
+  payload: BotSuggestionActionInput,
+  success: BotSuggestionActionResult,
+  error: BotRpcFailure,
+});
+
+const WsBotTidyUpUndoRpc = Rpc.make(WS_METHODS.botTidyUpUndo, {
+  payload: BotTidyUpUndoInput,
+  success: BotTidyUpUndoResult,
+  error: BotRpcFailure,
+});
+
 const WsBotGroupsListRpc = Rpc.make(WS_METHODS.botGroupsList, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ groups: Schema.Array(BotGroupView) }),
@@ -4350,6 +4575,16 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotConnectorsListRpc,
   WsBotConnectorsConnectRpc,
   WsBotConnectorsDisconnectRpc,
+  WsBotFoldersListRpc,
+  WsBotFoldersUpsertRpc,
+  WsBotFoldersDeleteRpc,
+  WsBotProactiveGetRpc,
+  WsBotProactiveSaveRpc,
+  WsBotProactiveRunNowRpc,
+  WsBotSuggestionsListRpc,
+  WsBotSuggestionsAcceptRpc,
+  WsBotSuggestionsDismissRpc,
+  WsBotTidyUpUndoRpc,
   WsBotGroupsListRpc,
   WsBotGroupsCreateRpc,
   WsBotGroupsThreadNewRpc,

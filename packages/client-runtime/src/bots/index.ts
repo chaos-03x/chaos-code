@@ -13,6 +13,7 @@ export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
 export * from "./botGroups.ts";
+export * from "./botSchedulePresets.ts";
 
 /**
  * Batched bot reads, re-exported under their contract names. `bots.workspace.get` replaces the
@@ -73,6 +74,16 @@ export const BOT_WS_METHODS = {
   connectorsList: "bots.connectors.list",
   connectorsConnect: "bots.connectors.connect",
   connectorsDisconnect: "bots.connectors.disconnect",
+  foldersList: "bots.folders.list",
+  foldersUpsert: "bots.folders.upsert",
+  foldersDelete: "bots.folders.delete",
+  proactiveGet: "bots.proactive.get",
+  proactiveSave: "bots.proactive.save",
+  proactiveRunNow: "bots.proactive.runNow",
+  suggestionsList: "bots.suggestions.list",
+  suggestionsAccept: "bots.suggestions.accept",
+  suggestionsDismiss: "bots.suggestions.dismiss",
+  tidyUpUndo: "bots.tidyUp.undo",
   groupsList: "bots.groups.list",
   groupsCreate: "bots.groups.create",
   groupsThreadNew: "bots.groups.thread.new",
@@ -125,6 +136,13 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.automationsRunNow,
   BOT_WS_METHODS.connectorsConnect,
   BOT_WS_METHODS.connectorsDisconnect,
+  BOT_WS_METHODS.foldersUpsert,
+  BOT_WS_METHODS.foldersDelete,
+  BOT_WS_METHODS.proactiveSave,
+  BOT_WS_METHODS.proactiveRunNow,
+  BOT_WS_METHODS.suggestionsAccept,
+  BOT_WS_METHODS.suggestionsDismiss,
+  BOT_WS_METHODS.tidyUpUndo,
   BOT_WS_METHODS.groupsCreate,
   BOT_WS_METHODS.groupsThreadNew,
   BOT_WS_METHODS.groupsMessageSend,

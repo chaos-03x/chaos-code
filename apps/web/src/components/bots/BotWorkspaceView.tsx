@@ -1,7 +1,12 @@
 import type {
+  BotConnectorCredentials,
   BotConnectorPlatform,
+  BotFolderId,
+  BotFolderView,
   BotId,
   BotMemoryPath,
+  BotProactiveKind,
+  BotProactiveSettingsView,
   BotSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
@@ -9,6 +14,10 @@ import {
   botActionStatusLabel,
   botConnectorStatusLabel,
   botItemStatusLabel,
+  humanizeBotSchedule,
+  parseScheduleToPreset,
+  schedulePresetToCron,
+  type BotSchedulePreset,
 } from "@t3tools/client-runtime/bots";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
@@ -17,13 +26,18 @@ import {
   BrainIcon,
   ChevronDownIcon,
   CircleAlertIcon,
+  ClockIcon,
   CopyIcon,
+  FolderIcon,
   HistoryIcon,
   InboxIcon,
+  LightbulbIcon,
   MessagesSquareIcon,
   PauseIcon,
+  PinIcon,
   PlayIcon,
   PlugIcon,
+  PlusIcon,
   RefreshCwIcon,
   SendIcon,
   ServerIcon,
@@ -319,6 +333,7 @@ function withSoulGoal(existing: string | null, goal: string): string {
 }
 
 function GeneralPanel({
+  controller,
   bot,
   environmentId,
   pendingAction,
@@ -326,6 +341,7 @@ function GeneralPanel({
   onCopy,
   onDelete,
 }: {
+  readonly controller: BotsControllerState;
   readonly bot: BotRecord;
   readonly environmentId: EnvironmentId | null;
   readonly pendingAction: string | null;
@@ -496,7 +512,264 @@ function GeneralPanel({
           </Button>
         </div>
       </section>
+
+      <BotOrganizationPanel controller={controller} bot={bot} disabled={disabled} />
     </div>
+  );
+}
+
+function BotOrganizationPanel({
+  controller,
+  bot,
+  disabled,
+}: {
+  readonly controller: BotsControllerState;
+  readonly bot: BotRecord;
+  readonly disabled: boolean;
+}) {
+  const gt = useGT();
+  const [newFolderName, setNewFolderName] = useState("");
+  const [renamingId, setRenamingId] = useState<BotFolderId | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const isBusy = busy !== null || disabled;
+  const folders = controller.folders;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted Bot folders from the environment RPC when the panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadFolders();
+  }, []);
+
+  const createFolder = async () => {
+    const name = newFolderName.trim();
+    if (name.length === 0 || isBusy) return;
+    setBusy("create-folder");
+    setError(null);
+    const result = await useBotsStore.getState().upsertFolder({
+      name,
+      position: folders.length,
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setNewFolderName("");
+  };
+
+  const renameFolder = async (folder: BotFolderView) => {
+    const name = renameText.trim();
+    if (name.length === 0 || isBusy) return;
+    setBusy(`rename:${folder.folderId}`);
+    setError(null);
+    const result = await useBotsStore.getState().upsertFolder({
+      folderId: folder.folderId,
+      name,
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setRenamingId(null);
+    setRenameText("");
+  };
+
+  const deleteFolder = async (folder: BotFolderView) => {
+    if (isBusy) return;
+    const confirmed = await confirmAction(
+      gt`Delete the folder ${{ name: folder.name }}? Bots in it stay, without a folder.`,
+    );
+    if (!confirmed) return;
+    setBusy(`delete:${folder.folderId}`);
+    setError(null);
+    const result = await useBotsStore.getState().deleteFolder(folder.folderId);
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+
+  const setPinned = async (pinned: boolean) => {
+    if (isBusy) return;
+    setBusy("pin");
+    setError(null);
+    const result = await useBotsStore.getState().updateBot({ botId: bot.botId, pinned });
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+
+  const setFolder = async (folderId: BotFolderId | null) => {
+    if (isBusy) return;
+    setBusy("folder");
+    setError(null);
+    const result = await useBotsStore.getState().updateBot({ botId: bot.botId, folderId });
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+
+  const folderItems = [
+    { value: "", label: gt`No folder` },
+    ...folders.map((folder) => ({ value: folder.folderId, label: folder.name })),
+  ];
+  const pinned = bot.pinned === true;
+
+  return (
+    <section
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      data-testid="bot-folders-panel"
+    >
+      <div className="flex items-center gap-2">
+        <FolderIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`Folders & pinning`}</h2>
+      </div>
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant={pinned ? "default" : "outline"}
+          aria-pressed={pinned}
+          disabled={isBusy}
+          data-testid="bot-pin-toggle"
+          onClick={() => void setPinned(!pinned)}
+        >
+          <PinIcon />
+          {pinned ? gt`Pinned` : gt`Pin`}
+        </Button>
+        <Select
+          items={folderItems}
+          value={bot.folderId ?? ""}
+          onValueChange={(value) => {
+            if (typeof value !== "string") return;
+            void setFolder(value.length === 0 ? null : (value as BotFolderId));
+          }}
+        >
+          <SelectTrigger
+            size="sm"
+            aria-label={gt`Bot folder`}
+            data-testid="bot-bot-folder-select"
+            className="min-w-40"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectPopup>
+            {folderItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        {folders.length === 0 ? (
+          <p className="text-muted-foreground text-xs">{gt`No folders yet.`}</p>
+        ) : (
+          <ul className="flex flex-col divide-y divide-border/50">
+            {folders.map((folder) => {
+              const renaming = renamingId === folder.folderId;
+              return (
+                <li
+                  key={folder.folderId}
+                  data-testid={`bot-folder-row-${folder.folderId}`}
+                  className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 text-xs"
+                >
+                  {renaming ? (
+                    <>
+                      <Input
+                        size="compact"
+                        value={renameText}
+                        disabled={isBusy}
+                        onChange={(event) => setRenameText(event.currentTarget.value)}
+                        placeholder={gt`Folder name`}
+                        aria-label={gt`Folder name`}
+                        data-testid={`bot-folder-rename-input-${folder.folderId}`}
+                      />
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="outline"
+                        disabled={isBusy || renameText.trim().length === 0}
+                        onClick={() => void renameFolder(folder)}
+                      >
+                        {gt`Save`}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="ghost-muted"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setRenamingId(null);
+                          setRenameText("");
+                        }}
+                      >
+                        {gt`Cancel`}
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="min-w-0 flex-1 truncate font-medium">{folder.name}</span>
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="ghost-muted"
+                        disabled={isBusy}
+                        data-testid={`bot-folder-rename-${folder.folderId}`}
+                        onClick={() => {
+                          setRenamingId(folder.folderId);
+                          setRenameText(folder.name);
+                        }}
+                      >
+                        {gt`Rename`}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="micro"
+                        variant="ghost-destructive"
+                        disabled={isBusy}
+                        data-testid={`bot-folder-delete-${folder.folderId}`}
+                        onClick={() => void deleteFolder(folder)}
+                      >
+                        <Trash2Icon />
+                        {gt`Delete`}
+                      </Button>
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          size="compact"
+          value={newFolderName}
+          disabled={isBusy}
+          onChange={(event) => setNewFolderName(event.currentTarget.value)}
+          placeholder={gt`New folder name`}
+          aria-label={gt`New folder name`}
+          data-testid="bot-folder-new-name"
+          className="min-w-40 flex-1"
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={isBusy || newFolderName.trim().length === 0}
+          data-testid="bot-folder-create"
+          onClick={() => void createFolder()}
+        >
+          <PlusIcon />
+          {gt`Create folder`}
+        </Button>
+      </div>
+    </section>
   );
 }
 
@@ -759,6 +1032,7 @@ export function BotWorkspaceView() {
             {activeSection === "general" ? (
               <GeneralPanel
                 key={selectedBot.botId}
+                controller={controller}
                 bot={selectedBot}
                 environmentId={environmentId}
                 pendingAction={pendingAction}
@@ -1600,6 +1874,635 @@ export function MemoryPanel({
   );
 }
 
+const WEEKDAY_CHIP_ORDER: ReadonlyArray<number> = [1, 2, 3, 4, 5, 6, 0];
+
+function weekdayShortLabel(gt: ReturnType<typeof useGT>, day: number): string {
+  switch (day) {
+    case 0:
+      return gt`Sun`;
+    case 1:
+      return gt`Mon`;
+    case 2:
+      return gt`Tue`;
+    case 3:
+      return gt`Wed`;
+    case 4:
+      return gt`Thu`;
+    case 5:
+      return gt`Fri`;
+    default:
+      return gt`Sat`;
+  }
+}
+
+function scheduleKindLabel(gt: ReturnType<typeof useGT>, kind: BotSchedulePreset["kind"]): string {
+  switch (kind) {
+    case "daily":
+      return gt`Daily`;
+    case "weekdays":
+      return gt`Weekdays`;
+    case "weekly":
+      return gt`Weekly`;
+    case "hourly":
+      return gt`Every N hours`;
+    case "event":
+      return gt`Event`;
+    case "once":
+      return gt`One-shot`;
+    case "custom":
+      return gt`Custom`;
+  }
+}
+
+function presetHourMinute(preset: BotSchedulePreset): {
+  readonly hour: number;
+  readonly minute: number;
+} {
+  switch (preset.kind) {
+    case "daily":
+    case "weekdays":
+    case "weekly":
+      return { hour: preset.hour, minute: preset.minute };
+    default:
+      return { hour: 9, minute: 0 };
+  }
+}
+
+function withHourMinute(
+  preset: BotSchedulePreset,
+  hour: number,
+  minute: number,
+): BotSchedulePreset {
+  switch (preset.kind) {
+    case "daily":
+    case "weekdays":
+    case "weekly":
+      return { ...preset, hour, minute };
+    default:
+      return { kind: "daily", hour, minute };
+  }
+}
+
+function presetForKind(
+  kind: BotSchedulePreset["kind"],
+  current: BotSchedulePreset,
+): BotSchedulePreset {
+  const time = presetHourMinute(current);
+  switch (kind) {
+    case "daily":
+      return { kind: "daily", hour: time.hour, minute: time.minute };
+    case "weekdays":
+      return { kind: "weekdays", hour: time.hour, minute: time.minute };
+    case "weekly":
+      return {
+        kind: "weekly",
+        days:
+          current.kind === "weekly" && current.days.length > 0
+            ? [...current.days]
+            : [1, 2, 3, 4, 5],
+        hour: time.hour,
+        minute: time.minute,
+      };
+    case "hourly":
+      return { kind: "hourly", everyHours: current.kind === "hourly" ? current.everyHours : 2 };
+    case "event":
+      return {
+        kind: "event",
+        eventSource:
+          current.kind === "event" && current.eventSource.length > 0
+            ? current.eventSource
+            : "PR changes",
+      };
+    case "once":
+      return {
+        kind: "once",
+        runAtIso:
+          current.kind === "once" && current.runAtIso.length > 0
+            ? current.runAtIso
+            : new Date(Date.now() + 3_600_000).toISOString(),
+      };
+    case "custom":
+      return {
+        kind: "custom",
+        expression: current.kind === "custom" ? current.expression : "0 9 * * *",
+      };
+  }
+}
+
+function isoToDateTimeLocal(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function dateTimeLocalToIso(value: string): string | null {
+  if (value.trim().length === 0) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function ScheduleEditor({
+  value,
+  timeZone = "",
+  defaultTimeZone,
+  testIdPrefix,
+  disabled = false,
+  onChange,
+  onTimeZoneChange,
+}: {
+  readonly value: string;
+  readonly timeZone?: string;
+  readonly defaultTimeZone: string;
+  readonly testIdPrefix: string;
+  readonly disabled?: boolean;
+  readonly onChange: (schedule: string) => void;
+  readonly onTimeZoneChange?: (timeZone: string) => void;
+}) {
+  const gt = useGT();
+  const [draft, setDraft] = useState<BotSchedulePreset>(() => parseScheduleToPreset(value));
+  const kinds: ReadonlyArray<BotSchedulePreset["kind"]> = [
+    "daily",
+    "weekdays",
+    "weekly",
+    "hourly",
+    "event",
+    "once",
+    "custom",
+  ];
+  const update = (next: BotSchedulePreset) => {
+    setDraft(next);
+    try {
+      onChange(schedulePresetToCron(next));
+    } catch {
+      // An incomplete draft (empty event name) serializes once it is filled in.
+    }
+  };
+  const time = presetHourMinute(draft);
+  const rawValue = draft.kind === "custom" ? draft.expression : value;
+
+  return (
+    <div className="flex flex-col gap-2" data-testid={`${testIdPrefix}-editor`}>
+      <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Schedule preset`}>
+        {kinds.map((kind) => (
+          <Button
+            key={kind}
+            type="button"
+            size="micro"
+            variant={draft.kind === kind ? "default" : "outline"}
+            aria-pressed={draft.kind === kind}
+            data-testid={`${testIdPrefix}-preset-${kind}`}
+            disabled={disabled}
+            onClick={() => {
+              if (kind !== draft.kind) update(presetForKind(kind, draft));
+            }}
+          >
+            {scheduleKindLabel(gt, kind)}
+          </Button>
+        ))}
+      </div>
+
+      {draft.kind === "daily" || draft.kind === "weekdays" || draft.kind === "weekly" ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Label htmlFor={`${testIdPrefix}-hour`}>{gt`At`}</Label>
+          <Input
+            id={`${testIdPrefix}-hour`}
+            type="number"
+            min={0}
+            max={23}
+            size="compact"
+            className="w-18"
+            value={time.hour}
+            disabled={disabled}
+            aria-label={gt`Hour`}
+            data-testid={`${testIdPrefix}-hour`}
+            onChange={(event) => {
+              const hour = Number(event.currentTarget.value);
+              if (!Number.isInteger(hour) || hour < 0 || hour > 23) return;
+              update(withHourMinute(draft, hour, time.minute));
+            }}
+          />
+          <span className="text-muted-foreground text-xs">:</span>
+          <Input
+            id={`${testIdPrefix}-minute`}
+            type="number"
+            min={0}
+            max={59}
+            size="compact"
+            className="w-18"
+            value={time.minute}
+            disabled={disabled}
+            aria-label={gt`Minute`}
+            data-testid={`${testIdPrefix}-minute`}
+            onChange={(event) => {
+              const minute = Number(event.currentTarget.value);
+              if (!Number.isInteger(minute) || minute < 0 || minute > 59) return;
+              update(withHourMinute(draft, time.hour, minute));
+            }}
+          />
+        </div>
+      ) : null}
+
+      {draft.kind === "weekly" ? (
+        <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Days`}>
+          {WEEKDAY_CHIP_ORDER.map((day) => {
+            const selected = draft.days.includes(day);
+            return (
+              <Button
+                key={day}
+                type="button"
+                size="micro"
+                variant={selected ? "default" : "outline"}
+                aria-pressed={selected}
+                data-testid={`${testIdPrefix}-day-${day}`}
+                disabled={disabled}
+                onClick={() => {
+                  const days = selected
+                    ? draft.days.filter((entry) => entry !== day)
+                    : [...draft.days, day].sort((left, right) => left - right);
+                  if (days.length === 0) return;
+                  update({ ...draft, days });
+                }}
+              >
+                {weekdayShortLabel(gt, day)}
+              </Button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {draft.kind === "hourly" ? (
+        <div className="flex items-center gap-2">
+          <Label htmlFor={`${testIdPrefix}-every-hours`}>{gt`Every`}</Label>
+          <Input
+            id={`${testIdPrefix}-every-hours`}
+            type="number"
+            min={1}
+            max={23}
+            size="compact"
+            className="w-18"
+            value={draft.everyHours}
+            disabled={disabled}
+            aria-label={gt`Hours between runs`}
+            data-testid={`${testIdPrefix}-every-hours`}
+            onChange={(event) => {
+              const everyHours = Number(event.currentTarget.value);
+              if (!Number.isInteger(everyHours) || everyHours < 1 || everyHours > 23) return;
+              update({ ...draft, everyHours });
+            }}
+          />
+          <span className="text-muted-foreground text-xs">{gt`hours`}</span>
+        </div>
+      ) : null}
+
+      {draft.kind === "event" ? (
+        <div className="flex flex-col gap-1">
+          <Label htmlFor={`${testIdPrefix}-event`}>{gt`When this happens`}</Label>
+          <Input
+            id={`${testIdPrefix}-event`}
+            size="compact"
+            value={draft.eventSource}
+            disabled={disabled}
+            placeholder={gt`PR changes`}
+            data-testid={`${testIdPrefix}-event`}
+            onChange={(event) => update({ kind: "event", eventSource: event.currentTarget.value })}
+          />
+        </div>
+      ) : null}
+
+      {draft.kind === "once" ? (
+        <div className="flex flex-col gap-1">
+          <Label htmlFor={`${testIdPrefix}-once`}>{gt`When`}</Label>
+          <Input
+            nativeInput
+            id={`${testIdPrefix}-once`}
+            type="datetime-local"
+            size="compact"
+            value={isoToDateTimeLocal(draft.runAtIso)}
+            disabled={disabled}
+            data-testid={`${testIdPrefix}-once`}
+            onChange={(event) => {
+              const iso = dateTimeLocalToIso(event.currentTarget.value);
+              if (iso !== null) update({ kind: "once", runAtIso: iso });
+            }}
+          />
+        </div>
+      ) : null}
+
+      <p className="text-muted-foreground text-2xs" data-testid={`${testIdPrefix}-summary`}>
+        {humanizeBotSchedule(value, timeZone)}
+      </p>
+
+      <details
+        className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
+        data-testid={`${testIdPrefix}-advanced`}
+      >
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0 flex-1">{gt`Advanced`}</span>
+          <ChevronDownIcon
+            aria-hidden
+            className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <div className="flex flex-col gap-1">
+            <Label htmlFor={`${testIdPrefix}-raw`}>{gt`Custom schedule`}</Label>
+            <Input
+              id={`${testIdPrefix}-raw`}
+              size="compact"
+              font="mono"
+              value={rawValue}
+              disabled={disabled}
+              placeholder="0 9 * * *"
+              data-testid={`${testIdPrefix}-custom`}
+              onChange={(event) =>
+                update({ kind: "custom", expression: event.currentTarget.value })
+              }
+            />
+          </div>
+          {onTimeZoneChange === undefined ? null : (
+            <div className="flex flex-col gap-1">
+              <Label htmlFor={`${testIdPrefix}-timezone`}>{gt`Time zone`}</Label>
+              <Input
+                id={`${testIdPrefix}-timezone`}
+                size="compact"
+                value={timeZone}
+                disabled={disabled}
+                placeholder={defaultTimeZone}
+                data-testid={`${testIdPrefix}-timezone`}
+                onChange={(event) => onTimeZoneChange(event.currentTarget.value)}
+              />
+            </div>
+          )}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+function ProactivePanel({
+  controller,
+  botId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+}) {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted proactive settings when the panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadProactiveSettings(botId);
+  }, [botId]);
+  const settings =
+    controller.proactive !== null && controller.proactive.botId === botId
+      ? controller.proactive
+      : null;
+  return (
+    <ProactiveSettingsEditor
+      key={`${botId}:${settings?.updatedAt ?? "none"}`}
+      controller={controller}
+      botId={botId}
+      settings={settings}
+    />
+  );
+}
+
+function ProactiveSettingsEditor({
+  controller,
+  botId,
+  settings,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly settings: BotProactiveSettingsView | null;
+}) {
+  const gt = useGT();
+  const [lookEnabled, setLookEnabled] = useState(settings?.lookAround.enabled ?? false);
+  const [lookSchedule, setLookSchedule] = useState(settings?.lookAround.schedule ?? "0 9 * * *");
+  const [lookFocus, setLookFocus] = useState(settings?.lookAround.focus ?? "");
+  const [tidyEnabled, setTidyEnabled] = useState(settings?.tidyUp.enabled ?? false);
+  const [tidySchedule, setTidySchedule] = useState(settings?.tidyUp.schedule ?? "0 3 * * *");
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const defaultTimeZone = defaultAutomationTimeZone();
+
+  const save = async () => {
+    if (busy !== null || !dirty) return;
+    setBusy("save");
+    setError(null);
+    setNotice(null);
+    const result = await useBotsStore.getState().saveProactiveSettings(botId, {
+      lookAround: {
+        enabled: lookEnabled,
+        schedule: lookSchedule.trim(),
+        focus: lookFocus.trim(),
+      },
+      tidyUp: { enabled: tidyEnabled, schedule: tidySchedule.trim() },
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setDirty(false);
+    setNotice(gt`Saved proactive settings.`);
+  };
+
+  const runNow = async (kind: BotProactiveKind) => {
+    if (busy !== null) return;
+    setBusy(kind);
+    setError(null);
+    setNotice(null);
+    const result = await useBotsStore.getState().runProactiveNow(botId, kind);
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setNotice(kind === "look_around" ? gt`Looking around now.` : gt`Tidying memory now.`);
+  };
+
+  const undoRevisionId = controller.lastTidyRevisionId;
+  const undoTidy = async () => {
+    if (busy !== null || undoRevisionId === null) return;
+    setBusy("undo-tidy");
+    setError(null);
+    setNotice(null);
+    const result = await useBotsStore.getState().undoTidyUp(botId, undoRevisionId);
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setNotice(gt`Memory tidy undone.`);
+  };
+
+  const schedulesValid = lookSchedule.trim().length > 0 && tidySchedule.trim().length > 0;
+
+  return (
+    <section
+      data-testid="bot-proactive-panel"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex items-center gap-2">
+        <LightbulbIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`Proactive`}</h2>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {gt`Let this Bot look around for useful next steps and keep its memory tidy on a schedule.`}
+      </p>
+      {error !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-proactive-error">
+          <CircleAlertIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+      {notice !== null ? (
+        <p className="text-muted-foreground text-xs" data-testid="bot-proactive-notice">
+          {notice}
+        </p>
+      ) : null}
+
+      <div className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <ClockIcon aria-hidden className="size-3.5 text-muted-foreground" />
+              <h3 className="font-medium text-xs">{gt`Look Around`}</h3>
+            </div>
+            <p className="text-muted-foreground text-2xs">
+              {gt`Checks in and suggests useful work when something is worth doing.`}
+            </p>
+          </div>
+          <Switch
+            checked={lookEnabled}
+            disabled={busy !== null}
+            aria-label={gt`Enable Look Around`}
+            data-testid="bot-proactive-look-toggle"
+            onCheckedChange={(checked) => {
+              setLookEnabled(checked);
+              setDirty(true);
+            }}
+          />
+        </div>
+        <ScheduleEditor
+          key={`look:${botId}`}
+          value={lookSchedule}
+          defaultTimeZone={defaultTimeZone}
+          testIdPrefix="bot-proactive-look-schedule"
+          disabled={busy !== null}
+          onChange={(schedule) => {
+            setLookSchedule(schedule);
+            setDirty(true);
+          }}
+        />
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="bot-proactive-look-focus">{gt`What should it watch for?`}</Label>
+          <Textarea
+            id="bot-proactive-look-focus"
+            rows={2}
+            value={lookFocus}
+            disabled={busy !== null}
+            data-testid="bot-proactive-look-focus"
+            onChange={(event) => {
+              setLookFocus(event.currentTarget.value);
+              setDirty(true);
+            }}
+            placeholder={gt`Optional focus, such as release risks or stale follow-ups`}
+          />
+        </div>
+        <div>
+          <Button
+            type="button"
+            size="micro"
+            variant="outline"
+            disabled={busy !== null}
+            data-testid="bot-proactive-look-now"
+            onClick={() => void runNow("look_around")}
+          >
+            {busy === "look_around" ? <Spinner size="xs" /> : <PlayIcon />}
+            {gt`Look now`}
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <BrainIcon aria-hidden className="size-3.5 text-muted-foreground" />
+              <h3 className="font-medium text-xs">{gt`Memory Upkeep`}</h3>
+            </div>
+            <p className="text-muted-foreground text-2xs">
+              {gt`Tidies duplicated or stale notes in memory so the Bot stays sharp.`}
+            </p>
+          </div>
+          <Switch
+            checked={tidyEnabled}
+            disabled={busy !== null}
+            aria-label={gt`Enable Memory Upkeep`}
+            data-testid="bot-proactive-tidy-toggle"
+            onCheckedChange={(checked) => {
+              setTidyEnabled(checked);
+              setDirty(true);
+            }}
+          />
+        </div>
+        <ScheduleEditor
+          key={`tidy:${botId}`}
+          value={tidySchedule}
+          defaultTimeZone={defaultTimeZone}
+          testIdPrefix="bot-proactive-tidy-schedule"
+          disabled={busy !== null}
+          onChange={(schedule) => {
+            setTidySchedule(schedule);
+            setDirty(true);
+          }}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="micro"
+            variant="outline"
+            disabled={busy !== null}
+            data-testid="bot-proactive-tidy-now"
+            onClick={() => void runNow("tidy_up")}
+          >
+            {busy === "tidy_up" ? <Spinner size="xs" /> : <PlayIcon />}
+            {gt`Tidy now`}
+          </Button>
+          {undoRevisionId !== null ? (
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              disabled={busy !== null}
+              data-testid="bot-proactive-undo-tidy"
+              onClick={() => void undoTidy()}
+            >
+              {busy === "undo-tidy" ? <Spinner size="xs" /> : <Undo2Icon />}
+              {gt`Undo last tidy`}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      <div>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy !== null || !dirty || !schedulesValid}
+          data-testid="bot-proactive-save"
+          onClick={() => void save()}
+        >
+          {busy === "save" ? <Spinner size="xs" /> : null}
+          {gt`Save proactive settings`}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 function automationPromptText(automation: BotAutomationView): string {
   const prompt = automation.config.prompt;
   return typeof prompt === "string" ? prompt : "";
@@ -1756,198 +2659,199 @@ export function AutomationsPanel({
   ];
 
   return (
-    <section
-      data-testid="bot-automations-panel"
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
-          <h2 className="font-medium text-sm">{gt`Automations`}</h2>
-          <Badge size="sm" variant="secondary">
-            {controller.automations.length}
-          </Badge>
-        </div>
-        <Button
-          type="button"
-          size="icon-xs"
-          variant="ghost-muted"
-          aria-label={gt`Refresh automations`}
-          disabled={busy !== null}
-          onClick={() => void useBotsStore.getState().loadAutomations(botId)}
-        >
-          <RefreshCwIcon />
-        </Button>
-      </div>
-
-      {error !== null ? (
-        <Alert variant="error" size="compact">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      ) : null}
-
-      {controller.automations.length === 0 ? (
-        <p className="text-muted-foreground text-sm">{gt`No automations yet.`}</p>
-      ) : (
-        <ul className="flex flex-col gap-2">
-          {controller.automations.map((automation) => {
-            const lastRun =
-              controller.automationRuns.find(
-                (run) => run.automationId === automation.automationId,
-              ) ?? null;
-            const promptText = automationPromptText(automation);
-            return (
-              <li
-                key={automation.automationId}
-                data-testid={`bot-automation-${automation.automationId}`}
-                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
-              >
-                <div className="flex flex-wrap items-start gap-2">
-                  <span className="min-w-0 flex-1 truncate font-medium text-sm">
-                    {automation.name}
-                  </span>
-                  <Badge size="sm" variant={automationStatusVariant(automation.status)}>
-                    {automationStatusLabel(gt, automation.status)}
-                  </Badge>
-                </div>
-                <span className="truncate text-2xs text-muted-foreground">
-                  {automation.schedule ?? gt`No schedule`} · {automation.timeZone}
-                </span>
-                {promptText.length > 0 ? (
-                  <p className="line-clamp-2 text-muted-foreground text-xs">{promptText}</p>
-                ) : null}
-                <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
-                  <span>
-                    {automation.nextRunAt === null
-                      ? gt`No next run`
-                      : gt`Next: ${new Date(automation.nextRunAt).toLocaleString()}`}
-                  </span>
-                  {lastRun !== null ? (
-                    <Badge size="sm" variant="outline">
-                      {automationRunStatusLabel(gt, lastRun.status)}
-                    </Badge>
-                  ) : null}
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="outline"
-                    disabled={busy !== null}
-                    onClick={() => toggle(automation)}
-                  >
-                    {automation.enabled ? <PauseIcon /> : <PlayIcon />}
-                    {automation.enabled ? gt`Pause` : gt`Resume`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="outline"
-                    disabled={busy !== null}
-                    onClick={() => runNow(automation.automationId)}
-                  >
-                    <PlayIcon />
-                    {gt`Run now`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="ghost-muted"
-                    disabled={busy !== null}
-                    onClick={() => startEditing(automation)}
-                  >
-                    {gt`Edit`}
-                  </Button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
-        <span className="font-medium text-xs">
-          {editingId === null ? gt`New automation` : gt`Edit automation`}
-        </span>
-        <Input
-          value={title}
-          disabled={busy !== null}
-          onChange={(event) => setTitle(event.currentTarget.value)}
-          placeholder={gt`Automation title`}
-          aria-label={gt`Automation title`}
-        />
-        <div className="grid gap-2 sm:grid-cols-2">
-          <Input
-            value={schedule}
-            disabled={busy !== null}
-            onChange={(event) => setSchedule(event.currentTarget.value)}
-            placeholder={gt`Schedule`}
-            aria-label={gt`Automation schedule`}
-          />
-          <Input
-            value={timeZone}
-            disabled={busy !== null}
-            onChange={(event) => setTimeZone(event.currentTarget.value)}
-            placeholder={defaultAutomationTimeZone()}
-            aria-label={gt`Automation time zone`}
-          />
-        </div>
-        <Select
-          items={deliveryItems}
-          value={deliveryTarget}
-          onValueChange={(value) => {
-            if (typeof value === "string") setDeliveryTarget(value);
-          }}
-        >
-          <SelectTrigger size="sm" aria-label={gt`Automation delivery`}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectPopup>
-            {deliveryItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-        <Textarea
-          rows={2}
-          value={prompt}
-          disabled={busy !== null}
-          onChange={(event) => setPrompt(event.currentTarget.value)}
-          placeholder={gt`Prompt for the Bot`}
-          aria-label={gt`Automation prompt`}
-        />
-        <div className="flex flex-wrap gap-2">
+    <div className="flex flex-col gap-4">
+      <ProactivePanel controller={controller} botId={botId} />
+      <section
+        data-testid="bot-automations-panel"
+        className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
+            <h2 className="font-medium text-sm">{gt`Automations`}</h2>
+            <Badge size="sm" variant="secondary">
+              {controller.automations.length}
+            </Badge>
+          </div>
           <Button
             type="button"
-            size="sm"
-            disabled={
-              busy !== null ||
-              title.trim().length === 0 ||
-              prompt.trim().length === 0 ||
-              schedule.trim().length === 0 ||
-              timeZone.trim().length === 0
-            }
-            onClick={submit}
+            size="icon-xs"
+            variant="ghost-muted"
+            aria-label={gt`Refresh automations`}
+            disabled={busy !== null}
+            onClick={() => void useBotsStore.getState().loadAutomations(botId)}
           >
-            {busy === "upsert" ? <Spinner size="xs" /> : <WorkflowIcon />}
-            {editingId === null ? gt`Create automation` : gt`Update automation`}
+            <RefreshCwIcon />
           </Button>
-          {editingId !== null ? (
+        </div>
+
+        {error !== null ? (
+          <Alert variant="error" size="compact">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        {controller.automations.length === 0 ? (
+          <p className="text-muted-foreground text-sm">{gt`No automations yet.`}</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {controller.automations.map((automation) => {
+              const lastRun =
+                controller.automationRuns.find(
+                  (run) => run.automationId === automation.automationId,
+                ) ?? null;
+              const promptText = automationPromptText(automation);
+              return (
+                <li
+                  key={automation.automationId}
+                  data-testid={`bot-automation-${automation.automationId}`}
+                  className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
+                >
+                  <div className="flex flex-wrap items-start gap-2">
+                    <span className="min-w-0 flex-1 truncate font-medium text-sm">
+                      {automation.name}
+                    </span>
+                    <Badge size="sm" variant={automationStatusVariant(automation.status)}>
+                      {automationStatusLabel(gt, automation.status)}
+                    </Badge>
+                  </div>
+                  <span
+                    data-testid={`bot-automation-schedule-label-${automation.automationId}`}
+                    className="truncate text-2xs text-muted-foreground"
+                  >
+                    {humanizeBotSchedule(automation.schedule, automation.timeZone)} ·{" "}
+                    {automation.timeZone}
+                  </span>
+                  {promptText.length > 0 ? (
+                    <p className="line-clamp-2 text-muted-foreground text-xs">{promptText}</p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+                    <span>
+                      {automation.nextRunAt === null
+                        ? gt`No next run`
+                        : gt`Next: ${new Date(automation.nextRunAt).toLocaleString()}`}
+                    </span>
+                    {lastRun !== null ? (
+                      <Badge size="sm" variant="outline">
+                        {automationRunStatusLabel(gt, lastRun.status)}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      type="button"
+                      size="micro"
+                      variant="outline"
+                      disabled={busy !== null}
+                      onClick={() => toggle(automation)}
+                    >
+                      {automation.enabled ? <PauseIcon /> : <PlayIcon />}
+                      {automation.enabled ? gt`Pause` : gt`Resume`}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="micro"
+                      variant="outline"
+                      disabled={busy !== null}
+                      onClick={() => runNow(automation.automationId)}
+                    >
+                      <PlayIcon />
+                      {gt`Run now`}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="micro"
+                      variant="ghost-muted"
+                      disabled={busy !== null}
+                      onClick={() => startEditing(automation)}
+                    >
+                      {gt`Edit`}
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
+          <span className="font-medium text-xs">
+            {editingId === null ? gt`New automation` : gt`Edit automation`}
+          </span>
+          <Input
+            value={title}
+            disabled={busy !== null}
+            onChange={(event) => setTitle(event.currentTarget.value)}
+            placeholder={gt`Automation title`}
+            aria-label={gt`Automation title`}
+          />
+          <ScheduleEditor
+            key={editingId ?? "new"}
+            value={schedule}
+            timeZone={timeZone}
+            defaultTimeZone={defaultAutomationTimeZone()}
+            testIdPrefix="bot-automation-schedule"
+            disabled={busy !== null}
+            onChange={setSchedule}
+            onTimeZoneChange={setTimeZone}
+          />
+          <Select
+            items={deliveryItems}
+            value={deliveryTarget}
+            onValueChange={(value) => {
+              if (typeof value === "string") setDeliveryTarget(value);
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={gt`Automation delivery`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {deliveryItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          <Textarea
+            rows={2}
+            value={prompt}
+            disabled={busy !== null}
+            onChange={(event) => setPrompt(event.currentTarget.value)}
+            placeholder={gt`Prompt for the Bot`}
+            aria-label={gt`Automation prompt`}
+          />
+          <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               size="sm"
-              variant="outline"
-              disabled={busy !== null}
-              onClick={resetForm}
+              disabled={
+                busy !== null ||
+                title.trim().length === 0 ||
+                prompt.trim().length === 0 ||
+                schedule.trim().length === 0 ||
+                timeZone.trim().length === 0
+              }
+              onClick={submit}
             >
-              {gt`Cancel`}
+              {busy === "upsert" ? <Spinner size="xs" /> : <WorkflowIcon />}
+              {editingId === null ? gt`Create automation` : gt`Update automation`}
             </Button>
-          ) : null}
+            {editingId !== null ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy !== null}
+                onClick={resetForm}
+              >
+                {gt`Cancel`}
+              </Button>
+            ) : null}
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
   );
 }
 
@@ -1978,6 +2882,64 @@ function connectorPlatformLabel(
   }
 }
 
+export interface BotConnectorCredentialFields {
+  readonly botToken: string;
+  readonly apiBaseUrl: string;
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly verificationToken: string;
+  readonly signingSecret: string;
+}
+
+export const EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS: BotConnectorCredentialFields = {
+  botToken: "",
+  apiBaseUrl: "",
+  appId: "",
+  appSecret: "",
+  verificationToken: "",
+  signingSecret: "",
+};
+
+/** Maps the form's secret fields to the write-only credentials payload; blank fields are omitted. */
+export function buildBotConnectorCredentials(
+  platform: BotConnectorPlatform,
+  fields: BotConnectorCredentialFields,
+): BotConnectorCredentials | undefined {
+  const trim = (value: string) => value.trim();
+  if (platform === "telegram") {
+    const botToken = trim(fields.botToken);
+    const apiBaseUrl = trim(fields.apiBaseUrl);
+    if (botToken.length === 0 && apiBaseUrl.length === 0) return undefined;
+    return {
+      ...(botToken.length === 0 ? {} : { botToken }),
+      ...(apiBaseUrl.length === 0 ? {} : { apiBaseUrl }),
+    };
+  }
+  const appId = trim(fields.appId);
+  const appSecret = trim(fields.appSecret);
+  const verificationToken = trim(fields.verificationToken);
+  const signingSecret = trim(fields.signingSecret);
+  if (
+    appId.length === 0 &&
+    appSecret.length === 0 &&
+    verificationToken.length === 0 &&
+    signingSecret.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    ...(appId.length === 0 ? {} : { appId }),
+    ...(appSecret.length === 0 ? {} : { appSecret }),
+    ...(verificationToken.length === 0 ? {} : { verificationToken }),
+    ...(signingSecret.length === 0 ? {} : { signingSecret }),
+  };
+}
+
+export function larkWebhookPath(accountId: string): string {
+  const trimmed = accountId.trim();
+  return `/bot-connectors/lark/webhook/${trimmed.length === 0 ? "<accountId>" : trimmed}`;
+}
+
 export function ConnectorsPanel({
   controller,
   botId,
@@ -1991,6 +2953,9 @@ export function ConnectorsPanel({
   const [displayName, setDisplayName] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [allowedSenderIds, setAllowedSenderIds] = useState("");
+  const [credentials, setCredentials] = useState<BotConnectorCredentialFields>(
+    EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
+  );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -1999,6 +2964,10 @@ export function ConnectorsPanel({
     void useBotsStore.getState().loadConnectors(botId);
   }, [botId]);
 
+  const updateCredential = (key: keyof BotConnectorCredentialFields, value: string) => {
+    setCredentials((current) => ({ ...current, [key]: value }));
+  };
+
   const connect = () => {
     const nextAccountId = accountId.trim();
     if (nextAccountId.length === 0 || busy !== null) return;
@@ -2006,6 +2975,7 @@ export function ConnectorsPanel({
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
+    const nextCredentials = buildBotConnectorCredentials(platform, credentials);
     setBusy("connect");
     setError(null);
     void useBotsStore
@@ -2016,6 +2986,7 @@ export function ConnectorsPanel({
         ...(displayName.trim().length === 0 ? {} : { displayName: displayName.trim() }),
         ...(pairingCode.trim().length === 0 ? {} : { pairingCode: pairingCode.trim() }),
         ...(senderIds.length === 0 ? {} : { allowedSenderIds: senderIds }),
+        ...(nextCredentials === undefined ? {} : { credentials: nextCredentials }),
       })
       .then((result) => {
         if (!result.ok) {
@@ -2026,6 +2997,8 @@ export function ConnectorsPanel({
         setDisplayName("");
         setPairingCode("");
         setAllowedSenderIds("");
+        // Secrets are write-only: wipe them from memory as soon as the server accepts them.
+        setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS);
       })
       .finally(() => setBusy(null));
   };
@@ -2076,7 +3049,7 @@ export function ConnectorsPanel({
       </div>
 
       {error !== null ? (
-        <Alert variant="error" size="compact">
+        <Alert variant="error" size="compact" data-testid="bot-connector-error">
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       ) : null}
@@ -2138,45 +3111,196 @@ export function ConnectorsPanel({
             ))}
           </SelectPopup>
         </Select>
-        <Input
-          value={accountId}
-          disabled={busy !== null}
-          onChange={(event) => setAccountId(event.currentTarget.value)}
-          placeholder={gt`Account ID`}
-          aria-label={gt`Connector account ID`}
-        />
-        <Input
-          value={displayName}
-          disabled={busy !== null}
-          onChange={(event) => setDisplayName(event.currentTarget.value)}
-          placeholder={gt`Display name (optional)`}
-          aria-label={gt`Connector display name`}
-        />
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="bot-connector-account-id">{gt`Account ID`}</Label>
           <Input
-            value={pairingCode}
+            id="bot-connector-account-id"
+            size="compact"
+            value={accountId}
             disabled={busy !== null}
-            onChange={(event) => setPairingCode(event.currentTarget.value)}
-            placeholder={gt`Pairing code (optional)`}
-            aria-label={gt`Connector pairing code`}
-          />
-          <Input
-            value={allowedSenderIds}
-            disabled={busy !== null}
-            onChange={(event) => setAllowedSenderIds(event.currentTarget.value)}
-            placeholder={gt`Allowed sender IDs (comma separated)`}
-            aria-label={gt`Connector allowed sender IDs`}
+            onChange={(event) => setAccountId(event.currentTarget.value)}
+            placeholder={gt`Account ID`}
+            aria-label={gt`Connector account ID`}
+            data-testid="bot-connector-account-id"
           />
         </div>
-        <Button
-          type="button"
-          size="sm"
-          disabled={busy !== null || accountId.trim().length === 0}
-          onClick={connect}
+
+        {platform === "telegram" ? (
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="bot-connector-token">{gt`Bot token`}</Label>
+            <Input
+              id="bot-connector-token"
+              size="compact"
+              type="password"
+              autoComplete="off"
+              value={credentials.botToken}
+              disabled={busy !== null}
+              onChange={(event) => updateCredential("botToken", event.currentTarget.value)}
+              placeholder={gt`Paste bot token`}
+              data-testid="bot-connector-token"
+            />
+            <p className="text-muted-foreground text-2xs">
+              {gt`Create a bot with @BotFather and paste its token here.`}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-lark-app-id">{gt`App ID`}</Label>
+              <Input
+                id="bot-connector-lark-app-id"
+                size="compact"
+                value={credentials.appId}
+                disabled={busy !== null}
+                onChange={(event) => updateCredential("appId", event.currentTarget.value)}
+                placeholder={gt`App ID`}
+                data-testid="bot-connector-lark-app-id"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-lark-app-secret">{gt`App secret`}</Label>
+              <Input
+                id="bot-connector-lark-app-secret"
+                size="compact"
+                type="password"
+                autoComplete="off"
+                value={credentials.appSecret}
+                disabled={busy !== null}
+                onChange={(event) => updateCredential("appSecret", event.currentTarget.value)}
+                placeholder={gt`App secret`}
+                data-testid="bot-connector-lark-app-secret"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-lark-verification">{gt`Verification token`}</Label>
+              <Input
+                id="bot-connector-lark-verification"
+                size="compact"
+                type="password"
+                autoComplete="off"
+                value={credentials.verificationToken}
+                disabled={busy !== null}
+                onChange={(event) =>
+                  updateCredential("verificationToken", event.currentTarget.value)
+                }
+                placeholder={gt`Verification token`}
+                data-testid="bot-connector-lark-verification"
+              />
+            </div>
+          </>
+        )}
+
+        <details
+          className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
+          data-testid="bot-connector-advanced"
         >
-          {busy === "connect" ? <Spinner size="xs" /> : <PlugIcon />}
-          {gt`Connect`}
-        </Button>
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+            <span className="min-w-0 flex-1">{gt`Advanced`}</span>
+            <ChevronDownIcon
+              aria-hidden
+              className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+            />
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-display-name">{gt`Display name`}</Label>
+              <Input
+                id="bot-connector-display-name"
+                size="compact"
+                value={displayName}
+                disabled={busy !== null}
+                onChange={(event) => setDisplayName(event.currentTarget.value)}
+                placeholder={gt`Display name (optional)`}
+                aria-label={gt`Connector display name`}
+                data-testid="bot-connector-display-name"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-pairing-code">{gt`Pairing code`}</Label>
+              <Input
+                id="bot-connector-pairing-code"
+                size="compact"
+                value={pairingCode}
+                disabled={busy !== null}
+                onChange={(event) => setPairingCode(event.currentTarget.value)}
+                placeholder={gt`Pairing code (optional)`}
+                aria-label={gt`Connector pairing code`}
+                data-testid="bot-connector-pairing-code"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-connector-allowed-senders">{gt`Allowed sender IDs`}</Label>
+              <Input
+                id="bot-connector-allowed-senders"
+                size="compact"
+                value={allowedSenderIds}
+                disabled={busy !== null}
+                onChange={(event) => setAllowedSenderIds(event.currentTarget.value)}
+                placeholder={gt`Allowed sender IDs (comma separated)`}
+                aria-label={gt`Connector allowed sender IDs`}
+                data-testid="bot-connector-allowed-senders"
+              />
+            </div>
+            {platform === "telegram" ? (
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="bot-connector-api-base">{gt`API base URL`}</Label>
+                <Input
+                  id="bot-connector-api-base"
+                  size="compact"
+                  value={credentials.apiBaseUrl}
+                  disabled={busy !== null}
+                  onChange={(event) => updateCredential("apiBaseUrl", event.currentTarget.value)}
+                  placeholder={gt`Optional API base URL`}
+                  data-testid="bot-connector-api-base"
+                />
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="bot-connector-lark-signing">{gt`Signing secret`}</Label>
+                  <Input
+                    id="bot-connector-lark-signing"
+                    size="compact"
+                    type="password"
+                    autoComplete="off"
+                    value={credentials.signingSecret}
+                    disabled={busy !== null}
+                    onChange={(event) =>
+                      updateCredential("signingSecret", event.currentTarget.value)
+                    }
+                    placeholder={gt`Signing secret (optional)`}
+                    data-testid="bot-connector-lark-signing"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="bot-connector-webhook-hint">{gt`Webhook path`}</Label>
+                  <Input
+                    id="bot-connector-webhook-hint"
+                    size="compact"
+                    font="mono"
+                    readOnly
+                    value={larkWebhookPath(accountId)}
+                    aria-label={gt`Lark webhook path`}
+                    data-testid="bot-connector-webhook-hint"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        </details>
+
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy !== null || accountId.trim().length === 0}
+            data-testid="bot-connector-submit"
+            onClick={connect}
+          >
+            {busy === "connect" ? <Spinner size="xs" /> : <PlugIcon />}
+            {gt`Connect`}
+          </Button>
+        </div>
       </div>
     </section>
   );

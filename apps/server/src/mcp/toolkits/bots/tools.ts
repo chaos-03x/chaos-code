@@ -267,6 +267,18 @@ const BotWorkerReportTool = Tool.make("bot_worker_report", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotSuggestTool = Tool.make("bot_suggest", {
+  ...shared,
+  description:
+    "Suggest a next step for the bot owner's Suggestions list. A read-only look-around run may call this: at most 5 suggestions per run; a title dismissed in the last 30 days, a started title in the last 14 days, a repeat this run, and credentials in the text or link are refused with the reason in `refusal`.",
+  parameters: BotMcpService.BotSuggestInputSchema,
+  success: BotMcpService.BotSuggestResultSchema,
+})
+  .annotate(Tool.Title, "Suggest a next step")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 export const BotToolkit = Toolkit.make(
   BotMemoryReadTool,
   BotMemoryWriteTool,
@@ -286,4 +298,5 @@ export const BotToolkit = Toolkit.make(
   BotWorkerDispatchTool,
   BotWorkerListTool,
   BotWorkerReportTool,
+  BotSuggestTool,
 );

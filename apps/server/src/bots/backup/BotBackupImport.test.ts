@@ -290,7 +290,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 5);
+        assert.equal(verification.manifest.db.schemaVersion, 6);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1618,7 +1618,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 5);
+        assert.equal(outcome.restored.schemaVersion, 6);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),

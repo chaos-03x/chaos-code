@@ -7,8 +7,9 @@ import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
-import { resolveBotEnvironmentId } from "./botLogic";
+import { mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
 import { resolveBotHomeThreadTarget, useMobileBots } from "./useMobileBots";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 
@@ -35,6 +36,34 @@ function NeedsYouBadge(props: { readonly count: number }) {
     >
       <Text className="text-[11px] font-t3-bold text-warning-foreground">{props.count}</Text>
     </View>
+  );
+}
+
+function FolderPill(props: {
+  readonly label: string;
+  readonly selected: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ selected: props.selected }}
+      onPress={props.onPress}
+      className={cn(
+        "min-h-11 items-center justify-center rounded-full px-3.5 active:opacity-75",
+        props.selected ? "bg-primary" : "bg-subtle",
+      )}
+    >
+      <Text
+        className={cn(
+          "text-sm font-t3-medium",
+          props.selected ? "text-primary-foreground" : "text-foreground-muted",
+        )}
+      >
+        {props.label}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -110,8 +139,14 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     environments,
   });
   const active = useFocusAndForeground();
-  const { bots, loading, error, disabled, refresh } = useMobileBots(environmentId, active);
+  const { bots, folders, loading, error, disabled, refresh } = useMobileBots(environmentId, active);
   const [openingBotId, setOpeningBotId] = useState<string | null>(null);
+  const [folderFilter, setFolderFilter] = useState<string | null>(null);
+  const activeFolderFilter =
+    folderFilter !== null && folders.some((folder) => folder.folderId === folderFilter)
+      ? folderFilter
+      : null;
+  const visibleBots = mobileBotsForFolderView(bots, folders, activeFolderFilter);
 
   const openCreate = () => {
     navigation.navigate(
@@ -196,21 +231,50 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           <Text className="text-sm text-foreground-muted">{gt`Create a bot`}</Text>
         </Pressable>
       ) : (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ gap: 8 }}
-        >
-          {bots.map((bot) => (
-            <BotChip
-              key={String(bot.id)}
-              bot={bot}
-              opening={openingBotId === String(bot.id)}
-              onPress={() => void openBot(bot)}
-              onOpenInfo={() => openBotHome(bot)}
-            />
-          ))}
-        </ScrollView>
+        <View className="gap-2">
+          {folders.length > 0 ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 8 }}
+            >
+              <FolderPill
+                label={gt`All`}
+                selected={activeFolderFilter === null}
+                onPress={() => setFolderFilter(null)}
+              />
+              {folders.map((folder) => (
+                <FolderPill
+                  key={folder.folderId}
+                  label={folder.name}
+                  selected={activeFolderFilter === folder.folderId}
+                  onPress={() => setFolderFilter(folder.folderId)}
+                />
+              ))}
+            </ScrollView>
+          ) : null}
+          {visibleBots.length === 0 ? (
+            <Text className="px-1 text-sm text-foreground-muted">
+              {gt`No bots in this folder yet.`}
+            </Text>
+          ) : (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 8 }}
+            >
+              {visibleBots.map((bot) => (
+                <BotChip
+                  key={String(bot.id)}
+                  bot={bot}
+                  opening={openingBotId === String(bot.id)}
+                  onPress={() => void openBot(bot)}
+                  onOpenInfo={() => openBotHome(bot)}
+                />
+              ))}
+            </ScrollView>
+          )}
+        </View>
       )}
     </View>
   );

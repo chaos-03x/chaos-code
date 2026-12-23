@@ -1,11 +1,18 @@
-import { type BotId, type BotSummary, type EnvironmentId } from "@t3tools/contracts";
+import {
+  type BotFolderView,
+  type BotId,
+  type BotSummary,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { filterBotsByQuery, sortBotsForHeader } from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
 import {
   BotIcon,
   ChevronDownIcon,
   CircleAlertIcon,
+  FolderIcon,
   HandIcon,
+  PinIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -35,11 +42,54 @@ export interface BotTopBarProps {
   readonly busy: boolean;
   readonly activeThreadLabel?: string | null;
   readonly activeThreadIsBotBound?: boolean | undefined;
+  readonly folders?: ReadonlyArray<BotFolderView> | undefined;
   readonly onSelectEnvironment: (environmentId: EnvironmentId) => void;
   readonly onSelectBot: (botId: BotId) => void;
   readonly onCreateBot: () => void;
+  readonly onToggleFolderCollapsed?: ((folder: BotFolderView) => void) | undefined;
   readonly onHandToBot?: (() => void) | undefined;
   readonly onRetry: () => void;
+}
+
+export interface BotHeaderFolderGroup {
+  readonly folder: BotFolderView;
+  readonly bots: ReadonlyArray<BotSummary>;
+}
+
+export interface BotHeaderLayout {
+  readonly pinned: ReadonlyArray<BotSummary>;
+  readonly folders: ReadonlyArray<BotHeaderFolderGroup>;
+  readonly ungrouped: ReadonlyArray<BotSummary>;
+}
+
+/**
+ * Pins first, then persisted folders in position order, then ungrouped Bots. Search filters every
+ * group in one pass so a folded folder never hides a match.
+ */
+export function groupBotsForHeader(
+  bots: ReadonlyArray<BotSummary>,
+  folders: ReadonlyArray<BotFolderView>,
+  query: string,
+): BotHeaderLayout {
+  const visible = filterBotsByQuery(sortBotsForHeader(bots, null), query);
+  const orderedFolders = [...folders].sort(
+    (left, right) => left.position - right.position || left.folderId.localeCompare(right.folderId),
+  );
+  const folderIds = new Set(orderedFolders.map((folder) => folder.folderId));
+  const pinned: BotSummary[] = [];
+  const remaining: BotSummary[] = [];
+  for (const bot of visible) {
+    if (bot.pinned === true) pinned.push(bot);
+    else remaining.push(bot);
+  }
+  const foldersWithBots = orderedFolders.map((folder) => ({
+    folder,
+    bots: remaining.filter((bot) => bot.folderId === folder.folderId),
+  }));
+  const ungrouped = remaining.filter(
+    (bot) => bot.folderId === null || bot.folderId === undefined || !folderIds.has(bot.folderId),
+  );
+  return { pinned, folders: foldersWithBots, ungrouped };
 }
 
 function sliceGraphemes(value: string, limit: number): string {
@@ -99,17 +149,26 @@ export function BotTopBar({
   busy,
   activeThreadLabel,
   activeThreadIsBotBound,
+  folders: foldersProp,
   onSelectEnvironment,
   onSelectBot,
   onCreateBot,
+  onToggleFolderCollapsed,
   onHandToBot,
   onRetry,
 }: BotTopBarProps) {
   const gt = useGT();
   const [filterQuery, setFilterQuery] = useState("");
   const [collapsed, setCollapsed] = useState(false);
+  const folders = foldersProp ?? [];
   const sortedBots = sortBotsForHeader(bots, activeBotId);
   const visibleBots = filterBotsByQuery(sortedBots, filterQuery);
+  const layout = groupBotsForHeader(bots, folders, filterQuery);
+  const searching = filterQuery.trim().length > 0;
+  const visibleFolders = searching
+    ? layout.folders.filter((group) => group.bots.length > 0)
+    : layout.folders;
+  const hasGroupedLayout = folders.length > 0;
   const selectedMachine = machines.find((machine) => machine.environmentId === environmentId);
   const showUnavailable = status === "unavailable" || disabled;
   const showError = status === "error" && error !== null;
@@ -122,6 +181,44 @@ export function BotTopBar({
     value: machine.environmentId,
     label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
   }));
+
+  const renderChip = (bot: BotSummary) => {
+    const active = bot.id === activeBotId;
+    return (
+      <li key={bot.id} className="max-w-full">
+        <button
+          type="button"
+          aria-pressed={active}
+          aria-label={
+            bot.needsYou > 0
+              ? gt`${{ name: bot.name }}, ${{ count: bot.needsYou }} need you`
+              : bot.name
+          }
+          data-testid={`bot-chip-${bot.id}`}
+          onClick={() => onSelectBot(bot.id)}
+          className={cn(
+            "flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-1 text-left text-xs transition-colors",
+            active
+              ? "border-sidebar-border bg-sidebar-row-selected text-sidebar-foreground"
+              : "border-transparent text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+          )}
+        >
+          <BotAvatar bot={bot} className="size-5 text-3xs" />
+          <span className="max-w-28 truncate font-medium">{bot.name}</span>
+          {bot.needsYou > 0 ? (
+            <Badge size="sm" variant="warning">
+              {bot.needsYou}
+            </Badge>
+          ) : bot.working > 0 ? (
+            <span
+              aria-label={gt`${{ count: bot.working }} working`}
+              className="size-1.5 shrink-0 rounded-full bg-info"
+            />
+          ) : null}
+        </button>
+      </li>
+    );
+  };
 
   return (
     <section
@@ -297,54 +394,99 @@ export function BotTopBar({
                   ) : null}
                 </div>
               ) : null}
-              <ul
-                aria-label={gt`Bots`}
-                className="flex min-w-0 flex-wrap gap-1"
-                data-testid="bots-chips"
-              >
-                {visibleBots.map((bot) => {
-                  const active = bot.id === activeBotId;
-                  return (
-                    <li key={bot.id} className="max-w-full">
-                      <button
-                        type="button"
-                        aria-pressed={active}
-                        aria-label={
-                          bot.needsYou > 0
-                            ? gt`${{ name: bot.name }}, ${{ count: bot.needsYou }} need you`
-                            : bot.name
-                        }
-                        data-testid={`bot-chip-${bot.id}`}
-                        onClick={() => onSelectBot(bot.id)}
-                        className={cn(
-                          "flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-1 text-left text-xs transition-colors",
-                          active
-                            ? "border-sidebar-border bg-sidebar-row-selected text-sidebar-foreground"
-                            : "border-transparent text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
-                        )}
+              {hasGroupedLayout ? (
+                <>
+                  {layout.pinned.length > 0 ? (
+                    <div className="flex flex-col gap-1" data-testid="bots-pinned-group">
+                      <span className="flex items-center gap-1 px-0.5 text-2xs text-sidebar-muted-foreground">
+                        <PinIcon aria-hidden className="size-3" />
+                        <T>Pinned</T>
+                      </span>
+                      <ul
+                        aria-label={gt`Pinned bots`}
+                        className="flex min-w-0 flex-wrap gap-1"
+                        data-testid="bots-pinned-chips"
                       >
-                        <BotAvatar bot={bot} className="size-5 text-3xs" />
-                        <span className="max-w-28 truncate font-medium">{bot.name}</span>
-                        {bot.needsYou > 0 ? (
-                          <Badge size="sm" variant="warning">
-                            {bot.needsYou}
-                          </Badge>
-                        ) : bot.working > 0 ? (
-                          <span
-                            aria-label={gt`${{ count: bot.working }} working`}
-                            className="size-1.5 shrink-0 rounded-full bg-info"
+                        {layout.pinned.map(renderChip)}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {visibleFolders.map(({ folder, bots: folderBots }) => {
+                    const expanded = !folder.collapsed || searching;
+                    return (
+                      <div
+                        key={folder.folderId}
+                        className="flex flex-col gap-1"
+                        data-testid={`bot-folder-${folder.folderId}`}
+                      >
+                        <button
+                          type="button"
+                          aria-expanded={expanded}
+                          data-testid={`bot-folder-toggle-${folder.folderId}`}
+                          onClick={() => onToggleFolderCollapsed?.(folder)}
+                          className="flex min-w-0 items-center gap-1 rounded-md px-0.5 py-0.5 text-left text-2xs text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                        >
+                          <ChevronDownIcon
+                            aria-hidden
+                            className={cn(
+                              "size-3 shrink-0 transition-transform",
+                              !expanded && "-rotate-90",
+                            )}
                           />
+                          <FolderIcon aria-hidden className="size-3 shrink-0" />
+                          <span className="min-w-0 flex-1 truncate font-medium">{folder.name}</span>
+                          <span className="shrink-0 tabular-nums">{folderBots.length}</span>
+                        </button>
+                        {expanded ? (
+                          folderBots.length > 0 ? (
+                            <ul
+                              aria-label={folder.name}
+                              className="flex min-w-0 flex-wrap gap-1"
+                              data-testid={`bot-folder-chips-${folder.folderId}`}
+                            >
+                              {folderBots.map(renderChip)}
+                            </ul>
+                          ) : !searching ? (
+                            <p className="px-1 py-0.5 text-2xs text-sidebar-muted-foreground">
+                              <T>Empty folder</T>
+                            </p>
+                          ) : null
                         ) : null}
-                      </button>
+                      </div>
+                    );
+                  })}
+                  {layout.ungrouped.length > 0 ||
+                  (layout.pinned.length === 0 && visibleFolders.length === 0) ? (
+                    <ul
+                      aria-label={gt`Bots`}
+                      className="flex min-w-0 flex-wrap gap-1"
+                      data-testid="bots-chips"
+                    >
+                      {layout.ungrouped.map(renderChip)}
+                      {layout.ungrouped.length === 0 &&
+                      layout.pinned.length === 0 &&
+                      visibleFolders.length === 0 ? (
+                        <li className="px-1 py-1 text-sidebar-muted-foreground text-xs">
+                          <T>No matching bots</T>
+                        </li>
+                      ) : null}
+                    </ul>
+                  ) : null}
+                </>
+              ) : (
+                <ul
+                  aria-label={gt`Bots`}
+                  className="flex min-w-0 flex-wrap gap-1"
+                  data-testid="bots-chips"
+                >
+                  {visibleBots.map(renderChip)}
+                  {visibleBots.length === 0 ? (
+                    <li className="px-1 py-1 text-sidebar-muted-foreground text-xs">
+                      <T>No matching bots</T>
                     </li>
-                  );
-                })}
-                {visibleBots.length === 0 ? (
-                  <li className="px-1 py-1 text-sidebar-muted-foreground text-xs">
-                    <T>No matching bots</T>
-                  </li>
-                ) : null}
-              </ul>
+                  ) : null}
+                </ul>
+              )}
             </div>
           ) : null}
 

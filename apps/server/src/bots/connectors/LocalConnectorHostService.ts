@@ -338,6 +338,7 @@ const CONNECTOR_CREDENTIAL_CONFIG_KEYS = [
   "tenantAccessToken",
   "verificationToken",
   "signingSecret",
+  "secretRef",
 ] as const;
 
 /** Account views never carry connector credentials; transports read them from the raw config. */

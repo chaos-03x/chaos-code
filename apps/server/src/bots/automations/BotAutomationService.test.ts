@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
+import * as BotMemoryTidyUpOps from "./botMemoryTidyUpOps.ts";
 import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
@@ -3291,5 +3292,333 @@ describe("BotAutomationService", () => {
           silentSchedulerLayer,
         ),
       ),
+  );
+  it.effect(
+    "A13: look-around dispatches the real model prompt with observed threads and applies bot_suggest checks",
+    () =>
+      withTempDir((stateDir) => {
+        const prompts: Array<string> = [];
+        let serviceRef: BotAutomationService.BotAutomationService["Service"] | undefined;
+        let attempts: Array<{
+          readonly title: string;
+          readonly why: string;
+          readonly ask: string;
+          readonly link?: string;
+        }> = [];
+        let outcomes: Array<BotAutomationService.RecordSuggestionResult> = [];
+        return withServices(
+          stateDir,
+          {
+            observeOpenThreads: () =>
+              Effect.succeed([
+                {
+                  threadId: "thread-open-1",
+                  title: "Release notes draft",
+                  summary: "Waiting on owner review",
+                  updatedAt: "2027-01-01T09:00:00.000Z",
+                },
+              ]),
+            dispatchLookAround: (input) =>
+              Effect.gen(function* () {
+                prompts.push(input.prompt);
+                const service = serviceRef!;
+                for (const attempt of attempts) {
+                  outcomes.push(
+                    yield* service
+                      .recordSuggestionFromTool(input.botId, {
+                        ...attempt,
+                        runId: input.runId,
+                      })
+                      .pipe(Effect.orDie),
+                  );
+                }
+                return { finalReply: "NO_REPLY" };
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            serviceRef = service;
+            const bot = yield* repository.createBot({ name: "Model Look Bot" });
+            yield* service.saveProactiveSettings(bot.botId, {
+              lookAround: { on: true, focus: "items waiting on me" },
+            });
+
+            attempts = [
+              {
+                title: "Review PR #1",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/1",
+              },
+              {
+                title: "Review PR #2",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/2",
+              },
+              {
+                title: "Review PR #3",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/3",
+              },
+              {
+                title: "Review PR #4",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/4",
+              },
+              {
+                title: "Review PR #5",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/5",
+              },
+              {
+                title: "Review PR #6",
+                why: "waiting",
+                ask: "Review it?",
+                link: "https://github.com/o/r/pull/6",
+              },
+            ];
+            const first = yield* service.runLookAroundNow(bot.botId, { nowMillis: BASE });
+            assert.equal(first.outcome, "quiet");
+            assert.lengthOf(prompts, 1);
+            assert.include(prompts[0]!, "Look around: find what is waiting on your owner");
+            assert.include(prompts[0]!, "Look for: items waiting on me");
+            assert.include(prompts[0]!, "Release notes draft");
+            assert.include(prompts[0]!, "Waiting on owner review");
+            assert.include(prompts[0]!, "call `bot_suggest`");
+            assert.include(prompts[0]!, "NO_REPLY");
+            assert.lengthOf(first.suggestions, 5);
+            assert.equal(outcomes.filter((outcome) => outcome.ok).length, 5);
+            const sixth = outcomes[5]!;
+            assert.isFalse(sixth.ok);
+            assert.equal(
+              sixth.ok ? "" : sixth.refusal,
+              "You already suggested 5 this time. Stop here.",
+            );
+            assert.isTrue(first.run?.modelWoken);
+            assert.equal(first.run?.status, "completed");
+            assert.equal(first.run?.executionStatus, "quiet");
+
+            const open = yield* service.listSuggestions(bot.botId, "open");
+            assert.lengthOf(open, 5);
+            const dismissedTitle = open[0]!.title;
+            yield* service.dismissSuggestion(open[0]!.suggestionId);
+            // The dismiss landed on the real clock; stamp it on the test's clock instead.
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE bot_automation_suggestions
+                  SET resolved_at = ${DateTime.formatIso(DateTime.makeUnsafe(BASE - 1_000))}
+                  WHERE suggestion_id = ${open[0]!.suggestionId}
+                `,
+              ),
+            );
+
+            // A dismissed title is refused for 30 days, by link or by title.
+            attempts = [
+              {
+                title: dismissedTitle.toUpperCase(),
+                why: "waiting",
+                ask: "Review it?",
+              },
+              { title: "Use ghp_abcdefghijklmnopqrstuvwxyz123456", why: "secret", ask: "Do it?" },
+            ];
+            outcomes = [];
+            const second = yield* service.runLookAroundNow(bot.botId, { nowMillis: BASE + 60_000 });
+            assert.equal(second.outcome, "quiet");
+            assert.lengthOf(prompts, 2);
+            assert.include(prompts[1]!, "They dismissed these");
+            assert.include(prompts[1]!, dismissedTitle);
+            assert.include(prompts[1]!, "Still listed");
+            assert.lengthOf(outcomes, 2);
+            assert.equal(
+              outcomes[0]!.ok ? "" : outcomes[0]!.refusal,
+              "They dismissed this recently. Don't suggest it again, in any wording.",
+            );
+            assert.equal(
+              outcomes[1]!.ok ? "" : outcomes[1]!.refusal,
+              "The request looks like it contains a credential. Leave secrets out of suggestions.",
+            );
+            assert.lengthOf(yield* service.listSuggestions(bot.botId, "open"), 4);
+          }),
+        );
+      }),
+  );
+
+  it.effect("A13: runLookAroundNow needs a runner and counts model failures to disable", () =>
+    withTempDir((stateDir) =>
+      withServices(
+        stateDir,
+        {},
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "No Runner Bot" });
+          const result = yield* service.runLookAroundNow(bot.botId, { nowMillis: BASE });
+          assert.equal(result.outcome, "runner_unavailable");
+          assert.include(result.prompt, "Look around: find what is waiting on your owner");
+          assert.lengthOf(result.suggestions, 0);
+          assert.isNull(result.run);
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "A13: memory tidy-up applies model ops to memory/<topic>.md first, writes MEMORY.md once, and undo restores it",
+    () =>
+      withTempDir((stateDir) => {
+        const prompts: Array<string> = [];
+        const memory = [
+          "# Memory",
+          "- 2026-12-01 09:00 Fact alpha",
+          "- 2026-12-01 10:00 Fact beta",
+          "- 2026-12-01 11:00 Fact gamma",
+          "- 2026-12-01 12:00 Fact delta",
+          "- 2026-12-01 13:00 Fact epsilon",
+          "- 2026-12-01 14:00 Fact zeta",
+          "- 2026-12-01 15:00 Fact eta",
+          "- 2026-12-01 16:00 Fact theta",
+          "- 2026-12-01 17:00 Always ask before merging",
+          "- 2026-12-01 18:00 Fact iota",
+        ].join("\n");
+        const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+        const ref = (index: number): string => snapshot[index]!.ref;
+        const ops = [
+          { op: "retire", line: ref(0), reason: "stale" },
+          { op: "merge", lines: [ref(1), ref(2)], keep: ref(1) },
+          { op: "demote", lines: [ref(3), ref(4)], topic: "release-steps" },
+          { op: "retire", line: ref(8), reason: "wrong" },
+        ];
+        return withServices(
+          stateDir,
+          {
+            runTidyUpModelTurn: (input) =>
+              Effect.sync(() => {
+                prompts.push(input.prompt);
+                return JSON.stringify(ops);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Ops Tidy Bot" });
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: memory,
+              baseVersion: 0,
+              clientRequestId: "seed-memory",
+            });
+
+            const result = yield* service.runTidyUp(bot.botId, {
+              clientRequestId: "tidy-ops-1",
+              nowMillis: BASE,
+            });
+            assert.lengthOf(prompts, 1);
+            assert.include(prompts[0]!, "You have no tools in this run");
+            assert.include(prompts[0]!, ref(0));
+            assert.equal(result.unchanged, false);
+            assert.equal(result.appliedCount, 3);
+            assert.lengthOf(result.skippedReasons ?? [], 1);
+            assert.deepStrictEqual(result.demotedPaths, ["memory/release-steps.md"]);
+            // Topic files are written first (revision 2); MEMORY.md is one revision after them (3).
+            assert.equal(result.revision, 3);
+            assert.isFalse(result.content.includes("Fact alpha"));
+            assert.isFalse(result.content.includes("Fact gamma"));
+            assert.isFalse(result.content.includes("Fact delta"));
+            assert.isFalse(result.content.includes("Fact epsilon"));
+            assert.isTrue(result.content.includes("Fact beta"));
+            assert.isTrue(result.content.includes("Always ask before merging"));
+
+            const demoted = yield* repository.readHomeFile(bot.botId, "memory/release-steps.md");
+            assert.equal(demoted.revision, 2);
+            assert.include(demoted.content ?? "", "# Release Steps");
+            assert.include(demoted.content ?? "", "Fact delta");
+            assert.include(demoted.content ?? "", "Fact epsilon");
+
+            const revisions = yield* repository.listMemoryRevisions(bot.botId, {
+              path: "MEMORY.md",
+            });
+            assert.deepStrictEqual(
+              revisions.map((entry) => entry.revision),
+              [1, 3],
+            );
+
+            // An unchanged reply writes no revision at all.
+            const unchanged = yield* service.runTidyUp(bot.botId, {
+              opsReplyJson: "MEMORY.md unchanged",
+              clientRequestId: "tidy-ops-2",
+              nowMillis: BASE + 1_000,
+            });
+            assert.equal(unchanged.unchanged, true);
+            assert.equal(unchanged.revision, 3);
+            assert.equal(unchanged.content, result.content);
+
+            // One undo restores the pre-tidy MEMORY.md.
+            const undone = yield* service.undoTidyUp(bot.botId, 1);
+            assert.equal(undone.undo.content, memory);
+            const restored = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+            assert.equal(restored.content, memory);
+          }),
+        );
+      }),
+  );
+  it.effect(
+    "A13: proactive tick runs the model look-around instead of local deterministic suggestions",
+    () =>
+      withTempDir((stateDir) => {
+        const prompts: Array<string> = [];
+        let serviceRef: BotAutomationService.BotAutomationService["Service"] | undefined;
+        return withServices(
+          stateDir,
+          {
+            dispatchLookAround: (input) =>
+              Effect.gen(function* () {
+                prompts.push(input.prompt);
+                yield* serviceRef!
+                  .recordSuggestionFromTool(input.botId, {
+                    title: "Review PR #9",
+                    why: "waiting on you",
+                    ask: "Review it?",
+                    runId: input.runId,
+                  })
+                  .pipe(Effect.orDie);
+                return { finalReply: null };
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            serviceRef = service;
+            const bot = yield* repository.createBot({ name: "Tick Look Bot" });
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              title: "Approve the release",
+            });
+            yield* repository.updateItem({ itemId: item.itemId, status: "needs_you" });
+            yield* service.saveProactiveSettings(bot.botId, {
+              lookAround: { on: true, every: "every-4h", weekdaysOnly: true },
+            });
+            yield* service.tick(BASE);
+            assert.lengthOf(prompts, 0);
+            yield* service.tick(at("2027-01-01T14:00:00.000Z"));
+            assert.lengthOf(prompts, 1);
+            assert.include(prompts[0]!, "Look around: find what is waiting on your owner");
+            const open = yield* service.listSuggestions(bot.botId, "open");
+            assert.lengthOf(open, 1);
+            assert.equal(open[0]?.title, "Review PR #9");
+            const runs = yield* service.listRuns(`look-around:${bot.botId}`);
+            assert.lengthOf(runs, 1);
+            assert.isTrue(runs[0]?.modelWoken);
+            assert.equal(runs[0]?.status, "completed");
+          }),
+        );
+      }),
   );
 });

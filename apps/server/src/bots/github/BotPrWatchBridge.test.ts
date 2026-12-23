@@ -1,14 +1,29 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  ProjectId,
+  SourceControlProviderKind,
+  ThreadId,
+  type PullRequestDetail,
+  type ThreadPullRequestLink,
+  type ThreadPullRequestWatch,
+} from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as PullRequestWatchReactor from "../../orchestration-v2/PullRequestWatchReactor.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotUpstreamHooks from "../runtime/BotUpstreamHooks.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as BotPrWatchBridgeModule from "./BotPrWatchBridge.ts";
@@ -861,5 +876,244 @@ describe("BotPrWatchBridge", () => {
         }),
       ),
     ),
+  );
+
+  it.effect(
+    "C5: a PullRequestWatchReactor transition flows through BotPrWatchEventHook into automation with dedupe and rearm",
+    () =>
+      withTempDir((stateDir) => {
+        const wakes: Array<string> = [];
+        const database = BotPersistence.layerBotDatabase(
+          stateDir,
+          BotSchema.BOT_FULL_MIGRATIONS,
+        ).pipe(Layer.provide(NodeServices.layer));
+        const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+        const scheduler = Layer.succeed(
+          Scheduler.Scheduler,
+          Scheduler.Scheduler.of({ register: () => Effect.void }),
+        );
+        const dependencies = Layer.merge(repository, scheduler);
+        const automationLayer = BotAutomationService.layerWithOptions({
+          dispatch: (input) =>
+            Effect.sync(() => {
+              wakes.push(`${input.automation.botId}:${input.automation.automationId}`);
+            }),
+        }).pipe(Layer.provideMerge(dependencies));
+        const bridgeAndDependencies = BotPrWatchBridgeModule.layer.pipe(
+          Layer.provideMerge(dependencies),
+        );
+        const hookLayer = Layer.unwrap(
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            return BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge);
+          }),
+        ).pipe(Layer.provideMerge(bridgeAndDependencies));
+
+        const threadId = ThreadId.make("bot-pr-watch-hook-thread");
+        const projectId = ProjectId.make("bot-pr-watch-hook-project");
+        const prKey = "github.com/owner/repo#21";
+        const startedAt = "2027-01-01T10:00:00.000Z";
+        const watch: ThreadPullRequestWatch = {
+          startedAt,
+          headSha: "sha-hook-1",
+          failedChecks: [],
+          passed: false,
+          passedChecks: [],
+          remarksThrough: startedAt,
+          remarkIds: [],
+          conflicting: false,
+          wakes: 0,
+          checksPending: true,
+        };
+        const link = {
+          host: "github.com",
+          repository: "owner/repo",
+          number: 21,
+          url: "https://github.com/owner/repo/pull/21",
+          source: "agent",
+          linkedAt: startedAt,
+          snapshot: null,
+          stack: null,
+          watch,
+        } as unknown as ThreadPullRequestLink;
+        const threads = [
+          {
+            id: threadId,
+            projectId,
+            lineage: { relationshipToParent: null },
+            settledOverride: null,
+            settledAt: null,
+            handoff: null,
+            pullRequests: [link],
+          },
+        ] as unknown as ReadonlyArray<ProjectionStore.ProjectionThreadPullRequests>;
+
+        let detailHeadSha = "sha-hook-1";
+        let detailChecks: PullRequestDetail["checks"] = [
+          { name: "ci", status: "pending", description: null, url: null, required: true },
+        ];
+        const detail = () =>
+          ({
+            provider: SourceControlProviderKind.make("github"),
+            capabilities: {
+              diff: true,
+              comment: true,
+              actions: [],
+              mergeMethods: [],
+              search: false,
+              checksAlwaysReport: true,
+              review: { inlineComment: false, reply: false, resolve: false, verdicts: [] },
+              reviewers: { request: false, listCandidates: false },
+            },
+            viewerPermissions: {
+              actions: [],
+              comment: true,
+              resolve: true,
+              verdicts: [],
+              requestReviewers: false,
+            },
+            projectId,
+            projectTitle: "PR Watch Hook",
+            workspaceRoot: "/workspace/pr-watch-hook",
+            repository: "owner/repo",
+            number: 21,
+            title: "Watched hook PR",
+            body: "",
+            url: "https://github.com/owner/repo/pull/21",
+            author: { login: "agent", name: null, avatarUrl: null },
+            state: "open",
+            isDraft: false,
+            mergeability: "mergeable",
+            additions: 1,
+            deletions: 0,
+            changedFiles: 1,
+            headBranch: "feature",
+            headSha: detailHeadSha,
+            baseBranch: "main",
+            createdAt: startedAt,
+            updatedAt: startedAt,
+            mergedAt: null,
+            closedAt: null,
+            reviewers: [],
+            labels: [],
+            checks: detailChecks,
+            mergeCapabilities: { merge: true, squash: true, rebase: true },
+            viewer: "agent",
+          }) satisfies PullRequestDetail;
+        const source: PullRequestWatchReactor.PullRequestWatchSource["Service"] = {
+          detail: () => Effect.succeed(detail()),
+          activity: () =>
+            Effect.succeed({
+              comments: [],
+              commentCount: 0,
+              commentsTruncated: false,
+              reviewThreads: [],
+              commits: [],
+            }),
+          threadComments: () => Effect.succeed({ comments: [], nextCursor: null, hasMore: false }),
+          checks: () => Effect.die("unused PullRequestWatchSource.checks"),
+          pollsChecks: () => false,
+          watchFingerprint: () => Effect.succeed(null),
+          invalidate: () => Effect.void,
+          changes: () => Effect.succeed(Stream.never),
+          withSharedProjectReads: (effect) => effect,
+        };
+        const projectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getThreadsWithPullRequests: () => Effect.succeed(threads),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const orchestratorLayer = Layer.succeed(Orchestrator.OrchestratorV2, {
+          dispatch: () => Effect.void,
+        } as unknown as Orchestrator.OrchestratorV2["Service"]);
+        const reactorLayer = Layer.mergeAll(
+          hookLayer,
+          automationLayer,
+          projectionLayer,
+          orchestratorLayer,
+          NodeCrypto.layer,
+        );
+
+        return Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          const automation = yield* BotAutomationService.BotAutomationService;
+          const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+          const bot = yield* repo.createBot({ name: "Watch Wake Hook Bot" });
+          const item = yield* repo.createItem({ botId: bot.botId, title: "Hook CI" });
+          yield* automation.linkConnectorAccount({
+            botId: bot.botId,
+            platform: "github",
+            externalAccountId: "owner/repo",
+          });
+          yield* automation.saveAutomation({
+            automationId: "pr-ci-hook-follow-up",
+            botId: bot.botId,
+            kind: "event",
+            name: "Act on CI pass",
+            eventSource: "github",
+            eventName: "ci_passed",
+            timeZone: "UTC",
+            config: { wakeBot: true, prompt: "Act on green checks" },
+          });
+          const registration = yield* bridge.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey,
+            headSha: "sha-hook-1",
+            deadlineAt: "2027-01-02T00:00:00.000Z",
+            source: "t3_watch",
+          });
+          const reactor = yield* PullRequestWatchReactor.makeWithSource(source);
+
+          yield* reactor.sweep;
+          yield* TestClock.adjust("10 minutes");
+          detailChecks = [
+            { name: "ci", status: "success", description: null, url: null, required: true },
+          ];
+          yield* reactor.sweep;
+
+          const deliveriesAfterFirst = yield* bridge.listDeliveries({ botId: bot.botId });
+          assert.lengthOf(deliveriesAfterFirst, 1);
+          assert.equal(deliveriesAfterFirst[0]?.eventKind, "ci_passed");
+          assert.equal(deliveriesAfterFirst[0]?.headSha, "sha-hook-1");
+          assert.deepEqual(wakes, [`${bot.botId}:pr-ci-hook-follow-up`]);
+          const runsAfterFirst = yield* automation.listRuns("pr-ci-hook-follow-up");
+          assert.lengthOf(runsAfterFirst, 1);
+          yield* automation.completeRun(runsAfterFirst[0]!.runId);
+
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+          assert.lengthOf(yield* bridge.listDeliveries({ botId: bot.botId }), 1);
+          assert.lengthOf(wakes, 1);
+          assert.lengthOf(yield* automation.listRuns("pr-ci-hook-follow-up"), 1);
+
+          yield* bridge.rearmAfterFix({
+            watchId: registration.watchId,
+            newHeadSha: "sha-hook-2",
+            deadlineAt: "2027-01-02T01:00:00.000Z",
+          });
+          detailHeadSha = "sha-hook-2";
+          detailChecks = [
+            { name: "ci", status: "pending", description: null, url: null, required: true },
+          ];
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+          detailChecks = [
+            { name: "ci", status: "success", description: null, url: null, required: true },
+          ];
+          yield* TestClock.adjust("10 minutes");
+          yield* reactor.sweep;
+
+          const deliveriesAfterRearm = yield* bridge.listDeliveries({ botId: bot.botId });
+          assert.lengthOf(deliveriesAfterRearm, 2);
+          const second = deliveriesAfterRearm.find((delivery) => delivery.headSha === "sha-hook-2");
+          assert.equal(second?.eventKind, "ci_passed");
+          assert.deepEqual(wakes, [
+            `${bot.botId}:pr-ci-hook-follow-up`,
+            `${bot.botId}:pr-ci-hook-follow-up`,
+          ]);
+          const runsAfterRearm = yield* automation.listRuns("pr-ci-hook-follow-up");
+          assert.lengthOf(runsAfterRearm, 2);
+          yield* automation.completeRun(runsAfterRearm[1]!.runId);
+        }).pipe(Effect.provide(reactorLayer));
+      }),
   );
 });

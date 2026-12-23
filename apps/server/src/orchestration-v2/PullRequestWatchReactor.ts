@@ -3,9 +3,11 @@ import {
   isOrchestrationV2WorkActive,
   MessageId,
   type OrchestrationV2Notification,
+  type ProjectId,
   type PullRequestComment,
   type PullRequestDetail,
   type PullRequestRef,
+  type PullRequestReviewDecision,
   type PullRequestThreadCommentsResult,
   type ThreadPullRequestLink,
   type ThreadId,
@@ -44,6 +46,7 @@ import {
   type ProviderRemarkCursor,
   PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -144,6 +147,7 @@ interface LastRead {
   readonly watches: ReadonlySet<string>;
   readonly status: string | null;
   readonly remarks: string | null;
+  readonly reviewDecision: PullRequestReviewDecision | null;
 }
 
 interface ReadPlan {
@@ -180,7 +184,8 @@ type WatchEndReason =
   | "stopped";
 
 interface WatchLife {
-  readonly threadId: string;
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId | null;
   readonly pullRequest: string;
   readonly startedAt: number;
   readonly headSha: string | null;
@@ -216,6 +221,88 @@ const checksFingerprint = (checks: PullRequestDetail["checks"]) =>
     .map(({ name, status, required }) => JSON.stringify([name, status, required]))
     .sort()
     .join("\n");
+
+type WatchBotTransitionKind = Extract<
+  BotUpstreamHooks.BotPrWatchEventKind,
+  "ci_passed" | "ci_failed" | "changes_requested" | "approved"
+>;
+
+interface WatchBotTransition {
+  readonly eventKind: WatchBotTransitionKind;
+  readonly detail: Readonly<Record<string, unknown>>;
+}
+
+const reviewVerdictOf = (remark: PullRequestComment): "approved" | "changes_requested" | null => {
+  if (remark.kind !== "review") return null;
+  const state = remark.reviewState?.trim().toLowerCase();
+  if (state === "approved" || state === "approve") return "approved";
+  if (
+    state === "changes_requested" ||
+    state === "changes-requested" ||
+    state === "requested_changes" ||
+    state === "request_changes"
+  ) {
+    return "changes_requested";
+  }
+  return null;
+};
+
+const botTransitionsFor = (
+  report: ReturnType<typeof evaluatePullRequestWatch>,
+  detail: Pick<PullRequestDetail, "reviewDecision">,
+  previousReviewDecision: PullRequestReviewDecision | null,
+): ReadonlyArray<WatchBotTransition> => {
+  const transitions = new Map<WatchBotTransitionKind, Readonly<Record<string, unknown>>>();
+  for (const change of report.changes) {
+    if (change.kind === "checks-failed") {
+      transitions.set("ci_failed", {
+        failedChecks: change.failed.map((check) => check.name),
+        failed: change.failed.map((check) => ({
+          name: check.name,
+          status: check.status,
+          url: check.url,
+        })),
+      });
+    } else if (change.kind === "checks-passed") {
+      transitions.set("ci_passed", { count: change.count, required: change.required });
+    } else if (change.kind === "checks-finished") {
+      if (change.failing.length > 0) {
+        transitions.set("ci_failed", {
+          failedChecks: change.failing.map((check) => check.name),
+          passed: change.passed,
+        });
+      } else {
+        transitions.set("ci_passed", { count: change.passed, required: false });
+      }
+    }
+  }
+  const reviewDecision = detail.reviewDecision ?? null;
+  if (reviewDecision === "approved" && previousReviewDecision !== "approved") {
+    transitions.set("approved", { reviewDecision });
+  } else if (
+    reviewDecision === "changes-requested" &&
+    previousReviewDecision !== "changes-requested"
+  ) {
+    transitions.set("changes_requested", { reviewDecision });
+  }
+  if (reviewDecision === null) {
+    for (const change of report.changes) {
+      if (change.kind !== "remarks") continue;
+      for (const remark of change.remarks) {
+        const verdict = reviewVerdictOf(remark);
+        if (verdict === null) continue;
+        transitions.set(verdict, {
+          remarkId: remark.id,
+          reviewState: remark.reviewState,
+        });
+      }
+    }
+  }
+  return Array.from(transitions, ([eventKind, detailValue]) => ({
+    eventKind,
+    detail: detailValue,
+  }));
+};
 
 function planRead(
   group: WatchGroup,
@@ -317,7 +404,26 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const random = yield* SecureRandom.SecureRandom;
   const bootedAt = yield* Clock.currentTimeMillis;
+  const botPrWatchHook = yield* Effect.serviceOption(BotUpstreamHooks.BotPrWatchEventHook);
   const lives = new Map<string, WatchLife>();
+
+  const emitBotPrWatchEvent = Effect.fn("PullRequestWatchReactor.emitBotPrWatchEvent")(function* (
+    event: BotUpstreamHooks.BotPrWatchEvent,
+  ) {
+    if (Option.isNone(botPrWatchHook)) return;
+    yield* botPrWatchHook.value.onPullRequestEvent(event).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("pull request watch bot hook failed", {
+              threadId: event.threadId,
+              prKey: event.prKey,
+              eventKind: event.eventKind,
+              cause,
+            }),
+      ),
+    );
+  });
 
   const lifeOf = (target: WatchTarget): WatchLife => {
     const existing = lives.get(lifeKey(target));
@@ -325,6 +431,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     const startedAt = Date.parse(target.watch.startedAt);
     const life: WatchLife = {
       threadId: target.thread.id,
+      projectId: target.thread.projectId,
       pullRequest: threadPullRequestKeyOf(target.link),
       startedAt,
       headSha: target.watch.headSha,
@@ -361,6 +468,16 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       reads: life.reads,
       partial: life.startedAt < bootedAt,
     });
+    if ((reason === "merged" || reason === "closed") && life.headSha !== null) {
+      yield* emitBotPrWatchEvent({
+        threadId: life.threadId,
+        projectId: life.projectId,
+        prKey: life.pullRequest,
+        headSha: life.headSha,
+        eventKind: reason,
+        detail: { reason },
+      });
+    }
   });
   const ended = (target: WatchTarget, reason: WatchEndReason) =>
     Effect.suspend(() => reportEnd(lifeKey(target), lifeOf(target), reason));
@@ -883,9 +1000,30 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       watches: new Set(targets.map(watchKey)),
       status: fingerprint?.status ?? null,
       remarks: fingerprint?.remarks ?? null,
+      reviewDecision: detail.reviewDecision ?? null,
     });
     yield* eachTarget({ ...group, targets }, (target) => {
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
+      const previousReviewDecision =
+        last !== undefined ? last.reviewDecision : (target.link.snapshot?.reviewDecision ?? null);
+      const transitions = botTransitionsFor(report, detail, previousReviewDecision);
+      const headSha = report.next.headSha ?? target.watch.headSha;
+      const notify =
+        transitions.length === 0 || headSha === null
+          ? Effect.void
+          : Effect.forEach(
+              transitions,
+              (transition) =>
+                emitBotPrWatchEvent({
+                  threadId: target.thread.id,
+                  projectId: target.thread.projectId,
+                  prKey: threadPullRequestKeyOf(target.link),
+                  headSha,
+                  eventKind: transition.eventKind,
+                  detail: transition.detail,
+                }),
+              { discard: true },
+            );
       if (report.changes.length > 0) {
         const wake = {
           ...pullRequestWatchMessage({
@@ -898,20 +1036,26 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.
-        return hold(
-          report.exhausted
-            ? {
-                groupKey: group.key,
-                target,
-                next: null,
-                endedWatch: report.next,
-                wake,
-                reason: "comment-limit",
-              }
-            : { groupKey: group.key, target, next: report.next, wake },
+        return Effect.andThen(
+          notify,
+          hold(
+            report.exhausted
+              ? {
+                  groupKey: group.key,
+                  target,
+                  next: null,
+                  endedWatch: report.next,
+                  wake,
+                  reason: "comment-limit",
+                }
+              : { groupKey: group.key, target, next: report.next, wake },
+          ),
         );
       }
-      return watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next);
+      return Effect.andThen(
+        notify,
+        watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next),
+      );
     });
   });
 

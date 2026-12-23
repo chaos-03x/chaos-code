@@ -45,7 +45,6 @@ import {
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
-  sortBotsForHeader,
   type BotChangesSync,
   type BotCreateDraftInput,
   type BotRequestToken,
@@ -101,6 +100,8 @@ import {
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotFolderDeletePayload,
+  buildBotFolderUpsertPayload,
   buildBotGroupCreatePayload,
   buildBotGroupMessagePayload,
   buildBotGroupRunStopPayload,
@@ -108,28 +109,41 @@ import {
   buildBotHandoffThreadPayload,
   buildBotImportApplyPayload,
   buildBotImportPlanPayload,
+  buildBotProfileUpdatePayload,
+  buildBotProactiveSavePayload,
   buildBotSwitchCancelPayload,
   buildBotSwitchCommitPayload,
   buildBotSwitchInitiatePayload,
   buildBotSwitchMovePayload,
   buildBotSwitchPreflightPayload,
   buildBotSwitchReconfirmPayload,
+  buildBotTidyUpUndoPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   isBotsDisabledError,
+  openBotSuggestions,
+  removeBotSuggestion,
+  sortBotFolders,
+  sortMobileBots,
+  tidyRevisionIdFromRun,
   toBotRpcFailure,
   upsertBotActionTrace,
   upsertBotAutomationView,
   upsertBotConnectorAccount,
+  upsertBotFolder,
   upsertBotGroupThreadView,
   upsertBotGroupView,
   type BotAutomationDraftInput,
   type BotChatThreadTarget,
   type BotConnectorAccountSummary,
   type BotConnectorConnectDraftInput,
+  type BotFolderUpsertDraftInput,
   type BotGroupActiveScope,
   type BotGroupCreateDraftInput,
   type BotGroupScopeToken,
+  type BotProfileUpdateDraftInput,
+  type BotProactiveLookAroundDraft,
+  type BotProactiveTidyUpDraft,
   type BotRpcFailure,
   type BotSwitchGateState,
   type BotVersionConflict,
@@ -271,14 +285,41 @@ type BotConnectorsConnectResult = Effect.Success<
 type BotConnectorsDisconnectResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.connectorsDisconnect]>
 >;
+type BotFoldersListResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.foldersList]>
+>;
+type BotFoldersUpsertResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.foldersUpsert]>
+>;
+type BotFoldersDeleteResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.foldersDelete]>
+>;
+type BotProactiveGetResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.proactiveGet]>
+>;
+type BotProactiveSaveResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.proactiveSave]>
+>;
+type BotProactiveRunNowResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.proactiveRunNow]>
+>;
+type BotSuggestionsListResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsList]>
+>;
+type BotSuggestionsAcceptResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsAccept]>
+>;
+type BotSuggestionsDismissResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.suggestionsDismiss]>
+>;
+type BotTidyUpUndoResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.tidyUpUndo]>
+>;
 type BotGroupsListResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsList]>
 >;
 type BotSwitchStatusResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchStatus]>
->;
-type BotSummariesListResult = Effect.Success<
-  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.summariesList]>
 >;
 type BotGroupThreadsListResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsThreadsList]>
@@ -355,6 +396,11 @@ export type BotThreadControlView = BotThreadControlResult;
 export type BotHandoffResultView = BotHandoffThreadResult;
 export type BotAutomationView = BotAutomationsListResult["automations"][number];
 export type BotConnectorAccountView = BotConnectorsListResult["accounts"][number];
+export type BotFolderView = BotFoldersListResult["folders"][number];
+export type BotProactiveSettingsView = BotProactiveGetResult;
+export type BotProactiveRunResultView = BotProactiveRunNowResult;
+export type BotSuggestionView = BotSuggestionsListResult["suggestions"][number];
+export type BotTidyUpUndoResultView = BotTidyUpUndoResult;
 export type BotGroupView = BotGroupsListResult["groups"][number];
 export type BotGroupThreadView = BotGroupsThreadNewResult["thread"];
 export type BotGroupRouteView = BotGroupsMessageSendResult;
@@ -826,6 +872,7 @@ export function botCreateWireInput(input: MobileBotCreateInput): BotCreateInput 
 
 export function useMobileBots(environmentId: EnvironmentId | null, active = true) {
   const [bots, setBots] = useState<ReadonlyArray<BotSummary>>([]);
+  const [folders, setFolders] = useState<ReadonlyArray<BotFolderView>>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [disabled, setDisabled] = useState(false);
@@ -855,34 +902,41 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     };
   }, [environmentId, active]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected environment's bots from its bot RPC
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected environment's bots and folders from its bot RPC
   useEffect(() => {
     if (environmentId === null) return;
     let cancelled = false;
     const token = beginBotListRequest(environmentId);
     // oxlint-disable-next-line react/set-state-in-effect -- a new environment starts its bot query immediately
     setLoading(true);
-    void runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({})).then(
-      (result: BotCallResult<BotSummariesListResult>) => {
-        if (cancelled) return;
-        if (!acceptBotListResult(token)) return;
-        setLoading(false);
-        if (!result.ok) {
-          setDisabled(result.error.disabled);
-          setError(result.error.message);
-          if (result.error.disabled) setBots([]);
-          return;
+    void Promise.all([
+      runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({})),
+      runBotAction(environmentId, (client) => client[BOT_WS_METHODS.foldersList]({})),
+    ]).then(([summariesResult, foldersResult]) => {
+      if (cancelled) return;
+      if (!acceptBotListResult(token)) return;
+      setLoading(false);
+      if (!summariesResult.ok) {
+        setDisabled(summariesResult.error.disabled);
+        setError(summariesResult.error.message);
+        if (summariesResult.error.disabled) {
+          setBots([]);
+          setFolders([]);
         }
-        setDisabled(false);
-        setError(null);
-        setBots(
-          sortBotsForHeader(
-            result.value.summaries.map((summary) => botSummaryFromRecord(summary.bot, summary.now)),
-            null,
+        return;
+      }
+      setDisabled(false);
+      setError(null);
+      setBots(
+        sortMobileBots(
+          summariesResult.value.summaries.map((summary) =>
+            botSummaryFromRecord(summary.bot, summary.now),
           ),
-        );
-      },
-    );
+        ),
+      );
+      // An older server may not know folders; the strip still works without them.
+      setFolders(foldersResult.ok ? sortBotFolders(foldersResult.value.folders) : []);
+    });
     return () => {
       cancelled = true;
     };
@@ -905,15 +959,53 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     return result;
   };
 
+  const upsertFolder = async (
+    input: BotFolderUpsertDraftInput,
+  ): Promise<BotCallResult<BotFoldersUpsertResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotFolderUpsertPayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.foldersUpsert](payload.value),
+    );
+    if (result.ok) {
+      setFolders((current) => sortBotFolders(upsertBotFolder(current, result.value.folder)));
+    }
+    return result;
+  };
+
+  const deleteFolder = async (
+    folderId: string,
+  ): Promise<BotCallResult<BotFoldersDeleteResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotFolderDeletePayload({ folderId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.foldersDelete](payload.value),
+    );
+    if (result.ok) {
+      setFolders((current) =>
+        current.filter((folder) => folder.folderId !== result.value.folderId),
+      );
+      refresh();
+    }
+    return result;
+  };
+
   return {
     bots: environmentId === null ? [] : bots,
+    folders: environmentId === null ? [] : folders,
     loading: environmentId === null ? false : loading,
     error: environmentId === null ? null : error,
     disabled: environmentId === null ? false : disabled,
     refresh,
     createBot,
+    upsertFolder,
+    deleteFolder,
   };
 }
+
+export type MobileBotsReturn = ReturnType<typeof useMobileBots>;
 
 export function useBotTemplates(environmentId: EnvironmentId | null) {
   const [templates, setTemplates] = useState<ReadonlyArray<BotTemplateSummary>>([]);
@@ -993,6 +1085,9 @@ export function useBotHome(
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
   >([]);
+  const [suggestions, setSuggestions] = useState<ReadonlyArray<BotSuggestionView>>([]);
+  const [proactive, setProactive] = useState<BotProactiveSettingsView | null>(null);
+  const [lastTidyRevisionId, setLastTidyRevisionId] = useState<number | null>(null);
   const [groups, setGroups] = useState<ReadonlyArray<BotGroupView>>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedGroupThreadId, setSelectedGroupThreadId] = useState<string | null>(null);
@@ -1066,6 +1161,9 @@ export function useBotHome(
     setActions([]);
     setAutomations([]);
     setConnectorAccounts([]);
+    setSuggestions([]);
+    setProactive(null);
+    setLastTidyRevisionId(null);
     setGroups([]);
     setCoordinatorStatus(null);
     setError(null);
@@ -1098,7 +1196,13 @@ export function useBotHome(
     const token = beginBotHomeRequest(environmentId, botId);
     // oxlint-disable-next-line react/set-state-in-effect -- a new bot starts its workspace read immediately
     setLoading(true);
-    void loadBotHomeWorkspace(environmentId, botId).then((result) => {
+    void Promise.all([
+      loadBotHomeWorkspace(environmentId, botId),
+      runBotAction(environmentId, (client) =>
+        client[BOT_WS_METHODS.suggestionsList]({ botId, status: "open" }),
+      ),
+      runBotAction(environmentId, (client) => client[BOT_WS_METHODS.proactiveGet]({ botId })),
+    ]).then(([result, suggestionsResult, proactiveResult]) => {
       if (cancelled) return;
       if (!acceptBotHomeResult(token)) return;
       setLoading(false);
@@ -1122,6 +1226,10 @@ export function useBotHome(
       setActions(snapshot.actions);
       setAutomations(snapshot.automations);
       setConnectorAccounts(snapshot.connectorAccounts);
+      setSuggestions(
+        suggestionsResult.ok ? openBotSuggestions(suggestionsResult.value.suggestions) : [],
+      );
+      if (proactiveResult.ok) setProactive(proactiveResult.value);
       setGroups(snapshot.groups);
       setCoordinatorStatus(snapshot.coordinator);
       setSelectedGroupId((current) =>
@@ -2234,6 +2342,111 @@ export function useBotHome(
     return result;
   };
 
+  /** Pins, folder moves and manual ordering all ride the single `bots.update` mutation. */
+  const updateBotProfile = async (
+    input: Omit<BotProfileUpdateDraftInput, "botId">,
+  ): Promise<BotCallResult<BotUpdateResult> | null> => {
+    if (botId === null) return null;
+    const payload = buildBotProfileUpdatePayload({
+      botId: String(botId),
+      ...(input.name === undefined ? {} : { name: input.name }),
+      ...(input.status === undefined ? {} : { status: input.status }),
+      ...(input.position === undefined ? {} : { position: input.position }),
+      ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
+      ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.update](payload.value),
+    );
+    if (result.ok) {
+      setBot(result.value.bot);
+      refresh();
+    }
+    return result;
+  };
+
+  const acceptSuggestion = async (
+    suggestionId: string,
+  ): Promise<BotCallResult<BotSuggestionsAcceptResult> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.suggestionsAccept]({ suggestionId }),
+    );
+    if (result.ok) {
+      const settled = result.value.suggestion;
+      setSuggestions((current) => removeBotSuggestion(current, settled.suggestionId));
+      refresh();
+    }
+    return result;
+  };
+
+  const dismissSuggestion = async (
+    suggestionId: string,
+  ): Promise<BotCallResult<BotSuggestionsDismissResult> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.suggestionsDismiss]({ suggestionId }),
+    );
+    if (result.ok) {
+      const settled = result.value.suggestion;
+      setSuggestions((current) => removeBotSuggestion(current, settled.suggestionId));
+    }
+    return result;
+  };
+
+  const saveProactive = async (input: {
+    readonly lookAround?: BotProactiveLookAroundDraft | undefined;
+    readonly tidyUp?: BotProactiveTidyUpDraft | undefined;
+  }): Promise<BotCallResult<BotProactiveSaveResult> | null> => {
+    if (botId === null) return null;
+    const payload = buildBotProactiveSavePayload({
+      botId: String(botId),
+      ...(input.lookAround === undefined ? {} : { lookAround: input.lookAround }),
+      ...(input.tidyUp === undefined ? {} : { tidyUp: input.tidyUp }),
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.proactiveSave](payload.value),
+    );
+    if (result.ok) setProactive(result.value);
+    return result;
+  };
+
+  const runProactiveNow = async (
+    kind: "look_around" | "tidy_up",
+  ): Promise<BotCallResult<BotProactiveRunNowResult> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.proactiveRunNow]({ botId, kind }),
+    );
+    if (result.ok) {
+      const revisionId = tidyRevisionIdFromRun(result.value.run);
+      if (revisionId !== null) setLastTidyRevisionId(revisionId);
+      refresh();
+    }
+    return result;
+  };
+
+  const undoLastTidy = async (
+    revisionIdOverride?: number | null,
+  ): Promise<BotCallResult<BotTidyUpUndoResult> | null> => {
+    if (botId === null) return null;
+    const payload = buildBotTidyUpUndoPayload({
+      botId: String(botId),
+      revisionId: revisionIdOverride ?? lastTidyRevisionId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.tidyUpUndo](payload.value),
+    );
+    if (result.ok) {
+      setLastTidyRevisionId(null);
+      refresh();
+    }
+    return result;
+  };
+
   const createBackup = async (
     outputDir: string,
   ): Promise<BotCallResult<BotBackupCreateResult> | null> => {
@@ -2366,6 +2579,9 @@ export function useBotHome(
     actions,
     automations,
     connectorAccounts,
+    suggestions,
+    proactive,
+    lastTidyRevisionId,
     groups,
     selectedGroupId,
     selectedGroupThreadId,
@@ -2423,6 +2639,12 @@ export function useBotHome(
     cancelSwitch,
     reconfirmCoordinator,
     setBotStatus,
+    updateBotProfile,
+    acceptSuggestion,
+    dismissSuggestion,
+    saveProactive,
+    runProactiveNow,
+    undoLastTidy,
     createBackup,
     verifyBackup,
     planImport,

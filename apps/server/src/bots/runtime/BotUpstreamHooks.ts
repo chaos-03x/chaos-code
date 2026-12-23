@@ -2,12 +2,14 @@ import type {
   CommandId,
   EnvironmentId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -198,6 +200,120 @@ export const layerBotMcpIdentityHookNoop: Layer.Layer<BotMcpIdentityHook> = Laye
     onSessionPrepared: Effect.fn("BotMcpIdentityHook.onSessionPrepared")(() => Effect.void),
   }),
 );
+
+export type BotPrWatchEventKind =
+  | "ci_pending"
+  | "ci_passed"
+  | "ci_failed"
+  | "changes_requested"
+  | "approved"
+  | "merged"
+  | "closed";
+
+export interface BotPrWatchEvent {
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId | null;
+  readonly prKey: string;
+  readonly headSha: string;
+  readonly eventKind: BotPrWatchEventKind;
+  readonly detail?: Readonly<Record<string, unknown>> | undefined;
+}
+
+/**
+ * Optional seam from the upstream pull-request watcher to Bot PR watches. Invocations are
+ * best-effort: the watcher catches every failure so ordinary PR watching is never disrupted.
+ */
+export class BotPrWatchEventHook extends Context.Service<
+  BotPrWatchEventHook,
+  {
+    readonly onPullRequestEvent: (event: BotPrWatchEvent) => Effect.Effect<void>;
+  }
+>()("t3/bots/runtime/BotUpstreamHooks/BotPrWatchEventHook") {}
+
+export const layerBotPrWatchEventHookNoop: Layer.Layer<BotPrWatchEventHook> = Layer.succeed(
+  BotPrWatchEventHook,
+  BotPrWatchEventHook.of({
+    onPullRequestEvent: Effect.fn("BotPrWatchEventHook.onPullRequestEvent")(() => Effect.void),
+  }),
+);
+
+/** Structural bridge slice so this seam stays free of bot storage imports. */
+export interface BotPrWatchEventBridge<E> {
+  readonly listWatches: (filter: {
+    readonly prKey: string;
+    readonly status: "active";
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly botId: string;
+      readonly prKey: string;
+      readonly headSha: string;
+    }>,
+    E
+  >;
+  readonly ingestPrEvent: (input: {
+    readonly botId: string;
+    readonly prKey: string;
+    readonly headSha: string;
+    readonly eventKind: BotPrWatchEventKind;
+    readonly source: "t3_watch";
+    readonly detail?: unknown;
+  }) => Effect.Effect<unknown, E>;
+}
+
+/**
+ * Forwards each observed upstream PR transition to every active Bot PR watch registered for
+ * that pull request. Failures are logged per watch and never fail the caller.
+ */
+export const makeBotPrWatchEventHookLayer = <E>(
+  bridge: BotPrWatchEventBridge<E>,
+): Layer.Layer<BotPrWatchEventHook> =>
+  Layer.succeed(
+    BotPrWatchEventHook,
+    BotPrWatchEventHook.of({
+      onPullRequestEvent: Effect.fn("BotPrWatchEventHook.onPullRequestEvent")(function* (event) {
+        const watches = yield* bridge.listWatches({ prKey: event.prKey, status: "active" }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot PR watch hook could not list watches", {
+                  prKey: event.prKey,
+                  eventKind: event.eventKind,
+                  cause,
+                }).pipe(Effect.as([])),
+          ),
+        );
+        const detail: Record<string, unknown> = {
+          threadId: String(event.threadId),
+          ...(event.projectId === null ? {} : { projectId: String(event.projectId) }),
+          ...event.detail,
+        };
+        for (const watch of watches) {
+          yield* bridge
+            .ingestPrEvent({
+              botId: watch.botId,
+              prKey: event.prKey,
+              headSha: event.headSha,
+              eventKind: event.eventKind,
+              source: "t3_watch",
+              detail,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Bot PR watch hook failed to ingest an event", {
+                      botId: watch.botId,
+                      prKey: event.prKey,
+                      headSha: event.headSha,
+                      eventKind: event.eventKind,
+                      cause,
+                    }),
+              ),
+            );
+        }
+      }),
+    }),
+  );
 
 export const layerBotOrchestrationControlHookNoop: Layer.Layer<BotOrchestrationControlHook> =
   Layer.succeed(

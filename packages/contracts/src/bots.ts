@@ -23,6 +23,19 @@ export type BotClientRequestId = typeof BotClientRequestId.Type;
 export const BotStatus = Schema.Literals(["active", "paused", "archived"]);
 export type BotStatus = typeof BotStatus.Type;
 
+export const BotFolderId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotFolderId = typeof BotFolderId.Type;
+
+export const BotFolderView = Schema.Struct({
+  folderId: BotFolderId,
+  name: TrimmedNonEmptyString,
+  position: NonNegativeInt,
+  collapsed: Schema.Boolean,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotFolderView = typeof BotFolderView.Type;
+
 export const BotSummary = Schema.Struct({
   id: BotId,
   name: BotName,
@@ -33,6 +46,7 @@ export const BotSummary = Schema.Struct({
   /** Explicit manual sidebar position; bots without one follow positioned bots in stream order. */
   position: Schema.optionalKey(NonNegativeInt),
   pinned: Schema.optionalKey(Schema.Boolean),
+  folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
   needsYou: NonNegativeInt,
   working: NonNegativeInt,
   unreadCount: Schema.optionalKey(NonNegativeInt),
@@ -52,6 +66,7 @@ export const BotProfile = Schema.Struct({
   defaultMachine: Schema.NullOr(TrimmedNonEmptyString),
   position: Schema.optionalKey(NonNegativeInt),
   pinned: Schema.optionalKey(Schema.Boolean),
+  folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
   activeEpoch: PositiveInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -90,6 +105,7 @@ export const BotUpdateInput = Schema.Struct({
   defaultMachine: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   position: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   pinned: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
   clientRequestId: Schema.optionalKey(BotClientRequestId),
 });
 export type BotUpdateInput = typeof BotUpdateInput.Type;

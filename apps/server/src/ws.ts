@@ -53,6 +53,7 @@ import {
   AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
   BotId,
+  BotFolderId,
   type BotRpcError,
   BotConflictError,
   BotNotFoundError,
@@ -3454,6 +3455,88 @@ const toBotNowView = (now: BotNowLike) => ({
   })),
 });
 
+const toBotRecordView = (bot: BotRepository.BotRecord) => ({
+  botId: BotId.make(bot.botId),
+  name: bot.name,
+  templateId: bot.templateId,
+  status: bot.status,
+  pausedAt: bot.pausedAt,
+  activeEpoch: bot.activeEpoch,
+  defaultMachine: bot.defaultMachine,
+  projectBindings: bot.projectBindings,
+  mascot: bot.mascot,
+  folderId: bot.folderId === null ? null : BotFolderId.make(bot.folderId),
+  position: bot.position,
+  pinned: bot.pinned,
+  createdAt: bot.createdAt,
+  updatedAt: bot.updatedAt,
+});
+
+const lookAroundScheduleFromSetting = (
+  setting: BotAutomationService.BotLookAroundSetting | null,
+): string => {
+  const schedule = setting?.schedule?.trim();
+  if (schedule !== undefined && schedule.length > 0) return schedule;
+  switch (setting?.every) {
+    case "every-2h":
+      return "0 */2 * * *";
+    case "twice-daily":
+      return "0 9,21 * * *";
+    case "mornings":
+      return "0 9 * * *";
+    case "every-4h":
+      return "0 */4 * * *";
+    default:
+      return "0 9 * * *";
+  }
+};
+
+const tidyUpScheduleFromSetting = (
+  setting: BotAutomationService.BotTidyUpSetting | null,
+): string => {
+  const schedule = setting?.schedule?.trim();
+  if (schedule !== undefined && schedule.length > 0) return schedule;
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(setting?.at ?? "03:00");
+  if (match === null) return "0 3 * * *";
+  return `${Number(match[2])} ${Number(match[1])} * * *`;
+};
+
+const toBotProactiveSettingsView = (
+  botId: string,
+  settings: BotAutomationService.BotProactiveSettingsRecord | null,
+) => ({
+  botId: BotId.make(botId),
+  lookAround: {
+    enabled: settings?.lookAround?.on ?? false,
+    schedule: lookAroundScheduleFromSetting(settings?.lookAround ?? null),
+    focus: settings?.lookAround?.focus ?? "",
+  },
+  tidyUp: {
+    enabled: settings?.tidyUp?.on ?? false,
+    schedule: tidyUpScheduleFromSetting(settings?.tidyUp ?? null),
+  },
+  updatedAt: settings?.updatedAt ?? null,
+});
+
+const toBotSuggestionView = (suggestion: BotAutomationService.BotAutomationSuggestionRecord) => ({
+  suggestionId: suggestion.suggestionId,
+  botId: BotId.make(suggestion.botId),
+  runId: suggestion.runId,
+  title: suggestion.title,
+  why: suggestion.why,
+  ask: suggestion.ask,
+  link: suggestion.link,
+  source: suggestion.source,
+  status: suggestion.status,
+  createdAt: suggestion.createdAt,
+  resolvedAt: suggestion.resolvedAt,
+});
+
+const toBotAutomationRunView = (run: BotAutomationService.BotAutomationRunRecord) => ({
+  ...run,
+  status: run.status === "failed" ? ("dispatch_failed" as const) : run.status,
+});
+
 /**
  * Native run state of a worker thread. It is never inferred from the thread's control state:
  * a `user_taken_over` thread can still be idle, and a `bot_managed` one can be waiting.
@@ -4029,7 +4112,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               limit: BOT_WORKSPACE_ACTION_LIMIT,
             });
             return {
-              bot,
+              bot: toBotRecordView(bot),
               homeChat: toBotChatView(homeChat),
               chats: chatViews
                 .filter(
@@ -4103,7 +4186,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             }
             return {
               summaries: bots.map((bot) => ({
-                bot,
+                bot: toBotRecordView(bot),
                 now: toBotNowView(
                   buildReadOnlyBotNow(
                     itemsByBot.get(bot.botId) ?? [],
@@ -4132,7 +4215,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
 
       const botHandlers = BotOnlyWsRpcGroup.of({
         [WS_METHODS.botList]: () =>
-          botRead(botRepository.listBots()).pipe(Effect.map((bots) => ({ bots }))),
+          botRead(botRepository.listBots()).pipe(
+            Effect.map((bots) => ({ bots: bots.map(toBotRecordView) })),
+          ),
         [WS_METHODS.botSummariesList]: (input) => botRead(readBotSummaries(input)),
         [WS_METHODS.botGet]: (input) =>
           botRead(
@@ -4146,7 +4231,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const homeChatRecord =
                 openHomes[0] ?? (yield* botRepository.getHomeChat(input.botId));
               const view = yield* botConversation.getChatView(homeChatRecord.chatId);
-              return { bot, homeChat: toBotChatView(view) };
+              return { bot: toBotRecordView(bot), homeChat: toBotChatView(view) };
             }),
           ),
         [WS_METHODS.botCreate]: (input) =>
@@ -4179,7 +4264,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             }),
           ).pipe(
             Effect.map(({ bot, homeChat, skills }) => ({
-              bot,
+              bot: toBotRecordView(bot),
               homeChat: toBotChatView(homeChat),
               skills: [...skills],
             })),
@@ -4199,8 +4284,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 : {
                     projectBindings: input.projectIds.map((projectId) => ({ projectId })),
                   }),
+              ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+              ...(input.position === undefined ? {} : { position: input.position }),
+              ...(input.pinned === undefined ? {} : { pinned: input.pinned ?? false }),
             }),
-          ).pipe(Effect.map((bot) => ({ bot }))),
+          ).pipe(Effect.map((bot) => ({ bot: toBotRecordView(bot) }))),
         [WS_METHODS.botDelete]: (input) =>
           botWrite(botRepository.deleteBot(input.botId)).pipe(
             Effect.map((deleted) => ({ botId: input.botId, deleted })),
@@ -4220,7 +4308,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const view = yield* botConversation.getChatView(copied.homeChat.chatId);
               yield* registerLocalCoordinator(copied.bot.botId);
               return {
-                bot: copied.bot,
+                bot: toBotRecordView(copied.bot),
                 homeChat: toBotChatView(view),
                 skills: [...copied.skills],
               };
@@ -4769,16 +4857,29 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ).pipe(Effect.map((accounts) => ({ accounts }))),
         [WS_METHODS.botConnectorsConnect]: (input) =>
           botWrite(
-            botConnectors.connectAccount({
-              accountId: input.accountId,
-              botId: input.botId,
-              platform: input.platform,
-              externalAccountId: input.accountId,
-              ...(typeof input.displayName === "string" ? { displayName: input.displayName } : {}),
-              ...(input.pairingCode === undefined ? {} : { pairingCode: input.pairingCode }),
-              ...(input.allowedSenderIds === undefined
-                ? {}
-                : { allowedSenderIds: input.allowedSenderIds }),
+            Effect.gen(function* () {
+              const credentialConfig =
+                input.credentials === undefined
+                  ? undefined
+                  : Object.fromEntries(
+                      Object.entries(input.credentials).filter(
+                        (entry): entry is [string, string] => entry[1] !== undefined,
+                      ),
+                    );
+              return yield* botConnectors.connectAccount({
+                accountId: input.accountId,
+                botId: input.botId,
+                platform: input.platform,
+                externalAccountId: input.accountId,
+                ...(typeof input.displayName === "string"
+                  ? { displayName: input.displayName }
+                  : {}),
+                ...(credentialConfig === undefined ? {} : { config: credentialConfig }),
+                ...(input.pairingCode === undefined ? {} : { pairingCode: input.pairingCode }),
+                ...(input.allowedSenderIds === undefined
+                  ? {}
+                  : { allowedSenderIds: input.allowedSenderIds }),
+              });
             }),
           ).pipe(Effect.map((account) => ({ account }))),
         [WS_METHODS.botConnectorsDisconnect]: (input) =>
@@ -4794,6 +4895,97 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               return yield* botConnectors.disconnectAccount(input.accountId);
             }),
           ).pipe(Effect.map((account) => ({ account }))),
+        [WS_METHODS.botFoldersList]: () =>
+          botRead(botRepository.listFolders()).pipe(Effect.map((folders) => ({ folders }))),
+        [WS_METHODS.botFoldersUpsert]: (input) =>
+          botWrite(
+            botRepository.upsertFolder({
+              name: input.name,
+              ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+              ...(input.position === undefined ? {} : { position: input.position }),
+              ...(input.collapsed === undefined ? {} : { collapsed: input.collapsed }),
+            }),
+          ).pipe(Effect.map((folder) => ({ folder }))),
+        [WS_METHODS.botFoldersDelete]: (input) =>
+          botWrite(botRepository.deleteFolder(input.folderId)).pipe(
+            Effect.map((deleted) => ({ folderId: input.folderId, deleted })),
+          ),
+        [WS_METHODS.botProactiveGet]: (input) =>
+          botRead(botAutomation.getProactiveSettings(input.botId)).pipe(
+            Effect.map((settings) => toBotProactiveSettingsView(input.botId, settings)),
+          ),
+        [WS_METHODS.botProactiveSave]: (input) =>
+          botWrite(
+            botAutomation.saveProactiveSettings(input.botId, {
+              ...(input.lookAround === undefined
+                ? {}
+                : {
+                    lookAround: {
+                      on: input.lookAround.enabled,
+                      schedule: input.lookAround.schedule,
+                      focus: input.lookAround.focus,
+                    },
+                  }),
+              ...(input.tidyUp === undefined
+                ? {}
+                : {
+                    tidyUp: {
+                      on: input.tidyUp.enabled,
+                      schedule: input.tidyUp.schedule,
+                    },
+                  }),
+            }),
+          ).pipe(Effect.map((settings) => toBotProactiveSettingsView(input.botId, settings))),
+        [WS_METHODS.botProactiveRunNow]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              if (input.kind === "look_around") {
+                const result = yield* botAutomation.runLookAroundNow(input.botId);
+                if (result.run === null) {
+                  return yield* new BotConflictError({
+                    message: result.error ?? `Look around did not run (${result.outcome}).`,
+                    botId: input.botId,
+                    code: `proactive_${result.outcome}`,
+                  });
+                }
+                return { run: toBotAutomationRunView(result.run) };
+              }
+              const result = yield* botAutomation.runTidyUp(input.botId);
+              return { run: toBotAutomationRunView(result.run) };
+            }),
+          ),
+        [WS_METHODS.botSuggestionsList]: (input) =>
+          botRead(
+            input.status === undefined
+              ? botAutomation.listSuggestions(input.botId)
+              : botAutomation.listSuggestions(input.botId, input.status),
+          ).pipe(
+            Effect.map((suggestions) => ({
+              suggestions: suggestions.map(toBotSuggestionView),
+            })),
+          ),
+        [WS_METHODS.botSuggestionsAccept]: (input) =>
+          botWrite(botAutomation.acceptSuggestion(input.suggestionId)).pipe(
+            Effect.map((suggestion) => ({ suggestion: toBotSuggestionView(suggestion) })),
+          ),
+        [WS_METHODS.botSuggestionsDismiss]: (input) =>
+          botWrite(botAutomation.dismissSuggestion(input.suggestionId)).pipe(
+            Effect.map((suggestion) => ({ suggestion: toBotSuggestionView(suggestion) })),
+          ),
+        [WS_METHODS.botTidyUpUndo]: (input) =>
+          botWrite(botAutomation.undoTidyUp(input.botId, input.revisionId)).pipe(
+            Effect.map((result) => ({
+              botId: BotId.make(result.undo.botId),
+              path: result.undo.path,
+              revision: result.undo.revision,
+              content: result.undo.content,
+              revertedFromRevision: result.undo.revertedFromRevision,
+              createdAt: result.undo.createdAt,
+              replayed: result.undo.replayed,
+              diff: result.diff,
+              run: toBotAutomationRunView(result.run),
+            })),
+          ),
         [WS_METHODS.botGroupsList]: () =>
           botRead(botGroups.listGroups().pipe(Effect.flatMap(listBotGroupViews))).pipe(
             Effect.map((groups) => ({ groups })),

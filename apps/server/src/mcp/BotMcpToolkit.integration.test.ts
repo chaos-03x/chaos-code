@@ -650,6 +650,7 @@ const bindSession = (options: {
   readonly bindingId?: string;
   readonly roleKind?: "conversation" | "work";
   readonly controlVersion?: number | null;
+  readonly sessionMode?: BotMcpService.BotSessionMode;
 }) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
@@ -674,6 +675,7 @@ const bindSession = (options: {
             botEpoch: epoch,
             roleKind,
             controlVersion: options.controlVersion ?? 0,
+            ...(options.sessionMode === undefined ? {} : { sessionMode: options.sessionMode }),
           });
           if (roleKind === "conversation") {
             yield* seedChatBindingWithSql(sql, {
@@ -4655,6 +4657,116 @@ it.effect(
         expect(yield* workerEnvironments("remote-worker-env-attachments")).toEqual([]);
       }),
     ),
+);
+
+it.effect("bot_suggest records suggestions in a look-around session that cannot write", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-look");
+      yield* bindSession({
+        botId: "bot-look",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+        sessionMode: "look_around",
+      });
+
+      const read = yield* callTool("bot_memory_read", { path: "MEMORY.md" }, boundScope);
+      expect(read.isError).toBe(false);
+
+      const writeRefused = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "look-write", path: memoryPath, content: "nope" },
+        boundScope,
+      );
+      expect(writeRefused.isError).toBe(true);
+      expect(declaredFailure(writeRefused)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+        message: "Looking around can only read. Suggest this as a next step instead.",
+      });
+
+      // A suggestion needs a live look-around run to belong to.
+      const noRun = yield* callTool(
+        "bot_suggest",
+        { title: "Review PR #1", why: "waiting on you", ask: "Review it?" },
+        boundScope,
+      );
+      expect(noRun.isError).toBe(false);
+      expect(noRun.structuredContent).toMatchObject({
+        botId: "bot-look",
+        status: "refused",
+        refusal: "Only a look-around run can suggest next steps.",
+      });
+
+      const db = yield* BotDatabase.BotDatabase;
+      yield* db.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            INSERT INTO bot_automation_runs (
+              run_id,
+              automation_id,
+              bot_id,
+              trigger,
+              dedupe_key,
+              status,
+              wake_bot,
+              model_woken,
+              created_at,
+              updated_at
+            ) VALUES (
+              'run-look-1',
+              'look-around:bot-look',
+              'bot-look',
+              'look-around',
+              'look-around:1',
+              'dispatching',
+              1,
+              1,
+              ${seededAt},
+              ${seededAt}
+            )
+          `,
+        ),
+      );
+
+      const accepted = yield* callTool(
+        "bot_suggest",
+        {
+          title: "Review PR #1",
+          why: "waiting on you",
+          ask: "Review it?",
+          link: "https://github.com/o/r/pull/1",
+        },
+        boundScope,
+      );
+      expect(accepted.isError).toBe(false);
+      expect(accepted.structuredContent).toMatchObject({
+        botId: "bot-look",
+        status: "open",
+        refusal: null,
+      });
+      expect(
+        String((accepted.structuredContent as Record<string, unknown>).suggestionId).length,
+      ).toBeGreaterThan(0);
+
+      const repeated = yield* callTool(
+        "bot_suggest",
+        {
+          title: "Review PR #1",
+          why: "waiting on you",
+          ask: "Review it?",
+          link: "https://github.com/o/r/pull/1",
+        },
+        boundScope,
+      );
+      expect(repeated.isError).toBe(false);
+      expect(repeated.structuredContent).toMatchObject({
+        status: "refused",
+        refusal: "Already suggested in this run.",
+      });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
 );
 
 it.effect("routes bot automation tools through the provided shared BotAutomationService", () =>

@@ -147,7 +147,11 @@ import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
+import * as BotConnectorWebhookHttp from "./bots/connectors/BotConnectorWebhookHttp.ts";
+import * as BotPrWatchBridge from "./bots/github/BotPrWatchBridge.ts";
+import * as BotPersistence from "./bots/persistence/BotDatabase.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import * as BotUpstreamHooks from "./bots/runtime/BotUpstreamHooks.ts";
 import * as BotSwitchPeerHttp from "./bots/sync/BotSwitchPeerHttp.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -752,6 +756,20 @@ const layerBotServerIntegrations = BotRuntimeLayer.layerServerIntegrations.pipe(
   Layer.provideMerge(BotRuntimeLayer.layer),
 );
 
+// Upstream PR watch transitions reach the Bot PR watch bridge through this optional seam.
+// With bot persistence disabled the hook is a no-op, so ordinary PR watches stay untouched.
+const layerBotPrWatchEventHook = Layer.unwrap(
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    if (!database.enabled) return BotUpstreamHooks.layerBotPrWatchEventHookNoop;
+    const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+    return BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge);
+  }),
+);
+const layerBotRuntimeProviders = layerBotPrWatchEventHook.pipe(
+  Layer.provideMerge(layerBotServerIntegrations),
+);
+
 const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
 ).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
@@ -896,7 +914,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     }),
   ),
 ).pipe(
-  Layer.provideMerge(layerBotServerIntegrations),
+  Layer.provideMerge(layerBotRuntimeProviders),
   // One hub, which the feeders above and the workflow store inside the runtime publish to.
   Layer.provideMerge(MilestoneHub.layer),
   Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
@@ -1040,6 +1058,8 @@ const layerMakeRoutes = Layer.mergeAll(
     LinkThreadHttp.layer,
     // The receiving half of a cross-machine bot switch, for the same peer links.
     BotSwitchPeerHttp.layer,
+    // Authenticated Lark callback endpoint for local bot connector accounts.
+    BotConnectorWebhookHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,

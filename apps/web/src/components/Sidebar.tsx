@@ -3806,7 +3806,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         busy={bots.controller.busy}
         activeThreadLabel={activeBotThreadTitle}
         activeThreadIsBotBound={activeThreadIsBotBound}
+        folders={bots.controller.folders}
         onSelectEnvironment={bots.setEnvironment}
+        onToggleFolderCollapsed={(folder) => {
+          void useBotsStore.getState().upsertFolder({
+            folderId: folder.folderId,
+            name: folder.name,
+            collapsed: !folder.collapsed,
+          });
+        }}
         onSelectBot={(botId) => {
           void (async () => {
             const opened = await useBotsStore.getState().openBotHomeThread(botId);

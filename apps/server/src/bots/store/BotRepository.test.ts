@@ -94,8 +94,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 5);
-      assert.equal(first.health.latestMigrationVersion, 5);
+      assert.equal(first.health.schemaVersion, 6);
+      assert.equal(first.health.latestMigrationVersion, 6);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -103,6 +103,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         { version: 3, name: "CoreV2AuthoritativeSchema" },
         { version: 4, name: "PerBotPrWatchEventsAndAutomationState" },
         { version: 5, name: "BotRunOutcomesAndGroupMemberChats" },
+        { version: 6, name: "BotFoldersAndOrder" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -875,6 +876,75 @@ it.effect("saves, lists, updates, and deletes custom templates", () =>
         assert.isTrue(yield* repository.deleteCustomTemplate(created.templateId));
         assert.lengthOf(yield* repository.listCustomTemplates(), 0);
         assert.isFalse(yield* repository.deleteCustomTemplate(created.templateId));
+      }),
+    ),
+  ),
+);
+
+it.effect("persists Bot folders and folder/position/pinned placement", () =>
+  withTempDir((stateDir) =>
+    withBotStore(
+      stateDir,
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        assert.deepStrictEqual(yield* repository.listFolders(), []);
+
+        const createdFolder = yield* repository.upsertFolder({
+          name: "Work",
+          position: 2,
+          collapsed: true,
+        });
+        assert.isTrue(createdFolder.folderId.startsWith("folder-"));
+        assert.equal(createdFolder.name, "Work");
+        assert.equal(createdFolder.position, 2);
+        assert.isTrue(createdFolder.collapsed);
+
+        const renamed = yield* repository.upsertFolder({
+          folderId: createdFolder.folderId,
+          name: "Work in progress",
+          position: 1,
+          collapsed: false,
+        });
+        assert.equal(renamed.folderId, createdFolder.folderId);
+        assert.equal(renamed.name, "Work in progress");
+        assert.equal(renamed.position, 1);
+        assert.isFalse(renamed.collapsed);
+        assert.equal(renamed.createdAt, createdFolder.createdAt);
+
+        const other = yield* repository.upsertFolder({ name: "Personal", position: 3 });
+        const bot = yield* repository.createBot({ name: "Placed Bot" });
+        const placed = yield* repository.updateBot({
+          botId: bot.botId,
+          folderId: createdFolder.folderId,
+          position: 7,
+          pinned: true,
+        });
+        assert.equal(placed.folderId, createdFolder.folderId);
+        assert.equal(placed.position, 7);
+        assert.isTrue(placed.pinned);
+
+        const fetched = yield* repository.getBot(bot.botId);
+        assert.equal(fetched.folderId, createdFolder.folderId);
+        assert.equal(fetched.position, 7);
+        assert.isTrue(fetched.pinned);
+        assert.deepStrictEqual(
+          (yield* repository.listFolders()).map((folder) => [folder.folderId, folder.position]),
+          [
+            [createdFolder.folderId, 1],
+            [other.folderId, 3],
+          ],
+        );
+
+        assert.isTrue(yield* repository.deleteFolder(createdFolder.folderId));
+        const afterDelete = yield* repository.getBot(bot.botId);
+        assert.isNull(afterDelete.folderId);
+        assert.equal(afterDelete.position, 7);
+        assert.isTrue(afterDelete.pinned);
+        assert.deepStrictEqual(
+          (yield* repository.listFolders()).map((folder) => folder.folderId),
+          [other.folderId],
+        );
+        assert.isFalse(yield* repository.deleteFolder(createdFolder.folderId));
       }),
     ),
   ),

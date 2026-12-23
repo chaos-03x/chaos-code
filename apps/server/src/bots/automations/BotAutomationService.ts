@@ -14,6 +14,8 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { isQuietBotResult } from "@t3tools/shared/botQuietResult";
+
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import {
@@ -38,6 +40,8 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
+import * as BotLookAroundPrompt from "./botLookAroundPrompt.ts";
+import * as BotMemoryTidyUpOps from "./botMemoryTidyUpOps.ts";
 import {
   latestAutomationOccurrenceAtOrBefore,
   nextAutomationOccurrenceAfter,
@@ -505,6 +509,50 @@ export interface LookAroundOutcomeInput {
   readonly context?: Readonly<Record<string, unknown>> | undefined;
   /** False when a local read-only review produced the suggestions without a model run. */
   readonly modelWoken?: boolean | undefined;
+  /** Marks the quiet NO_REPLY outcome of a look-around turn. */
+  readonly quiet?: boolean | undefined;
+  /** Existing look-around run row to settle instead of inserting a second run. */
+  readonly runId?: string | undefined;
+}
+
+export interface RecordSuggestionInput {
+  readonly title: string;
+  readonly why: string;
+  readonly ask: string;
+  readonly link?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly nowMillis?: number | undefined;
+}
+
+export type RecordSuggestionResult =
+  | { readonly ok: true; readonly suggestion: BotAutomationSuggestionRecord }
+  | { readonly ok: false; readonly refusal: string };
+
+export interface RunLookAroundOptions {
+  readonly nowMillis?: number | undefined;
+  /** Overrides the bot's saved focus for this single look. */
+  readonly focus?: string | undefined;
+  readonly expectedEpoch?: number | undefined;
+}
+
+export type LookAroundRunOutcome =
+  | "completed"
+  | "quiet"
+  | "failed"
+  | "disabled"
+  | "quota"
+  | "runner_unavailable";
+
+export interface RunLookAroundResult {
+  readonly outcome: LookAroundRunOutcome;
+  readonly botId: string;
+  readonly run: BotAutomationRunRecord | null;
+  /** The exact prompt the model turn received (or would have, without a runner). */
+  readonly prompt: string;
+  readonly failures: number;
+  readonly disabled: boolean;
+  readonly error: string | null;
+  readonly suggestions: ReadonlyArray<BotAutomationSuggestionRecord>;
 }
 
 export interface BotLookAroundSetting {
@@ -513,6 +561,7 @@ export interface BotLookAroundSetting {
   readonly weekdaysOnly?: boolean | undefined;
   readonly focus?: string | undefined;
   readonly since?: number | undefined;
+  readonly schedule?: string | undefined;
 }
 
 export interface BotTidyUpSetting {
@@ -520,6 +569,7 @@ export interface BotTidyUpSetting {
   readonly every?: "night" | "week" | undefined;
   readonly at?: string | undefined;
   readonly since?: number | undefined;
+  readonly schedule?: string | undefined;
 }
 
 export interface SaveProactiveSettingsInput {
@@ -569,10 +619,16 @@ export interface LookAroundOutcomeResult {
 
 export interface TidyUpInput {
   readonly path?: string | undefined;
-  readonly content: string;
+  /** Legacy direct write: the whole new file content, written without model ops. */
+  readonly content?: string | undefined;
   readonly baseVersion?: number | undefined;
   readonly clientRequestId?: string | undefined;
   readonly expectedEpoch?: number | undefined;
+  /** Raw ops reply JSON from the tool-free Tidy-up turn, or a replay in a test. */
+  readonly opsReplyJson?: string | undefined;
+  /** Checked ops to apply directly, for a replay without a model turn. */
+  readonly ops?: ReadonlyArray<unknown> | undefined;
+  readonly nowMillis?: number | undefined;
 }
 
 export interface TidyUpResult {
@@ -583,6 +639,11 @@ export interface TidyUpResult {
   readonly previousContent: string | null;
   readonly diff: string;
   readonly replayed: boolean;
+  /** True when the ops left MEMORY.md and every topic file as they were. */
+  readonly unchanged?: boolean | undefined;
+  readonly appliedCount?: number | undefined;
+  readonly skippedReasons?: ReadonlyArray<string> | undefined;
+  readonly demotedPaths?: ReadonlyArray<string> | undefined;
 }
 
 export interface TidyUpUndoOptions {
@@ -616,9 +677,7 @@ export interface BotHomepageCardView {
   readonly runningRow: BotAutomationCardRow | null;
 }
 
-export type LookAroundToolDecision =
-  | { readonly decision: "allow" }
-  | { readonly decision: "deny"; readonly reason: string };
+export type LookAroundToolDecision = BotLookAroundPrompt.LookAroundToolDecision;
 
 /** The native T3 run a dispatcher started; stored on the run so its terminal state is observable. */
 export interface BotAutomationDispatchReceipt {
@@ -627,9 +686,33 @@ export interface BotAutomationDispatchReceipt {
   readonly runId?: string | null | undefined;
   readonly commandId?: string | null | undefined;
   readonly userMessageId?: string | null | undefined;
+  readonly chatId?: string | null | undefined;
+  /** The run's final reply, when the dispatcher could read it; NO_REPLY marks a quiet look. */
+  readonly finalReply?: string | null | undefined;
 }
 
 export type BotAutomationExecutionStatus = "completed" | "failed" | "cancelled" | "quiet";
+
+/** A thread another project has open right now, fed into a look's prompt. */
+export interface BotObservedOpenThread {
+  readonly threadId: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly updatedAt: string;
+}
+
+export interface BotLookAroundDispatchInput {
+  readonly botId: string;
+  readonly prompt: string;
+  readonly runId: string;
+  readonly focus: string | null;
+  readonly nextDueAt?: number | undefined;
+}
+
+export interface BotTidyUpModelTurnInput {
+  readonly botId: string;
+  readonly prompt: string;
+}
 
 export interface BotAutomationServiceOptions {
   readonly botTimeoutMs?: number | undefined;
@@ -647,165 +730,29 @@ export interface BotAutomationServiceOptions {
         readonly targetDestination: "chat" | "home";
       }) => Effect.Effect<void | BotAutomationDispatchReceipt, BotAutomationDispatchError>)
     | undefined;
+  /** Runs one real read-only Look around model turn for a bot. */
+  readonly dispatchLookAround?:
+    | ((
+        input: BotLookAroundDispatchInput,
+      ) => Effect.Effect<void | BotAutomationDispatchReceipt, BotAutomationDispatchError>)
+    | undefined;
+  /** Runs one tool-free Tidy-up model turn and returns its raw JSON ops reply. */
+  readonly runTidyUpModelTurn?:
+    | ((input: BotTidyUpModelTurnInput) => Effect.Effect<string, BotAutomationDispatchError>)
+    | undefined;
+  /** The open threads of every project the bot is not in, for a look to read. */
+  readonly observeOpenThreads?:
+    | ((botId: string) => Effect.Effect<ReadonlyArray<BotObservedOpenThread>, never>)
+    | undefined;
 }
 
-const READ_TOOLS: ReadonlySet<string> = new Set([
-  "Read",
-  "Grep",
-  "Glob",
-  "LS",
-  "TodoWrite",
-  "ToolSearch",
-]);
-const DENIED_TOOL_REASON_PREFIX = "Looking around can only read";
-const GIT_READ_SUBCOMMANDS = new Set(["log", "show", "diff", "status", "rev-parse", "ls-files"]);
-const GH_READ_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
-  pr: new Set(["view", "list", "checks", "diff"]),
-  issue: new Set(["view", "list"]),
-  run: new Set(["view", "list"]),
-};
-const GIT_BRANCH_LISTING_FLAGS = new Set(["-a", "-r", "--all", "--remotes"]);
-
-function shellWordRefusal(args: readonly string[], program: string): string | null {
-  for (const word of args) {
-    if (word.startsWith(">") || word.startsWith("<")) {
-      return `${DENIED_TOOL_REASON_PREFIX}: redirection writes or reads outside the allow-list.`;
-    }
-    if (program === "git") {
-      if (
-        word.startsWith("-c") ||
-        word.startsWith("--output") ||
-        word.startsWith("--ext-diff") ||
-        word.startsWith("--textconv") ||
-        word.startsWith("--exec") ||
-        word.startsWith("--upload-pack")
-      ) {
-        return `${DENIED_TOOL_REASON_PREFIX}: "${word}" makes git more than a read.`;
-      }
-    }
-    if (program === "gh") {
-      if (
-        word === "--method" ||
-        word.startsWith("--method=") ||
-        word === "--input" ||
-        word.startsWith("--input=") ||
-        word === "--field" ||
-        word.startsWith("--field=") ||
-        word === "--raw-field" ||
-        word.startsWith("--raw-field=") ||
-        word === "--web" ||
-        word.startsWith("--web=") ||
-        word === "-X" ||
-        /^-[^-]*[XfF]/.test(word) ||
-        /^-R./.test(word) ||
-        (word.includes("://") && !word.startsWith("https://github.com/"))
-      ) {
-        return `${DENIED_TOOL_REASON_PREFIX}: "${word}" makes gh more than a read.`;
-      }
-    }
-  }
-  return null;
-}
-
-function shellPartDecision(part: string): LookAroundToolDecision {
-  const trimmed = part.trim();
-  if (trimmed.length === 0) {
-    return {
-      decision: "deny",
-      reason: `${DENIED_TOOL_REASON_PREFIX}: an empty command runs nothing.`,
-    };
-  }
-  if (
-    trimmed.includes("|") ||
-    trimmed.includes("`") ||
-    trimmed.includes("$(") ||
-    trimmed.includes("&") ||
-    trimmed.includes("(") ||
-    trimmed.includes(")")
-  ) {
-    return {
-      decision: "deny",
-      reason: `${DENIED_TOOL_REASON_PREFIX}: shell syntax is not a read.`,
-    };
-  }
-  const words = trimmed.split(/\s+/).filter(Boolean);
-  const [program, ...rest] = words;
-  if (program === undefined) {
-    return {
-      decision: "deny",
-      reason: `${DENIED_TOOL_REASON_PREFIX}: an empty command runs nothing.`,
-    };
-  }
-  if (program === "git") {
-    const subcommand = rest[0];
-    if (subcommand !== undefined && GIT_READ_SUBCOMMANDS.has(subcommand)) {
-      const refusal = shellWordRefusal(rest.slice(1), program);
-      return refusal === null ? { decision: "allow" } : { decision: "deny", reason: refusal };
-    }
-    if (subcommand === "branch") {
-      const flags = rest.slice(1);
-      if (flags.length > 0 && flags.every((flag) => GIT_BRANCH_LISTING_FLAGS.has(flag))) {
-        return { decision: "allow" };
-      }
-      return {
-        decision: "deny",
-        reason: `${DENIED_TOOL_REASON_PREFIX}: git branch may only list branches.`,
-      };
-    }
-    return {
-      decision: "deny",
-      reason: `${DENIED_TOOL_REASON_PREFIX}: git ${subcommand ?? ""} isn't a read.`,
-    };
-  }
-  if (program === "gh") {
-    const group = rest[0];
-    const subcommand = rest[1];
-    const allowed = group === undefined ? undefined : GH_READ_SUBCOMMANDS[group];
-    if (group !== undefined && subcommand !== undefined && allowed?.has(subcommand)) {
-      const refusal = shellWordRefusal(rest.slice(2), program);
-      return refusal === null ? { decision: "allow" } : { decision: "deny", reason: refusal };
-    }
-    return {
-      decision: "deny",
-      reason: `${DENIED_TOOL_REASON_PREFIX}: gh ${[group, subcommand].filter(Boolean).join(" ")} isn't a read.`,
-    };
-  }
-  return { decision: "deny", reason: `${DENIED_TOOL_REASON_PREFIX}: "${program}" isn't a read.` };
-}
-
-/** Read-only policy for built-in look-around runs: anything not proven to be a read is denied. */
-export function lookAroundToolDecision(toolName: string, input: unknown): LookAroundToolDecision {
-  if (READ_TOOLS.has(toolName)) {
-    return { decision: "allow" };
-  }
-  if (toolName === "Bash" || toolName === "PowerShell") {
-    const command =
-      typeof input === "object" && input !== null && "command" in input
-        ? (input as { readonly command?: unknown }).command
-        : undefined;
-    if (typeof command !== "string") {
-      return { decision: "deny", reason: `${DENIED_TOOL_REASON_PREFIX}: the command is missing.` };
-    }
-    const parts = command.split(/\s*(?:&&|;|\n)\s*/).filter((part) => part.length > 0);
-    if (parts.length === 0) {
-      return {
-        decision: "deny",
-        reason: `${DENIED_TOOL_REASON_PREFIX}: an empty command runs nothing.`,
-      };
-    }
-    for (const part of parts) {
-      const decision = shellPartDecision(part);
-      if (decision.decision === "deny") {
-        return decision;
-      }
-    }
-    return { decision: "allow" };
-  }
-  return {
-    decision: "deny",
-    reason: `${DENIED_TOOL_REASON_PREFIX}: the ${toolName} tool isn't allowed; suggest anything else as a next step instead.`,
-  };
-}
+export {
+  LOOK_AROUND_DISALLOWED_TOOLS,
+  LOOK_AROUND_REFUSAL,
+  lookAroundPrompt,
+} from "./botLookAroundPrompt.ts";
+export { lookAroundToolDecision } from "./botLookAroundPrompt.ts";
+export { SUGGEST_REFUSALS } from "./botLookAroundPrompt.ts";
 
 interface RunRow {
   readonly run_id: string;
@@ -1494,6 +1441,27 @@ const automationConnectorPlatform = (input: {
   return readConfig(input.config).prWatch !== undefined ? "github" : undefined;
 };
 
+const nextProactiveScheduleDueAt = (
+  schedule: string | undefined,
+  slotMillis: number | null,
+  nowMillis: number,
+): number | null => {
+  const trimmed = schedule?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return null;
+  const after = Math.max(slotMillis ?? nowMillis, nowMillis);
+  try {
+    const next = nextAutomationOccurrenceAfter(trimmed, after, after, "UTC");
+    return Number.isFinite(next) && next > after ? next : null;
+  } catch {
+    return null;
+  }
+};
+
+const hasProactiveSchedule = (setting: { readonly schedule?: string | undefined }): boolean => {
+  const trimmed = setting.schedule?.trim();
+  return trimmed !== undefined && trimmed.length > 0;
+};
+
 const lookAroundIntervalFor = (setting: BotLookAroundSetting): number => {
   switch (setting.every) {
     case "every-2h":
@@ -1518,6 +1486,8 @@ const nextLookAroundDueAt = (
   slotMillis: number | null,
   nowMillis: number,
 ): number => {
+  const scheduled = nextProactiveScheduleDueAt(setting.schedule, slotMillis, nowMillis);
+  if (scheduled !== null) return scheduled;
   const interval = lookAroundIntervalFor(setting);
   let next = (slotMillis ?? nowMillis) + interval;
   while (next <= nowMillis) {
@@ -1538,6 +1508,8 @@ const tidyUpClock = (
 
 /** First tidy-up slot strictly after `afterMillis` in UTC at the configured wall time. */
 const firstTidyUpSlotAfter = (setting: BotTidyUpSetting, afterMillis: number): number => {
+  const scheduled = nextProactiveScheduleDueAt(setting.schedule, null, afterMillis);
+  if (scheduled !== null) return scheduled;
   const { hour, minute } = tidyUpClock(setting);
   const day = new Date(afterMillis);
   let candidate = Date.UTC(
@@ -1561,6 +1533,8 @@ const nextTidyUpDueAt = (
   slotMillis: number,
   nowMillis: number,
 ): number => {
+  const scheduled = nextProactiveScheduleDueAt(setting.schedule, slotMillis, nowMillis);
+  if (scheduled !== null) return scheduled;
   const period = setting.every === "week" ? 7 * DAY_MS : DAY_MS;
   let next = slotMillis + period;
   while (next <= nowMillis) {
@@ -1593,6 +1567,34 @@ export function tidyMemoryContent(content: string): string {
   }
   return compacted.length === 0 ? "" : `${compacted.join("\n")}\n`;
 }
+
+const normalizeProactiveSchedule = (
+  field: string,
+  schedule: string | undefined,
+): string | undefined | BotRepository.BotValidationError => {
+  if (schedule === undefined) return undefined;
+  if (typeof schedule !== "string") {
+    return new BotRepository.BotValidationError({
+      field,
+      reason: "must be a string",
+    });
+  }
+  const trimmed = schedule.trim();
+  if (trimmed.length === 0) {
+    return new BotRepository.BotValidationError({
+      field,
+      reason: "must not be empty",
+    });
+  }
+  const error = getAutomationScheduleInputError(trimmed, "Invalid proactive schedule.", {}, "UTC");
+  if (error !== null) {
+    return new BotRepository.BotValidationError({
+      field,
+      reason: error,
+    });
+  }
+  return trimmed;
+};
 
 const normalizeLookAroundSetting = (
   input: BotLookAroundSetting,
@@ -1633,11 +1635,14 @@ const normalizeLookAroundSetting = (
       reason: "must be a millisecond timestamp",
     });
   }
+  const schedule = normalizeProactiveSchedule("lookAround.schedule", input.schedule);
+  if (isBotValidationError(schedule)) return schedule;
   return {
     on: input.on,
     every: input.every ?? "every-4h",
-    weekdaysOnly: input.weekdaysOnly ?? true,
+    weekdaysOnly: input.weekdaysOnly ?? schedule === undefined,
     focus: input.focus ?? "",
+    ...(schedule === undefined ? {} : { schedule }),
     ...(input.since === undefined ? {} : { since: input.since }),
   };
 };
@@ -1672,10 +1677,13 @@ const normalizeTidyUpSetting = (
       reason: "must be a millisecond timestamp",
     });
   }
+  const schedule = normalizeProactiveSchedule("tidyUp.schedule", input.schedule);
+  if (isBotValidationError(schedule)) return schedule;
   return {
     on: input.on,
     every: input.every ?? "night",
     at: input.at ?? "03:00",
+    ...(schedule === undefined ? {} : { schedule }),
     ...(input.since === undefined ? {} : { since: input.since }),
   };
 };
@@ -2235,6 +2243,14 @@ export class BotAutomationService extends Context.Service<
       botId: string,
       input: LookAroundOutcomeInput,
     ) => Effect.Effect<LookAroundOutcomeResult, BotAutomationServiceError>;
+    readonly recordSuggestionFromTool: (
+      botId: string,
+      input: RecordSuggestionInput,
+    ) => Effect.Effect<RecordSuggestionResult, BotAutomationServiceError>;
+    readonly runLookAroundNow: (
+      botId: string,
+      options?: RunLookAroundOptions | undefined,
+    ) => Effect.Effect<RunLookAroundResult, BotAutomationServiceError>;
     readonly listSuggestions: (
       botId: string,
       status?: SuggestionStatus | undefined,
@@ -2251,7 +2267,7 @@ export class BotAutomationService extends Context.Service<
     ) => Effect.Effect<LookAroundToolDecision>;
     readonly runTidyUp: (
       botId: string,
-      input: TidyUpInput,
+      input?: TidyUpInput | undefined,
     ) => Effect.Effect<TidyUpResult, BotAutomationServiceError>;
     readonly undoTidyUp: (
       botId: string,
@@ -2914,11 +2930,193 @@ export const layerWithOptions = (
         return yield* new BotRepository.BotNotFoundError({ entity: "automation", id: runId });
       });
 
-      const performTidyUp = Effect.fnUntraced(function* (botId: string, input: TidyUpInput) {
+      const readTopicFiles = (botId: string) =>
+        withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly path: string; readonly content: string }>`
+              SELECT path, content FROM bot_home_files
+              WHERE bot_id = ${botId} AND path LIKE 'memory/%'
+              ORDER BY path ASC
+            `,
+          ),
+        ).pipe(
+          Effect.map((rows) => {
+            const files: Record<string, string> = {};
+            for (const row of rows) {
+              const name = row.path.slice("memory/".length).replace(/\.md$/, "");
+              if (name.length > 0 && !name.includes("/")) {
+                files[name] = row.content;
+              }
+            }
+            return files;
+          }),
+        );
+
+      const recordTidyUpRun = Effect.fnUntraced(function* (input: {
+        readonly botId: string;
+        readonly epoch: number;
+        readonly context: Readonly<Record<string, unknown>>;
+        readonly resultNote: string;
+        readonly dedupeKey: string;
+        readonly nowIso: string;
+        readonly slotIso: string;
+      }) {
+        const inserted = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            insertRun(sql, {
+              automationId: tidyUpAutomationId(input.botId),
+              botId: input.botId,
+              trigger: "tidy-up",
+              dedupeKey: input.dedupeKey,
+              status: "completed",
+              scheduledFor: input.slotIso,
+              wakeBot: false,
+              modelWoken: false,
+              deliveryStatus: "noted",
+              resultNote: input.resultNote,
+              context: input.context,
+              epoch: input.epoch,
+              createdAt: input.nowIso,
+              finishedAt: input.nowIso,
+            }),
+          ),
+        );
+        return inserted.run;
+      });
+
+      const applyTidyUpOpsToHome = Effect.fnUntraced(function* (
+        bot: BotRepository.BotRecord,
+        path: string,
+        before: BotRepository.HomeFileReadResult,
+        input: TidyUpInput,
+        nowMillis: number,
+        nowIso: string,
+      ) {
+        const botId = bot.botId;
+        if (path !== "MEMORY.md") {
+          return yield* new BotRepository.BotValidationError({
+            field: "path",
+            reason: "a tidy-up applies ops to MEMORY.md only",
+          });
+        }
+        const memory = before.content ?? "";
+        const today = nowIso.slice(0, 10);
+        const topicFiles = yield* readTopicFiles(botId);
+        const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+        let ops: readonly unknown[] | null;
+        if (input.ops !== undefined) {
+          ops = input.ops;
+        } else if (input.opsReplyJson !== undefined) {
+          ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(input.opsReplyJson);
+        } else if (options.runTidyUpModelTurn !== undefined) {
+          const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
+            snapshot,
+            files: Object.entries(topicFiles).map(([name, text]) => ({ name, text })),
+            chats: [],
+          });
+          const attempt = yield* options.runTidyUpModelTurn({ botId, prompt }).pipe(Effect.exit);
+          const reply = Exit.isSuccess(attempt) ? attempt.value : "";
+          ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(reply);
+        } else {
+          return yield* new BotRepository.BotValidationError({
+            field: "content",
+            reason: "a tidy-up needs content, ops, opsReplyJson, or a model runner",
+          });
+        }
+        const applied =
+          ops === null
+            ? null
+            : BotMemoryTidyUpOps.applyTidyUpOps({ memory, ops, topicFiles, today });
+        const skippedReasons =
+          applied === null ? ["the tidy-up reply had no ops array"] : applied.skippedReasons;
+        // Topic files first, so a line MEMORY.md loses is always kept somewhere.
+        const demotedPaths: string[] = [];
+        for (const [topic, content] of Object.entries(applied?.demotedFiles ?? {})) {
+          const filePath = `memory/${topic}.md`;
+          const existing = yield* repository.readHomeFile(botId, filePath);
+          const writtenDemoted = yield* repository.writeHomeFile({
+            botId,
+            path: filePath,
+            content,
+            baseVersion: existing.revision,
+            ...(input.clientRequestId === undefined
+              ? {}
+              : { clientRequestId: `${input.clientRequestId}:${filePath}` }),
+          });
+          yield* syncHomeFile(botId, filePath, writtenDemoted.content);
+          demotedPaths.push(filePath);
+        }
+        const nextMemory = applied === null ? memory : applied.nextMemory;
+        const changed = applied !== null && applied.changed;
+        let revision = before.revision;
+        let replayed = false;
+        if (changed) {
+          const written = yield* repository.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: nextMemory,
+            baseVersion: input.baseVersion ?? before.revision,
+            ...(input.clientRequestId === undefined
+              ? {}
+              : { clientRequestId: input.clientRequestId }),
+          });
+          yield* syncHomeFile(botId, "MEMORY.md", written.content);
+          revision = written.revision;
+          replayed = written.replayed;
+        }
+        const diff = changed ? memoryDiff(before.content, nextMemory) : "";
+        const appliedCount = applied?.appliedCount ?? 0;
+        const unchanged = !changed && demotedPaths.length === 0;
+        const run = yield* recordTidyUpRun({
+          botId,
+          epoch: bot.activeEpoch,
+          dedupeKey: `tidy-up:${path}:${revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`,
+          resultNote: unchanged
+            ? "Tidy-up found MEMORY.md unchanged."
+            : "Tidy-up applied memory ops.",
+          slotIso: nowIso,
+          nowIso,
+          context: {
+            kind: "tidy-up",
+            path,
+            revision,
+            previousRevision: before.revision,
+            previousContent: before.content,
+            content: nextMemory,
+            diff,
+            appliedCount,
+            skippedReasons,
+            demotedPaths,
+            unchanged,
+          },
+        });
+        return {
+          run,
+          path,
+          revision,
+          content: nextMemory,
+          previousContent: before.content,
+          diff,
+          replayed,
+          unchanged,
+          appliedCount,
+          skippedReasons,
+          demotedPaths,
+        } satisfies TidyUpResult;
+      });
+
+      const performTidyUp = Effect.fnUntraced(function* (botId: string, input: TidyUpInput = {}) {
         yield* assertExpectedEpoch(botId, input.expectedEpoch);
         const bot = yield* repository.getBot(botId);
         const path = input.path?.trim() || "MEMORY.md";
         const before = yield* repository.readHomeFile(botId, path);
+        const nowMillis = input.nowMillis ?? (yield* nowMillisEffect);
+        const nowIso = isoFromMillis(nowMillis);
+        if (input.content === undefined) {
+          return yield* applyTidyUpOpsToHome(bot, path, before, input, nowMillis, nowIso);
+        }
         const written = yield* repository.writeHomeFile({
           botId,
           path,
@@ -2930,8 +3128,6 @@ export const layerWithOptions = (
         });
         yield* syncHomeFile(botId, path, written.content);
         const diff = memoryDiff(before.content, input.content);
-        const nowMillis = yield* nowMillisEffect;
-        const nowIso = isoFromMillis(nowMillis);
         const dedupeKey = `tidy-up:${path}:${written.revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`;
         const inserted = yield* withSql(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -3062,6 +3258,517 @@ export const layerWithOptions = (
         return suggestions;
       });
 
+      const suggestionKeyOf = (entry: {
+        readonly title: string;
+        readonly link: string | null;
+      }): string =>
+        BotLookAroundPrompt.suggestionKey(
+          entry.link === null ? { title: entry.title } : { title: entry.title, link: entry.link },
+        );
+
+      const matchesSuggestion = (
+        candidateKey: string,
+        candidateTitle: string,
+        key: string,
+        titleKey: string,
+      ): boolean =>
+        candidateKey === key ||
+        (titleKey !== "" && BotLookAroundPrompt.suggestionTitleKey(candidateTitle) === titleKey);
+
+      const readSuggestionRowsFor = (botId: string) =>
+        withSql(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<SuggestionRow>`
+              SELECT * FROM bot_automation_suggestions
+              WHERE bot_id = ${botId}
+              ORDER BY created_at ASC, suggestion_id ASC
+            `,
+          ),
+        ).pipe(Effect.map((rows) => rows.map(rowToSuggestion)));
+
+      const lookHistoryFor = (
+        suggestions: ReadonlyArray<BotAutomationSuggestionRecord>,
+        nowMillis: number,
+      ): BotLookAroundPrompt.LookAroundHistory => {
+        const entry = (title: string, link: string | null) =>
+          link === null ? { title } : { title, link };
+        const within = (resolvedAt: string | null, windowMs: number): boolean =>
+          resolvedAt !== null && nowMillis - (millisFromIso(resolvedAt) ?? 0) <= windowMs;
+        return {
+          open: suggestions
+            .filter((suggestion) => suggestion.status === "open")
+            .map((suggestion) => entry(suggestion.title, suggestion.link)),
+          started: suggestions
+            .filter(
+              (suggestion) =>
+                suggestion.status === "accepted" &&
+                within(suggestion.resolvedAt, BotLookAroundPrompt.STARTED_RECALL_MS),
+            )
+            .map((suggestion) => entry(suggestion.title, suggestion.link)),
+          dismissed: suggestions
+            .filter(
+              (suggestion) =>
+                suggestion.status === "dismissed" &&
+                within(suggestion.resolvedAt, BotLookAroundPrompt.DISMISSED_FOR_MS),
+            )
+            .map((suggestion) => entry(suggestion.title, suggestion.link)),
+        };
+      };
+
+      const recordSuggestionFromTool = Effect.fnUntraced(function* (
+        botId: string,
+        input: RecordSuggestionInput,
+      ) {
+        yield* repository.getBot(botId);
+        const nowMillis = input.nowMillis ?? (yield* nowMillisEffect);
+        const nowIso = isoFromMillis(nowMillis);
+        const title = input.title.trim();
+        const why = input.why.trim();
+        const ask = input.ask.trim();
+        const link = input.link?.trim() ?? "";
+        const refuse = (refusal: string): RecordSuggestionResult => ({ ok: false, refusal });
+        const limits = BotLookAroundPrompt.SUGGESTION_LIMITS;
+        if (
+          title.length === 0 ||
+          title.length > limits.title ||
+          why.length === 0 ||
+          why.length > limits.why ||
+          ask.length === 0 ||
+          ask.length > limits.ask ||
+          /[\r\n]/.test(title) ||
+          /[\r\n]/.test(why)
+        ) {
+          return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.malformed);
+        }
+        const key = BotLookAroundPrompt.suggestionKey(link === "" ? { title } : { title, link });
+        const titleKey = BotLookAroundPrompt.suggestionTitleKey(title);
+        return yield* withSql(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const runRows =
+              input.runId === undefined || input.runId === null
+                ? yield* sql<RunRow>`
+                    SELECT * FROM bot_automation_runs
+                    WHERE bot_id = ${botId}
+                      AND trigger = 'look-around'
+                      AND status IN ('pending', 'dispatching', 'dispatched')
+                    ORDER BY created_at DESC, run_id DESC
+                    LIMIT 1
+                  `
+                : yield* sql<RunRow>`
+                    SELECT * FROM bot_automation_runs
+                    WHERE bot_id = ${botId}
+                      AND run_id = ${input.runId}
+                      AND trigger = 'look-around'
+                      AND status IN ('pending', 'dispatching', 'dispatched')
+                    LIMIT 1
+                  `;
+            const runRow = runRows[0];
+            if (runRow === undefined) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.notALook);
+            }
+            const rows = (yield* sql<SuggestionRow>`
+              SELECT * FROM bot_automation_suggestions
+              WHERE bot_id = ${botId}
+              ORDER BY created_at ASC, suggestion_id ASC
+            `).map(rowToSuggestion);
+            const thisRun = rows.filter((entry) => entry.runId === runRow.run_id);
+            if (thisRun.some((entry) => suggestionKeyOf(entry) === key)) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.repeated);
+            }
+            if (thisRun.length >= limits.perRun) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.full);
+            }
+            if (
+              rows.some(
+                (entry) =>
+                  entry.status === "dismissed" &&
+                  entry.resolvedAt !== null &&
+                  nowMillis - (millisFromIso(entry.resolvedAt) ?? 0) <=
+                    BotLookAroundPrompt.DISMISSED_FOR_MS &&
+                  matchesSuggestion(suggestionKeyOf(entry), entry.title, key, titleKey),
+              )
+            ) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.dismissed);
+            }
+            if (
+              rows.some(
+                (entry) =>
+                  entry.status === "accepted" &&
+                  entry.resolvedAt !== null &&
+                  nowMillis - (millisFromIso(entry.resolvedAt) ?? 0) <=
+                    BotLookAroundPrompt.STARTED_RECALL_MS &&
+                  matchesSuggestion(suggestionKeyOf(entry), entry.title, key, titleKey),
+              )
+            ) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.started);
+            }
+            if (
+              BotLookAroundPrompt.containsSecretLike(`${title}\n${why}\n${ask}`) ||
+              (link !== "" && BotLookAroundPrompt.linkCarriesCredential(link))
+            ) {
+              return refuse(BotLookAroundPrompt.SUGGEST_REFUSALS.secret);
+            }
+            const source = BotLookAroundPrompt.suggestionSource(link === "" ? undefined : link);
+            // Suggested again: it keeps its id and age, so on screen it neither moves nor reads as new.
+            const earlier = rows.find(
+              (entry) => entry.status === "open" && suggestionKeyOf(entry) === key,
+            );
+            if (earlier !== undefined) {
+              const updated = yield* sql<SuggestionRow>`
+                UPDATE bot_automation_suggestions
+                SET
+                  run_id = ${runRow.run_id},
+                  title = ${title},
+                  why = ${why},
+                  ask = ${ask},
+                  link = ${link === "" ? null : link},
+                  source = ${source ?? null}
+                WHERE suggestion_id = ${earlier.suggestionId}
+                RETURNING *
+              `;
+              return {
+                ok: true as const,
+                suggestion: rowToSuggestion(
+                  updated[0] ?? {
+                    suggestion_id: earlier.suggestionId,
+                    bot_id: botId,
+                    run_id: runRow.run_id,
+                    title,
+                    why,
+                    ask,
+                    link: link === "" ? null : link,
+                    source: source ?? null,
+                    status: earlier.status,
+                    created_at: earlier.createdAt,
+                    resolved_at: earlier.resolvedAt,
+                  },
+                ),
+              };
+            }
+            const inserted = yield* insertSuggestion(sql, {
+              botId,
+              runId: runRow.run_id,
+              title,
+              why,
+              ask,
+              ...(link === "" ? {} : { link }),
+              ...(source === undefined ? {} : { source }),
+              createdAt: nowIso,
+            });
+            return { ok: true as const, suggestion: inserted };
+          }),
+        );
+      });
+
+      const lookAroundStateOrNull = (botId: string) =>
+        withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) => getLookState(sql, botId, "look-around")),
+        );
+
+      const finalizeLookAroundRun = Effect.fnUntraced(function* (input: {
+        readonly botId: string;
+        readonly runId: string;
+        readonly nowMillis: number;
+        readonly nextDueAt: number;
+        readonly failure: string | null;
+        readonly quiet: boolean;
+      }) {
+        const nowIso = isoFromMillis(input.nowMillis);
+        return yield* withSql(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const existing = yield* getLookState(sql, input.botId, "look-around");
+            const base = existing ?? { ...DEFAULT_LOOK_STATE };
+            let nextState: BotLookAroundRecordState;
+            let failed = false;
+            if (input.failure === null) {
+              nextState = {
+                ...base,
+                consecutiveFailures: 0,
+                suppressed: false,
+                lastOutcome: "success",
+                lastError: null,
+                lastLookedAt: nowIso,
+                nextDueAt: isoFromMillis(input.nextDueAt),
+                updatedAt: nowIso,
+              };
+            } else {
+              const failures = base.consecutiveFailures + 1;
+              const disabled = base.disabled || failures >= LOOK_FAILURES_TO_TURN_OFF;
+              nextState = {
+                ...base,
+                consecutiveFailures: failures,
+                suppressed: failures > 1,
+                disabled,
+                disabledReason: disabled
+                  ? (base.disabledReason ?? input.failure)
+                  : base.disabledReason,
+                lastOutcome: "failure",
+                lastError: input.failure,
+                updatedAt: nowIso,
+              };
+              failed = true;
+            }
+            const updated = yield* sql<RunRow>`
+              UPDATE bot_automation_runs
+              SET
+                status = ${failed ? "dispatch_failed" : "completed"},
+                delivery_status = ${failed ? "not_applicable" : "noted"},
+                execution_status = ${failed ? "failed" : input.quiet ? "quiet" : "completed"},
+                error_code = ${failed ? "look_around_failed" : null},
+                error_message = ${input.failure},
+                result_note = ${
+                  failed
+                    ? null
+                    : input.quiet
+                      ? "Look around finished quietly."
+                      : "Look around finished."
+                },
+                started_at = COALESCE(started_at, ${nowIso}),
+                finished_at = ${nowIso},
+                updated_at = ${nowIso}
+              WHERE run_id = ${input.runId}
+              RETURNING *
+            `;
+            const stored = yield* upsertLookState(sql, {
+              botId: input.botId,
+              kind: "look-around",
+              consecutiveFailures: nextState.consecutiveFailures,
+              suppressed: nextState.suppressed,
+              disabled: nextState.disabled,
+              disabledReason: nextState.disabledReason,
+              lastOutcome: nextState.lastOutcome,
+              lastError: nextState.lastError,
+              lastRunId: input.runId,
+              lastLookedAt: nextState.lastLookedAt,
+              nextDueAt: nextState.nextDueAt,
+              usageLimitedUntil: nextState.usageLimitedUntil,
+              updatedAt: nowIso,
+            });
+            return {
+              run: updated[0] === undefined ? null : rowToRun(updated[0]),
+              state: stored,
+              failures: nextState.consecutiveFailures,
+              disabled: nextState.disabled,
+            };
+          }),
+        );
+      });
+
+      const performLookAround = Effect.fnUntraced(function* (input: {
+        readonly bot: BotRepository.BotRecord;
+        readonly setting: BotLookAroundSetting | null;
+        readonly focus: string | null;
+        readonly slotMillis: number;
+        readonly nowMillis: number;
+        readonly epoch: number;
+        readonly requireRunner: boolean;
+      }): Effect.fn.Return<RunLookAroundResult, BotAutomationServiceError> {
+        const botId = input.bot.botId;
+        const nowMillis = input.nowMillis;
+        const settings =
+          input.setting ??
+          (yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) => getProactiveSettingsSql(sql, botId)),
+          ))?.lookAround ??
+          null;
+        const setting: BotLookAroundSetting = settings ?? { on: true };
+        const focus =
+          input.focus !== null && input.focus.trim() !== ""
+            ? input.focus.trim()
+            : setting.focus === undefined || setting.focus.trim() === ""
+              ? null
+              : setting.focus.trim();
+        const nextDueAt = nextLookAroundDueAt(setting, input.slotMillis, nowMillis);
+        const history = lookHistoryFor(yield* readSuggestionRowsFor(botId), nowMillis);
+        const observedThreads =
+          options.observeOpenThreads === undefined ? [] : yield* options.observeOpenThreads(botId);
+        const prompt = BotLookAroundPrompt.lookAroundPrompt({
+          focus: focus ?? "",
+          history,
+          observedThreads,
+        });
+        const runner = options.dispatchLookAround;
+        if (runner === undefined) {
+          const state = yield* lookAroundStateOrNull(botId);
+          if (input.requireRunner) {
+            return {
+              outcome: "runner_unavailable",
+              botId,
+              run: null,
+              prompt,
+              failures: state?.consecutiveFailures ?? 0,
+              disabled: state?.disabled ?? false,
+              error: "No look-around runner is configured on this server.",
+              suggestions: [],
+            };
+          }
+          // A harness without a model runner keeps the deterministic read-only review.
+          const suggestions = yield* collectLookAroundSuggestions(input.bot, nowMillis);
+          const recorded = yield* recordLookAroundOutcome(botId, {
+            outcome: "success",
+            nowMillis,
+            nextDueAt,
+            suggestions,
+            modelWoken: false,
+          });
+          return {
+            outcome: "completed",
+            botId,
+            run: recorded.run,
+            prompt,
+            failures: recorded.failures,
+            disabled: recorded.disabled,
+            error: null,
+            suggestions: recorded.suggestions,
+          };
+        }
+        const nowIso = isoFromMillis(nowMillis);
+        const inserted = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            insertRun(sql, {
+              automationId: lookAroundAutomationId(botId),
+              botId,
+              trigger: "look-around",
+              dedupeKey: `look-around:run:${botId}:${nowMillis}:${NodeCrypto.randomUUID()}`,
+              status: "dispatching",
+              scheduledFor: nowIso,
+              wakeBot: true,
+              modelWoken: true,
+              deliveryStatus: "not_applicable",
+              context: { kind: "look-around", focus, prompt },
+              epoch: input.epoch,
+              createdAt: nowIso,
+            }),
+          ),
+        );
+        const dispatched = yield* runner({
+          botId,
+          prompt,
+          runId: inserted.run.runId,
+          focus,
+          nextDueAt,
+        }).pipe(
+          Effect.map((receipt) => ({ ok: true as const, receipt: receipt ?? null })),
+          Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+        );
+        if (
+          dispatched.ok &&
+          dispatched.receipt !== null &&
+          dispatched.receipt.finalReply === undefined
+        ) {
+          const receipt = dispatched.receipt;
+          const dispatchedRun = yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              markRunDispatched(
+                sql,
+                inserted.run.runId,
+                {
+                  executionChatId: receipt.chatId ?? "",
+                  deliveryChatId: null,
+                  targetDestination: "home",
+                  nativeEnvironmentId: receipt.environmentId ?? null,
+                  nativeThreadId: receipt.threadId ?? null,
+                  nativeRunId: receipt.runId ?? null,
+                  nativeCommandId: receipt.commandId ?? null,
+                  nativeUserMessageId: receipt.userMessageId ?? null,
+                },
+                nowIso,
+              ),
+            ),
+          );
+          const state = yield* lookAroundStateOrNull(botId);
+          return {
+            outcome: "completed",
+            botId,
+            run: dispatchedRun ?? inserted.run,
+            prompt,
+            failures: state?.consecutiveFailures ?? 0,
+            disabled: state?.disabled ?? false,
+            error: null,
+            suggestions: [],
+          };
+        }
+        const failure = dispatched.ok ? null : dispatched.error;
+        const finalReply = dispatched.ok ? (dispatched.receipt?.finalReply ?? null) : null;
+        const quiet = finalReply !== null && isQuietBotResult(finalReply);
+        const finalized = yield* finalizeLookAroundRun({
+          botId,
+          runId: inserted.run.runId,
+          nowMillis,
+          nextDueAt,
+          failure,
+          quiet,
+        });
+        const suggestions = (yield* readSuggestionRowsFor(botId)).filter(
+          (suggestion) => suggestion.runId === inserted.run.runId,
+        );
+        return {
+          outcome:
+            failure !== null
+              ? ("failed" as const)
+              : quiet
+                ? ("quiet" as const)
+                : ("completed" as const),
+          botId,
+          run: finalized.run,
+          prompt,
+          failures: finalized.failures,
+          disabled: finalized.disabled,
+          error: failure,
+          suggestions,
+        };
+      });
+
+      const runLookAroundNow = Effect.fnUntraced(function* (
+        botId: string,
+        runOptions?: RunLookAroundOptions,
+      ): Effect.fn.Return<RunLookAroundResult, BotAutomationServiceError> {
+        yield* assertExpectedEpoch(botId, runOptions?.expectedEpoch);
+        const bot = yield* repository.getBot(botId);
+        const nowMillis = runOptions?.nowMillis ?? (yield* nowMillisEffect);
+        const state = yield* lookAroundStateOrNull(botId);
+        const failures = state?.consecutiveFailures ?? 0;
+        if (state?.disabled === true) {
+          return {
+            outcome: "disabled",
+            botId,
+            run: null,
+            prompt: "",
+            failures,
+            disabled: true,
+            error: state.disabledReason,
+            suggestions: [],
+          };
+        }
+        const limitedUntil = state === null ? null : millisFromIso(state.usageLimitedUntil);
+        if (limitedUntil !== null && limitedUntil > nowMillis) {
+          return {
+            outcome: "quota",
+            botId,
+            run: null,
+            prompt: "",
+            failures,
+            disabled: false,
+            error: null,
+            suggestions: [],
+          };
+        }
+        const nextDue = state === null ? null : millisFromIso(state.nextDueAt);
+        return yield* performLookAround({
+          bot,
+          setting: null,
+          focus: runOptions?.focus ?? null,
+          slotMillis: nextDue === null ? nowMillis : Math.min(nextDue, nowMillis),
+          nowMillis,
+          epoch: bot.activeEpoch,
+          requireRunner: true,
+        });
+      });
+
       const recordTidyUpFailureState = Effect.fnUntraced(function* (
         botId: string,
         existing: BotLookAroundStateRecord | null,
@@ -3103,6 +3810,7 @@ export const layerWithOptions = (
           readonly setting: BotLookAroundSetting;
           readonly state: BotLookAroundStateRecord;
           readonly dueAt: number;
+          readonly epoch: number;
         }
         interface TidyCandidate {
           readonly bot: BotRepository.BotRecord;
@@ -3200,7 +3908,13 @@ export const layerWithOptions = (
                 return;
               }
               if (dueAt > nowMillis) return;
-              if (lookSetting.weekdaysOnly !== false && isWeekendUtc(nowMillis)) return;
+              if (
+                !hasProactiveSchedule(lookSetting) &&
+                lookSetting.weekdaysOnly !== false &&
+                isWeekendUtc(nowMillis)
+              ) {
+                return;
+              }
               const inFlight = yield* withSql(
                 Effect.flatMap(
                   SqlClient.SqlClient,
@@ -3216,6 +3930,7 @@ export const layerWithOptions = (
               lookCandidates.push({
                 bot,
                 setting: lookSetting,
+                epoch: prepared.epoch,
                 state: state ?? {
                   botId: bot.botId,
                   kind: "look-around",
@@ -3294,13 +4009,14 @@ export const layerWithOptions = (
         lookCandidates.sort(byDueThenBot);
         for (const candidate of lookCandidates.slice(0, PROACTIVE_LOOK_AROUND_TICK_CAP)) {
           const run = yield* Effect.gen(function* () {
-            const suggestions = yield* collectLookAroundSuggestions(candidate.bot, nowMillis);
-            const result = yield* recordLookAroundOutcome(candidate.bot.botId, {
-              outcome: "success",
+            const result = yield* performLookAround({
+              bot: candidate.bot,
+              setting: candidate.setting,
+              focus: null,
+              slotMillis: candidate.dueAt,
               nowMillis,
-              nextDueAt: nextLookAroundDueAt(candidate.setting, candidate.dueAt, nowMillis),
-              suggestions,
-              modelWoken: false,
+              epoch: candidate.epoch,
+              requireRunner: false,
             });
             return result.run;
           }).pipe(
@@ -3344,7 +4060,16 @@ export const layerWithOptions = (
             const original = memory.content;
             const tidied = original === null ? null : tidyMemoryContent(original);
             let runRecord: BotAutomationRunRecord;
-            if (original === null || tidied === null || tidied === original) {
+            if (options.runTidyUpModelTurn !== undefined) {
+              const result = yield* performTidyUp(candidate.bot.botId, {
+                path: "MEMORY.md",
+                baseVersion: memory.revision,
+                clientRequestId: `proactive-tidy:${candidate.bot.botId}:${candidate.dueAt}`,
+                expectedEpoch: candidate.epoch,
+                nowMillis,
+              });
+              runRecord = result.run;
+            } else if (original === null || tidied === null || tidied === original) {
               const inserted = yield* withSql(
                 Effect.flatMap(SqlClient.SqlClient, (sql) =>
                   insertRun(sql, {
@@ -5268,6 +5993,7 @@ export const layerWithOptions = (
           const bot = yield* repository.getBot(botId);
           const nowMillis = input.nowMillis ?? (yield* nowMillisEffect);
           const nowIso = isoFromMillis(nowMillis);
+          const quiet = input.quiet === true;
           const outcome = yield* withSql(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
@@ -5301,7 +6027,7 @@ export const layerWithOptions = (
                   updatedAt: nowIso,
                 };
                 runStatus = "completed";
-                resultNote = "Look around finished.";
+                resultNote = quiet ? "Look around finished quietly." : "Look around finished.";
               } else if (classification === "failure") {
                 const failures = base.consecutiveFailures + 1;
                 const disabled = base.disabled || failures >= LOOK_FAILURES_TO_TURN_OFF;
@@ -5353,24 +6079,86 @@ export const layerWithOptions = (
               }
               const contextInput = input.context ?? {};
               const modelWoken = classification === "success" && (input.modelWoken ?? true);
-              const inserted = yield* insertRun(sql, {
-                automationId: lookAroundAutomationId(botId),
-                botId,
-                trigger: "look-around",
-                dedupeKey: `look-around:${nowMillis}:${NodeCrypto.randomUUID()}`,
-                status: runStatus,
-                scheduledFor: nowIso,
-                wakeBot: input.modelWoken ?? true,
-                context: { ...contextInput, outcome: input.outcome },
-                errorCode,
-                errorMessage,
-                resultNote,
-                epoch: bot.activeEpoch,
-                createdAt: nowIso,
-                finishedAt: nowIso,
-                modelWoken,
-                deliveryStatus: classification === "success" ? "noted" : "not_applicable",
-              });
+              const existingRunId = input.runId?.trim();
+              let run: BotAutomationRunRecord;
+              if (existingRunId !== undefined && existingRunId.length > 0) {
+                const existingRunRows = yield* getRunRow(sql, existingRunId);
+                const existingRun = existingRunRows[0];
+                if (existingRun !== undefined) {
+                  const previousRun = rowToRun(existingRun);
+                  const nextContext = serializeJson({
+                    ...previousRun.context,
+                    ...contextInput,
+                    outcome: input.outcome,
+                  });
+                  const updated = yield* sql<RunRow>`
+                    UPDATE bot_automation_runs
+                    SET
+                      status = ${runStatus},
+                      context_json = ${nextContext},
+                      error_code = ${errorCode},
+                      error_message = ${errorMessage},
+                      result_note = ${resultNote},
+                      model_woken = ${modelWoken ? 1 : 0},
+                      delivery_status = ${classification === "success" ? "noted" : "not_applicable"},
+                      execution_status = ${
+                        classification === "success"
+                          ? quiet
+                            ? "quiet"
+                            : "completed"
+                          : classification === "failure"
+                            ? "failed"
+                            : null
+                      },
+                      started_at = COALESCE(started_at, ${nowIso}),
+                      finished_at = ${nowIso},
+                      updated_at = ${nowIso}
+                    WHERE run_id = ${existingRunId}
+                    RETURNING *
+                  `;
+                  run = updated[0] === undefined ? previousRun : rowToRun(updated[0]);
+                } else {
+                  const inserted = yield* insertRun(sql, {
+                    automationId: lookAroundAutomationId(botId),
+                    botId,
+                    trigger: "look-around",
+                    dedupeKey: `look-around:${nowMillis}:${NodeCrypto.randomUUID()}`,
+                    status: runStatus,
+                    scheduledFor: nowIso,
+                    wakeBot: input.modelWoken ?? true,
+                    context: { ...contextInput, outcome: input.outcome },
+                    errorCode,
+                    errorMessage,
+                    resultNote,
+                    epoch: bot.activeEpoch,
+                    createdAt: nowIso,
+                    finishedAt: nowIso,
+                    modelWoken,
+                    deliveryStatus: classification === "success" ? "noted" : "not_applicable",
+                  });
+                  run = inserted.run;
+                }
+              } else {
+                const inserted = yield* insertRun(sql, {
+                  automationId: lookAroundAutomationId(botId),
+                  botId,
+                  trigger: "look-around",
+                  dedupeKey: `look-around:${nowMillis}:${NodeCrypto.randomUUID()}`,
+                  status: runStatus,
+                  scheduledFor: nowIso,
+                  wakeBot: input.modelWoken ?? true,
+                  context: { ...contextInput, outcome: input.outcome },
+                  errorCode,
+                  errorMessage,
+                  resultNote,
+                  epoch: bot.activeEpoch,
+                  createdAt: nowIso,
+                  finishedAt: nowIso,
+                  modelWoken,
+                  deliveryStatus: classification === "success" ? "noted" : "not_applicable",
+                });
+                run = inserted.run;
+              }
               const storedState = yield* upsertLookState(sql, {
                 botId,
                 kind: "look-around",
@@ -5380,7 +6168,7 @@ export const layerWithOptions = (
                 disabledReason: nextState.disabledReason,
                 lastOutcome: nextState.lastOutcome,
                 lastError: nextState.lastError,
-                lastRunId: inserted.run.runId,
+                lastRunId: run.runId,
                 lastLookedAt: nextState.lastLookedAt,
                 nextDueAt: nextState.nextDueAt,
                 usageLimitedUntil: nextState.usageLimitedUntil,
@@ -5392,7 +6180,7 @@ export const layerWithOptions = (
                   insertSuggestion(sql, {
                     suggestionId: suggestion.suggestionId,
                     botId,
-                    runId: inserted.run.runId,
+                    runId: run.runId,
                     title: suggestion.title,
                     why: suggestion.why,
                     ask: suggestion.ask,
@@ -5403,7 +6191,7 @@ export const layerWithOptions = (
                 { concurrency: 1 },
               );
               return {
-                run: inserted.run,
+                run,
                 state: storedState,
                 classification,
                 notified,
@@ -5639,7 +6427,7 @@ export const layerWithOptions = (
         toolName: string,
         input: unknown,
       ) {
-        return yield* Effect.succeed(lookAroundToolDecision(toolName, input));
+        return yield* Effect.succeed(BotLookAroundPrompt.lookAroundToolDecision(toolName, input));
       });
 
       return BotAutomationService.of({
@@ -5663,6 +6451,8 @@ export const layerWithOptions = (
         getHomepageCard,
         closeWait,
         recordLookAroundOutcome,
+        recordSuggestionFromTool,
+        runLookAroundNow,
         listSuggestions,
         acceptSuggestion,
         dismissSuggestion,

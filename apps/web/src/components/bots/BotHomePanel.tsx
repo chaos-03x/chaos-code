@@ -1,6 +1,7 @@
 import type {
   BotId,
   BotNeedSummary,
+  BotSuggestionView,
   BotSummary,
   EnvironmentId,
   ScopedThreadRef,
@@ -17,7 +18,9 @@ import {
   CheckIcon,
   CircleAlertIcon,
   ClockIcon,
+  ExternalLinkIcon,
   InboxIcon,
+  LightbulbIcon,
   ListTodoIcon,
   MessagesSquareIcon,
   PlayIcon,
@@ -53,6 +56,18 @@ import {
 } from "./useBotsController";
 
 const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
+
+/** Only http(s) links become clickable, so a suggestion can never smuggle in another scheme. */
+export function safeSuggestionLink(link: string | null | undefined): string | null {
+  const trimmed = link?.trim() ?? "";
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Reconfirmation always targets a real environment, never a recovery sentinel. */
 export const resolveReconfirmTargetMachineId = (input: {
@@ -422,6 +437,14 @@ export function BotHomePanel({
     void useBotsStore.getState().loadGroups();
   }, []);
 
+  const boundBotId = binding?.botId ?? null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bound Bot's suggestions from the environment RPC
+  useEffect(() => {
+    if (boundBotId === null) return;
+    void useBotsStore.getState().loadSuggestions(boundBotId);
+  }, [boundBotId]);
+
   if (binding === null) {
     return (
       <section
@@ -495,6 +518,11 @@ export function BotHomePanel({
             : gt`Working`
           : gt`Idle`;
   const groupsForBot = controller.groups.filter((group) => groupIncludesBot(group, botId));
+  const openSuggestions = workspaceMatches
+    ? controller.suggestions.filter(
+        (suggestion) => suggestion.botId === botId && suggestion.status === "open",
+      )
+    : [];
 
   const openSettings = () => {
     if (onOpenSettings !== undefined) {
@@ -561,6 +589,20 @@ export function BotHomePanel({
       setAnswerText("");
     } else {
       reportError(result.error.message, () => void answerWait(waitId, decision));
+    }
+    setBusy(null);
+  };
+
+  const actOnSuggestion = async (suggestion: BotSuggestionView, action: "accept" | "dismiss") => {
+    if (busy !== null) return;
+    setBusy(`suggestion:${suggestion.suggestionId}:${action}`);
+    setActionError(null);
+    const result =
+      action === "accept"
+        ? await useBotsStore.getState().acceptSuggestion(suggestion.suggestionId)
+        : await useBotsStore.getState().dismissSuggestion(suggestion.suggestionId);
+    if (!result.ok) {
+      reportError(result.error.message, () => void actOnSuggestion(suggestion, action));
     }
     setBusy(null);
   };
@@ -939,6 +981,81 @@ export function BotHomePanel({
                 </Button>
               ) : null}
             </section>
+
+            {openSuggestions.length > 0 ? (
+              <section className="flex flex-col gap-2" data-testid="bot-home-suggestions">
+                <div className="flex items-center gap-1.5">
+                  <LightbulbIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                  <h2 className="font-medium text-xs">{gt`Suggestions`}</h2>
+                  <Badge size="sm" variant="secondary">
+                    {openSuggestions.length}
+                  </Badge>
+                </div>
+                <ul className="flex flex-col divide-y divide-border/50">
+                  {openSuggestions.map((suggestion) => {
+                    const link = safeSuggestionLink(suggestion.link);
+                    const isBusy = busy !== null;
+                    return (
+                      <li
+                        key={suggestion.suggestionId}
+                        data-testid={`bot-suggestion-${suggestion.suggestionId}`}
+                        className="flex min-w-0 flex-col gap-1.5 py-2 text-xs first:pt-0"
+                      >
+                        <span className="min-w-0 font-medium">{suggestion.title}</span>
+                        {suggestion.why.trim().length > 0 ? (
+                          <p className="text-muted-foreground">{suggestion.why}</p>
+                        ) : null}
+                        {suggestion.ask.trim().length > 0 ? (
+                          <p className="whitespace-pre-wrap text-foreground/90">{suggestion.ask}</p>
+                        ) : null}
+                        {link !== null ? (
+                          <a
+                            href={link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid={`bot-suggestion-link-${suggestion.suggestionId}`}
+                            className="inline-flex w-fit items-center gap-1 text-primary text-2xs underline-offset-2 hover:underline"
+                          >
+                            <ExternalLinkIcon aria-hidden className="size-3" />
+                            {gt`Open link`}
+                          </a>
+                        ) : null}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="outline"
+                            data-testid={`bot-suggestion-start-${suggestion.suggestionId}`}
+                            disabled={isBusy}
+                            onClick={() => void actOnSuggestion(suggestion, "accept")}
+                          >
+                            {busy === `suggestion:${suggestion.suggestionId}:accept` ? (
+                              <Spinner size="xs" />
+                            ) : (
+                              <PlayIcon />
+                            )}
+                            {gt`Start`}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="ghost-muted"
+                            data-testid={`bot-suggestion-dismiss-${suggestion.suggestionId}`}
+                            disabled={isBusy}
+                            onClick={() => void actOnSuggestion(suggestion, "dismiss")}
+                          >
+                            {busy === `suggestion:${suggestion.suggestionId}:dismiss` ? (
+                              <Spinner size="xs" />
+                            ) : null}
+                            {gt`Dismiss`}
+                          </Button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : null}
 
             <section className="flex flex-col gap-2" data-testid="bot-home-in-progress">
               <div className="flex items-center gap-1.5">

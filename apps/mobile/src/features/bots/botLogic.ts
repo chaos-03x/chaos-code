@@ -1,4 +1,5 @@
 import {
+  BotFolderId,
   BotId,
   EnvironmentId,
   ThreadId,
@@ -7,7 +8,9 @@ import {
   type BotAutomationSummary,
   type BotConnectorPlatform,
   type BotCreateInput,
+  type BotFolderView,
   type BotItemSummary,
+  type BotStatus,
   type BotSummary,
   type BotWorkerSummary,
   type ModelSelection,
@@ -17,7 +20,11 @@ import {
   botIsApprovalWaitKind,
   botQueryKeys,
   buildBotCreateDraft,
+  humanizeBotSchedule,
   isBotWorkerActiveRunStatus,
+  parseScheduleToPreset,
+  schedulePresetToCron,
+  sortBotsForHeader,
   type BotCreateDraft,
   type BotCreateDraftInput,
 } from "@t3tools/client-runtime/bots";
@@ -47,6 +54,16 @@ const BOT_SWITCH_EPOCH_CHANGED = msg("The coordinator epoch changed. Run preflig
 const BOT_SWITCH_ID_REQUIRED = msg("Choose a pending switch to commit.");
 const BOT_BACKUP_DIR_REQUIRED = msg("Enter a backup directory.");
 const BOT_IMPORT_DIR_REQUIRED = msg("Enter a bot directory to import from.");
+const BOT_FOLDER_NAME_REQUIRED = msg("Enter a folder name.");
+const BOT_FOLDER_REQUIRED = msg("Choose a folder.");
+const BOT_FOLDER_POSITION_INVALID = msg("Enter a whole number for the position.");
+const BOT_PROACTIVE_SCHEDULE_REQUIRED = msg("Choose when this should run.");
+const BOT_TIDY_REVISION_REQUIRED = msg("Choose which tidy-up to undo.");
+const BOT_SCHEDULE_TIME_INVALID = msg("Enter a valid time.");
+const BOT_SCHEDULE_DAYS_REQUIRED = msg("Pick at least one day.");
+const BOT_SCHEDULE_HOURS_INVALID = msg("Choose between 1 and 23 hours.");
+const BOT_SCHEDULE_EVENT_REQUIRED = msg("Choose what triggers this.");
+const BOT_SCHEDULE_CUSTOM_REQUIRED = msg("Enter a custom schedule.");
 const BOT_NEED_DECISION = msg("Decision needed");
 const BOT_NEED_APPROVAL = msg("Approval needed");
 const BOT_NEED_ACTION = msg("Action needed");
@@ -1132,6 +1149,26 @@ export interface BotConnectorAccountSummary {
   readonly updatedAt: string;
 }
 
+export interface BotConnectorCredentialsDraftInput {
+  readonly botToken?: string | null | undefined;
+  readonly appId?: string | null | undefined;
+  readonly appSecret?: string | null | undefined;
+  readonly verificationToken?: string | null | undefined;
+  readonly signingSecret?: string | null | undefined;
+  readonly apiBaseUrl?: string | null | undefined;
+  readonly secretRef?: string | null | undefined;
+}
+
+export interface BotConnectorCredentialsPayload {
+  readonly botToken?: string;
+  readonly appId?: string;
+  readonly appSecret?: string;
+  readonly verificationToken?: string;
+  readonly signingSecret?: string;
+  readonly apiBaseUrl?: string;
+  readonly secretRef?: string;
+}
+
 export interface BotConnectorConnectDraftInput {
   readonly botId: string;
   readonly platform: string;
@@ -1139,6 +1176,7 @@ export interface BotConnectorConnectDraftInput {
   readonly displayName?: string | null | undefined;
   readonly pairingCode?: string | null | undefined;
   readonly allowedSenderIds?: ReadonlyArray<string> | undefined;
+  readonly credentials?: BotConnectorCredentialsDraftInput | null | undefined;
 }
 
 export interface BotConnectorConnectPayload {
@@ -1148,6 +1186,54 @@ export interface BotConnectorConnectPayload {
   readonly displayName?: string | undefined;
   readonly pairingCode?: string | undefined;
   readonly allowedSenderIds?: string[] | undefined;
+  readonly credentials?: BotConnectorCredentialsPayload | undefined;
+}
+
+/** Secrets are write-only, so blank inputs are dropped instead of sent as empty strings. */
+export function buildBotConnectorCredentials(
+  input: BotConnectorCredentialsDraftInput | null | undefined,
+): BotConnectorCredentialsPayload | null {
+  if (input === null || input === undefined) return null;
+  const botToken = trimmedOrNull(input.botToken);
+  const appId = trimmedOrNull(input.appId);
+  const appSecret = trimmedOrNull(input.appSecret);
+  const verificationToken = trimmedOrNull(input.verificationToken);
+  const signingSecret = trimmedOrNull(input.signingSecret);
+  const apiBaseUrl = trimmedOrNull(input.apiBaseUrl);
+  const secretRef = trimmedOrNull(input.secretRef);
+  const credentials: BotConnectorCredentialsPayload = {
+    ...(botToken === null ? {} : { botToken }),
+    ...(appId === null ? {} : { appId }),
+    ...(appSecret === null ? {} : { appSecret }),
+    ...(verificationToken === null ? {} : { verificationToken }),
+    ...(signingSecret === null ? {} : { signingSecret }),
+    ...(apiBaseUrl === null ? {} : { apiBaseUrl }),
+    ...(secretRef === null ? {} : { secretRef }),
+  };
+  return Object.keys(credentials).length === 0 ? null : credentials;
+}
+
+/** Only the fields a platform actually reads travel on connect; the others stay local. */
+export function botConnectorCredentialsForPlatform(
+  platform: BotConnectorPlatform,
+  input: BotConnectorCredentialsDraftInput | null | undefined,
+): BotConnectorCredentialsPayload | null {
+  if (input === null || input === undefined) return null;
+  const credentials =
+    platform === "telegram"
+      ? { botToken: input.botToken }
+      : {
+          appId: input.appId,
+          appSecret: input.appSecret,
+          verificationToken: input.verificationToken,
+          signingSecret: input.signingSecret,
+        };
+  return buildBotConnectorCredentials(credentials);
+}
+
+export function botLarkWebhookPath(accountId: string): string {
+  const trimmed = accountId.trim();
+  return `/bot-connectors/lark/webhook/${trimmed.length > 0 ? trimmed : ":accountId"}`;
 }
 
 export interface BotConnectorDisconnectPayload {
@@ -1187,6 +1273,7 @@ export function buildBotConnectorConnectPayload(
   }
   const displayName = trimmedOrNull(input.displayName);
   const pairingCode = trimmedOrNull(input.pairingCode);
+  const credentials = botConnectorCredentialsForPlatform(platform, input.credentials);
   const allowedSenderIds = Array.from(
     new Set(
       (input.allowedSenderIds ?? [])
@@ -1203,6 +1290,7 @@ export function buildBotConnectorConnectPayload(
       ...(displayName === null ? {} : { displayName }),
       ...(pairingCode === null ? {} : { pairingCode }),
       ...(allowedSenderIds.length === 0 ? {} : { allowedSenderIds }),
+      ...(credentials === null ? {} : { credentials }),
     },
   };
 }
@@ -1946,3 +2034,442 @@ export function botSoulSeed(input: {
   const existing = (input.existing ?? "").trimEnd();
   return existing.length === 0 ? addition : `${existing}\n\n${addition}`;
 }
+
+export const BOT_SCHEDULE_PRESET_KINDS = [
+  "daily",
+  "weekdays",
+  "weekly",
+  "hourly",
+  "event",
+  "custom",
+] as const;
+export type BotSchedulePresetKind = (typeof BOT_SCHEDULE_PRESET_KINDS)[number];
+
+/** Editable visual schedule state; numeric fields stay as text while the owner is typing. */
+export interface BotScheduleDraft {
+  readonly kind: BotSchedulePresetKind;
+  readonly hour: string;
+  readonly minute: string;
+  readonly days: readonly number[];
+  readonly everyHours: string;
+  readonly eventSource: string;
+  readonly custom: string;
+}
+
+export function defaultBotScheduleDraft(): BotScheduleDraft {
+  return {
+    kind: "daily",
+    hour: "9",
+    minute: "0",
+    days: [1],
+    everyHours: "6",
+    eventSource: "pr.changed",
+    custom: "",
+  };
+}
+
+export function botScheduleDraftFromSchedule(
+  schedule: string | null | undefined,
+  kind?: string | null,
+): BotScheduleDraft {
+  const trimmed = schedule?.trim() ?? "";
+  if (trimmed.length === 0) return defaultBotScheduleDraft();
+  const preset = parseScheduleToPreset(trimmed, kind);
+  const base = defaultBotScheduleDraft();
+  switch (preset.kind) {
+    case "daily":
+      return { ...base, kind: "daily", hour: String(preset.hour), minute: String(preset.minute) };
+    case "weekdays":
+      return {
+        ...base,
+        kind: "weekdays",
+        hour: String(preset.hour),
+        minute: String(preset.minute),
+      };
+    case "weekly":
+      return {
+        ...base,
+        kind: "weekly",
+        hour: String(preset.hour),
+        minute: String(preset.minute),
+        days: [...preset.days],
+      };
+    case "hourly":
+      return { ...base, kind: "hourly", everyHours: String(preset.everyHours) };
+    case "event":
+      return { ...base, kind: "event", eventSource: preset.eventSource };
+    case "once":
+      return { ...base, kind: "custom", custom: trimmed };
+    case "custom":
+      return { ...base, kind: "custom", custom: preset.expression };
+  }
+}
+
+export function botScheduleDraftFromAutomation(automation: {
+  readonly schedule: string | null;
+  readonly eventSource?: string | null | undefined;
+}): BotScheduleDraft {
+  const schedule = trimmedOrNull(automation.schedule);
+  if (schedule !== null) return botScheduleDraftFromSchedule(schedule);
+  const eventSource = trimmedOrNull(automation.eventSource);
+  if (eventSource !== null) {
+    return { ...defaultBotScheduleDraft(), kind: "event", eventSource };
+  }
+  return defaultBotScheduleDraft();
+}
+
+function parseScheduleField(value: string, min: number, max: number): number | null {
+  const trimmed = value.trim();
+  if (!/^\d{1,2}$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
+}
+
+export function botScheduleDraftToExpression(draft: BotScheduleDraft): BotFormValidation<string> {
+  switch (draft.kind) {
+    case "daily":
+    case "weekdays": {
+      const hour = parseScheduleField(draft.hour, 0, 23);
+      const minute = parseScheduleField(draft.minute, 0, 59);
+      if (hour === null || minute === null) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_TIME_INVALID) };
+      }
+      try {
+        return {
+          ok: true,
+          value: schedulePresetToCron({ kind: draft.kind, hour, minute }),
+        };
+      } catch {
+        return { ok: false, message: mSource(BOT_SCHEDULE_TIME_INVALID) };
+      }
+    }
+    case "weekly": {
+      if (draft.days.length === 0) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_DAYS_REQUIRED) };
+      }
+      const hour = parseScheduleField(draft.hour, 0, 23);
+      const minute = parseScheduleField(draft.minute, 0, 59);
+      if (hour === null || minute === null) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_TIME_INVALID) };
+      }
+      try {
+        return {
+          ok: true,
+          value: schedulePresetToCron({
+            kind: "weekly",
+            days: [...draft.days],
+            hour,
+            minute,
+          }),
+        };
+      } catch {
+        return { ok: false, message: mSource(BOT_SCHEDULE_DAYS_REQUIRED) };
+      }
+    }
+    case "hourly": {
+      const everyHours = parseScheduleField(draft.everyHours, 1, 23);
+      if (everyHours === null) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_HOURS_INVALID) };
+      }
+      try {
+        return { ok: true, value: schedulePresetToCron({ kind: "hourly", everyHours }) };
+      } catch {
+        return { ok: false, message: mSource(BOT_SCHEDULE_HOURS_INVALID) };
+      }
+    }
+    case "event": {
+      const eventSource = draft.eventSource.trim();
+      if (eventSource.length === 0) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_EVENT_REQUIRED) };
+      }
+      try {
+        return { ok: true, value: schedulePresetToCron({ kind: "event", eventSource }) };
+      } catch {
+        return { ok: false, message: mSource(BOT_SCHEDULE_EVENT_REQUIRED) };
+      }
+    }
+    case "custom": {
+      const expression = draft.custom.trim();
+      if (expression.length === 0) {
+        return { ok: false, message: mSource(BOT_SCHEDULE_CUSTOM_REQUIRED) };
+      }
+      return { ok: true, value: expression };
+    }
+  }
+}
+
+/** Human preview of the current visual draft, or null while the draft is incomplete. */
+export function botScheduleDraftPreview(draft: BotScheduleDraft, timeZone?: string): string | null {
+  const expression = botScheduleDraftToExpression(draft);
+  if (!expression.ok) return null;
+  return humanizeBotSchedule(expression.value, timeZone);
+}
+
+export interface BotProactiveLookAroundDraft {
+  readonly enabled: boolean;
+  readonly schedule: string;
+  readonly focus: string;
+}
+
+export interface BotProactiveTidyUpDraft {
+  readonly enabled: boolean;
+  readonly schedule: string;
+}
+
+export interface BotProactiveSavePayload {
+  readonly botId: BotId;
+  readonly lookAround?: BotProactiveLookAroundDraft | undefined;
+  readonly tidyUp?: BotProactiveTidyUpDraft | undefined;
+}
+
+export function buildBotProactiveSavePayload(input: {
+  readonly botId: string;
+  readonly lookAround?: BotProactiveLookAroundDraft | undefined;
+  readonly tidyUp?: BotProactiveTidyUpDraft | undefined;
+}): BotFormValidation<BotProactiveSavePayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  let lookAround: BotProactiveLookAroundDraft | undefined;
+  if (input.lookAround !== undefined) {
+    const schedule = input.lookAround.schedule.trim();
+    if (schedule.length === 0) {
+      return { ok: false, message: mSource(BOT_PROACTIVE_SCHEDULE_REQUIRED) };
+    }
+    lookAround = {
+      enabled: input.lookAround.enabled,
+      schedule,
+      focus: input.lookAround.focus.trim(),
+    };
+  }
+  let tidyUp: BotProactiveTidyUpDraft | undefined;
+  if (input.tidyUp !== undefined) {
+    const schedule = input.tidyUp.schedule.trim();
+    if (schedule.length === 0) {
+      return { ok: false, message: mSource(BOT_PROACTIVE_SCHEDULE_REQUIRED) };
+    }
+    tidyUp = { enabled: input.tidyUp.enabled, schedule };
+  }
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      ...(lookAround === undefined ? {} : { lookAround }),
+      ...(tidyUp === undefined ? {} : { tidyUp }),
+    },
+  };
+}
+
+export interface BotProactiveRunLike {
+  readonly trigger?: string | undefined;
+  readonly context?: Readonly<Record<string, unknown>> | undefined;
+}
+
+/** The tidy-up run records the memory revision it wrote, which is what undo restores. */
+export function tidyRevisionIdFromRun(run: BotProactiveRunLike | null | undefined): number | null {
+  if (run === null || run === undefined) return null;
+  const context = run.context;
+  if (context === null || context === undefined) return null;
+  if (run.trigger !== "tidy-up" && context.kind !== "tidy-up") return null;
+  if (context.changed === false) return null;
+  const revision = context.revision;
+  return typeof revision === "number" && Number.isInteger(revision) && revision > 0
+    ? revision
+    : null;
+}
+
+export interface BotTidyUpUndoPayload {
+  readonly botId: BotId;
+  readonly revisionId: number;
+}
+
+export function buildBotTidyUpUndoPayload(input: {
+  readonly botId: string;
+  readonly revisionId: number | null | undefined;
+}): BotFormValidation<BotTidyUpUndoPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const revisionId = input.revisionId;
+  if (typeof revisionId !== "number" || !Number.isInteger(revisionId) || revisionId <= 0) {
+    return { ok: false, message: mSource(BOT_TIDY_REVISION_REQUIRED) };
+  }
+  return { ok: true, value: { botId: BotId.make(botId), revisionId } };
+}
+
+export interface BotSuggestionLike {
+  readonly suggestionId: string;
+  readonly status: "open" | "accepted" | "dismissed";
+}
+
+export function openBotSuggestions<T extends BotSuggestionLike>(
+  suggestions: ReadonlyArray<T>,
+): T[] {
+  return suggestions.filter((suggestion) => suggestion.status === "open");
+}
+
+export function removeBotSuggestion<T extends { readonly suggestionId: string }>(
+  suggestions: ReadonlyArray<T>,
+  suggestionId: string,
+): T[] {
+  return suggestions.filter((suggestion) => suggestion.suggestionId !== suggestionId);
+}
+
+export interface BotFolderLike {
+  readonly folderId: string;
+  readonly name: string;
+  readonly position: number;
+  readonly collapsed?: boolean | undefined;
+}
+
+export function sortBotFolders<T extends BotFolderLike>(folders: ReadonlyArray<T>): T[] {
+  return folders
+    .map((folder, index) => ({ folder, index }))
+    .sort((left, right) => left.folder.position - right.folder.position || left.index - right.index)
+    .map(({ folder }) => folder);
+}
+
+export function upsertBotFolder<T extends { readonly folderId: string }>(
+  folders: ReadonlyArray<T>,
+  next: T,
+): T[] {
+  const index = folders.findIndex((folder) => folder.folderId === next.folderId);
+  if (index === -1) return [...folders, next];
+  return folders.map((folder, folderIndex) => (folderIndex === index ? next : folder));
+}
+
+/** Pinned bots first, then explicit position, then list order. */
+export function sortMobileBots(bots: ReadonlyArray<BotSummary>): BotSummary[] {
+  return sortBotsForHeader(bots, null);
+}
+
+export function filterMobileBotsByFolder(
+  bots: ReadonlyArray<BotSummary>,
+  folderId: string | null,
+): BotSummary[] {
+  if (folderId === null) return [...bots];
+  return bots.filter((bot) => (bot.folderId ?? null) === folderId);
+}
+
+export function mobileBotsForFolderView(
+  bots: ReadonlyArray<BotSummary>,
+  folders: ReadonlyArray<BotFolderLike>,
+  selectedFolderId: string | null,
+): BotSummary[] {
+  const sorted = sortMobileBots(bots);
+  const validSelection =
+    selectedFolderId !== null && folders.some((folder) => folder.folderId === selectedFolderId)
+      ? selectedFolderId
+      : null;
+  return filterMobileBotsByFolder(sorted, validSelection);
+}
+
+export interface BotFolderUpsertDraftInput {
+  readonly folderId?: string | null | undefined;
+  readonly name: string;
+  readonly position?: number | null | undefined;
+  readonly collapsed?: boolean | undefined;
+}
+
+export interface BotFolderUpsertPayload {
+  readonly folderId?: BotFolderId | undefined;
+  readonly name: string;
+  readonly position?: number | undefined;
+  readonly collapsed?: boolean | undefined;
+}
+
+export function buildBotFolderUpsertPayload(
+  input: BotFolderUpsertDraftInput,
+): BotFormValidation<BotFolderUpsertPayload> {
+  const name = input.name.trim();
+  if (name.length === 0) return { ok: false, message: mSource(BOT_FOLDER_NAME_REQUIRED) };
+  const folderId = trimmedOrNull(input.folderId);
+  const position =
+    typeof input.position === "number" && Number.isInteger(input.position) && input.position >= 0
+      ? input.position
+      : null;
+  return {
+    ok: true,
+    value: {
+      name,
+      ...(folderId === null ? {} : { folderId: BotFolderId.make(folderId) }),
+      ...(position === null ? {} : { position }),
+      ...(input.collapsed === undefined ? {} : { collapsed: input.collapsed }),
+    },
+  };
+}
+
+export interface BotFolderDeletePayload {
+  readonly folderId: BotFolderId;
+}
+
+export function buildBotFolderDeletePayload(input: {
+  readonly folderId: string;
+}): BotFormValidation<BotFolderDeletePayload> {
+  const folderId = input.folderId.trim();
+  if (folderId.length === 0) return { ok: false, message: mSource(BOT_FOLDER_REQUIRED) };
+  return { ok: true, value: { folderId: BotFolderId.make(folderId) } };
+}
+
+export interface BotProfileUpdateDraftInput {
+  readonly botId: string;
+  readonly name?: string | undefined;
+  readonly status?: BotStatus | undefined;
+  readonly position?: number | null | undefined;
+  readonly pinned?: boolean | null | undefined;
+  readonly folderId?: string | null | undefined;
+}
+
+export interface BotProfileUpdatePayload {
+  readonly botId: BotId;
+  readonly name?: string | undefined;
+  readonly status?: BotStatus | undefined;
+  readonly position?: number | null | undefined;
+  readonly pinned?: boolean | null | undefined;
+  readonly folderId?: BotFolderId | null | undefined;
+}
+
+export function buildBotProfileUpdatePayload(
+  input: BotProfileUpdateDraftInput,
+): BotFormValidation<BotProfileUpdatePayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const name = input.name === undefined ? undefined : input.name.trim();
+  if (name !== undefined && name.length === 0) {
+    return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  }
+  let position: number | null | undefined;
+  if (input.position !== undefined) {
+    if (input.position === null) {
+      position = null;
+    } else if (Number.isInteger(input.position) && input.position >= 0) {
+      position = input.position;
+    } else {
+      return { ok: false, message: mSource(BOT_FOLDER_POSITION_INVALID) };
+    }
+  }
+  let folderId: BotFolderId | null | undefined;
+  if (input.folderId !== undefined) {
+    if (input.folderId === null) {
+      folderId = null;
+    } else {
+      const trimmed = input.folderId.trim();
+      if (trimmed.length === 0) {
+        folderId = null;
+      } else {
+        folderId = BotFolderId.make(trimmed);
+      }
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      ...(name === undefined ? {} : { name }),
+      ...(input.status === undefined ? {} : { status: input.status }),
+      ...(position === undefined ? {} : { position }),
+      ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
+      ...(folderId === undefined ? {} : { folderId }),
+    },
+  };
+}
+
+export type { BotFolderView };

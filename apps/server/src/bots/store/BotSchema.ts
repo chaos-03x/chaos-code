@@ -1473,10 +1473,49 @@ export const BOT_V5_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V5,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V6: BotPersistence.BotMigration = {
+  version: 6,
+  name: "BotFoldersAndOrder",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_folders (
+        folder_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `;
+
+    yield* addColumnIfMissing(sql, "bots", "folder_id", "TEXT");
+    yield* addColumnIfMissing(sql, "bots", "position", "INTEGER");
+    yield* addColumnIfMissing(
+      sql,
+      "bots",
+      "pinned",
+      "INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1))",
+    );
+    yield* addColumnIfMissing(
+      sql,
+      "bot_session_bindings",
+      "session_mode",
+      "TEXT NOT NULL DEFAULT 'standard'",
+    );
+  }),
+};
+
+export const BOT_V6_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V6,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
   ...BOT_V3_MIGRATIONS,
   ...BOT_V4_MIGRATIONS,
   ...BOT_V5_MIGRATIONS,
+  ...BOT_V6_MIGRATIONS,
 ];

@@ -31,15 +31,27 @@ import {
   type BotChangesListInput,
   type BotChatKind,
   type BotChatStatus,
+  type BotConnectorCredentials,
   type BotConnectorPlatform,
+  type BotFolderId,
+  type BotFolderView,
   type BotId,
   type BotMemoryPath,
   type BotNeedKind,
   type BotNeedSummary,
+  type BotProactiveKind,
+  type BotProactiveLookAroundSettings,
+  type BotProactiveSaveInput,
+  type BotProactiveSettingsView,
+  type BotProactiveTidyUpSettings,
   type BotShellEvent,
+  type BotSuggestionStatus,
+  type BotSuggestionView,
+  type BotSuggestionsListResult,
   type BotSummary,
   type BotTemplateCategory,
   type BotTemplateSummary,
+  type BotTidyUpUndoResult,
   type BotWorkerControlState,
   type BotWorkerStatus,
   type BotWorkerSummary,
@@ -113,6 +125,10 @@ export interface BotRecord {
     readonly isPrimary?: boolean;
   }>;
   readonly mascot: string | null;
+  /** Explicit manual sidebar position; bots without one follow positioned bots in stream order. */
+  readonly position?: number | null;
+  readonly pinned?: boolean;
+  readonly folderId?: BotFolderId | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -338,6 +354,8 @@ export type BotAutomationRunView = BotRpcSuccess<typeof BOT_WS_METHODS.automatio
 export type BotConnectorAccountView = BotRpcSuccess<
   typeof BOT_WS_METHODS.connectorsList
 >["accounts"][number];
+export type BotProactiveRunNowResultView = BotRpcSuccess<typeof BOT_WS_METHODS.proactiveRunNow>;
+export type BotSuggestionActionResultView = BotRpcSuccess<typeof BOT_WS_METHODS.suggestionsAccept>;
 export type BotGroupView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsList>["groups"][number];
 export type BotGroupThreadView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadNew>["thread"];
 export type BotGroupThreadsListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadsList>;
@@ -410,6 +428,8 @@ export interface BotConnectorConnectRpcInput {
   readonly displayName?: string | null;
   readonly pairingCode?: string;
   readonly allowedSenderIds?: ReadonlyArray<string>;
+  /** Write-only secrets; the account view never echoes them back. */
+  readonly credentials?: BotConnectorCredentials;
 }
 
 export interface BotGroupsCreateRpcInput {
@@ -458,6 +478,7 @@ export interface BotRpcInvoker {
     readonly defaultMachine?: string | null;
     readonly position?: number | null;
     readonly pinned?: boolean | null;
+    readonly folderId?: BotFolderId | null;
     readonly clientRequestId?: string;
   }) => Promise<BotRpcResult<{ readonly bot: BotRecord }>>;
   readonly remove: (
@@ -661,6 +682,40 @@ export interface BotRpcInvoker {
     readonly platform: BotConnectorPlatform;
     readonly accountId: string;
   }) => Promise<BotRpcResult<{ readonly account: BotConnectorAccountView }>>;
+  readonly foldersList: () => Promise<
+    BotRpcResult<{ readonly folders: ReadonlyArray<BotFolderView> }>
+  >;
+  readonly foldersUpsert: (input: {
+    readonly folderId?: BotFolderId;
+    readonly name: string;
+    readonly position?: number;
+    readonly collapsed?: boolean;
+  }) => Promise<BotRpcResult<{ readonly folder: BotFolderView }>>;
+  readonly foldersDelete: (input: {
+    readonly folderId: BotFolderId;
+  }) => Promise<BotRpcResult<{ readonly folderId: BotFolderId; readonly deleted: boolean }>>;
+  readonly proactiveGet: (botId: BotId) => Promise<BotRpcResult<BotProactiveSettingsView>>;
+  readonly proactiveSave: (
+    input: BotProactiveSaveInput,
+  ) => Promise<BotRpcResult<BotProactiveSettingsView>>;
+  readonly proactiveRunNow: (input: {
+    readonly botId: BotId;
+    readonly kind: BotProactiveKind;
+  }) => Promise<BotRpcResult<{ readonly run: BotAutomationRunView }>>;
+  readonly suggestionsList: (input: {
+    readonly botId: BotId;
+    readonly status?: BotSuggestionStatus;
+  }) => Promise<BotRpcResult<BotSuggestionsListResult>>;
+  readonly suggestionsAccept: (input: {
+    readonly suggestionId: string;
+  }) => Promise<BotRpcResult<{ readonly suggestion: BotSuggestionView }>>;
+  readonly suggestionsDismiss: (input: {
+    readonly suggestionId: string;
+  }) => Promise<BotRpcResult<{ readonly suggestion: BotSuggestionView }>>;
+  readonly tidyUpUndo: (input: {
+    readonly botId: BotId;
+    readonly revisionId: number;
+  }) => Promise<BotRpcResult<BotTidyUpUndoResult>>;
   readonly groupsList: () => Promise<
     BotRpcResult<{ readonly groups: ReadonlyArray<BotGroupView> }>
   >;
@@ -892,6 +947,11 @@ export function botSummaryFromRecord(
     status: record.status,
     ...(record.mascot === null ? {} : { mascot: record.mascot }),
     ...(record.templateId === null ? {} : { templateId: record.templateId }),
+    ...(record.position === undefined || record.position === null
+      ? {}
+      : { position: record.position }),
+    ...(record.pinned === undefined || record.pinned === null ? {} : { pinned: record.pinned }),
+    ...(record.folderId === undefined ? {} : { folderId: record.folderId }),
     needsYou: now?.needsYou ?? 0,
     working: now?.working ?? 0,
     createdAt: record.createdAt,
@@ -1140,6 +1200,15 @@ export function defaultAutomationTimeZone(): string {
   }
 }
 
+/** The memory revision a tidy-up run wrote, when the run carries one. */
+export function tidyRevisionFromRun(run: BotAutomationRunView): number | null {
+  if (run.trigger !== "tidy-up") return null;
+  const revision = run.context.revision;
+  return typeof revision === "number" && Number.isInteger(revision) && revision > 0
+    ? revision
+    : null;
+}
+
 export interface BotsControllerState {
   readonly environmentId: EnvironmentId | null;
   readonly botRecords: ReadonlyArray<BotRecord>;
@@ -1161,6 +1230,14 @@ export interface BotsControllerState {
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly automationRuns: ReadonlyArray<BotAutomationRunView>;
   readonly connectors: ReadonlyArray<BotConnectorAccountView>;
+  /** Persisted Bot folders, ordered by the server. */
+  readonly folders: ReadonlyArray<BotFolderView>;
+  /** Proactive Look Around / Memory Upkeep settings for the selected Bot. */
+  readonly proactive: BotProactiveSettingsView | null;
+  /** Open and recently resolved suggestions for the selected Bot. */
+  readonly suggestions: ReadonlyArray<BotSuggestionView>;
+  /** The memory revision the last tidy-up wrote, so `Undo last tidy` can target it. */
+  readonly lastTidyRevisionId: number | null;
   readonly groups: ReadonlyArray<BotGroupView>;
   readonly groupThreads: ReadonlyArray<BotGroupThreadView>;
   readonly groupThreadsGroupId: string | null;
@@ -1221,6 +1298,10 @@ export function createInitialBotsControllerState(): BotsControllerState {
     automations: [],
     automationRuns: [],
     connectors: [],
+    folders: [],
+    proactive: null,
+    suggestions: [],
+    lastTidyRevisionId: null,
     groups: [],
     groupThreads: [],
     groupThreadsGroupId: null,
@@ -1376,6 +1457,21 @@ export type BotsControllerAction =
       readonly botId: BotId;
       readonly account: BotConnectorAccountView;
     }
+  | { readonly type: "folders-loaded"; readonly folders: ReadonlyArray<BotFolderView> }
+  | { readonly type: "folder-upserted"; readonly folder: BotFolderView }
+  | { readonly type: "folder-deleted"; readonly folderId: BotFolderId }
+  | { readonly type: "proactive-loaded"; readonly settings: BotProactiveSettingsView }
+  | {
+      readonly type: "suggestions-loaded";
+      readonly botId: BotId;
+      readonly suggestions: ReadonlyArray<BotSuggestionView>;
+    }
+  | { readonly type: "suggestion-upserted"; readonly suggestion: BotSuggestionView }
+  | {
+      readonly type: "tidy-revision-recorded";
+      readonly botId: BotId;
+      readonly revisionId: number | null;
+    }
   | { readonly type: "groups-loaded"; readonly groups: ReadonlyArray<BotGroupView> }
   | { readonly type: "group-upserted"; readonly group: BotGroupView }
   | { readonly type: "group-selected"; readonly groupId: string | null }
@@ -1527,6 +1623,9 @@ export function reduceBotsControllerState(
               automations: [],
               automationRuns: [],
               connectors: [],
+              proactive: null,
+              suggestions: [],
+              lastTidyRevisionId: null,
               coordinatorState: null,
               switchPreflight: null,
               importApplyResult: null,
@@ -1596,6 +1695,9 @@ export function reduceBotsControllerState(
         automations: [],
         automationRuns: [],
         connectors: [],
+        proactive: null,
+        suggestions: [],
+        lastTidyRevisionId: null,
         coordinatorState: null,
         switchPreflight: null,
         importApplyResult: null,
@@ -1645,6 +1747,9 @@ export function reduceBotsControllerState(
               automations: [],
               automationRuns: [],
               connectors: [],
+              proactive: null,
+              suggestions: [],
+              lastTidyRevisionId: null,
               coordinatorState: null,
               switchPreflight: null,
               importApplyResult: null,
@@ -1676,6 +1781,9 @@ export function reduceBotsControllerState(
         automations: [],
         automationRuns: [],
         connectors: [],
+        proactive: null,
+        suggestions: [],
+        lastTidyRevisionId: null,
         coordinatorState: null,
         switchPreflight: null,
         importApplyResult: null,
@@ -2065,6 +2173,50 @@ export function reduceBotsControllerState(
         ...state,
         connectors: upsertByKey(state.connectors, (account) => account.accountId, action.account),
       };
+    case "folders-loaded":
+      return { ...state, folders: [...action.folders] };
+    case "folder-upserted":
+      return {
+        ...state,
+        folders: upsertByKey(state.folders, (folder) => folder.folderId, action.folder),
+      };
+    case "folder-deleted": {
+      const botRecords = state.botRecords.map((record) =>
+        record.folderId === action.folderId ? { ...record, folderId: null } : record,
+      );
+      const bots = state.shell.bots.map((bot) =>
+        bot.folderId === action.folderId ? { ...bot, folderId: null } : bot,
+      );
+      return {
+        ...state,
+        folders: state.folders.filter((folder) => folder.folderId !== action.folderId),
+        botRecords,
+        shell: { ...state.shell, bots },
+        selectedBot:
+          state.selectedBot?.folderId === action.folderId
+            ? { ...state.selectedBot, folderId: null }
+            : state.selectedBot,
+      };
+    }
+    case "proactive-loaded":
+      if (state.selectedBotId !== action.settings.botId) return state;
+      return { ...state, proactive: action.settings };
+    case "suggestions-loaded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, suggestions: [...action.suggestions] };
+    case "suggestion-upserted":
+      if (state.selectedBotId !== action.suggestion.botId) return state;
+      return {
+        ...state,
+        suggestions: upsertByKey(
+          state.suggestions,
+          (suggestion) => suggestion.suggestionId,
+          action.suggestion,
+        ),
+      };
+    case "tidy-revision-recorded":
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, lastTidyRevisionId: action.revisionId };
     case "groups-loaded":
       return { ...state, groups: [...action.groups] };
     case "group-upserted":
@@ -2623,6 +2775,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.defaultMachine === undefined ? {} : { defaultMachine: input.defaultMachine }),
           ...(input.position === undefined ? {} : { position: input.position }),
           ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
+          ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -2930,6 +3083,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.allowedSenderIds === undefined
             ? {}
             : { allowedSenderIds: [...input.allowedSenderIds] }),
+          ...(input.credentials === undefined ? {} : { credentials: input.credentials }),
         }),
       ),
     connectorsDisconnect: (input) =>
@@ -2937,6 +3091,57 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.connectorsDisconnect]({
           platform: input.platform,
           accountId: input.accountId,
+        }),
+      ),
+    foldersList: () =>
+      wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.foldersList]({})),
+    foldersUpsert: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.foldersUpsert]({
+          ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+          name: input.name,
+          ...(input.position === undefined ? {} : { position: input.position }),
+          ...(input.collapsed === undefined ? {} : { collapsed: input.collapsed }),
+        }),
+      ),
+    foldersDelete: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.foldersDelete]({ folderId: input.folderId }),
+      ),
+    proactiveGet: (botId) =>
+      wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.proactiveGet]({ botId })),
+    proactiveSave: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.proactiveSave]({
+          botId: input.botId,
+          ...(input.lookAround === undefined ? {} : { lookAround: input.lookAround }),
+          ...(input.tidyUp === undefined ? {} : { tidyUp: input.tidyUp }),
+        }),
+      ),
+    proactiveRunNow: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.proactiveRunNow]({ botId: input.botId, kind: input.kind }),
+      ),
+    suggestionsList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.suggestionsList]({
+          botId: input.botId,
+          ...(input.status === undefined ? {} : { status: input.status }),
+        }),
+      ),
+    suggestionsAccept: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.suggestionsAccept]({ suggestionId: input.suggestionId }),
+      ),
+    suggestionsDismiss: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.suggestionsDismiss]({ suggestionId: input.suggestionId }),
+      ),
+    tidyUpUndo: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.tidyUpUndo]({
+          botId: input.botId,
+          revisionId: input.revisionId,
         }),
       ),
     groupsList: () => wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.groupsList]({})),
@@ -3166,6 +3371,9 @@ export interface BotsStore {
     readonly name?: string;
     readonly mascot?: string | null;
     readonly defaultMachine?: string | null;
+    readonly position?: number | null;
+    readonly pinned?: boolean | null;
+    readonly folderId?: BotFolderId | null;
   }) => Promise<BotRpcResult<BotRecord>>;
   readonly copyBot: (input: {
     readonly sourceBotId: BotId;
@@ -3250,6 +3458,33 @@ export interface BotsStore {
     platform: BotConnectorPlatform,
     accountId: string,
   ) => Promise<BotRpcResult<BotConnectorAccountView>>;
+  readonly loadFolders: () => Promise<void>;
+  readonly upsertFolder: (input: {
+    readonly folderId?: BotFolderId;
+    readonly name: string;
+    readonly position?: number;
+    readonly collapsed?: boolean;
+  }) => Promise<BotRpcResult<BotFolderView>>;
+  readonly deleteFolder: (folderId: BotFolderId) => Promise<BotRpcResult<boolean>>;
+  readonly loadProactiveSettings: (botId?: BotId) => Promise<void>;
+  readonly saveProactiveSettings: (
+    botId: BotId,
+    input: {
+      readonly lookAround?: BotProactiveLookAroundSettings;
+      readonly tidyUp?: BotProactiveTidyUpSettings;
+    },
+  ) => Promise<BotRpcResult<BotProactiveSettingsView>>;
+  readonly runProactiveNow: (
+    botId: BotId,
+    kind: BotProactiveKind,
+  ) => Promise<BotRpcResult<BotAutomationRunView>>;
+  readonly loadSuggestions: (botId?: BotId) => Promise<void>;
+  readonly acceptSuggestion: (suggestionId: string) => Promise<BotRpcResult<BotSuggestionView>>;
+  readonly dismissSuggestion: (suggestionId: string) => Promise<BotRpcResult<BotSuggestionView>>;
+  readonly undoTidyUp: (
+    botId: BotId,
+    revisionId: number,
+  ) => Promise<BotRpcResult<BotTidyUpUndoResult>>;
   readonly loadGroups: () => Promise<void>;
   readonly createGroup: (input: BotGroupsCreateRpcInput) => Promise<BotRpcResult<BotGroupView>>;
   readonly createGroupThread: (input: {
@@ -3605,6 +3840,26 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       controller: reduceBotsControllerState(state.controller, {
         type: "groups-loaded",
         groups: result.value.groups,
+      }),
+    }));
+  };
+
+  const loadFoldersData = async (): Promise<void> => {
+    const environmentId = get().controller.environmentId;
+    if (environmentId === null) return;
+    const token = beginRequest(environmentId, "bots.folders");
+    const result = await dedupeRead(environmentId, ["folders"], () =>
+      defaultInvokerFor(environmentId).foldersList(),
+    );
+    if (!canApply(token)) return;
+    if (!result.ok) {
+      reportActionFailure(result.error);
+      return;
+    }
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "folders-loaded",
+        folders: result.value.folders,
       }),
     }));
   };
@@ -4186,7 +4441,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}`;
+      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}|${input.folderId ?? ""}|${input.pinned ?? ""}|${input.position ?? ""}`;
       const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
       const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
       if (!result.ok) {
@@ -4667,6 +4922,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         ...(input.allowedSenderIds === undefined
           ? {}
           : { allowedSenderIds: [...input.allowedSenderIds] }),
+        ...(input.credentials === undefined ? {} : { credentials: input.credentials }),
       });
       if (!result.ok) {
         reportActionFailure(result.error);
@@ -4700,6 +4956,195 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       return { ok: true, value: result.value.account } as const;
+    },
+    loadFolders: async () => {
+      await loadFoldersData();
+    },
+    upsertFolder: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).foldersUpsert({
+        ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+        name: input.name,
+        ...(input.position === undefined ? {} : { position: input.position }),
+        ...(input.collapsed === undefined ? {} : { collapsed: input.collapsed }),
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "folder-upserted",
+          folder: result.value.folder,
+        }),
+      }));
+      return { ok: true, value: result.value.folder } as const;
+    },
+    deleteFolder: async (folderId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).foldersDelete({ folderId });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "folder-deleted",
+          folderId,
+        }),
+      }));
+      return { ok: true, value: result.value.deleted } as const;
+    },
+    loadProactiveSettings: async (botId) => {
+      const target = botId ?? get().controller.selectedBotId;
+      if (target === null) return;
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return;
+      const token = beginRequest(environmentId, `bots.proactive:${target}`, target);
+      const result = await dedupeRead(environmentId, ["proactive", target], () =>
+        defaultInvokerFor(environmentId).proactiveGet(target),
+      );
+      if (!canApply(token)) return;
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "proactive-loaded",
+          settings: result.value,
+        }),
+      }));
+    },
+    saveProactiveSettings: async (botId, input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const payload: BotProactiveSaveInput = {
+        botId,
+        ...(input.lookAround === undefined ? {} : { lookAround: input.lookAround }),
+        ...(input.tidyUp === undefined ? {} : { tidyUp: input.tidyUp }),
+      };
+      const result = await defaultInvokerFor(environmentId).proactiveSave(payload);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "proactive-loaded",
+          settings: result.value,
+        }),
+      }));
+      return { ok: true, value: result.value } as const;
+    },
+    runProactiveNow: async (botId, kind) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).proactiveRunNow({ botId, kind });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      const run = result.value.run;
+      set((state) => {
+        let controller = reduceBotsControllerState(state.controller, {
+          type: "automation-run-recorded",
+          botId: run.botId,
+          run,
+        });
+        if (kind === "tidy_up") {
+          controller = reduceBotsControllerState(controller, {
+            type: "tidy-revision-recorded",
+            botId: run.botId,
+            revisionId: tidyRevisionFromRun(run),
+          });
+        }
+        return { controller };
+      });
+      return { ok: true, value: run } as const;
+    },
+    loadSuggestions: async (botId) => {
+      const target = botId ?? get().controller.selectedBotId;
+      if (target === null) return;
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return;
+      const token = beginRequest(environmentId, `bots.suggestions:${target}`, target);
+      const result = await dedupeRead(environmentId, ["suggestions", target], () =>
+        defaultInvokerFor(environmentId).suggestionsList({ botId: target }),
+      );
+      if (!canApply(token)) return;
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "suggestions-loaded",
+          botId: target,
+          suggestions: result.value.suggestions,
+        }),
+      }));
+    },
+    acceptSuggestion: async (suggestionId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).suggestionsAccept({ suggestionId });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      const suggestion = result.value.suggestion;
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "suggestion-upserted",
+          suggestion,
+        }),
+      }));
+      return { ok: true, value: suggestion } as const;
+    },
+    dismissSuggestion: async (suggestionId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).suggestionsDismiss({ suggestionId });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      const suggestion = result.value.suggestion;
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "suggestion-upserted",
+          suggestion,
+        }),
+      }));
+      return { ok: true, value: suggestion } as const;
+    },
+    undoTidyUp: async (botId, revisionId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).tidyUpUndo({ botId, revisionId });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => {
+        let controller = reduceBotsControllerState(state.controller, {
+          type: "tidy-revision-recorded",
+          botId,
+          revisionId: null,
+        });
+        if (result.value.run !== undefined) {
+          controller = reduceBotsControllerState(controller, {
+            type: "automation-run-recorded",
+            botId,
+            run: result.value.run,
+          });
+        }
+        return { controller };
+      });
+      return result;
     },
     loadGroups: async () => {
       await loadGroupsData();
@@ -5267,6 +5712,12 @@ export function useBotsController() {
       window.removeEventListener("online", pollNow);
     };
   }, [syncConnected]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted Bot folders while the selected environment is connected
+  useEffect(() => {
+    if (!syncConnected || environmentId === null) return;
+    void useBotsStore.getState().loadFolders();
+  }, [environmentId, syncConnected]);
 
   const scanCandidates = visibleThreads
     .filter(

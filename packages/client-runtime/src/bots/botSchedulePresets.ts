@@ -1,0 +1,430 @@
+/* oxlint-disable t3code/no-untranslated-copy -- shared English schedule labels; UI callers localize at their boundary. */
+import { scheduleTimeZoneLabel } from "../scheduledTaskTimeZone.ts";
+
+export type BotSchedulePreset =
+  | { readonly kind: "daily"; readonly hour: number; readonly minute: number }
+  | { readonly kind: "weekdays"; readonly hour: number; readonly minute: number }
+  | {
+      readonly kind: "weekly";
+      readonly days: number[];
+      readonly hour: number;
+      readonly minute: number;
+    }
+  | { readonly kind: "hourly"; readonly everyHours: number }
+  | { readonly kind: "event"; readonly eventSource: string }
+  | { readonly kind: "once"; readonly runAtIso: string }
+  | { readonly kind: "custom"; readonly expression: string };
+
+const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+const DAY_TOKENS: Readonly<Record<string, number>> = {
+  SU: 0,
+  SUN: 0,
+  SUNDAY: 0,
+  MO: 1,
+  MON: 1,
+  MONDAY: 1,
+  TU: 2,
+  TUE: 2,
+  TUESDAY: 2,
+  WE: 3,
+  WED: 3,
+  WEDNESDAY: 3,
+  TH: 4,
+  THU: 4,
+  THURSDAY: 4,
+  FR: 5,
+  FRI: 5,
+  FRIDAY: 5,
+  SA: 6,
+  SAT: 6,
+  SATURDAY: 6,
+};
+
+const RRULE_DAY_TOKENS: Readonly<Record<string, number>> = {
+  SU: 0,
+  SUN: 0,
+  MO: 1,
+  MON: 1,
+  TU: 2,
+  TUE: 2,
+  WE: 3,
+  WED: 3,
+  TH: 4,
+  THU: 4,
+  FR: 5,
+  FRI: 5,
+  SA: 6,
+  SAT: 6,
+};
+
+const EVENT_SOURCE_LABELS: Readonly<Record<string, string>> = {
+  pr: "When PR changes",
+  prs: "When PR changes",
+  "pr.changed": "When PR changes",
+  pr_changed: "When PR changes",
+  pr_changes: "When PR changes",
+  "pr-changes": "When PR changes",
+  "pr changes": "When PR changes",
+  "pull request": "When PR changes",
+  "pull-request": "When PR changes",
+  pull_request: "When PR changes",
+  ci: "When CI changes",
+  github: "When a GitHub event arrives",
+  slack: "When a Slack message arrives",
+  telegram: "When a Telegram message arrives",
+  lark: "When a Lark message arrives",
+  webhook: "When a webhook arrives",
+};
+
+const ISO_RUN_AT =
+  /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function isIsoRunAt(value: string): boolean {
+  const match = ISO_RUN_AT.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth =
+    month === 2 ? (leap ? 29 : 28) : [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  return day <= daysInMonth;
+}
+
+function assertIntegerInRange(value: number, min: number, max: number, label: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${label} must be an integer from ${min} to ${max}.`);
+  }
+  return value;
+}
+
+function normalizeDays(days: readonly number[]): number[] {
+  const result = new Set<number>();
+  for (const day of days) {
+    if (!Number.isInteger(day) || day < 0 || day > 6) {
+      throw new RangeError("days must contain integers from 0 (Sunday) to 6 (Saturday).");
+    }
+    result.add(day);
+  }
+  if (result.size === 0) {
+    throw new RangeError("Weekly schedules need at least one day.");
+  }
+  return [...result].sort((left, right) => left - right);
+}
+
+export function schedulePresetToCron(preset: BotSchedulePreset): string {
+  switch (preset.kind) {
+    case "daily": {
+      const minute = assertIntegerInRange(preset.minute, 0, 59, "minute");
+      const hour = assertIntegerInRange(preset.hour, 0, 23, "hour");
+      return `${minute} ${hour} * * *`;
+    }
+    case "weekdays": {
+      const minute = assertIntegerInRange(preset.minute, 0, 59, "minute");
+      const hour = assertIntegerInRange(preset.hour, 0, 23, "hour");
+      return `${minute} ${hour} * * 1-5`;
+    }
+    case "weekly": {
+      const minute = assertIntegerInRange(preset.minute, 0, 59, "minute");
+      const hour = assertIntegerInRange(preset.hour, 0, 23, "hour");
+      const days = normalizeDays(preset.days);
+      return `${minute} ${hour} * * ${days.join(",")}`;
+    }
+    case "hourly": {
+      const everyHours = assertIntegerInRange(preset.everyHours, 1, 23, "everyHours");
+      return everyHours === 1 ? "0 * * * *" : `0 */${everyHours} * * *`;
+    }
+    case "event": {
+      const eventSource = preset.eventSource.trim();
+      if (eventSource.length === 0) {
+        throw new RangeError("eventSource must not be empty.");
+      }
+      return `event:${eventSource}`;
+    }
+    case "once": {
+      const runAtIso = preset.runAtIso.trim();
+      if (!isIsoRunAt(runAtIso)) {
+        throw new RangeError("runAtIso must be an ISO date and time with a UTC or offset suffix.");
+      }
+      return `once:${runAtIso}`;
+    }
+    case "custom":
+      return preset.expression.trim();
+  }
+}
+
+function parseSingleInt(value: string, min: number, max: number): number | undefined {
+  if (!/^\d{1,2}$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : undefined;
+}
+
+function parseDayEndpoint(raw: string): number | undefined {
+  const token = raw.trim().toUpperCase();
+  if (token.length === 0) return undefined;
+  const named = DAY_TOKENS[token];
+  if (named !== undefined) return named;
+  if (/^[0-7]$/.test(token)) return Number(token);
+  return undefined;
+}
+
+function parseCronDayField(field: string): number[] | undefined {
+  const upper = field.toUpperCase();
+  if (upper.includes("/")) return undefined;
+  const days = new Set<number>();
+  for (const term of upper.split(",")) {
+    if (term.length === 0) return undefined;
+    const rangeParts = term.split("-");
+    if (rangeParts.length === 1) {
+      const value = parseDayEndpoint(term);
+      if (value === undefined) return undefined;
+      days.add(value === 7 ? 0 : value);
+      continue;
+    }
+    if (rangeParts.length !== 2) return undefined;
+    const start = parseDayEndpoint(rangeParts[0]!);
+    const end = parseDayEndpoint(rangeParts[1]!);
+    if (start === undefined || end === undefined || start > end) return undefined;
+    for (let day = start; day <= end; day += 1) {
+      days.add(day === 7 ? 0 : day);
+    }
+  }
+  return days.size === 0 ? undefined : [...days].sort((left, right) => left - right);
+}
+
+function parseCronSchedule(trimmed: string): BotSchedulePreset | undefined {
+  const fields = trimmed.split(/\s+/);
+  if (fields.length !== 5) return undefined;
+  const [minuteField, hourField, dayOfMonthField, monthField, dayOfWeekField] = fields as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  if (dayOfMonthField !== "*" || monthField !== "*") return undefined;
+
+  const minuteValue = parseSingleInt(minuteField, 0, 59);
+  if (minuteValue === 0) {
+    if (hourField === "*") return { kind: "hourly", everyHours: 1 };
+    const stepMatch = /^\*\/(\d{1,2})$/.exec(hourField);
+    if (stepMatch !== null) {
+      const everyHours = parseSingleInt(stepMatch[1]!, 1, 23);
+      return everyHours === undefined ? undefined : { kind: "hourly", everyHours };
+    }
+  }
+  if (minuteValue === undefined) return undefined;
+  const hour = parseSingleInt(hourField, 0, 23);
+  if (hour === undefined) return undefined;
+
+  if (dayOfWeekField === "*") {
+    return { kind: "daily", hour, minute: minuteValue };
+  }
+  const dayOfWeek = dayOfWeekField.toUpperCase();
+  if (dayOfWeek === "1-5" || dayOfWeek === "MON-FRI") {
+    return { kind: "weekdays", hour, minute: minuteValue };
+  }
+  const days = parseCronDayField(dayOfWeek);
+  if (days === undefined) return undefined;
+  return { kind: "weekly", days, hour, minute: minuteValue };
+}
+
+function parseRruleDayToken(raw: string): number | undefined {
+  return RRULE_DAY_TOKENS[raw.trim().toUpperCase()];
+}
+
+function parseRruleSchedule(trimmed: string): BotSchedulePreset | undefined {
+  const body = trimmed.replace(/^RRULE:/i, "");
+  const entries = new Map<string, string>();
+  for (const rawPart of body.split(";")) {
+    const part = rawPart.trim();
+    if (part.length === 0) continue;
+    const separator = part.indexOf("=");
+    if (separator <= 0 || separator !== part.lastIndexOf("=")) return undefined;
+    const key = part.slice(0, separator).trim().toUpperCase();
+    const value = part
+      .slice(separator + 1)
+      .trim()
+      .toUpperCase();
+    if (key.length === 0 || value.length === 0 || entries.has(key)) return undefined;
+    entries.set(key, value);
+  }
+  const freq = entries.get("FREQ");
+  if (freq !== "HOURLY" && freq !== "DAILY" && freq !== "WEEKLY") return undefined;
+
+  const intervalField = entries.get("INTERVAL");
+  const interval =
+    intervalField === undefined || intervalField === "1" ? 1 : parseSingleInt(intervalField, 1, 23);
+  if (interval === undefined) return undefined;
+  if (interval !== 1 && freq !== "HOURLY") return undefined;
+
+  for (const [key, value] of entries) {
+    if (key === "FREQ" || key === "INTERVAL") continue;
+    if (key === "BYSECOND" && value === "0") continue;
+    if (key === "WKST") {
+      if (parseRruleDayToken(value) === undefined) return undefined;
+      continue;
+    }
+    if (key === "BYHOUR" || key === "BYMINUTE" || key === "BYDAY") continue;
+    return undefined;
+  }
+  if (freq === "HOURLY" && (entries.has("BYHOUR") || entries.has("BYDAY"))) return undefined;
+  if (freq === "DAILY" && entries.has("BYDAY")) return undefined;
+
+  const byHour = entries.get("BYHOUR");
+  const byMinute = entries.get("BYMINUTE");
+  const hour = byHour === undefined ? 9 : parseSingleInt(byHour, 0, 23);
+  const minute = byMinute === undefined ? 0 : parseSingleInt(byMinute, 0, 59);
+  if (hour === undefined || minute === undefined) return undefined;
+
+  if (freq === "HOURLY") {
+    if (minute !== 0) return undefined;
+    return { kind: "hourly", everyHours: interval };
+  }
+  if (freq === "DAILY") {
+    return { kind: "daily", hour, minute };
+  }
+
+  const byDay = entries.get("BYDAY");
+  if (byDay === undefined) return undefined;
+  const days = new Set<number>();
+  for (const token of byDay.split(",")) {
+    const day = parseRruleDayToken(token);
+    if (day === undefined) return undefined;
+    days.add(day);
+  }
+  if (days.size === 0) return undefined;
+  const sortedDays = [...days].sort((left, right) => left - right);
+  if (sortedDays.length === 5 && sortedDays.every((day, index) => day === index + 1)) {
+    return { kind: "weekdays", hour, minute };
+  }
+  return { kind: "weekly", days: sortedDays, hour, minute };
+}
+
+function parseScheduleExpression(trimmed: string): BotSchedulePreset | undefined {
+  if (trimmed.length === 0) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("event:")) {
+    const eventSource = trimmed.slice("event:".length).trim();
+    return eventSource.length === 0 ? undefined : { kind: "event", eventSource };
+  }
+  if (lower.startsWith("once:")) {
+    const runAtIso = trimmed.slice("once:".length).trim();
+    return isIsoRunAt(runAtIso) ? { kind: "once", runAtIso } : undefined;
+  }
+  if (isIsoRunAt(trimmed)) return { kind: "once", runAtIso: trimmed };
+  if (lower.startsWith("rrule:") || trimmed.includes("=")) {
+    return parseRruleSchedule(trimmed);
+  }
+  return parseCronSchedule(trimmed);
+}
+
+/**
+ * Parses a stored cron or RRULE schedule into the visual preset the editor shows.
+ * `kind` is an optional fallback for records with no stored schedule, such as an event source.
+ * Exotic expressions fall back to `"custom"` so the raw expression is never lost.
+ */
+export function parseScheduleToPreset(
+  schedule: string | null | undefined,
+  kind?: string | null,
+): BotSchedulePreset {
+  const trimmed = schedule?.trim() ?? "";
+  if (trimmed.length > 0) {
+    return parseScheduleExpression(trimmed) ?? { kind: "custom", expression: trimmed };
+  }
+  const hint = kind?.trim() ?? "";
+  if (hint.length === 0) return { kind: "custom", expression: "" };
+  if (hint.toLowerCase() === "event") return { kind: "event", eventSource: "" };
+  const parsedHint = parseScheduleExpression(hint);
+  if (parsedHint !== undefined) return parsedHint;
+  return { kind: "event", eventSource: hint };
+}
+
+function formatTimeOfDay(hour: number, minute: number): string {
+  const period = hour < 12 ? "AM" : "PM";
+  const displayHour = hour % 12 === 0 ? 12 : hour % 12;
+  return `${displayHour}:${String(minute).padStart(2, "0")} ${period}`;
+}
+
+function timeZoneSuffix(timeZone: string | undefined): string {
+  const trimmed = timeZone?.trim() ?? "";
+  if (trimmed.length === 0) return "";
+  const label = scheduleTimeZoneLabel(trimmed);
+  return label === undefined ? "" : ` ${label}`;
+}
+
+function humanizeOnce(runAtIso: string, timeZone?: string): string {
+  if (!isIsoRunAt(runAtIso)) return "Once";
+  const timestamp = Date.parse(runAtIso);
+  if (!Number.isFinite(timestamp)) return "Once";
+  const requestedZone = timeZone?.trim() ?? "";
+  const zone =
+    requestedZone.length > 0 && scheduleTimeZoneLabel(requestedZone) !== undefined
+      ? requestedZone
+      : "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).formatToParts(timestamp);
+    const readPart = (type: "month" | "day" | "year" | "hour" | "minute" | "dayPeriod") =>
+      parts.find((entry) => entry.type === type)?.value ?? "";
+    const date = `${readPart("month")} ${readPart("day")}, ${readPart("year")}`;
+    const time = `${readPart("hour")}:${readPart("minute")} ${readPart("dayPeriod")}`;
+    const zoneLabel = scheduleTimeZoneLabel(zone, runAtIso) ?? (zone === "UTC" ? "UTC" : undefined);
+    return `Once on ${date} at ${time}${zoneLabel === undefined ? "" : ` ${zoneLabel}`}`;
+  } catch {
+    return "Once";
+  }
+}
+
+function humanizePreset(preset: BotSchedulePreset, timeZone?: string): string {
+  switch (preset.kind) {
+    case "daily":
+      return `Every day at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone)}`;
+    case "weekdays":
+      return `Weekdays at ${formatTimeOfDay(preset.hour, preset.minute)}${timeZoneSuffix(timeZone)}`;
+    case "weekly": {
+      const days = [...new Set(preset.days)]
+        .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+        .sort((left, right) => left - right);
+      const time = formatTimeOfDay(preset.hour, preset.minute);
+      const suffix = timeZoneSuffix(timeZone);
+      if (days.length === 7) return `Every day at ${time}${suffix}`;
+      if (days.length === 5 && days.every((day, index) => day === index + 1)) {
+        return `Weekdays at ${time}${suffix}`;
+      }
+      if (days.length === 0) return `Weekly${suffix}`;
+      return `${days.map((day) => WEEKDAY_LABELS[day]).join(", ")} at ${time}${suffix}`;
+    }
+    case "hourly":
+      return preset.everyHours <= 1 ? "Every hour" : `Every ${preset.everyHours} hours`;
+    case "event": {
+      const source = preset.eventSource.trim();
+      if (source.length === 0) return "When an event arrives";
+      const known = EVENT_SOURCE_LABELS[source.toLowerCase()];
+      if (known !== undefined) return known;
+      if (/^when\b/i.test(source)) return `${source[0]!.toUpperCase()}${source.slice(1)}`;
+      return `When ${source}`;
+    }
+    case "once":
+      return humanizeOnce(preset.runAtIso, timeZone);
+    case "custom":
+      return preset.expression.trim().length === 0 ? "Not scheduled" : "Custom schedule";
+  }
+}
+
+/** Human-friendly schedule label; standard cron/RRULE never falls back to the raw expression. */
+export function humanizeBotSchedule(
+  schedule: string | null | undefined,
+  timeZone?: string,
+): string {
+  return humanizePreset(parseScheduleToPreset(schedule), timeZone);
+}

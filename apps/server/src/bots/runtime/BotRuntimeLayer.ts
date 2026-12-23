@@ -12,8 +12,10 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
+  RunId,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -1073,7 +1075,53 @@ interface BotRunOutcomeDelivererServices {
     | LocalConnectorHostService.LocalConnectorHostService["Service"]
     | undefined;
   readonly botGroups?: BotGroupService.BotGroupService["Service"] | undefined;
+  readonly database?: BotPersistence.BotDatabase["Service"] | undefined;
 }
+
+type BotThreadSessionMode = "look_around" | "reply_only";
+
+const setThreadSessionMode = (
+  database: BotPersistence.BotDatabase["Service"],
+  input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly chatId: string | null | undefined;
+    readonly mode: BotThreadSessionMode | null;
+  },
+) =>
+  database.transaction(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const mode = input.mode ?? "";
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET session_mode = ${mode}, updated_at = ${nowIso}
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND status = 'active'
+      `;
+      const chatId = input.chatId?.trim();
+      if (chatId === undefined || chatId.length === 0) return;
+      const rows = yield* sql<{ readonly metadata_json: string }>`
+        SELECT metadata_json FROM chats WHERE chat_id = ${chatId} LIMIT 1
+      `;
+      const metadata = parsePayloadObject(rows[0]?.metadata_json ?? "{}") ?? {};
+      const next: Record<string, unknown> = { ...metadata };
+      if (input.mode === null) {
+        delete next.sessionMode;
+      } else {
+        next.sessionMode = input.mode;
+      }
+      yield* sql`
+        UPDATE chats
+        SET metadata_json = ${encodeJsonRecord(next)}, updated_at = ${nowIso}
+        WHERE chat_id = ${chatId}
+      `;
+    }),
+  );
 
 const makeBotRunOutcomeDeliverers = (
   services: BotRunOutcomeDelivererServices,
@@ -1122,6 +1170,62 @@ const makeBotRunOutcomeDeliverers = (
       return { status: "delivered" as const };
     }
     return { status: "retry" as const, errorCode: `unsupported_outcome_${outcome.status}` };
+  }),
+  look_around: Effect.fn("BotRuntimeLayer.deliverLookAroundOutcome")(function* (
+    outcome: BotRunOutcomeService.BotRunOutcomeRecord,
+  ) {
+    const automations = services.automations;
+    if (automations === undefined) {
+      return { status: "retry" as const, errorCode: "automation_service_unavailable" };
+    }
+    const botId =
+      typeof outcome.consumerRef.botId === "string" && outcome.consumerRef.botId.length > 0
+        ? outcome.consumerRef.botId
+        : outcome.botId;
+    const automationRunId =
+      typeof outcome.consumerRef.automationRunId === "string" &&
+      outcome.consumerRef.automationRunId.length > 0
+        ? outcome.consumerRef.automationRunId
+        : null;
+    const chatId =
+      typeof outcome.consumerRef.chatId === "string" && outcome.consumerRef.chatId.length > 0
+        ? outcome.consumerRef.chatId
+        : null;
+    const nextDueAt =
+      typeof outcome.consumerRef.nextDueAt === "number" &&
+      Number.isFinite(outcome.consumerRef.nextDueAt)
+        ? outcome.consumerRef.nextDueAt
+        : undefined;
+    const failed = outcome.status === "failed" || outcome.status === "cancelled";
+    const quiet = !failed && outcome.quiet;
+    const error = failed
+      ? (outcome.errorMessage ?? outcome.errorCode ?? "Look around failed.")
+      : undefined;
+    yield* automations.recordLookAroundOutcome(botId, {
+      outcome: failed ? "failure" : "success",
+      ...(error === undefined ? {} : { error }),
+      ...(nextDueAt === undefined ? {} : { nextDueAt }),
+      ...(automationRunId === null ? {} : { runId: automationRunId }),
+      quiet,
+      modelWoken: true,
+      context: {
+        outcomeId: outcome.outcomeId,
+        quiet,
+        ...(automationRunId === null ? {} : { automationRunId }),
+        ...(outcome.finalText === null ? {} : { finalText: outcome.finalText }),
+        ...(outcome.errorCode === null ? {} : { errorCode: outcome.errorCode }),
+      },
+    });
+    if (services.database !== undefined) {
+      yield* setThreadSessionMode(services.database, {
+        botId,
+        environmentId: outcome.environmentId,
+        threadId: outcome.threadId,
+        chatId,
+        mode: null,
+      }).pipe(Effect.ignore);
+    }
+    return { status: "delivered" as const };
   }),
   connector: Effect.fn("BotRuntimeLayer.deliverConnectorOutcome")(function* (
     outcome: BotRunOutcomeService.BotRunOutcomeRecord,
@@ -1498,6 +1602,7 @@ export const layerBotTurnContextHook: Layer.Layer<
             ...(automations === undefined ? {} : { automations }),
             ...(connectorHost === undefined ? {} : { connectorHost }),
             ...(botGroups === undefined ? {} : { botGroups }),
+            database,
           }),
         })
         .pipe(
@@ -1752,6 +1857,7 @@ export const layerBotMcpIdentityHook: Layer.Layer<
                 `;
                 return;
               }
+              let sessionMode: BotMcpService.BotSessionMode | undefined;
               if (threadRole.kind === "conversation") {
                 const bindingRows = yield* sql<{
                   readonly is_current: number;
@@ -1771,6 +1877,16 @@ export const layerBotMcpIdentityHook: Layer.Layer<
                 ) {
                   return;
                 }
+                const metadataRows = yield* sql<{ readonly metadata_json: string }>`
+                  SELECT metadata_json FROM chats WHERE chat_id = ${threadRole.chatId} LIMIT 1
+                `;
+                const metadata = parsePayloadObject(metadataRows[0]?.metadata_json ?? "{}") ?? {};
+                if (
+                  metadata.sessionMode === "look_around" ||
+                  metadata.sessionMode === "reply_only"
+                ) {
+                  sessionMode = metadata.sessionMode;
+                }
               }
               yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
                 botId: threadRole.botId,
@@ -1785,6 +1901,7 @@ export const layerBotMcpIdentityHook: Layer.Layer<
                 botEpoch: activeEpoch,
                 roleKind: threadRole.kind,
                 controlVersion: threadRole.kind === "work" ? threadRole.controlVersion : 0,
+                ...(sessionMode === undefined ? {} : { sessionMode }),
               });
             }),
           ),
@@ -2408,6 +2525,14 @@ interface ActiveCoordinatorRow {
   readonly bot_id: string;
   readonly active_epoch: number;
 }
+
+const encodeJsonRecord = (value: Readonly<Record<string, unknown>>): string => {
+  try {
+    return JSON.stringify(value) ?? "{}";
+  } catch {
+    return "{}";
+  }
+};
 
 const parsePayloadObject = (payloadJson: string): Record<string, unknown> | null => {
   try {
@@ -3296,6 +3421,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
             ...(automations === undefined ? {} : { automations }),
             ...(connectorHost === undefined ? {} : { connectorHost }),
             botGroups,
+            database,
           }),
         })
         .pipe(
@@ -3554,9 +3680,450 @@ export const layerServerIntegrations: Layer.Layer<
         ),
       );
 
+    const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
+
+    const observedThreadText = (item: unknown): string => {
+      if (typeof item !== "object" || item === null) return "";
+      const record = item as { readonly text?: unknown; readonly message?: unknown };
+      if (typeof record.text === "string" && record.text.trim().length > 0) return record.text;
+      if (typeof record.message === "string" && record.message.trim().length > 0) {
+        return record.message;
+      }
+      return "";
+    };
+
+    const observeOpenThreads: NonNullable<
+      BotAutomationService.BotAutomationServiceOptions["observeOpenThreads"]
+    > = Effect.fn("BotRuntimeLayer.observeOpenThreads")(function* (botId: string) {
+      const failed = Effect.logWarning("Look around could not observe open threads", { botId });
+      const bot = yield* repository
+        .getBot(botId)
+        .pipe(Effect.catchCause(() => failed.pipe(Effect.as(null))));
+      if (bot === null) return [];
+      const projectIds = [
+        ...new Set(bot.projectBindings.map((binding) => binding.projectId).filter(Boolean)),
+      ];
+      if (projectIds.length === 0) return [];
+      const ownThreadIds = new Set<string>();
+      const ownRows = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly thread_id: string }>`
+              SELECT thread_id
+              FROM chat_bindings
+              WHERE bot_id = ${botId}
+                AND is_current = 1
+                AND status = 'ready'
+                AND thread_id <> ''
+            `,
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly thread_id: string }>));
+      for (const row of ownRows) ownThreadIds.add(row.thread_id);
+      const threads: Array<{
+        readonly threadId: ThreadId;
+        readonly title: string;
+        readonly updatedAt: string;
+      }> = [];
+      for (const projectId of projectIds) {
+        const listed = yield* threadManagement
+          .listProjectThreads({
+            projectId: ProjectId.make(projectId),
+            includeSubagents: false,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : failed.pipe(Effect.as([])),
+            ),
+          );
+        for (const thread of listed) {
+          if (ownThreadIds.has(String(thread.id))) continue;
+          threads.push({
+            threadId: thread.id,
+            title: thread.title,
+            updatedAt: DateTime.formatIso(thread.updatedAt),
+          });
+        }
+      }
+      threads.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      const observed: Array<BotAutomationService.BotObservedOpenThread> = [];
+      for (const thread of threads.slice(0, 8)) {
+        const observation = yield* threadObserver
+          .observeThread({
+            observerBotId: botId,
+            environmentId: currentEnvironmentId,
+            threadId: thread.threadId,
+            limit: 20,
+            view: "activity",
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+            ),
+          );
+        if (observation === null) continue;
+        const texts = observation.items.flatMap((row) => {
+          const text = observedThreadText(row.item);
+          if (text.trim().length === 0) return [];
+          const type =
+            typeof row.item === "object" &&
+            row.item !== null &&
+            "type" in row.item &&
+            typeof row.item.type === "string"
+              ? row.item.type
+              : "";
+          return [{ type, text }];
+        });
+        const latest =
+          texts.findLast((entry) => entry.type === "assistant_message") ?? texts.at(-1);
+        const summary =
+          latest === undefined
+            ? "No recent messages."
+            : latest.text.replace(/\s+/g, " ").trim().slice(0, 240);
+        observed.push({
+          threadId: String(thread.threadId),
+          title: thread.title,
+          summary,
+          updatedAt: thread.updatedAt,
+        });
+      }
+      return observed;
+    });
+
+    const dispatchLookAround: NonNullable<
+      BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
+    > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
+      function* (input) {
+        const dispatchError = (reason: string) =>
+          new BotAutomationService.BotAutomationDispatchError({ reason });
+        const bot = yield* repository
+          .getBot(input.botId)
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        if (bot.status !== "active") {
+          return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
+        }
+        const coordinatorRows = yield* database
+          .transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<ConnectorCoordinatorRow>`
+                  SELECT active_machine_id, status
+                  FROM bot_coordinator_state
+                  WHERE bot_id = ${bot.botId}
+                  LIMIT 1
+                `,
+            ),
+          )
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ConnectorCoordinatorRow>));
+        const coordinator = coordinatorRows[0];
+        if (coordinator !== undefined) {
+          if (coordinator.status !== "active") {
+            return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
+          }
+          if (coordinator.active_machine_id !== String(currentEnvironmentId)) {
+            return yield* dispatchError(
+              `Bot ${bot.botId} is coordinated by ${coordinator.active_machine_id}, not this machine.`,
+            );
+          }
+        }
+        const chats = yield* repository
+          .listChats(bot.botId)
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const chatCandidate =
+          chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
+          chats.find((candidate) => candidate.kind === "home");
+        if (chatCandidate === undefined) {
+          return yield* dispatchError(`Bot ${bot.botId} has no Home chat to look around in.`);
+        }
+        let activeChat = chatCandidate;
+        let bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
+        if (Option.isNone(bound)) {
+          yield* botConversation.ensureChatReady(bot.botId, activeChat.chatId).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Look around could not make the Home chat ready", {
+                    botId: bot.botId,
+                    chatId: activeChat.chatId,
+                    cause,
+                  }),
+            ),
+          );
+          const refreshed = yield* repository
+            .listChats(bot.botId)
+            .pipe(Effect.orElseSucceed(() => chats));
+          activeChat =
+            refreshed.find((candidate) => candidate.chatId === activeChat.chatId) ?? activeChat;
+          bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
+        }
+        if (Option.isNone(bound)) {
+          return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+        }
+        if (
+          bound.value.environmentId !== undefined &&
+          bound.value.environmentId !== String(currentEnvironmentId)
+        ) {
+          return yield* dispatchError(
+            `Chat ${activeChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+          );
+        }
+        const threadId = bound.value.threadId;
+        const turn = yield* turnContext
+          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
+          .pipe(
+            Effect.provideService(BotRepository.BotRepository, repository),
+            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+          );
+        const text = [turn.preamble, turn.changeNote, input.prompt]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join("\n\n");
+        const commandId = `bot-look-around:${input.runId}`;
+        const userMessageId = `bot-look-around-message:${input.runId}`;
+        const outcomeInput = {
+          botId: bot.botId,
+          environmentId: String(currentEnvironmentId),
+          threadId,
+          commandId,
+          userMessageId,
+          consumerKind: "look_around" as const,
+          consumerRef: {
+            automationRunId: input.runId,
+            botId: bot.botId,
+            chatId: activeChat.chatId,
+            focus: input.focus,
+            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+          },
+        };
+        yield* setThreadSessionMode(database, {
+          botId: bot.botId,
+          environmentId: String(currentEnvironmentId),
+          threadId,
+          chatId: activeChat.chatId,
+          mode: "look_around",
+        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const registered = yield* runOutcomes
+          .registerPending({ ...outcomeInput, runId: null })
+          .pipe(Effect.exit);
+        if (Exit.isFailure(registered)) {
+          yield* setThreadSessionMode(database, {
+            botId: bot.botId,
+            environmentId: String(currentEnvironmentId),
+            threadId,
+            chatId: activeChat.chatId,
+            mode: null,
+          }).pipe(Effect.ignore);
+          return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
+        }
+        const sent = yield* sendBotThreadTurn(
+          { threadManagement, threadControl, conversation: botConversation },
+          {
+            environmentId: currentEnvironmentId,
+            botId: bot.botId,
+            threadId,
+            text,
+            commandId,
+            messageId: userMessageId,
+            mode: "queue",
+            createdBy: "agent",
+            allowInitialBind: true,
+          },
+        ).pipe(Effect.exit);
+        if (Exit.isFailure(sent)) {
+          yield* setThreadSessionMode(database, {
+            botId: bot.botId,
+            environmentId: String(currentEnvironmentId),
+            threadId,
+            chatId: activeChat.chatId,
+            mode: null,
+          }).pipe(Effect.ignore);
+          return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
+        }
+        const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
+        if (runId !== null) {
+          yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Look around could not enrich its run outcome", {
+                    botId: bot.botId,
+                    automationRunId: input.runId,
+                    cause,
+                  }),
+            ),
+          );
+        }
+        return {
+          environmentId: String(currentEnvironmentId),
+          threadId,
+          runId,
+          commandId,
+          userMessageId,
+          chatId: activeChat.chatId,
+        } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+      },
+      Effect.mapError((cause) =>
+        isBotAutomationDispatchError(cause)
+          ? cause
+          : new BotAutomationService.BotAutomationDispatchError({
+              reason: errorMessageOf(cause),
+            }),
+      ),
+    );
+
+    const runTidyUpModelTurn: NonNullable<
+      BotAutomationService.BotAutomationServiceOptions["runTidyUpModelTurn"]
+    > = Effect.fn("BotRuntimeLayer.runTidyUpModelTurn")(
+      function* (input) {
+        const dispatchError = (reason: string) =>
+          new BotAutomationService.BotAutomationDispatchError({ reason });
+        const bot = yield* repository
+          .getBot(input.botId)
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        if (bot.status !== "active") {
+          return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; tidy-up does not run.`);
+        }
+        const chats = yield* repository
+          .listChats(bot.botId)
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const chatCandidate =
+          chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
+          chats.find((candidate) => candidate.kind === "home");
+        if (chatCandidate === undefined) {
+          return yield* dispatchError(`Bot ${bot.botId} has no Home chat for its tidy-up turn.`);
+        }
+        let activeChat = chatCandidate;
+        let bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
+        if (Option.isNone(bound)) {
+          yield* botConversation.ensureChatReady(bot.botId, activeChat.chatId).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Tidy-up could not make the Home chat ready", {
+                    botId: bot.botId,
+                    chatId: activeChat.chatId,
+                    cause,
+                  }),
+            ),
+          );
+          const refreshed = yield* repository
+            .listChats(bot.botId)
+            .pipe(Effect.orElseSucceed(() => chats));
+          activeChat =
+            refreshed.find((candidate) => candidate.chatId === activeChat.chatId) ?? activeChat;
+          bound = yield* resolveBoundBotThread(database, bot.botId, activeChat);
+        }
+        if (Option.isNone(bound)) {
+          return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+        }
+        if (
+          bound.value.environmentId !== undefined &&
+          bound.value.environmentId !== String(currentEnvironmentId)
+        ) {
+          return yield* dispatchError(
+            `Chat ${activeChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+          );
+        }
+        const threadId = bound.value.threadId;
+        const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
+        const userMessageId = `bot-tidy-up-message:${NodeCrypto.randomUUID()}`;
+        yield* setThreadSessionMode(database, {
+          botId: bot.botId,
+          environmentId: String(currentEnvironmentId),
+          threadId,
+          chatId: activeChat.chatId,
+          mode: "reply_only",
+        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        return yield* Effect.gen(function* () {
+          const sent = yield* sendBotThreadTurn(
+            { threadManagement, threadControl, conversation: botConversation },
+            {
+              environmentId: currentEnvironmentId,
+              botId: bot.botId,
+              threadId,
+              text: input.prompt,
+              commandId,
+              messageId: userMessageId,
+              mode: "queue",
+              createdBy: "agent",
+              allowInitialBind: true,
+            },
+          ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          const nativeRunId = sent.run?.id === undefined ? null : RunId.make(String(sent.run.id));
+          if (nativeRunId === null) {
+            return yield* dispatchError("The tidy-up turn started without a run.");
+          }
+          const shell = yield* threadManagement
+            .getThreadShell(ThreadId.make(threadId))
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          if (shell === null) {
+            return yield* dispatchError(`Thread ${threadId} was not found.`);
+          }
+          const waited = yield* threadManagement
+            .waitForThread({
+              projectId: shell.projectId,
+              threadId: ThreadId.make(threadId),
+              runId: nativeRunId,
+              timeoutMs: 120_000,
+            })
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          if (waited.timedOut) {
+            return yield* dispatchError("The tidy-up turn timed out.");
+          }
+          if (waited.run === null || waited.run.status !== "completed") {
+            return yield* dispatchError(
+              `The tidy-up turn ended ${waited.run?.status ?? "without a run"}.`,
+            );
+          }
+          const projection = yield* threadManagement
+            .getThreadProjection(ThreadId.make(threadId))
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          const reply =
+            [...projection.messages]
+              .reverse()
+              .find(
+                (message) =>
+                  message.role === "assistant" &&
+                  message.runId !== null &&
+                  String(message.runId) === String(nativeRunId),
+              )
+              ?.text.trim() ?? "";
+          if (reply.length === 0) {
+            return yield* dispatchError("The tidy-up turn produced no reply.");
+          }
+          return reply;
+        }).pipe(
+          Effect.ensuring(
+            setThreadSessionMode(database, {
+              botId: bot.botId,
+              environmentId: String(currentEnvironmentId),
+              threadId,
+              chatId: activeChat.chatId,
+              mode: null,
+            }).pipe(Effect.ignore),
+          ),
+        );
+      },
+      Effect.mapError((cause) =>
+        isBotAutomationDispatchError(cause)
+          ? cause
+          : new BotAutomationService.BotAutomationDispatchError({
+              reason: errorMessageOf(cause),
+            }),
+      ),
+    );
+
     return Layer.merge(
-      BotAutomationService.layerWithOptions({ dispatch }),
-      ThreadObserverService.layer,
+      BotAutomationService.layerWithOptions({
+        dispatch,
+        observeOpenThreads,
+        dispatchLookAround,
+        runTidyUpModelTurn,
+      }),
+      Layer.succeed(ThreadObserverService.ThreadObserverService, threadObserver),
     ).pipe(
       Layer.tap((context) =>
         Effect.gen(function* () {

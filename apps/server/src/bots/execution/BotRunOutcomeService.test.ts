@@ -951,10 +951,10 @@ describe("BotRunOutcomeService", () => {
           for (const column of automationColumns.slice(0, 5)) {
             yield* sql.unsafe(`ALTER TABLE bot_automation_runs DROP COLUMN ${column}`);
           }
-          yield* sql`DELETE FROM bot_schema_migrations WHERE version = 5`;
+          yield* sql`DELETE FROM bot_schema_migrations WHERE version IN (5, 6)`;
           yield* sql`DROP TABLE bot_run_outcomes`;
           const reapplied = yield* database.migrate;
-          assert.deepStrictEqual([...reapplied], [5]);
+          assert.deepStrictEqual([...reapplied], [5, 6]);
           const repairedColumns = yield* columnsOf("bot_automation_runs");
           for (const column of automationColumns) {
             assert.include(repairedColumns, column);

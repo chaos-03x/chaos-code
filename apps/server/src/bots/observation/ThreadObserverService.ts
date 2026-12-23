@@ -255,18 +255,22 @@ export const layerWithTimeline: Layer.Layer<
   }),
 );
 
+/** Builds the observer directly from the current database and thread manager. */
+export const makeThreadObserverService: Effect.Effect<
+  ThreadObserverServiceShape,
+  never,
+  BotPersistence.BotDatabase | ThreadManagementService.ThreadManagementService
+> = Effect.gen(function* () {
+  const database = yield* BotPersistence.BotDatabase;
+  const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  yield* database.transaction(initThreadObserverSchema).pipe(Effect.orDie);
+  return makeObserver(database, {
+    getTimelinePage: (threadId, options) => threadManagement.getTimelinePage(threadId, options),
+  });
+});
+
 export const layer: Layer.Layer<
   ThreadObserverService,
   never,
   BotPersistence.BotDatabase | ThreadManagementService.ThreadManagementService
-> = Layer.effect(
-  ThreadObserverService,
-  Effect.gen(function* () {
-    const database = yield* BotPersistence.BotDatabase;
-    const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-    yield* database.transaction(initThreadObserverSchema).pipe(Effect.orDie);
-    return makeObserver(database, {
-      getTimelinePage: (threadId, options) => threadManagement.getTimelinePage(threadId, options),
-    });
-  }),
-);
+> = Layer.effect(ThreadObserverService, makeThreadObserverService);

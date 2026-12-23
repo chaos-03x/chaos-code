@@ -1,5 +1,6 @@
 import {
   BotConflictError,
+  BotFolderId,
   BotId,
   BotRuntimeError,
   EnvironmentId,
@@ -27,6 +28,7 @@ import {
   createBotChangesSync,
   createBotEnvironmentController,
   filterTemplatesByCategoryAndQuery,
+  humanizeBotSchedule,
   partitionWorkersByState,
   sortBotsForHeader,
   type BotShellState,
@@ -43,6 +45,8 @@ import {
   botChangeTouchesBot,
   botChatThreadState,
   botConnectorAccountSummaryFromView,
+  botConnectorCredentialsForPlatform,
+  botLarkWebhookPath,
   botCoordinatorStateFromSwitch,
   botCreateDisabled,
   botCreateInputFromDraft,
@@ -60,6 +64,10 @@ import {
   botNeedFallbackTitle,
   botNeedWaitId,
   botPreflightFailureReasons,
+  botScheduleDraftFromAutomation,
+  botScheduleDraftFromSchedule,
+  botScheduleDraftPreview,
+  botScheduleDraftToExpression,
   botSideChatsFromViews,
   botSoulSeed,
   botSummaryFromRecord,
@@ -81,13 +89,22 @@ import {
   botWorkerStage,
   botWorkerSummariesFromViews,
   botWorkerSummaryFromView,
+  defaultBotScheduleDraft,
   defaultAutomationTimeZone,
+  filterMobileBotsByFolder,
   isBotSentinelMachineId,
   mergeBotGroupMessages,
+  mobileBotsForFolderView,
   nextBotGroupAfterSequence,
+  openBotSuggestions,
+  removeBotSuggestion,
   resolveBotReconfirmTargetEnvironmentId,
+  sortBotFolders,
   sortBotNeedsApprovalFirst,
   sortBotWorkersForProgress,
+  sortMobileBots,
+  tidyRevisionIdFromRun,
+  upsertBotFolder,
   BOT_WAIT_ANSWER_OPERATION,
   buildBotActionRecheckRequest,
   buildBotAutomationUpsertPayload,
@@ -95,8 +112,11 @@ import {
   buildBotBackupVerifyPayload,
   buildBotChatEnsureReadyRequest,
   buildBotConnectorConnectPayload,
+  buildBotConnectorCredentials,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotFolderDeletePayload,
+  buildBotFolderUpsertPayload,
   buildBotGroupCreatePayload,
   buildBotGroupMessagePayload,
   buildBotGroupRunStopPayload,
@@ -104,12 +124,15 @@ import {
   buildBotHandoffThreadPayload,
   buildBotImportApplyPayload,
   buildBotImportPlanPayload,
+  buildBotProfileUpdatePayload,
+  buildBotProactiveSavePayload,
   buildBotSwitchCancelPayload,
   buildBotSwitchCommitPayload,
   buildBotSwitchInitiatePayload,
   buildBotSwitchMovePayload,
   buildBotSwitchPreflightPayload,
   buildBotSwitchReconfirmPayload,
+  buildBotTidyUpUndoPayload,
   buildBotWaitAnswerPayload,
   deviceTimeZone,
   frozenBotActions,
@@ -2837,5 +2860,436 @@ describe("R3 mobile bot regression guards", () => {
     expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, " /bots/alpha ")).toBe(true);
     expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, "/bots/beta")).toBe(false);
     expect(botImportApplyReady(null, "/bots/alpha")).toBe(false);
+  });
+});
+
+describe("R4 visual schedules, proactive upkeep, write-only credentials and folders", () => {
+  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+  const logicSource = NodeFS.readFileSync(new URL("./botLogic.ts", import.meta.url), "utf8");
+  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
+
+  it("parses stored schedules into visual drafts and back without losing the expression", () => {
+    const daily = botScheduleDraftFromSchedule("30 7 * * *");
+    expect(daily).toMatchObject({ kind: "daily", hour: "7", minute: "30" });
+    expect(botScheduleDraftToExpression(daily)).toEqual({ ok: true, value: "30 7 * * *" });
+
+    const weekdays = botScheduleDraftFromSchedule("0 9 * * 1-5");
+    expect(weekdays).toMatchObject({ kind: "weekdays", hour: "9", minute: "0" });
+    expect(botScheduleDraftToExpression(weekdays)).toEqual({ ok: true, value: "0 9 * * 1-5" });
+
+    const weekly = botScheduleDraftFromSchedule("30 8 * * 1,3,5");
+    expect(weekly).toMatchObject({
+      kind: "weekly",
+      hour: "8",
+      minute: "30",
+      days: [1, 3, 5],
+    });
+    expect(botScheduleDraftToExpression(weekly)).toEqual({ ok: true, value: "30 8 * * 1,3,5" });
+
+    const hourly = botScheduleDraftFromSchedule("0 */6 * * *");
+    expect(hourly).toMatchObject({ kind: "hourly", everyHours: "6" });
+    expect(botScheduleDraftToExpression(hourly)).toEqual({ ok: true, value: "0 */6 * * *" });
+
+    const event = botScheduleDraftFromSchedule("event:pr.changed");
+    expect(event).toMatchObject({ kind: "event", eventSource: "pr.changed" });
+    expect(botScheduleDraftToExpression(event)).toEqual({
+      ok: true,
+      value: "event:pr.changed",
+    });
+
+    const exotic = botScheduleDraftFromSchedule("0 0 1 * *");
+    expect(exotic).toMatchObject({ kind: "custom", custom: "0 0 1 * *" });
+    expect(botScheduleDraftToExpression(exotic)).toEqual({ ok: true, value: "0 0 1 * *" });
+  });
+
+  it("defaults empty schedules and keeps event automations on the event preset", () => {
+    expect(defaultBotScheduleDraft()).toMatchObject({ kind: "daily", hour: "9", minute: "0" });
+    expect(botScheduleDraftFromSchedule("")).toEqual(defaultBotScheduleDraft());
+    expect(botScheduleDraftFromSchedule(null)).toEqual(defaultBotScheduleDraft());
+    expect(botScheduleDraftFromAutomation({ schedule: null, eventSource: " ci " })).toMatchObject({
+      kind: "event",
+      eventSource: "ci",
+    });
+    expect(
+      botScheduleDraftFromAutomation({ schedule: "0 9 * * 1-5", eventSource: "ci" }),
+    ).toMatchObject({ kind: "weekdays" });
+  });
+
+  it("rejects incomplete drafts and humanizes every schedule label in plain language", () => {
+    expect(
+      botScheduleDraftToExpression({ ...defaultBotScheduleDraft(), hour: "24" }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({ ...defaultBotScheduleDraft(), minute: "60" }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({
+        ...defaultBotScheduleDraft(),
+        kind: "weekly",
+        days: [],
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({
+        ...defaultBotScheduleDraft(),
+        kind: "hourly",
+        everyHours: "0",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({
+        ...defaultBotScheduleDraft(),
+        kind: "event",
+        eventSource: " ",
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      botScheduleDraftToExpression({ ...defaultBotScheduleDraft(), kind: "custom", custom: " " }),
+    ).toMatchObject({ ok: false });
+
+    expect(botScheduleDraftPreview({ ...defaultBotScheduleDraft(), hour: "9", minute: "5" })).toBe(
+      "Every day at 9:05 AM",
+    );
+    expect(humanizeBotSchedule("0 9 * * 1-5")).toBe("Weekdays at 9:00 AM");
+    expect(humanizeBotSchedule("0 */6 * * *")).toBe("Every 6 hours");
+    expect(humanizeBotSchedule("event:pr.changed")).toBe("When PR changes");
+    expect(humanizeBotSchedule("event:ci")).toBe("When CI changes");
+    expect(humanizeBotSchedule("0 9 * * *")).toContain("Every day at 9:00 AM");
+
+    expect(logicSource).toContain("parseScheduleToPreset(trimmed, kind)");
+    expect(logicSource).toContain("schedulePresetToCron(");
+    expect(logicSource).toContain("humanizeBotSchedule(");
+    expect(screenSource).toContain("humanizeBotSchedule(");
+    expect(screenSource).toContain("SchedulePresetPicker");
+    expect(screenSource).toContain("defaultBotScheduleDraft()");
+    expect(screenSource).toContain("botScheduleDraftFromAutomation(automation)");
+    expect(screenSource).toContain("botScheduleDraftToExpression(scheduleDraft)");
+    expect(screenSource).not.toContain("Schedule, such as 0 9 * * *");
+    for (const label of ["Daily", "Weekdays", "Weekly", "Hourly", "Event", "Custom", "Advanced"]) {
+      expect(screenSource).toContain(label);
+    }
+  });
+
+  it("builds proactive save payloads and validates their schedules", () => {
+    const valid = buildBotProactiveSavePayload({
+      botId: " bot-1 ",
+      lookAround: { enabled: true, schedule: " 0 9 * * * ", focus: "  PRs and reviews " },
+      tidyUp: { enabled: true, schedule: " 0 3 * * * " },
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value).toMatchObject({ botId: BOT_ID });
+      expect(valid.value.lookAround).toEqual({
+        enabled: true,
+        schedule: "0 9 * * *",
+        focus: "PRs and reviews",
+      });
+      expect(valid.value.tidyUp).toEqual({ enabled: true, schedule: "0 3 * * *" });
+    }
+    expect(
+      buildBotProactiveSavePayload({
+        botId: " ",
+        tidyUp: { enabled: true, schedule: "0 3 * * *" },
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      buildBotProactiveSavePayload({
+        botId: "bot-1",
+        lookAround: { enabled: true, schedule: " ", focus: "" },
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      buildBotProactiveSavePayload({ botId: "bot-1", tidyUp: { enabled: false, schedule: " " } }),
+    ).toMatchObject({ ok: false });
+  });
+
+  it("reads the tidy revision from the run context and validates undo payloads", () => {
+    expect(tidyRevisionIdFromRun({ trigger: "tidy-up", context: { revision: 7 } })).toBe(7);
+    expect(
+      tidyRevisionIdFromRun({ trigger: "manual", context: { kind: "tidy-up", revision: 4 } }),
+    ).toBe(4);
+    expect(
+      tidyRevisionIdFromRun({ trigger: "tidy-up", context: { revision: 7, changed: false } }),
+    ).toBeNull();
+    expect(tidyRevisionIdFromRun({ trigger: "look-around", context: { revision: 7 } })).toBeNull();
+    expect(tidyRevisionIdFromRun(null)).toBeNull();
+    expect(tidyRevisionIdFromRun({ trigger: "tidy-up", context: { revision: 0 } })).toBeNull();
+
+    const undo = buildBotTidyUpUndoPayload({ botId: " bot-1 ", revisionId: 7 });
+    expect(undo.ok).toBe(true);
+    if (undo.ok) {
+      expect(undo.value.botId).toBe(BOT_ID);
+      expect(undo.value.revisionId).toBe(7);
+    }
+    expect(buildBotTidyUpUndoPayload({ botId: "bot-1", revisionId: 0 })).toMatchObject({
+      ok: false,
+    });
+    expect(buildBotTidyUpUndoPayload({ botId: "", revisionId: 3 })).toMatchObject({ ok: false });
+  });
+
+  it("keeps only open suggestions visible and removes settled ones", () => {
+    const rows = [
+      { suggestionId: "s1", status: "open" as const },
+      { suggestionId: "s2", status: "accepted" as const },
+      { suggestionId: "s3", status: "open" as const },
+    ];
+    expect(openBotSuggestions(rows).map((row) => row.suggestionId)).toEqual(["s1", "s3"]);
+    expect(removeBotSuggestion(rows, "s1").map((row) => row.suggestionId)).toEqual(["s2", "s3"]);
+  });
+
+  it("wires all ten new RPCs plus suggestions, proactive upkeep and undo in the screen", () => {
+    for (const method of [
+      "proactiveGet",
+      "proactiveSave",
+      "proactiveRunNow",
+      "suggestionsList",
+      "suggestionsAccept",
+      "suggestionsDismiss",
+      "tidyUpUndo",
+      "foldersList",
+      "foldersUpsert",
+      "foldersDelete",
+    ]) {
+      expect(hookSource).toContain(`client[BOT_WS_METHODS.${method}](`);
+    }
+    expect(hookSource).toContain("buildBotProfileUpdatePayload(");
+    expect(hookSource).toContain("setLastTidyRevisionId(revisionId)");
+    expect(hookSource).toContain("setSuggestions(");
+    expect(screenSource).toContain("home.suggestions.length > 0 ?");
+    expect(screenSource).toContain("onAccept={home.acceptSuggestion}");
+    expect(screenSource).toContain("onDismiss={home.dismissSuggestion}");
+    expect(screenSource).toContain("label={gt`Start`}");
+    expect(screenSource).toContain("label={gt`Dismiss`}");
+    expect(screenSource).toContain("Look Around");
+    expect(screenSource).toContain("Look now");
+    expect(screenSource).toContain("Memory Upkeep");
+    expect(screenSource).toContain("Tidy now");
+    expect(screenSource).toContain("Undo last tidy");
+    expect(screenSource).toContain("lastTidyRevisionId === null");
+    expect(screenSource).toContain("onUndoTidy={home.undoLastTidy}");
+  });
+
+  it("sends only the selected platform's write-only connector credentials", () => {
+    expect(buildBotConnectorCredentials({ botToken: "  ", appSecret: "" })).toBeNull();
+    expect(
+      botConnectorCredentialsForPlatform("telegram", {
+        botToken: " 123:abc ",
+        appId: "cli_123",
+        appSecret: "secret",
+      }),
+    ).toEqual({ botToken: "123:abc" });
+    expect(
+      botConnectorCredentialsForPlatform("lark", {
+        botToken: "123:abc",
+        appId: " cli_123 ",
+        appSecret: " secret ",
+        verificationToken: " verify ",
+        signingSecret: " ",
+      }),
+    ).toEqual({ appId: "cli_123", appSecret: "secret", verificationToken: "verify" });
+
+    const telegram = buildBotConnectorConnectPayload({
+      botId: "bot-1",
+      platform: "telegram",
+      accountId: "acct-1",
+      credentials: { botToken: " token ", appSecret: "should-not-travel" },
+    });
+    expect(telegram.ok).toBe(true);
+    if (telegram.ok) {
+      expect(telegram.value.credentials).toEqual({ botToken: "token" });
+    }
+    const lark = buildBotConnectorConnectPayload({
+      botId: "bot-1",
+      platform: "lark",
+      accountId: "acct-1",
+      pairingCode: " pair ",
+      allowedSenderIds: [" ou_1 ", "ou_1", ""],
+      credentials: {
+        botToken: "should-not-travel",
+        appId: " cli_123 ",
+        appSecret: " secret ",
+        verificationToken: " verify ",
+        signingSecret: " sign ",
+      },
+    });
+    expect(lark.ok).toBe(true);
+    if (lark.ok) {
+      expect(lark.value.pairingCode).toBe("pair");
+      expect(lark.value.allowedSenderIds).toEqual(["ou_1"]);
+      expect(lark.value.credentials).toEqual({
+        appId: "cli_123",
+        appSecret: "secret",
+        verificationToken: "verify",
+        signingSecret: "sign",
+      });
+    }
+    const noSecrets = buildBotConnectorConnectPayload({
+      botId: "bot-1",
+      platform: "lark",
+      accountId: "acct-1",
+      credentials: { appId: " " },
+    });
+    expect(noSecrets.ok).toBe(true);
+    if (noSecrets.ok) expect(noSecrets.value.credentials).toBeUndefined();
+    expect(botLarkWebhookPath(" acct-1 ")).toBe("/bot-connectors/lark/webhook/acct-1");
+    expect(botLarkWebhookPath("")).toBe("/bot-connectors/lark/webhook/:accountId");
+  });
+
+  it("keeps credential fields secure and wipes local secret state right after submit", () => {
+    expect(screenSource).toContain("secureTextEntry");
+    expect(screenSource).toContain("Paste the token from @BotFather in Telegram.");
+    expect(screenSource).toContain("Lark App secret");
+    expect(screenSource).toContain("Lark verification token");
+    expect(screenSource).toContain("Lark signing secret");
+    expect(screenSource).toContain("botLarkWebhookPath(accountId)");
+    expect(screenSource).toContain("Allowed sender IDs");
+    expect(screenSource).toContain("Pairing code");
+    expect(screenSource).toContain("accessibilityState={{ expanded: advancedOpen }}");
+    const connect = screenSource.slice(
+      screenSource.indexOf("const connect = async"),
+      screenSource.indexOf("const disconnect = (account"),
+    );
+    const submitAt = connect.indexOf("props.onConnect({");
+    expect(submitAt).toBeGreaterThan(-1);
+    expect(connect.indexOf('setBotToken("")')).toBeGreaterThan(submitAt);
+    expect(connect.indexOf('setAppSecret("")')).toBeGreaterThan(submitAt);
+    expect(connect.indexOf('setVerificationToken("")')).toBeGreaterThan(submitAt);
+    expect(connect.indexOf('setSigningSecret("")')).toBeGreaterThan(submitAt);
+    expect(connect.indexOf("await pending")).toBeGreaterThan(connect.indexOf('setBotToken("")'));
+  });
+
+  const folderRows = [
+    { folderId: "f-later", name: "Later", position: 2, collapsed: false },
+    { folderId: "f-early", name: "Early", position: 0, collapsed: false },
+    { folderId: "f-mid", name: "Mid", position: 1, collapsed: false },
+  ];
+
+  it("sorts pinned bots first and filters by folder with a safe fallback", () => {
+    const bots = [
+      botSummary({
+        id: BotId.make("bot-a"),
+        name: "A",
+        position: 0,
+        folderId: BotFolderId.make("f-early"),
+      }),
+      botSummary({
+        id: BotId.make("bot-b"),
+        name: "B",
+        folderId: BotFolderId.make("f-early"),
+      }),
+      botSummary({
+        id: BotId.make("bot-p"),
+        name: "Pinned",
+        pinned: true,
+        folderId: BotFolderId.make("f-later"),
+      }),
+      botSummary({
+        id: BotId.make("bot-c"),
+        name: "C",
+        folderId: BotFolderId.make("f-early"),
+      }),
+    ];
+    const sorted = sortMobileBots(bots);
+    expect(sorted.map((bot) => bot.name)).toEqual(["Pinned", "A", "B", "C"]);
+    expect(filterMobileBotsByFolder(sorted, "f-early").map((bot) => bot.name)).toEqual([
+      "A",
+      "B",
+      "C",
+    ]);
+    expect(mobileBotsForFolderView(bots, folderRows, "f-later").map((bot) => bot.name)).toEqual([
+      "Pinned",
+    ]);
+    expect(mobileBotsForFolderView(bots, folderRows, "missing").map((bot) => bot.name)).toEqual([
+      "Pinned",
+      "A",
+      "B",
+      "C",
+    ]);
+    expect(mobileBotsForFolderView(bots, folderRows, null).map((bot) => bot.name)).toEqual([
+      "Pinned",
+      "A",
+      "B",
+      "C",
+    ]);
+  });
+
+  it("builds folder and bot-update payloads and keeps folder lists ordered and deduped", () => {
+    expect(sortBotFolders(folderRows).map((folder) => folder.name)).toEqual([
+      "Early",
+      "Mid",
+      "Later",
+    ]);
+    const updated = upsertBotFolder(folderRows, { ...folderRows[0]!, name: "Soon" });
+    expect(updated).toHaveLength(3);
+    expect(updated.find((folder) => folder.folderId === "f-later")?.name).toBe("Soon");
+    expect(
+      upsertBotFolder(folderRows, {
+        folderId: "f-new",
+        name: "New",
+        position: 3,
+        collapsed: false,
+      }),
+    ).toHaveLength(4);
+
+    expect(buildBotFolderUpsertPayload({ name: "  Work  " })).toMatchObject({
+      ok: true,
+      value: { name: "Work" },
+    });
+    const rename = buildBotFolderUpsertPayload({
+      folderId: " f-early ",
+      name: " Focus ",
+      position: 1,
+      collapsed: true,
+    });
+    expect(rename).toMatchObject({
+      ok: true,
+      value: { name: "Focus", position: 1, collapsed: true },
+    });
+    expect(buildBotFolderUpsertPayload({ name: " " })).toMatchObject({ ok: false });
+    expect(buildBotFolderDeletePayload({ folderId: " f-early " })).toMatchObject({ ok: true });
+    expect(buildBotFolderDeletePayload({ folderId: " " })).toMatchObject({ ok: false });
+
+    const update = buildBotProfileUpdatePayload({
+      botId: " bot-1 ",
+      pinned: true,
+      folderId: " f-early ",
+      position: 2,
+    });
+    expect(update.ok).toBe(true);
+    if (update.ok) {
+      expect(update.value).toMatchObject({ botId: BOT_ID, pinned: true, position: 2 });
+      expect(update.value.folderId).toBe("f-early");
+    }
+    const clear = buildBotProfileUpdatePayload({
+      botId: "bot-1",
+      pinned: null,
+      folderId: null,
+      position: null,
+    });
+    expect(clear.ok).toBe(true);
+    if (clear.ok) {
+      expect(clear.value.pinned).toBeNull();
+      expect(clear.value.folderId).toBeNull();
+      expect(clear.value.position).toBeNull();
+    }
+    expect(buildBotProfileUpdatePayload({ botId: "bot-1", position: -1 })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it("shows folder filter pills only when folders exist and keeps pin/folder controls in Settings", () => {
+    expect(stripSource).toContain("folders.length > 0 ?");
+    expect(stripSource).toContain("mobileBotsForFolderView(bots, folders, activeFolderFilter)");
+    expect(stripSource).toContain("FolderPill");
+    expect(stripSource).toContain("label={gt`All`}");
+    expect(hookSource).toContain("BOT_WS_METHODS.foldersList");
+    expect(hookSource).toContain("BOT_WS_METHODS.foldersUpsert");
+    expect(hookSource).toContain("BOT_WS_METHODS.foldersDelete");
+    expect(screenSource).toContain("<FoldersCard");
+    expect(screenSource).toContain("Pin this bot");
+    expect(screenSource).toContain("No folder");
+    expect(screenSource).toContain("Manage folders");
+    expect(screenSource).toContain("onUpdateProfile={updateBotProfile}");
   });
 });

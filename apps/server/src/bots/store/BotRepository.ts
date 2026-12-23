@@ -182,9 +182,28 @@ export interface BotRecord {
   readonly defaultMachine: string | null;
   readonly projectBindings: ReadonlyArray<BotProjectBinding>;
   readonly mascot: string | null;
+  readonly folderId: string | null;
+  readonly position: number | null;
+  readonly pinned: boolean;
   readonly clientRequestId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface BotFolderRecord {
+  readonly folderId: string;
+  readonly name: string;
+  readonly position: number;
+  readonly collapsed: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpsertBotFolderInput {
+  readonly folderId?: string | undefined;
+  readonly name: string;
+  readonly position?: number | undefined;
+  readonly collapsed?: boolean | undefined;
 }
 
 export interface CreateBotInput {
@@ -236,6 +255,9 @@ export interface UpdateBotPatch {
   readonly mascot?: string | null | undefined;
   readonly activeEpoch?: number | undefined;
   readonly status?: BotStatus | undefined;
+  readonly folderId?: string | null | undefined;
+  readonly position?: number | null | undefined;
+  readonly pinned?: boolean | undefined;
 }
 
 export interface UpdateBotInput extends UpdateBotPatch {
@@ -539,6 +561,11 @@ export class BotRepository extends Context.Service<
     readonly updateBot: (input: UpdateBotInput) => Effect.Effect<BotRecord, BotRepositoryError>;
     readonly pauseBot: (botId: string) => Effect.Effect<BotRecord, BotRepositoryError>;
     readonly deleteBot: (botId: string) => Effect.Effect<boolean, BotRepositoryError>;
+    readonly listFolders: () => Effect.Effect<ReadonlyArray<BotFolderRecord>, BotRepositoryError>;
+    readonly upsertFolder: (
+      input: UpsertBotFolderInput,
+    ) => Effect.Effect<BotFolderRecord, BotRepositoryError>;
+    readonly deleteFolder: (folderId: string) => Effect.Effect<boolean, BotRepositoryError>;
 
     readonly createChat: (input: CreateChatInput) => Effect.Effect<ChatRecord, BotRepositoryError>;
     readonly getHomeChat: (botId: string) => Effect.Effect<ChatRecord, BotRepositoryError>;
@@ -709,7 +736,19 @@ interface BotRow {
   readonly default_machine: string | null;
   readonly project_bindings_json: string;
   readonly mascot: string | null;
+  readonly folder_id?: string | null;
+  readonly position?: number | null;
+  readonly pinned?: number;
   readonly lifecycle_version?: number | null;
+}
+
+interface BotFolderRow {
+  readonly folder_id: string;
+  readonly name: string;
+  readonly position: number;
+  readonly collapsed: number;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 interface ChatRow {
@@ -840,7 +879,19 @@ const toBotRecord = (row: BotRow): BotRecord => ({
   defaultMachine: row.default_machine,
   projectBindings: parseProjectBindings(row.project_bindings_json),
   mascot: row.mascot,
+  folderId: row.folder_id ?? null,
+  position: row.position === undefined || row.position === null ? null : Number(row.position),
+  pinned: Number(row.pinned ?? 0) === 1,
   clientRequestId: row.client_request_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toBotFolderRecord = (row: BotFolderRow): BotFolderRecord => ({
+  folderId: row.folder_id,
+  name: row.name,
+  position: Number(row.position),
+  collapsed: Number(row.collapsed) === 1,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -1497,6 +1548,24 @@ const make = Effect.gen(function* () {
         if (!(BOT_STATUSES as ReadonlyArray<string>).includes(status)) {
           return yield* new BotValidationError({ field: "status", reason: "is not a bot status" });
         }
+        const folderId =
+          input.folderId === undefined
+            ? (current.folder_id ?? null)
+            : optionalTrimmed(input.folderId);
+        const position =
+          input.position === undefined
+            ? current.position === undefined || current.position === null
+              ? null
+              : Number(current.position)
+            : input.position;
+        if (position !== null && !Number.isInteger(position)) {
+          return yield* new BotValidationError({
+            field: "position",
+            reason: "must be an integer or null",
+          });
+        }
+        const pinned =
+          input.pinned === undefined ? Number(current.pinned ?? 0) === 1 : input.pinned;
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const pausedAt =
           status === "paused"
@@ -1516,6 +1585,9 @@ const make = Effect.gen(function* () {
             active_epoch = ${activeEpoch},
             status = ${status},
             paused_at = ${pausedAt},
+            folder_id = ${folderId},
+            position = ${position},
+            pinned = ${pinned ? 1 : 0},
             updated_at = ${nowIso}
           WHERE bot_id = ${input.botId}
           RETURNING *
@@ -1714,6 +1786,123 @@ const make = Effect.gen(function* () {
           deleted: true,
         });
         return true;
+      }),
+    );
+
+  const listFolders: BotRepository["Service"]["listFolders"] = () =>
+    runTransaction(
+      database,
+      "listFolders",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotFolderRow>`
+          SELECT *
+          FROM bot_folders
+          ORDER BY position ASC, created_at ASC, folder_id ASC
+        `;
+        return rows.map(toBotFolderRecord);
+      }),
+    );
+
+  const upsertFolder: BotRepository["Service"]["upsertFolder"] = (input) =>
+    runTransaction(
+      database,
+      "upsertFolder",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const name = input.name.trim();
+        if (name.length === 0) {
+          return yield* new BotValidationError({ field: "name", reason: "must not be empty" });
+        }
+        const explicitFolderId = optionalTrimmed(input.folderId);
+        if (input.folderId !== undefined && explicitFolderId === null) {
+          return yield* new BotValidationError({
+            field: "folderId",
+            reason: "must not be empty",
+          });
+        }
+        if (input.position !== undefined && !Number.isInteger(input.position)) {
+          return yield* new BotValidationError({
+            field: "position",
+            reason: "must be an integer",
+          });
+        }
+        const folderId = explicitFolderId ?? newId("folder");
+        const existingRows = yield* sql<BotFolderRow>`
+          SELECT * FROM bot_folders WHERE folder_id = ${folderId} LIMIT 1
+        `;
+        const existing = existingRows[0];
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        if (existing === undefined) {
+          yield* sql`
+            INSERT INTO bot_folders (
+              folder_id, name, position, collapsed, created_at, updated_at
+            ) VALUES (
+              ${folderId},
+              ${name},
+              ${input.position ?? 0},
+              ${input.collapsed === true ? 1 : 0},
+              ${nowIso},
+              ${nowIso}
+            )
+          `;
+        } else {
+          const position = input.position ?? Number(existing.position);
+          const collapsed =
+            input.collapsed === undefined
+              ? Number(existing.collapsed) === 1
+                ? 1
+                : 0
+              : input.collapsed === true
+                ? 1
+                : 0;
+          yield* sql`
+            UPDATE bot_folders
+            SET
+              name = ${name},
+              position = ${position},
+              collapsed = ${collapsed},
+              updated_at = ${nowIso}
+            WHERE folder_id = ${folderId}
+          `;
+        }
+        const rows = yield* sql<BotFolderRow>`
+          SELECT * FROM bot_folders WHERE folder_id = ${folderId} LIMIT 1
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* new BotRepositoryStorageError({
+            operation: "upsertFolder",
+            cause: new Error(`Folder ${folderId} disappeared after upsert.`),
+          });
+        }
+        return toBotFolderRecord(row);
+      }),
+    );
+
+  const deleteFolder: BotRepository["Service"]["deleteFolder"] = (folderId) =>
+    runTransaction(
+      database,
+      "deleteFolder",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const normalized = folderId.trim();
+        if (normalized.length === 0) {
+          return yield* new BotValidationError({
+            field: "folderId",
+            reason: "must not be empty",
+          });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`
+          UPDATE bots
+          SET folder_id = NULL, updated_at = ${nowIso}
+          WHERE folder_id = ${normalized}
+        `;
+        const deleted = yield* sql<{ readonly folder_id: string }>`
+          DELETE FROM bot_folders WHERE folder_id = ${normalized} RETURNING folder_id
+        `;
+        return deleted.length > 0;
       }),
     );
 
@@ -3193,6 +3382,9 @@ const make = Effect.gen(function* () {
     updateBot,
     pauseBot,
     deleteBot,
+    listFolders,
+    upsertFolder,
+    deleteFolder,
     createChat,
     getHomeChat,
     resetHomeChat,

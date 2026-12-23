@@ -71,6 +71,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
+import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -139,6 +140,11 @@ const BOT_MCP_COLUMNS: ReadonlyArray<{
     table: "bot_session_bindings",
     column: "role_kind",
     definition: "TEXT NOT NULL DEFAULT 'conversation'",
+  },
+  {
+    table: "bot_session_bindings",
+    column: "session_mode",
+    definition: "TEXT NOT NULL DEFAULT 'standard'",
   },
   {
     table: "bot_session_bindings",
@@ -216,6 +222,22 @@ export const ensureBotMcpSchema = Effect.gen(function* () {
   `;
 });
 
+export const BotSuggestInputSchema = Schema.Struct({
+  title: Schema.String,
+  why: Schema.String,
+  ask: Schema.String,
+  link: Schema.optional(Schema.String),
+});
+export type BotSuggestInput = typeof BotSuggestInputSchema.Type;
+
+export const BotSuggestResultSchema = Schema.Struct({
+  botId: Schema.String,
+  suggestionId: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["open", "refused"]),
+  refusal: Schema.NullOr(Schema.String),
+});
+export type BotSuggestResult = typeof BotSuggestResultSchema.Type;
+
 interface BindingRow {
   readonly bot_id: string;
   readonly binding_id: string;
@@ -226,6 +248,7 @@ interface BindingRow {
   readonly epoch: number;
   readonly role_kind: string;
   readonly control_version: number;
+  readonly session_mode?: string | null | undefined;
   readonly status: string;
 }
 
@@ -277,6 +300,10 @@ export interface UpsertBotSessionBindingInput {
   readonly epoch?: number | undefined;
 }
 
+/** How a bound session is held: look-around and tidy-up sessions may only read plus `bot_suggest`. */
+export const BOT_SESSION_MODES = ["look_around", "reply_only"] as const;
+export type BotSessionMode = (typeof BOT_SESSION_MODES)[number];
+
 export interface IssueBotSessionBindingInput {
   readonly botId: string;
   readonly environmentId: string;
@@ -287,6 +314,8 @@ export interface IssueBotSessionBindingInput {
   readonly botEpoch: number;
   readonly roleKind: "conversation" | "work";
   readonly controlVersion?: number | null | undefined;
+  /** Marks a session the server dispatches for a read-only run. */
+  readonly sessionMode?: BotSessionMode | null | undefined;
 }
 
 export interface RevokeBotSessionBindingsForThreadInput {
@@ -362,11 +391,18 @@ export const issueBotSessionBindingWithSql = Effect.fn(
       reason: "controlVersion must be a non-negative integer.",
     });
   }
+  const sessionMode = input.sessionMode ?? "";
+  if (sessionMode !== "" && !(BOT_SESSION_MODES as readonly string[]).includes(sessionMode)) {
+    return yield* new BotSessionBindingValidationError({
+      reason: `sessionMode must be one of ${BOT_SESSION_MODES.join(", ")}.`,
+    });
+  }
   if (!(yield* tableHasColumnWithSql(sql, "bot_session_bindings", "status"))) {
     return yield* new BotSessionBindingValidationError({
       reason: "The bot MCP binding schema is not initialized.",
     });
   }
+  const hasSessionMode = yield* tableHasColumnWithSql(sql, "bot_session_bindings", "session_mode");
   const existingRows = yield* sql<{
     readonly bot_id: string;
     readonly session_id: string;
@@ -411,11 +447,19 @@ export const issueBotSessionBindingWithSql = Effect.fn(
       existing.role_kind === input.roleKind &&
       Number(existing.control_version) === controlVersion;
     if (sameActiveBinding) {
-      yield* sql`
-        UPDATE bot_session_bindings
-        SET updated_at = ${nowIso}, revoked_at = NULL
-        WHERE bot_id = ${botId} AND session_id = ${providerSessionId}
-      `;
+      if (hasSessionMode) {
+        yield* sql`
+          UPDATE bot_session_bindings
+          SET updated_at = ${nowIso}, revoked_at = NULL, session_mode = ${sessionMode}
+          WHERE bot_id = ${botId} AND session_id = ${providerSessionId}
+        `;
+      } else {
+        yield* sql`
+          UPDATE bot_session_bindings
+          SET updated_at = ${nowIso}, revoked_at = NULL
+          WHERE bot_id = ${botId} AND session_id = ${providerSessionId}
+        `;
+      }
       return;
     }
     return yield* new BotSessionBindingValidationError({
@@ -433,41 +477,81 @@ export const issueBotSessionBindingWithSql = Effect.fn(
       AND thread_id = ${threadId}
       AND status = 'active'
   `;
-  yield* sql`
-    INSERT INTO bot_session_bindings (
-      bot_id,
-      session_id,
-      created_at,
-      environment_id,
-      thread_id,
-      provider_instance_id,
-      provider_session_id,
-      epoch,
-      binding_id,
-      bot_epoch,
-      role_kind,
-      control_version,
-      status,
-      revoked_at,
-      updated_at
-    ) VALUES (
-      ${botId},
-      ${providerSessionId},
-      ${nowIso},
-      ${environmentId},
-      ${threadId},
-      ${providerInstanceId},
-      ${providerSessionId},
-      ${input.botEpoch},
-      ${bindingId},
-      ${input.botEpoch},
-      ${input.roleKind},
-      ${controlVersion},
-      'active',
-      NULL,
-      ${nowIso}
-    )
-  `;
+  if (hasSessionMode) {
+    yield* sql`
+      INSERT INTO bot_session_bindings (
+        bot_id,
+        session_id,
+        created_at,
+        environment_id,
+        thread_id,
+        provider_instance_id,
+        provider_session_id,
+        epoch,
+        binding_id,
+        bot_epoch,
+        role_kind,
+        control_version,
+        session_mode,
+        status,
+        revoked_at,
+        updated_at
+      ) VALUES (
+        ${botId},
+        ${providerSessionId},
+        ${nowIso},
+        ${environmentId},
+        ${threadId},
+        ${providerInstanceId},
+        ${providerSessionId},
+        ${input.botEpoch},
+        ${bindingId},
+        ${input.botEpoch},
+        ${input.roleKind},
+        ${controlVersion},
+        ${sessionMode},
+        'active',
+        NULL,
+        ${nowIso}
+      )
+    `;
+  } else {
+    yield* sql`
+      INSERT INTO bot_session_bindings (
+        bot_id,
+        session_id,
+        created_at,
+        environment_id,
+        thread_id,
+        provider_instance_id,
+        provider_session_id,
+        epoch,
+        binding_id,
+        bot_epoch,
+        role_kind,
+        control_version,
+        status,
+        revoked_at,
+        updated_at
+      ) VALUES (
+        ${botId},
+        ${providerSessionId},
+        ${nowIso},
+        ${environmentId},
+        ${threadId},
+        ${providerInstanceId},
+        ${providerSessionId},
+        ${input.botEpoch},
+        ${bindingId},
+        ${input.botEpoch},
+        ${input.roleKind},
+        ${controlVersion},
+        'active',
+        NULL,
+        ${nowIso}
+      )
+    `;
+  }
 });
 
 const revokeBindingsWithSql = Effect.fnUntraced(function* (
@@ -735,6 +819,7 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
       s.bot_epoch AS epoch,
       s.role_kind,
       s.control_version,
+      s.session_mode,
       s.status
     FROM bot_session_bindings s
     JOIN bots b ON b.bot_id = s.bot_id
@@ -892,11 +977,23 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     providerInstanceId: thread.providerInstanceId,
     providerSessionId: thread.providerSessionId,
     epoch: authority.activeEpoch,
+    sessionMode: row.session_mode ?? "",
   };
 });
 
+/** A session the server dispatched for a read-only run may not change anything but its suggestions. */
+const assertSessionModeAllows = (
+  mode: "read" | "write",
+  sessionMode: string | undefined,
+): Effect.Effect<void, OrchestratorMcpFailure> =>
+  mode === "write" && (sessionMode === "look_around" || sessionMode === "reply_only")
+    ? Effect.fail(
+        new OrchestratorMcpFailure({ code: "capability_denied", message: LOOK_AROUND_REFUSAL }),
+      )
+    : Effect.void;
+
 const assertClaims = Effect.fn("BotMcpService.assertClaims")(function* (
-  binding: BotSessionBinding,
+  binding: BotSessionBinding & { readonly sessionMode?: string | undefined },
   input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
 ) {
   if (input.botId !== undefined && input.botId !== binding.botId) {
@@ -1837,6 +1934,10 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotWorkerReportInput,
     ) => Effect.Effect<BotWorkerReportResult, OrchestratorMcpFailure>;
+    readonly suggest: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotSuggestInput,
+    ) => Effect.Effect<BotSuggestResult, OrchestratorMcpFailure>;
   }
 >()("t3/bots/mcp/BotMcpService") {}
 
@@ -1952,6 +2053,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             options?.access,
           );
           yield* assertClaims(binding, input);
+          yield* assertSessionModeAllows(options?.mode ?? "read", binding.sessionMode);
           return yield* effect(sql, binding);
         }),
       )
@@ -1978,6 +2080,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const sql = yield* SqlClient.SqlClient;
           const binding = yield* resolveBindingWithSql(sql, scope, mode, access);
           yield* assertClaims(binding, input);
+          yield* assertSessionModeAllows(mode, binding.sessionMode);
           return binding;
         }),
       )
@@ -3334,6 +3437,37 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotWorkerReportResult;
   });
 
+  const suggest = Effect.fn("BotMcpService.suggest")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotSuggestInput,
+  ) {
+    // A suggestion is the one write a read-only look session may make, so it resolves as a read.
+    const binding = yield* authorizeBotAction(scope, {}, "read");
+    const automationService = yield* resolveAutomationService();
+    const outcome = yield* automationService
+      .recordSuggestionFromTool(binding.botId, {
+        title: input.title,
+        why: input.why,
+        ask: input.ask,
+        ...(input.link === undefined ? {} : { link: input.link }),
+      })
+      .pipe(Effect.mapError(mapAutomationFailure));
+    if (!outcome.ok) {
+      return {
+        botId: binding.botId,
+        suggestionId: null,
+        status: "refused",
+        refusal: outcome.refusal,
+      } satisfies BotSuggestResult;
+    }
+    return {
+      botId: binding.botId,
+      suggestionId: outcome.suggestion.suggestionId,
+      status: "open",
+      refusal: null,
+    } satisfies BotSuggestResult;
+  });
+
   return BotMcpService.of({
     resolveCallerBinding,
     readMemory,
@@ -3379,6 +3513,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     listWorkerDispatches,
     reportWorker: Effect.fn("BotMcpService.reportWorker")((scope, input) =>
       withMaintenanceWrite(reportWorker(scope, input)),
+    ),
+    suggest: Effect.fn("BotMcpService.suggest")((scope, input) =>
+      withMaintenanceWrite(suggest(scope, input)),
     ),
   });
 });
