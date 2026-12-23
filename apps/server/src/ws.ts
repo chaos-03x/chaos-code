@@ -4775,7 +4775,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 }
                 if (Option.isSome(bound)) {
                   const sent = yield* BotRuntimeLayer.sendBotThreadTurn(
-                    { threadManagement, threadControl, conversation: botConversation },
+                    {
+                      threadManagement,
+                      threadControl,
+                      conversation: botConversation,
+                      database: botDatabase,
+                    },
                     {
                       environmentId,
                       botId: input.botId,
@@ -5050,7 +5055,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 const home = yield* botConversation.openHomeChat(suggestion.botId);
                 if (home.threadId === null) return null;
                 const sent = yield* BotRuntimeLayer.sendBotThreadTurn(
-                  { threadManagement, threadControl, conversation: botConversation },
+                  {
+                    threadManagement,
+                    threadControl,
+                    conversation: botConversation,
+                    database: botDatabase,
+                  },
                   {
                     environmentId: currentEnvironmentId,
                     botId: suggestion.botId,

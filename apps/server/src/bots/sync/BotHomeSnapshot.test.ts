@@ -522,146 +522,107 @@ it.effect(
     ),
 );
 
-it.effect(
-  "peer handler fails closed on an empty token, accepts mixed-case headers, and bounds bundle sizes",
-  () =>
-    withTestEnv((env) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const stateDir = path.join(env.root, "peer-auth-state");
-        const probe = () =>
-          Effect.succeed({
-            modelAvailable: true,
-            repoMapped: true,
-            availableTools: [],
-            authValid: true,
-          });
-        const probeRequest = (headers: Record<string, string>) => ({
-          method: "POST",
-          path: Home.BOT_SWITCH_PROBE_PATH,
-          headers,
-          body: JSON.stringify({ targetMachineId: "machine-B", botId: "bot-1", sourceEpoch: 1 }),
+it.effect("peer handler bounds bundle sizes without a token gate of its own", () =>
+  withTestEnv((env) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = path.join(env.root, "peer-auth-state");
+      const probe = () =>
+        Effect.succeed({
+          modelAvailable: true,
+          repoMapped: true,
+          availableTools: [],
+          authValid: true,
         });
 
-        const closedHandler = Home.createBotSwitchPeerHttpHandler({
-          machineId: "machine-B",
-          snapshotTarget: { stateDir },
-          probeLocalCapabilities: probe,
-          authToken: "",
-        });
-        for (const headers of [
-          {},
-          { authorization: "Bearer " },
-          { authorization: "" },
-          { "x-bot-switch-token": "" },
-          { authorization: "Bearer anything" },
-        ]) {
-          const answer = yield* closedHandler(probeRequest(headers));
-          assert.equal(answer.status, 401, `empty configured token must never admit ${headers}`);
-        }
+      const handler = Home.createBotSwitchPeerHttpHandler({
+        machineId: "machine-B",
+        snapshotTarget: { stateDir },
+        probeLocalCapabilities: probe,
+      });
 
-        const token = "s3cret-peer-token";
-        const handler = Home.createBotSwitchPeerHttpHandler({
-          machineId: "machine-B",
-          snapshotTarget: { stateDir },
-          probeLocalCapabilities: probe,
-          authToken: token,
-        });
-        const wrongToken = yield* handler(
-          probeRequest({ authorization: "Bearer s3cret-peer-tokeX" }),
-        );
-        assert.equal(wrongToken.status, 401);
-        const missingToken = yield* handler(probeRequest({}));
-        assert.equal(missingToken.status, 401);
-        const mixedCaseAuthorization = yield* handler(
-          probeRequest({ Authorization: `Bearer ${token}` }),
-        );
-        assert.equal(mixedCaseAuthorization.status, 200);
-        const mixedCaseHeaderToken = yield* handler(probeRequest({ "X-Bot-Switch-Token": token }));
-        assert.equal(mixedCaseHeaderToken.status, 200);
-
-        const sha = Home.sha256Hex(new TextEncoder().encode("small"));
-        const oversizedFiles = [
-          {
-            path: "MEMORY.md",
-            sha256: sha,
-            bytes: Home.SNAPSHOT_MAX_BLOB_BYTES + 1,
-            revision: 1,
-          },
-        ];
-        const oversizedManifest = {
+      const sha = Home.sha256Hex(new TextEncoder().encode("small"));
+      const oversizedFiles = [
+        {
+          path: "MEMORY.md",
+          sha256: sha,
+          bytes: Home.SNAPSHOT_MAX_BLOB_BYTES + 1,
+          revision: 1,
+        },
+      ];
+      const oversizedManifest = {
+        botId: "bot-1",
+        version: 1,
+        files: oversizedFiles,
+        manifestDigest: Home.computeManifestDigest({
           botId: "bot-1",
           version: 1,
           files: oversizedFiles,
-          manifestDigest: Home.computeManifestDigest({
-            botId: "bot-1",
-            version: 1,
-            files: oversizedFiles,
-          }),
-        };
-        const oversized = yield* handler({
-          method: "POST",
-          path: Home.BOT_SWITCH_TRANSFER_PATH,
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            targetMachineId: "machine-B",
-            botId: "bot-1",
-            switchId: "switch-oversized",
-            expectedNewEpoch: 2,
-            manifest: oversizedManifest,
-            blobs: { [sha]: "utf8:small" },
-          }),
-        });
-        assert.equal(oversized.status, 413);
-        assert.equal((oversized.body as { readonly reason: string }).reason, "blob_bytes");
+        }),
+      };
+      const oversized = yield* handler({
+        method: "POST",
+        path: Home.BOT_SWITCH_TRANSFER_PATH,
+        headers: {},
+        body: JSON.stringify({
+          targetMachineId: "machine-B",
+          botId: "bot-1",
+          switchId: "switch-oversized",
+          expectedNewEpoch: 2,
+          manifest: oversizedManifest,
+          blobs: { [sha]: "utf8:small" },
+        }),
+      });
+      assert.equal(oversized.status, 413);
+      assert.equal((oversized.body as { readonly reason: string }).reason, "blob_bytes");
 
-        const crowdedFiles = Array.from(
-          { length: Home.SNAPSHOT_MAX_MANIFEST_FILES + 1 },
-          (_, index) => ({
-            path: `notes/${index}.md`,
-            sha256: sha,
-            bytes: 5,
-            revision: 1,
-          }),
-        );
-        const crowdedManifest = {
+      const crowdedFiles = Array.from(
+        { length: Home.SNAPSHOT_MAX_MANIFEST_FILES + 1 },
+        (_, index) => ({
+          path: `notes/${index}.md`,
+          sha256: sha,
+          bytes: 5,
+          revision: 1,
+        }),
+      );
+      const crowdedManifest = {
+        botId: "bot-1",
+        version: 1,
+        files: crowdedFiles,
+        manifestDigest: Home.computeManifestDigest({
           botId: "bot-1",
           version: 1,
           files: crowdedFiles,
-          manifestDigest: Home.computeManifestDigest({
-            botId: "bot-1",
-            version: 1,
-            files: crowdedFiles,
-          }),
-        };
-        const crowded = yield* handler({
-          method: "POST",
-          path: Home.BOT_SWITCH_TRANSFER_PATH,
-          headers: { "X-Bot-Switch-Token": token },
-          body: JSON.stringify({
-            targetMachineId: "machine-B",
-            botId: "bot-1",
-            switchId: "switch-crowded",
-            expectedNewEpoch: 2,
-            manifest: crowdedManifest,
-            blobs: { [sha]: "utf8:small" },
-          }),
-        });
-        assert.equal(crowded.status, 413);
-        assert.equal((crowded.body as { readonly reason: string }).reason, "manifest_files");
-        assert.isFalse(yield* fs.exists(stateDir), "no rejected bundle wrote anything");
-
-        const receiverTooLarge = yield* Home.receiveSnapshotBundle({
-          stateDir,
+        }),
+      };
+      const crowded = yield* handler({
+        method: "POST",
+        path: Home.BOT_SWITCH_TRANSFER_PATH,
+        headers: {},
+        body: JSON.stringify({
+          targetMachineId: "machine-B",
           botId: "bot-1",
-          manifest: oversizedManifest,
+          switchId: "switch-crowded",
+          expectedNewEpoch: 2,
+          manifest: crowdedManifest,
           blobs: { [sha]: "utf8:small" },
-        }).pipe(Effect.flip);
-        assert.equal(receiverTooLarge._tag, "BotHomeSnapshotTooLargeError");
-        assert.isFalse(yield* fs.exists(stateDir));
-      }),
-    ),
+        }),
+      });
+      assert.equal(crowded.status, 413);
+      assert.equal((crowded.body as { readonly reason: string }).reason, "manifest_files");
+      assert.isFalse(yield* fs.exists(stateDir), "no rejected bundle wrote anything");
+
+      const receiverTooLarge = yield* Home.receiveSnapshotBundle({
+        stateDir,
+        botId: "bot-1",
+        manifest: oversizedManifest,
+        blobs: { [sha]: "utf8:small" },
+      }).pipe(Effect.flip);
+      assert.equal(receiverTooLarge._tag, "BotHomeSnapshotTooLargeError");
+      assert.isFalse(yield* fs.exists(stateDir));
+    }),
+  ),
 );
 
 it.effect(
@@ -754,6 +715,23 @@ it.effect(
           VALUES ('bot-revoke-state', 'machine-old', 1, 'active', 'switch-pending', ${now})
         `;
         yield* sql`
+          INSERT INTO chats (chat_id, bot_id, kind, status, created_at, updated_at)
+          VALUES
+            ('chat-stale-ready', 'bot-revoke-state', 'side', 'open', ${now}, ${now}),
+            ('chat-stale-old', 'bot-revoke-state', 'side', 'open', ${now}, ${now})
+        `;
+        yield* sql`
+          INSERT INTO chat_bindings (
+            chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+            is_current, failure_json, created_at, updated_at
+          )
+          VALUES
+            ('chat-stale-ready', 1, 'bot-revoke-state', 'machine-old', 'thread-stale',
+              'ready', 'chat-op-1', 1, NULL, ${now}, ${now}),
+            ('chat-stale-old', 1, 'bot-revoke-state', 'machine-old', 'thread-old',
+              'ready', 'chat-op-2', 0, NULL, ${now}, ${now})
+        `;
+        yield* sql`
           INSERT INTO bot_session_bindings (
             bot_id, session_id, created_at, environment_id, thread_id, provider_instance_id,
             provider_session_id, bot_epoch, role_kind, status, updated_at
@@ -823,6 +801,28 @@ it.effect(
           SELECT active_epoch FROM bots WHERE bot_id = 'bot-revoke-state'
         `;
         assert.equal(Number(bots[0]?.active_epoch), 2);
+
+        const chatBindings = yield* sql<{
+          readonly chat_id: string;
+          readonly status: string;
+          readonly is_current: number;
+        }>`
+          SELECT chat_id, status, is_current
+          FROM chat_bindings
+          WHERE bot_id = 'bot-revoke-state'
+          ORDER BY chat_id ASC
+        `;
+        assert.deepStrictEqual(
+          chatBindings.map((row) => ({
+            chatId: row.chat_id,
+            status: row.status,
+            isCurrent: Number(row.is_current),
+          })),
+          [
+            { chatId: "chat-stale-old", status: "ready", isCurrent: 0 },
+            { chatId: "chat-stale-ready", status: "closed", isCurrent: 0 },
+          ],
+        );
       }),
     ),
 );
@@ -1370,6 +1370,7 @@ it.effect(
               Effect.as({
                 chatId: "chat-home-1",
                 threadId: "thread-1",
+                generation: 1,
                 runId: "run-1",
                 replyText: "Hello",
                 events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
@@ -1398,6 +1399,7 @@ it.effect(
           botEpoch: 2,
           chatId: "chat-home-1",
           threadId: "thread-1",
+          generation: 1,
           runId: "run-1",
           replyText: "Hello",
           events: [{ originEventId: "event-1", role: "assistant", text: "Hello" }],
@@ -1421,6 +1423,7 @@ it.effect(
               Effect.succeed({
                 chatId: input.chatId ?? "chat-home-1",
                 threadId: "thread-gated",
+                generation: 1,
                 runId: "run-gated",
                 replyText: "gated reply",
                 events: [{ originEventId: "event-gated", role: "assistant" }],
@@ -1471,10 +1474,14 @@ it.effect(
     ),
 );
 
-it.effect("mirror-events validates ids and bounds, then ingests through the mirror", () =>
+it.effect("mirror-events fences mirror writes to the proven active coordinator", () =>
   withTestEnv(() =>
     Effect.gen(function* () {
       const now = "2026-01-01T00:00:00.000Z";
+      const sql = yield* SqlClient.SqlClient;
+      const database = yield* BotPersistence.BotDatabase;
+      const repository = yield* BotRepository.BotRepository;
+      yield* repository.createBot({ botId: "bot-mirror", name: "Mirror" });
       const probe = () =>
         Effect.succeed({
           modelAvailable: true,
@@ -1482,7 +1489,15 @@ it.effect("mirror-events validates ids and bounds, then ingests through the mirr
           availableTools: [],
           authValid: true,
         });
-      const request = (overrides: Record<string, unknown> = {}) => ({
+      const matchingPeer: Home.BotSwitchAuthenticatedPeer = {
+        sessionId: "peer-session",
+        label: "T3 Code · EX",
+        peerEnvironmentId: "machine-EX",
+      };
+      const request = (
+        overrides: Record<string, unknown> = {},
+        peer: Home.BotSwitchAuthenticatedPeer | null = matchingPeer,
+      ) => ({
         method: "POST",
         path: Home.BOT_SWITCH_MIRROR_EVENTS_PATH,
         headers: {},
@@ -1501,6 +1516,7 @@ it.effect("mirror-events validates ids and bounds, then ingests through the mirr
           ],
           ...overrides,
         }),
+        ...(peer === null ? {} : { authenticatedPeer: peer }),
       });
 
       const unconfigured = Home.createBotSwitchPeerHttpHandler({
@@ -1537,6 +1553,17 @@ it.effect("mirror-events validates ids and bounds, then ingests through the mirr
         (unsafeSource.body as { readonly error: string }).error,
         "invalid_source_machine_id",
       );
+      const missingPeer = yield* configured(request({}, null));
+      assert.equal(missingPeer.status, 409);
+      assert.equal(
+        (missingPeer.body as { readonly error: string }).error,
+        "coordinator_not_active",
+      );
+      const wrongPeer = yield* configured(
+        request({}, { ...matchingPeer, peerEnvironmentId: "machine-OTHER" }),
+      );
+      assert.equal(wrongPeer.status, 409);
+      assert.equal((wrongPeer.body as { readonly error: string }).error, "coordinator_not_active");
       const crowded = yield* configured(
         request({
           events: Array.from({ length: Home.BOT_SWITCH_MAX_MIRROR_EVENTS + 1 }, (_, index) => ({
@@ -1614,24 +1641,30 @@ it.effect("mirror-events validates ids and bounds, then ingests through the mirr
         machineId: "machine-A",
         snapshotTarget: { stateDir: "/tmp/unused" },
         probeLocalCapabilities: probe,
-        ingestMirrorEvents: BotSwitchPeerHttp.makeIngestMirrorEvents({ mirror }),
+        ingestMirrorEvents: BotSwitchPeerHttp.makeIngestMirrorEvents({ mirror, database }),
       });
-      const ingested = yield* real(
-        request({
-          events: [
-            {
-              originEventId: "event-1",
-              originSeq: 1,
-              role: "user",
-              text: "hi",
-              occurredAt: now,
-              generation: 5,
-              environmentId: "machine-EX",
-              threadId: "thread-EX",
-            },
-          ],
-        }),
-      );
+      yield* sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+        ) VALUES ('bot-mirror', 'machine-EX', 5, 'active', NULL, ${now})
+      `;
+      const activeRequest = request({
+        epoch: 5,
+        homeFiles: [{ path: "MEMORY.md", content: "# Active memory\n" }],
+        events: [
+          {
+            originEventId: "event-1",
+            originSeq: 1,
+            role: "user",
+            text: "hi",
+            occurredAt: now,
+            generation: 5,
+            environmentId: "machine-EX",
+            threadId: "thread-EX",
+          },
+        ],
+      });
+      const ingested = yield* real(activeRequest);
       assert.equal(ingested.status, 200);
       assert.deepStrictEqual(ingested.body, { ok: true, accepted: 2, deduplicated: 1, cursor: 7 });
       assert.deepStrictEqual(scopes, [
@@ -1643,9 +1676,103 @@ it.effect("mirror-events validates ids and bounds, then ingests through the mirr
           events: 1,
         },
       ]);
+      const homes = yield* sql<{ readonly content: string }>`
+        SELECT content FROM bot_home_files WHERE bot_id = 'bot-mirror' AND path = 'MEMORY.md'
+      `;
+      assert.equal(homes[0]?.content, "# Active memory\n");
+
+      const staleEpoch = yield* real({
+        ...activeRequest,
+        body: JSON.stringify({ ...JSON.parse(activeRequest.body), epoch: 4, homeFiles: [] }),
+      });
+      assert.equal(staleEpoch.status, 409);
+      assert.equal((staleEpoch.body as { readonly error: string }).error, "epoch_stale");
+      assert.lengthOf(scopes, 1);
+
+      yield* sql`
+        UPDATE bot_coordinator_state
+        SET status = 'paused_switching'
+        WHERE bot_id = 'bot-mirror'
+      `;
+      const paused = yield* real({
+        ...activeRequest,
+        body: JSON.stringify({
+          ...JSON.parse(activeRequest.body),
+          homeFiles: [{ path: "SOUL.md", content: "# Must not write\n" }],
+        }),
+      });
+      assert.equal(paused.status, 409);
+      assert.equal((paused.body as { readonly error: string }).error, "coordinator_not_active");
+      assert.lengthOf(scopes, 1);
+      const unwritten = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM bot_home_files
+        WHERE bot_id = 'bot-mirror' AND path = 'SOUL.md'
+      `;
+      assert.equal(Number(unwritten[0]?.count), 0);
+
+      yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = 'bot-mirror'`;
+      const noRow = yield* real(activeRequest);
+      assert.equal(noRow.status, 409);
+      assert.equal((noRow.body as { readonly error: string }).error, "coordinator_not_active");
+      assert.lengthOf(scopes, 1);
+
+      yield* sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+        ) VALUES ('bot-mirror', 'machine-EX', 5, 'active', NULL, ${now})
+      `;
       const scopeMissing = yield* real(request());
       assert.equal(scopeMissing.status, 400);
       assert.equal((scopeMissing.body as { readonly error: string }).error, "peer_error");
+
+      yield* sql`DROP TABLE bot_coordinator_state`;
+      const unreadable = yield* real(activeRequest);
+      assert.equal(unreadable.status, 503);
+      assert.equal(
+        (unreadable.body as { readonly error: string }).error,
+        "coordinator_unavailable",
+      );
+      assert.lengthOf(scopes, 1);
+    }),
+  ),
+);
+
+it.effect("forwarded local turns refuse paused and archived bots", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      const bot = yield* repository.createBot({ botId: "bot-turn-status", name: "Status" });
+      const conversation = {
+        ensureChatReady: () => Effect.die("a non-active bot must not ensure a chat"),
+      } as unknown as Parameters<typeof BotSwitchPeerHttp.makeExecuteLocalTurn>[0]["conversation"];
+      const threadManagement = {} as unknown as Parameters<
+        typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+      >[0]["threadManagement"];
+      const execute = BotSwitchPeerHttp.makeExecuteLocalTurn({
+        localMachineId: "machine-A",
+        repository,
+        conversation,
+        threadManagement,
+      });
+      const request = (commandId: string) => ({
+        targetMachineId: "machine-A",
+        botId: bot.botId,
+        expectedEpoch: 1,
+        commandId,
+        text: "hello",
+      });
+      yield* repository.updateBot({ botId: bot.botId, status: "paused" });
+      const paused = yield* Effect.flip(execute(request("cmd-paused")));
+      assert.equal(paused._tag, "BotSwitchPeerError");
+      if (paused._tag === "BotSwitchPeerError") {
+        assert.equal(paused.code, "bot_not_active");
+      }
+      yield* repository.updateBot({ botId: bot.botId, status: "archived" });
+      const archived = yield* Effect.flip(execute(request("cmd-archived")));
+      assert.equal(archived._tag, "BotSwitchPeerError");
+      if (archived._tag === "BotSwitchPeerError") {
+        assert.equal(archived.code, "bot_not_active");
+      }
     }),
   ),
 );

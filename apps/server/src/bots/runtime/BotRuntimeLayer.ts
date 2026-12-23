@@ -530,7 +530,20 @@ export const makeBotConnectorInboundDispatcher = (
             `,
         ),
       )
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ConnectorCoordinatorRow>));
+      .pipe(
+        Effect.map((rows) => rows as ReadonlyArray<ConnectorCoordinatorRow> | null),
+        Effect.catch((cause) =>
+          Effect.logWarning("Connector dispatch could not read coordinator state", {
+            botId: bot.botId,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      );
+    if (coordinatorRows === null) {
+      return refuse(
+        `coordinator_unavailable: coordinator state for bot ${bot.botId} could not be read`,
+      );
+    }
     const coordinator = coordinatorRows[0];
     if (coordinator === undefined) {
       return refuse(`Bot ${bot.botId} has no coordinator on this machine.`);
@@ -715,7 +728,7 @@ export const makeBotConnectorInboundDispatcher = (
       return refuse("The connector run outcome could not be registered.");
     }
     const sent = yield* sendBotThreadTurn(
-      { threadManagement, threadControl, conversation: botConversation },
+      { threadManagement, threadControl, conversation: botConversation, database },
       {
         environmentId: currentEnvironmentId,
         botId: bot.botId,
@@ -2191,6 +2204,8 @@ export interface BotThreadTurnServices {
    * control entirely and dispatches straight through the thread manager.
    */
   readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
+  /** The local bot database; omitted callers fall back to the context service when present. */
+  readonly database?: BotPersistence.BotDatabase["Service"] | undefined;
 }
 
 export interface SendBotThreadTurnInput {
@@ -2220,8 +2235,38 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
   BotAutomationService.BotAutomationDispatchError
 > {
   const threadId = ThreadId.make(input.threadId);
-  const dispatchError = (reason: string) =>
-    new BotAutomationService.BotAutomationDispatchError({ reason });
+  const dispatchError = (reason: string, code?: string) =>
+    new BotAutomationService.BotAutomationDispatchError({
+      reason,
+      ...(code === undefined ? {} : { code }),
+    });
+  const database =
+    services.database ??
+    Option.getOrUndefined(yield* Effect.serviceOption(BotPersistence.BotDatabase));
+  // A bot that moved away must never run a local turn here, even through a path that could
+  // bind a stale thread: with no coordinator row a pre-coordination bot still runs locally.
+  if (database !== undefined) {
+    const coordinator = yield* readBotCoordinatorTurnState(database, input.botId).pipe(
+      Effect.mapError((cause) =>
+        dispatchError(
+          `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+          "coordinator_unavailable",
+        ),
+      ),
+    );
+    if (coordinator !== null) {
+      if (
+        coordinator.status !== "active" ||
+        BOT_COORDINATOR_SENTINEL_MACHINES.has(coordinator.active_machine_id) ||
+        coordinator.active_machine_id !== String(input.environmentId)
+      ) {
+        return yield* dispatchError(
+          `Bot ${input.botId} coordinator is ${coordinator.status} on ${coordinator.active_machine_id} at epoch ${coordinator.active_epoch}, not ${input.environmentId} (coordinator_not_active)`,
+          "coordinator_not_active",
+        );
+      }
+    }
+  }
   // The conversation role is read from `chat_bindings` before any control state: a chat thread
   // has no control row and must not gain one from a bot turn.
   const conversationRole =
@@ -2381,6 +2426,8 @@ export interface BotCoordinatorTurnResult {
   readonly replyText: string;
   readonly commandId: string;
   readonly userMessageId: string;
+  /** Forwarded events a mirror ingest had to drop; the turn itself already completed. */
+  readonly mirrorDropped?: number;
 }
 
 interface BotCoordinatorTurnServices {
@@ -2412,7 +2459,10 @@ const botCoordinatorTurnFailure = (machineId: string, reason: string, code?: str
 const readBotCoordinatorTurnState = (
   database: BotPersistence.BotDatabase["Service"],
   botId: string,
-): Effect.Effect<BotCoordinatorTurnRow | null> =>
+): Effect.Effect<
+  BotCoordinatorTurnRow | null,
+  BotPersistence.BotDatabaseError | BotPersistence.BotDatabaseDisabledError | SqlError.SqlError
+> =>
   database
     .transaction(
       Effect.flatMap(
@@ -2426,10 +2476,7 @@ const readBotCoordinatorTurnState = (
           `,
       ),
     )
-    .pipe(
-      Effect.map((rows) => rows[0] ?? null),
-      Effect.orElseSucceed(() => null),
-    );
+    .pipe(Effect.map((rows) => rows[0] ?? null));
 
 const resolveBotTurnChat = (
   repository: BotRepository.BotRepository["Service"],
@@ -2517,40 +2564,62 @@ const ingestForwardedChatEvents = Effect.fn("BotRuntimeLayer.ingestForwardedChat
   if (services.mirror === undefined) {
     yield* Effect.logWarning(
       "A forwarded bot turn completed without a chat history mirror on this machine",
-      { botId: result.botId, chatId: result.chatId },
+      { botId: result.botId, chatId: result.chatId, dropped: result.events.length },
     );
-    return;
+    return { dropped: result.events.length };
   }
   const events: Array<BotChatHistoryMirror.RemoteChatEvent> = [];
+  let dropped = 0;
   for (const [index, record] of result.events.entries()) {
     const event = toMirroredChatEvent(record);
     if (event === null) {
-      return yield* botCoordinatorTurnFailure(
-        result.machineId,
-        `forwarded event ${index} is missing a safe originEventId, originSeq, role, text or occurredAt`,
-        "invalid_mirror_event",
-      );
+      dropped += 1;
+      yield* Effect.logWarning("Dropped a malformed forwarded chat event from mirror ingest", {
+        botId: result.botId,
+        chatId: result.chatId,
+        index,
+      });
+      continue;
     }
     events.push(event);
   }
-  if (events.length === 0) return;
-  yield* services.mirror
+  if (events.length === 0) {
+    if (dropped > 0) {
+      yield* Effect.logWarning("Forwarded turn mirror ingest had no usable events", {
+        botId: result.botId,
+        chatId: result.chatId,
+        dropped,
+      });
+    }
+    return { dropped };
+  }
+  const generation =
+    typeof result.generation === "number" &&
+    Number.isInteger(result.generation) &&
+    result.generation >= 1
+      ? result.generation
+      : 1;
+  const mirrored = yield* services.mirror
     .ingestRemoteEvents({
       chatId: result.chatId,
-      generation: 1,
+      generation,
       environmentId: result.machineId,
       threadId: result.threadId,
       events,
     })
     .pipe(
-      Effect.mapError((cause) =>
-        botCoordinatorTurnFailure(
-          result.machineId,
-          `forwarded chat history could not be mirrored: ${errorMessageOf(cause)}`,
-          "mirror_ingest_failed",
-        ),
-      ),
+      Effect.as(true),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+        return Effect.logWarning("Forwarded chat history could not be mirrored; keeping the turn", {
+          botId: result.botId,
+          chatId: result.chatId,
+          dropped: dropped + events.length,
+          cause,
+        }).pipe(Effect.as(false));
+      }),
     );
+  return { dropped: mirrored ? dropped : dropped + events.length };
 });
 
 const persistForwardedHomeFiles = Effect.fn("BotRuntimeLayer.persistForwardedHomeFiles")(function* (
@@ -2717,6 +2786,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       replyText,
       commandId: input.commandId,
       userMessageId,
+      mirrorDropped: 0,
     };
   },
 );
@@ -2756,7 +2826,15 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         "invalid_text",
       );
     }
-    const coordinator = yield* readBotCoordinatorTurnState(services.database, input.botId);
+    const coordinator = yield* readBotCoordinatorTurnState(services.database, input.botId).pipe(
+      Effect.mapError((cause) =>
+        botCoordinatorTurnFailure(
+          machineId,
+          `coordinator state could not be read: ${errorMessageOf(cause)}`,
+          "coordinator_unavailable",
+        ),
+      ),
+    );
     // A bot without a coordinator row predates cross-machine coordination: it still runs here.
     if (coordinator === null) {
       return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
@@ -2794,7 +2872,11 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         ),
       );
     const result = yield* BotCoordinatorSwitch.executeRemoteBotTurn(
-      { url: peer.url, token: peer.token },
+      {
+        url: peer.url,
+        token: peer.token,
+        fetchImpl: peer.fetchImpl,
+      },
       {
         targetMachineId: activeMachineId,
         botId: input.botId,
@@ -2805,7 +2887,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       },
     );
-    yield* ingestForwardedChatEvents(services, result);
+    const mirrored = yield* ingestForwardedChatEvents(services, result);
     yield* persistForwardedHomeFiles(services, input.botId, commandId, result.memoryFiles ?? []);
     return {
       botId: result.botId,
@@ -2816,6 +2898,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
       replyText: result.replyText,
       commandId,
       userMessageId: `bot-switch-user-message:${commandId}`,
+      mirrorDropped: mirrored.dropped,
     };
   },
 );
@@ -3360,6 +3443,7 @@ const chatCloseSummaryText = (payload: Record<string, unknown>): string | null =
 
 interface BotGroupTurnExecutorServices {
   readonly environmentId: EnvironmentId;
+  readonly database: BotPersistence.BotDatabase["Service"];
   readonly repository: BotRepository.BotRepository["Service"];
   readonly conversation: BotConversationService.BotConversationService["Service"];
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
@@ -3467,6 +3551,7 @@ const makeBotGroupTurnExecutor = (
         threadManagement: services.threadManagement,
         threadControl: services.threadControl,
         conversation: services.conversation,
+        database: services.database,
       },
       {
         environmentId: services.environmentId,
@@ -4188,6 +4273,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       ? undefined
       : makeBotGroupTurnExecutor({
           environmentId: currentEnvironmentId,
+          database,
           repository,
           conversation: groupConversation,
           threadManagement,
@@ -4323,8 +4409,11 @@ export const layerServerIntegrations: Layer.Layer<
     const dispatch: NonNullable<BotAutomationService.BotAutomationServiceOptions["dispatch"]> =
       Effect.fn("BotRuntimeLayer.dispatchAutomation")(
         function* (input) {
-          const dispatchError = (reason: string) =>
-            new BotAutomationService.BotAutomationDispatchError({ reason });
+          const dispatchError = (reason: string, code?: string) =>
+            new BotAutomationService.BotAutomationDispatchError({
+              reason,
+              ...(code === undefined ? {} : { code }),
+            });
           const bot = yield* repository
             .getBot(input.automation.botId)
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
@@ -4361,7 +4450,14 @@ export const layerServerIntegrations: Layer.Layer<
             .join("\n\n");
           const commandId = `bot-automation:${input.run.runId}`;
           const userMessageId = `bot-automation-message:${input.run.runId}`;
-          const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId);
+          const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+            Effect.mapError((cause) =>
+              dispatchError(
+                `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+                "coordinator_unavailable",
+              ),
+            ),
+          );
           if (coordinator !== null && coordinator.status !== "active") {
             return yield* dispatchError(
               `Bot ${bot.botId} coordinator is ${coordinator.status}; the automation cannot wake it.`,
@@ -4416,7 +4512,7 @@ export const layerServerIntegrations: Layer.Layer<
             .registerPending({ ...outcomeInput, runId: null })
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           const sent = yield* sendBotThreadTurn(
-            { threadManagement, threadControl, conversation: botConversation },
+            { threadManagement, threadControl, conversation: botConversation, database },
             {
               environmentId: currentEnvironmentId,
               botId: bot.botId,
@@ -4557,15 +4653,25 @@ export const layerServerIntegrations: Layer.Layer<
       BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
     > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
       function* (input) {
-        const dispatchError = (reason: string) =>
-          new BotAutomationService.BotAutomationDispatchError({ reason });
+        const dispatchError = (reason: string, code?: string) =>
+          new BotAutomationService.BotAutomationDispatchError({
+            reason,
+            ...(code === undefined ? {} : { code }),
+          });
         const bot = yield* repository
           .getBot(input.botId)
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         if (bot.status !== "active") {
           return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
         }
-        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId);
+        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+          Effect.mapError((cause) =>
+            dispatchError(
+              `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+              "coordinator_unavailable",
+            ),
+          ),
+        );
         if (coordinator !== null && coordinator.status !== "active") {
           return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
         }
@@ -4665,7 +4771,7 @@ export const layerServerIntegrations: Layer.Layer<
           return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
         }
         const sent = yield* sendBotThreadTurn(
-          { threadManagement, threadControl, conversation: botConversation },
+          { threadManagement, threadControl, conversation: botConversation, database },
           {
             environmentId: currentEnvironmentId,
             botId: bot.botId,
@@ -4717,15 +4823,25 @@ export const layerServerIntegrations: Layer.Layer<
       BotAutomationService.BotAutomationServiceOptions["runTidyUpModelTurn"]
     > = Effect.fn("BotRuntimeLayer.runTidyUpModelTurn")(
       function* (input) {
-        const dispatchError = (reason: string) =>
-          new BotAutomationService.BotAutomationDispatchError({ reason });
+        const dispatchError = (reason: string, code?: string) =>
+          new BotAutomationService.BotAutomationDispatchError({
+            reason,
+            ...(code === undefined ? {} : { code }),
+          });
         const bot = yield* repository
           .getBot(input.botId)
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         if (bot.status !== "active") {
           return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; tidy-up does not run.`);
         }
-        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId);
+        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+          Effect.mapError((cause) =>
+            dispatchError(
+              `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+              "coordinator_unavailable",
+            ),
+          ),
+        );
         if (coordinator !== null && coordinator.status !== "active") {
           return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
         }
@@ -4769,7 +4885,7 @@ export const layerServerIntegrations: Layer.Layer<
           mode: "reply_only",
         }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         const sent = yield* sendBotThreadTurn(
-          { threadManagement, threadControl, conversation: botConversation },
+          { threadManagement, threadControl, conversation: botConversation, database },
           {
             environmentId: currentEnvironmentId,
             botId: bot.botId,
@@ -4934,6 +5050,7 @@ export const makePeerLinksBotSwitchTransport = (input: {
         BotCoordinatorSwitch.createHttpBotSwitchPeerTransport({
           resolveBaseUrl: () => resolved.url,
           authToken: resolved.token,
+          fetchImpl: resolved.fetchImpl,
         }),
       ),
     );
@@ -4987,6 +5104,17 @@ export const makePeerLinksBotSwitchTransport = (input: {
                       AND status = 'active'
                       AND bot_epoch < ${request.supersededByEpoch}
                   `;
+                  if (yield* tableExistsWithSql(sql, "chat_bindings")) {
+                    yield* sql`
+                      UPDATE chat_bindings
+                      SET status = 'closed',
+                        is_current = 0,
+                        updated_at = ${nowIso}
+                      WHERE bot_id = ${request.botId}
+                        AND status = 'ready'
+                        AND is_current = 1
+                    `;
+                  }
                 }),
               )
               .pipe(

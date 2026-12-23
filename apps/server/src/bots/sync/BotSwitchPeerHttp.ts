@@ -23,6 +23,7 @@ import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegist
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { BOT_SWITCH_PEER_MAX_BODY_BYTES } from "./BotCoordinatorSwitch.ts";
 import {
   BOT_SWITCH_EXECUTE_TURN_PATH,
   BOT_SWITCH_MIRROR_EVENTS_PATH,
@@ -34,6 +35,7 @@ import {
   decodeSnapshotBlobPayload,
   sha256Hex,
   validateBotHomePath,
+  type BotSwitchAuthenticatedPeer,
   type BotSwitchPeerActivateLocalCoordinatorInput,
   type BotSwitchPeerActivateLocalCoordinatorResult,
   type BotSwitchPeerExecuteLocalTurnInput,
@@ -50,7 +52,7 @@ import {
  * The largest body a peer may send: a 50 MiB bundle of UTF-8 or base64 blobs plus its manifest,
  * with room for JSON escaping. Anything larger is refused before it is parsed.
  */
-export const BOT_SWITCH_PEER_MAX_BODY_BYTES = 72 * 1024 * 1024;
+export { BOT_SWITCH_PEER_MAX_BODY_BYTES };
 
 const NO_STORE = { "cache-control": "no-store" };
 
@@ -72,7 +74,13 @@ const admitPeer = Effect.gen(function* () {
   if (settings.managedPolicy?.limits?.linkedEnvironments === false) {
     return refusal(403, "linked_environments_off");
   }
-  return undefined;
+  return {
+    sessionId: String(client.value.sessionId),
+    label: client.value.label,
+    ...(client.value.peerEnvironmentId === undefined
+      ? {}
+      : { peerEnvironmentId: String(client.value.peerEnvironmentId) }),
+  } satisfies BotSwitchAuthenticatedPeer;
 });
 
 /**
@@ -142,7 +150,7 @@ const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
     routePath,
     Effect.gen(function* () {
       const admitted = yield* admitPeer;
-      if (admitted !== undefined) return admitted;
+      if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
       const request = yield* HttpServerRequest.HttpServerRequest;
       const body = yield* readBoundedBody(request);
       if (Option.isNone(body)) return refusal(413, "body_too_large_or_unreadable");
@@ -151,6 +159,7 @@ const route = (routePath: `/${string}`, handler: BotSwitchPeerHttpHandler) =>
         path: request.url,
         headers: request.headers,
         body: body.value,
+        authenticatedPeer: admitted,
       });
       return HttpServerResponse.jsonUnsafe(answer.body, {
         status: answer.status,
@@ -215,6 +224,17 @@ export const makeRevokeLocalCoordinator =
               AND role_kind = 'conversation'
               AND bot_epoch < ${input.supersededByEpoch}
           `;
+          if (yield* tableExists(sql, "chat_bindings")) {
+            yield* sql`
+              UPDATE chat_bindings
+              SET status = 'closed',
+                is_current = 0,
+                updated_at = ${revokedAtIso}
+              WHERE bot_id = ${input.botId}
+                AND status = 'ready'
+                AND is_current = 1
+            `;
+          }
           const revokedStates = yield* sql<{ readonly bot_id: string }>`
             UPDATE bot_coordinator_state
             SET active_machine_id = 'revoked-superseded',
@@ -843,6 +863,15 @@ export const makeExecuteLocalTurn =
         });
       const errorText = (cause: unknown): string =>
         cause instanceof Error && cause.message.length > 0 ? cause.message : String(cause);
+      const bot = yield* options.repository
+        .getBot(input.botId)
+        .pipe(Effect.mapError((cause) => failure(errorText(cause), "bot_lookup_failed")));
+      if (bot.status === "paused" || bot.status === "archived") {
+        return yield* failure(
+          `Bot ${input.botId} is ${bot.status}; it takes no forwarded turns`,
+          "bot_not_active",
+        );
+      }
       const chats = yield* options.repository
         .listChats(input.botId)
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_lookup_failed")));
@@ -949,9 +978,11 @@ export const makeExecuteLocalTurn =
           .pipe(Effect.orElseSucceed(() => null));
         memoryFiles.push({ path, content: file?.content ?? "", revision: file?.revision ?? 0 });
       }
+      const generation = ready.generation ?? 1;
       return {
         chatId: ready.chat.chatId,
         threadId: String(threadId),
+        generation,
         runId,
         replyText,
         events,
@@ -1065,7 +1096,7 @@ const toMirrorEvent = (
 export const makeIngestMirrorEvents =
   (options: {
     readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape;
-    readonly database?: BotSwitchDatabase;
+    readonly database: BotSwitchDatabase;
   }) =>
   (
     input: BotSwitchPeerMirrorEventsInput,
@@ -1097,6 +1128,66 @@ export const makeIngestMirrorEvents =
           code: "invalid_mirror_scope",
         });
       }
+      const coordinator = yield* options.database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly active_machine_id: string;
+                readonly active_epoch: number;
+                readonly status: string;
+              }>`
+              SELECT active_machine_id, active_epoch, status
+              FROM bot_coordinator_state
+              WHERE bot_id = ${input.botId}
+              LIMIT 1
+            `,
+          ),
+        )
+        .pipe(
+          Effect.map((rows) => rows[0] ?? null),
+          Effect.mapError((cause) =>
+            peerFailure(
+              input.sourceMachineId,
+              "ingestMirrorEvents",
+              cause,
+              "coordinator_unavailable",
+            ),
+          ),
+        );
+      if (coordinator === null) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.sourceMachineId,
+          operation: "ingestMirrorEvents",
+          reason: `bot ${input.botId} has no coordinator state on this machine`,
+          code: "coordinator_not_active",
+        });
+      }
+      if (coordinator.status !== "active") {
+        return yield* new BotSwitchPeerError({
+          machineId: input.sourceMachineId,
+          operation: "ingestMirrorEvents",
+          reason: `bot ${input.botId} coordinator is ${coordinator.status}, not active`,
+          code: "coordinator_not_active",
+        });
+      }
+      if (coordinator.active_machine_id !== input.sourceMachineId) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.sourceMachineId,
+          operation: "ingestMirrorEvents",
+          reason: `bot ${input.botId} is coordinated by ${coordinator.active_machine_id}, not ${input.sourceMachineId}`,
+          code: "coordinator_not_active",
+        });
+      }
+      if (input.epoch !== undefined && Number(coordinator.active_epoch) !== input.epoch) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.sourceMachineId,
+          operation: "ingestMirrorEvents",
+          reason: `bot ${input.botId} is at epoch ${Number(coordinator.active_epoch)}, not ${input.epoch}`,
+          code: "epoch_stale",
+        });
+      }
       const ingested = yield* options.mirror
         .ingestRemoteEvents({
           chatId: input.chatId,
@@ -1111,7 +1202,7 @@ export const makeIngestMirrorEvents =
           ),
         );
       const homeFiles = input.homeFiles ?? [];
-      if (homeFiles.length > 0 && options.database !== undefined) {
+      if (homeFiles.length > 0) {
         yield* options.database
           .transaction(
             Effect.gen(function* () {
@@ -1194,12 +1285,13 @@ export const layer = Layer.unwrap(
                 }
               : {}),
           });
-    const ingestMirrorEvents = Option.isNone(mirror)
-      ? undefined
-      : makeIngestMirrorEvents({
-          mirror: mirror.value,
-          ...(usableDatabase === undefined ? {} : { database: usableDatabase }),
-        });
+    const ingestMirrorEvents =
+      Option.isNone(mirror) || usableDatabase === undefined
+        ? undefined
+        : makeIngestMirrorEvents({
+            mirror: mirror.value,
+            database: usableDatabase,
+          });
     const handler = createBotSwitchPeerHttpHandler({
       machineId: localMachineId,
       snapshotTarget: { stateDir: BotRuntimeLayer.resolveBotsStateDir(config) },

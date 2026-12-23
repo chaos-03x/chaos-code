@@ -27,7 +27,6 @@ import * as Coordinator from "./BotCoordinatorSwitch.ts";
 import * as Home from "./BotHomeSnapshot.ts";
 
 const BOT_ID = "bot-cross-machine-switch";
-const PEER_AUTH_TOKEN = "bot-switch-peer-token";
 
 class PeerServerError extends Schema.TaggedError<PeerServerError>()("PeerServerError", {
   reason: Schema.String,
@@ -130,7 +129,6 @@ const withSwitchEnv = <A, E>(
     const peers = new Map<string, string>();
     const transport = Coordinator.createHttpBotSwitchPeerTransport({
       resolveBaseUrl: (machineId) => peers.get(machineId),
-      authToken: PEER_AUTH_TOKEN,
       timeoutMs: 5000,
     });
     return yield* use(env, { peers, transport }).pipe(
@@ -171,7 +169,6 @@ const startPeerServer = (input: {
         machineId: input.machineId,
         snapshotTarget: { stateDir: input.stateDir },
         probeLocalCapabilities: () => Effect.succeed(input.mode.probe),
-        authToken: PEER_AUTH_TOKEN,
         ...(input.revokeLocalCoordinator === false
           ? {}
           : {
@@ -313,7 +310,6 @@ const machineId = process.env.PEER_MACHINE_ID;
 const handler = homeModule.createBotSwitchPeerHttpHandler({
   machineId,
   snapshotTarget: { stateDir },
-  authToken: process.env.PEER_AUTH_TOKEN,
   probeLocalCapabilities: () =>
     Effect.succeed({
       modelAvailable: true,
@@ -385,7 +381,6 @@ const spawnPeerProcess = (input: {
           ...process.env,
           PEER_MACHINE_ID: input.machineId,
           PEER_STATE_DIR: input.stateDir,
-          PEER_AUTH_TOKEN,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },

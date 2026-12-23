@@ -26,6 +26,9 @@ export type SwitchLogStatus = (typeof SWITCH_LOG_STATUSES)[number];
 
 export const DEFAULT_PREFLIGHT_TTL_MS = 5 * 60 * 1000;
 
+/** The largest peer response body read: the same cap the inbound peer routes accept. */
+export const BOT_SWITCH_PEER_MAX_BODY_BYTES = 72 * 1024 * 1024;
+
 export const APPROVAL_STATUSES = ["pending", "approved", "rejected"] as const;
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 
@@ -330,6 +333,7 @@ export interface BotSwitchExecuteTurnResult {
   readonly botEpoch: number;
   readonly chatId: string;
   readonly threadId: string;
+  readonly generation?: number;
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
@@ -349,6 +353,7 @@ export interface BotSwitchMirrorEventsInput {
   readonly botId: string;
   readonly chatId: string;
   readonly sourceMachineId: string;
+  readonly epoch?: number;
   readonly events: ReadonlyArray<Record<string, unknown>>;
   readonly homeFiles?: ReadonlyArray<BotSwitchMirrorEventFile>;
 }
@@ -453,6 +458,7 @@ const ExecuteTurnPayloadSchema = Schema.Struct({
   botEpoch: Schema.Int,
   chatId: Schema.String,
   threadId: Schema.String,
+  generation: Schema.optionalKey(Schema.Int),
   runId: Schema.String,
   replyText: Schema.String,
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
@@ -487,6 +493,69 @@ const BotSwitchRevokePath = "/bot-switch/revoke";
 const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
 const BotSwitchMirrorEventsPath = "/bot-switch/mirror-events";
 
+const PEER_RESPONSE_TOO_LARGE = Symbol("peer_response_too_large");
+interface PeerResponseTooLarge {
+  readonly [PEER_RESPONSE_TOO_LARGE]: number;
+}
+const peerResponseTooLarge = (limit: number): PeerResponseTooLarge => ({
+  [PEER_RESPONSE_TOO_LARGE]: limit,
+});
+const isPeerResponseTooLarge = (cause: unknown): cause is PeerResponseTooLarge =>
+  typeof cause === "object" && cause !== null && PEER_RESPONSE_TOO_LARGE in cause;
+
+/** Reads a peer response under the inbound body cap. */
+const readBoundedPeerResponse = (input: {
+  readonly response: Response;
+  readonly machineId: string;
+  readonly operation: string;
+}): Effect.Effect<string, BotSwitchPeerError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const { response } = input;
+      const declared = response.headers.get("content-length");
+      if (declared !== null) {
+        const declaredBytes = Number(declared);
+        if (Number.isFinite(declaredBytes) && declaredBytes > BOT_SWITCH_PEER_MAX_BODY_BYTES) {
+          await response.body?.cancel().catch(() => undefined);
+          throw peerResponseTooLarge(BOT_SWITCH_PEER_MAX_BODY_BYTES);
+        }
+      }
+      if (response.body === null) return "";
+      const reader = response.body.getReader();
+      const chunks: Array<Uint8Array> = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > BOT_SWITCH_PEER_MAX_BODY_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw peerResponseTooLarge(BOT_SWITCH_PEER_MAX_BODY_BYTES);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder().decode(bytes);
+    },
+    catch: (cause) =>
+      new BotSwitchPeerError({
+        machineId: input.machineId,
+        operation: input.operation,
+        reason: isPeerResponseTooLarge(cause)
+          ? `Response could not be read: Target answered with more than ${cause[PEER_RESPONSE_TOO_LARGE]} bytes.`
+          : `Response could not be read: ${truncatePeerText(peerErrorMessageOf(cause))}`,
+      }),
+  });
+
 /** One POST with a bearer token, a timeout and a typed body; every failure is a peer error. */
 const postPeerJson = Effect.fnUntraced(function* <A>(input: {
   readonly url: string;
@@ -507,6 +576,8 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
           ...(input.token === undefined ? {} : { authorization: `Bearer ${input.token}` }),
         },
         body: encodePeerJson(input.payload),
+        // Never let a peer redirect carry the body and bearer token to another host.
+        redirect: "manual",
         signal:
           input.timeoutMs === undefined
             ? signal
@@ -519,15 +590,18 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
         reason: `Request failed: ${truncatePeerText(peerErrorMessageOf(cause))}`,
       }),
   });
-  const text = yield* Effect.tryPromise({
-    try: () => response.text(),
-    catch: (cause) =>
-      new BotSwitchPeerError({
-        machineId: input.machineId,
-        operation: input.operation,
-        reason: `Response could not be read: ${truncatePeerText(peerErrorMessageOf(cause))}`,
-      }),
+  const text = yield* readBoundedPeerResponse({
+    response,
+    machineId: input.machineId,
+    operation: input.operation,
   });
+  if (response.status >= 300 && response.status < 400) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.machineId,
+      operation: input.operation,
+      reason: `Target answered with a redirect HTTP ${response.status}; peer requests never follow redirects.`,
+    });
+  }
   if (!response.ok) {
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
@@ -551,7 +625,11 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
  * the receiver refuses with `409` when it is no longer the active coordinator at that epoch.
  */
 export const executeRemoteBotTurn = (
-  target: { readonly url: string; readonly token?: string },
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+  },
   input: BotSwitchExecuteTurnInput,
 ): Effect.Effect<BotSwitchExecuteTurnResult, BotSwitchPeerError> =>
   postPeerJson({
@@ -569,13 +647,17 @@ export const executeRemoteBotTurn = (
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     },
     decode: decodeExecuteTurnResult,
-    fetchImpl: fetch,
+    fetchImpl: target.fetchImpl ?? fetch,
     timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
   });
 
 /** Mirrors the executor's chat events (and optional Home files) back onto the bot's Home. */
 export const pushRemoteMirrorEvents = (
-  target: { readonly url: string; readonly token?: string },
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+  },
   input: BotSwitchMirrorEventsInput,
 ): Effect.Effect<BotSwitchMirrorEventsResult, BotSwitchPeerError> =>
   postPeerJson({
@@ -587,11 +669,12 @@ export const pushRemoteMirrorEvents = (
       botId: input.botId,
       chatId: input.chatId,
       sourceMachineId: input.sourceMachineId,
+      ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
       events: input.events,
       ...(input.homeFiles === undefined ? {} : { homeFiles: input.homeFiles }),
     },
     decode: decodeMirrorEventsAck,
-    fetchImpl: fetch,
+    fetchImpl: target.fetchImpl ?? fetch,
   });
 
 /**

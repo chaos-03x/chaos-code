@@ -128,6 +128,7 @@ export class BotAutomationDispatchError extends Schema.TaggedError<BotAutomation
   "BotAutomationDispatchError",
   {
     reason: Schema.optional(Schema.String),
+    code: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {

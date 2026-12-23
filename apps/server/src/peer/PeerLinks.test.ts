@@ -143,6 +143,17 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
         urls: [b.url],
         access: "auto",
       });
+      // B seals A's declared environment id into the link session it issued.
+      const resolved = yield* a.links.resolve(box.environmentId);
+      const authenticated = yield* b.auth.authenticateMcpClient(
+        HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1/mcp", {
+            headers: { authorization: `Bearer ${resolved.token}` },
+          }),
+        ),
+      );
+      expect(authenticated.peerLink).toBe(true);
+      expect(authenticated.peerEnvironmentId).toBe(laptop.environmentId);
       // B lists the link under A's name, where it can be revoked.
       expect((yield* linkedSessions(b)).map((session) => session.client.label)).toEqual([
         "T3 Code · Laptop",

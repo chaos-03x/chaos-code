@@ -86,6 +86,8 @@ export interface ResolvedPeerLink {
   readonly token: string;
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
+  /** A fetch pinned to the peer-name resolver, so peer calls share its lookups. */
+  readonly fetchImpl: typeof fetch;
 }
 
 /** What a link's session is called in the peer's Connections, before this environment's label. */
@@ -353,12 +355,14 @@ const make = Effect.gen(function* () {
       const client = yield* clientFor(origin);
       // Only the peer's own refusals are rejections. A dropped connection or
       // an answer this version cannot read is classified below.
+      const peerEnvironmentId = String(yield* environment.getEnvironmentId);
       const registered = yield* client.mcpOAuth
         .register({
           payload: {
             client_name: clientName,
             redirect_uris: [LINK_REDIRECT_URI],
             software_id: MCP_PEER_LINK_SOFTWARE_ID,
+            peer_environment_id: peerEnvironmentId,
           },
         })
         .pipe(
@@ -840,6 +844,7 @@ const make = Effect.gen(function* () {
         url,
         token: new TextDecoder().decode(stored.value),
         capabilities: peer.capabilities,
+        fetchImpl: peerFetch.fetch,
       };
     },
   );

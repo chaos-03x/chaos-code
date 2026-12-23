@@ -254,7 +254,6 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly ingestMirrorEvents?: (
     input: BotSwitchPeerMirrorEventsInput,
   ) => Effect.Effect<BotSwitchPeerMirrorEventsResult, BotSwitchPeerError>;
-  readonly authToken?: string;
 }
 
 export interface BotSwitchPeerActivateLocalCoordinatorInput {
@@ -289,6 +288,7 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
 export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly chatId: string;
   readonly threadId: string;
+  readonly generation: number;
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
@@ -315,6 +315,7 @@ export interface BotSwitchPeerMirrorEventsInput {
   readonly botId: string;
   readonly chatId: string;
   readonly sourceMachineId: string;
+  readonly epoch?: number;
   readonly events: ReadonlyArray<Record<string, unknown>>;
   readonly homeFiles?: ReadonlyArray<BotSwitchPeerMirrorHomeFile>;
 }
@@ -325,12 +326,22 @@ export interface BotSwitchPeerMirrorEventsResult {
   readonly cursor: number | null;
 }
 
+/** The authenticated peer-link caller of a bot-switch route, as proved by EnvironmentAuth. */
+export interface BotSwitchAuthenticatedPeer {
+  readonly sessionId: string;
+  readonly label: string;
+  /** The caller's own environment id, sealed into its peer-link session at registration. */
+  readonly peerEnvironmentId?: string;
+}
+
 export interface BotSwitchPeerHttpRequest {
   readonly method: string;
   readonly path: string;
   readonly headers: Readonly<Record<string, string | undefined>>;
   /** The request body as received; the handler decodes its own JSON. */
   readonly body: string;
+  /** Present when the HTTP layer admitted a peer-link session for this request. */
+  readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
 }
 
 export interface BotSwitchPeerHttpResponse {
@@ -1745,6 +1756,7 @@ const MirrorEventsRequestPayloadSchema = Schema.Struct({
   botId: Schema.String,
   chatId: Schema.String,
   sourceMachineId: Schema.String,
+  epoch: Schema.optionalKey(Schema.Int),
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
   homeFiles: Schema.optionalKey(Schema.Array(MirrorHomeFilePayloadSchema)),
 });
@@ -1820,6 +1832,20 @@ const peerHttpFailure = (
           message: error.message,
         });
       }
+      if (error.code === "bot_not_active") {
+        return peerHttpResponse(409, {
+          error: "bot_not_active",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "coordinator_unavailable") {
+        return peerHttpResponse(503, {
+          error: "coordinator_unavailable",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
       if (error.code === "wrong_machine") {
         return peerHttpResponse(409, { error: "wrong_machine", reason: error.reason });
       }
@@ -1849,53 +1875,9 @@ const peerHttpFailure = (
 export const createBotSwitchPeerHttpHandler = (
   options: BotSwitchPeerHttpHandlerOptions,
 ): BotSwitchPeerHttpHandler => {
-  const expectedToken = options.authToken;
-  // An empty or blank configured token can never be satisfied, so it fails closed instead of
-  // admitting `Authorization: Bearer ` or an empty header.
-  const authEnforced = expectedToken !== undefined;
-  const tokenConfigured = expectedToken !== undefined && expectedToken.trim().length > 0;
-  const normalizedHeaders = (
-    headers: Readonly<Record<string, string | undefined>>,
-  ): Record<string, string> => {
-    const normalized: Record<string, string> = {};
-    for (const [name, value] of Object.entries(headers)) {
-      if (value === undefined) continue;
-      normalized[name.toLowerCase()] = value;
-    }
-    return normalized;
-  };
-  const tokenMatches = (provided: string): boolean => {
-    if (expectedToken === undefined || provided.length === 0) return false;
-    const expectedDigest = NodeCrypto.createHash("sha256").update(expectedToken).digest();
-    const providedDigest = NodeCrypto.createHash("sha256").update(provided).digest();
-    return (
-      expectedDigest.byteLength === providedDigest.byteLength &&
-      NodeCrypto.timingSafeEqual(expectedDigest, providedDigest)
-    );
-  };
-  const authorized = (headers: Readonly<Record<string, string | undefined>>): boolean => {
-    if (!authEnforced) return true;
-    if (!tokenConfigured) return false;
-    const normalized = normalizedHeaders(headers);
-    const authorization = normalized["authorization"];
-    if (authorization !== undefined) {
-      const bearerPrefix = "Bearer ";
-      if (
-        authorization.startsWith(bearerPrefix) &&
-        tokenMatches(authorization.slice(bearerPrefix.length))
-      ) {
-        return true;
-      }
-    }
-    const headerToken = normalized["x-bot-switch-token"];
-    return headerToken !== undefined && tokenMatches(headerToken);
-  };
   const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
     isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
   const handle = Effect.fnUntraced(function* (request: BotSwitchPeerHttpRequest) {
-    if (!authorized(request.headers)) {
-      return peerHttpResponse(401, { error: "unauthorized" });
-    }
     if (request.method !== "POST") {
       return peerHttpResponse(405, { error: "method_not_allowed" });
     }
@@ -2067,6 +2049,7 @@ export const createBotSwitchPeerHttpHandler = (
         chatId: output.chatId,
         threadId: output.threadId,
         runId: output.runId,
+        generation: output.generation,
         replyText: output.replyText,
         events: output.events,
         ...(output.memoryFiles === undefined ? {} : { memoryFiles: output.memoryFiles }),
@@ -2084,6 +2067,16 @@ export const createBotSwitchPeerHttpHandler = (
       }
       if (!isBotSwitchPeerIdSafe(payload.sourceMachineId)) {
         return peerHttpResponse(400, { error: "invalid_source_machine_id" });
+      }
+      if (payload.epoch !== undefined && payload.epoch < 1) {
+        return peerHttpResponse(400, { error: "invalid_epoch" });
+      }
+      const authenticatedSource = request.authenticatedPeer?.peerEnvironmentId;
+      if (authenticatedSource === undefined || authenticatedSource !== payload.sourceMachineId) {
+        return peerHttpResponse(409, {
+          error: "coordinator_not_active",
+          reason: "mirror-events requires the authenticated peer identity to match sourceMachineId",
+        });
       }
       if (payload.events.length > BOT_SWITCH_MAX_MIRROR_EVENTS) {
         return peerHttpResponse(400, {
@@ -2108,6 +2101,7 @@ export const createBotSwitchPeerHttpHandler = (
         botId: payload.botId,
         chatId: payload.chatId,
         sourceMachineId: payload.sourceMachineId,
+        ...(payload.epoch === undefined ? {} : { epoch: payload.epoch }),
         events: payload.events,
         ...(homeFiles.length === 0 ? {} : { homeFiles }),
       });
