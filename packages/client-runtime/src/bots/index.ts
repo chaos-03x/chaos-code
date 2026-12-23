@@ -11,6 +11,7 @@ export * from "./botRpcPool.ts";
 export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
+export * from "./botStatusCopy.ts";
 export * from "./botGroups.ts";
 
 /**
@@ -54,6 +55,7 @@ export const BOT_WS_METHODS = {
   nowGet: "bots.now.get",
   workspaceGet: "bots.workspace.get",
   changesList: "bots.changes.list",
+  threadResolve: "bots.thread.resolve",
   summariesList: "bots.summaries.list",
   threadControlGet: "bots.threadControl.get",
   threadControlTakeOver: "bots.threadControl.takeOver",

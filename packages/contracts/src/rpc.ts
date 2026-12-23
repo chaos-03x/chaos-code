@@ -758,6 +758,7 @@ export const WS_METHODS = {
   botNowGet: "bots.now.get",
   botWorkspaceGet: "bots.workspace.get",
   botChangesList: "bots.changes.list",
+  botThreadResolve: "bots.thread.resolve",
   botThreadControlGet: "bots.threadControl.get",
   botThreadControlTakeOver: "bots.threadControl.takeOver",
   botThreadControlHandBack: "bots.threadControl.handBack",
@@ -2989,7 +2990,7 @@ const BotNowView = Schema.Struct({
 
 const BotThreadControlView = Schema.Struct({
   environmentId: EnvironmentId,
-  threadId: ThreadId,
+  threadId: Schema.NullOr(ThreadId),
   state: Schema.Literals(["user_owned", "bot_managed", "user_taken_over"]),
   botId: Schema.NullOr(Schema.String),
   bindingId: Schema.NullOr(Schema.String),
@@ -3344,11 +3345,11 @@ const BotWorkerView = Schema.Struct({
   itemId: TrimmedNonEmptyString,
   chatId: TrimmedNonEmptyString,
   workerEnvironmentId: EnvironmentId,
-  workerThreadId: ThreadId,
+  workerThreadId: Schema.NullOr(ThreadId),
   commandId: TrimmedNonEmptyString,
   commandType: TrimmedNonEmptyString,
   bindingId: TrimmedNonEmptyString,
-  outboxActionId: TrimmedNonEmptyString,
+  outboxActionId: Schema.NullOr(TrimmedNonEmptyString),
   botEpoch: NonNegativeInt,
   controlVersion: NonNegativeInt,
   payload: Schema.Unknown,
@@ -3483,6 +3484,7 @@ const BotGroupView = Schema.Struct({
   name: TrimmedNonEmptyString,
   replyMode: BotGroupReplyModeView,
   scope: Schema.Literal("group_room"),
+  memberBotIds: Schema.optional(Schema.Array(BotId)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -3958,6 +3960,9 @@ export type BotGroupsMessagesListInput = typeof BotGroupsMessagesListInput.Type;
 export const BotGroupsMessagesListResult = Schema.Struct({
   messages: Schema.Array(BotGroupMessageView),
   hasMore: Schema.Boolean,
+  hasMoreOlder: Schema.Boolean,
+  hasMoreNewer: Schema.Boolean,
+  nextAfterSequence: NonNegativeInt,
   latestSequence: NonNegativeInt,
 });
 export type BotGroupsMessagesListResult = typeof BotGroupsMessagesListResult.Type;
@@ -4058,6 +4063,28 @@ const WsBotWaitsListRpc = Rpc.make(WS_METHODS.botWaitsList, {
 const WsBotWorkersListRpc = Rpc.make(WS_METHODS.botWorkersList, {
   payload: BotWorkersListInput,
   success: Schema.Struct({ workers: Schema.Array(BotWorkerView) }),
+  error: BotRpcFailure,
+});
+
+export const BotThreadResolveInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type BotThreadResolveInput = typeof BotThreadResolveInput.Type;
+
+export const BotThreadResolveResult = Schema.Struct({
+  match: Schema.NullOr(
+    Schema.Struct({
+      botId: BotId,
+      chatId: Schema.String,
+      kind: Schema.String,
+    }),
+  ),
+});
+export type BotThreadResolveResult = typeof BotThreadResolveResult.Type;
+
+const WsBotThreadResolveRpc = Rpc.make(WS_METHODS.botThreadResolve, {
+  payload: BotThreadResolveInput,
+  success: BotThreadResolveResult,
   error: BotRpcFailure,
 });
 
@@ -4306,6 +4333,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotItemCommentsListRpc,
   WsBotWaitsListRpc,
   WsBotWorkersListRpc,
+  WsBotThreadResolveRpc,
   WsBotSummariesListRpc,
   WsBotWorkspaceGetRpc,
   WsBotChangesListRpc,

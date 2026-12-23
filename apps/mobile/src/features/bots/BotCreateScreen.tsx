@@ -27,7 +27,9 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import {
   BOT_TEMPLATE_CATEGORIES,
   botChatThreadState,
+  botCreateDisabled,
   botMachineLabel,
+  botTemplatePrefill,
   deviceTimeZone,
   normalizeBotCreateRouteParams,
   resolveBotEnvironmentId,
@@ -86,8 +88,8 @@ function TemplateOption(props: {
       onPress={props.onPress}
       className={
         props.selected
-          ? "flex-row gap-3 rounded-2xl border-2 border-primary bg-subtle p-3 active:opacity-80"
-          : "flex-row gap-3 rounded-2xl border border-border bg-card p-3 active:opacity-80"
+          ? "w-64 flex-row gap-3 rounded-2xl border border-primary bg-subtle p-3 active:opacity-80"
+          : "w-64 flex-row gap-3 rounded-2xl border border-border bg-card p-3 active:opacity-80"
       }
     >
       <View className="pt-0.5">
@@ -116,11 +118,15 @@ function TemplateList(props: {
   const gt = useGT();
   const blankSelected = props.selectedTemplateId === null;
   return (
-    <View className="gap-2">
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+    >
       <TemplateOption
         selected={blankSelected}
         title={gt`Blank bot`}
-        line={gt`Start with a name and a purpose; add templates later.`}
+        line={gt`Start with just a name and purpose, without preset skills or schedules.`}
         meta={gt`No skills or schedules`}
         onPress={() => props.onSelect(null)}
       />
@@ -138,7 +144,7 @@ function TemplateList(props: {
           onPress={() => props.onSelect(template.id)}
         />
       ))}
-    </View>
+    </ScrollView>
   );
 }
 
@@ -208,8 +214,11 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   } = useBotTemplates(environmentId);
 
   const [mascot, setMascot] = useState<string | null>(null);
+  const [mascotTouched, setMascotTouched] = useState(false);
   const [name, setName] = useState("");
+  const [nameTouched, setNameTouched] = useState(false);
   const [purpose, setPurpose] = useState("");
+  const [purposeTouched, setPurposeTouched] = useState(false);
   const [modelSelection, setModelSelection] = useState<ModelSelection | null>(null);
   const [defaultMachine, setDefaultMachine] = useState<string | null>(null);
   const [projectId, setProjectId] = useState<ProjectId | null>(null);
@@ -279,6 +288,23 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   ];
   const selectedProject = projects.find((project) => project.id === projectId) ?? null;
   const avatarGlyph = mascot ?? name.trim().slice(0, 1).toUpperCase();
+  const createBlocked = botCreateDisabled({ name, templateId, creating, templatesDisabled });
+
+  const selectTemplate = (nextTemplateId: string | null) => {
+    setTemplateId(nextTemplateId);
+    const nextTemplate =
+      nextTemplateId === null
+        ? null
+        : (templates.find((candidate) => candidate.id === nextTemplateId) ?? null);
+    const prefill = botTemplatePrefill(nextTemplate, {
+      name: nameTouched,
+      mascot: mascotTouched,
+      purpose: purposeTouched,
+    });
+    if (prefill.name !== undefined) setName(prefill.name);
+    if (prefill.mascot !== undefined) setMascot(prefill.mascot);
+    if (prefill.purpose !== undefined) setPurpose(prefill.purpose);
+  };
 
   const selectModelAction = (actionId: string) => {
     if (actionId === MODEL_DEFAULT_ACTION) {
@@ -303,6 +329,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       setError(gt`Connect an environment before creating a bot.`);
       return;
     }
+    if (createBlocked) return;
     setCreating(true);
     setError(null);
     const result = await createBot({
@@ -377,6 +404,50 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           <Notice message={gt`Bots are disabled on this server. Creating a bot is unavailable.`} />
         ) : null}
 
+        <View className="gap-2">
+          <Text className="px-1 text-sm font-t3-bold text-foreground">{gt`Template`}</Text>
+          <AppTextInput
+            accessibilityLabel={gt`Search templates`}
+            placeholder={gt`Search templates`}
+            value={query}
+            onChangeText={setQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+          >
+            {BOT_TEMPLATE_CATEGORIES.map((option) => (
+              <Chip
+                key={option}
+                size="small"
+                label={categoryLabel(option, gt)}
+                selected={category === option}
+                onPress={() => setCategory(option)}
+              />
+            ))}
+          </ScrollView>
+          {templatesLoading && templates.length === 0 ? (
+            <View className="items-center py-6">
+              <AppActivityIndicator colorClassName="accent-icon-muted" />
+            </View>
+          ) : templatesError !== null && !templatesDisabled ? (
+            <Notice tone="danger" message={templatesError} />
+          ) : null}
+          <TemplateList
+            templates={visibleTemplates}
+            selectedTemplateId={templateId}
+            onSelect={selectTemplate}
+          />
+          {!templatesLoading && visibleTemplates.length === 0 ? (
+            <Text className="px-1 text-sm text-foreground-muted">
+              {gt`No templates match this search.`}
+            </Text>
+          ) : null}
+        </View>
+
         <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
           <View className="flex-row items-center gap-3">
             <View className="size-12 items-center justify-center rounded-full bg-subtle">
@@ -392,7 +463,10 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
                 accessibilityLabel={gt`Bot name`}
                 placeholder={gt`e.g. Release helper`}
                 value={name}
-                onChangeText={setName}
+                onChangeText={(value) => {
+                  setName(value);
+                  setNameTouched(true);
+                }}
                 maxLength={64}
               />
             </View>
@@ -406,7 +480,10 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               size="small"
               label={gt`Default`}
               selected={mascot === null}
-              onPress={() => setMascot(null)}
+              onPress={() => {
+                setMascot(null);
+                setMascotTouched(true);
+              }}
             />
             {BOT_MASCOT_CHOICES.map((choice) => (
               <Chip
@@ -415,25 +492,29 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
                 label={choice}
                 accessibilityLabel={gt`Choose avatar ${{ mascot: choice }}`}
                 selected={mascot === choice}
-                onPress={() => setMascot(choice)}
+                onPress={() => {
+                  setMascot(choice);
+                  setMascotTouched(true);
+                }}
               />
             ))}
           </ScrollView>
           <View className="gap-1">
-            <Text className="text-xs text-foreground-muted">
-              {gt`Who is this bot & what is it responsible for?`}
-            </Text>
+            <Text className="text-xs text-foreground-muted">{gt`Purpose`}</Text>
             <AppTextInput
-              accessibilityLabel={gt`Who is this bot & what is it responsible for?`}
+              accessibilityLabel={gt`Purpose`}
               placeholder={gt`For example, keeps releases moving and drafts release notes after each ship`}
               value={purpose}
-              onChangeText={setPurpose}
+              onChangeText={(value) => {
+                setPurpose(value);
+                setPurposeTouched(true);
+              }}
               multiline
               textAlignVertical="top"
               className="min-h-20"
             />
             <Text className="text-xs text-foreground-muted">
-              {gt`This writes its starting purpose and instructions. You can change them later.`}
+              {gt`What is this bot responsible for? You can change it later.`}
             </Text>
           </View>
           <View className="gap-2">
@@ -444,7 +525,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               onSelect={selectModelAction}
             />
             <PickerRow
-              label={gt`Default machine`}
+              label={gt`Run on`}
               value={machineLabel}
               actions={machineActions}
               onSelect={(actionId) => setDefaultMachine(actionId)}
@@ -492,56 +573,12 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           ) : null}
         </View>
 
-        <View className="gap-2">
-          <Text className="px-1 text-sm font-t3-bold text-foreground">{gt`Template`}</Text>
-          <AppTextInput
-            accessibilityLabel={gt`Search templates`}
-            placeholder={gt`Search templates`}
-            value={query}
-            onChangeText={setQuery}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
-          >
-            {BOT_TEMPLATE_CATEGORIES.map((option) => (
-              <Chip
-                key={option}
-                size="small"
-                label={categoryLabel(option, gt)}
-                selected={category === option}
-                onPress={() => setCategory(option)}
-              />
-            ))}
-          </ScrollView>
-          {templatesLoading && templates.length === 0 ? (
-            <View className="items-center py-6">
-              <AppActivityIndicator colorClassName="accent-icon-muted" />
-            </View>
-          ) : templatesError !== null && !templatesDisabled ? (
-            <Notice tone="danger" message={templatesError} />
-          ) : null}
-          <TemplateList
-            templates={visibleTemplates}
-            selectedTemplateId={templateId}
-            onSelect={setTemplateId}
-          />
-          {!templatesLoading && visibleTemplates.length === 0 ? (
-            <Text className="px-1 text-sm text-foreground-muted">
-              {gt`No templates match this search.`}
-            </Text>
-          ) : null}
-        </View>
-
         <Button
           label={creating ? gt`Creating bot…` : gt`Create bot`}
           tone="primary"
           fullWidth
           loading={creating}
-          disabled={creating || templatesDisabled}
+          disabled={createBlocked}
           onPress={() => {
             void handleCreate();
           }}

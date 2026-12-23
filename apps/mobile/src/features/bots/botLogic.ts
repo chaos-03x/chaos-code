@@ -14,8 +14,10 @@ import {
 } from "@t3tools/contracts";
 import {
   botGroupMessageSendPayload,
+  botIsApprovalWaitKind,
   botQueryKeys,
   buildBotCreateDraft,
+  isBotWorkerActiveRunStatus,
   type BotCreateDraft,
   type BotCreateDraftInput,
 } from "@t3tools/client-runtime/bots";
@@ -25,9 +27,7 @@ const BOT_REQUEST_FAILED = msg("The bot request failed.");
 const BOT_AUTOMATION_TITLE_REQUIRED = msg("Enter an automation title.");
 const BOT_AUTOMATION_PROMPT_REQUIRED = msg("Enter an automation prompt.");
 const BOT_AUTOMATION_SCHEDULE_REQUIRED = msg("Enter an automation schedule.");
-const BOT_AUTOMATION_TIME_ZONE_INVALID = msg(
-  "Enter a valid IANA time zone, such as Asia/Shanghai.",
-);
+const BOT_AUTOMATION_TIME_ZONE_INVALID = msg("Enter a valid IANA time zone, such as UTC.");
 const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram or Lark.");
 const BOT_CONNECTOR_ACCOUNT_REQUIRED = msg("Enter a connector account ID.");
 const BOT_WAIT_REQUIRED = msg("Choose a wait to answer.");
@@ -437,12 +437,13 @@ export function botChatThreadState(
 export interface BotWorkerControlLike {
   readonly state: "user_owned" | "bot_managed" | "user_taken_over";
   readonly controlVersion: number;
+  readonly threadId?: string | null | undefined;
 }
 
 export interface BotWorkerViewLike {
   readonly botId: string;
   readonly workerEnvironmentId: string;
-  readonly workerThreadId: string;
+  readonly workerThreadId: string | null | undefined;
   readonly bindingId: string;
   readonly updatedAt: string;
   readonly control: BotWorkerControlLike;
@@ -450,6 +451,9 @@ export interface BotWorkerViewLike {
   readonly runStatus?: string | null | undefined;
   /** The run the server last observed on the worker's thread. */
   readonly latestRunId?: string | null | undefined;
+  /** Optional display title when the server resolves the worker's thread. */
+  readonly title?: string | null | undefined;
+  readonly outboxActionId?: string | null | undefined;
 }
 
 /**
@@ -489,17 +493,33 @@ export function botWorkerLatestRunId(view: BotWorkerViewLike): string | null {
   return trimmedOrNull(typeof view.latestRunId === "string" ? view.latestRunId : null);
 }
 
-export function botWorkerSummaryFromView(view: BotWorkerViewLike): MobileBotWorkerSummary {
+export function botWorkerSummaryFromView(view: BotWorkerViewLike): MobileBotWorkerSummary | null {
+  const threadId = trimmedOrNull(view.workerThreadId);
+  if (threadId === null) return null;
+  const title = trimmedOrNull(view.title);
   return {
     botId: BotId.make(view.botId),
     environmentId: EnvironmentId.make(view.workerEnvironmentId),
-    threadId: ThreadId.make(view.workerThreadId),
+    threadId: ThreadId.make(threadId),
+    ...(title === null ? {} : { title }),
     controlState: view.control.state,
     controlVersion: view.control.controlVersion,
     status: botWorkerRunStatusFromView(view),
     latestRunId: botWorkerLatestRunId(view),
     updatedAt: view.updatedAt,
   };
+}
+
+/** Views without a bound worker thread cannot be opened or controlled, so they are skipped. */
+export function botWorkerSummariesFromViews(
+  views: ReadonlyArray<BotWorkerViewLike>,
+): MobileBotWorkerSummary[] {
+  const rows: MobileBotWorkerSummary[] = [];
+  for (const view of views) {
+    const summary = botWorkerSummaryFromView(view);
+    if (summary !== null) rows.push(summary);
+  }
+  return rows;
 }
 
 export function botWorkerKey(environmentId: string, threadId: string): string {
@@ -511,7 +531,9 @@ export function botWorkerBindingsFromViews(
 ): Readonly<Record<string, string>> {
   const bindings: Record<string, string> = {};
   for (const view of views) {
-    bindings[botWorkerKey(view.workerEnvironmentId, view.workerThreadId)] = view.bindingId;
+    const threadId = trimmedOrNull(view.workerThreadId);
+    if (threadId === null) continue;
+    bindings[botWorkerKey(view.workerEnvironmentId, threadId)] = view.bindingId;
   }
   return bindings;
 }
@@ -546,10 +568,7 @@ export function botWorkerStage(status: BotWorkerRunStatus): BotWorkerStage {
 export function activeBotWorkers(
   workers: ReadonlyArray<MobileBotWorkerSummary>,
 ): MobileBotWorkerSummary[] {
-  return workers.filter((worker) => {
-    const stage = botWorkerStage(worker.status);
-    return stage === "running" || stage === "waiting";
-  });
+  return workers.filter((worker) => isBotWorkerActiveRunStatus(worker.status));
 }
 
 const BOT_WORKER_STAGE_ORDER: Readonly<Record<BotWorkerStage, number>> = {
@@ -593,6 +612,20 @@ export function botNeedFallbackTitle(kind: string): string {
     default:
       return mSource(BOT_NEED_DEFAULT);
   }
+}
+
+/** Approvals first, preserving server order within each group. */
+export function sortBotNeedsApprovalFirst<T extends { readonly kind: string }>(
+  needs: ReadonlyArray<T>,
+): T[] {
+  return needs
+    .map((need, index) => ({ need, index }))
+    .sort(
+      (left, right) =>
+        Number(botIsApprovalWaitKind(right.need.kind)) -
+          Number(botIsApprovalWaitKind(left.need.kind)) || left.index - right.index,
+    )
+    .map(({ need }) => need);
 }
 
 /** The wait a `now.needs` entry points at, when the need came from an answerable wait. */
@@ -639,6 +672,68 @@ export function botGroupEarliestSequence(
     if (earliest === null || message.sequence < earliest) earliest = message.sequence;
   }
   return earliest;
+}
+
+/** The poll cursor advances strictly to the page's `nextAfterSequence`, never `latestSequence`. */
+export function nextBotGroupAfterSequence(page: { readonly nextAfterSequence: number }): number {
+  return page.nextAfterSequence;
+}
+
+export interface BotGroupActiveScope {
+  readonly environmentId: string | null;
+  readonly groupId: string | null;
+  readonly threadId: string | null;
+}
+
+export interface BotGroupScopeToken {
+  readonly environmentId: string;
+  readonly groupId: string;
+  readonly threadId: string | null;
+}
+
+/** A delayed group response applies only while the exact bot/group/thread scope is still active. */
+export function botGroupScopeMatches(
+  active: BotGroupActiveScope,
+  scope: BotGroupScopeToken,
+): boolean {
+  return (
+    active.environmentId === scope.environmentId &&
+    active.groupId === scope.groupId &&
+    active.threadId === scope.threadId
+  );
+}
+
+const RECONFIRM_SENTINEL_MACHINE_IDS: ReadonlySet<string> = new Set([
+  "restore-pending",
+  "revoked-superseded",
+]);
+
+/** Recovery sentinels are never valid `targetEnvironmentId` values. */
+export function isBotSentinelMachineId(machineId: string | null | undefined): boolean {
+  const normalized = trimmedOrNull(machineId);
+  return normalized !== null && RECONFIRM_SENTINEL_MACHINE_IDS.has(normalized);
+}
+
+/** Resolves a recovery sentinel to a real target environment before reconfirming. */
+export function resolveBotReconfirmTargetEnvironmentId(input: {
+  readonly activeMachineId: string | null | undefined;
+  readonly localEnvironmentId: string | null | undefined;
+  readonly selectedTargetEnvironmentId?: string | null | undefined;
+}): string | null {
+  const active = trimmedOrNull(input.activeMachineId);
+  if (active !== null && !RECONFIRM_SENTINEL_MACHINE_IDS.has(active)) return active;
+  const selected = trimmedOrNull(input.selectedTargetEnvironmentId);
+  if (selected !== null && !RECONFIRM_SENTINEL_MACHINE_IDS.has(selected)) return selected;
+  const local = trimmedOrNull(input.localEnvironmentId);
+  if (local !== null && !RECONFIRM_SENTINEL_MACHINE_IDS.has(local)) return local;
+  return null;
+}
+
+/** Machine moves are only allowed while no switch is parked or recovering. */
+export function botSwitchMovesAllowed(
+  coordinator: { readonly status: string } | null | undefined,
+): boolean {
+  return coordinator === null || coordinator === undefined || coordinator.status === "active";
 }
 
 export interface BotMachineChoiceLike {
@@ -919,6 +1014,11 @@ export interface BotAutomationUpsertPayload {
 }
 
 export function deviceTimeZone(): string {
+  return defaultAutomationTimeZone();
+}
+
+/** The device's IANA zone used as the default for automations and new bots. */
+export function defaultAutomationTimeZone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
@@ -1305,6 +1405,57 @@ export interface BotSwitchGateState {
     readonly report: BotPreflightReportLike;
   } | null;
   readonly switch: BotCoordinatorSwitchLike | null;
+}
+
+export interface BotTemplatePrefillSource {
+  readonly name: string;
+  readonly mascot: string;
+  readonly line: string;
+}
+
+export interface BotTemplateTouchedFields {
+  readonly name: boolean;
+  readonly mascot: boolean;
+  readonly purpose: boolean;
+}
+
+export interface BotTemplatePrefill {
+  readonly name?: string;
+  readonly mascot?: string | null;
+  readonly purpose?: string;
+}
+
+/** Template defaults only fill fields the owner has not edited by hand. */
+export function botTemplatePrefill(
+  template: BotTemplatePrefillSource | null,
+  touched: BotTemplateTouchedFields,
+): BotTemplatePrefill {
+  const prefill: { name?: string; mascot?: string | null; purpose?: string } = {};
+  if (!touched.name) prefill.name = template?.name ?? "";
+  if (!touched.mascot) prefill.mascot = template === null ? null : template.mascot;
+  if (!touched.purpose) prefill.purpose = template?.line ?? "";
+  return prefill;
+}
+
+/** A new bot needs a name or a template; a blank, nameless draft cannot be created. */
+export function botCreateDisabled(input: {
+  readonly name: string;
+  readonly templateId: string | null;
+  readonly creating: boolean;
+  readonly templatesDisabled: boolean;
+}): boolean {
+  if (input.creating || input.templatesDisabled) return true;
+  const hasName = input.name.trim().length > 0;
+  const hasTemplate = input.templateId !== null && input.templateId.trim().length > 0;
+  return !hasName && !hasTemplate;
+}
+
+/** Apply import only runs for the exact plan the owner previewed. */
+export function botImportApplyReady(
+  plan: { readonly sourceDir: string } | null,
+  sourceDir: string,
+): boolean {
+  return plan !== null && plan.sourceDir === sourceDir.trim();
 }
 
 export const BOT_PREFLIGHT_REQUIREMENTS = [

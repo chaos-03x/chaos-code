@@ -1384,7 +1384,7 @@ describe("BotHandoffService", () => {
             assert.equal(outboxRows[0]?.target_thread_id, acceptedThread);
             assert.equal(outboxRows[0]?.binding_id, dispatched.bindingId);
             assert.equal(outboxRows[0]?.control_version, 1);
-            assert.equal(outboxRows[0]?.status, "pending");
+            assert.equal(outboxRows[0]?.status, "completed");
 
             const links = yield* repository.listItemLinks(item.itemId);
             assert.equal(links.length, 1);
@@ -1571,10 +1571,181 @@ describe("BotHandoffService", () => {
             assert.equal(outboxRows.length, 1);
             assert.equal(outboxRows[0]?.command_id, "fwd:recovered-accepted");
             assert.equal(outboxRows[0]?.target_thread_id, acceptedThread);
+            assert.equal(outboxRows[0]?.status, "completed");
             assert.equal(
               (yield* control.getState(workerEnvironment, acceptedThread)).state,
               "bot_managed",
             );
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "retries a blank planned dispatch after a crash with the persisted dispatch and command ids",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const database = yield* BotPersistence.BotDatabase;
+            const created = yield* bots.createBotBlank({ name: "Planned Recovery Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Recover a planned worker",
+            });
+            const acceptedThread = ThreadId.make("thread-planned-recovered");
+            const storedAttachments = [
+              { path: "/tmp/planned-spec.pdf", name: "spec.pdf", mediaType: "application/pdf" },
+            ];
+            const storedPayload = { prompt: "Recover the planned launch", attempt: 2 };
+            const nowIso = "2026-01-01T00:00:00.000Z";
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`
+                    INSERT INTO bot_workers (
+                      worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                      worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                      project_id, workspace_root, command_id, command_type, binding_id,
+                      outbox_action_id, bot_epoch, control_version, dispatch_status,
+                      attachments_json, payload_json, created_at, updated_at
+                    ) VALUES (
+                      'worker-planned-recovery', 'planned-recovery-key', ${bot.botId},
+                      ${item.itemId}, ${home.chatId}, ${home.chatId},
+                      ${String(workerEnvironment)}, '', ${String(workerEnvironment)},
+                      'dispatch-planned', 'project-planned', '/workspace/planned',
+                      'command:planned-persisted', 'bot.worker.dispatch', 'binding-planned',
+                      '', 1, 0, 'planned', ${JSON.stringify(storedAttachments)},
+                      ${JSON.stringify(storedPayload)}, ${nowIso}, ${nowIso}
+                    )
+                  `,
+              ),
+            );
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-planned",
+              commandId: "command:planned-persisted",
+              projectId: "project-planned",
+              workspaceRoot: "/workspace/planned",
+              attachments: storedAttachments,
+              remoteSupportsAttachments: true,
+              payload: storedPayload,
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "planned-recovery-key",
+              remoteDispatchAdapter: async (target) => {
+                targets.push(target);
+                return {
+                  ok: true,
+                  threadId: acceptedThread,
+                  acceptedCommandKey: "fwd:planned-recovered",
+                  runId: "run-planned-recovered",
+                };
+              },
+            });
+            assert.equal(targets.length, 1);
+            assert.equal(targets[0]?.dispatchId, "dispatch-planned");
+            assert.equal(targets[0]?.commandId, "command:planned-persisted");
+            assert.equal(targets[0]?.projectId, "project-planned");
+            assert.equal(targets[0]?.workspaceRoot, "/workspace/planned");
+            assert.deepStrictEqual(targets[0]?.attachments, storedAttachments);
+            assert.equal(dispatched.workerId, "worker-planned-recovery");
+            assert.equal(dispatched.dispatchStatus, "launched");
+            assert.equal(dispatched.workerThreadId, acceptedThread);
+            assert.equal(dispatched.remoteCommandKey, "fwd:planned-recovered");
+            const outboxRows = yield* outboxRowsForKey("planned-recovery-key");
+            assert.equal(outboxRows.length, 1);
+            assert.equal(outboxRows[0]?.status, "completed");
+            assert.equal(outboxRows[0]?.command_id, "fwd:planned-recovered");
+            const workers = yield* handoff.listWorkers({ itemId: item.itemId });
+            assert.equal(workers.length, 1);
+            assert.equal(workers[0]?.dispatchStatus, "launched");
+            assert.equal(workers[0]?.remoteRunId, "run-planned-recovered");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "rejects a retry whose project, workspace root or attachments differ from the stored worker request",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Conflict Retry Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Guard stored dispatch fields",
+            });
+            const acceptedThread = ThreadId.make("thread-conflict-retry");
+            let adapterCalls = 0;
+            const baseInput: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-conflict-retry",
+              projectId: "project-stored",
+              workspaceRoot: "/workspace/stored",
+              attachments: [
+                { path: "/tmp/stored.pdf", name: "stored.pdf", mediaType: "application/pdf" },
+              ],
+              remoteSupportsAttachments: true,
+              payload: { prompt: "Keep the stored request" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-conflict-retry-key",
+              remoteDispatchAdapter: async () => {
+                adapterCalls += 1;
+                return {
+                  ok: true,
+                  threadId: acceptedThread,
+                  acceptedCommandKey: "fwd:conflict-retry",
+                  runId: "run-conflict-retry",
+                };
+              },
+            };
+            const dispatched = yield* handoff.dispatchWorkerForItem(baseInput);
+            assert.equal(dispatched.dispatchStatus, "launched");
+            assert.equal(adapterCalls, 1);
+
+            const projectConflict = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({ ...baseInput, projectId: "project-other" }),
+            );
+            assert.equal(projectConflict._tag, "BotHandoffConflictError");
+            const workspaceConflict = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({ ...baseInput, workspaceRoot: "/workspace/other" }),
+            );
+            assert.equal(workspaceConflict._tag, "BotHandoffConflictError");
+            const attachmentsConflict = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                ...baseInput,
+                attachments: [{ path: "/tmp/other.pdf", name: "other.pdf" }],
+              }),
+            );
+            assert.equal(attachmentsConflict._tag, "BotHandoffConflictError");
+            assert.equal(adapterCalls, 1);
+            assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
+            assert.equal((yield* outboxRowsForKey("dispatch-conflict-retry-key")).length, 1);
           }),
         ),
       ),

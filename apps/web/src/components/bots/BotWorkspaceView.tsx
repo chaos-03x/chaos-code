@@ -5,11 +5,17 @@ import type {
   BotSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
+import {
+  botActionStatusLabel,
+  botConnectorStatusLabel,
+  botItemStatusLabel,
+} from "@t3tools/client-runtime/bots";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import {
   ArrowLeftIcon,
   BrainIcon,
+  ChevronDownIcon,
   CircleAlertIcon,
   CopyIcon,
   HistoryIcon,
@@ -66,6 +72,7 @@ import {
   type BotGroupView,
   type BotMachineOption,
   type BotsControllerState,
+  type BotRecord,
   type BotWorkspaceSection,
   botChatThreadRef,
   botItemSummaryStatusToServer,
@@ -128,7 +135,9 @@ export function NativeChatThread({
     return (
       <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
         <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate font-mono text-2xs">{ref.threadId}</span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">
+          {gt`Chat is ready in its thread.`}
+        </span>
         <Button
           type="button"
           size="micro"
@@ -147,12 +156,12 @@ export function NativeChatThread({
     <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
       <span className="text-muted-foreground" data-testid="bot-chat-thread-state">
         {state === "closed"
-          ? gt`This chat's native thread is closed.`
+          ? gt`This chat is closed.`
           : state === "preparing"
-            ? gt`Preparing the native thread…`
+            ? gt`Preparing this chat…`
             : state === "failed"
-              ? gt`The native thread could not start.`
-              : gt`No native thread yet.`}
+              ? gt`This chat could not start.`
+              : gt`This chat is not ready yet.`}
       </span>
       {/* Only an open chat can be prepared: bots.chats.ensureReady rejects a closed one every time. */}
       {chat.status === "open" ? (
@@ -178,6 +187,7 @@ export function BotPreparingHome() {
   const controller = useBotsStore((state) => state.controller);
   const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const botId = preparingBotId ?? controller.selectedBotId;
   const summary =
     botId === null ? null : (controller.shell.bots.find((bot) => bot.id === botId) ?? null);
@@ -187,6 +197,7 @@ export function BotPreparingHome() {
   const retry = async () => {
     if (busy || botId === null) return;
     setBusy(true);
+    setError(null);
     const result = await useBotsStore.getState().openBotHomeThread(botId);
     setBusy(false);
     if (result.kind === "ready") {
@@ -194,6 +205,8 @@ export function BotPreparingHome() {
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(result.threadRef),
       });
+    } else if (result.kind === "error") {
+      setError(result.message);
     }
   };
 
@@ -217,8 +230,14 @@ export function BotPreparingHome() {
         <p className="max-w-sm text-muted-foreground text-sm" data-testid="bot-preparing-status">
           {failed
             ? gt`The Bot's chat could not start. Try again to prepare it.`
-            : gt`Preparing the Bot's native chat…`}
+            : gt`Preparing your Bot's chat…`}
         </p>
+        {error !== null ? (
+          <Alert variant="error" size="compact" data-testid="bot-preparing-error">
+            <CircleAlertIcon />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
         <div className="flex flex-wrap items-center justify-center gap-2">
           <Button
             type="button"
@@ -250,6 +269,7 @@ export function BotPreparingHome() {
 }
 
 const SETTINGS_SECTIONS: ReadonlyArray<BotWorkspaceSection> = [
+  "general",
   "memory",
   "automations",
   "connectors",
@@ -259,6 +279,8 @@ const SETTINGS_SECTIONS: ReadonlyArray<BotWorkspaceSection> = [
 
 function sectionLabel(gt: ReturnType<typeof useGT>, section: BotWorkspaceSection): string {
   switch (section) {
+    case "general":
+      return gt`General`;
     case "memory":
       return gt`SOUL & Memory`;
     case "automations":
@@ -270,6 +292,212 @@ function sectionLabel(gt: ReturnType<typeof useGT>, section: BotWorkspaceSection
     case "backup":
       return gt`Backup & Import`;
   }
+}
+
+function soulGoal(content: string | null): string {
+  if (content === null || content.length === 0) return "";
+  const match = /(?:^|\n)## Goal\n([\s\S]*?)(?=\n## |$)/.exec(content);
+  return match?.[1]?.trim() ?? "";
+}
+
+function withSoulGoal(existing: string | null, goal: string): string {
+  const trimmedGoal = goal.trim();
+  const base = existing ?? "";
+  const goalPattern = /(^|\n)## Goal\n[\s\S]*?(?=\n## |$)/;
+  if (goalPattern.test(base)) {
+    const replaced =
+      trimmedGoal.length === 0
+        ? base.replace(goalPattern, "$1").trim()
+        : base.replace(goalPattern, (_match, prefix: string) => `${prefix}## Goal\n${trimmedGoal}`);
+    return replaced.replace(/\n{3,}/g, "\n\n").trim();
+  }
+  if (trimmedGoal.length === 0) return base.trim();
+  const trimmedBase = base.trimEnd();
+  return trimmedBase.length === 0
+    ? `## Goal\n${trimmedGoal}`
+    : `${trimmedBase}\n\n## Goal\n${trimmedGoal}`;
+}
+
+function GeneralPanel({
+  bot,
+  environmentId,
+  pendingAction,
+  onPause,
+  onCopy,
+  onDelete,
+}: {
+  readonly bot: BotRecord;
+  readonly environmentId: EnvironmentId | null;
+  readonly pendingAction: string | null;
+  readonly onPause: () => void;
+  readonly onCopy: () => void;
+  readonly onDelete: () => void;
+}) {
+  const gt = useGT();
+  const [name, setName] = useState(bot.name);
+  const [mascot, setMascot] = useState(bot.mascot ?? "");
+  const [purpose, setPurpose] = useState("");
+  const [soulContent, setSoulContent] = useState<string | null>(null);
+  const [soulRevision, setSoulRevision] = useState<number | null>(null);
+  const [purposeDirty, setPurposeDirty] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads SOUL.md to show the Bot purpose for editing
+  useEffect(() => {
+    if (environmentId === null) return;
+    let cancelled = false;
+    void makeDefaultBotRpcInvoker(environmentId)
+      .homeFileRead(bot.botId, "SOUL.md")
+      .then((result) => {
+        if (cancelled) return;
+        if (result.ok) {
+          setSoulContent(result.value.content);
+          setSoulRevision(result.value.revision);
+          setPurpose(soulGoal(result.value.content));
+        } else if (result.error.kind === "not_found") {
+          setPurpose("");
+        } else {
+          setError(result.error.message);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bot.botId, environmentId]);
+
+  const saveDetails = async () => {
+    const nextName = name.trim();
+    if (nextName.length === 0 || busy !== null || environmentId === null) return;
+    setBusy("details");
+    setError(null);
+    const result = await useBotsStore.getState().updateBot({
+      botId: bot.botId,
+      name: nextName,
+      mascot: mascot.trim().length === 0 ? null : mascot.trim(),
+    });
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+
+  const savePurpose = async () => {
+    if (environmentId === null || busy !== null || !purposeDirty) return;
+    setBusy("purpose");
+    setError(null);
+    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileWrite(bot.botId, {
+      path: "SOUL.md",
+      content: withSoulGoal(soulContent, purpose),
+      ...(soulRevision === null ? {} : { baseVersion: soulRevision }),
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setSoulContent(result.value.content);
+    setSoulRevision(result.value.revision);
+    setPurposeDirty(false);
+  };
+
+  const disabled = pendingAction !== null || busy !== null;
+
+  return (
+    <div className="flex flex-col gap-4" data-testid="bot-general-panel">
+      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <h2 className="font-medium text-sm">{gt`General`}</h2>
+        {error !== null ? (
+          <Alert variant="error" size="compact">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+        <div className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3">
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <Label htmlFor="bot-general-mascot">{gt`Mascot`}</Label>
+            <Input
+              id="bot-general-mascot"
+              value={mascot}
+              disabled={disabled}
+              maxLength={4}
+              onChange={(event) => setMascot(event.currentTarget.value)}
+              placeholder="🦊"
+              aria-label={gt`Bot mascot`}
+            />
+          </div>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <Label htmlFor="bot-general-name">{gt`Name`}</Label>
+            <Input
+              id="bot-general-name"
+              value={name}
+              disabled={disabled}
+              maxLength={64}
+              onChange={(event) => setName(event.currentTarget.value)}
+            />
+          </div>
+        </div>
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={disabled || name.trim().length === 0}
+            onClick={() => void saveDetails()}
+          >
+            {busy === "details" ? <Spinner size="xs" /> : null}
+            {gt`Save details`}
+          </Button>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="bot-general-purpose">{gt`Purpose`}</Label>
+          <Textarea
+            id="bot-general-purpose"
+            rows={3}
+            value={purpose}
+            disabled={disabled}
+            onChange={(event) => {
+              setPurpose(event.currentTarget.value);
+              setPurposeDirty(true);
+            }}
+            placeholder={gt`What is this bot responsible for?`}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={disabled || !purposeDirty}
+            onClick={() => void savePurpose()}
+          >
+            {busy === "purpose" ? <Spinner size="xs" /> : null}
+            {gt`Save purpose`}
+          </Button>
+        </div>
+      </section>
+
+      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <h2 className="font-medium text-sm">{gt`Bot actions`}</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={onPause}>
+            {bot.status === "active" ? <PauseIcon /> : <PlayIcon />}
+            {bot.status === "active" ? gt`Pause` : gt`Resume`}
+          </Button>
+          <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={onCopy}>
+            <CopyIcon />
+            {gt`Copy`}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost-destructive"
+            disabled={disabled}
+            onClick={onDelete}
+          >
+            <Trash2Icon />
+            {gt`Delete`}
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
 }
 
 export function BotWorkspaceView() {
@@ -383,6 +611,13 @@ export function BotWorkspaceView() {
     });
   };
 
+  const openCopyDialog = () => {
+    setCopyName(`${selectedBot.name} copy`);
+    setCopyIncludeMemory(false);
+    setCopyError(null);
+    setCopyOpen(true);
+  };
+
   const submitCopy = async () => {
     const name = copyName.trim();
     if (name.length === 0 || pendingAction !== null) return;
@@ -443,48 +678,15 @@ export function BotWorkspaceView() {
             </span>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={pendingAction !== null}
-            onClick={() => {
-              setCopyName(`${selectedBot.name} copy`);
-              setCopyIncludeMemory(false);
-              setCopyError(null);
-              setCopyOpen(true);
-            }}
-          >
-            <CopyIcon />
-            {gt`Copy`}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={pendingAction !== null}
-            onClick={() => void pauseOrResume()}
-          >
-            {selectedBot.status === "active" ? <PauseIcon /> : <PlayIcon />}
-            {selectedBot.status === "active" ? gt`Pause` : gt`Resume`}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost-destructive"
-            disabled={pendingAction !== null}
-            onClick={() => void removeBot()}
-          >
-            <Trash2Icon />
-            {gt`Delete`}
-          </Button>
-        </div>
       </WorkspacePageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 px-(--workspace-gutter-start) pr-(--workspace-gutter-end) pb-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-border border-b pb-2">
-          <div className="flex flex-wrap gap-1">
+          <div
+            role="tablist"
+            aria-label={gt`Bot settings sections`}
+            className="flex flex-wrap gap-1"
+          >
             {SETTINGS_SECTIONS.map((section) => {
               const active = activeSection === section;
               return (
@@ -554,6 +756,17 @@ export function BotWorkspaceView() {
 
         <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
           <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-1 pb-8">
+            {activeSection === "general" ? (
+              <GeneralPanel
+                key={selectedBot.botId}
+                bot={selectedBot}
+                environmentId={environmentId}
+                pendingAction={pendingAction}
+                onPause={() => void pauseOrResume()}
+                onCopy={openCopyDialog}
+                onDelete={() => void removeBot()}
+              />
+            ) : null}
             {activeSection === "memory" ? (
               <MemoryPanel
                 key={selectedBot.botId}
@@ -697,30 +910,6 @@ function actionTraceChain(action: BotActionTraceView): string {
   ].join(" → ");
 }
 
-function actionStatusLabel(
-  gt: ReturnType<typeof useGT>,
-  status: BotActionTraceView["status"],
-): string {
-  switch (status) {
-    case "pending":
-      return gt`Pending`;
-    case "claimed":
-      return gt`Claimed`;
-    case "dispatched_unknown":
-      return gt`Dispatch unconfirmed`;
-    case "accepted":
-      return gt`Accepted`;
-    case "frozen_unknown":
-      return gt`Frozen, unknown`;
-    case "completed":
-      return gt`Completed`;
-    case "cancelled":
-      return gt`Canceled`;
-    case "rejected":
-      return gt`Rejected`;
-  }
-}
-
 function actionStatusVariant(
   status: BotActionTraceView["status"],
 ): "secondary" | "warning" | "success" | "error" | "outline" {
@@ -825,7 +1014,7 @@ export function ActionsPanel({
                   </span>
                 </div>
                 <Badge size="sm" variant={actionStatusVariant(action.status)}>
-                  {actionStatusLabel(gt, action.status)}
+                  {botActionStatusLabel(action.status)}
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-2xs">
@@ -876,11 +1065,15 @@ function DiagnosticsDisclosure({
   return (
     <details
       data-testid="bot-diagnostics"
-      className="rounded-xl border border-border bg-card px-3 py-2 text-xs"
+      className="group rounded-xl border border-border bg-card px-3 py-2 text-xs"
     >
       <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted-foreground [&::-webkit-details-marker]:hidden">
         <ServerIcon aria-hidden className="size-3.5" />
-        {gt`Diagnostics`}
+        <span className="min-w-0 flex-1">{gt`Diagnostics`}</span>
+        <ChevronDownIcon
+          aria-hidden
+          className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+        />
       </summary>
       <div className="mt-3 flex flex-col gap-3">
         <dl className="grid gap-1.5 text-2xs sm:grid-cols-2">
@@ -919,26 +1112,6 @@ function DiagnosticsDisclosure({
       </div>
     </details>
   );
-}
-
-function itemStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
-  switch (status) {
-    case "planned":
-      return gt`Planned`;
-    case "working":
-      return gt`Working`;
-    case "waiting":
-      return gt`Waiting`;
-    case "needs_you":
-      return gt`Needs you`;
-    case "done":
-      return gt`Done`;
-    case "canceled":
-    case "cancelled":
-      return gt`Canceled`;
-    default:
-      return status;
-  }
 }
 
 export function ItemsPanel({
@@ -1063,7 +1236,7 @@ export function ItemsPanel({
                       </div>
                     </div>
                     <Badge size="sm" variant="outline">
-                      {itemStatusLabel(gt, serverStatus)}
+                      {botItemStatusLabel(serverStatus)}
                     </Badge>
                   </div>
                 </li>
@@ -1192,9 +1365,35 @@ export function MemoryPanel({
     await reloadRevisions();
   };
 
-  const retryLoad = () => {
+  const reloadFile = async () => {
+    if (memory.loading || memory.saving) return;
+    if (memory.dirty) {
+      const confirmed = await confirmAction(gt`Discard unsaved changes to ${memory.path}?`);
+      if (!confirmed) return;
+    }
     setRevisionError(null);
+    dispatch({ type: "load-started" });
     setReloadToken((value) => value + 1);
+  };
+
+  const selectPath = async (item: BotMemoryPath) => {
+    if (memory.path === item || memory.saving) return;
+    if (memory.dirty) {
+      const confirmed = await confirmAction(
+        gt`Discard unsaved changes to ${memory.path} before switching to ${item}?`,
+      );
+      if (!confirmed) return;
+    }
+    dispatch({ type: "path-selected", path: item });
+  };
+
+  const restoreRevision = async (revision: number) => {
+    if (memory.loading || memory.saving) return;
+    const confirmed = await confirmAction(
+      gt`Restore revision #${{ revision }} of ${memory.path}? This replaces the saved file content.`,
+    );
+    if (!confirmed) return;
+    await undoRevision(revision);
   };
 
   const paths: ReadonlyArray<BotMemoryPath> = ["MEMORY.md", "SOUL.md"];
@@ -1225,7 +1424,7 @@ export function MemoryPanel({
                 size="micro"
                 variant={memory.path === item ? "default" : "outline"}
                 disabled={memory.saving}
-                onClick={() => dispatch({ type: "path-selected", path: item })}
+                onClick={() => void selectPath(item)}
               >
                 {item}
               </Button>
@@ -1252,10 +1451,7 @@ export function MemoryPanel({
                 size="micro"
                 variant="outline"
                 disabled={memory.loading || memory.saving}
-                onClick={() => {
-                  dispatch({ type: "load-started" });
-                  setReloadToken((value) => value + 1);
-                }}
+                onClick={() => void reloadFile()}
               >
                 <RefreshCwIcon />
                 {gt`Reload latest`}
@@ -1269,7 +1465,12 @@ export function MemoryPanel({
             <CircleAlertIcon />
             <AlertDescription>{memory.error}</AlertDescription>
             <AlertAction>
-              <Button type="button" size="micro" variant="ghost-muted" onClick={retryLoad}>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                onClick={() => void reloadFile()}
+              >
                 <RefreshCwIcon />
                 {gt`Retry`}
               </Button>
@@ -1304,10 +1505,7 @@ export function MemoryPanel({
               size="sm"
               variant="outline"
               disabled={memory.loading || memory.saving}
-              onClick={() => {
-                dispatch({ type: "load-started" });
-                setReloadToken((value) => value + 1);
-              }}
+              onClick={() => void reloadFile()}
             >
               <RefreshCwIcon />
               {gt`Reload`}
@@ -1380,7 +1578,7 @@ export function MemoryPanel({
                   size="micro"
                   variant="outline"
                   disabled={memory.loading || memory.saving}
-                  onClick={() => void undoRevision(revision.revision)}
+                  onClick={() => void restoreRevision(revision.revision)}
                 >
                   <Undo2Icon />
                   {gt`Restore`}
@@ -1690,7 +1888,7 @@ export function AutomationsPanel({
             value={timeZone}
             disabled={busy !== null}
             onChange={(event) => setTimeZone(event.currentTarget.value)}
-            placeholder={gt`America/New_York`}
+            placeholder={defaultAutomationTimeZone()}
             aria-label={gt`Automation time zone`}
           />
         </div>
@@ -1768,23 +1966,6 @@ function connectorStatusVariant(
   }
 }
 
-function connectorStatusLabel(
-  gt: ReturnType<typeof useGT>,
-  status: BotConnectorAccountView["status"],
-): string {
-  switch (status) {
-    case "paired":
-    case "configured":
-      return gt`Connected`;
-    case "disconnected":
-      return gt`Disconnected`;
-    case "revoked":
-      return gt`Removed`;
-    case "error":
-      return gt`Needs attention`;
-  }
-}
-
 function connectorPlatformLabel(
   gt: ReturnType<typeof useGT>,
   platform: BotConnectorPlatform,
@@ -1849,17 +2030,19 @@ export function ConnectorsPanel({
       .finally(() => setBusy(null));
   };
 
-  const disconnect = (account: BotConnectorAccountView) => {
+  const disconnect = async (account: BotConnectorAccountView) => {
     if (busy !== null) return;
+    const confirmed = await confirmAction(
+      gt`Disconnect ${{ account: account.displayName || account.externalAccountId }}? This stops messages from this account.`,
+    );
+    if (!confirmed) return;
     setBusy(`disconnect:${account.accountId}`);
     setError(null);
-    void useBotsStore
+    const result = await useBotsStore
       .getState()
-      .disconnectConnector(account.platform, account.accountId)
-      .then((result) => {
-        if (!result.ok) setError(result.error.message);
-      })
-      .finally(() => setBusy(null));
+      .disconnectConnector(account.platform, account.accountId);
+    if (!result.ok) setError(result.error.message);
+    setBusy(null);
   };
 
   const platformItems = [
@@ -1917,7 +2100,7 @@ export function ConnectorsPanel({
                 </span>
               </div>
               <Badge size="sm" variant={connectorStatusVariant(account.status)}>
-                {connectorStatusLabel(gt, account.status)}
+                {botConnectorStatusLabel(account.status)}
               </Badge>
               {account.status === "paired" || account.status === "configured" ? (
                 <Button
@@ -1925,7 +2108,7 @@ export function ConnectorsPanel({
                   size="micro"
                   variant="outline"
                   disabled={busy !== null}
-                  onClick={() => disconnect(account)}
+                  onClick={() => void disconnect(account)}
                 >
                   {gt`Disconnect`}
                 </Button>
@@ -2331,7 +2514,7 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
 
           {selectedThreadId !== null ? (
             <div className="flex flex-col gap-2">
-              {controller.groupMessagesHasMore && messages.length > 0 ? (
+              {controller.groupMessagesHasMoreOlder && messages.length > 0 ? (
                 <div>
                   <Button
                     type="button"

@@ -66,24 +66,27 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   botChangeTouchesBot,
   botChatThreadState,
   botConnectorAccountSummaryFromView,
+  botErrorMessage,
   botGroupEarliestSequence,
-  botGroupLatestSequence,
+  botGroupScopeMatches,
   botSideChatsFromViews,
   botSummaryFromRecord,
   botWaitAnswerIntentKey,
   botWorkerBindingsFromViews,
   botWorkerBindingId,
   botWorkerKey,
-  botWorkerSummaryFromView,
+  botWorkerSummariesFromViews,
   botCreateInputFromDraft,
   mergeBotGroupMessages,
+  nextBotGroupAfterSequence,
+  resolveBotReconfirmTargetEnvironmentId,
   BOT_GROUP_MESSAGE_OPERATION,
   BOT_WAIT_ANSWER_OPERATION,
   botCoordinatorStateFromSwitch,
@@ -124,8 +127,10 @@ import {
   type BotChatThreadTarget,
   type BotConnectorAccountSummary,
   type BotConnectorConnectDraftInput,
-  type BotRpcFailure,
+  type BotGroupActiveScope,
   type BotGroupCreateDraftInput,
+  type BotGroupScopeToken,
+  type BotRpcFailure,
   type BotSwitchGateState,
   type BotVersionConflict,
   type BotWaitDecisionInput,
@@ -193,6 +198,7 @@ const openBotRpcClient = Effect.fn("openBotRpcClient")(function* (
 
 type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>["rpcClient"];
 type BotGetResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.get]>>;
+type BotUpdateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.update]>>;
 type BotCreateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.create]>>;
 type BotTemplatesResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.templatesList]>
@@ -568,6 +574,8 @@ const botWaitAnswers = createBotIdempotencyRegistry();
 const botGroupMessages = createBotIdempotencyRegistry();
 // One request id per move intent: a retried move asks the server for its stored result.
 const botSwitchMoves = createBotIdempotencyRegistry();
+// One request id per status toggle intent: a retried pause/resume replays instead of repeating.
+const botStatusUpdates = createBotIdempotencyRegistry();
 // A second tap on Send joins the first in-flight RPC instead of posting the same text twice.
 const botGroupMessageSends = new Map<
   string,
@@ -576,8 +584,10 @@ const botGroupMessageSends = new Map<
 
 type BotChangesListener = (changes: ReadonlyArray<BotResourceChangeView>) => void;
 type BotChangesResetListener = () => void;
+type BotChangesErrorListener = (message: string) => void;
 const botChangesListeners = new Set<BotChangesListener>();
 const botChangesResetListeners = new Set<BotChangesResetListener>();
+const botChangesErrorListeners = new Set<BotChangesErrorListener>();
 let activeBotChangesConsumers = 0;
 let sharedBotChangesSync: BotChangesSync | null = null;
 
@@ -617,6 +627,10 @@ function getSharedBotChangesSync(): BotChangesSync {
     },
     onResetRequired: () => {
       for (const listener of Array.from(botChangesResetListeners)) listener();
+    },
+    onError: (error) => {
+      const message = botErrorMessage(error);
+      for (const listener of Array.from(botChangesErrorListeners)) listener(message);
     },
   });
   return sharedBotChangesSync;
@@ -747,7 +761,7 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
     comments: view.itemCommentsByItemId,
     waits: view.waits,
     now: view.now,
-    workers: view.workers.map(botWorkerSummaryFromView),
+    workers: botWorkerSummariesFromViews(view.workers),
     workerBindings: botWorkerBindingsFromViews(view.workers),
     // The trace ships inside the same snapshot, so `frozen_unknown` needs no second round trip.
     actions: view.actions ?? [],
@@ -828,12 +842,15 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       if (changes.length > 0) setRefreshKey((key) => key + 1);
     };
     const resetListener: BotChangesResetListener = () => setRefreshKey((key) => key + 1);
+    const errorListener: BotChangesErrorListener = (message) => setError(message);
     botChangesListeners.add(listener);
     botChangesResetListeners.add(resetListener);
+    botChangesErrorListeners.add(errorListener);
     const release = retainBotChangesSync();
     return () => {
       botChangesListeners.delete(listener);
       botChangesResetListeners.delete(resetListener);
+      botChangesErrorListeners.delete(errorListener);
       release();
     };
   }, [environmentId, active]);
@@ -984,11 +1001,11 @@ export function useBotHome(
   const [groupThreadsLoading, setGroupThreadsLoading] = useState(false);
   const [groupThreadsError, setGroupThreadsError] = useState<string | null>(null);
   const [groupMessages, setGroupMessages] = useState<ReadonlyArray<BotGroupMessageView>>([]);
-  const [groupMessagesHasMore, setGroupMessagesHasMore] = useState(false);
+  const [groupMessagesHasMoreOlder, setGroupMessagesHasMoreOlder] = useState(false);
   const [groupMessagesLoading, setGroupMessagesLoading] = useState(false);
   const [groupMessagesLoaded, setGroupMessagesLoaded] = useState(false);
   const [groupMessagesError, setGroupMessagesError] = useState<string | null>(null);
-  const [groupMessagesLatestSequence, setGroupMessagesLatestSequence] = useState(0);
+  const [groupMessagesAfterSequence, setGroupMessagesAfterSequence] = useState(0);
   const [groupRunStop, setGroupRunStop] = useState<BotGroupRunStopView | null>(null);
   const [switchGate, setSwitchGate] = useState<BotSwitchGateState>({
     preflight: null,
@@ -1005,11 +1022,55 @@ export function useBotHome(
   const [error, setError] = useState<string | null>(null);
   const [disabled, setDisabled] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const groupMessagesAfterSequenceRef = useRef(0);
+  const activeGroupScopeRef = useRef<BotGroupActiveScope>({
+    environmentId: null,
+    groupId: null,
+    threadId: null,
+  });
+
+  const setGroupAfterSequence = (next: number) => {
+    groupMessagesAfterSequenceRef.current = next;
+    setGroupMessagesAfterSequence(next);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the async scope token aligned with the selected bot, group and thread
+  useEffect(() => {
+    activeGroupScopeRef.current = {
+      environmentId: environmentId === null ? null : String(environmentId),
+      groupId: selectedGroupId,
+      threadId: selectedGroupThreadId,
+    };
+  }, [environmentId, selectedGroupId, selectedGroupThreadId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a newly selected bot must not inherit the previous one's scratch state
   useEffect(() => {
+    activeGroupScopeRef.current = {
+      environmentId: environmentId === null ? null : String(environmentId),
+      groupId: null,
+      threadId: null,
+    };
+    groupMessagesAfterSequenceRef.current = 0;
     // oxlint-disable-next-line react/set-state-in-effect -- a different bot or environment starts with no preflight, group history, backup or import result
     setSwitchGate({ preflight: null, switch: null });
+    setBot(null);
+    setHomeChat(null);
+    setItems([]);
+    setNow(null);
+    setSideChats([]);
+    setComments({});
+    setWaits([]);
+    setThreadControl(null);
+    setWorkers([]);
+    setWorkerBindings({});
+    setActions([]);
+    setAutomations([]);
+    setConnectorAccounts([]);
+    setGroups([]);
+    setCoordinatorStatus(null);
+    setError(null);
+    setDisabled(false);
+    setLoading(false);
     setSelectedGroupId(null);
     setSelectedGroupThreadId(null);
     setGroupThreads([]);
@@ -1017,11 +1078,11 @@ export function useBotHome(
     setGroupThreadsLoading(false);
     setGroupThreadsError(null);
     setGroupMessages([]);
-    setGroupMessagesHasMore(false);
+    setGroupMessagesHasMoreOlder(false);
     setGroupMessagesLoading(false);
     setGroupMessagesLoaded(false);
     setGroupMessagesError(null);
-    setGroupMessagesLatestSequence(0);
+    setGroupMessagesAfterSequence(0);
     setGroupRunStop(null);
     setBackupManifest(null);
     setBackupVerification(null);
@@ -1090,12 +1151,15 @@ export function useBotHome(
       }
     };
     const resetListener: BotChangesResetListener = () => setRefreshKey((key) => key + 1);
+    const errorListener: BotChangesErrorListener = (message) => setError(message);
     botChangesListeners.add(listener);
     botChangesResetListeners.add(resetListener);
+    botChangesErrorListeners.add(errorListener);
     const release = retainBotChangesSync();
     return () => {
       botChangesListeners.delete(listener);
       botChangesResetListeners.delete(resetListener);
+      botChangesErrorListeners.delete(errorListener);
       release();
     };
   }, [environmentId, botId, active]);
@@ -1109,6 +1173,11 @@ export function useBotHome(
       setGroupThreadsLoading(false);
       setGroupThreadsError(null);
       setSelectedGroupThreadId(null);
+      activeGroupScopeRef.current = {
+        environmentId: environmentId === null ? null : String(environmentId),
+        groupId: null,
+        threadId: null,
+      };
       return;
     }
     let cancelled = false;
@@ -1117,6 +1186,11 @@ export function useBotHome(
     setGroupThreadsError(null);
     setGroupThreadsLoading(true);
     setSelectedGroupThreadId(null);
+    activeGroupScopeRef.current = {
+      environmentId: String(environmentId),
+      groupId: selectedGroupId,
+      threadId: null,
+    };
     void runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.groupsThreadsList]({ groupId: selectedGroupId }),
     ).then((result: BotCallResult<BotGroupThreadsListResult>) => {
@@ -1129,6 +1203,11 @@ export function useBotHome(
       setGroupThreads(result.value.threads);
       setGroupThreadsCursor(result.value.nextCursor);
       setSelectedGroupThreadId(result.value.threads[0]?.id ?? null);
+      activeGroupScopeRef.current = {
+        environmentId: String(environmentId),
+        groupId: selectedGroupId,
+        threadId: result.value.threads[0]?.id ?? null,
+      };
     });
     return () => {
       cancelled = true;
@@ -1140,20 +1219,22 @@ export function useBotHome(
     if (environmentId === null || selectedGroupId === null || selectedGroupThreadId === null) {
       // oxlint-disable-next-line react/set-state-in-effect -- clearing messages when no thread is selected
       setGroupMessages([]);
-      setGroupMessagesHasMore(false);
+      setGroupMessagesHasMoreOlder(false);
       setGroupMessagesLoading(false);
       setGroupMessagesLoaded(false);
       setGroupMessagesError(null);
-      setGroupMessagesLatestSequence(0);
+      groupMessagesAfterSequenceRef.current = 0;
+      setGroupMessagesAfterSequence(0);
       return;
     }
     let cancelled = false;
     setGroupMessages([]);
-    setGroupMessagesHasMore(false);
+    setGroupMessagesHasMoreOlder(false);
     setGroupMessagesError(null);
     setGroupMessagesLoading(true);
     setGroupMessagesLoaded(false);
-    setGroupMessagesLatestSequence(0);
+    groupMessagesAfterSequenceRef.current = 0;
+    setGroupMessagesAfterSequence(0);
     void runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.groupsMessagesList]({
         groupId: selectedGroupId,
@@ -1168,10 +1249,10 @@ export function useBotHome(
         return;
       }
       setGroupMessages(result.value.messages);
-      setGroupMessagesHasMore(result.value.hasMore);
-      setGroupMessagesLatestSequence(
-        Math.max(result.value.latestSequence, botGroupLatestSequence(result.value.messages)),
-      );
+      setGroupMessagesHasMoreOlder(result.value.hasMoreOlder);
+      const nextAfterSequence = nextBotGroupAfterSequence(result.value);
+      groupMessagesAfterSequenceRef.current = nextAfterSequence;
+      setGroupMessagesAfterSequence(nextAfterSequence);
     });
     return () => {
       cancelled = true;
@@ -1189,24 +1270,44 @@ export function useBotHome(
     ) {
       return;
     }
+    const threadId = selectedGroupThreadId;
+    const scope: BotGroupScopeToken = {
+      environmentId: String(environmentId),
+      groupId: selectedGroupId,
+      threadId,
+    };
     let cancelled = false;
+    let polling = false;
     const poll = async () => {
-      const result = await runBotAction(environmentId, (client) =>
-        client[BOT_WS_METHODS.groupsMessagesList]({
-          groupId: selectedGroupId,
-          threadId: selectedGroupThreadId,
-          afterSequence: groupMessagesLatestSequence,
-        }),
-      );
-      if (cancelled || !result.ok) return;
-      const page = result.value;
-      if (page.messages.length > 0) {
-        setGroupMessages((current) => mergeBotGroupMessages(current, page.messages));
-      }
-      const nextSequence = Math.max(page.latestSequence, botGroupLatestSequence(page.messages));
-      setGroupMessagesLatestSequence((current) =>
-        nextSequence > current ? nextSequence : current,
-      );
+      if (polling || cancelled) return;
+      polling = true;
+      const drain = async () => {
+        let cursor = groupMessagesAfterSequenceRef.current;
+        let draining = true;
+        while (draining) {
+          const result = await runBotAction(environmentId, (client) =>
+            client[BOT_WS_METHODS.groupsMessagesList]({
+              groupId: scope.groupId,
+              threadId,
+              afterSequence: cursor,
+            }),
+          );
+          if (cancelled || !botGroupScopeMatches(activeGroupScopeRef.current, scope)) return;
+          if (!result.ok) return;
+          const page = result.value;
+          if (page.messages.length > 0) {
+            setGroupMessages((current) => mergeBotGroupMessages(current, page.messages));
+          }
+          const nextCursor = nextBotGroupAfterSequence(page);
+          const advanced = nextCursor > cursor;
+          cursor = nextCursor;
+          groupMessagesAfterSequenceRef.current = nextCursor;
+          setGroupMessagesAfterSequence(nextCursor);
+          if (!page.hasMoreNewer || !advanced) draining = false;
+        }
+      };
+      await drain();
+      polling = false;
     };
     const timer = setInterval(() => {
       void poll();
@@ -1215,14 +1316,7 @@ export function useBotHome(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [
-    environmentId,
-    selectedGroupId,
-    selectedGroupThreadId,
-    groupMessagesLoaded,
-    groupMessagesLatestSequence,
-    active,
-  ]);
+  }, [environmentId, selectedGroupId, selectedGroupThreadId, groupMessagesLoaded, active]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
@@ -1533,9 +1627,11 @@ export function useBotHome(
 
   const applyThreadControl = (control: BotThreadControlView) => {
     setThreadControl(control);
+    const controlThreadId = control.threadId;
+    if (controlThreadId === null) return;
     const bindingId = control.bindingId;
     if (bindingId !== null) {
-      const key = botWorkerKey(String(control.environmentId), String(control.threadId));
+      const key = botWorkerKey(String(control.environmentId), String(controlThreadId));
       setWorkerBindings((current) => ({ ...current, [key]: bindingId }));
     }
     if (control.botId === null) return;
@@ -1545,7 +1641,7 @@ export function useBotHome(
       const index = current.findIndex(
         (candidate) =>
           candidate.environmentId === control.environmentId &&
-          candidate.threadId === control.threadId,
+          candidate.threadId === controlThreadId,
       );
       if (index === -1) {
         return [
@@ -1553,7 +1649,7 @@ export function useBotHome(
           {
             botId: botIdForControl,
             environmentId: control.environmentId,
-            threadId: control.threadId,
+            threadId: controlThreadId,
             controlState: control.state,
             controlVersion: control.controlVersion,
             status: "unknown",
@@ -1731,38 +1827,55 @@ export function useBotHome(
 
   const selectGroup = (groupId: string | null) => {
     if (groupId === selectedGroupId) return;
+    activeGroupScopeRef.current = {
+      environmentId: environmentId === null ? null : String(environmentId),
+      groupId,
+      threadId: null,
+    };
     setSelectedGroupId(groupId);
     setSelectedGroupThreadId(null);
     setGroupThreads([]);
     setGroupThreadsCursor(null);
     setGroupThreadsError(null);
     setGroupMessages([]);
-    setGroupMessagesHasMore(false);
+    setGroupMessagesHasMoreOlder(false);
     setGroupMessagesLoaded(false);
     setGroupMessagesError(null);
-    setGroupMessagesLatestSequence(0);
+    setGroupAfterSequence(0);
   };
 
   const selectGroupThread = (threadId: string | null) => {
     if (threadId === selectedGroupThreadId) return;
+    activeGroupScopeRef.current = {
+      environmentId: environmentId === null ? null : String(environmentId),
+      groupId: selectedGroupId,
+      threadId,
+    };
     setSelectedGroupThreadId(threadId);
     setGroupMessages([]);
-    setGroupMessagesHasMore(false);
+    setGroupMessagesHasMoreOlder(false);
     setGroupMessagesLoaded(false);
     setGroupMessagesError(null);
-    setGroupMessagesLatestSequence(0);
+    setGroupAfterSequence(0);
   };
 
   const loadMoreGroupThreads = async (): Promise<void> => {
     if (environmentId === null || selectedGroupId === null || groupThreadsCursor === null) return;
+    const scope: BotGroupScopeToken = {
+      environmentId: String(environmentId),
+      groupId: selectedGroupId,
+      threadId: selectedGroupThreadId,
+    };
+    const cursor = groupThreadsCursor;
     setGroupThreadsLoading(true);
     setGroupThreadsError(null);
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.groupsThreadsList]({
-        groupId: selectedGroupId,
-        cursor: groupThreadsCursor,
+        groupId: scope.groupId,
+        cursor,
       }),
     );
+    if (!botGroupScopeMatches(activeGroupScopeRef.current, scope)) return;
     setGroupThreadsLoading(false);
     if (!result.ok) {
       setGroupThreadsError(result.error.message);
@@ -1782,29 +1895,35 @@ export function useBotHome(
       environmentId === null ||
       selectedGroupId === null ||
       selectedGroupThreadId === null ||
-      !groupMessagesHasMore
+      !groupMessagesHasMoreOlder
     ) {
       return;
     }
     const beforeSequence = botGroupEarliestSequence(groupMessages);
     if (beforeSequence === null) return;
+    const threadId = selectedGroupThreadId;
+    const scope: BotGroupScopeToken = {
+      environmentId: String(environmentId),
+      groupId: selectedGroupId,
+      threadId,
+    };
     setGroupMessagesLoading(true);
     setGroupMessagesError(null);
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.groupsMessagesList]({
-        groupId: selectedGroupId,
-        threadId: selectedGroupThreadId,
+        groupId: scope.groupId,
+        threadId,
         beforeSequence,
       }),
     );
+    if (!botGroupScopeMatches(activeGroupScopeRef.current, scope)) return;
     setGroupMessagesLoading(false);
     if (!result.ok) {
       setGroupMessagesError(result.error.message);
       return;
     }
     setGroupMessages((current) => mergeBotGroupMessages(current, result.value.messages));
-    setGroupMessagesHasMore(result.value.hasMore);
-    setGroupMessagesLatestSequence((current) => Math.max(current, result.value.latestSequence));
+    setGroupMessagesHasMoreOlder(result.value.hasMoreOlder);
   };
 
   const createGroup = async (
@@ -1852,6 +1971,11 @@ export function useBotHome(
     intentKey: string,
   ): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
     if (environmentId === null) return null;
+    const scope: BotGroupScopeToken = {
+      environmentId: String(environmentId),
+      groupId: selectedGroupId ?? input.groupId,
+      threadId: selectedGroupThreadId ?? input.threadId,
+    };
     const clientRequestId = botGroupMessages.clientRequestIdFor(
       BOT_GROUP_MESSAGE_OPERATION,
       intentKey,
@@ -1872,12 +1996,10 @@ export function useBotHome(
     if (result.ok) {
       // The server accepted this text; the next send of it is a new intent, not a replay.
       botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
+      if (!botGroupScopeMatches(activeGroupScopeRef.current, scope)) return result;
       const sent = result.value.message;
-      if (sent.groupId === selectedGroupId && sent.threadId === selectedGroupThreadId) {
+      if (sent.groupId === scope.groupId && sent.threadId === scope.threadId) {
         setGroupMessages((current) => mergeBotGroupMessages(current, [sent]));
-        setGroupMessagesLatestSequence((current) =>
-          Math.max(current, sent.sequence, result.value.message.sequence),
-        );
       }
       setGroupRunStop(null);
       refresh();
@@ -2068,10 +2190,14 @@ export function useBotHome(
     targetEnvironmentId?: string | null,
   ): Promise<BotCallResult<BotSwitchReconfirmResult> | null> => {
     if (botId === null) return null;
-    const target = (targetEnvironmentId ?? coordinatorStatus?.activeMachineId ?? "").trim();
+    const rawTarget = (targetEnvironmentId ?? coordinatorStatus?.activeMachineId ?? "").trim();
+    const target = resolveBotReconfirmTargetEnvironmentId({
+      activeMachineId: rawTarget,
+      localEnvironmentId: environmentId === null ? null : String(environmentId),
+    });
     const payload = buildBotSwitchReconfirmPayload({
       botId: String(botId),
-      targetEnvironmentId: target,
+      targetEnvironmentId: target ?? "",
       expectedEpoch: coordinatorStatus?.activeEpoch ?? null,
     });
     if (!payload.ok) return validationFailure(payload.message);
@@ -2081,6 +2207,28 @@ export function useBotHome(
     if (result.ok) {
       setCoordinatorStatus(result.value);
       setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
+      refresh();
+    }
+    return result;
+  };
+
+  const setBotStatus = async (
+    status: "active" | "paused",
+  ): Promise<BotCallResult<BotUpdateResult> | null> => {
+    if (botId === null) return null;
+    const wireBotId = String(botId);
+    const intentKey = `${wireBotId}|${status}`;
+    const clientRequestId = botStatusUpdates.clientRequestIdFor(BOT_WS_METHODS.update, intentKey);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.update]({
+        botId,
+        status,
+        clientRequestId,
+      }),
+    );
+    if (result.ok) {
+      botStatusUpdates.acknowledge(BOT_WS_METHODS.update, intentKey);
+      setBot(result.value.bot);
       refresh();
     }
     return result;
@@ -2226,10 +2374,10 @@ export function useBotHome(
     groupThreadsLoading,
     groupThreadsError,
     groupMessages,
-    groupMessagesHasMore,
+    groupMessagesHasMoreOlder,
     groupMessagesLoading,
     groupMessagesError,
-    groupMessagesLatestSequence,
+    groupMessagesAfterSequence,
     groupRunStop,
     switchGate,
     backupManifest,
@@ -2274,6 +2422,7 @@ export function useBotHome(
     moveBot,
     cancelSwitch,
     reconfirmCoordinator,
+    setBotStatus,
     createBackup,
     verifyBackup,
     planImport,

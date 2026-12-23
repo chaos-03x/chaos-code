@@ -4,9 +4,20 @@ import {
   type BotChangesListView,
   type BotResourceChangeView,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { createBotChangesSync, createBotEnvironmentController } from "./index.ts";
+import {
+  BOT_CHANGES_SYNC_MAX_BACKOFF_MS,
+  botActionStatusLabel,
+  botConnectorStatusLabel,
+  botIsApprovalWaitKind,
+  botItemStatusLabel,
+  botWaitKindLabel,
+  botWorkerRunStatusLabel,
+  createBotChangesSync,
+  createBotEnvironmentController,
+  isBotWorkerActiveRunStatus,
+} from "./index.ts";
 
 const environmentId = EnvironmentId.make("environment:changes-sync-test");
 const otherEnvironmentId = EnvironmentId.make("environment:changes-sync-other");
@@ -63,6 +74,11 @@ const flush = async (): Promise<void> => {
 };
 
 describe("createBotChangesSync", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   it("drains multiple truncated pages with a strictly advancing cursor and relevant updates", async () => {
     const guard = createBotEnvironmentController();
     guard.selectEnvironment(environmentId);
@@ -400,5 +416,155 @@ describe("createBotChangesSync", () => {
     expect(result.error).toBeInstanceOf(Error);
     expect(result.cursor).toBe(6);
     expect(sync.getCursor()).toBe(6);
+  });
+
+  it("backs off exponentially with jitter on consecutive poll errors and resets after success", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    const guard = createBotEnvironmentController();
+    guard.selectEnvironment(environmentId);
+    let calls = 0;
+    let failing = true;
+    const sync = createBotChangesSync({
+      invoke: async () => {
+        calls += 1;
+        if (failing) throw new Error("socket closed");
+        return page({ latestSeq: 0, changes: [] });
+      },
+      guard,
+      getScope: () => ({ environmentId, selectedBotId: botOne }),
+      onRelevantChanges: () => undefined,
+      onResetRequired: () => undefined,
+      pollIntervalMs: 1000,
+    });
+    const stop = sync.start();
+    expect(calls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(1);
+    expect(BOT_CHANGES_SYNC_MAX_BACKOFF_MS).toBe(30_000);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(calls).toBe(3);
+    failing = false;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(4);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(5);
+    stop();
+  });
+
+  it("pauses polling on terminal auth or disabled errors and resumes on pollNow or resetCursor", async () => {
+    vi.useFakeTimers();
+    const guard = createBotEnvironmentController();
+    guard.selectEnvironment(environmentId);
+    let calls = 0;
+    let terminal = true;
+    const errors: Array<unknown> = [];
+    const sync = createBotChangesSync({
+      invoke: async () => {
+        calls += 1;
+        if (terminal) {
+          const error = new Error("Bots are disabled on this server.");
+          Object.assign(error, { _tag: "BotRuntimeError" });
+          throw error;
+        }
+        return page({ latestSeq: 0, changes: [] });
+      },
+      guard,
+      getScope: () => ({ environmentId, selectedBotId: botOne }),
+      onRelevantChanges: () => undefined,
+      onResetRequired: () => undefined,
+      onError: (error) => {
+        errors.push(error);
+      },
+      pollIntervalMs: 1000,
+    });
+    const stop = sync.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(1);
+    expect(errors).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(calls).toBe(1);
+
+    const failedAgain = await sync.pollNow();
+    expect(calls).toBe(2);
+    expect(failedAgain.error).toBeDefined();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toBe(2);
+
+    terminal = false;
+    const resumed = await sync.pollNow();
+    expect(resumed.error).toBeUndefined();
+    expect(calls).toBe(3);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(4);
+
+    terminal = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(5);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toBe(5);
+
+    terminal = false;
+    sync.resetCursor();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(6);
+    stop();
+  });
+});
+
+describe("bot plain-language status copy", () => {
+  it("maps item, worker, connector, action and wait statuses and approval waits", () => {
+    expect(isBotWorkerActiveRunStatus("running")).toBe(true);
+    expect(isBotWorkerActiveRunStatus("waiting")).toBe(true);
+    expect(isBotWorkerActiveRunStatus("idle")).toBe(false);
+
+    expect(botItemStatusLabel("open")).toBe("Open");
+    expect(botItemStatusLabel("planned")).toBe("Queued");
+    expect(botItemStatusLabel("in_progress")).toBe("Working");
+    expect(botItemStatusLabel("running")).toBe("Working");
+    expect(botItemStatusLabel("waiting")).toBe("Waiting");
+    expect(botItemStatusLabel("needs_you")).toBe("Needs you");
+    expect(botItemStatusLabel("done")).toBe("Done");
+    expect(botItemStatusLabel("completed")).toBe("Done");
+    expect(botItemStatusLabel("cancelled")).toBe("Canceled");
+    expect(botItemStatusLabel("canceled")).toBe("Canceled");
+    expect(botItemStatusLabel("failed")).toBe("Failed");
+
+    expect(botWorkerRunStatusLabel("running")).toBe("Working");
+    expect(botWorkerRunStatusLabel("waiting")).toBe("Waiting");
+    expect(botWorkerRunStatusLabel("idle")).toBe("Idle");
+    expect(botWorkerRunStatusLabel("completed")).toBe("Done");
+    expect(botWorkerRunStatusLabel("failed")).toBe("Failed");
+    expect(botWorkerRunStatusLabel("unknown")).toBe("Status unavailable");
+
+    expect(botConnectorStatusLabel("configured")).toBe("Connected");
+    expect(botConnectorStatusLabel("paired")).toBe("Connected");
+    expect(botConnectorStatusLabel("disconnected")).toBe("Disconnected");
+    expect(botConnectorStatusLabel("revoked")).toBe("Removed");
+    expect(botConnectorStatusLabel("error")).toBe("Needs attention");
+
+    expect(botActionStatusLabel("pending")).toBe("Pending");
+    expect(botActionStatusLabel("dispatched_unknown")).toBe("Dispatch unconfirmed");
+    expect(botActionStatusLabel("frozen_unknown")).toBe("Frozen, unknown");
+    expect(botActionStatusLabel("completed")).toBe("Completed");
+    expect(botActionStatusLabel("cancelled")).toBe("Canceled");
+    expect(botActionStatusLabel("rejected")).toBe("Rejected");
+
+    expect(botWaitKindLabel("waiting_chat")).not.toContain("_");
+    expect(botWaitKindLabel("owner_action")).not.toContain("_");
+    expect(botWaitKindLabel("approval")).toBe("Approval");
+    expect(botIsApprovalWaitKind("approval")).toBe(true);
+    expect(botIsApprovalWaitKind("owner_action")).toBe(false);
+    expect(botIsApprovalWaitKind("waiting_chat")).toBe(false);
   });
 });

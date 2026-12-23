@@ -21,6 +21,7 @@ import {
   applyBotSnapshotUpdate,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
+  botIsApprovalWaitKind,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
@@ -43,12 +44,15 @@ import {
   botChatThreadState,
   botConnectorAccountSummaryFromView,
   botCoordinatorStateFromSwitch,
+  botCreateDisabled,
   botCreateInputFromDraft,
   botErrorMessage,
   botGroupEarliestSequence,
   botGroupLatestSequence,
+  botGroupScopeMatches,
   botGroupThreadsForGroup,
   botHomeChatFromViews,
+  botImportApplyReady,
   botImportApplySummary,
   botItemSummaryFromView,
   botImportPlanSummary,
@@ -63,7 +67,9 @@ import {
   botSwitchGateAfterPreflight,
   botSwitchGateAfterSwitch,
   botSwitchInitiateBlockedReason,
+  botSwitchMovesAllowed,
   botSwitchPreflightSatisfied,
+  botTemplatePrefill,
   botVersionConflict,
   botWaitAnswerIntentKey,
   botWaitAnswerNotice,
@@ -73,8 +79,14 @@ import {
   botWorkerLatestRunId,
   botWorkerRunStatusFromView,
   botWorkerStage,
+  botWorkerSummariesFromViews,
   botWorkerSummaryFromView,
+  defaultAutomationTimeZone,
+  isBotSentinelMachineId,
   mergeBotGroupMessages,
+  nextBotGroupAfterSequence,
+  resolveBotReconfirmTargetEnvironmentId,
+  sortBotNeedsApprovalFirst,
   sortBotWorkersForProgress,
   BOT_WAIT_ANSWER_OPERATION,
   buildBotActionRecheckRequest,
@@ -484,6 +496,18 @@ describe("bot live list helpers", () => {
       latestRunId: null,
       updatedAt: "2026-12-22T00:00:00.000Z",
     });
+    // A worker whose server-created thread id has not landed yet is not openable.
+    const unbound: BotWorkerViewLike = {
+      ...view,
+      workerThreadId: null,
+      outboxActionId: null,
+      control: { state: "bot_managed", controlVersion: 1, threadId: null },
+    };
+    expect(botWorkerSummaryFromView(unbound)).toBeNull();
+    expect(botWorkerSummariesFromViews([view, unbound])).toHaveLength(1);
+    expect(botWorkerBindingsFromViews([view, unbound])).toEqual({
+      [`${ENVIRONMENT_ID}:${THREAD_ID}`]: "binding-1",
+    });
     expect(botWorkerRunStatusFromView(view)).toBe("unknown");
     expect(botWorkerRunStatusFromView({ ...view, runStatus: "idle" })).toBe("idle");
     expect(botWorkerRunStatusFromView({ ...view, runStatus: "waiting" })).toBe("waiting");
@@ -524,12 +548,12 @@ describe("bot live list helpers", () => {
           control: { state, controlVersion: 9 },
           runStatus,
         });
-        expect(summary.controlState).toBe(state);
-        expect(summary.status).toBe(runStatus);
+        expect(summary?.controlState).toBe(state);
+        expect(summary?.status).toBe(runStatus);
       }
     }
     expect(
-      botWorkerSummaryFromView({ ...base, runStatus: "failed", latestRunId: "" }).latestRunId,
+      botWorkerSummaryFromView({ ...base, runStatus: "failed", latestRunId: "" })?.latestRunId,
     ).toBeNull();
     expect(
       botWorkerSummaryFromView({ ...base, runStatus: "failed", latestRunId: null }),
@@ -553,10 +577,10 @@ describe("bot live list helpers", () => {
         updatedAt: "2026-12-22T00:00:00.000Z",
         control: { state, controlVersion: 2 },
       });
-      expect(summary.controlState).toBe(state);
-      expect(summary.status).toBe("unknown");
-      expect(summary.status).not.toBe("running");
-      expect(summary.status).not.toBe("completed");
+      expect(summary?.controlState).toBe(state);
+      expect(summary?.status).toBe("unknown");
+      expect(summary?.status).not.toBe("running");
+      expect(summary?.status).not.toBe("completed");
     }
   });
 
@@ -2081,8 +2105,12 @@ describe("coordinator switch gate", () => {
     expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
     // Reconfirm is offered exactly while a commit or restore left the coordinator recovering.
     expect(screen).toContain('props.coordinator?.status === "recovering"');
-    expect(screen).not.toContain("label={gt`Cancel switch`}");
+    expect(screen).toContain("Cancel switch");
     expect(screen).not.toContain("label={gt`Reconfirm coordinator`}");
+    expect(screen).toContain("botSwitchMovesAllowed(");
+    expect(screen).toContain("resolveBotReconfirmTargetEnvironmentId(");
+    expect(screen).toContain("Pause Bot");
+    expect(screen).toContain("Resume Bot");
   });
 
   it("clears every per-bot scratch state when the bot or environment changes", () => {
@@ -2092,14 +2120,25 @@ describe("coordinator switch gate", () => {
       hook.indexOf("}, [environmentId, botId]);"),
     );
     for (const setter of [
+      "setBot(null)",
+      "setHomeChat(null)",
+      "setItems([])",
+      "setNow(null)",
+      "setWaits([])",
+      "setWorkers([])",
+      "setActions([])",
+      "setAutomations([])",
+      "setConnectorAccounts([])",
+      "setGroups([])",
+      "setCoordinatorStatus(null)",
       "setSelectedGroupId(null)",
       "setSelectedGroupThreadId(null)",
       "setGroupThreads([])",
       "setGroupThreadsCursor(null)",
       "setGroupMessages([])",
-      "setGroupMessagesHasMore(false)",
+      "setGroupMessagesHasMoreOlder(false)",
       "setGroupMessagesLoaded(false)",
-      "setGroupMessagesLatestSequence(0)",
+      "setGroupMessagesAfterSequence(0)",
       "setGroupRunStop(null)",
       "setBackupManifest(null)",
       "setBackupVerification(null)",
@@ -2291,16 +2330,29 @@ describe("Orca bot create semantics", () => {
     expect(automatic.soulContent).toContain(deviceTimeZone());
   });
 
-  it("replaces the goal field with avatar, purpose, model, machine and collapsed advanced time zone", () => {
+  it("replaces the goal field with avatar, purpose, model, run on and collapsed advanced time zone", () => {
     const screen = NodeFS.readFileSync(new URL("./BotCreateScreen.tsx", import.meta.url), "utf8");
     expect(screen).toContain("BOT_MASCOT_CHOICES");
-    expect(screen).toContain("Who is this bot & what is it responsible for?");
+    expect(screen).toContain("Purpose");
+    expect(screen).toContain("What is this bot responsible for? You can change it later.");
+    expect(screen).toContain(
+      "Start with just a name and purpose, without preset skills or schedules.",
+    );
     expect(screen).toContain("modelSelection");
-    expect(screen).toContain("Default machine");
+    expect(screen).toContain("Run on");
     expect(screen).toContain("Project");
     expect(screen).toContain("useState(false)");
     expect(screen).toContain("deviceTimeZone()");
     expect(screen).toContain("setShowAdvanced");
+    expect(screen).toContain("border border-primary");
+    expect(screen).not.toContain("border-2 border-primary");
+    expect(screen).toContain("selectTemplate");
+    expect(screen).toContain("botTemplatePrefill(");
+    expect(screen).toContain("botCreateDisabled(");
+    expect(screen).toContain("onSelect={selectTemplate}");
+    // The template picker sits above the form card.
+    expect(screen.indexOf("Search templates")).toBeLessThan(screen.indexOf("Bot name"));
+    expect(screen).not.toContain("Who is this bot & what is it responsible for?");
     expect(screen).not.toContain("What should this bot look after?");
     expect(screen).not.toContain("Goal and time zone are saved when the bot is created.");
   });
@@ -2332,7 +2384,7 @@ describe("Orca machine switcher and chat-first mobile navigation", () => {
         updatedAt: SNAPSHOT_TIMESTAMP,
         control: { state: controlState, controlVersion: 1 },
         runStatus,
-      });
+      })!;
     const workers = [
       makeWorker("done", "completed", "bot_managed"),
       makeWorker("running-taken", "running", "user_taken_over"),
@@ -2527,5 +2579,263 @@ describe("bot summaries and change sync", () => {
     expect(screen).toContain("home.loadMoreGroupThreads");
     expect(screen).toContain("home.loadEarlierGroupMessages");
     expect(screen).not.toContain("groupRoute");
+  });
+});
+
+describe("R3 mobile bot regression guards", () => {
+  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+  const createSource = NodeFS.readFileSync(
+    new URL("./BotCreateScreen.tsx", import.meta.url),
+    "utf8",
+  );
+  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
+
+  const hookFunction = (declaration: string): string => {
+    const start = hookSource.indexOf(declaration);
+    expect(start).toBeGreaterThan(-1);
+    const end = hookSource.indexOf("\n  };\n", start);
+    expect(end).toBeGreaterThan(start);
+    return hookSource.slice(start, end);
+  };
+
+  it("advances the group poll cursor to nextAfterSequence and drains hasMoreNewer", () => {
+    expect(nextBotGroupAfterSequence({ nextAfterSequence: 7 })).toBe(7);
+    expect(nextBotGroupAfterSequence({ nextAfterSequence: 12 })).toBe(12);
+    expect(hookSource).toContain("nextBotGroupAfterSequence(page)");
+    expect(hookSource).toContain("hasMoreNewer");
+    expect(hookSource).toContain("afterSequence: cursor");
+    expect(hookSource).toContain("setGroupMessagesHasMoreOlder(result.value.hasMoreOlder)");
+    expect(hookSource).not.toContain("Math.max(page.latestSequence");
+    expect(hookSource).not.toContain("setGroupMessagesLatestSequence");
+    expect(screenSource).toContain("messagesHasMoreOlder");
+    expect(screenSource).not.toContain("messagesHasMore={");
+  });
+
+  it("guards group thread, earlier-page and send state updates with the captured scope token", () => {
+    const scope = { environmentId: "env-1", groupId: "group-1", threadId: "thread-1" };
+    expect(botGroupScopeMatches(scope, scope)).toBe(true);
+    expect(botGroupScopeMatches(scope, { ...scope, groupId: "group-2" })).toBe(false);
+    expect(botGroupScopeMatches(scope, { ...scope, threadId: "thread-2" })).toBe(false);
+    expect(botGroupScopeMatches(scope, { ...scope, environmentId: "env-2" })).toBe(false);
+    expect(
+      botGroupScopeMatches({ environmentId: null, groupId: null, threadId: null }, scope),
+    ).toBe(false);
+    expect(hookSource).toContain("activeGroupScopeRef");
+    for (const declaration of [
+      "const loadMoreGroupThreads = async",
+      "const loadEarlierGroupMessages = async",
+      "const sendGroupMessageOnce = async",
+    ]) {
+      const body = hookFunction(declaration);
+      const scopeAt = body.indexOf("const scope: BotGroupScopeToken");
+      const awaitAt = body.indexOf("await runBotAction");
+      const guardAt = body.indexOf("botGroupScopeMatches(activeGroupScopeRef.current, scope)");
+      expect(scopeAt).toBeGreaterThan(-1);
+      expect(awaitAt).toBeGreaterThan(scopeAt);
+      expect(guardAt).toBeGreaterThan(awaitAt);
+    }
+  });
+
+  it("resolves recovery sentinels to a real environment before reconfirming", () => {
+    expect(isBotSentinelMachineId("restore-pending")).toBe(true);
+    expect(isBotSentinelMachineId("revoked-superseded")).toBe(true);
+    expect(isBotSentinelMachineId("environment:test")).toBe(false);
+    expect(
+      resolveBotReconfirmTargetEnvironmentId({
+        activeMachineId: "restore-pending",
+        localEnvironmentId: String(ENVIRONMENT_ID),
+      }),
+    ).toBe(String(ENVIRONMENT_ID));
+    expect(
+      resolveBotReconfirmTargetEnvironmentId({
+        activeMachineId: "revoked-superseded",
+        localEnvironmentId: null,
+        selectedTargetEnvironmentId: String(OTHER_ENVIRONMENT_ID),
+      }),
+    ).toBe(String(OTHER_ENVIRONMENT_ID));
+    expect(
+      resolveBotReconfirmTargetEnvironmentId({
+        activeMachineId: "restore-pending",
+        localEnvironmentId: null,
+      }),
+    ).toBeNull();
+    expect(
+      resolveBotReconfirmTargetEnvironmentId({
+        activeMachineId: String(ENVIRONMENT_ID),
+        localEnvironmentId: String(OTHER_ENVIRONMENT_ID),
+      }),
+    ).toBe(String(ENVIRONMENT_ID));
+
+    expect(botSwitchMovesAllowed(null)).toBe(true);
+    expect(botSwitchMovesAllowed({ status: "active" })).toBe(true);
+    expect(botSwitchMovesAllowed({ status: "recovering" })).toBe(false);
+    expect(botSwitchMovesAllowed({ status: "paused_switching" })).toBe(false);
+
+    const reconfirm = hookFunction("const reconfirmCoordinator = async");
+    expect(reconfirm).toContain("resolveBotReconfirmTargetEnvironmentId(");
+    expect(reconfirm).toContain('target ?? ""');
+    expect(reconfirm).not.toContain("restore-pending");
+    expect(reconfirm).not.toContain("revoked-superseded");
+    expect(hookSource).not.toContain("restore-pending");
+    expect(screenSource).not.toContain("restore-pending");
+    expect(screenSource).toContain("resolveBotReconfirmTargetEnvironmentId(");
+    expect(screenSource).toContain("botSwitchMovesAllowed(");
+    expect(screenSource).toContain("onCancelSwitch={home.cancelSwitch}");
+    expect(screenSource).toContain("onSetStatus={home.setBotStatus}");
+    expect(hookSource).toContain("client[BOT_WS_METHODS.update]");
+  });
+
+  it("resets every bot-scoped field in useBotHome when botId or environment changes", () => {
+    const start = hookSource.indexOf("groupMessagesAfterSequenceRef.current = 0;");
+    expect(start).toBeGreaterThan(-1);
+    const reset = hookSource.slice(start, hookSource.indexOf("}, [environmentId, botId]);", start));
+    for (const setter of [
+      "setBot(null)",
+      "setHomeChat(null)",
+      "setItems([])",
+      "setNow(null)",
+      "setSideChats([])",
+      "setComments({})",
+      "setWaits([])",
+      "setThreadControl(null)",
+      "setWorkers([])",
+      "setWorkerBindings({})",
+      "setActions([])",
+      "setAutomations([])",
+      "setConnectorAccounts([])",
+      "setGroups([])",
+      "setCoordinatorStatus(null)",
+      "setGroupMessagesHasMoreOlder(false)",
+      "setGroupMessagesAfterSequence(0)",
+    ]) {
+      expect(reset).toContain(setter);
+    }
+  });
+
+  it("branches approval waits into Approve/Reject and keeps other answers progressive", () => {
+    expect(botIsApprovalWaitKind("approval")).toBe(true);
+    expect(botIsApprovalWaitKind("connector_sign_in")).toBe(false);
+    expect(botIsApprovalWaitKind("decision")).toBe(false);
+    const sorted = sortBotNeedsApprovalFirst([
+      { id: "question", kind: "decision" },
+      { id: "sign-in", kind: "connector_sign_in" },
+      { id: "approval", kind: "approval" },
+    ]);
+    expect(sorted.map((need) => need.id)).toEqual(["approval", "question", "sign-in"]);
+
+    const waitRow = screenSource.slice(
+      screenSource.indexOf("function WaitAnswerRow"),
+      screenSource.indexOf("function NeedsYouSection"),
+    );
+    expect(waitRow).toContain("const isApproval = botIsApprovalWaitKind(props.kind);");
+    const approvalBranchStart = waitRow.indexOf("{isApproval ? (");
+    const nonApprovalBranchStart = waitRow.indexOf(") : (", approvalBranchStart);
+    expect(approvalBranchStart).toBeGreaterThan(-1);
+    expect(nonApprovalBranchStart).toBeGreaterThan(approvalBranchStart);
+    const approvalBranch = waitRow.slice(approvalBranchStart, nonApprovalBranchStart);
+    expect(approvalBranch).toContain("label={gt`Approve`}");
+    expect(approvalBranch).toContain("label={gt`Reject`}");
+    expect(approvalBranch).not.toContain("AppTextInput");
+    const nonApprovalBranch = waitRow.slice(nonApprovalBranchStart);
+    expect(nonApprovalBranch).toContain("showAnswerInput");
+    expect(nonApprovalBranch).toContain("gt`Answer`");
+    expect(nonApprovalBranch).not.toContain("label={gt`Approve`}");
+    expect(nonApprovalBranch).not.toContain("label={gt`Reject`}");
+    expect(screenSource).toContain("sortBotNeedsApprovalFirst(props.now?.needs ?? [])");
+    expect(screenSource).toContain("botWorkerRunStatusLabel(props.worker.status)");
+    expect(screenSource).not.toContain("{gt`Worker`}");
+  });
+
+  it("gates create on name or template and prefills untouched template fields", () => {
+    expect(
+      botCreateDisabled({ name: " ", templateId: null, creating: false, templatesDisabled: false }),
+    ).toBe(true);
+    expect(
+      botCreateDisabled({
+        name: "Ops",
+        templateId: null,
+        creating: false,
+        templatesDisabled: false,
+      }),
+    ).toBe(false);
+    expect(
+      botCreateDisabled({
+        name: "",
+        templateId: "dependency-updates",
+        creating: false,
+        templatesDisabled: false,
+      }),
+    ).toBe(false);
+    expect(
+      botCreateDisabled({
+        name: "Ops",
+        templateId: null,
+        creating: true,
+        templatesDisabled: false,
+      }),
+    ).toBe(true);
+    expect(
+      botCreateDisabled({
+        name: "Ops",
+        templateId: null,
+        creating: false,
+        templatesDisabled: true,
+      }),
+    ).toBe(true);
+
+    const template = {
+      name: "Dependency updates",
+      mascot: "fox",
+      line: "Keeps dependencies current",
+    };
+    expect(botTemplatePrefill(template, { name: false, mascot: false, purpose: false })).toEqual({
+      name: "Dependency updates",
+      mascot: "fox",
+      purpose: "Keeps dependencies current",
+    });
+    expect(botTemplatePrefill(template, { name: true, mascot: false, purpose: true })).toEqual({
+      mascot: "fox",
+    });
+    expect(botTemplatePrefill(null, { name: false, mascot: false, purpose: false })).toEqual({
+      name: "",
+      mascot: null,
+      purpose: "",
+    });
+    expect(createSource).toContain("const createBlocked = botCreateDisabled({");
+    expect(createSource).toContain("disabled={createBlocked}");
+    expect(createSource).toContain("onSelect={selectTemplate}");
+    expect(createSource).toContain("botTemplatePrefill(nextTemplate,");
+  });
+
+  it("uses shared status copy, safe recovery UI and calmer secondary styling", () => {
+    expect(screenSource).toContain("botItemStatusLabel(props.item.status)");
+    expect(screenSource).toContain("title: botItemStatusLabel(status)");
+    expect(screenSource).toContain("botConnectorStatusLabel(account.status)");
+    expect(screenSource).toContain("botActionStatusLabel(action.status)");
+    expect(screenSource).toContain("botWaitKindLabel(props.kind)");
+    expect(screenSource).not.toContain("function itemStatusLabel");
+    expect(screenSource).not.toContain("function actionStatusLabel");
+    expect(screenSource).not.toContain("function connectorStatusLabel");
+    expect(screenSource).toContain("sortBotWorkersForProgress(activeBotWorkers(props.workers))");
+    expect(screenSource).toContain("defaultAutomationTimeZone()");
+    expect(screenSource).not.toContain("Asia/Shanghai");
+    expect(screenSource).toContain(
+      'label={gt`Stop replies`}\n                  size="compact"\n                  tone="secondary"',
+    );
+    expect(screenSource).toContain("min-h-11 flex-row items-center gap-1 rounded-full bg-subtle");
+    expect(screenSource).toContain("botImportApplyReady(props.plan, sourceDir)");
+    expect(screenSource).toContain("connectorPlatformLabel(account.platform, gt)");
+    expect(screenSource).not.toContain("(expected v");
+    expect(screenSource).not.toContain("${{ kind: revision.kind }}");
+    expect(screenSource).not.toContain("Home files with revisioned writes and undo");
+    expect(createSource).toContain("Purpose");
+    expect(stripSource).toContain("border-warning-border bg-warning");
+    expect(stripSource).toContain("props.bot.needsYou > 0");
+    expect(stripSource).toContain(": props.bot.name;");
+    expect(defaultAutomationTimeZone().length).toBeGreaterThan(0);
+    expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, " /bots/alpha ")).toBe(true);
+    expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, "/bots/beta")).toBe(false);
+    expect(botImportApplyReady(null, "/bots/alpha")).toBe(false);
   });
 });

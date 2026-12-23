@@ -25,6 +25,7 @@ import {
 
 export const BOT_CHANGES_SYNC_DEFAULT_POLL_INTERVAL_MS = 2000;
 export const BOT_CHANGES_SYNC_DEFAULT_MAX_PAGES_PER_POLL = 5;
+export const BOT_CHANGES_SYNC_MAX_BACKOFF_MS = 30_000;
 
 export interface BotChangesSyncScope {
   readonly environmentId: EnvironmentId | null;
@@ -100,11 +101,79 @@ const isRelevantChange = (change: BotResourceChangeView, selectedBotId: BotId | 
   }
 };
 
+type ErrorRecord = Readonly<Record<string, unknown>>;
+
+const asErrorRecord = (value: unknown): ErrorRecord | null =>
+  typeof value === "object" && value !== null ? (value as ErrorRecord) : null;
+
+const errorStringField = (record: ErrorRecord, key: string): string | undefined => {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+};
+
+const isTerminalBotSyncErrorMessage = (message: string): boolean =>
+  /\b(?:unauthori[sz]ed|forbidden|disabled)\b|authentication|permission denied|environmentauthorizationerror|botruntimeerror|bots? (?:are|is) disabled|disabled for this server|bot persistence is disabled|bot database is unavailable/i.test(
+    message,
+  );
+
+/** Auth and disabled-runtime failures will not recover on a poll schedule; pause until manual use. */
+const isTerminalBotSyncError = (error: unknown): boolean => {
+  const visit = (value: unknown, depth: number): boolean => {
+    if (depth > 4) return false;
+    if (typeof value === "string") return isTerminalBotSyncErrorMessage(value);
+    const record = asErrorRecord(value);
+    if (record === null) {
+      return value instanceof Error && isTerminalBotSyncErrorMessage(value.message);
+    }
+    const tag =
+      errorStringField(record, "_tag") ??
+      errorStringField(record, "name") ??
+      errorStringField(record, "code");
+    if (
+      tag === "EnvironmentAuthorizationError" ||
+      tag === "BotRuntimeError" ||
+      tag === "unauthorized" ||
+      tag === "forbidden" ||
+      tag === "disabled"
+    ) {
+      return true;
+    }
+    if (tag === "ConnectionBlockedError") {
+      const reason = errorStringField(record, "reason");
+      if (reason === "authentication" || reason === "permission") return true;
+    }
+    const message = errorStringField(record, "message");
+    if (message !== undefined && isTerminalBotSyncErrorMessage(message)) return true;
+    const reason = errorStringField(record, "reason");
+    if (reason === "authentication" || reason === "permission") return true;
+    return (
+      visit(record["cause"], depth + 1) ||
+      visit(record["reason"], depth + 1) ||
+      visit(record["error"], depth + 1)
+    );
+  };
+  return visit(error, 0);
+};
+
+const jitteredBackoffDelay = (baseInterval: number, failures: number): number => {
+  const ceiling = Math.min(
+    BOT_CHANGES_SYNC_MAX_BACKOFF_MS,
+    baseInterval * 2 ** Math.max(0, failures - 1),
+  );
+  const half = ceiling / 2;
+  // oxlint-disable-next-line effecttsgo/global-random -- jitter spreads poll retries outside an Effect runtime.
+  return Math.max(1, Math.round(half + Math.random() * half));
+};
+
 export function createBotChangesSync(options: BotChangesSyncOptions): BotChangesSync {
   const { guard, invoke, getScope } = options;
+  const baseInterval = normalizePollInterval(options.pollIntervalMs);
   let cursor = 0;
   let inflight: Promise<BotChangesSyncPollResult> | null = null;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let paused = false;
+  let failures = 0;
 
   const reportError = (error: unknown): void => {
     try {
@@ -242,30 +311,82 @@ export function createBotChangesSync(options: BotChangesSyncOptions): BotChanges
     };
   };
 
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = (delayMs: number): void => {
+    if (!running || paused) return;
+    clearTimer();
+    // oxlint-disable-next-line effecttsgo/global-timers -- React-free sync driver runs outside an Effect runtime.
+    timer = setTimeout(
+      () => {
+        timer = null;
+        if (!running || paused) return;
+        void pollNow();
+      },
+      Math.max(1, delayMs),
+    );
+  };
+
+  const finalizePoll = (result: BotChangesSyncPollResult): BotChangesSyncPollResult => {
+    if (result.error !== undefined) {
+      failures += 1;
+      if (isTerminalBotSyncError(result.error)) {
+        paused = true;
+        clearTimer();
+      } else if (running && !paused) {
+        scheduleNext(jitteredBackoffDelay(baseInterval, failures));
+      }
+    } else {
+      failures = 0;
+      paused = false;
+      if (running) scheduleNext(baseInterval);
+    }
+    return result;
+  };
+
   const pollNow = (): Promise<BotChangesSyncPollResult> => {
     if (inflight !== null) return inflight;
+    clearTimer();
     let current: Promise<BotChangesSyncPollResult>;
-    current = runPoll().finally(() => {
-      if (inflight === current) inflight = null;
-    });
+    current = runPoll().then(
+      (result) => {
+        const finalized = finalizePoll(result);
+        if (inflight === current) inflight = null;
+        return finalized;
+      },
+      (error) => {
+        reportError(error);
+        failures += 1;
+        if (isTerminalBotSyncError(error)) {
+          paused = true;
+          clearTimer();
+        } else if (running && !paused) {
+          scheduleNext(jitteredBackoffDelay(baseInterval, failures));
+        }
+        if (inflight === current) inflight = null;
+        throw error;
+      },
+    );
     inflight = current;
     return current;
   };
 
   const stop = (): void => {
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
+    running = false;
+    clearTimer();
   };
 
   const start = (): (() => void) => {
-    if (timer !== null) return stop;
-    const interval = normalizePollInterval(options.pollIntervalMs);
-    // oxlint-disable-next-line effecttsgo/global-timers -- React-free sync driver runs outside an Effect runtime.
-    timer = setInterval(() => {
-      void pollNow();
-    }, interval);
+    if (running) return stop;
+    running = true;
+    failures = 0;
+    paused = false;
+    scheduleNext(baseInterval);
     return stop;
   };
 
@@ -278,6 +399,9 @@ export function createBotChangesSync(options: BotChangesSyncOptions): BotChanges
 
   const resetCursor = (): void => {
     cursor = 0;
+    failures = 0;
+    paused = false;
+    if (running) scheduleNext(baseInterval);
   };
 
   const getCursor = (): number => cursor;

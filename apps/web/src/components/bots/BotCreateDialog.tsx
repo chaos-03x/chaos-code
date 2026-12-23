@@ -281,8 +281,8 @@ export function BotCreateDialog({
               </div>
             ) : null}
 
-            <div className="flex items-start gap-3">
-              <div className="flex w-24 flex-col gap-1.5">
+            <div className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3">
+              <div className="flex min-w-0 flex-col gap-1.5">
                 <Label htmlFor="bot-create-mascot">
                   <T>Mascot</T>
                 </Label>
@@ -316,16 +316,20 @@ export function BotCreateDialog({
 
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="bot-create-purpose">
-                <T>Who is this bot & what is it responsible for?</T>
+                <T>Purpose</T>
               </Label>
               <Textarea
                 id="bot-create-purpose"
                 rows={3}
                 value={purpose}
                 disabled={busy}
+                aria-describedby="bot-create-purpose-help"
                 onChange={(event) => setPurpose(event.currentTarget.value)}
                 placeholder={gt`Describe what this Bot owns, watches, and reports.`}
               />
+              <p id="bot-create-purpose-help" className="text-muted-foreground text-xs">
+                <T>What is this bot responsible for? You can change it later.</T>
+              </p>
             </div>
 
             <div className="flex flex-col gap-2">
@@ -433,11 +437,14 @@ export function BotCreateDialog({
             ) : null}
 
             <details
-              className="rounded-lg border border-border/70 px-3 py-2"
+              className="group rounded-lg border border-border/70 px-3 py-2"
               data-testid="bot-create-advanced"
             >
               <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground text-xs [&::-webkit-details-marker]:hidden">
-                <ChevronDownIcon aria-hidden className="size-3.5 shrink-0" />
+                <ChevronDownIcon
+                  aria-hidden
+                  className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+                />
                 <T>Advanced</T>
               </summary>
               <div className="mt-2 flex flex-col gap-1.5">

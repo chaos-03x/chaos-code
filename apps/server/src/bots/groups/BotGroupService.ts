@@ -361,6 +361,9 @@ export interface BotGroupMessagesPageInput {
 export interface BotGroupMessagesPage {
   readonly messages: ReadonlyArray<BotGroupMessageRecord>;
   readonly hasMore: boolean;
+  readonly hasMoreOlder: boolean;
+  readonly hasMoreNewer: boolean;
+  readonly nextAfterSequence: number;
   readonly latestSequence: number;
 }
 
@@ -1851,12 +1854,48 @@ export const layerWithOptions = (
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            const latestRows = yield* sql<{ readonly latest_sequence: number | null }>`
-              SELECT COALESCE(MAX(sequence), 0) AS latest_sequence
+            const latestRows = yield* sql<{
+              readonly latest_sequence: number | null;
+              readonly earliest_sequence: number | null;
+            }>`
+              SELECT
+                COALESCE(MAX(sequence), 0) AS latest_sequence,
+                COALESCE(MIN(sequence), 0) AS earliest_sequence
               FROM bot_group_messages
               WHERE group_id = ${input.groupId} AND thread_id = ${threadKey}
             `;
             const latestSequence = Number(latestRows[0]?.latest_sequence ?? 0);
+            const earliestSequence = Number(latestRows[0]?.earliest_sequence ?? 0);
+            const pageResult = (
+              messages: ReadonlyArray<BotGroupMessageRecord>,
+              hasMore: boolean,
+            ) => {
+              const first = messages[0];
+              const last = messages[messages.length - 1];
+              const hasMoreOlder =
+                first !== undefined
+                  ? earliestSequence > 0 && earliestSequence < first.sequence
+                  : input.afterSequence !== undefined
+                    ? earliestSequence > 0 && earliestSequence <= input.afterSequence
+                    : false;
+              const hasMoreNewer =
+                last !== undefined
+                  ? latestSequence > last.sequence
+                  : input.afterSequence !== undefined
+                    ? latestSequence > input.afterSequence
+                    : input.beforeSequence !== undefined
+                      ? latestSequence >= input.beforeSequence
+                      : false;
+              return {
+                messages,
+                hasMore,
+                hasMoreOlder,
+                hasMoreNewer,
+                nextAfterSequence:
+                  last !== undefined ? last.sequence : (input.afterSequence ?? latestSequence),
+                latestSequence,
+              };
+            };
             if (input.afterSequence !== undefined) {
               const rows = yield* sql<MessageRow>`
                 SELECT * FROM bot_group_messages
@@ -1867,11 +1906,7 @@ export const layerWithOptions = (
                 LIMIT ${limit + 1}
               `;
               const hasMore = rows.length > limit;
-              return {
-                messages: (hasMore ? rows.slice(0, limit) : rows).map(rowToMessage),
-                hasMore,
-                latestSequence,
-              };
+              return pageResult((hasMore ? rows.slice(0, limit) : rows).map(rowToMessage), hasMore);
             }
             const rows =
               input.beforeSequence === undefined
@@ -1891,11 +1926,7 @@ export const layerWithOptions = (
                   `;
             const hasMore = rows.length > limit;
             const newest = hasMore ? rows.slice(0, limit) : rows;
-            return {
-              messages: newest.map(rowToMessage).reverse(),
-              hasMore,
-              latestSequence,
-            };
+            return pageResult(newest.map(rowToMessage).reverse(), hasMore);
           }),
         );
       });

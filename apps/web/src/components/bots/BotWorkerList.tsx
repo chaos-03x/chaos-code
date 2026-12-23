@@ -4,7 +4,7 @@ import type {
   BotWorkerSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { partitionWorkersByState } from "@t3tools/client-runtime/bots";
+import { botWorkerRunStatusLabel, partitionWorkersByState } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
   BotIcon,
@@ -17,7 +17,6 @@ import {
   XIcon,
 } from "lucide-react";
 
-import { cn } from "~/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -29,6 +28,7 @@ import {
   type BotThreadControlView,
   type BotWorkerRunStatus,
   type BotWorkerRunView,
+  hasBotThreadId,
   useBotsStore,
 } from "./useBotsController";
 
@@ -77,28 +77,8 @@ export function filterWorkersByQuery(
 
 const controlKey = (environmentId: string, threadId: string) => `${environmentId}:${threadId}`;
 
-export function workerRunStatusLabel(
-  gt: ReturnType<typeof useGT>,
-  status: BotWorkerRunStatus,
-): string {
-  switch (status) {
-    case "running":
-      return gt`Running`;
-    case "waiting":
-      return gt`Waiting`;
-    case "idle":
-      return gt`Idle`;
-    case "completed":
-      return gt`Completed`;
-    case "failed":
-      return gt`Failed`;
-    case "unknown":
-      return gt`Unknown`;
-  }
-}
-
 export function workerRunStatusVariant(
-  status: BotWorkerRunStatus,
+  status: BotWorkerRunStatus | string | null | undefined,
 ): "secondary" | "warning" | "success" | "error" | "outline" {
   switch (status) {
     case "running":
@@ -111,7 +91,7 @@ export function workerRunStatusVariant(
       return "success";
     case "failed":
       return "error";
-    case "unknown":
+    default:
       return "outline";
   }
 }
@@ -155,16 +135,23 @@ export function BotWorkerList({
   const runsByKey = runs ?? storeRuns;
   const botById = new Map(bots.map((bot) => [bot.id, bot] as const));
   const controlByKey = new Map(
-    controls.map((control) => [controlKey(control.environmentId, control.threadId), control]),
+    controls.flatMap((control) => {
+      const threadId = control.threadId;
+      return threadId === null
+        ? []
+        : [[controlKey(control.environmentId, threadId), control] as const];
+    }),
   );
-  const filtered = filterWorkersByQuery(workers, query);
+  const filtered = filterWorkersByQuery(workers, query).filter((worker) =>
+    hasBotThreadId(worker.threadId),
+  );
   const partition = partitionWorkersByState(filtered);
   const sections = [
     { key: "running", label: gt`Running`, rows: partition.running },
     { key: "needsYou", label: gt`Needs you`, rows: partition.needsYou },
     { key: "takenOver", label: gt`Taken over`, rows: partition.takenOver },
     { key: "completed", label: gt`Completed`, rows: partition.completed },
-  ] as const;
+  ].filter((section) => section.rows.length > 0);
   const unavailable = disabled || status === "unavailable";
   const loadError = status === "error" && error !== null;
   const empty = filtered.length === 0 && !scanning && !unavailable && !loadError;
@@ -284,120 +271,104 @@ export function BotWorkerList({
                   {section.rows.length}
                 </span>
               </header>
-              {section.rows.length === 0 ? (
-                <p className="px-1 text-2xs text-sidebar-muted-foreground/70">{gt`None`}</p>
-              ) : (
-                <ul className="flex flex-col gap-1">
-                  {section.rows.map((worker) => {
-                    const bot = botById.get(worker.botId);
-                    const control = controlByKey.get(
-                      controlKey(worker.environmentId, worker.threadId),
-                    );
-                    const title =
-                      worker.title?.trim() || gt`Thread ${{ id: worker.threadId.slice(0, 8) }}`;
-                    const environmentLabel =
-                      environmentLabels?.get(worker.environmentId) ?? worker.environmentId;
-                    const takenOver = worker.controlState === "user_taken_over";
-                    const run = runsByKey[controlKey(worker.environmentId, worker.threadId)];
-                    const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
-                    const latestRunId = run?.latestRunId ?? null;
-                    return (
-                      <li
-                        key={`${worker.botId}:${worker.environmentId}:${worker.threadId}`}
-                        data-testid={`worker-row-${worker.threadId}`}
-                        className="flex min-w-0 flex-col gap-1.5 rounded-md border border-sidebar-border bg-sidebar-control-surface/60 px-2 py-1.5"
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {bot ? (
-                            <BotAvatar bot={bot} className="size-5 text-3xs" />
-                          ) : (
-                            <BotIcon aria-hidden className="size-3.5 shrink-0 opacity-60" />
-                          )}
-                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-sidebar-foreground">
-                            {title}
-                          </span>
-                          <Badge
-                            size="sm"
-                            variant={workerRunStatusVariant(runStatus)}
-                            data-testid={`worker-run-status-${worker.threadId}`}
-                          >
-                            {gt`Run: ${{ status: workerRunStatusLabel(gt, runStatus) }}`}
-                          </Badge>
-                        </div>
-                        <div className="flex min-w-0 items-center justify-between gap-1 text-2xs text-sidebar-muted-foreground">
-                          <span className="min-w-0 truncate">
-                            {bot?.name ?? worker.botId} · {environmentLabel}
-                          </span>
-                          <span
-                            data-testid={`worker-control-state-${worker.threadId}`}
-                            className={cn(
-                              "shrink-0 rounded-sm px-1",
-                              takenOver
-                                ? "bg-warning/16 text-warning-foreground"
-                                : "text-sidebar-muted-foreground/80",
-                            )}
-                          >
-                            {gt`Control: ${{ state: workerControlStateLabel(gt, worker.controlState) }}`}
-                          </span>
-                        </div>
-                        <span
-                          data-testid={`worker-latest-run-${worker.threadId}`}
-                          className="truncate font-mono text-2xs text-sidebar-muted-foreground"
-                        >
-                          {latestRunId === null
-                            ? gt`Latest run: none`
-                            : gt`Latest run: ${{ runId: latestRunId }}`}
+              <ul className="flex flex-col">
+                {section.rows.map((worker) => {
+                  const threadId = worker.threadId;
+                  if (!hasBotThreadId(threadId)) return null;
+                  const bot = botById.get(worker.botId);
+                  const control = controlByKey.get(controlKey(worker.environmentId, threadId));
+                  const title =
+                    worker.title?.trim() || (bot ? gt`${{ name: bot.name }} task` : gt`Bot task`);
+                  const environmentLabel =
+                    environmentLabels?.get(worker.environmentId) ?? worker.environmentId;
+                  const takenOver = worker.controlState === "user_taken_over";
+                  const run = runsByKey[controlKey(worker.environmentId, threadId)];
+                  const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
+                  return (
+                    <li
+                      key={`${worker.botId}:${worker.environmentId}:${threadId}`}
+                      data-testid={`worker-row-${threadId}`}
+                      className="flex min-w-0 flex-col gap-1.5 border-sidebar-border/60 border-b px-1 py-2 last:border-b-0"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {bot ? (
+                          <BotAvatar bot={bot} className="size-5 text-3xs" />
+                        ) : (
+                          <BotIcon aria-hidden className="size-3.5 shrink-0 opacity-60" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate text-sidebar-foreground text-xs font-medium">
+                          {title}
                         </span>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {takenOver ? (
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="outline"
-                              disabled={busy || control?.botId == null || control.bindingId == null}
-                              onClick={() => (control ? onHandBack(worker, control) : undefined)}
-                            >
-                              <HandIcon />
-                              {gt`Hand back`}
-                            </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => onTakeOver(worker)}
-                            >
-                              <HandIcon />
-                              {gt`Take over`}
-                            </Button>
-                          )}
-                          {onOpenThread !== undefined ? (
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="ghost-muted"
-                              onClick={() => onOpenThread(worker)}
-                            >
-                              <ExternalLinkIcon />
-                              {gt`Open thread`}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+                        <Badge
+                          size="sm"
+                          variant={workerRunStatusVariant(runStatus)}
+                          data-testid={`worker-run-status-${threadId}`}
+                        >
+                          {botWorkerRunStatusLabel(runStatus)}
+                        </Badge>
+                      </div>
+                      <div className="flex min-w-0 items-center gap-1.5 text-2xs text-sidebar-muted-foreground">
+                        <span className="min-w-0 flex-1 truncate">
+                          {bot?.name ?? gt`Bot`} · {environmentLabel}
+                        </span>
+                        {takenOver ? (
+                          <span
+                            data-testid={`worker-control-state-${threadId}`}
+                            className="shrink-0 rounded-sm bg-warning/16 px-1 text-warning-foreground"
+                          >
+                            {workerControlStateLabel(gt, worker.controlState)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {takenOver ? (
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="outline"
+                            disabled={
+                              busy ||
+                              control?.botId == null ||
+                              control.bindingId == null ||
+                              !hasBotThreadId(control.threadId)
+                            }
+                            onClick={() => (control ? onHandBack(worker, control) : undefined)}
+                          >
+                            <HandIcon />
+                            {gt`Hand back`}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="outline"
+                            disabled={busy || !hasBotThreadId(worker.threadId)}
+                            onClick={() => onTakeOver(worker)}
+                          >
+                            <HandIcon />
+                            {gt`Take over`}
+                          </Button>
+                        )}
+                        {onOpenThread !== undefined ? (
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="ghost-muted"
+                            disabled={!hasBotThreadId(worker.threadId)}
+                            onClick={() => onOpenThread(worker)}
+                          >
+                            <ExternalLinkIcon />
+                            {gt`Open thread`}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </section>
           ))
         : null}
-
-      {workers.length > 0 ? (
-        <p className="px-1 text-3xs leading-4 text-sidebar-muted-foreground/70">
-          {gt`Source: live worker list merged with thread control state.`}
-        </p>
-      ) : null}
     </div>
   );
 }

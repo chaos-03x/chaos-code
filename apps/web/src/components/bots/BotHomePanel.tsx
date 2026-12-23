@@ -5,6 +5,13 @@ import type {
   EnvironmentId,
   ScopedThreadRef,
 } from "@t3tools/contracts";
+import {
+  botIsApprovalWaitKind,
+  botItemStatusLabel,
+  botWaitKindLabel,
+  botWorkerRunStatusLabel,
+  isBotWorkerActiveRunStatus,
+} from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
   CheckIcon,
@@ -14,14 +21,16 @@ import {
   ListTodoIcon,
   MessagesSquareIcon,
   PlayIcon,
+  PlusIcon,
   SendIcon,
   ServerIcon,
   SettingsIcon,
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { requestConfirmDialog } from "~/confirmDialog";
 import { cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
@@ -35,9 +44,11 @@ import { BotAvatar } from "./BotTopBar";
 import {
   botChatThreadRef,
   type BotChatView,
+  type BotGroupView,
   type BotMachineOption,
   type BotsControllerState,
   findBotThreadBinding,
+  hasBotThreadId,
   useBotsStore,
 } from "./useBotsController";
 
@@ -63,21 +74,6 @@ export const resolveReconfirmTargetMachineId = (input: {
   return null;
 };
 
-export function botWaitKindLabel(gt: ReturnType<typeof useGT>, kind: string): string {
-  switch (kind) {
-    case "approval":
-      return gt`Approval`;
-    case "waiting_chat":
-      return gt`Waiting on event`;
-    case "connector_sign_in":
-      return gt`Sign in`;
-    case "owner_action":
-    case "decision":
-    default:
-      return gt`Question for you`;
-  }
-}
-
 export function BotMachineSwitcher({
   controller,
   botId,
@@ -102,11 +98,13 @@ export function BotMachineSwitcher({
     controller.environmentId ??
     "";
   const selectedMachine = machines.find((machine) => machine.environmentId === activeMachineId);
-  const activeWorkers = controller.shell.workers.filter(
-    (worker) =>
-      worker.botId === botId &&
-      (worker.status === "running" || worker.status === "waiting" || worker.status === "needs_you"),
-  );
+  const activeWorkers = controller.shell.workers.filter((worker) => {
+    if (worker.botId !== botId) return false;
+    const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
+    const status =
+      run?.runStatus !== undefined && run.runStatus !== "unknown" ? run.runStatus : worker.status;
+    return isBotWorkerActiveRunStatus(status) || worker.status === "needs_you";
+  });
   const isRecovering = coordinator?.status === "recovering";
   const pendingSwitchId =
     coordinator?.status === "paused_switching" ? coordinator.pendingSwitchId : null;
@@ -126,6 +124,20 @@ export function BotMachineSwitcher({
 
   const moveTo = async (target: EnvironmentId) => {
     if (busy !== null || target.length === 0 || target === activeMachineId) return;
+    const targetMachine = machines.find((machine) => machine.environmentId === target);
+    if (targetMachine !== undefined && !targetMachine.connected) {
+      setMoveError(gt`That machine is offline. Choose a connected machine.`);
+      setLastTarget(null);
+      return;
+    }
+    if (activeWorkers.length > 0) {
+      const confirmed =
+        (await requestConfirmDialog(
+          gt`This Bot has active work. Moving it may pause that work until the move finishes. Move anyway?`,
+          { variant: "destructive" },
+        )) === true;
+      if (!confirmed) return;
+    }
     setBusy("move");
     setMoveError(null);
     setLastTarget(target);
@@ -184,7 +196,11 @@ export function BotMachineSwitcher({
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
             {machines.map((machine) => (
-              <SelectItem key={machine.environmentId} value={machine.environmentId}>
+              <SelectItem
+                key={machine.environmentId}
+                value={machine.environmentId}
+                disabled={!machine.connected}
+              >
                 <EnvironmentMachineIcon kind={machine.machine} className="size-3.5 shrink-0" />
                 <span className="min-w-0 flex-1 truncate">{machine.label}</span>
                 {!machine.connected ? (
@@ -304,66 +320,38 @@ type OwnerEntry =
   | { readonly type: "need"; readonly key: string; readonly need: BotNeedSummary };
 
 function ownerEntryIsApproval(entry: OwnerEntry): boolean {
-  return entry.type === "wait" ? entry.wait.kind === "approval" : entry.need.kind === "approval";
+  return botIsApprovalWaitKind(entry.type === "wait" ? entry.wait.kind : entry.need.kind);
 }
 
-function itemStatusText(gt: ReturnType<typeof useGT>, status: string): string {
-  switch (status) {
-    case "working":
-    case "open":
-      return gt`Running`;
-    case "waiting":
-      return gt`Waiting`;
-    case "needs_you":
-      return gt`Needs attention`;
-    case "done":
-    case "cancelled":
-      return gt`Done`;
-    default:
-      return gt`Running`;
-  }
+function ownerEntryApprovalRank(entry: OwnerEntry): number {
+  return ownerEntryIsApproval(entry) ? 0 : 1;
 }
 
 function itemStatusVariant(status: string): "secondary" | "warning" | "success" | "outline" {
   switch (status) {
     case "working":
+    case "running":
     case "open":
       return "secondary";
     case "waiting":
-      return "warning";
     case "needs_you":
       return "warning";
     case "done":
-    case "cancelled":
+    case "completed":
       return "success";
+    case "cancelled":
+    case "canceled":
+      return "outline";
     default:
       return "outline";
   }
 }
 
-function workerStatusText(gt: ReturnType<typeof useGT>, status: string): string {
-  switch (status) {
-    case "running":
-      return gt`Running`;
-    case "waiting":
-      return gt`Waiting`;
-    case "completed":
-    case "cancelled":
-      return gt`Done`;
-    case "failed":
-    case "needs_you":
-      return gt`Needs attention`;
-    default:
-      return gt`Running`;
-  }
-}
-
-function workerStatusVariant(
+function workerRunStatusVariant(
   status: string,
 ): "secondary" | "warning" | "success" | "outline" | "error" {
   switch (status) {
     case "running":
-    case "needs_you":
       return "secondary";
     case "waiting":
       return "warning";
@@ -376,12 +364,31 @@ function workerStatusVariant(
   }
 }
 
+function groupIncludesBot(group: BotGroupView, botId: BotId): boolean {
+  const candidate = group as BotGroupView & {
+    readonly memberBotIds?: ReadonlyArray<string>;
+    readonly members?: ReadonlyArray<string | { readonly botId?: string | null }>;
+  };
+  if (Array.isArray(candidate.memberBotIds)) {
+    return candidate.memberBotIds.some((id) => String(id) === String(botId));
+  }
+  if (Array.isArray(candidate.members)) {
+    return candidate.members.some((member) =>
+      typeof member === "string"
+        ? member === String(botId)
+        : member !== null && String(member.botId ?? "") === String(botId),
+    );
+  }
+  return true;
+}
+
 export interface BotHomePanelProps {
   readonly threadRef: ScopedThreadRef;
   readonly controller?: BotsControllerState | undefined;
   readonly onOpenThread?: ((ref: ScopedThreadRef) => void) | undefined;
   readonly onOpenSettings?: (() => void) | undefined;
   readonly onOpenGroup?: ((groupId: string) => void) | undefined;
+  readonly onCloseTab?: (() => void) | undefined;
   readonly machines?: ReadonlyArray<BotMachineOption> | undefined;
 }
 
@@ -391,6 +398,7 @@ export function BotHomePanel({
   onOpenThread,
   onOpenSettings,
   onOpenGroup,
+  onCloseTab,
   machines,
 }: BotHomePanelProps) {
   const gt = useGT();
@@ -404,11 +412,47 @@ export function BotHomePanel({
   const [answeringWaitId, setAnsweringWaitId] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{
+    readonly message: string;
+    readonly retry: () => void;
+  } | null>(null);
 
-  if (binding === null) return null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted Bot groups when the compact home panel mounts
+  useEffect(() => {
+    void useBotsStore.getState().loadGroups();
+  }, []);
+
+  if (binding === null) {
+    return (
+      <section
+        data-testid="bot-home-panel"
+        aria-label={gt`Bot home`}
+        className="flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground"
+      >
+        <div
+          data-testid="bot-home-empty"
+          className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center"
+        >
+          <p className="text-muted-foreground text-xs">
+            {gt`This thread is no longer linked to a Bot.`}
+          </p>
+          <Button
+            type="button"
+            size="micro"
+            variant="outline"
+            data-testid="bot-home-close-tab"
+            onClick={() => onCloseTab?.()}
+          >
+            {gt`Close tab`}
+          </Button>
+        </div>
+      </section>
+    );
+  }
+
   const botId = binding.botId;
   const bot = summaryForBinding(controller, botId);
-  const workspaceMatches = controller.selectedBotId === botId;
+  const workspaceMatches = controller.selectedBotId === botId && controller.selectedBot !== null;
   const items = workspaceMatches ? controller.shell.items : [];
   const waits = workspaceMatches ? controller.waits : [];
   const sideChats = workspaceMatches ? controller.sideChats : [];
@@ -417,35 +461,40 @@ export function BotHomePanel({
   const needs = controller.shell.needs.filter((need) => need.botId === botId);
   const ownerNeeds = needs.filter((need) => need.passive !== true);
   const passiveNeeds = needs.filter((need) => need.passive === true);
-  const activeWaits = waits.filter((wait) => wait.status === "active");
-  const unmatchedNeeds = ownerNeeds.filter(
-    (need) => !activeWaits.some((wait) => wait.reason === need.title),
+  const activeWaits = waits.filter(
+    (wait) => wait.status === "active" && String(wait.botId) === String(botId),
   );
+  const matchedNeedIds = new Set(activeWaits.map((wait) => `${botId}:wait:${wait.waitId}`));
+  const unmatchedNeeds = ownerNeeds.filter((need) => !matchedNeedIds.has(need.id));
   const ownerEntries: OwnerEntry[] = [
     ...activeWaits.map((wait): OwnerEntry => ({ type: "wait", key: `wait:${wait.waitId}`, wait })),
     ...unmatchedNeeds.map((need): OwnerEntry => ({ type: "need", key: `need:${need.id}`, need })),
-  ];
-  const visibleOwnerEntries = showAllNeeds
-    ? ownerEntries
-    : ownerEntries.filter((entry, index) => index < 5 || ownerEntryIsApproval(entry));
+  ].toSorted((left, right) => ownerEntryApprovalRank(left) - ownerEntryApprovalRank(right));
+  const visibleOwnerEntries = showAllNeeds ? ownerEntries : ownerEntries.slice(0, 5);
   const hiddenNeedsCount = ownerEntries.length - visibleOwnerEntries.length;
-  const activeItems = items.filter((item) => item.status !== "done" && item.status !== "cancelled");
-  const workingItem = activeItems[0] ?? null;
-  const activeWorker = workers.find(
-    (worker) => worker.status === "running" || worker.status === "waiting",
+  const activeItems = items.filter(
+    (item) => item.status !== "done" && item.status !== "cancelled" && item.status !== "needs_you",
   );
-  const activeWorkerTitle =
-    activeWorker === undefined
-      ? null
-      : activeWorker.title?.trim() || gt`Thread ${{ id: activeWorker.threadId.slice(0, 8) }}`;
+  const activeWorkers = workers.filter((worker) => {
+    const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
+    const status =
+      run?.runStatus !== undefined && run.runStatus !== "unknown" ? run.runStatus : worker.status;
+    return isBotWorkerActiveRunStatus(status);
+  });
+  const workingItem = activeItems[0] ?? null;
+  const activeWorker = activeWorkers[0] ?? null;
+  const activeWorkerTitle = activeWorker === null ? null : activeWorker.title?.trim() || null;
   const statusLine =
     ownerEntries.length > 0
       ? gt`Needs you`
       : workingItem !== null
         ? gt`Working on ${{ title: workingItem.title }}`
-        : activeWorkerTitle !== null
-          ? gt`Working on ${{ title: activeWorkerTitle }}`
+        : activeWorker !== null
+          ? activeWorkerTitle !== null
+            ? gt`Working on ${{ title: activeWorkerTitle }}`
+            : gt`Working`
           : gt`Idle`;
+  const groupsForBot = controller.groups.filter((group) => groupIncludesBot(group, botId));
 
   const openSettings = () => {
     if (onOpenSettings !== undefined) {
@@ -469,18 +518,49 @@ export function BotHomePanel({
     onOpenThread?.(ref);
   };
 
+  const bindingThreadRef = (chatId: string | null | undefined): ScopedThreadRef | null => {
+    if (chatId === null || chatId === undefined || chatId.length === 0) return null;
+    const match = Object.values(controller.threadBindings).find(
+      (entry) =>
+        String(entry.botId) === String(botId) &&
+        entry.chatId === chatId &&
+        String(entry.environmentId) === String(controller.environmentId),
+    );
+    return match === undefined
+      ? null
+      : { environmentId: match.environmentId, threadId: match.threadId };
+  };
+
+  const openChatById = (chatId: string | null | undefined) => {
+    const ref = bindingThreadRef(chatId);
+    if (ref !== null) {
+      openThreadRef(ref);
+      return;
+    }
+    if (homeChat !== null && chatId === homeChat.chatId) {
+      void openHomeChat();
+      return;
+    }
+    openSettings();
+  };
+
+  const reportError = (message: string, retry: () => void) => {
+    setActionError({ message, retry });
+  };
+
   const answerWait = async (
     waitId: string,
     decision: { readonly kind: "approve" | "reject" | "answer"; readonly text?: string },
   ) => {
     if (busy !== null) return;
     setBusy(`wait:${waitId}:${decision.kind}`);
-    const result = await useBotsStore
-      .getState()
-      .answerWait(botId, waitId, decision, controller.waitVersions[waitId]);
+    setActionError(null);
+    const result = await useBotsStore.getState().answerWait(botId, waitId, decision);
     if (result.ok) {
       setAnsweringWaitId(null);
       setAnswerText("");
+    } else {
+      reportError(result.error.message, () => void answerWait(waitId, decision));
     }
     setBusy(null);
   };
@@ -493,9 +573,11 @@ export function BotHomePanel({
       return;
     }
     setBusy("home-chat");
+    setActionError(null);
     const result = await useBotsStore.getState().openBotHomeThread(botId);
-    if (result.kind === "ready") openThreadRef(result.threadRef);
     setBusy(null);
+    if (result.kind === "ready") openThreadRef(result.threadRef);
+    else if (result.kind === "error") reportError(result.message, () => void openHomeChat());
   };
 
   const retrySideChat = async (chat: BotChatView) => {
@@ -506,10 +588,63 @@ export function BotHomePanel({
       return;
     }
     setBusy(`chat:${chat.chatId}`);
+    setActionError(null);
     const ensured = await useBotsStore.getState().ensureChatReady(botId, chat.chatId);
-    const ref = botChatThreadRef(ensured);
-    if (ref !== null) openThreadRef(ref);
     setBusy(null);
+    const ref = botChatThreadRef(ensured);
+    if (ref !== null) {
+      openThreadRef(ref);
+      return;
+    }
+    if (ensured === null) {
+      const latest = useBotsStore.getState().controller;
+      reportError(
+        latest.notice ?? latest.error ?? gt`Could not open this side chat.`,
+        () => void retrySideChat(chat),
+      );
+    }
+  };
+
+  const createSideChat = async () => {
+    if (busy !== null) return;
+    setBusy("new-side-chat");
+    setActionError(null);
+    const chat = await useBotsStore.getState().openSideChat(botId, gt`Side chat`);
+    if (chat === null) {
+      setBusy(null);
+      const latest = useBotsStore.getState().controller;
+      reportError(
+        latest.notice ?? latest.error ?? gt`Could not create a side chat.`,
+        () => void createSideChat(),
+      );
+      return;
+    }
+    const ready = botChatThreadRef(chat);
+    if (ready !== null) {
+      setBusy(null);
+      openThreadRef(ready);
+      return;
+    }
+    const ensured = await useBotsStore.getState().ensureChatReady(botId, chat.chatId);
+    setBusy(null);
+    const ref = botChatThreadRef(ensured);
+    if (ref !== null) {
+      openThreadRef(ref);
+      return;
+    }
+    if (ensured === null) {
+      const latest = useBotsStore.getState().controller;
+      reportError(
+        latest.notice ?? latest.error ?? gt`Could not prepare this side chat.`,
+        () => void retrySideChat(chat),
+      );
+    }
+  };
+
+  const openItem = (chatId: string | null | undefined) => {
+    const ref = bindingThreadRef(chatId);
+    if (ref !== null) openThreadRef(ref);
+    else openSettings();
   };
 
   return (
@@ -518,31 +653,73 @@ export function BotHomePanel({
       aria-label={gt`Bot home`}
       className="flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground"
     >
-      <header className="sticky top-0 z-10 flex shrink-0 flex-col gap-2 border-border/60 border-b bg-background/95 px-3 py-2.5 backdrop-blur">
-        <div className="flex min-w-0 items-center gap-2">
-          <BotAvatar bot={bot} className="size-7 rounded-lg text-sm" />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate font-semibold text-sm">{bot.name}</span>
-            <span data-testid="bot-home-status" className="truncate text-muted-foreground text-xs">
-              {statusLine}
-            </span>
-          </div>
-          <SharedTooltipTrigger
-            render={
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost-muted"
-                aria-label={gt`Bot settings`}
-                data-testid="bot-home-settings"
-                onClick={openSettings}
-              >
-                <SettingsIcon />
-              </Button>
-            }
-            label={gt`Bot settings`}
-          />
+      <header className="flex shrink-0 items-center gap-2 border-border/60 border-b px-3 py-2.5">
+        <BotAvatar bot={bot} className="size-7 rounded-lg text-sm" />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate font-semibold text-sm">{bot.name}</span>
+          <span data-testid="bot-home-status" className="truncate text-muted-foreground text-xs">
+            {statusLine}
+          </span>
         </div>
+        <SharedTooltipTrigger
+          render={
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={gt`Bot settings`}
+              data-testid="bot-home-settings"
+              onClick={openSettings}
+            >
+              <SettingsIcon />
+            </Button>
+          }
+          label={gt`Bot settings`}
+        />
+      </header>
+
+      <div className="flex shrink-0 items-center gap-1 border-border/50 border-b px-2 py-1.5">
+        <div
+          role="tablist"
+          aria-label={gt`Bot home view`}
+          className="flex w-fit rounded-lg bg-input/40 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "activity"}
+            data-testid="bot-home-tab-activity"
+            onClick={() => setTab("activity")}
+            className={cn(
+              "flex h-6 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors",
+              tab === "activity"
+                ? "bg-background font-medium text-foreground shadow-xs/10"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <ListTodoIcon aria-hidden className="size-3.5" />
+            {gt`Activity`}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "chats"}
+            data-testid="bot-home-tab-chats"
+            onClick={() => setTab("chats")}
+            className={cn(
+              "flex h-6 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors",
+              tab === "chats"
+                ? "bg-background font-medium text-foreground shadow-xs/10"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <MessagesSquareIcon aria-hidden className="size-3.5" />
+            {gt`Chats`}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
         <BotMachineSwitcher
           controller={controller}
           botId={botId}
@@ -566,43 +743,38 @@ export function BotHomePanel({
             </AlertAction>
           </Alert>
         ) : null}
-      </header>
+        {actionError !== null ? (
+          <Alert variant="error" size="compact" data-testid="bot-home-action-error">
+            <CircleAlertIcon />
+            <AlertDescription>{actionError.message}</AlertDescription>
+            <AlertAction>
+              <Button
+                type="button"
+                size="micro"
+                variant="outline"
+                data-testid="bot-home-action-retry"
+                disabled={busy !== null}
+                onClick={() => {
+                  const retry = actionError.retry;
+                  setActionError(null);
+                  retry();
+                }}
+              >
+                {gt`Retry`}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
 
-      <div className="flex shrink-0 items-center gap-1 border-border/50 border-b px-2 py-1.5">
-        <button
-          type="button"
-          aria-pressed={tab === "activity"}
-          data-testid="bot-home-tab-activity"
-          onClick={() => setTab("activity")}
-          className={cn(
-            "flex h-7 items-center gap-1.5 rounded-md px-2 text-xs transition-colors",
-            tab === "activity"
-              ? "bg-foreground/[0.08] font-medium text-foreground"
-              : "text-muted-foreground hover:bg-accent hover:text-foreground",
-          )}
-        >
-          <ListTodoIcon aria-hidden className="size-3.5" />
-          {gt`Activity`}
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === "chats"}
-          data-testid="bot-home-tab-chats"
-          onClick={() => setTab("chats")}
-          className={cn(
-            "flex h-7 items-center gap-1.5 rounded-md px-2 text-xs transition-colors",
-            tab === "chats"
-              ? "bg-foreground/[0.08] font-medium text-foreground"
-              : "text-muted-foreground hover:bg-accent hover:text-foreground",
-          )}
-        >
-          <MessagesSquareIcon aria-hidden className="size-3.5" />
-          {gt`Chats`}
-        </button>
-      </div>
-
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
-        {tab === "activity" ? (
+        {!workspaceMatches ? (
+          <div
+            data-testid="bot-home-loading"
+            className="flex items-center gap-2 px-1 py-4 text-muted-foreground text-xs"
+          >
+            <Spinner size="xs" tone="muted" />
+            <span>{gt`Loading Bot…`}</span>
+          </div>
+        ) : tab === "activity" ? (
           <>
             <section className="flex flex-col gap-2" data-testid="bot-home-needs-you">
               <div className="flex items-center gap-1.5">
@@ -617,65 +789,81 @@ export function BotHomePanel({
               {ownerEntries.length === 0 ? (
                 <p className="text-muted-foreground text-xs">{gt`Nothing needs you right now.`}</p>
               ) : (
-                <ul className="flex flex-col gap-1.5">
+                <ul className="flex flex-col divide-y divide-border/50">
                   {visibleOwnerEntries.map((entry) => {
                     if (entry.type === "wait") {
                       const wait = entry.wait;
                       const answering = answeringWaitId === wait.waitId;
                       const isBusy = busy !== null;
+                      const isApproval = botIsApprovalWaitKind(wait.kind);
                       return (
                         <li
                           key={entry.key}
                           data-testid={`bot-need-${wait.waitId}`}
-                          className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs"
+                          className="flex min-w-0 flex-col gap-1.5 py-2 text-xs first:pt-0"
                         >
                           <div className="flex min-w-0 items-start gap-2">
                             <span className="min-w-0 flex-1 font-medium">{wait.reason}</span>
                             <Badge size="sm" variant="outline">
-                              {botWaitKindLabel(gt, wait.kind)}
+                              {botWaitKindLabel(wait.kind)}
                             </Badge>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="outline"
-                              data-testid={`bot-wait-approve-${wait.waitId}`}
-                              disabled={isBusy}
-                              onClick={() => void answerWait(wait.waitId, { kind: "approve" })}
-                            >
-                              {busy === `wait:${wait.waitId}:approve` ? (
-                                <Spinner size="xs" />
-                              ) : (
-                                <CheckIcon />
-                              )}
-                              {gt`Approve`}
-                            </Button>
+                            {isApproval ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="micro"
+                                  variant="outline"
+                                  data-testid={`bot-wait-approve-${wait.waitId}`}
+                                  disabled={isBusy}
+                                  onClick={() => void answerWait(wait.waitId, { kind: "approve" })}
+                                >
+                                  {busy === `wait:${wait.waitId}:approve` ? (
+                                    <Spinner size="xs" />
+                                  ) : (
+                                    <CheckIcon />
+                                  )}
+                                  {gt`Approve`}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="micro"
+                                  variant="ghost-muted"
+                                  data-testid={`bot-wait-reject-${wait.waitId}`}
+                                  disabled={isBusy}
+                                  onClick={() => void answerWait(wait.waitId, { kind: "reject" })}
+                                >
+                                  {gt`Reject`}
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="micro"
+                                variant="ghost-muted"
+                                data-testid={`bot-wait-answer-${wait.waitId}`}
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setAnsweringWaitId(answering ? null : wait.waitId);
+                                  setAnswerText("");
+                                }}
+                              >
+                                {gt`Answer`}
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="micro"
                               variant="ghost-muted"
-                              data-testid={`bot-wait-answer-${wait.waitId}`}
+                              data-testid={`bot-wait-open-${wait.waitId}`}
                               disabled={isBusy}
-                              onClick={() => {
-                                setAnsweringWaitId(answering ? null : wait.waitId);
-                                setAnswerText("");
-                              }}
+                              onClick={() => openChatById(wait.chatId)}
                             >
-                              {gt`Answer`}
-                            </Button>
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="ghost-muted"
-                              data-testid={`bot-wait-reject-${wait.waitId}`}
-                              disabled={isBusy}
-                              onClick={() => void answerWait(wait.waitId, { kind: "reject" })}
-                            >
-                              {gt`Reject`}
+                              {gt`Open`}
                             </Button>
                           </div>
-                          {answering ? (
+                          {!isApproval && answering ? (
                             <div className="flex items-end gap-1.5">
                               <Input
                                 value={answerText}
@@ -695,6 +883,7 @@ export function BotHomePanel({
                               <Button
                                 type="button"
                                 size="sm"
+                                aria-label={gt`Send answer`}
                                 data-testid={`bot-wait-answer-submit-${wait.waitId}`}
                                 disabled={isBusy || answerText.trim().length === 0}
                                 onClick={() => {
@@ -716,20 +905,23 @@ export function BotHomePanel({
                       <li
                         key={entry.key}
                         data-testid={`bot-need-${need.id}`}
-                        className="flex min-w-0 items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs"
+                        className="flex min-w-0 items-center gap-2 py-2 text-xs first:pt-0"
                       >
-                        <span className="mt-1 size-1.5 shrink-0 rounded-full bg-warning" />
-                        <div className="min-w-0 flex-1">
-                          <span className="block font-medium">{need.title}</span>
-                          <span className="text-muted-foreground text-2xs">
-                            {botWaitKindLabel(gt, need.kind)}
-                          </span>
-                        </div>
-                        {need.kind === "approval" ? (
-                          <Badge size="sm" variant="warning">
-                            {gt`Approval`}
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span className="min-w-0 flex-1 truncate font-medium">{need.title}</span>
+                          <Badge size="sm" variant="outline">
+                            {botWaitKindLabel(need.kind)}
                           </Badge>
-                        ) : null}
+                        </div>
+                        <Button
+                          type="button"
+                          size="micro"
+                          variant="ghost-muted"
+                          data-testid={`bot-need-open-${need.id}`}
+                          onClick={() => openChatById(need.chatId)}
+                        >
+                          {gt`Open`}
+                        </Button>
                       </li>
                     );
                   })}
@@ -752,54 +944,59 @@ export function BotHomePanel({
               <div className="flex items-center gap-1.5">
                 <PlayIcon aria-hidden className="size-3.5 text-muted-foreground" />
                 <h2 className="font-medium text-xs">{gt`In progress`}</h2>
-                {activeItems.length + workers.length > 0 ? (
+                {activeItems.length + activeWorkers.length > 0 ? (
                   <Badge size="sm" variant="secondary">
-                    {activeItems.length + workers.length}
+                    {activeItems.length + activeWorkers.length}
                   </Badge>
                 ) : null}
               </div>
-              {activeItems.length === 0 && workers.length === 0 ? (
+              {activeItems.length === 0 && activeWorkers.length === 0 ? (
                 <p className="text-muted-foreground text-xs">{gt`No work in progress.`}</p>
               ) : (
-                <ul className="flex flex-col gap-1.5">
-                  {workers.map((worker) => {
-                    const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
+                <ul className="flex flex-col divide-y divide-border/50">
+                  {activeWorkers.map((worker) => {
+                    const threadId = worker.threadId;
+                    if (!hasBotThreadId(threadId)) return null;
+                    const key = `${worker.environmentId}:${threadId}`;
+                    const run = controller.workerRuns[key];
                     const status =
                       run?.runStatus !== undefined && run.runStatus !== "unknown"
                         ? run.runStatus
                         : worker.status;
-                    const title =
-                      worker.title?.trim() || gt`Thread ${{ id: worker.threadId.slice(0, 8) }}`;
+                    const title = worker.title?.trim() || gt`Bot task`;
                     const threadRef: ScopedThreadRef = {
                       environmentId: worker.environmentId,
-                      threadId: worker.threadId,
+                      threadId,
                     };
                     return (
-                      <li key={`${worker.botId}:${worker.environmentId}:${worker.threadId}`}>
+                      <li key={`${worker.botId}:${key}`}>
                         <button
                           type="button"
-                          data-testid={`bot-home-worker-${worker.threadId}`}
+                          data-testid={`bot-home-worker-${threadId}`}
                           onClick={() => openThreadRef(threadRef)}
-                          className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent/50"
+                          className="flex w-full min-w-0 items-center gap-2 py-2 text-left text-xs transition-colors hover:text-foreground"
                         >
                           <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
-                          <Badge size="sm" variant={workerStatusVariant(status)}>
-                            {workerStatusText(gt, status)}
+                          <Badge size="sm" variant={workerRunStatusVariant(status)}>
+                            {botWorkerRunStatusLabel(status)}
                           </Badge>
                         </button>
                       </li>
                     );
                   })}
                   {activeItems.map((item) => (
-                    <li
-                      key={item.id}
-                      data-testid={`bot-home-item-${item.id}`}
-                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs"
-                    >
-                      <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
-                      <Badge size="sm" variant={itemStatusVariant(item.status)}>
-                        {itemStatusText(gt, item.status)}
-                      </Badge>
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        data-testid={`bot-home-item-${item.id}`}
+                        onClick={() => openItem(item.chatId)}
+                        className="flex w-full min-w-0 items-center gap-2 py-2 text-left text-xs transition-colors hover:text-foreground"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
+                        <Badge size="sm" variant={itemStatusVariant(item.status)}>
+                          {botItemStatusLabel(item.status)}
+                        </Badge>
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -812,21 +1009,18 @@ export function BotHomePanel({
                   <ClockIcon aria-hidden className="size-3.5 text-muted-foreground" />
                   <h2 className="font-medium text-xs">{gt`Waiting`}</h2>
                 </div>
-                <p className="text-muted-foreground text-2xs">
-                  {gt`External waits don't count toward Needs you.`}
-                </p>
-                <ul className="flex flex-col gap-1.5">
+                <ul className="flex flex-col divide-y divide-border/50">
                   {passiveNeeds.map((need) => (
                     <li
                       key={need.id}
                       data-testid={`bot-home-waiting-${need.id}`}
-                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/60 bg-card/60 px-2.5 py-1.5 text-xs"
+                      className="flex min-w-0 items-center gap-2 py-2 text-xs"
                     >
                       <span className="min-w-0 flex-1 truncate text-muted-foreground">
                         {need.title}
                       </span>
                       <Badge size="sm" variant="outline">
-                        {gt`Waiting on event`}
+                        {botWaitKindLabel(need.kind)}
                       </Badge>
                     </li>
                   ))}
@@ -837,54 +1031,35 @@ export function BotHomePanel({
         ) : (
           <div className="flex flex-col gap-4" data-testid="bot-home-chats">
             <section className="flex flex-col gap-2">
-              <h2 className="font-medium text-xs">{gt`Home chat`}</h2>
-              <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs">
-                <MessagesSquareIcon
-                  aria-hidden
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                />
-                <div className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">
-                    {homeChat?.title?.trim() || gt`Home`}
-                  </span>
-                  <span className="block text-muted-foreground text-2xs">
-                    {homeChat?.locationState === "ready"
-                      ? gt`Ready`
-                      : homeChat?.locationState === "failed"
-                        ? gt`Needs a retry`
-                        : gt`Preparing…`}
-                  </span>
-                </div>
+              <div className="flex items-center gap-1.5">
+                <MessagesSquareIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                <h2 className="min-w-0 flex-1 font-medium text-xs">{gt`Side chats`}</h2>
+                {sideChats.length > 0 ? (
+                  <Badge size="sm" variant="secondary">
+                    {sideChats.length}
+                  </Badge>
+                ) : null}
                 <Button
                   type="button"
                   size="micro"
                   variant="outline"
-                  data-testid="bot-home-open-home"
+                  data-testid="bot-home-new-side-chat"
                   disabled={busy !== null}
-                  onClick={() => void openHomeChat()}
+                  onClick={() => void createSideChat()}
                 >
-                  {botChatThreadRef(homeChat) !== null ? gt`Open` : gt`Retry`}
+                  {busy === "new-side-chat" ? <Spinner size="xs" /> : <PlusIcon />}
+                  {gt`New side chat`}
                 </Button>
-              </div>
-            </section>
-
-            <section className="flex flex-col gap-2">
-              <div className="flex items-center gap-1.5">
-                <MessagesSquareIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="font-medium text-xs">{gt`Side chats`}</h2>
-                <Badge size="sm" variant="secondary">
-                  {sideChats.length}
-                </Badge>
               </div>
               {sideChats.length === 0 ? (
                 <p className="text-muted-foreground text-xs">{gt`No side chats yet.`}</p>
               ) : (
-                <ul className="flex flex-col gap-1.5">
+                <ul className="flex flex-col divide-y divide-border/50">
                   {sideChats.map((chat) => (
                     <li
                       key={chat.chatId}
                       data-testid={`bot-home-chat-${chat.chatId}`}
-                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs"
+                      className="flex min-w-0 items-center gap-2 py-2 text-xs"
                     >
                       <span className="min-w-0 flex-1 truncate font-medium">
                         {chat.title?.trim() || gt`Side chat`}
@@ -907,20 +1082,19 @@ export function BotHomePanel({
             <section className="flex flex-col gap-2">
               <div className="flex items-center gap-1.5">
                 <UsersIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="font-medium text-xs">{gt`Group rooms`}</h2>
-                <Badge size="sm" variant="secondary">
-                  {controller.groups.length}
-                </Badge>
+                <h2 className="font-medium text-xs">{gt`Groups`}</h2>
+                {groupsForBot.length > 0 ? (
+                  <Badge size="sm" variant="secondary">
+                    {groupsForBot.length}
+                  </Badge>
+                ) : null}
               </div>
-              {controller.groups.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No group rooms yet.`}</p>
+              {groupsForBot.length === 0 ? (
+                <p className="text-muted-foreground text-xs">{gt`No groups yet.`}</p>
               ) : (
-                <ul className="flex flex-col gap-1.5">
-                  {controller.groups.map((group) => (
-                    <li
-                      key={group.id}
-                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs"
-                    >
+                <ul className="flex flex-col divide-y divide-border/50">
+                  {groupsForBot.map((group) => (
+                    <li key={group.id} className="flex min-w-0 items-center gap-2 py-2 text-xs">
                       <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
                       <Button
                         type="button"

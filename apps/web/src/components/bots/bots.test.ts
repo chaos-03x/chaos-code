@@ -10,7 +10,7 @@ import {
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   buildBotCreateDraft,
   botGroupMessageIntentKey,
@@ -27,6 +27,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { useRightPanelStore } from "../../rightPanelStore";
 import { BotHomePanel } from "./BotHomePanel";
 import { BotTopBar } from "./BotTopBar";
 import {
@@ -63,6 +64,9 @@ import {
   botItemSummaryFromView,
   botSoulSeed,
   classifyBotRpcFailure,
+  hasBotThreadId,
+  mergeWorkersWithThreadScan,
+  workerFromView,
   createBotRpcClientPool,
   defaultAutomationTimeZone,
   makeDefaultBotRpcInvoker,
@@ -583,6 +587,7 @@ function seedSelectedBot(botId: BotId = BOT_ID) {
 function mockInvoker(overrides: Partial<BotRpcInvoker>): BotRpcInvoker {
   const base = { ...makeDefaultBotRpcInvoker(ENVIRONMENT_ID) };
   delete base.summariesList;
+  delete base.botThreadResolve;
   return { ...base, ...overrides };
 }
 
@@ -1055,6 +1060,10 @@ describe("desktop Bot UI render invariants", () => {
     expect(html).toContain("Alpha");
     expect(html).toContain("Beta");
     expect(html).toContain('data-testid="bots-machine-selector"');
+    expect(html).toContain("Environment:");
+    expect(html).toContain("<ul");
+    expect(html).not.toContain('role="listitem"');
+    expect(html).toContain('data-testid="bots-collapse-toggle"');
   });
 
   it("offers the native-thread retry only while the chat is open", () => {
@@ -1077,7 +1086,7 @@ describe("desktop Bot UI render invariants", () => {
     const closed = renderThread(
       chatFixture({ status: "closed", locationState: "closed", closedAt: T1 }),
     );
-    expect(closed).toContain("native thread is closed.");
+    expect(closed).toContain("This chat is closed.");
     expect(closed).not.toContain('data-testid="bot-chat-thread-retry"');
     // bots.chats.ensureReady rejects a non-open chat, so a stale state must not resurrect the button.
     expect(renderThread(chatFixture({ status: "closed", locationState: "failed" }))).not.toContain(
@@ -2556,11 +2565,12 @@ describe("desktop Bot UI Stage 2 Wave 2-C2 recovery actions", () => {
       }),
     );
     expect(html).toContain('data-testid="worker-run-status-thread-1"');
-    expect(html).toContain("Run: Idle");
+    expect(html).toContain("Idle");
     expect(html).toContain('data-testid="worker-control-state-thread-1"');
-    expect(html).toContain("Control: Taken over");
-    expect(html).toContain('data-testid="worker-latest-run-thread-1"');
-    expect(html).toContain("Latest run: run-latest-1");
+    expect(html).toContain("Taken over");
+    expect(html).not.toContain("Latest run:");
+    expect(html).not.toContain("Run: Idle");
+    expect(html).not.toContain("Control: Taken over");
   });
 });
 
@@ -2617,7 +2627,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       waits: [
         waitFixture({
           waitId: "wait-1",
-          kind: "waiting_chat",
+          kind: "approval",
           reason: "Ship release?",
           status: "active",
         }),
@@ -2862,6 +2872,11 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(dialog).toContain('id="bot-create-timezone"');
     expect(dialog).toContain("Intl.DateTimeFormat().resolvedOptions().timeZone");
     expect(dialog).toContain("templates.length > 0");
+    expect(dialog).toContain("What is this bot responsible for? You can change it later.");
+    expect(dialog).toContain("grid-cols-[5rem_minmax(0,1fr)]");
+    expect(dialog).toContain("group-open:rotate-180");
+    expect(dialog).toContain('data-testid="bot-create-submit"');
+    expect(dialog).toContain('data-testid="bot-create-error"');
     expect(dialog).not.toContain("No templates from server");
     expect(dialog).not.toContain("A non-empty goal also creates");
     expect(dialog).not.toContain("Sent with the goal");
@@ -2952,12 +2967,43 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
         groupsMessagesList: async (input) => {
           messageInputs.push(input);
           if (input.afterSequence !== undefined) {
+            if (input.afterSequence === 2) {
+              return {
+                ok: true,
+                value: {
+                  messages: [groupMessageFixture({ id: "m3", sequence: 3, text: "Third message" })],
+                  hasMore: false,
+                  hasMoreOlder: false,
+                  hasMoreNewer: true,
+                  nextAfterSequence: 3,
+                  latestSequence: 5,
+                },
+              };
+            }
+            if (input.afterSequence === 3) {
+              return {
+                ok: true,
+                value: {
+                  messages: [
+                    groupMessageFixture({ id: "m4", sequence: 4, text: "Fourth message" }),
+                  ],
+                  hasMore: false,
+                  hasMoreOlder: false,
+                  hasMoreNewer: false,
+                  nextAfterSequence: 5,
+                  latestSequence: 5,
+                },
+              };
+            }
             return {
               ok: true,
               value: {
-                messages: [groupMessageFixture({ id: "m3", sequence: 3, text: "Third message" })],
+                messages: [],
                 hasMore: false,
-                latestSequence: 3,
+                hasMoreOlder: false,
+                hasMoreNewer: false,
+                nextAfterSequence: input.afterSequence,
+                latestSequence: 5,
               },
             };
           }
@@ -2967,7 +3013,10 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
               value: {
                 messages: [groupMessageFixture({ id: "m0", sequence: 0, text: "Older message" })],
                 hasMore: false,
-                latestSequence: 2,
+                hasMoreOlder: false,
+                hasMoreNewer: false,
+                nextAfterSequence: 1,
+                latestSequence: 5,
               },
             };
           }
@@ -2979,7 +3028,10 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
                 groupMessageFixture({ id: "m2", sequence: 2, text: "Second message" }),
               ],
               hasMore: true,
-              latestSequence: 2,
+              hasMoreOlder: true,
+              hasMoreNewer: true,
+              nextAfterSequence: 2,
+              latestSequence: 5,
             },
           };
         },
@@ -2998,8 +3050,10 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(messageInputs).toEqual([{ groupId: "group-1", threadId: "group-thread-1" }]);
     let controller = useBotsStore.getState().controller;
     expect(controller.groupMessages.map((message) => message.id)).toEqual(["m1", "m2"]);
-    expect(controller.groupMessagesLatestSequence).toBe(2);
-    expect(controller.groupMessagesHasMore).toBe(true);
+    expect(controller.groupMessagesLatestSequence).toBe(5);
+    expect(controller.groupMessagesHasMoreOlder).toBe(true);
+    expect(controller.groupMessagesHasMoreNewer).toBe(true);
+    expect(controller.groupMessagesNextAfterSequence).toBe(2);
 
     await useBotsStore.getState().loadOlderGroupMessages();
     expect(messageInputs[1]).toEqual({
@@ -3009,6 +3063,8 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     });
     controller = useBotsStore.getState().controller;
     expect(controller.groupMessages.map((message) => message.id)).toEqual(["m0", "m1", "m2"]);
+    expect(controller.groupMessagesHasMoreOlder).toBe(false);
+    expect(controller.groupMessagesNextAfterSequence).toBe(2);
 
     await useBotsStore.getState().pollGroupMessages();
     expect(messageInputs[2]).toEqual({
@@ -3016,8 +3072,21 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       threadId: "group-thread-1",
       afterSequence: 2,
     });
+    expect(messageInputs[3]).toEqual({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      afterSequence: 3,
+    });
     controller = useBotsStore.getState().controller;
-    expect(controller.groupMessages.map((message) => message.id)).toEqual(["m0", "m1", "m2", "m3"]);
+    expect(controller.groupMessages.map((message) => message.id)).toEqual([
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+    ]);
+    expect(controller.groupMessagesHasMoreNewer).toBe(false);
+    expect(controller.groupMessagesNextAfterSequence).toBe(5);
 
     const html = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
     expect(html).toContain('data-testid="bot-group-messages"');
@@ -3082,7 +3151,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
             value: workspaceSnapshotFixture({
               waits: phase === 0 ? [activeWait] : [],
               now: phase === 0 ? activeNow : resolvedNow,
-              changeSeq: 0,
+              changeSeq: phase === 0 ? 0 : 1,
             }),
           };
         },
@@ -3140,6 +3209,446 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(view).not.toContain("Run status comes from the thread's native run");
     expect(view).not.toContain("Target environment ID");
     expect(view).not.toContain("Run preflight");
+  });
+});
+
+describe("desktop Bot R3 race and calmness regressions", () => {
+  const noop = () => {};
+  const emptyNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+
+  it("drops nullable workerThreadId and thread control rows instead of navigating or keying null", () => {
+    const blankView = workerViewFixture({ workerThreadId: null, outboxActionId: null });
+    expect(workerFromView(blankView)).toBeNull();
+    expect(workerFromView(workerViewFixture())?.threadId).toBe(THREAD_ID);
+    expect(threadControlToWorker(threadControl({ threadId: null }), threadFixture())).toBeNull();
+    const merged = mergeWorkersWithThreadScan(
+      [blankView, workerViewFixture()],
+      [threadControl({ threadId: null }), threadControl()],
+      [],
+    );
+    expect(merged.workers.map((row) => row.threadId)).toEqual([THREAD_ID]);
+    expect(merged.controls.map((row) => row.threadId)).toEqual([THREAD_ID]);
+    expect(hasBotThreadId(null)).toBe(false);
+    expect(hasBotThreadId(THREAD_ID)).toBe(true);
+
+    let state = reduceBotsControllerState(createInitialBotsControllerState(), {
+      type: "select-bot",
+      botId: BOT_ID,
+    });
+    state = reduceBotsControllerState(state, {
+      type: "workspace-loaded",
+      snapshot: workspaceSnapshotFixture({
+        workers: [blankView],
+        chats: [],
+      }),
+    });
+    expect(state.shell.workers).toEqual([]);
+    expect(state.threadControls).toEqual([]);
+    expect(state.workerRuns).toEqual({});
+  });
+
+  it("resolves a bound thread with one bots.thread.resolve call and never caches a failed read", async () => {
+    let resolveCalls = 0;
+    let workspaceCalls = 0;
+    let failResolve = false;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        botThreadResolve: async ({ threadId }) => {
+          resolveCalls += 1;
+          if (failResolve) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return {
+            ok: true,
+            value: {
+              match:
+                threadId === THREAD_ID
+                  ? { botId: BOT_ID, chatId: "chat-home", kind: "home" }
+                  : null,
+            },
+          };
+        },
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, THREAD_ID)),
+    ).toBe(true);
+    expect(resolveCalls).toBe(1);
+    expect(workspaceCalls).toBe(0);
+    const binding =
+      useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${THREAD_ID}`];
+    expect(binding).toMatchObject({
+      botId: BOT_ID,
+      chatId: "chat-home",
+      chatKind: "home",
+    });
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, THREAD_ID)),
+    ).toBe(true);
+    expect(resolveCalls).toBe(1);
+
+    const missingThread = ThreadId.make("thread-missing");
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, missingThread)),
+    ).toBe(false);
+    expect(resolveCalls).toBe(2);
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, missingThread)),
+    ).toBe(false);
+    expect(resolveCalls).toBe(2);
+
+    const retryThread = ThreadId.make("thread-retry");
+    failResolve = true;
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, retryThread)),
+    ).toBe(false);
+    expect(resolveCalls).toBe(3);
+    failResolve = false;
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, retryThread)),
+    ).toBe(false);
+    expect(resolveCalls).toBe(4);
+  });
+
+  it("does not negatively cache a fallback workspace scan when any read failed", async () => {
+    let workspaceCalls = 0;
+    let fail = true;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          if (fail) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+      }),
+    );
+    seedBotsTestEnvironment();
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "load-succeeded",
+        environmentId: ENVIRONMENT_ID,
+        botRecords: [botRecord()],
+        templates: [],
+        nowByBotId: {},
+      }),
+    }));
+    const missingThread = ThreadId.make("thread-scan-miss");
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, missingThread)),
+    ).toBe(false);
+    expect(workspaceCalls).toBe(1);
+    fail = false;
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(ENVIRONMENT_ID, missingThread)),
+    ).toBe(false);
+    expect(workspaceCalls).toBe(2);
+  });
+
+  it("marks a slow openBotHomeThread superseded when the user switches to another Bot", async () => {
+    let releaseAlpha: (() => void) | null = null;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              { bot: botRecord(), now: emptyNow },
+              { bot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }), now: emptyNow },
+            ],
+          },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async ({ botId }) => {
+          if (botId === BOT_ID) {
+            await new Promise<void>((resolve) => {
+              releaseAlpha = resolve;
+            });
+            return {
+              ok: true,
+              value: workspaceSnapshotFixture({
+                homeChat: chatFixture({
+                  environmentId: ENVIRONMENT_ID,
+                  threadId: THREAD_ID,
+                  generation: 1,
+                  locationState: "ready",
+                }),
+                chats: [],
+              }),
+            };
+          }
+          const betaThreadId = ThreadId.make("thread-beta");
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              bot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }),
+              homeChat: chatFixture({
+                chatId: "chat-beta",
+                botId: OTHER_BOT_ID,
+                environmentId: ENVIRONMENT_ID,
+                threadId: betaThreadId,
+                generation: 1,
+                locationState: "ready",
+              }),
+              chats: [],
+            }),
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+
+    const alphaOpen = useBotsStore.getState().openBotHomeThread(BOT_ID);
+    await drain();
+    const beta = await useBotsStore.getState().openBotHomeThread(OTHER_BOT_ID);
+    expect(beta.kind).toBe("ready");
+    releaseAlpha!();
+    expect(await alphaOpen).toEqual({ kind: "superseded" });
+    expect(useBotsStore.getState().controller.selectedBotId).toBe(OTHER_BOT_ID);
+    expect(useBotsStore.getState().ui.preparingBotId).toBeNull();
+
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "home-chat-updated",
+        chat: chatFixture({
+          chatId: "chat-alpha",
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          generation: 1,
+          locationState: "ready",
+        }),
+      }),
+    }));
+    expect(useBotsStore.getState().controller.selectedHomeChat?.botId).toBe(OTHER_BOT_ID);
+  });
+
+  it("preserves persisted thread bindings across environment selection and pruning", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: botRecord(), now: emptyNow }] },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+      }),
+    );
+    resetBotsStoreForTest();
+    const binding = {
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      botId: BOT_ID,
+      chatId: "chat-home",
+      chatKind: "home" as const,
+      title: "Home",
+    };
+    const otherEnvironmentBinding = {
+      environmentId: TARGET_ENVIRONMENT_ID,
+      threadId: ThreadId.make("thread-other-env"),
+      botId: OTHER_BOT_ID,
+      chatId: "chat-other",
+      chatKind: "home" as const,
+      title: "Other",
+    };
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        threadBindings: {
+          [`${ENVIRONMENT_ID}:${THREAD_ID}`]: binding,
+          [`${TARGET_ENVIRONMENT_ID}:thread-other-env`]: otherEnvironmentBinding,
+        },
+      },
+    }));
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    const bindings = useBotsStore.getState().controller.threadBindings;
+    expect(bindings[`${ENVIRONMENT_ID}:${THREAD_ID}`]).toEqual(binding);
+    expect(bindings[`${TARGET_ENVIRONMENT_ID}:thread-other-env`]).toEqual(otherEnvironmentBinding);
+  });
+
+  it("filters In progress to active work and branches wait actions by approval kind", () => {
+    const machines = [
+      {
+        environmentId: ENVIRONMENT_ID,
+        label: "Mac Mini",
+        connected: true,
+        machine: "mac-mini" as const,
+      },
+    ];
+    const matchedNeeds = needsFromBotNow(
+      BOT_ID,
+      {
+        needsYou: 1,
+        working: 1,
+        needs: [
+          {
+            kind: "approval",
+            key: "wait:wait-approval",
+            title: "Approve deploy",
+            chatId: "chat-home",
+          },
+        ],
+        passiveWaits: [],
+      },
+      T0,
+    );
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...createInitialBotsControllerState().shell,
+        bots: [botSummary()],
+        items: [
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-active", title: "Active item", status: "planned" }),
+          ),
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-waiting", title: "Waiting item", status: "waiting" }),
+          ),
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-needs", title: "Needs you item", status: "needs_you" }),
+          ),
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-done", title: "Done item", status: "done" }),
+          ),
+        ],
+        workers: [
+          worker({
+            threadId: ThreadId.make("thread-active"),
+            title: "Active worker",
+            status: "running",
+          }),
+          worker({
+            threadId: ThreadId.make("thread-done"),
+            title: "Done worker",
+            status: "completed",
+          }),
+          worker({
+            threadId: ThreadId.make("thread-idle-run"),
+            title: "Idle run worker",
+            status: "running",
+          }),
+        ],
+        needs: matchedNeeds,
+      },
+      waits: [
+        waitFixture({ waitId: "wait-decision", kind: "decision", reason: "Which env?" }),
+        waitFixture({
+          waitId: "wait-signin",
+          kind: "connector_sign_in",
+          reason: "Sign in to Slack",
+        }),
+        waitFixture({ waitId: "wait-approval", kind: "approval", reason: "Approve deploy" }),
+      ],
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:thread-active`]: { runStatus: "running", latestRunId: "run-active" },
+        [`${ENVIRONMENT_ID}:thread-done`]: { runStatus: "completed", latestRunId: "run-done" },
+        [`${ENVIRONMENT_ID}:thread-idle-run`]: { runStatus: "idle", latestRunId: "run-idle" },
+      },
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines,
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bot-wait-approve-wait-approval"');
+    expect(html).toContain('data-testid="bot-wait-reject-wait-approval"');
+    expect(html).toContain('data-testid="bot-wait-open-wait-approval"');
+    expect(html).not.toContain('data-testid="bot-wait-answer-wait-approval"');
+    expect(html).not.toContain('data-testid="bot-wait-approve-wait-decision"');
+    expect(html).not.toContain('data-testid="bot-wait-reject-wait-decision"');
+    expect(html).toContain('data-testid="bot-wait-answer-wait-decision"');
+    expect(html).toContain('data-testid="bot-wait-open-wait-decision"');
+    expect(html).toContain('data-testid="bot-wait-answer-wait-signin"');
+    expect(html).not.toContain('data-testid="bot-wait-approve-wait-signin"');
+    expect(html).not.toContain('data-testid="bot-wait-reject-wait-signin"');
+    expect(html).toContain("Question for you");
+    expect(html).toContain("Sign in");
+    expect(html.split("Approve deploy").length - 1).toBe(1);
+
+    const needsStart = html.indexOf('data-testid="bot-home-needs-you"');
+    const progressStart = html.indexOf('data-testid="bot-home-in-progress"');
+    const needsSection = html.slice(needsStart, progressStart);
+    expect(needsSection.indexOf('data-testid="bot-need-wait-approval"')).toBeGreaterThan(-1);
+    expect(needsSection.indexOf('data-testid="bot-need-wait-approval"')).toBeLessThan(
+      needsSection.indexOf('data-testid="bot-need-wait-decision"'),
+    );
+
+    const progressSection = html.slice(progressStart, html.indexOf('data-testid="bot-home-chats"'));
+    expect(progressSection).toContain("Active worker");
+    expect(progressSection).toContain("Active item");
+    expect(progressSection).toContain("Waiting item");
+    expect(progressSection).not.toContain("Done worker");
+    expect(progressSection).not.toContain("Idle run worker");
+    expect(progressSection).not.toContain("Needs you item");
+    expect(progressSection).not.toContain("Done item");
+    expect(progressSection).toMatch(/>3<\/span>/);
+  });
+
+  it("registers bot home without stealing an active panel tab", () => {
+    const ref = scopeThreadRef(ENVIRONMENT_ID, THREAD_ID);
+    useRightPanelStore.setState({
+      byThreadKey: {},
+      userActionRevisionByThreadKey: {},
+      threadPanelVisibilityByThreadKey: {},
+    });
+    useRightPanelStore.getState().open(ref, "diff");
+    useRightPanelStore.getState().openBotHome(ref);
+    const key = scopedThreadKey(ref);
+    let panel = useRightPanelStore.getState().byThreadKey[key];
+    expect(panel?.activeSurfaceId).toBe("diff");
+    expect(panel?.surfaces.some((surface) => surface.kind === "bot_home")).toBe(true);
+
+    useRightPanelStore.getState().close(ref);
+    useRightPanelStore.getState().openBotHome(ref);
+    panel = useRightPanelStore.getState().byThreadKey[key];
+    expect(panel?.isOpen).toBe(false);
+    expect(panel?.activeSurfaceId).toBe("diff");
+
+    const freshRef = scopeThreadRef(TARGET_ENVIRONMENT_ID, ThreadId.make("thread-fresh"));
+    useRightPanelStore.getState().openBotHome(freshRef);
+    const freshPanel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(freshRef)];
+    expect(freshPanel?.isOpen).toBe(true);
+    expect(freshPanel?.activeSurfaceId).toBe("bot_home");
+
+    useRightPanelStore.getState().open(ref, "diff");
+    useRightPanelStore.getState().openBotHome(ref, { activate: true });
+    panel = useRightPanelStore.getState().byThreadKey[key];
+    expect(panel?.activeSurfaceId).toBe("bot_home");
+    useRightPanelStore.setState({
+      byThreadKey: {},
+      userActionRevisionByThreadKey: {},
+      threadPanelVisibilityByThreadKey: {},
+    });
   });
 });
 

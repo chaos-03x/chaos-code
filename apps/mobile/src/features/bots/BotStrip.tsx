@@ -31,9 +31,9 @@ function NeedsYouBadge(props: { readonly count: number }) {
   return (
     <View
       accessibilityLabel={gt`${{ count: String(props.count) }} need you`}
-      className="min-w-5 items-center justify-center rounded-full bg-danger px-1.5 py-0.5"
+      className="min-w-5 items-center justify-center rounded-full border border-warning-border bg-warning px-1.5 py-0.5"
     >
-      <Text className="text-[11px] font-t3-bold text-danger-foreground">{props.count}</Text>
+      <Text className="text-[11px] font-t3-bold text-warning-foreground">{props.count}</Text>
     </View>
   );
 }
@@ -46,7 +46,10 @@ function BotChip(props: {
 }) {
   const gt = useGT();
   const glyph = props.bot.mascot?.trim().slice(0, 2) ?? "";
-  const label = gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`;
+  const label =
+    props.bot.needsYou > 0
+      ? gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`
+      : props.bot.name;
   const statusLabel =
     props.bot.status === "paused"
       ? gt`Paused`

@@ -263,6 +263,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
       return (
         <BotHomePanel
           threadRef={threadRef}
+          onCloseTab={() => onCloseSurface(surface)}
           onOpenThread={(ref) => {
             void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
           }}

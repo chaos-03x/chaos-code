@@ -5,8 +5,6 @@ import {
   BotMemoryReadResult,
   BotMemoryWriteResult,
   CommandId,
-  DEFAULT_PROVIDER_INTERACTION_MODE,
-  DEFAULT_RUNTIME_MODE,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
@@ -59,7 +57,10 @@ import {
   type BotWorkerReportInput,
   type BotWorkerReportResult,
   type ModelSelection,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type ServerProvider,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -72,8 +73,11 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
-import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { resolveInteractionMode, resolveRuntimeMode } from "../../mcp/delegatedTaskModes.ts";
+import { readCaller } from "../../mcp/threadAccess.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import { DispatchModeLimit } from "../../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
@@ -1188,11 +1192,27 @@ const forwardedWorkerCommandKey = (
   return `fwd:${digest}`;
 };
 
+// Native worker launch/send commands are scoped to the caller's bot and request namespace so
+// identical caller-supplied clientRequestIds from two bots never share or replay each other's
+// thread command receipts.
+const scopedWorkerCommandId = (
+  prefix: "bot-worker-launch" | "bot-worker-send",
+  scope: McpInvocationContext.McpInvocationScope,
+  botId: string,
+  clientRequestId: string,
+): string => {
+  const digest = NodeCrypto.createHash("sha256")
+    .update(`${scope.requestNamespace}\n${botId}\n${clientRequestId}`, "utf8")
+    .digest("hex");
+  return `${prefix}:${digest}`;
+};
+
 const defaultWorkerModelSelection = (
   providers: ReadonlyArray<ServerProvider>,
 ): ModelSelection | undefined => {
   const provider = providers.find(
     (candidate) =>
+      candidate.models.length > 0 &&
       candidate.enabled &&
       candidate.installed &&
       candidate.status !== "disabled" &&
@@ -1212,7 +1232,7 @@ const unavailableRemoteTargetPattern =
 
 const classifyRemoteWorkerError = (
   error: unknown,
-): BotHandoffService.WorkerDispatchAdapterOutcome => {
+): BotHandoffService.WorkerDispatchFailureOutcome => {
   const message = describeAdapterError(error);
   if (isOrchestratorMcpFailure(error)) {
     if (error.code === "capability_unavailable" || unavailableRemoteTargetPattern.test(message)) {
@@ -1237,7 +1257,7 @@ const localUncertainErrorTags = new Set([
 
 const classifyLocalWorkerError = (
   error: unknown,
-): BotHandoffService.WorkerDispatchAdapterOutcome => {
+): BotHandoffService.WorkerDispatchFailureOutcome => {
   const message = describeAdapterError(error);
   if (isOrchestratorMcpFailure(error)) return classifyRemoteWorkerError(error);
   const tag = errorTagOf(error);
@@ -1265,6 +1285,10 @@ interface LocalWorkerLaunchServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined;
   readonly providerRegistry: ProviderRegistry.ProviderRegistry["Service"] | undefined;
   readonly repository: BotRepository.BotRepository["Service"] | undefined;
+  readonly runtimeMode: RuntimeMode;
+  readonly interactionMode: ProviderInteractionMode;
+  readonly launchCommandId: string;
+  readonly sendCommandId: string;
 }
 
 const localWorkerLaunchAdapter =
@@ -1288,8 +1312,40 @@ const localWorkerLaunchAdapter =
     const threadManagement = services.threadManagement!;
     const providerRegistry = services.providerRegistry!;
     const repository = services.repository;
+    const { runtimeMode, interactionMode, launchCommandId, sendCommandId } = services;
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
+    const sendPrompt = (threadId: ThreadId, projectId: ProjectId, modelSelection: ModelSelection) =>
+      threadManagement
+        .sendToThread({
+          projectId,
+          commandId: CommandId.make(sendCommandId),
+          threadId,
+          messageId: MessageId.make(sendCommandId),
+          text: promptText,
+          attachments: [],
+          modelSelection,
+          mode: "queue",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }),
+          Effect.map((sent) => ({
+            ok: true as const,
+            acceptedCommandKey: sendCommandId,
+            runId: String(sent.run.id),
+          })),
+          Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
+          Effect.catchDefect((defect) =>
+            Effect.succeed({
+              ok: false as const,
+              code: "unknown_outcome" as const,
+              message: describeAdapterError(defect),
+              retryable: true,
+            }),
+          ),
+        );
     return Effect.gen(function* () {
       const explicitProjectId = optionalTrimmed(target.projectId);
       let projectId: ProjectId | null =
@@ -1313,34 +1369,31 @@ const localWorkerLaunchAdapter =
           retryable: true,
         };
       }
-      const launched = yield* threadLaunch.launch({
-        commandId: CommandId.make(`${target.commandId}:launch`),
-        projectId,
-        title,
-        modelSelection,
-        runtimeMode: DEFAULT_RUNTIME_MODE,
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        workspaceStrategy: { type: "root" },
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      const sent = yield* threadManagement.sendToThread({
-        projectId,
-        commandId: CommandId.make(target.commandId),
-        threadId: launched.threadId,
-        messageId: MessageId.make(target.commandId),
-        text: promptText,
-        attachments: [],
-        modelSelection,
-        mode: "queue",
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
+      if (target.workerThreadId !== null) {
+        const existingThreadId = target.workerThreadId;
+        return {
+          ok: true as const,
+          threadId: existingThreadId,
+          deferredPrompt: () => sendPrompt(existingThreadId, projectId, modelSelection),
+        };
+      }
+      const launched = yield* threadLaunch
+        .launch({
+          commandId: CommandId.make(launchCommandId),
+          projectId,
+          title,
+          modelSelection,
+          runtimeMode,
+          interactionMode,
+          workspaceStrategy: { type: "root" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }));
       return {
         ok: true as const,
         threadId: launched.threadId,
-        acceptedCommandKey: target.commandId,
-        runId: String(sent.run.id),
+        deferredPrompt: () => sendPrompt(launched.threadId, projectId, modelSelection),
       };
     }).pipe(
       Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
@@ -1359,9 +1412,10 @@ const remoteWorkerDispatchAdapter =
   (input: {
     readonly scope: McpInvocationContext.McpInvocationScope;
     readonly peerForwarding: PeerForwarding.PeerForwarding["Service"] | undefined;
+    readonly launchRequestId: string;
   }): BotHandoffService.WorkerDispatchAdapter =>
   (target) => {
-    const { scope, peerForwarding } = input;
+    const { scope, peerForwarding, launchRequestId } = input;
     if (peerForwarding === undefined) {
       return Effect.succeed({
         ok: false,
@@ -1370,7 +1424,7 @@ const remoteWorkerDispatchAdapter =
         retryable: true,
       });
     }
-    if (target.commandId.length > 256) {
+    if (launchRequestId.length > 256) {
       return Effect.succeed({
         ok: false,
         code: "target_rejected",
@@ -1381,14 +1435,14 @@ const remoteWorkerDispatchAdapter =
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
     const projectId = optionalTrimmed(target.projectId);
-    const acceptedCommandKey = forwardedWorkerCommandKey(scope, target.commandId);
+    const acceptedCommandKey = forwardedWorkerCommandKey(scope, launchRequestId);
     const params = {
       ...(projectId === null
         ? { scratch: true }
         : { projectId: ProjectId.make(projectId), workspaceStrategy: { type: "root" as const } }),
       title,
       message: promptText.slice(0, 120_000),
-      clientRequestId: target.commandId,
+      clientRequestId: launchRequestId,
     };
     return Effect.gen(function* () {
       const launched = yield* peerForwarding.call(
@@ -3104,21 +3158,69 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
     const launchesThread = optionalTrimmed(input.workerThreadId) === null;
     const localTarget = String(targetEnvironmentId) === String(originEnvironmentId);
+    const scopedLaunchCommandId = scopedWorkerCommandId(
+      "bot-worker-launch",
+      scope,
+      binding.botId,
+      input.clientRequestId,
+    );
+    const scopedSendCommandId = scopedWorkerCommandId(
+      "bot-worker-send",
+      scope,
+      binding.botId,
+      input.clientRequestId,
+    );
     const localLaunchAdapter =
       launchesThread && localTarget
-        ? localWorkerLaunchAdapter({
-            threadLaunch: yield* resolveThreadLaunch(),
-            managedProjectFolders: yield* resolveManagedProjectFolders(),
-            threadManagement: yield* resolveThreadManagement(),
-            providerRegistry: yield* resolveProviderRegistry(),
-            repository: yield* resolveRepository(),
-          })
+        ? yield* Effect.gen(function* () {
+            const threadManagement = yield* resolveThreadManagement();
+            if (threadManagement === undefined) {
+              return yield* new OrchestratorMcpFailure({
+                code: "capability_unavailable",
+                message:
+                  "Creating a local worker thread requires ThreadManagementService on this server.",
+              });
+            }
+            const caller = yield* readCaller().pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(
+                ThreadManagementService.ThreadManagementService,
+                threadManagement,
+              ),
+            );
+            const runtimeMode = yield* resolveRuntimeMode(caller.limits.runtimeMode, undefined);
+            const interactionMode = yield* resolveInteractionMode(
+              caller.limits.interactionMode,
+              undefined,
+            );
+            return localWorkerLaunchAdapter({
+              threadLaunch: yield* resolveThreadLaunch(),
+              managedProjectFolders: yield* resolveManagedProjectFolders(),
+              threadManagement,
+              providerRegistry: yield* resolveProviderRegistry(),
+              repository: yield* resolveRepository(),
+              runtimeMode,
+              interactionMode,
+              launchCommandId: scopedLaunchCommandId,
+              sendCommandId: scopedSendCommandId,
+            });
+          }).pipe(
+            Effect.catchDefect((defect) =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "capability_unavailable",
+                  message: `Cannot verify the caller's mode limits for a local worker launch: ${describeAdapterError(defect)}`,
+                }),
+              ),
+            ),
+          )
         : undefined;
     const remoteDispatchAdapter =
       launchesThread && !localTarget
         ? remoteWorkerDispatchAdapter({
             scope,
             peerForwarding: yield* resolvePeerForwarding(),
+            launchRequestId: scopedLaunchCommandId,
           })
         : undefined;
     const result = yield* handoff

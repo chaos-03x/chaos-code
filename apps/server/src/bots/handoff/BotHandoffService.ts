@@ -242,20 +242,45 @@ export type WorkerDispatchCapabilityCode =
   | "target_rejected"
   | "unknown_outcome";
 
+export interface WorkerDispatchFailureOutcome {
+  readonly ok: false;
+  readonly code: WorkerDispatchCapabilityCode;
+  readonly message: string;
+  readonly retryable?: boolean | undefined;
+}
+
+export interface WorkerDispatchSuccessOutcome {
+  readonly ok: true;
+  readonly threadId: ThreadId;
+  /** The command key the target environment actually accepted (already namespaced there). */
+  readonly acceptedCommandKey: string;
+  readonly runId?: string | null | undefined;
+}
+
+export interface WorkerDispatchPromptSuccess {
+  readonly ok: true;
+  readonly acceptedCommandKey: string;
+  readonly runId?: string | null | undefined;
+}
+
+export type WorkerDispatchPromptOutcome =
+  | WorkerDispatchPromptSuccess
+  | WorkerDispatchFailureOutcome;
+
+export interface WorkerDispatchDeferredOutcome {
+  readonly ok: true;
+  readonly threadId: ThreadId;
+  /**
+   * The thread exists idle. BotHandoffService calls this only after committing bot_thread_control
+   * and bot_session_bindings so the worker's very first bot tool call can authenticate.
+   */
+  readonly deferredPrompt: () => Effect.Effect<WorkerDispatchPromptOutcome, never>;
+}
+
 export type WorkerDispatchAdapterOutcome =
-  | {
-      readonly ok: true;
-      readonly threadId: ThreadId;
-      /** The command key the target environment actually accepted (already namespaced there). */
-      readonly acceptedCommandKey: string;
-      readonly runId?: string | null | undefined;
-    }
-  | {
-      readonly ok: false;
-      readonly code: WorkerDispatchCapabilityCode;
-      readonly message: string;
-      readonly retryable?: boolean | undefined;
-    };
+  | WorkerDispatchSuccessOutcome
+  | WorkerDispatchDeferredOutcome
+  | WorkerDispatchFailureOutcome;
 
 export class WorkerDispatchAdapterError extends Schema.TaggedError<WorkerDispatchAdapterError>()(
   "WorkerDispatchAdapterError",
@@ -769,6 +794,22 @@ const rowToHandoffResult = (row: HandoffRow, replayed: boolean): HandoffResult =
   };
 };
 
+const normalizeAttachments = (
+  attachments: ReadonlyArray<WorkerDispatchAttachment>,
+): ReadonlyArray<WorkerDispatchAttachment> => {
+  const normalized: Array<WorkerDispatchAttachment> = [];
+  for (const attachment of attachments) {
+    const path = attachment.path.trim();
+    if (path.length === 0) continue;
+    normalized.push({
+      path,
+      ...(attachment.name === undefined ? {} : { name: attachment.name }),
+      ...(attachment.mediaType === undefined ? {} : { mediaType: attachment.mediaType }),
+    });
+  }
+  return normalized;
+};
+
 const parseAttachmentsJson = (raw: string): ReadonlyArray<WorkerDispatchAttachment> => {
   const parsed = parseJson(raw);
   if (!Array.isArray(parsed)) return [];
@@ -783,7 +824,7 @@ const parseAttachmentsJson = (raw: string): ReadonlyArray<WorkerDispatchAttachme
       ...(typeof record["mediaType"] === "string" ? { mediaType: record["mediaType"] } : {}),
     });
   }
-  return attachments;
+  return normalizeAttachments(attachments);
 };
 
 const asDispatchStatus = (value: string): WorkerDispatchStatus =>
@@ -872,9 +913,8 @@ const normalizedDispatchRequest = (input: DispatchWorkerForItemInput) => {
   const workerThreadId = input.workerThreadId?.trim() ?? "";
   const projectId = optionalTrimmed(input.projectId);
   const workspaceRoot = optionalTrimmed(input.workspaceRoot);
-  const attachments = (input.attachments ?? []).filter(
-    (attachment) => attachment.path.trim().length > 0,
-  );
+  const attachments = normalizeAttachments(input.attachments ?? []);
+  const attachmentsDigest = BotActionOutbox.computePayloadDigest(attachments);
   return {
     botId: input.botId.trim(),
     itemId: input.itemId.trim(),
@@ -887,6 +927,7 @@ const normalizedDispatchRequest = (input: DispatchWorkerForItemInput) => {
     projectId,
     workspaceRoot,
     attachments,
+    attachmentsDigest,
   };
 };
 
@@ -905,6 +946,9 @@ const workerRequestMatches = (
   const normalized = normalizedDispatchRequest(input);
   const storedDispatchId = row.dispatch_id || row.idempotency_key;
   const storedTargetEnvironment = row.target_environment_id || row.worker_environment_id;
+  const storedAttachmentsDigest = BotActionOutbox.computePayloadDigest(
+    parseAttachmentsJson(row.attachments_json ?? "[]"),
+  );
   return (
     row.bot_id === input.botId.trim() &&
     row.item_id === input.itemId.trim() &&
@@ -917,6 +961,9 @@ const workerRequestMatches = (
     row.command_type === commandType &&
     row.bot_epoch === input.botEpoch &&
     row.idempotency_key === normalized.idempotencyKey &&
+    optionalTrimmed(row.project_id) === normalized.projectId &&
+    optionalTrimmed(row.workspace_root) === normalized.workspaceRoot &&
+    storedAttachmentsDigest === normalized.attachmentsDigest &&
     storedPayloadDigest === payloadDigest
   );
 };
@@ -995,6 +1042,57 @@ const resolveWorkerDispatchOutcome = (
       }),
     ),
   );
+
+const recordCompletedOutboxAction = Effect.fn("BotHandoffService.recordCompletedOutboxAction")(
+  function* (input: {
+    readonly action: BotActionOutbox.BotOutboxActionInput;
+    readonly acceptedCommandKey: string;
+    readonly runId?: string | null | undefined;
+    readonly nowIso: string;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    const { action } = input;
+    const matches = yield* sql<{ readonly action_id: string }>`
+      SELECT action_id
+      FROM bot_outbox_actions
+      WHERE action_id = ${action.actionId}
+        OR idempotency_key = ${action.idempotencyKey}
+        OR (
+          ${action.operationId ?? null} IS NOT NULL
+          AND ${action.stepKey ?? null} IS NOT NULL
+          AND operation_id = ${action.operationId ?? null}
+          AND step_key = ${action.stepKey ?? null}
+        )
+      ORDER BY action_id ASC
+      LIMIT 2
+    `;
+    if (matches.length > 1) {
+      return yield* new BotHandoffConflictError({
+        entity: "worker",
+        id: action.operationId ?? action.actionId,
+        reason: "outbox action identity resolves to more than one row",
+      });
+    }
+    let actionId = matches[0]?.action_id;
+    if (actionId === undefined) {
+      const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(action, Effect.void);
+      actionId = enqueued.actionId;
+    }
+    yield* sql`
+      UPDATE bot_outbox_actions
+      SET
+        status = 'completed',
+        command_id = ${input.acceptedCommandKey},
+        run_id = ${input.runId ?? null},
+        target_thread_id = COALESCE(target_thread_id, ${action.targetThreadId ?? null}),
+        attempt_number = CASE WHEN attempt_number < 1 THEN 1 ELSE attempt_number END,
+        last_error = NULL,
+        updated_at = ${input.nowIso}
+      WHERE action_id = ${actionId}
+    `;
+    return actionId;
+  },
+);
 
 const movedError = (message: string): Error => {
   const error = new Error(`${LINEAGE_PARENT_CHANGED}: ${message}`);
@@ -1839,6 +1937,10 @@ const make = Effect.gen(function* () {
           readonly result: WorkerDispatchResult;
           readonly bindingId: string;
           readonly outboxActionId: string;
+          readonly storedProjectId: string | null;
+          readonly storedWorkspaceRoot: string | null;
+          readonly storedAttachments: ReadonlyArray<WorkerDispatchAttachment>;
+          readonly storedPayload: unknown;
         }
       | {
           readonly kind: "fresh";
@@ -1871,10 +1973,14 @@ const make = Effect.gen(function* () {
               reason: "idempotencyKey was already used for a different worker dispatch",
             });
           }
-          // A blank launch whose outcome is unknown may already exist on the target (a peer
-          // created it, then the reply was lost). Re-invoke the same deterministic adapter with
-          // the same dispatch id and command id so the target replays its own idempotent record.
-          if (!knownThread && existing.dispatch_status === "unknown_outcome") {
+          // A blank launch stopped after planning or with an unknown outcome (a crash or a lost
+          // reply) re-invokes the same deterministic adapter with the persisted dispatch id and
+          // command id so the target replays its own idempotent record.
+          if (
+            !knownThread &&
+            (existing.dispatch_status === "planned" ||
+              existing.dispatch_status === "unknown_outcome")
+          ) {
             return {
               kind: "retrying" as const,
               result: rowToWorkerDispatchResult(existing, false),
@@ -1883,6 +1989,10 @@ const make = Effect.gen(function* () {
                 existing.outbox_action_id.length > 0
                   ? existing.outbox_action_id
                   : newId("worker-action"),
+              storedProjectId: optionalTrimmed(existing.project_id),
+              storedWorkspaceRoot: optionalTrimmed(existing.workspace_root),
+              storedAttachments: parseAttachmentsJson(existing.attachments_json ?? "[]"),
+              storedPayload: parseJson(existing.payload_json),
             };
           }
           return {
@@ -2116,18 +2226,24 @@ const make = Effect.gen(function* () {
       return persisted.result;
     }
 
+    const storedThreadId =
+      persisted.kind === "retrying" && persisted.result.workerThreadId.length > 0
+        ? persisted.result.workerThreadId
+        : null;
     const target: WorkerDispatchTarget = {
-      dispatchId: dispatch.dispatchId,
+      dispatchId: persisted.kind === "retrying" ? persisted.result.dispatchId : dispatch.dispatchId,
       botId: dispatch.botId,
       itemId: dispatch.itemId,
       chatId: dispatch.chatId,
-      commandId: dispatch.commandId,
+      commandId: persisted.kind === "retrying" ? persisted.result.commandId : dispatch.commandId,
       targetEnvironmentId: dispatch.targetEnvironmentId,
-      projectId: dispatch.projectId,
-      workspaceRoot: dispatch.workspaceRoot,
-      workerThreadId: knownThread ? (dispatch.workerThreadId as ThreadId) : null,
-      payload: normalized.payload,
-      attachments: dispatch.attachments,
+      projectId: persisted.kind === "retrying" ? persisted.storedProjectId : dispatch.projectId,
+      workspaceRoot:
+        persisted.kind === "retrying" ? persisted.storedWorkspaceRoot : dispatch.workspaceRoot,
+      workerThreadId: knownThread ? (dispatch.workerThreadId as ThreadId) : storedThreadId,
+      payload: persisted.kind === "retrying" ? persisted.storedPayload : normalized.payload,
+      attachments:
+        persisted.kind === "retrying" ? persisted.storedAttachments : dispatch.attachments,
     };
     const outcome = yield* resolveWorkerDispatchOutcome(adapter, target);
     if (!outcome.ok) {
@@ -2153,13 +2269,14 @@ const make = Effect.gen(function* () {
       );
       return yield* new BotHandoffCapabilityError({
         code: outcome.code,
-        dispatchId: dispatch.dispatchId,
+        dispatchId: target.dispatchId,
         reason: outcome.message,
         retryable: outcome.retryable ?? true,
-        preservedFiles: dispatch.attachments,
+        preservedFiles: target.attachments,
       });
     }
-    if (knownThread && String(outcome.threadId) !== dispatch.workerThreadId) {
+    const acceptedThreadId = outcome.threadId;
+    if (knownThread && String(acceptedThreadId) !== dispatch.workerThreadId) {
       yield* database.transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
@@ -2171,89 +2288,151 @@ const make = Effect.gen(function* () {
           `;
           yield* BotActionOutbox.reject(
             persisted.outboxActionId,
-            `dispatch adapter accepted thread ${outcome.threadId}, not the reserved ${dispatch.workerThreadId}`,
+            `dispatch adapter accepted thread ${acceptedThreadId}, not the reserved ${dispatch.workerThreadId}`,
           );
         }),
       );
       return yield* new BotHandoffCapabilityError({
         code: "target_rejected",
-        dispatchId: dispatch.dispatchId,
-        reason: `dispatch adapter accepted thread ${outcome.threadId}, not the reserved ${dispatch.workerThreadId}`,
+        dispatchId: target.dispatchId,
+        reason: `dispatch adapter accepted thread ${acceptedThreadId}, not the reserved ${dispatch.workerThreadId}`,
         retryable: false,
-        preservedFiles: dispatch.attachments,
+        preservedFiles: target.attachments,
       });
     }
 
-    // Phase 2: record the keys the target actually accepted. A retry on the same dispatchId returns
-    // this row before any adapter runs, so the remote side never sees a second launch.
-    const launched = yield* database.transaction(
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const acceptedThreadId = outcome.threadId;
-        let boundVersion = persisted.result.controlVersion;
-        let outboxActionId = persisted.outboxActionId;
-        if (!knownThread) {
+    // Phase 2a: make the new worker thread bot-managed and give its first bot tool call a session
+    // binding before any prompt can start executing on it. A retry of an already-bound thread
+    // reuses the existing control version instead of failing the transition.
+    let boundVersion = persisted.result.controlVersion;
+    if (!knownThread) {
+      boundVersion = yield* database.transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
           const currentControl = yield* controlStore.getState(
             dispatch.targetEnvironmentId,
             acceptedThreadId,
           );
-          const bound = yield* controlStore.bindToBot(
-            dispatch.targetEnvironmentId,
-            acceptedThreadId,
-            dispatch.botId,
-            persisted.bindingId,
-            currentControl.controlVersion,
-          );
-          boundVersion = bound.controlVersion;
+          const alreadyBound =
+            currentControl.state === "bot_managed" &&
+            currentControl.botId === dispatch.botId &&
+            currentControl.bindingId === persisted.bindingId;
+          let version = currentControl.controlVersion;
+          if (!alreadyBound) {
+            const bound = yield* controlStore.bindToBot(
+              dispatch.targetEnvironmentId,
+              acceptedThreadId,
+              dispatch.botId,
+              persisted.bindingId,
+              currentControl.controlVersion,
+            );
+            version = bound.controlVersion;
+          }
           yield* upsertBotSessionBindingWithSql(sql, {
             botId: dispatch.botId,
             environmentId: dispatch.targetEnvironmentId,
             threadId: acceptedThreadId,
           });
-          const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
-            {
+          yield* repository.linkItemResource({
+            itemId: dispatch.itemId,
+            kind: BOT_HANDOFF_WORKER_LINK_KIND,
+            ref: `${dispatch.targetEnvironmentId}:${acceptedThreadId}`,
+            label: `Worker thread ${acceptedThreadId} on ${dispatch.targetEnvironmentId}`,
+          });
+          yield* sql`
+            UPDATE bot_workers
+            SET
+              worker_thread_id = ${acceptedThreadId},
+              remote_thread_key = ${String(acceptedThreadId)},
+              control_version = ${version},
+              updated_at = ${nowIso}
+            WHERE worker_id = ${persisted.result.workerId}
+          `;
+          return version;
+        }),
+      );
+    }
+
+    let promptSuccess: WorkerDispatchPromptSuccess;
+    if ("deferredPrompt" in outcome) {
+      const promptOutcome = yield* outcome.deferredPrompt();
+      if (!promptOutcome.ok) {
+        yield* database.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              UPDATE bot_workers
+              SET
+                dispatch_status = 'unknown_outcome',
+                worker_thread_id = ${acceptedThreadId},
+                remote_thread_key = ${String(acceptedThreadId)},
+                control_version = ${boundVersion},
+                updated_at = ${nowIso}
+              WHERE worker_id = ${persisted.result.workerId}
+            `;
+            if (knownThread) {
+              yield* BotActionOutbox.reject(persisted.outboxActionId, promptOutcome.message);
+            }
+          }),
+        );
+        return yield* new BotHandoffCapabilityError({
+          code: promptOutcome.code,
+          dispatchId: target.dispatchId,
+          reason: promptOutcome.message,
+          retryable: promptOutcome.retryable ?? true,
+          preservedFiles: target.attachments,
+        });
+      }
+      promptSuccess = promptOutcome;
+    } else {
+      promptSuccess = outcome;
+    }
+
+    // Phase 2b: record the command keys the target actually accepted. The prompt is already sent,
+    // so the outbox action is recorded completed instead of sitting pending for the bot to send
+    // the same work again.
+    const launched = yield* database.transaction(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const acceptedCommandKey = promptSuccess.acceptedCommandKey;
+        const runId = promptSuccess.runId ?? null;
+        let outboxActionId = persisted.outboxActionId;
+        if (!knownThread) {
+          outboxActionId = yield* recordCompletedOutboxAction({
+            action: {
               actionId: outboxActionId,
               idempotencyKey,
               targetEnvironmentId: dispatch.targetEnvironmentId,
               targetThreadId: acceptedThreadId,
               commandType,
-              payload: normalized.payload,
-              operationId: dispatch.dispatchId,
+              payload: target.payload,
+              operationId: target.dispatchId,
               stepKey: "dispatch",
-              commandId: outcome.acceptedCommandKey,
+              commandId: acceptedCommandKey,
               itemId: dispatch.itemId,
               botId: dispatch.botId,
               botEpoch: normalized.botEpoch,
               controlVersion: boundVersion,
               bindingId: persisted.bindingId,
             },
-            Effect.gen(function* () {
-              const txSql = yield* SqlClient.SqlClient;
-              yield* repository.linkItemResource({
-                itemId: dispatch.itemId,
-                kind: BOT_HANDOFF_WORKER_LINK_KIND,
-                ref: `${dispatch.targetEnvironmentId}:${acceptedThreadId}`,
-                label: `Worker thread ${acceptedThreadId} on ${dispatch.targetEnvironmentId}`,
-              });
-              yield* txSql`
-                UPDATE bot_workers
-                SET
-                  worker_thread_id = ${acceptedThreadId},
-                  outbox_action_id = ${outboxActionId},
-                  updated_at = ${nowIso}
-                WHERE worker_id = ${persisted.result.workerId}
-              `;
-            }),
-          );
-          outboxActionId = enqueued.actionId;
-        } else if (outcome.acceptedCommandKey !== dispatch.commandId) {
-          // The peer namespaces request keys per link session; persist what the target accepted.
+            acceptedCommandKey,
+            runId,
+            nowIso,
+          });
+        } else {
           yield* sql`
             UPDATE bot_outbox_actions
-            SET command_id = ${outcome.acceptedCommandKey}, updated_at = ${nowIso}
+            SET
+              status = 'completed',
+              command_id = ${acceptedCommandKey},
+              run_id = ${runId},
+              attempt_number = CASE WHEN attempt_number < 1 THEN 1 ELSE attempt_number END,
+              last_error = NULL,
+              updated_at = ${nowIso}
             WHERE action_id = ${outboxActionId}
-              AND status = 'pending'
           `;
         }
         yield* sql`
@@ -2261,8 +2440,8 @@ const make = Effect.gen(function* () {
           SET
             worker_thread_id = ${acceptedThreadId},
             remote_thread_key = ${String(acceptedThreadId)},
-            remote_command_key = ${outcome.acceptedCommandKey},
-            remote_run_id = ${outcome.runId ?? null},
+            remote_command_key = ${acceptedCommandKey},
+            remote_run_id = ${runId},
             control_version = ${boundVersion},
             dispatch_status = 'launched',
             outbox_action_id = ${outboxActionId},

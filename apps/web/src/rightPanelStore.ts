@@ -221,8 +221,8 @@ interface RightPanelStoreState {
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
-  /** Opens and activates the compact Bot home tab for a thread bound to a Bot. */
-  openBotHome: (ref: ScopedThreadRef) => void;
+  /** Registers the compact Bot home tab; only focuses it when no other tab is active or asked. */
+  openBotHome: (ref: ScopedThreadRef, options?: { readonly activate?: boolean }) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
@@ -1165,21 +1165,29 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 upsertSurface(current, threadSurface(threadId)),
               ),
         ),
-      openBotHome: (ref) =>
+      openBotHome: (ref, options) =>
         set((state) =>
           automaticUpdate(state, scopedThreadKey(ref), (current) => {
             const surface: RightPanelSurface = { id: "bot_home", kind: "bot_home" };
-            if (
-              current.isOpen &&
-              current.activeSurfaceId === surface.id &&
-              current.surfaces.some((entry) => entry.id === surface.id)
-            ) {
-              return current;
+            const existing = current.surfaces.find((entry) => entry.id === surface.id);
+            const active = current.surfaces.find((entry) => entry.id === current.activeSurfaceId);
+            const anotherTabActive =
+              current.activeSurfaceId !== null &&
+              current.activeSurfaceId !== surface.id &&
+              active !== undefined;
+            const activate = options?.activate === true || !anotherTabActive;
+            if (existing !== undefined) {
+              if (!activate) return current;
+              if (current.isOpen && current.activeSurfaceId === surface.id) return current;
             }
-            const surfaces = current.surfaces.some((entry) => entry.id === surface.id)
-              ? current.surfaces
-              : [surface, ...current.surfaces];
-            return { ...current, isOpen: true, activeSurfaceId: surface.id, surfaces };
+            const surfaces =
+              existing === undefined ? [surface, ...current.surfaces] : current.surfaces;
+            return {
+              ...current,
+              surfaces,
+              isOpen: activate ? true : current.isOpen,
+              activeSurfaceId: activate ? surface.id : current.activeSurfaceId,
+            };
           }),
         ),
       openLinkedThread: (ref, target) =>

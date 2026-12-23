@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  MessageId,
   OrchestratorMcpFailure,
   ProjectId,
   ProviderDriverKind,
@@ -13,6 +14,8 @@ import {
   RunId,
   ServerProvider,
   ThreadId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -118,6 +121,11 @@ const mcpTestProvider = Schema.decodeSync(ServerProvider)({
 interface RuntimeHarnessState {
   readonly threadLaunches: Array<ThreadLaunchService.ThreadLaunchInput>;
   readonly threadMessages: Array<ThreadManagementService.ThreadManagementSendInput>;
+  callerRuntimeMode?: RuntimeMode | undefined;
+  callerInteractionMode?: ProviderInteractionMode | undefined;
+  beforeSendToThread?:
+    | ((input: ThreadManagementService.ThreadManagementSendInput) => Effect.Effect<void>)
+    | undefined;
   readonly remotePeer: {
     readonly threads: Map<string, { readonly threadId: ThreadId; readonly runId: RunId }>;
     readonly launches: Array<{ readonly key: string; readonly params: Record<string, unknown> }>;
@@ -292,19 +300,34 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
     Effect.map(ThreadManagementService.ThreadManagementService, (base) =>
       ThreadManagementService.ThreadManagementService.of({
         ...base,
-        sendToThread: (input) => {
-          runtimeState.threadMessages.push(input);
-          const runId = RunId.make(
-            `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
-          );
-          return Effect.succeed({
-            dispatch: { replayed: false, sequence: 0, storedEvents: [] } as never,
-            message: { id: input.messageId, threadId: input.threadId, runId } as never,
-            run: { id: runId, threadId: input.threadId } as never,
-            turnItem: null,
-            delivery: "queued" as const,
-          } satisfies ThreadManagementService.ThreadManagementSendResult);
-        },
+        getThreadShell: (threadId) =>
+          base.getThreadShell(threadId).pipe(
+            Effect.map((shell) =>
+              shell === null
+                ? null
+                : {
+                    ...shell,
+                    runtimeMode: runtimeState.callerRuntimeMode ?? shell.runtimeMode,
+                    interactionMode: runtimeState.callerInteractionMode ?? shell.interactionMode,
+                  },
+            ),
+          ),
+        sendToThread: (input) =>
+          Effect.gen(function* () {
+            const before = runtimeState.beforeSendToThread;
+            if (before !== undefined) yield* before(input);
+            runtimeState.threadMessages.push(input);
+            const runId = RunId.make(
+              `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
+            );
+            return {
+              dispatch: { replayed: false, sequence: 0, storedEvents: [] } as never,
+              message: { id: input.messageId, threadId: input.threadId, runId } as never,
+              run: { id: runId, threadId: input.threadId } as never,
+              turnItem: null,
+              delivery: "queued" as const,
+            } satisfies ThreadManagementService.ThreadManagementSendResult;
+          }),
       }),
     ),
   ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
@@ -3868,10 +3891,11 @@ it.effect(
         expect(content).toMatchObject({
           targetEnvironmentId: environmentId,
           dispatchStatus: "launched",
-          remoteCommandKey: "command:bot:worker-dispatch:local-worker-launch",
           remoteThreadKey: workerThreadId,
           replayed: false,
         });
+        const remoteCommandKey = String(content["remoteCommandKey"] ?? "");
+        expect(remoteCommandKey).toMatch(/^bot-worker-send:[0-9a-f]{64}$/);
 
         expect(runtime.threadLaunches).toHaveLength(1);
         expect(runtime.threadLaunches[0]).toMatchObject({
@@ -3881,14 +3905,17 @@ it.effect(
           createdBy: "agent",
           creationSource: "mcp",
         });
+        expect(String(runtime.threadLaunches[0]?.commandId ?? "")).toMatch(
+          /^bot-worker-launch:[0-9a-f]{64}$/,
+        );
         expect(runtime.threadMessages).toHaveLength(1);
         expect(runtime.threadMessages[0]).toMatchObject({
           projectId: ProjectId.make("project:bot-mcp-native"),
-          commandId: "command:bot:worker-dispatch:local-worker-launch",
           threadId: workerThreadId,
           text: "Run the local worker",
           mode: "queue",
         });
+        expect(String(runtime.threadMessages[0]?.commandId ?? "")).toBe(remoteCommandKey);
 
         const db = yield* BotDatabase.BotDatabase;
         const rows = yield* db.transaction(
@@ -3923,10 +3950,328 @@ it.effect(
           target_environment_id: String(environmentId),
           worker_thread_id: workerThreadId,
           remote_thread_key: workerThreadId,
-          remote_command_key: "command:bot:worker-dispatch:local-worker-launch",
+          remote_command_key: remoteCommandKey,
           dispatch_status: "launched",
         });
         expect(String(rows[0]?.remote_run_id ?? "")).toContain("run:bot-mcp-native:");
+        const outboxRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly status: string;
+                readonly command_id: string | null;
+                readonly run_id: string | null;
+              }>`
+                SELECT status, command_id, run_id
+                FROM bot_outbox_actions
+                WHERE action_id = ${String(content["outboxActionId"])}
+                LIMIT 1
+              `,
+          ),
+        );
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0]).toMatchObject({
+          status: "completed",
+          command_id: remoteCommandKey,
+          run_id: rows[0]?.remote_run_id,
+        });
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch binds worker control and session before sending the local worker prompt",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-prebind";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "prebind-item", title: "Prebind worker", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const database = yield* BotDatabase.BotDatabase;
+        const control = yield* ThreadControlStore.ThreadControlStore;
+        const controlAtSend: string[] = [];
+        const sessionBindingsAtSend: number[] = [];
+        runtime.beforeSendToThread = (input) =>
+          Effect.gen(function* () {
+            const state = yield* control.getState(environmentId, input.threadId).pipe(
+              Effect.map((value) => value.state),
+              Effect.orElseSucceed(() => "error"),
+            );
+            controlAtSend.push(state);
+            const count = yield* database
+              .transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count
+                    FROM bot_session_bindings
+                    WHERE bot_id = ${botId}
+                      AND environment_id = ${String(environmentId)}
+                      AND thread_id = ${String(input.threadId)}
+                  `,
+                ),
+              )
+              .pipe(
+                Effect.map((rows) => Number(rows[0]?.count ?? 0)),
+                Effect.orElseSucceed(() => -1),
+              );
+            sessionBindingsAtSend.push(count);
+          });
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "prebind-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Run after binding" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError).toBe(false);
+        expect(controlAtSend).toEqual(["bot_managed"]);
+        expect(sessionBindingsAtSend[0]).toBeGreaterThan(0);
+        const content = dispatched.structuredContent as Record<string, unknown>;
+        expect(String(content["remoteCommandKey"] ?? "")).toMatch(/^bot-worker-send:[0-9a-f]{64}$/);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch scopes native launch and send command ids per bot and request namespace",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botA = "bot-scoped-worker-a";
+        const botB = "bot-scoped-worker-b";
+        const threadA = boundThreadId;
+        const sessionA = boundProviderSessionId;
+        const threadB = ThreadId.make("thread-bot-scoped-b");
+        const sessionB = "session-bot-scoped-b";
+        const scopeB = threadScope(threadB, sessionB);
+        yield* seedBot(botA);
+        yield* seedBot(botB);
+        yield* bindSession({ botId: botA, threadId: threadA, providerSessionId: sessionA });
+        yield* bindSession({ botId: botB, threadId: threadB, providerSessionId: sessionB });
+        const openedA = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        const openedB = yield* callTool("bot_chat_open", { kind: "home" }, scopeB);
+        expect(openedA.isError).toBe(false);
+        expect(openedB.isError).toBe(false);
+        const chatA = (openedA.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const chatB = (openedB.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const itemA = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "scoped-item-a", title: "Scoped A", chatId: chatA },
+          boundScope,
+        );
+        const itemB = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "scoped-item-b", title: "Scoped B", chatId: chatB },
+          scopeB,
+        );
+        expect(itemA.isError).toBe(false);
+        expect(itemB.isError).toBe(false);
+        const itemIdA = (itemA.structuredContent as { item: { itemId: string } }).item.itemId;
+        const itemIdB = (itemB.structuredContent as { item: { itemId: string } }).item.itemId;
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const sharedArgs = {
+          clientRequestId: "shared-w1",
+          payload: { prompt: "Run the shared request id" },
+        };
+        const dispatchedA = yield* callTool(
+          "bot_worker_dispatch",
+          { ...sharedArgs, itemId: itemIdA, chatId: chatA },
+          boundScope,
+        );
+        const dispatchedB = yield* callTool(
+          "bot_worker_dispatch",
+          { ...sharedArgs, itemId: itemIdB, chatId: chatB },
+          scopeB,
+        );
+        expect(dispatchedA.isError).toBe(false);
+        expect(dispatchedB.isError).toBe(false);
+        const contentA = dispatchedA.structuredContent as Record<string, unknown>;
+        const contentB = dispatchedB.structuredContent as Record<string, unknown>;
+        const workerThreadA = String(contentA["workerThreadId"] ?? "");
+        const workerThreadB = String(contentB["workerThreadId"] ?? "");
+        expect(workerThreadA.length).toBeGreaterThan(0);
+        expect(workerThreadB.length).toBeGreaterThan(0);
+        expect(workerThreadA).not.toBe(workerThreadB);
+        expect(String(contentA["remoteCommandKey"] ?? "")).not.toBe(
+          String(contentB["remoteCommandKey"] ?? ""),
+        );
+        expect(runtime.threadLaunches).toHaveLength(2);
+        expect(runtime.threadMessages).toHaveLength(2);
+        const launchCommandIds = runtime.threadLaunches.map((launch) => String(launch.commandId));
+        const sendCommandIds = runtime.threadMessages.map((message) => String(message.commandId));
+        expect(new Set(launchCommandIds).size).toBe(2);
+        expect(new Set(sendCommandIds).size).toBe(2);
+        for (const commandId of launchCommandIds) {
+          expect(commandId).toMatch(/^bot-worker-launch:[0-9a-f]{64}$/);
+        }
+        for (const commandId of sendCommandIds) {
+          expect(commandId).toMatch(/^bot-worker-send:[0-9a-f]{64}$/);
+        }
+        expect(workerThreadB).not.toBe(workerThreadA);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch caps a local worker launch to the caller's narrowed runtime mode",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-narrow-mode";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "narrow-mode-item", title: "Narrow mode worker", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.callerRuntimeMode = "auto-accept-edits";
+        runtime.callerInteractionMode = "plan";
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "narrow-mode-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Never escalate above the caller mode" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadLaunches[0]).toMatchObject({
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "plan",
+        });
+        expect(runtime.threadLaunches[0]?.runtimeMode).not.toBe("full-access");
+        expect(runtime.threadMessages).toHaveLength(1);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch records an orphan local worker thread cleanly for retry when prompt send fails",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-send-failure";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+        expect(opened.isError).toBe(false);
+        const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "send-failure-item", title: "Send failure", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.beforeSendToThread = (input) =>
+          Effect.die(
+            new ThreadManagementService.ThreadManagementDurableRunProjectionError({
+              threadId: input.threadId,
+              messageId: MessageId.make(String(input.commandId)),
+            }),
+          );
+
+        const failed = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "send-failure-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Retry after a failed send" },
+          },
+          boundScope,
+        );
+        expect(failed.isError).toBe(true);
+        expect(declaredFailure(failed)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(runtime.threadLaunches).toHaveLength(1);
+        const db = yield* BotDatabase.BotDatabase;
+        const workerRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly worker_thread_id: string;
+                readonly dispatch_status: string;
+              }>`SELECT worker_thread_id, dispatch_status FROM bot_workers WHERE bot_id = ${botId}`,
+          ),
+        );
+        expect(workerRows).toHaveLength(1);
+        expect(workerRows[0]?.worker_thread_id.length).toBeGreaterThan(0);
+        expect(workerRows[0]?.dispatch_status).toBe("unknown_outcome");
+
+        // A retry resumes the recorded thread instead of leaking a second launch.
+        runtime.beforeSendToThread = undefined;
+        const retried = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "send-failure-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Retry after a failed send" },
+          },
+          boundScope,
+        );
+        expect(retried.isError).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.threadId).toBe(
+          ThreadId.make(workerRows[0]!.worker_thread_id),
+        );
+        expect(retried.structuredContent).toMatchObject({
+          workerThreadId: workerRows[0]!.worker_thread_id,
+          dispatchStatus: "launched",
+        });
       }),
     ),
 );
@@ -3985,8 +4330,10 @@ it.effect(
         expect(launch.params).toMatchObject({
           scratch: true,
           message: "Start the worker",
-          clientRequestId: "command:bot:worker-dispatch:review-worker-without-reserved-thread",
         });
+        expect(String(launch.params["clientRequestId"] ?? "")).toMatch(
+          /^bot-worker-launch:[0-9a-f]{64}$/,
+        );
         expect(String(content["remoteCommandKey"] ?? "")).toBe(launch.key);
         expect(String(content["remoteCommandKey"] ?? "")).toMatch(/^fwd:[0-9a-f]{64}$/);
         expect(runtime.threadLaunches).toHaveLength(0);

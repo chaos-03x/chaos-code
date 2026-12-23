@@ -1885,6 +1885,9 @@ describe("BotGroupService", () => {
             [1, 2, 3, 4, 5],
           );
           assert.isFalse(allMessages.hasMore);
+          assert.isFalse(allMessages.hasMoreOlder);
+          assert.isFalse(allMessages.hasMoreNewer);
+          assert.equal(allMessages.nextAfterSequence, 5);
           assert.equal(allMessages.latestSequence, 5);
 
           const newest = yield* service.listMessagesPage({
@@ -1897,6 +1900,9 @@ describe("BotGroupService", () => {
             [4, 5],
           );
           assert.isTrue(newest.hasMore);
+          assert.isTrue(newest.hasMoreOlder);
+          assert.isFalse(newest.hasMoreNewer);
+          assert.equal(newest.nextAfterSequence, 5);
           assert.equal(newest.latestSequence, 5);
 
           const before = yield* service.listMessagesPage({
@@ -1910,6 +1916,9 @@ describe("BotGroupService", () => {
             [3, 4],
           );
           assert.isTrue(before.hasMore);
+          assert.isTrue(before.hasMoreOlder);
+          assert.isTrue(before.hasMoreNewer);
+          assert.equal(before.nextAfterSequence, 4);
           assert.equal(before.latestSequence, 5);
 
           const oldest = yield* service.listMessagesPage({
@@ -1923,6 +1932,9 @@ describe("BotGroupService", () => {
             [1, 2],
           );
           assert.isFalse(oldest.hasMore);
+          assert.isFalse(oldest.hasMoreOlder);
+          assert.isTrue(oldest.hasMoreNewer);
+          assert.equal(oldest.nextAfterSequence, 2);
 
           const after = yield* service.listMessagesPage({
             groupId: "paged-group",
@@ -1935,6 +1947,9 @@ describe("BotGroupService", () => {
             [3, 4],
           );
           assert.isTrue(after.hasMore);
+          assert.isTrue(after.hasMoreOlder);
+          assert.isTrue(after.hasMoreNewer);
+          assert.equal(after.nextAfterSequence, 4);
           assert.equal(after.latestSequence, 5);
 
           const afterTail = yield* service.listMessagesPage({
@@ -1948,6 +1963,9 @@ describe("BotGroupService", () => {
             [5],
           );
           assert.isFalse(afterTail.hasMore);
+          assert.isTrue(afterTail.hasMoreOlder);
+          assert.isFalse(afterTail.hasMoreNewer);
+          assert.equal(afterTail.nextAfterSequence, 5);
 
           const bothBounds = yield* service
             .listMessagesPage({
@@ -1968,6 +1986,9 @@ describe("BotGroupService", () => {
           });
           assert.deepEqual(unknownThread.messages, []);
           assert.isFalse(unknownThread.hasMore);
+          assert.isFalse(unknownThread.hasMoreOlder);
+          assert.isFalse(unknownThread.hasMoreNewer);
+          assert.equal(unknownThread.nextAfterSequence, 0);
           assert.equal(unknownThread.latestSequence, 0);
         }),
       ),

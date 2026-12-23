@@ -451,7 +451,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 64);
+    assert.equal(tags.length, 65);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1000,6 +1000,12 @@ it.effect("paginates group threads and messages with keyset cursors over the bot
         memberBotIds: [botId],
       });
       const groupId = group.group.id;
+      assert.deepEqual(group.group.memberBotIds, [botId]);
+      const listedGroups = yield* client[WS_METHODS.botGroupsList]({});
+      decodeWire(WS_METHODS.botGroupsList, listedGroups);
+      assert.deepEqual(listedGroups.groups.find((entry) => entry.id === groupId)?.memberBotIds, [
+        botId,
+      ]);
       const threadA = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Alpha" });
       const threadB = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Beta" });
       const threadC = yield* client[WS_METHODS.botGroupsThreadNew]({ groupId, title: "Gamma" });
@@ -3770,6 +3776,115 @@ it.effect("bots.workers.list reports the native run state instead of the control
       },
     },
   ),
+);
+
+it.effect(
+  "bots.thread.resolve finds a ready current chat binding in one lookup and misses ordinary threads",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Resolve Thread Bot",
+            clientRequestId: "resolve-thread-create",
+          });
+          const botId = created.bot.botId;
+          const homeThreadId = created.homeChat.threadId;
+          assert.isNotNull(homeThreadId);
+          if (homeThreadId === null || homeThreadId === undefined) return;
+          const resolved = yield* client[WS_METHODS.botThreadResolve]({
+            threadId: homeThreadId,
+          });
+          decodeWire(WS_METHODS.botThreadResolve, resolved);
+          assert.deepEqual(resolved.match, {
+            botId,
+            chatId: created.homeChat.chatId,
+            kind: "home",
+          });
+          const missing = yield* client[WS_METHODS.botThreadResolve]({
+            threadId: ThreadId.make("thread:not-a-bot-chat"),
+          });
+          decodeWire(WS_METHODS.botThreadResolve, missing);
+          assert.isNull(missing.match);
+        }),
+      { nativeConversation: true },
+    ),
+);
+
+it.effect(
+  "bots.workspace.get and bots.workers.list encode blank worker-identity rows as null",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Blank Worker Row Bot",
+            clientRequestId: "blank-worker-row-create",
+          });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId,
+            title: "Blank identity worker",
+          });
+          const itemId = item.item.itemId;
+          const database = yield* BotDatabase.BotDatabase;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  INSERT INTO bot_workers (
+                    worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                    worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                    project_id, workspace_root, command_id, command_type, binding_id,
+                    outbox_action_id, bot_epoch, control_version, dispatch_status,
+                    attachments_json, payload_json, created_at, updated_at
+                  ) VALUES (
+                    'worker-blank-row', 'blank-row-key', ${botId}, ${itemId}, ${chatId},
+                    ${chatId}, ${String(environmentId)}, '', ${String(environmentId)},
+                    'blank-row-dispatch', NULL, NULL, 'command:blank-row', 'bot.worker.dispatch',
+                    'binding-blank-row', '', ${created.bot.activeEpoch}, 0, 'unknown_outcome',
+                    '[]', '{}', ${nowIso}, ${nowIso}
+                  )
+                `,
+            ),
+          );
+          const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+          decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+          const snapshotWorker = snapshot.workers.find(
+            (worker) => worker.workerId === "worker-blank-row",
+          );
+          assert.isDefined(snapshotWorker);
+          assert.isNull(snapshotWorker?.workerThreadId);
+          assert.isNull(snapshotWorker?.outboxActionId);
+          assert.equal(snapshotWorker?.runStatus, "unknown");
+          assert.isNull(snapshotWorker?.latestRunId);
+
+          const listed = yield* client[WS_METHODS.botWorkersList]({ botId });
+          decodeWire(WS_METHODS.botWorkersList, listed);
+          assert.lengthOf(listed.workers, 1);
+          assert.isNull(listed.workers[0]?.workerThreadId);
+          assert.isNull(listed.workers[0]?.outboxActionId);
+          assert.equal(listed.workers[0]?.runStatus, "unknown");
+          assert.isNull(listed.workers[0]?.latestRunId);
+
+          const byStatus = yield* client[WS_METHODS.botWorkersList]({
+            botId,
+            status: "unknown",
+            targetEnvironmentId: environmentId,
+            controlState: "user_owned",
+          });
+          decodeWire(WS_METHODS.botWorkersList, byStatus);
+          assert.lengthOf(byStatus.workers, 1);
+          assert.equal(byStatus.workers[0]?.workerId, "worker-blank-row");
+        }),
+      { nativeConversation: true },
+    ),
 );
 
 it.effect(

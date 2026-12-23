@@ -1247,6 +1247,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeDraftRedirect,
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  const activeThreadIsBotBound = useBotsStore(
+    (state) =>
+      routeThreadKey !== null && state.controller.threadBindings[routeThreadKey] !== undefined,
+  );
 
   // A selection made under one scope can hold threads the next scope hides.
   // The viewport outlives the scope and does not anchor, so a new list starts at the top.
@@ -3801,6 +3805,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         error={bots.controller.error}
         busy={bots.controller.busy}
         activeThreadLabel={activeBotThreadTitle}
+        activeThreadIsBotBound={activeThreadIsBotBound}
         onSelectEnvironment={bots.setEnvironment}
         onSelectBot={(botId) => {
           void (async () => {
@@ -3814,7 +3819,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }}
         onCreateBot={bots.openCreateDialog}
         onHandToBot={
-          routeThreadRef === null
+          routeThreadRef === null || activeThreadIsBotBound
             ? undefined
             : () => {
                 setHandoffError(null);
@@ -3959,6 +3964,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 void useBotsStore.getState().handBackThread(worker, control);
               }}
               onOpenThread={(worker) => {
+                if (typeof worker.threadId !== "string" || worker.threadId.length === 0) return;
                 navigateToThread(scopeThreadRef(worker.environmentId, worker.threadId));
               }}
             />

@@ -288,12 +288,17 @@ export interface BotNowView {
 
 export interface BotThreadControlView {
   readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
+  readonly threadId: ThreadId | null;
   readonly state: BotWorkerControlState;
   readonly botId: string | null;
   readonly bindingId: string | null;
   readonly controlVersion: number;
   readonly updatedAt: string | null;
+}
+
+/** Guards nullable wire thread ids before navigating or keying per-thread state. */
+export function hasBotThreadId(threadId: ThreadId | null | undefined): threadId is ThreadId {
+  return typeof threadId === "string" && threadId.length > 0;
 }
 
 export interface BotCreateResultView {
@@ -340,6 +345,7 @@ export type BotGroupMessagesListResultView = BotRpcSuccess<
   typeof BOT_WS_METHODS.groupsMessagesList
 >;
 export type BotGroupMessageView = BotGroupMessagesListResultView["messages"][number];
+export type BotThreadResolveView = BotRpcSuccess<typeof BOT_WS_METHODS.threadResolve>;
 export type BotGroupRouteView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsMessageSend>;
 export type BotGroupRunStopView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsRunStop>;
 export type BotSummariesListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.summariesList>;
@@ -589,6 +595,10 @@ export interface BotRpcInvoker {
   readonly changesList: (
     input: BotChangesListInput,
   ) => Promise<BotRpcResult<BotRpcSuccess<typeof BOT_WS_METHODS.changesList>>>;
+  /** One narrow lookup for the ready chat binding behind a native thread. */
+  readonly botThreadResolve?: (input: {
+    readonly threadId: ThreadId;
+  }) => Promise<BotRpcResult<BotThreadResolveView>>;
   readonly threadControlGet: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -894,8 +904,8 @@ export function needsFromBotNow(
   now: BotNowView,
   createdAt = new Date().toISOString(),
 ): BotNeedSummary[] {
-  const active = now.needs.map((need, index) => ({
-    id: `${botId}:${need.key}:${index}`,
+  const active = now.needs.map((need) => ({
+    id: `${botId}:${need.key}`,
     botId,
     kind: asBotNeedKind(need.kind),
     title: need.title ?? need.kind,
@@ -903,8 +913,8 @@ export function needsFromBotNow(
     ...(need.kind === "connector_sign_in" ? { rootLoginKey: need.key } : {}),
     createdAt,
   }));
-  const passive = now.passiveWaits.map((wait, index) => ({
-    id: `${botId}:wait:${wait.key}:${index}`,
+  const passive = now.passiveWaits.map((wait) => ({
+    id: `${botId}:${wait.key}`,
     botId,
     kind: "waiting_chat" as const,
     title: wait.label,
@@ -988,7 +998,13 @@ export function threadControlToWorker(
   control: BotThreadControlView,
   thread: BotThreadContext | null,
 ): BotWorkerSummary | null {
-  if (control.botId === null || control.state === "user_owned") return null;
+  if (
+    !hasBotThreadId(control.threadId) ||
+    control.botId === null ||
+    control.state === "user_owned"
+  ) {
+    return null;
+  }
   const runtimeStatus = thread?.runtime?.status ?? null;
   const needsYou =
     control.state !== "user_taken_over" &&
@@ -1020,8 +1036,10 @@ export function threadControlToWorker(
   };
 }
 
-const workerThreadKey = (ref: { readonly environmentId: string; readonly threadId: string }) =>
-  `${ref.environmentId}:${ref.threadId}`;
+const workerThreadKey = (ref: {
+  readonly environmentId: string;
+  readonly threadId: string | null;
+}) => `${ref.environmentId}:${ref.threadId}`;
 
 /** The worker's real run state, kept out of `workerFromView`'s control-derived summary. */
 export function workerRunFromView(view: BotWorkerView): BotWorkerRunView {
@@ -1034,10 +1052,12 @@ export function workerRunFromView(view: BotWorkerView): BotWorkerRunView {
 export function workerFromView(
   view: BotWorkerView,
   thread: BotThreadContext | null = null,
-): BotWorkerSummary {
+): BotWorkerSummary | null {
+  if (!hasBotThreadId(view.workerThreadId)) return null;
+  const threadId = view.workerThreadId;
   const control: BotThreadControlView = {
     environmentId: view.workerEnvironmentId,
-    threadId: view.workerThreadId,
+    threadId,
     state: view.control.state,
     botId: view.control.botId ?? view.botId,
     bindingId: view.control.bindingId ?? view.bindingId,
@@ -1056,7 +1076,7 @@ export function workerFromView(
   return {
     botId: view.botId,
     environmentId: view.workerEnvironmentId,
-    threadId: view.workerThreadId,
+    threadId,
     ...(title ? { title } : {}),
     controlState: control.state,
     controlVersion: control.controlVersion,
@@ -1081,6 +1101,7 @@ export function mergeWorkersWithThreadScan(
   const workersByKey = new Map<string, BotWorkerSummary>();
   const runsByKey: Record<string, BotWorkerRunView> = {};
   for (const view of workerViews) {
+    if (!hasBotThreadId(view.workerThreadId)) continue;
     const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
     const control: BotThreadControlView = {
       environmentId: view.workerEnvironmentId,
@@ -1093,9 +1114,11 @@ export function mergeWorkersWithThreadScan(
     };
     controlsByKey.set(key, control);
     runsByKey[key] = workerRunFromView(view);
-    workersByKey.set(key, workerFromView({ ...view, control }, threadByKey.get(key) ?? null));
+    const worker = workerFromView({ ...view, control }, threadByKey.get(key) ?? null);
+    if (worker !== null) workersByKey.set(key, worker);
   }
   for (const control of scannedControls) {
+    if (!hasBotThreadId(control.threadId)) continue;
     const key = workerThreadKey(control);
     if (!controlsByKey.has(key)) controlsByKey.set(key, control);
     if (workersByKey.has(key)) continue;
@@ -1145,7 +1168,9 @@ export interface BotsControllerState {
   readonly groupRoutes: ReadonlyArray<BotGroupRouteView>;
   readonly groupMessages: ReadonlyArray<BotGroupMessageView>;
   readonly groupMessagesScope: { readonly groupId: string; readonly threadId: string } | null;
-  readonly groupMessagesHasMore: boolean;
+  readonly groupMessagesHasMoreOlder: boolean;
+  readonly groupMessagesHasMoreNewer: boolean;
+  readonly groupMessagesNextAfterSequence: number;
   readonly groupMessagesLatestSequence: number;
   readonly selectedGroupId: string | null;
   readonly selectedGroupThreadId: string | null;
@@ -1203,7 +1228,9 @@ export function createInitialBotsControllerState(): BotsControllerState {
     groupRoutes: [],
     groupMessages: [],
     groupMessagesScope: null,
-    groupMessagesHasMore: false,
+    groupMessagesHasMoreOlder: false,
+    groupMessagesHasMoreNewer: false,
+    groupMessagesNextAfterSequence: 0,
     groupMessagesLatestSequence: 0,
     selectedGroupId: null,
     selectedGroupThreadId: null,
@@ -1369,7 +1396,9 @@ export type BotsControllerAction =
       readonly groupId: string;
       readonly threadId: string;
       readonly messages: ReadonlyArray<BotGroupMessageView>;
-      readonly hasMore: boolean;
+      readonly hasMoreOlder: boolean;
+      readonly hasMoreNewer: boolean;
+      readonly nextAfterSequence: number;
       readonly latestSequence: number;
       readonly mode: "replace" | "older" | "newer";
     }
@@ -1428,6 +1457,8 @@ export function reduceBotsControllerState(
       if (state.environmentId === action.environmentId) return state;
       return {
         ...createInitialBotsControllerState(),
+        // Persisted bindings are environment-keyed; keep them so startup does not wipe recognition.
+        threadBindings: action.environmentId === null ? {} : state.threadBindings,
         environmentId: action.environmentId,
         status: action.environmentId === null ? "idle" : "loading",
       };
@@ -1469,14 +1500,13 @@ export function reduceBotsControllerState(
           ? state.selectedBotId
           : null;
       const knownBotIds = new Set(action.botRecords.map((record) => record.botId));
-      const threadBindings =
-        Object.keys(state.threadBindings).length === 0
-          ? state.threadBindings
-          : Object.fromEntries(
-              Object.entries(state.threadBindings).filter(([, binding]) =>
-                knownBotIds.has(binding.botId),
-              ),
-            );
+      const threadBindings = Object.fromEntries(
+        Object.entries(state.threadBindings).filter(
+          ([, binding]) =>
+            String(binding.environmentId) !== String(action.environmentId) ||
+            knownBotIds.has(binding.botId),
+        ),
+      );
       return {
         ...state,
         botRecords: action.botRecords,
@@ -1746,7 +1776,10 @@ export function reduceBotsControllerState(
       const botId = snapshot.bot.botId;
       if (state.selectedBotId !== botId) return state;
       const bindingEntries = Object.entries(state.threadBindings).filter(
-        ([, binding]) => binding.botId !== botId,
+        ([, binding]) =>
+          binding.botId !== botId ||
+          (state.environmentId !== null &&
+            String(binding.environmentId) !== String(state.environmentId)),
       );
       const threadBindings = {
         ...Object.fromEntries(bindingEntries),
@@ -1776,6 +1809,7 @@ export function reduceBotsControllerState(
       const snapshotRuns: Record<string, BotWorkerRunView> = {};
       const snapshotControls: BotThreadControlView[] = [];
       for (const view of snapshotWorkers) {
+        if (!hasBotThreadId(view.workerThreadId)) continue;
         const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
         snapshotRuns[key] = workerRunFromView(view);
         snapshotControls.push({
@@ -1795,9 +1829,11 @@ export function reduceBotsControllerState(
       );
       const shellWorkers = [...state.shell.workers];
       for (const view of snapshotWorkers) {
+        if (!hasBotThreadId(view.workerThreadId)) continue;
         const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
         const existing = existingWorkerByKey.get(key);
         const next = workerFromView(view, null);
+        if (next === null) continue;
         const merged =
           existing?.title !== undefined && next.title === undefined
             ? { ...next, title: existing.title }
@@ -1851,14 +1887,13 @@ export function reduceBotsControllerState(
         state.selectedBotId !== null &&
         botRecords.some((record) => record.botId === state.selectedBotId);
       const knownBotIds = new Set(summaryBotIds);
-      const threadBindings =
-        Object.keys(state.threadBindings).length === 0
-          ? state.threadBindings
-          : Object.fromEntries(
-              Object.entries(state.threadBindings).filter(([, binding]) =>
-                knownBotIds.has(binding.botId),
-              ),
-            );
+      const threadBindings = Object.fromEntries(
+        Object.entries(state.threadBindings).filter(
+          ([, binding]) =>
+            String(binding.environmentId) !== String(action.environmentId) ||
+            knownBotIds.has(binding.botId),
+        ),
+      );
       const shell = { ...state.shell, bots, needs };
       return {
         ...state,
@@ -1909,6 +1944,7 @@ export function reduceBotsControllerState(
       };
     }
     case "side-chat-upserted":
+      if (state.selectedBotId !== action.chat.botId) return state;
       return {
         ...state,
         sideChats: upsertByKey(state.sideChats, (chat) => chat.chatId, action.chat),
@@ -1923,6 +1959,7 @@ export function reduceBotsControllerState(
         }),
       };
     case "home-chat-updated":
+      if (state.selectedBotId !== action.chat.botId) return state;
       return {
         ...state,
         selectedHomeChat: action.chat,
@@ -1944,7 +1981,7 @@ export function reduceBotsControllerState(
       return {
         ...state,
         shell,
-        threadControls: [...action.controls],
+        threadControls: action.controls.filter((control) => hasBotThreadId(control.threadId)),
         workerRuns: { ...action.runs },
         workerScanning: false,
         workerError: action.workerError ?? null,
@@ -1961,10 +1998,12 @@ export function reduceBotsControllerState(
             : action.failure.message,
       };
     case "thread-control-updated": {
+      if (!hasBotThreadId(action.control.threadId)) return state;
+      const controlThreadId = action.control.threadId;
       const existing = state.threadControls.find(
         (control) =>
           control.environmentId === action.control.environmentId &&
-          control.threadId === action.control.threadId,
+          control.threadId === controlThreadId,
       );
       const threadControls = upsertByKey(
         state.threadControls,
@@ -1974,7 +2013,7 @@ export function reduceBotsControllerState(
       const worker = state.shell.workers.find(
         (candidate) =>
           candidate.environmentId === action.control.environmentId &&
-          candidate.threadId === action.control.threadId,
+          candidate.threadId === controlThreadId,
       );
       let shell = state.shell;
       if (worker !== undefined && action.control.botId !== null) {
@@ -1982,7 +2021,7 @@ export function reduceBotsControllerState(
           type: "worker.control",
           botId: worker.botId,
           environmentId: action.control.environmentId,
-          threadId: action.control.threadId,
+          threadId: controlThreadId,
           controlState: action.control.state,
           controlVersion: action.control.controlVersion,
           ...(action.control.state === "user_taken_over" ? { status: "running" as const } : {}),
@@ -2053,7 +2092,9 @@ export function reduceBotsControllerState(
         groupThreadsNextCursor: null,
         groupMessages: [],
         groupMessagesScope: null,
-        groupMessagesHasMore: false,
+        groupMessagesHasMoreOlder: false,
+        groupMessagesHasMoreNewer: false,
+        groupMessagesNextAfterSequence: 0,
         groupMessagesLatestSequence: 0,
         groupRunStop: null,
       };
@@ -2085,7 +2126,9 @@ export function reduceBotsControllerState(
         groupMessages: [],
         groupMessagesScope:
           action.threadId === null ? null : { groupId: action.groupId, threadId: action.threadId },
-        groupMessagesHasMore: false,
+        groupMessagesHasMoreOlder: false,
+        groupMessagesHasMoreNewer: false,
+        groupMessagesNextAfterSequence: 0,
         groupMessagesLatestSequence: 0,
       };
     }
@@ -2106,17 +2149,29 @@ export function reduceBotsControllerState(
       );
       const latestSequence = Math.max(
         action.latestSequence,
+        state.groupMessagesLatestSequence,
         ...merged.map((message) => message.sequence),
         ...action.messages.map((message) => message.sequence),
       );
+      const nextAfter = Math.max(0, action.nextAfterSequence);
       return {
         ...state,
         groupMessages: merged,
         groupMessagesScope: { groupId: action.groupId, threadId: action.threadId },
-        groupMessagesHasMore:
+        groupMessagesHasMoreOlder:
           action.mode === "replace" || action.mode === "older"
-            ? action.hasMore
-            : state.groupMessagesHasMore,
+            ? action.hasMoreOlder
+            : state.groupMessagesHasMoreOlder,
+        groupMessagesHasMoreNewer:
+          action.mode === "replace" || action.mode === "newer"
+            ? action.hasMoreNewer
+            : state.groupMessagesHasMoreNewer,
+        groupMessagesNextAfterSequence:
+          action.mode === "replace"
+            ? nextAfter
+            : action.mode === "newer"
+              ? Math.max(state.groupMessagesNextAfterSequence, nextAfter)
+              : state.groupMessagesNextAfterSequence,
         groupMessagesLatestSequence: latestSequence,
       };
     }
@@ -2810,6 +2865,10 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.limit === undefined ? {} : { limit: input.limit }),
         }),
       ),
+    botThreadResolve: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.threadResolve]({ threadId: input.threadId }),
+      ),
     handoffThread: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.handoffThread]({
@@ -3030,11 +3089,18 @@ export interface BotCreateFormInput {
   readonly clientRequestId?: string | null;
 }
 
-export type BotWorkspaceSection = "memory" | "automations" | "connectors" | "groups" | "backup";
+export type BotWorkspaceSection =
+  | "general"
+  | "memory"
+  | "automations"
+  | "connectors"
+  | "groups"
+  | "backup";
 
 export type BotOpenHomeResult =
   | { readonly kind: "ready"; readonly threadRef: ScopedThreadRef }
   | { readonly kind: "preparing"; readonly botId: BotId; readonly chatId: string | null }
+  | { readonly kind: "superseded" }
   | { readonly kind: "error"; readonly message: string };
 
 export interface HandoffFormInput {
@@ -3066,7 +3132,7 @@ const DEFAULT_BOTS_UI: BotsUiState = {
   handToBotThread: null,
   handToBotThreadTitle: null,
   workspaceOpen: false,
-  workspaceSection: "memory",
+  workspaceSection: "general",
   preparingBotId: null,
 };
 
@@ -3098,6 +3164,7 @@ export interface BotsStore {
     readonly botId: BotId;
     readonly status?: "active" | "paused" | "archived";
     readonly name?: string;
+    readonly mascot?: string | null;
     readonly defaultMachine?: string | null;
   }) => Promise<BotRpcResult<BotRecord>>;
   readonly copyBot: (input: {
@@ -3279,12 +3346,6 @@ const noEnvironmentFailure = (): BotRpcResult<never> => ({
   ok: false,
   error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
 });
-
-const SET_ENVIRONMENT_ACTION = (environmentId: EnvironmentId | null): BotsControllerState =>
-  reduceBotsControllerState(createInitialBotsControllerState(), {
-    type: "environment-selected",
-    environmentId,
-  });
 
 const BOT_THREAD_BINDINGS_STORAGE_KEY = "t3code:bot-thread-bindings:v1";
 const botThreadBindingsStorage = resolveStorage(
@@ -3492,17 +3553,29 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
    * One `bots.workspace.get` per selection: the Bot, its home and side chats, items with their
    * comments, waits, automations, connectors and switch state arrive in a single round trip.
    */
-  const loadWorkspaceFor = async (botId: BotId): Promise<void> => {
+  const loadWorkspaceFor = async (
+    botId: BotId,
+    options: { readonly fresh?: boolean; readonly retried?: boolean } = {},
+  ): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null) return;
     const invoker = defaultInvokerFor(environmentId);
     const token = beginRequest(environmentId, `bots.workspace:${botId}`, botId);
-    const result = await dedupeRead(environmentId, botQueryKeys.detail(botId), () =>
-      invoker.workspaceGet({ botId }),
-    );
+    const run = () => invoker.workspaceGet({ botId });
+    // Post-change reloads bypass dedupe so an older in-flight snapshot page cannot satisfy them.
+    const result =
+      options.fresh === true
+        ? await run()
+        : await dedupeRead(environmentId, botQueryKeys.detail(botId), run);
     if (!canApply(token)) return;
     if (!result.ok) {
       reportActionFailure(result.error);
+      return;
+    }
+    const watermark = Math.max(environmentGuard.latestSeq(), changesSync?.getCursor() ?? 0);
+    if (result.value.changeSeq < watermark && options.retried !== true) {
+      // The snapshot predates a change already applied/polled: discard it and fetch a fresh one.
+      await loadWorkspaceFor(botId, { fresh: true, retried: true });
       return;
     }
     environmentGuard.observeSnapshotSeq(result.value.changeSeq);
@@ -3628,7 +3701,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     const [controlResult] = await Promise.all([
       invoker.threadControlGet(sourceThread.environmentId, sourceThread.threadId),
       get().controller.selectedBotId === result.value.botId
-        ? loadWorkspaceFor(result.value.botId)
+        ? loadWorkspaceFor(result.value.botId, { fresh: true })
         : Promise.resolve(),
     ]);
     if (controlResult.ok) {
@@ -3723,6 +3796,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         message: mSource(msg("No environment is selected.")),
       };
     }
+    const isCurrent = (): boolean => {
+      const controller = get().controller;
+      return controller.environmentId === environmentId && controller.selectedBotId === botId;
+    };
     const current = get().controller;
     if (
       current.selectedBotId !== botId ||
@@ -3733,18 +3810,19 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         ))
     ) {
       await get().selectBot(botId);
+      if (!isCurrent()) return { kind: "superseded" };
     }
     const loaded = get().controller;
-    if (loaded.selectedBotId !== botId) {
-      return {
-        kind: "error",
-        message: loaded.error ?? loaded.notice ?? mSource(msg("Could not load this Bot.")),
-      };
+    if (loaded.environmentId !== environmentId || loaded.selectedBotId !== botId) {
+      return { kind: "superseded" };
     }
     let homeChat = loaded.selectedHomeChat;
     if (homeChat === null) {
       const binding = Object.values(loaded.threadBindings).find(
-        (entry) => entry.botId === botId && entry.chatKind === "home",
+        (entry) =>
+          entry.botId === botId &&
+          entry.chatKind === "home" &&
+          String(entry.environmentId) === String(environmentId),
       );
       if (binding !== undefined) {
         set((state) => ({ ui: { ...state.ui, preparingBotId: null, workspaceOpen: false } }));
@@ -3754,18 +3832,40 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         };
       }
       homeChat = await get().openHomeChat(botId);
+      if (!isCurrent()) return { kind: "superseded" };
+      if (homeChat === null) {
+        const latest = get().controller;
+        return {
+          kind: "error",
+          message:
+            latest.error ?? latest.notice ?? mSource(msg("Could not open this Bot's home chat.")),
+        };
+      }
     }
     let readyRef = botChatThreadRef(homeChat);
-    if (readyRef === null && homeChat !== null && homeChat.status === "open") {
+    let ensureFailed = false;
+    if (readyRef === null && homeChat.status === "open") {
       const ensured = await get().ensureChatReady(botId, homeChat.chatId);
+      if (!isCurrent()) return { kind: "superseded" };
       if (ensured !== null) {
         homeChat = ensured;
         readyRef = botChatThreadRef(ensured);
+      } else {
+        ensureFailed = true;
       }
     }
+    if (!isCurrent()) return { kind: "superseded" };
     if (readyRef !== null) {
       set((state) => ({ ui: { ...state.ui, preparingBotId: null, workspaceOpen: false } }));
       return { kind: "ready", threadRef: readyRef };
+    }
+    if (ensureFailed) {
+      const latest = get().controller;
+      return {
+        kind: "error",
+        message:
+          latest.error ?? latest.notice ?? mSource(msg("Could not prepare this Bot's chat.")),
+      };
     }
     const chatId = homeChat?.chatId ?? null;
     set((state) => ({ ui: { ...state.ui, preparingBotId: botId, workspaceOpen: false } }));
@@ -3783,19 +3883,45 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       return false;
     }
     const promise = (async () => {
+      const invoker = defaultInvokerFor(environmentId);
+      if (invoker.botThreadResolve !== undefined) {
+        const resolved = await invoker.botThreadResolve({ threadId: ref.threadId });
+        if (get().controller.environmentId !== environmentId) return false;
+        if (!resolved.ok) return false;
+        const match = resolved.value.match;
+        if (match === null) {
+          resolvedBotThreadKeys.add(key);
+          return false;
+        }
+        mergeThreadBindings({
+          [key]: {
+            environmentId,
+            threadId: ref.threadId,
+            botId: match.botId,
+            chatId: match.chatId,
+            chatKind: match.kind as BotChatView["kind"],
+            title: null,
+          },
+        });
+        return true;
+      }
       const botIds = get().controller.botRecords.map((record) => record.botId);
       if (botIds.length === 0) return false;
       let completedAnyRead = false;
+      let sawFailure = false;
       for (const botId of botIds) {
         if (get().controller.environmentId !== environmentId) return false;
-        const result = await defaultInvokerFor(environmentId).workspaceGet({ botId });
-        if (!result.ok) continue;
+        const result = await invoker.workspaceGet({ botId });
+        if (!result.ok) {
+          sawFailure = true;
+          continue;
+        }
         completedAnyRead = true;
         const bindings = botThreadBindingsFromChats([result.value.homeChat, ...result.value.chats]);
         mergeThreadBindings(bindings);
         if (get().controller.threadBindings[key] !== undefined) return true;
       }
-      if (completedAnyRead) resolvedBotThreadKeys.add(key);
+      if (completedAnyRead && !sawFailure) resolvedBotThreadKeys.add(key);
       return false;
     })().finally(() => {
       pendingBotThreadResolutions.delete(key);
@@ -3849,9 +3975,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       readonly afterSequence?: number;
       readonly limit?: number;
     } = {},
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null) return false;
     if (get().controller.selectedGroupId !== groupId) {
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
@@ -3878,10 +4004,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       ...(options.afterSequence === undefined ? {} : { afterSequence: options.afterSequence }),
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     });
-    if (!canApply(token)) return;
+    if (!canApply(token)) return false;
     if (!result.ok) {
       reportActionFailure(result.error);
-      return;
+      return false;
     }
     const mode =
       options.afterSequence !== undefined
@@ -3895,11 +4021,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         groupId,
         threadId,
         messages: result.value.messages,
-        hasMore: result.value.hasMore,
+        hasMoreOlder: result.value.hasMoreOlder,
+        hasMoreNewer: result.value.hasMoreNewer,
+        nextAfterSequence: result.value.nextAfterSequence,
         latestSequence: result.value.latestSequence,
         mode,
       }),
     }));
+    return true;
   };
 
   changesSync = createBotChangesSync({
@@ -3942,7 +4071,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
               change.resourceKind === "wait") &&
               (change.botId === null || String(change.botId) === selected)),
         );
-        if (affectsSelected) await loadWorkspaceFor(selectedBotId);
+        if (affectsSelected) await loadWorkspaceFor(selectedBotId, { fresh: true });
       }
     },
     onResetRequired: async () => {
@@ -3950,7 +4079,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (environmentId === null) return;
       await loadCurrent();
       const selectedBotId = get().controller.selectedBotId;
-      if (selectedBotId !== null) await loadWorkspaceFor(selectedBotId);
+      if (selectedBotId !== null) await loadWorkspaceFor(selectedBotId, { fresh: true });
     },
     onError: () => undefined,
   });
@@ -3977,7 +4106,13 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         void loadCurrent();
         return;
       }
-      set({ controller: SET_ENVIRONMENT_ACTION(environmentId), environmentId });
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "environment-selected",
+          environmentId,
+        }),
+        environmentId,
+      }));
       void loadCurrent();
     },
     reload: async () => {
@@ -4036,7 +4171,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     refreshSelectedBot: async () => {
       const botId = get().controller.selectedBotId;
       if (botId === null) return;
-      await loadWorkspaceFor(botId);
+      await loadWorkspaceFor(botId, { fresh: true });
     },
     refreshItems: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
@@ -4051,7 +4186,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.defaultMachine ?? ""}`;
+      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}`;
       const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
       const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
       if (!result.ok) {
@@ -4124,7 +4259,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).homeChatOpen(botId);
       if (!result.ok) {
-        set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+        set((state) =>
+          state.controller.selectedBotId === botId &&
+          state.controller.environmentId === environmentId
+            ? { controller: { ...state.controller, notice: result.error.message } }
+            : state,
+        );
         return null;
       }
       // The answer carries the freshly prepared native binding, so no second chat read is needed.
@@ -4141,7 +4281,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).homeChatReset(botId, chatId);
       if (!result.ok) {
-        set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+        set((state) =>
+          state.controller.selectedBotId === botId &&
+          state.controller.environmentId === environmentId
+            ? { controller: { ...state.controller, notice: result.error.message } }
+            : state,
+        );
         return null;
       }
       set((state) => ({
@@ -4157,7 +4302,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (environmentId === null) return null;
       const result = await defaultInvokerFor(environmentId).sideChatOpen(botId, title);
       if (!result.ok) {
-        set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+        set((state) =>
+          state.controller.selectedBotId === botId &&
+          state.controller.environmentId === environmentId
+            ? { controller: { ...state.controller, notice: result.error.message } }
+            : state,
+        );
         return null;
       }
       set((state) => ({
@@ -4314,7 +4464,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           },
         }));
       }
-      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId);
+      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId, { fresh: true });
       return result;
     },
     recheckAction: async (botId, actionId) => {
@@ -4334,7 +4484,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           action: result.value.action,
         }),
       }));
-      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId);
+      if (get().controller.selectedBotId === botId) await loadWorkspaceFor(botId, { fresh: true });
       return result;
     },
     ensureChatReady: async (botId, chatId) => {
@@ -4344,7 +4494,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (!result.ok) {
         if (result.error.kind === "disabled") markFailure(result.error);
         else
-          set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+          set((state) =>
+            state.controller.selectedBotId === botId &&
+            state.controller.environmentId === environmentId
+              ? { controller: { ...state.controller, notice: result.error.message } }
+              : state,
+          );
         return null;
       }
       const chat = result.value.chat;
@@ -4635,12 +4790,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       await loadGroupMessagesImpl(scope.groupId, scope.threadId, { beforeSequence: earliest });
     },
     pollGroupMessages: async () => {
-      const controller = get().controller;
-      const scope = controller.groupMessagesScope;
+      const initial = get().controller;
+      const scope = initial.groupMessagesScope;
       if (scope === null) return;
-      await loadGroupMessagesImpl(scope.groupId, scope.threadId, {
-        afterSequence: controller.groupMessagesLatestSequence,
-      });
+      // Advance strictly by the server's nextAfterSequence and drain truncated newer pages.
+      let cursor = initial.groupMessagesNextAfterSequence;
+      for (let page = 0; page < 50; page += 1) {
+        const loaded = await loadGroupMessagesImpl(scope.groupId, scope.threadId, {
+          afterSequence: cursor,
+        });
+        if (!loaded) return;
+        const current = get().controller;
+        if (
+          current.groupMessagesScope?.groupId !== scope.groupId ||
+          current.groupMessagesScope.threadId !== scope.threadId
+        ) {
+          return;
+        }
+        if (!current.groupMessagesHasMoreNewer) return;
+        const next = current.groupMessagesNextAfterSequence;
+        if (!(next > cursor)) return;
+        cursor = next;
+      }
     },
     sendGroupMessage: async (input) => {
       const environmentId = get().controller.environmentId;
@@ -5176,6 +5347,7 @@ export function useBotsController() {
 
 export const __testing = {
   createInitialBotsControllerState,
+  hasBotThreadId,
   reduceBotsControllerState,
   createMemoryEditorState,
   reduceMemoryEditorState,

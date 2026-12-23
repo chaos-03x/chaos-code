@@ -3845,6 +3845,25 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         ...(view.locationState === undefined ? {} : { locationState: view.locationState }),
       });
 
+      const toBotGroupView = (
+        group: BotGroupService.BotGroupRecord,
+        members: ReadonlyArray<BotGroupService.BotGroupMemberRecord>,
+      ) => ({
+        ...group,
+        memberBotIds: Array.from(
+          new Set(
+            members.filter((member) => member.active).map((member) => BotId.make(member.botId)),
+          ),
+        ),
+      });
+
+      const listBotGroupViews = (groups: ReadonlyArray<BotGroupService.BotGroupRecord>) =>
+        Effect.forEach(groups, (group) =>
+          botGroups
+            .listMembers(group.id)
+            .pipe(Effect.map((members) => toBotGroupView(group, members))),
+        );
+
       /**
        * Adds the honest native run state to each worker. A remote worker's run is unreadable
        * here, so it reports `unknown` instead of borrowing its local control state.
@@ -3854,19 +3873,37 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const botWorkerViews = (workers: ReadonlyArray<BotHandoffService.WorkerWithControl>) =>
         Effect.forEach(
           workers,
-          (worker) =>
-            (String(worker.targetEnvironmentId) === String(currentEnvironmentId)
-              ? threadManagement
-                  .getThreadShell(ThreadId.make(worker.workerThreadId))
-                  .pipe(Effect.orElseSucceed(() => null))
-              : Effect.succeed(null)
-            ).pipe(
+          (worker) => {
+            const rawWorkerThreadId = String(worker.workerThreadId ?? "").trim();
+            const workerThreadId =
+              rawWorkerThreadId.length === 0 ? null : ThreadId.make(rawWorkerThreadId);
+            const outboxActionId =
+              String(worker.outboxActionId ?? "").trim().length === 0
+                ? null
+                : worker.outboxActionId;
+            const controlThreadId = String(worker.control.threadId ?? "").trim();
+            const control =
+              workerThreadId === null || controlThreadId.length === 0
+                ? { ...worker.control, threadId: workerThreadId }
+                : { ...worker.control, threadId: ThreadId.make(controlThreadId) };
+            const shell =
+              workerThreadId !== null &&
+              String(worker.targetEnvironmentId) === String(currentEnvironmentId)
+                ? threadManagement
+                    .getThreadShell(workerThreadId)
+                    .pipe(Effect.orElseSucceed(() => null))
+                : Effect.succeed(null);
+            return shell.pipe(
               Effect.map((shell) => ({
                 ...worker,
+                workerThreadId,
+                outboxActionId,
+                control,
                 workerEnvironmentId: worker.targetEnvironmentId,
                 ...botWorkerRunFields(shell),
               })),
-            ),
+            );
+          },
           { concurrency: "unbounded" },
         );
 
@@ -3986,7 +4023,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             );
             const automations = yield* botRepository.listAutomations(input.botId);
             const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
-            const groups = yield* botGroups.listGroups();
+            const groups = yield* listBotGroupViews(yield* botGroups.listGroups());
             const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
             const actions = yield* botExecution.listActionsForBot(input.botId, {
               limit: BOT_WORKSPACE_ACTION_LIMIT,
@@ -4396,17 +4433,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const rawWorkers = yield* botHandoff.listWorkers(
                 input.botId === undefined ? {} : { botId: input.botId },
               );
-              // Derive native run state first: a remote worker reports `unknown`, and a
-              // `user_taken_over` thread may still have a running local run.
-              const views = yield* botWorkerViews(rawWorkers);
-              const workers = views.filter((worker) => {
+              const cheapFiltered = rawWorkers.filter((worker) => {
                 if (
                   input.targetEnvironmentId !== undefined &&
-                  worker.targetEnvironmentId !== input.targetEnvironmentId
+                  String(worker.targetEnvironmentId) !== String(input.targetEnvironmentId)
                 ) {
-                  return false;
-                }
-                if (input.status !== undefined && worker.runStatus !== input.status) {
                   return false;
                 }
                 if (
@@ -4417,8 +4448,48 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 }
                 return true;
               });
+              // Derive native run state after cheap filters: a remote worker reports `unknown`,
+              // and a `user_taken_over` thread may still have a running local run.
+              const views = yield* botWorkerViews(cheapFiltered);
+              const workers =
+                input.status === undefined
+                  ? views
+                  : views.filter((worker) => worker.runStatus === input.status);
               return { workers };
             }),
+          ),
+        [WS_METHODS.botThreadResolve]: (input) =>
+          botRead(
+            botDatabase.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const rows = yield* sql<{
+                  readonly bot_id: string;
+                  readonly chat_id: string;
+                  readonly kind: string;
+                }>`
+                  SELECT cb.bot_id, cb.chat_id, c.kind
+                  FROM chat_bindings AS cb
+                  JOIN chats AS c ON c.chat_id = cb.chat_id
+                  WHERE cb.environment_id = ${String(currentEnvironmentId)}
+                    AND cb.thread_id = ${String(input.threadId)}
+                    AND cb.is_current = 1
+                    AND cb.status = 'ready'
+                  LIMIT 1
+                `;
+                const row = rows[0];
+                return {
+                  match:
+                    row === undefined
+                      ? null
+                      : {
+                          botId: BotId.make(row.bot_id),
+                          chatId: row.chat_id,
+                          kind: row.kind,
+                        },
+                };
+              }),
+            ),
           ),
         [WS_METHODS.botWaitsAnswer]: (input) =>
           botWrite(
@@ -4724,13 +4795,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             }),
           ).pipe(Effect.map((account) => ({ account }))),
         [WS_METHODS.botGroupsList]: () =>
-          botRead(botGroups.listGroups()).pipe(Effect.map((groups) => ({ groups }))),
+          botRead(botGroups.listGroups().pipe(Effect.flatMap(listBotGroupViews))).pipe(
+            Effect.map((groups) => ({ groups })),
+          ),
         [WS_METHODS.botGroupsCreate]: (input) =>
           botWrite(
-            botGroups.createGroup({
-              name: input.name,
-              members: input.memberBotIds.map((botId) => ({ botId })),
-            }),
+            botGroups
+              .createGroup({
+                name: input.name,
+                members: input.memberBotIds.map((botId) => ({ botId })),
+              })
+              .pipe(
+                Effect.flatMap((group) =>
+                  botGroups
+                    .listMembers(group.id)
+                    .pipe(Effect.map((members) => toBotGroupView(group, members))),
+                ),
+              ),
           ).pipe(Effect.map((group) => ({ group }))),
         [WS_METHODS.botGroupsThreadNew]: (input) =>
           botWrite(
