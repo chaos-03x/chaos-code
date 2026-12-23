@@ -12,6 +12,7 @@ import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
 import {
   botActionStatusLabel,
   botConnectorStatusLabel,
+  botGroupDrafts,
   botIsApprovalWaitKind,
   botItemStatusLabel,
   botWaitKindLabel,
@@ -22,7 +23,7 @@ import {
   suggestionLinkLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -1520,6 +1521,7 @@ function SideChatsCard(props: {
 }
 
 function GroupsCard(props: {
+  readonly environmentId: EnvironmentId | null;
   readonly bots: ReadonlyArray<BotSummary>;
   readonly groups: ReadonlyArray<BotGroupView>;
   readonly selectedGroupId: string | null;
@@ -1547,12 +1549,24 @@ function GroupsCard(props: {
   const [name, setName] = useState("");
   const [memberIds, setMemberIds] = useState<ReadonlyArray<string>>([]);
   const [threadTitle, setThreadTitle] = useState("");
-  const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedGroup = props.groups.find((group) => group.id === props.selectedGroupId) ?? null;
+  const draftScope =
+    props.environmentId === null || selectedGroup === null || props.selectedThreadId === null
+      ? null
+      : {
+          environmentId: props.environmentId,
+          groupId: selectedGroup.id,
+          threadId: props.selectedThreadId,
+        };
+  const message = useSyncExternalStore(
+    botGroupDrafts.subscribe,
+    () => botGroupDrafts.get(draftScope),
+    () => "",
+  );
 
   const toggleMember = (botId: string) => {
     setMemberIds((current) =>
@@ -1594,7 +1608,7 @@ function GroupsCard(props: {
   };
 
   const send = async () => {
-    if (selectedGroup === null || props.selectedThreadId === null) return;
+    if (selectedGroup === null || props.selectedThreadId === null || draftScope === null) return;
     setBusy("send");
     setError(null);
     setNotice(null);
@@ -1609,7 +1623,8 @@ function GroupsCard(props: {
       setError(errorMessage(result));
       return;
     }
-    setMessage("");
+    // The room that was sent from, even if another room opened while the send was in flight.
+    botGroupDrafts.clear(draftScope);
     setNotice(gt`Message sent.`);
   };
 
@@ -1650,7 +1665,6 @@ function GroupsCard(props: {
               disabled={busy !== null}
               onPress={() => {
                 props.onSelectGroup(group.id);
-                setMessage("");
                 setError(null);
                 setNotice(null);
               }}
@@ -1675,7 +1689,6 @@ function GroupsCard(props: {
                   disabled={busy !== null}
                   onPress={() => {
                     props.onSelectThread(thread.id);
-                    setMessage("");
                     setError(null);
                     setNotice(null);
                   }}
@@ -1745,7 +1758,9 @@ function GroupsCard(props: {
                 placeholder={gt`Message the group`}
                 multiline
                 value={message}
-                onChangeText={setMessage}
+                onChangeText={(text) => {
+                  if (draftScope !== null) botGroupDrafts.set(draftScope, text);
+                }}
               />
               <View className="flex-row flex-wrap gap-2">
                 <Button
@@ -4099,6 +4114,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                     onEnsureReady={home.ensureChatReady}
                   />
                   <GroupsCard
+                    environmentId={environmentId}
                     bots={botList.bots}
                     groups={home.groups}
                     selectedGroupId={home.selectedGroupId}

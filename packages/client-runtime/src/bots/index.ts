@@ -13,6 +13,7 @@ export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
 export * from "./botGroups.ts";
+export * from "./botGroupDrafts.ts";
 export * from "./botSchedulePresets.ts";
 export {
   friendlyTimeZoneLabel,

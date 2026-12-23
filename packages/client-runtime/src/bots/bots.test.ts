@@ -12,6 +12,7 @@ import {
   BOT_WS_METHODS,
   botChangesPageHasMore,
   createBotEnvironmentController,
+  createBotGroupDrafts,
   nextBotChangesCursor,
   shouldResetBotChangesCursor,
 } from "./index.ts";
@@ -132,5 +133,46 @@ describe("bot changes cursor helpers", () => {
     expect(BOT_WS_METHODS.summariesList).toBe("bots.summaries.list");
     expect(BOT_WS_METHODS.groupsThreadsList).toBe("bots.groups.threads.list");
     expect(BOT_WS_METHODS.groupsMessagesList).toBe("bots.groups.messages.list");
+  });
+});
+
+describe("bot group drafts", () => {
+  const room = (groupId: string, threadId: string, environment = "env-1") => ({
+    environmentId: environment,
+    groupId,
+    threadId,
+  });
+
+  it("keeps a typed draft in its own room", () => {
+    const drafts = createBotGroupDrafts();
+    const roomA = room("group-a", "thread-1");
+    drafts.set(roomA, "draft for A");
+    expect(drafts.get(roomA)).toBe("draft for A");
+    expect(drafts.get(room("group-b", "thread-2"))).toBe("");
+    // The same thread id under another room or environment is a different draft.
+    expect(drafts.get(room("group-b", "thread-1"))).toBe("");
+    expect(drafts.get(room("group-a", "thread-1", "env-2"))).toBe("");
+    expect(drafts.get(null)).toBe("");
+  });
+
+  it("clears only the room a message was sent from", () => {
+    const drafts = createBotGroupDrafts();
+    const roomA = room("group-a", "thread-1");
+    const roomB = room("group-b", "thread-2");
+    drafts.set(roomA, "sent from A");
+    drafts.set(roomB, "still typing in B");
+    let notified = 0;
+    drafts.subscribe(() => {
+      notified += 1;
+    });
+    drafts.clear(roomA);
+    expect(drafts.get(roomA)).toBe("");
+    expect(drafts.get(roomB)).toBe("still typing in B");
+    expect(notified).toBe(1);
+    // An empty write or a second clear is not a change.
+    drafts.set(roomB, "");
+    drafts.clear(roomA);
+    expect(drafts.get(roomB)).toBe("");
+    expect(notified).toBe(2);
   });
 });

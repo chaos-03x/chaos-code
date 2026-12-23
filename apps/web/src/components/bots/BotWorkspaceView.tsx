@@ -13,6 +13,7 @@ import type {
 import {
   botActionStatusLabel,
   botConnectorStatusLabel,
+  botGroupDrafts,
   botItemStatusLabel,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
@@ -49,7 +50,7 @@ import {
   WorkflowIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { isElectron } from "~/env";
@@ -3703,7 +3704,6 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   const [description, setDescription] = useState("");
   const [memberBotIds, setMemberBotIds] = useState<ReadonlyArray<string>>([]);
   const [threadTitle, setThreadTitle] = useState("");
-  const [messageText, setMessageText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3721,6 +3721,22 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   const groupThreads = controller.groupThreads.filter(
     (thread) => selectedGroupId !== null && thread.groupId === selectedGroupId,
   );
+  const draftScope =
+    controller.environmentId === null || selectedGroup === null || selectedThreadId === null
+      ? null
+      : {
+          environmentId: controller.environmentId,
+          groupId: selectedGroup.id,
+          threadId: selectedThreadId,
+        };
+  const messageText = useSyncExternalStore(
+    botGroupDrafts.subscribe,
+    () => botGroupDrafts.get(draftScope),
+    () => "",
+  );
+  const setMessageText = (text: string) => {
+    if (draftScope !== null) botGroupDrafts.set(draftScope, text);
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls newer messages for the selected group thread while it stays open
   useEffect(() => {
@@ -3784,7 +3800,8 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
   };
 
   const sendMessage = () => {
-    if (selectedGroup === null || selectedThreadId === null || busy !== null) return;
+    if (selectedGroup === null || selectedThreadId === null || draftScope === null || busy !== null)
+      return;
     const text = messageText.trim();
     if (text.length === 0) return;
     setBusy("message");
@@ -3801,7 +3818,8 @@ export function GroupsPanel({ controller }: { readonly controller: BotsControlle
           setError(result.error.message);
           return;
         }
-        setMessageText("");
+        // The room that was sent from, even if another room opened while the send was in flight.
+        botGroupDrafts.clear(draftScope);
       })
       .finally(() => setBusy(null));
   };
