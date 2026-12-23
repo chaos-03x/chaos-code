@@ -954,3 +954,98 @@ it.effect("rejects a tampered on-disk blob instead of completing the next segmen
     }),
   ),
 );
+
+it.effect(
+  "backfills previously mirrored history into H's order deterministically and idempotently",
+  () =>
+    withCrossMachineEnv((_env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const mirror = yield* Mirror.BotChatHistoryMirror;
+        const db = yield* BotPersistence.BotDatabase;
+        const chatId = yield* seedHostBot;
+        // Legacy mirrored rows: every turn reused originSeq 0 and 1, and nothing placed home_seq.
+        const legacy = [
+          {
+            commandId: "cmd-1",
+            suffix: "user",
+            originSeq: 0,
+            role: "user",
+            text: "q1",
+            at: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            commandId: "cmd-1",
+            suffix: "assistant",
+            originSeq: 1,
+            role: "assistant",
+            text: "a1",
+            at: "2026-01-01T00:00:01.000Z",
+          },
+          {
+            commandId: "cmd-2",
+            suffix: "user",
+            originSeq: 0,
+            role: "user",
+            text: "q2",
+            at: "2026-01-01T00:00:02.000Z",
+          },
+          {
+            commandId: "cmd-2",
+            suffix: "assistant",
+            originSeq: 1,
+            role: "assistant",
+            text: "a2",
+            at: "2026-01-01T00:00:03.000Z",
+          },
+        ] as const;
+        for (const row of legacy) {
+          yield* sql`
+            INSERT INTO bot_chat_history_segments (
+              chat_id, generation, environment_id, thread_id, origin_event_id, origin_seq, role,
+              command_id, message_id, text, attachments_json, status, occurred_at, synced_at
+            ) VALUES (
+              ${chatId}, 1, 'env-E', 'thread-E', ${`${row.commandId}:${row.suffix}`},
+              ${row.originSeq}, ${row.role}, ${row.commandId}, ${`msg-${row.commandId}-${row.suffix}`},
+              ${row.text}, '[]', 'complete', ${row.at}, ${row.at}
+            )
+          `;
+        }
+        const unplaced = yield* mirror.readChatHistory({ chatId });
+        assert.lengthOf(unplaced, 4);
+        assert.isTrue(unplaced.every((segment) => segment.homeSeq === null));
+
+        const first = yield* mirror.backfillHomeOrder();
+        assert.equal(first.chats, 1);
+        assert.equal(first.placed, 4);
+        assert.equal(first.skipped, 0);
+        const afterFirst = yield* mirror.readChatHistory({ chatId });
+        assert.deepEqual(
+          afterFirst.map((segment) => [
+            segment.text,
+            segment.homeSeq,
+            segment.homeOrderState,
+            segment.homeSeqOrigin,
+          ]),
+          [
+            ["q1", 1, "recovered", "legacy_backfill"],
+            ["a1", 2, "recovered", "legacy_backfill"],
+            ["q2", 3, "recovered", "legacy_backfill"],
+            ["a2", 4, "recovered", "legacy_backfill"],
+          ],
+        );
+        assert.equal(yield* countHistoryRows(db, "bot_chat_history_segments"), 4);
+
+        const second = yield* mirror.backfillHomeOrder();
+        assert.equal(second.placed, 0);
+        assert.equal(second.skipped, 1);
+        const afterSecond = yield* mirror.readChatHistory({ chatId });
+        assert.deepEqual(
+          afterSecond.map((segment) => [segment.text, segment.homeSeq]),
+          afterFirst.map((segment) => [segment.text, segment.homeSeq]),
+          "a second run neither duplicates nor renumbers anything",
+        );
+        assert.equal(yield* countHistoryRows(db, "bot_chat_history_segments"), 4);
+      }),
+    ),
+);

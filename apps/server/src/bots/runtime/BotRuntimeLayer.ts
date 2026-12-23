@@ -59,6 +59,7 @@ import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import { botTurnTargetFromChat, resolveExplicitTurnChat } from "../domain/botTurnTarget.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
@@ -2427,7 +2428,8 @@ export interface BotCoordinatorTurnInput {
   readonly botId: string;
   readonly text: string;
   readonly commandId: string;
-  readonly chatId?: string | undefined;
+  /** The logical chat the turn answers in. Required: no chat is ever assumed in its place. */
+  readonly chatId: string;
   readonly timeoutMs?: number | undefined;
 }
 
@@ -2553,24 +2555,6 @@ const confirmLocalCoordinatorLease = Effect.fnUntraced(function* (input: {
     ),
   );
 });
-
-const resolveBotTurnChat = (
-  repository: BotRepository.BotRepository["Service"],
-  botId: string,
-  chatId: string | undefined,
-): Effect.Effect<BotRepository.ChatRecord | null, BotRepository.BotRepositoryError> =>
-  repository.listChats(botId).pipe(
-    Effect.map((chats) => {
-      const requested =
-        chatId === undefined ? undefined : chats.find((candidate) => candidate.chatId === chatId);
-      return (
-        requested ??
-        chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
-        chats.find((candidate) => candidate.kind === "home") ??
-        null
-      );
-    }),
-  );
 
 const readMirroredString = (
   record: Readonly<Record<string, unknown>>,
@@ -2698,42 +2682,6 @@ const ingestForwardedChatEvents = Effect.fn("BotRuntimeLayer.ingestForwardedChat
   return { dropped: mirrored ? dropped : dropped + events.length };
 });
 
-const persistForwardedHomeFiles = Effect.fn("BotRuntimeLayer.persistForwardedHomeFiles")(function* (
-  services: BotCoordinatorTurnServices,
-  botId: string,
-  commandId: string,
-  files: ReadonlyArray<{
-    readonly path: string;
-    readonly content: string;
-    readonly revision: number;
-  }>,
-) {
-  for (const file of files) {
-    const existing = yield* services.repository
-      .readHomeFile(botId, file.path)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (existing?.content === file.content) continue;
-    yield* services.repository
-      .writeHomeFile({
-        botId,
-        path: file.path,
-        content: file.content,
-        clientRequestId: `bot-switch-memory:${commandId}:${file.path}`,
-      })
-      .pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Forwarded Home file could not be written on this machine", {
-                botId,
-                path: file.path,
-                cause,
-              }).pipe(Effect.asVoid),
-        ),
-      );
-  }
-});
-
 const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoordinatorTurn")(
   function* (services: BotCoordinatorTurnServices, input: BotCoordinatorTurnInput) {
     const machineId = String(services.environmentId);
@@ -2760,18 +2708,18 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
         "bot_not_active",
       );
     }
-    const chat = yield* resolveBotTurnChat(services.repository, bot.botId, input.chatId).pipe(
-      Effect.mapError((cause) =>
-        botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "chat_lookup_failed"),
-      ),
-    );
-    if (chat === null) {
-      return yield* botCoordinatorTurnFailure(
-        machineId,
-        `bot ${bot.botId} has no Home chat to answer in`,
-        "home_chat_missing",
+    const chats = yield* services.repository
+      .listChats(bot.botId)
+      .pipe(
+        Effect.mapError((cause) =>
+          botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "chat_lookup_failed"),
+        ),
       );
+    const target = resolveExplicitTurnChat(chats, input.chatId);
+    if (!target.ok) {
+      return yield* botCoordinatorTurnFailure(machineId, target.reason, target.code);
     }
+    const chat = target.chat;
     const ready = yield* conversation
       .ensureChatReady(bot.botId, chat.chatId)
       .pipe(
@@ -3006,6 +2954,28 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
           ),
         ),
       );
+    const targetChat = yield* services.repository.listChats(input.botId).pipe(
+      Effect.mapError((cause) =>
+        botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "chat_lookup_failed"),
+      ),
+      Effect.flatMap((chats) => {
+        const resolved = resolveExplicitTurnChat(chats, input.chatId);
+        return resolved.ok
+          ? Effect.succeed(resolved.chat)
+          : Effect.fail(botCoordinatorTurnFailure(machineId, resolved.reason, resolved.code));
+      }),
+    );
+    const targetGeneration =
+      services.conversation === undefined
+        ? undefined
+        : yield* services.conversation.getChatLocation(targetChat.chatId).pipe(
+            Effect.map((location) =>
+              Option.isSome(location) && location.value.state === "ready"
+                ? Number(location.value.generation)
+                : undefined,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          );
     const result = yield* BotCoordinatorSwitch.executeRemoteBotTurn(
       {
         url: peer.url,
@@ -3019,12 +2989,11 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         expectedEpoch: Number(coordinator.active_epoch),
         commandId,
         text: input.text,
-        ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+        target: botTurnTargetFromChat(targetChat, targetGeneration),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
-    yield* persistForwardedHomeFiles(services, input.botId, commandId, result.memoryFiles ?? []);
     return {
       botId: result.botId,
       executedOnMachineId: result.machineId,
@@ -3041,8 +3010,9 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
 
 /**
  * Runs one H-side server-driven bot turn on whichever machine is the bot's active coordinator.
- * A local coordinator runs the turn here; a remote one runs it over its peer link and mirrors the
- * reply and Home files back. A paused, recovering, revoked or unreachable bot fails closed.
+ * A local coordinator runs the turn here; a remote one runs it over its peer link with the explicit
+ * target chat and mirrors the reported history back. A paused, recovering, revoked or unreachable
+ * bot fails closed.
  */
 export const executeBotTurnOnActiveCoordinator = Effect.fn(
   "BotRuntimeLayer.executeBotTurnOnActiveCoordinator",
@@ -3667,6 +3637,7 @@ const makeBotGroupTurnExecutor = (
       threadId,
       commandId,
       userMessageId,
+      executionGeneration: turn.turn.generation,
       consumerKind: "group" as const,
       consumerRef: {
         groupId: turn.group.id,
@@ -4556,17 +4527,16 @@ export const layerServerIntegrations: Layer.Layer<
           const chats = yield* repository
             .listChats(bot.botId)
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const chat =
-            chats.find((candidate) => candidate.chatId === input.executionChatId) ??
-            (input.deliveryChatId === null
-              ? undefined
-              : chats.find((candidate) => candidate.chatId === input.deliveryChatId)) ??
-            chats.find((candidate) => candidate.kind === "home" && candidate.status === "open");
-          if (chat === undefined) {
+          // The automation service already routed its execution target; this turn answers there
+          // or not at all, never in another chat standing in for it.
+          const target = resolveExplicitTurnChat(chats, input.executionChatId);
+          if (!target.ok) {
             return yield* dispatchError(
-              `No target chat is available for automation ${input.automation.automationId}.`,
+              `Automation ${input.automation.automationId} cannot answer in chat ${input.executionChatId}: ${target.reason}`,
+              target.code,
             );
           }
+          const chat = target.chat;
           const sessionId = chatSessionIdOf(chat);
           const turn = yield* turnContext
             .prepareTurnContext(bot.botId, sessionId, {
@@ -4815,7 +4785,8 @@ export const layerServerIntegrations: Layer.Layer<
           coordinator !== null &&
           coordinator.active_machine_id !== String(currentEnvironmentId)
         ) {
-          // A moved bot keeps its scheduler on H: the look still runs, on the active machine.
+          // A moved bot keeps its scheduler on H: the look still runs, on the active machine, in
+          // the chat H names explicitly (the Home chat), never an implicit fallback there.
           const chats = yield* repository
             .listChats(bot.botId)
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
@@ -4884,6 +4855,7 @@ export const layerServerIntegrations: Layer.Layer<
           threadId,
           commandId,
           userMessageId,
+          executionGeneration: proactive.generation,
           consumerKind: "look_around" as const,
           consumerRef: {
             automationRunId: input.runId,
@@ -4985,11 +4957,16 @@ export const layerServerIntegrations: Layer.Layer<
           coordinator !== null &&
           coordinator.active_machine_id !== String(currentEnvironmentId)
         ) {
-          // Tidy-up edits the bot's memory where the bot lives now; H keeps the reply and files.
+          // Tidy-up edits the bot's memory where the bot lives now, in its own upkeep chat; H keeps
+          // the scheduler and the reply.
+          const upkeepChat = yield* botConversation
+            .ensureProactiveChat(bot.botId, "tidy_up")
+            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
             botId: bot.botId,
             text: input.prompt,
             commandId: `bot-tidy-up:${NodeCrypto.randomUUID()}`,
+            chatId: upkeepChat.chatId,
             timeoutMs: 45_000,
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           return forwarded.replyText;

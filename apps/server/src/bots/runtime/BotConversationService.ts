@@ -160,6 +160,14 @@ export class BotConversationService extends Context.Service<
       botId: string,
       kind: "look_around" | "tidy_up",
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    /**
+     * The logical chat record of a proactive run, without launching a thread here. H uses it as the
+     * explicit target when it forwards the run to another machine.
+     */
+    readonly ensureProactiveChat: (
+      botId: string,
+      kind: "look_around" | "tidy_up",
+    ) => Effect.Effect<BotRepository.ChatRecord, BotRepository.BotRepositoryError>;
     readonly getChatView: (
       chatId: string,
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
@@ -1108,6 +1116,29 @@ const make = Effect.gen(function* () {
     tidy_up: { id: "tidy-up", title: "Memory upkeep", sessionMode: "reply_only" },
   } as const;
 
+  const ensureProactiveChat: BotConversationService["Service"]["ensureProactiveChat"] = Effect.fn(
+    "BotConversationService.ensureProactiveChat",
+  )(function* (botId, kind) {
+    const proactive = PROACTIVE_CHATS[kind];
+    // Namespaced by bot so two bots never share a proactive chat, and none is ever Home.
+    const chatId = `proactive:${proactive.id}:${botId}`;
+    const chats = yield* repository.listChats(botId);
+    return (
+      chats.find((candidate) => candidate.chatId === chatId) ??
+      (yield* repository.createChat({
+        botId,
+        kind: "side",
+        chatId,
+        title: proactive.title,
+        metadata: {
+          proactiveKind: kind,
+          hidden: true,
+          sessionMode: proactive.sessionMode,
+        },
+      }))
+    );
+  });
+
   const ensureProactiveChatReady: BotConversationService["Service"]["ensureProactiveChatReady"] =
     Effect.fn("BotConversationService.ensureProactiveChatReady")(function* (botId, kind) {
       const proactive = PROACTIVE_CHATS[kind];
@@ -1117,20 +1148,7 @@ const make = Effect.gen(function* () {
         chatId,
         Effect.gen(function* () {
           const bot = yield* repository.getBot(botId);
-          const chats = yield* repository.listChats(botId);
-          const chat =
-            chats.find((candidate) => candidate.chatId === chatId) ??
-            (yield* repository.createChat({
-              botId,
-              kind: "side",
-              chatId,
-              title: proactive.title,
-              metadata: {
-                proactiveKind: kind,
-                hidden: true,
-                sessionMode: proactive.sessionMode,
-              },
-            }));
+          const chat = yield* ensureProactiveChat(botId, kind);
           const existing = yield* readBindingRow(chatId);
           if (chat.status !== "open") {
             return viewFor(chat, existing);
@@ -1631,6 +1649,7 @@ const make = Effect.gen(function* () {
     openSideChat,
     ensureChatReady,
     ensureProactiveChatReady,
+    ensureProactiveChat,
     ensureGroupChatReady,
     resetHomeChat,
     closeSideChat,

@@ -803,6 +803,7 @@ export const WS_METHODS = {
   botSwitchMove: "bots.switch.move",
   botSwitchCancel: "bots.switch.cancel",
   botSwitchReconfirm: "bots.switch.reconfirm",
+  botHomeAuthorityRebind: "bots.homeAuthority.rebind",
   botBackupCreate: "bots.backup.create",
   botBackupVerify: "bots.backup.verify",
   botBackupRestore: "bots.backup.restore",
@@ -4196,6 +4197,24 @@ const BotSwitchReconfirmInput = Schema.Struct({
   expectedEpoch: Schema.optionalKey(PositiveInt),
 });
 
+/**
+ * The user re-binds one machine's recorded Home authority for a bot after its environment id
+ * changed. Both ids are required: the caller must name the stale recorded value it replaces, so a
+ * re-bind can never be inherited silently.
+ */
+const BotHomeAuthorityRebindInput = Schema.Struct({
+  botId: BotId,
+  expectedHomeMachineId: TrimmedNonEmptyString,
+  homeMachineId: TrimmedNonEmptyString,
+});
+
+const BotHomeAuthorityRebindView = Schema.Struct({
+  botId: BotId,
+  previousHomeMachineId: Schema.NullOr(TrimmedNonEmptyString),
+  homeMachineId: TrimmedNonEmptyString,
+  reboundPreparations: NonNegativeInt,
+});
+
 const BotBackupCreateInput = Schema.Struct({
   outputDir: TrimmedNonEmptyString,
 });
@@ -4505,6 +4524,12 @@ const WsBotSwitchReconfirmRpc = Rpc.make(WS_METHODS.botSwitchReconfirm, {
   error: BotRpcFailure,
 });
 
+const WsBotHomeAuthorityRebindRpc = Rpc.make(WS_METHODS.botHomeAuthorityRebind, {
+  payload: BotHomeAuthorityRebindInput,
+  success: BotHomeAuthorityRebindView,
+  error: BotRpcFailure,
+});
+
 const WsBotBackupCreateRpc = Rpc.make(WS_METHODS.botBackupCreate, {
   payload: BotBackupCreateInput,
   success: BotBackupManifestView,
@@ -4611,6 +4636,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotSwitchMoveRpc,
   WsBotSwitchCancelRpc,
   WsBotSwitchReconfirmRpc,
+  WsBotHomeAuthorityRebindRpc,
   WsBotBackupCreateRpc,
   WsBotBackupVerifyRpc,
   WsBotBackupRestoreRpc,

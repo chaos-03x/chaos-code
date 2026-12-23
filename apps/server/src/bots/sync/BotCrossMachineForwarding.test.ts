@@ -27,6 +27,9 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
+import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
+import * as BotMcpService from "../mcp/BotMcpService.ts";
+import { rebindHomeAuthority } from "./BotHomeAuthority.ts";
 
 const BOT_ID = "bot-forwarding";
 const LOCAL_MACHINE = "machine-h";
@@ -57,6 +60,7 @@ interface PeerServerHandle {
 type TestServices =
   | BotRepository.BotRepository
   | BotPersistence.BotDatabase
+  | BotMcpService.BotMcpService
   | Mirror.BotChatHistoryMirror
   | SqlClient.SqlClient
   | FileSystem.FileSystem
@@ -91,6 +95,7 @@ const appLayer = (env: ForwardingEnv, peerUrl: string) => {
   return Layer.mergeAll(
     BotRepository.layer.pipe(Layer.provide(database)),
     Mirror.layer(env.stateDir).pipe(Layer.provide(database)),
+    BotMcpService.layer.pipe(Layer.provide(database)),
     database,
     serverEnvironmentLayer,
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
@@ -127,7 +132,10 @@ const withForwardingEnv = <A, E>(
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
 
 const startPeerServer = (
-  handler: (body: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>,
+  handler: (
+    body: Readonly<Record<string, unknown>>,
+    path: string,
+  ) => Readonly<Record<string, unknown>>,
 ): Effect.Effect<PeerServerHandle, ForwardingServerError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.gen(function* () {
@@ -139,7 +147,8 @@ const startPeerServer = (
               const chunks: Array<NodeBuffer.Buffer> = [];
               request.on("data", (chunk: NodeBuffer.Buffer) => chunks.push(chunk));
               request.on("end", () => {
-                if (request.url !== "/bot-switch/execute-turn") {
+                const path = request.url ?? "";
+                if (path !== "/bot-switch/execute-turn" && path !== "/bot-switch/home-write") {
                   response.statusCode = 404;
                   response.end();
                   return;
@@ -150,7 +159,7 @@ const startPeerServer = (
                 requests.push(body);
                 response.statusCode = 200;
                 response.setHeader("content-type", "application/json");
-                response.end(JSON.stringify(handler(body)));
+                response.end(JSON.stringify(handler(body, path)));
               });
             });
             server.once("error", reject);
@@ -185,101 +194,114 @@ const startPeerServer = (
     (handle) => Effect.promise(() => handle.close()),
   );
 
-it.effect("forwards a turn to a remote active coordinator and mirrors its reply and memory", () =>
-  Effect.gen(function* () {
-    const peer = yield* startPeerServer((body) => ({
-      ok: true,
-      machineId: REMOTE_MACHINE,
-      botId: String(body["botId"]),
-      botEpoch: Number(body["expectedEpoch"]),
-      chatId: "home:remote",
-      threadId: "thread-remote",
-      generation: 2,
-      runId: "run-remote",
-      replyText: "Forwarded reply from B",
-      events: [
-        {
-          originEventId: "cmd-forward-1:user",
-          originSeq: 0,
-          role: "user",
-          commandId: "cmd-forward-1",
-          messageId: "bot-switch-user-message:cmd-forward-1",
-          text: String(body["text"]),
-          status: "complete",
-          occurredAt: "2026-12-23T00:00:00.000Z",
-        },
-        {
-          originEventId: "cmd-forward-1:assistant",
-          originSeq: 1,
-          role: "assistant",
-          commandId: "cmd-forward-1",
-          messageId: "remote-assistant-1",
-          text: "Forwarded reply from B",
-          status: "complete",
-          occurredAt: "2026-12-23T00:00:01.000Z",
-        },
-      ],
-      memoryFiles: [{ path: "MEMORY.md", content: "memory written on B", revision: 3 }],
-    }));
-    yield* withForwardingEnv(peer.url, (env) =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const repository = yield* BotRepository.BotRepository;
-        const mirror = yield* Mirror.BotChatHistoryMirror;
-        yield* repository.createBot({ botId: BOT_ID, name: "Forwarding" });
-        yield* repository.writeHomeFile({
-          botId: BOT_ID,
-          path: "MEMORY.md",
-          content: "memory from before the move",
-        });
-        yield* sql`
-          INSERT INTO bot_coordinator_state (
-            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
-            active_switch_id
-          ) VALUES (
-            ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
-            'switch-forward-1'
-          )
-        `;
-        const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
-          botId: BOT_ID,
-          text: "Hello from H",
-          commandId: "cmd-forward-1",
-        });
-        assert.equal(result.executedOnMachineId, REMOTE_MACHINE);
-        assert.equal(result.threadId, "thread-remote");
-        assert.equal(result.runId, "run-remote");
-        assert.equal(result.replyText, "Forwarded reply from B");
-        assert.equal(result.mirrorDropped, 0);
-        assert.lengthOf(peer.requests, 1);
-        assert.equal(peer.requests[0]?.["targetMachineId"], REMOTE_MACHINE);
-        assert.equal(peer.requests[0]?.["expectedEpoch"], 2);
-        assert.equal(peer.requests[0]?.["text"], "Hello from H");
-        const history = yield* mirror.readChatHistory({ chatId: "home:remote" });
-        assert.deepEqual(
-          history.map((segment) => [segment.role, segment.text]),
-          [
-            ["user", "Hello from H"],
-            ["assistant", "Forwarded reply from B"],
-          ],
-        );
-        const generationTwo = yield* mirror.readChatHistory({
-          chatId: "home:remote",
-          generation: 2,
-        });
-        assert.deepEqual(
-          generationTwo.map((segment) => [segment.role, segment.text]),
-          [
-            ["user", "Hello from H"],
-            ["assistant", "Forwarded reply from B"],
-          ],
-        );
-        const memory = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
-        assert.equal(memory.content, "memory written on B");
-        assert.isTrue(env.stateDir.length > 0);
-      }),
-    );
-  }),
+it.effect(
+  "forwards a turn with an explicit target and never lets the remote memory answer overwrite Home",
+  () =>
+    Effect.gen(function* () {
+      const peer = yield* startPeerServer((body) => ({
+        ok: true,
+        machineId: REMOTE_MACHINE,
+        botId: String(body["botId"]),
+        botEpoch: Number(body["expectedEpoch"]),
+        chatId: "home:remote",
+        threadId: "thread-remote",
+        generation: 2,
+        runId: "run-remote",
+        replyText: "Forwarded reply from B",
+        events: [
+          {
+            originEventId: "cmd-forward-1:user",
+            originSeq: 0,
+            role: "user",
+            commandId: "cmd-forward-1",
+            messageId: "bot-switch-user-message:cmd-forward-1",
+            text: String(body["text"]),
+            status: "complete",
+            occurredAt: "2026-12-23T00:00:00.000Z",
+          },
+          {
+            originEventId: "cmd-forward-1:assistant",
+            originSeq: 1,
+            role: "assistant",
+            commandId: "cmd-forward-1",
+            messageId: "remote-assistant-1",
+            text: "Forwarded reply from B",
+            status: "complete",
+            occurredAt: "2026-12-23T00:00:01.000Z",
+          },
+        ],
+        // The shape a failed remote read produced before 2C′: empty content at revision 0. It must
+        // never reach Home now, because a forwarded turn writes nothing back.
+        memoryFiles: [{ path: "MEMORY.md", content: "", revision: 0 }],
+      }));
+      yield* withForwardingEnv(peer.url, (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const repository = yield* BotRepository.BotRepository;
+          const mirror = yield* Mirror.BotChatHistoryMirror;
+          yield* repository.createBot({ botId: BOT_ID, name: "Forwarding" });
+          const homeChat = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({
+            botId: BOT_ID,
+            path: "MEMORY.md",
+            content: "memory from before the move",
+          });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id
+            ) VALUES (
+              ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-forward-1'
+            )
+          `;
+          const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+            botId: BOT_ID,
+            text: "Hello from H",
+            commandId: "cmd-forward-1",
+            chatId: homeChat.chatId,
+          });
+          assert.equal(result.executedOnMachineId, REMOTE_MACHINE);
+          assert.equal(result.threadId, "thread-remote");
+          assert.equal(result.runId, "run-remote");
+          assert.equal(result.replyText, "Forwarded reply from B");
+          assert.equal(result.mirrorDropped, 0);
+          assert.lengthOf(peer.requests, 1);
+          assert.equal(peer.requests[0]?.["targetMachineId"], REMOTE_MACHINE);
+          assert.equal(peer.requests[0]?.["expectedEpoch"], 2);
+          assert.equal(peer.requests[0]?.["text"], "Hello from H");
+          const sentTarget = peer.requests[0]?.["target"] as
+            | { readonly chatId?: string; readonly kind?: string }
+            | undefined;
+          assert.equal(sentTarget?.chatId, homeChat.chatId);
+          assert.equal(sentTarget?.kind, "home");
+          const history = yield* mirror.readChatHistory({ chatId: "home:remote" });
+          assert.deepEqual(
+            history.map((segment) => [segment.role, segment.text, segment.homeSeq]),
+            [
+              ["user", "Hello from H", 1],
+              ["assistant", "Forwarded reply from B", 2],
+            ],
+          );
+          const generationTwo = yield* mirror.readChatHistory({
+            chatId: "home:remote",
+            generation: 2,
+          });
+          assert.deepEqual(
+            generationTwo.map((segment) => [segment.role, segment.text]),
+            [
+              ["user", "Hello from H"],
+              ["assistant", "Forwarded reply from B"],
+            ],
+          );
+          // F1: a remote memory answer (empty, revision 0) never overwrites Home.
+          const memory = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(memory.content, "memory from before the move");
+          assert.equal(memory.revision, 1);
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
 );
 
 it.effect("executes locally when this machine is the active coordinator", () =>
@@ -330,6 +352,7 @@ it.effect("executes locally when this machine is the active coordinator", () =>
         botId: BOT_ID,
         text: "Hello locally",
         commandId: "cmd-local-1",
+        chatId: home.chatId,
       }).pipe(
         Effect.provideService(BotConversationService.BotConversationService, conversation),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
@@ -344,6 +367,7 @@ it.effect("executes locally when this machine is the active coordinator", () =>
         botId: BOT_ID,
         text: "Hello without a coordinator row",
         commandId: "cmd-local-2",
+        chatId: home.chatId,
       }).pipe(
         Effect.provideService(BotConversationService.BotConversationService, conversation),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
@@ -375,6 +399,7 @@ it.effect("fails closed on a paused or revoked coordinator instead of executing 
             botId: BOT_ID,
             text: "Do not run this",
             commandId: "cmd-paused-1",
+            chatId: "home",
           }),
         );
         assert.equal(refused._tag, "BotSwitchPeerError");
@@ -390,6 +415,7 @@ it.effect("fails closed on a paused or revoked coordinator instead of executing 
             botId: BOT_ID,
             text: "Do not run this either",
             commandId: "cmd-revoked-1",
+            chatId: "home",
           }),
         );
         assert.equal(revoked._tag, "BotSwitchPeerError");
@@ -453,10 +479,12 @@ it.effect(
               'switch-forward-bad'
             )
           `;
+          const homeChat = yield* repository.getHomeChat(BOT_ID);
           const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
             botId: BOT_ID,
             text: "Hello from H",
             commandId: "cmd-forward-bad",
+            chatId: homeChat.chatId,
           });
           assert.equal(result.replyText, "Remote reply");
           assert.equal(result.mirrorDropped, 1);
@@ -485,6 +513,7 @@ it.effect("fails closed with coordinator_unavailable when coordinator state cann
           botId: BOT_ID,
           text: "Must not run",
           commandId: "cmd-broken-1",
+          chatId: "home",
         }),
       );
       assert.equal(refused._tag, "BotSwitchPeerError");
@@ -588,6 +617,7 @@ it.effect("peer requests refuse redirects and cap response bodies", () =>
           expectedEpoch: 2,
           commandId: "cmd-redirect",
           text: "hi",
+          target: { chatId: "home", kind: "home" },
         },
       ),
     );
@@ -612,10 +642,668 @@ it.effect("peer requests refuse redirects and cap response bodies", () =>
           expectedEpoch: 2,
           commandId: "cmd-too-large",
           text: "hi",
+          target: { chatId: "home", kind: "home" },
         },
       ),
     );
     assert.equal(tooLarge._tag, "BotSwitchPeerError");
     assert.include(tooLarge.reason, "could not be read");
   }),
+);
+
+const asExecuteLocalTurn = (
+  repository: BotRepository.BotRepository["Service"],
+  conversation: unknown,
+  threadManagement: unknown,
+) =>
+  BotSwitchPeerHttp.makeExecuteLocalTurn({
+    localMachineId: LOCAL_MACHINE,
+    repository,
+    conversation: conversation as BotConversationService.BotConversationService["Service"],
+    threadManagement:
+      threadManagement as ThreadManagementService.ThreadManagementService["Service"],
+  });
+
+it.effect(
+  "refuses a turn whose side chat is closed or missing and never answers in the Home chat",
+  () =>
+    withForwardingEnv("http://127.0.0.1:9", () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const repository = yield* BotRepository.BotRepository;
+        yield* repository.createBot({ botId: BOT_ID, name: "Targets" });
+        const home = yield* repository.getHomeChat(BOT_ID);
+        const side = yield* repository.createChat({ botId: BOT_ID, kind: "side", title: "Side" });
+        yield* repository.closeChat(side.chatId);
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+          ) VALUES (${BOT_ID}, ${LOCAL_MACHINE}, 1, 'active', NULL, '2026-12-23T00:00:00.000Z')
+        `;
+        const sent: Array<unknown> = [];
+        const conversation = {
+          ensureChatReady: () => Effect.die("a refused target must never be made ready"),
+          getChatLocation: () => Effect.succeedNone,
+        };
+        const threadManagement = {
+          getThreadShell: () => Effect.succeed({ projectId: ProjectId.make("project-1") }),
+          sendToThread: (input: unknown) =>
+            Effect.sync(() => {
+              sent.push(input);
+              return { run: { id: RunId.make("run-local") } };
+            }),
+        };
+        const closed = yield* Effect.flip(
+          BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+            botId: BOT_ID,
+            text: "Answer in the closed side chat",
+            commandId: "cmd-closed-side",
+            chatId: side.chatId,
+          }).pipe(
+            Effect.provideService(
+              BotConversationService.BotConversationService,
+              conversation as unknown as BotConversationService.BotConversationService["Service"],
+            ),
+            Effect.provideService(
+              ThreadManagementService.ThreadManagementService,
+              threadManagement as unknown as ThreadManagementService.ThreadManagementService["Service"],
+            ),
+          ),
+        );
+        assert.equal(closed._tag, "BotSwitchPeerError");
+        if (closed._tag === "BotSwitchPeerError") {
+          assert.equal(closed.code, "target_chat_closed");
+        }
+        const missing = yield* Effect.flip(
+          BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+            botId: BOT_ID,
+            text: "Answer in a chat that does not exist",
+            commandId: "cmd-missing-side",
+            chatId: "chat-nobody-created",
+          }).pipe(
+            Effect.provideService(
+              BotConversationService.BotConversationService,
+              conversation as unknown as BotConversationService.BotConversationService["Service"],
+            ),
+            Effect.provideService(
+              ThreadManagementService.ThreadManagementService,
+              threadManagement as unknown as ThreadManagementService.ThreadManagementService["Service"],
+            ),
+          ),
+        );
+        assert.equal(missing._tag, "BotSwitchPeerError");
+        if (missing._tag === "BotSwitchPeerError") {
+          assert.equal(missing.code, "target_chat_missing");
+        }
+        assert.lengthOf(sent, 0, "no turn may land in any chat, Home included");
+
+        // The receiving machine refuses a turn with no target and a closed target, and never
+        // falls through to its Home chat.
+        const prepared = asExecuteLocalTurn(
+          repository,
+          {
+            ensureChatReady: () => Effect.die("a refused target must never be made ready"),
+            getChatLocation: () => Effect.succeedNone,
+          },
+          threadManagement,
+        );
+        const noTarget = yield* Effect.flip(
+          prepared({
+            targetMachineId: LOCAL_MACHINE,
+            botId: BOT_ID,
+            expectedEpoch: 1,
+            commandId: "cmd-no-target",
+            text: "hi",
+          }),
+        );
+        assert.equal(noTarget._tag, "BotSwitchPeerError");
+        if (noTarget._tag === "BotSwitchPeerError") {
+          assert.equal(noTarget.code, "target_chat_missing");
+        }
+        const closedRemote = yield* Effect.flip(
+          prepared({
+            targetMachineId: LOCAL_MACHINE,
+            botId: BOT_ID,
+            expectedEpoch: 1,
+            commandId: "cmd-closed-remote",
+            text: "hi",
+            target: { chatId: side.chatId, kind: "side" },
+          }),
+        );
+        assert.equal(closedRemote._tag, "BotSwitchPeerError");
+        if (closedRemote._tag === "BotSwitchPeerError") {
+          assert.equal(closedRemote.code, "target_chat_closed");
+        }
+        const missingHome = yield* Effect.flip(
+          prepared({
+            targetMachineId: LOCAL_MACHINE,
+            botId: BOT_ID,
+            expectedEpoch: 1,
+            commandId: "cmd-missing-home-remote",
+            text: "hi",
+            target: { chatId: "home-nobody-migrated", kind: "home" },
+          }),
+        );
+        assert.equal(missingHome._tag, "BotSwitchPeerError");
+        if (missingHome._tag === "BotSwitchPeerError") {
+          assert.equal(missingHome.code, "target_chat_missing");
+        }
+        assert.lengthOf(sent, 0, "a refused remote target never sends on Home");
+        assert.equal(home.kind, "home");
+
+        // A side chat H holds but this machine has never seen is materialized on demand, then
+        // gets its native thread from the normal chat-ready path.
+        const demanded = yield* repository.createChat({
+          botId: BOT_ID,
+          kind: "side",
+          chatId: "chat-side-only-on-h",
+          title: "Side",
+        });
+        assert.equal(demanded.chatId, "chat-side-only-on-h");
+        const readyCalls: Array<string> = [];
+        const withMaterialization = asExecuteLocalTurn(
+          repository,
+          {
+            getChatLocation: () => Effect.succeedNone,
+            ensureChatReady: (botId: string, chatId: string) =>
+              Effect.sync(() => {
+                readyCalls.push(`${botId}:${chatId}`);
+                return { threadId: null, chat: { chatId } };
+              }),
+          },
+          threadManagement,
+        );
+        const notReady = yield* Effect.flip(
+          withMaterialization({
+            targetMachineId: LOCAL_MACHINE,
+            botId: BOT_ID,
+            expectedEpoch: 1,
+            commandId: "cmd-materialized",
+            text: "hi",
+            target: {
+              chatId: "chat-materialized-on-demand",
+              kind: "side",
+              title: "Materialized",
+            },
+          }),
+        );
+        assert.equal(notReady._tag, "BotSwitchPeerError");
+        if (notReady._tag === "BotSwitchPeerError") {
+          assert.equal(notReady.code, "chat_not_ready");
+        }
+        assert.deepEqual(readyCalls, [`${BOT_ID}:chat-materialized-on-demand`]);
+        const materialized = yield* repository.listChats(BOT_ID);
+        assert.isTrue(
+          materialized.some((chat) => chat.chatId === "chat-materialized-on-demand"),
+          "H's side chat is created on demand here",
+        );
+        assert.lengthOf(sent, 0);
+      }),
+    ),
+);
+
+it.effect("refuses a target whose addressed binding generation is older than this machine's", () =>
+  withForwardingEnv("http://127.0.0.1:9", () =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      yield* repository.createBot({ botId: BOT_ID, name: "Stale Target" });
+      const side = yield* repository.createChat({ botId: BOT_ID, kind: "side", title: "Side" });
+      const prepared = asExecuteLocalTurn(
+        repository,
+        {
+          getChatLocation: () =>
+            Effect.succeedSome({ state: "ready", generation: 2, ref: {} } as never),
+          ensureChatReady: () => Effect.die("a stale target must never be made ready"),
+        },
+        { getThreadShell: () => Effect.die("no shell is read for a stale target") },
+      );
+      const stale = yield* Effect.flip(
+        prepared({
+          targetMachineId: LOCAL_MACHINE,
+          botId: BOT_ID,
+          expectedEpoch: 1,
+          commandId: "cmd-stale-target",
+          text: "hi",
+          target: { chatId: side.chatId, kind: "side", generation: 1 },
+        }),
+      );
+      assert.equal(stale._tag, "BotSwitchPeerError");
+      if (stale._tag === "BotSwitchPeerError") {
+        assert.equal(stale.code, "target_binding_stale");
+      }
+    }),
+  ),
+);
+
+it.effect("keeps multi-turn cross-machine history in H's order on the second turn too", () =>
+  Effect.gen(function* () {
+    const peer = yield* startPeerServer((body) => {
+      const commandId = String(body["commandId"]);
+      const turn = commandId === "cmd-turn-1" ? 0 : 2;
+      const occurredAt = (seconds: number) => `2026-12-23T00:00:0${turn + seconds}.000Z`;
+      return {
+        ok: true,
+        machineId: REMOTE_MACHINE,
+        botId: String(body["botId"]),
+        botEpoch: Number(body["expectedEpoch"]),
+        chatId: "chat-shared",
+        threadId: "thread-shared",
+        generation: 1,
+        runId: `run-${commandId}`,
+        replyText: `reply for ${commandId}`,
+        // Both turns reuse originSeq 0 and 1, the bug that used to interleave them.
+        events: [
+          {
+            originEventId: `${commandId}:user`,
+            originSeq: 0,
+            role: "user",
+            commandId,
+            messageId: `bot-switch-user-message:${commandId}`,
+            text: `question for ${commandId}`,
+            status: "complete",
+            occurredAt: occurredAt(0),
+          },
+          {
+            originEventId: `${commandId}:assistant`,
+            originSeq: 1,
+            role: "assistant",
+            commandId,
+            messageId: `assistant-${commandId}`,
+            text: `reply for ${commandId}`,
+            status: "complete",
+            occurredAt: occurredAt(1),
+          },
+        ],
+      };
+    });
+    yield* withForwardingEnv(peer.url, () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const repository = yield* BotRepository.BotRepository;
+        const mirror = yield* Mirror.BotChatHistoryMirror;
+        yield* repository.createBot({ botId: BOT_ID, name: "History" });
+        const home = yield* repository.getHomeChat(BOT_ID);
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id
+          ) VALUES (
+            ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+            'switch-history'
+          )
+        `;
+        for (const commandId of ["cmd-turn-1", "cmd-turn-2"]) {
+          yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+            botId: BOT_ID,
+            text: `question for ${commandId}`,
+            commandId,
+            chatId: home.chatId,
+          });
+        }
+        const history = yield* mirror.readChatHistory({ chatId: "chat-shared" });
+        assert.deepEqual(
+          history.map((segment) => [segment.role, segment.text, segment.homeSeq]),
+          [
+            ["user", "question for cmd-turn-1", 1],
+            ["assistant", "reply for cmd-turn-1", 2],
+            ["user", "question for cmd-turn-2", 3],
+            ["assistant", "reply for cmd-turn-2", 4],
+          ],
+        );
+        assert.isTrue(history.every((segment) => segment.homeOrderState === "assigned"));
+      }),
+    );
+  }),
+);
+
+it.effect("Home refuses a stale write intent, never overwrites, and commits one revision", () =>
+  withForwardingEnv("http://127.0.0.1:9", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const database = yield* BotPersistence.BotDatabase;
+      const repository = yield* BotRepository.BotRepository;
+      yield* repository.createBot({ botId: BOT_ID, name: "Home Writer" });
+      yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "v1" });
+      yield* sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+          active_switch_id, home_machine_id
+        ) VALUES (
+          ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+          'switch-write', ${LOCAL_MACHINE}
+        )
+      `;
+      const commit = BotSwitchPeerHttp.makeCommitHomeWriteIntent({
+        localMachineId: LOCAL_MACHINE,
+        database,
+      });
+      const stale = yield* commit({
+        botId: BOT_ID,
+        sourceMachineId: REMOTE_MACHINE,
+        path: "MEMORY.md",
+        baseVersion: 0,
+        content: "stale overwrite",
+        clientRequestId: "intent-stale",
+        executionEpoch: 2,
+        switchId: "switch-write",
+      });
+      assert.deepEqual(stale, {
+        committed: false,
+        reason: "version_conflict",
+        currentVersion: 1,
+      });
+      const afterStale = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+      assert.equal(afterStale.content, "v1");
+      assert.equal(afterStale.revision, 1);
+
+      const foreign = yield* commit({
+        botId: BOT_ID,
+        sourceMachineId: "machine-other",
+        path: "MEMORY.md",
+        baseVersion: 1,
+        content: "foreign overwrite",
+        clientRequestId: "intent-foreign",
+        executionEpoch: 2,
+        switchId: "switch-write",
+      });
+      assert.equal(foreign.committed, false);
+      if (!foreign.committed) assert.equal(foreign.reason, "authority_rejected");
+
+      const committed = yield* commit({
+        botId: BOT_ID,
+        sourceMachineId: REMOTE_MACHINE,
+        path: "MEMORY.md",
+        baseVersion: 1,
+        content: "v2",
+        clientRequestId: "intent-ok",
+        executionEpoch: 2,
+        switchId: "switch-write",
+      });
+      assert.deepEqual(committed, { committed: true, revision: 2, replayed: false });
+      const replay = yield* commit({
+        botId: BOT_ID,
+        sourceMachineId: REMOTE_MACHINE,
+        path: "MEMORY.md",
+        baseVersion: 1,
+        content: "v2",
+        clientRequestId: "intent-ok",
+        executionEpoch: 2,
+        switchId: "switch-write",
+      });
+      assert.deepEqual(replay, { committed: true, revision: 2, replayed: true });
+      const after = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+      assert.equal(after.content, "v2");
+      assert.equal(after.revision, 2);
+      const revisions = yield* sql<{ readonly revision: number }>`
+        SELECT revision FROM bot_memory_revisions
+        WHERE bot_id = ${BOT_ID} AND path = 'MEMORY.md'
+        ORDER BY revision
+      `;
+      assert.deepEqual(
+        revisions.map((row) => Number(row.revision)),
+        [1, 2],
+      );
+    }),
+  ),
+);
+
+it.effect(
+  "a write intent whose Home is unreachable is not reported as success and stays recoverable",
+  () =>
+    Effect.gen(function* () {
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        if (body["clientRequestId"] === "intent-conflict") {
+          return { committed: false, reason: "version_conflict", currentVersion: 2 };
+        }
+        return { committed: true, revision: 2, replayed: false };
+      });
+      yield* withForwardingEnv("http://127.0.0.1:9", (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const mcp = yield* BotMcpService.BotMcpService;
+          yield* repository.createBot({ botId: BOT_ID, name: "Remote Writer" });
+          const home = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-b', 'machine-h'
+            )
+          `;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                  botId: BOT_ID,
+                  environmentId: "machine-b",
+                  threadId: "thread-b",
+                  providerInstanceId: "codex",
+                  providerSessionId: "session-b",
+                  bindingId: `chat:${home.chatId}:g1`,
+                  botEpoch: 2,
+                  roleKind: "conversation",
+                  controlVersion: 0,
+                });
+                const nowIso = "2026-12-23T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                    is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${home.chatId}, 1, ${BOT_ID}, 'machine-b', 'thread-b', 'ready', NULL, 1, NULL,
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const scope = {
+            environmentId: EnvironmentId.make("machine-b"),
+            thread: {
+              threadId: ThreadId.make("thread-b"),
+              providerInstanceId: "codex",
+              providerSessionId: "session-b",
+            },
+          } as never;
+          const unreachable = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-1",
+              path: "MEMORY.md",
+              content: "written on B",
+              baseVersion: 1,
+            }),
+          );
+          assert.equal(unreachable._tag, "OrchestratorMcpFailure");
+          const snapshot = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(snapshot.content, "before");
+          assert.equal(snapshot.revision, 1);
+          const pendingRows = yield* sql<{
+            readonly status: string;
+            readonly base_version: number;
+            readonly attempt_count: number;
+            readonly last_error: string | null;
+          }>`
+            SELECT status, base_version, attempt_count, last_error
+            FROM bot_home_file_write_intents
+            WHERE bot_id = ${BOT_ID} AND client_request_id = 'intent-1'
+          `;
+          assert.equal(pendingRows[0]?.status, "pending");
+          assert.equal(Number(pendingRows[0]?.base_version), 1);
+          assert.equal(Number(pendingRows[0]?.attempt_count), 1);
+          assert.isString(pendingRows[0]?.last_error);
+
+          // The same clientRequestId retried while Home is reachable is the same intent, and this
+          // time it commits and updates this machine's read-only snapshot to H's revision.
+          const workingPeerLinks = {
+            resolve: () =>
+              Effect.succeed({
+                link: {},
+                url: peer.url,
+                token: PEER_TOKEN,
+                capabilities: {},
+              }),
+          } as unknown as PeerLinks.PeerLinks["Service"];
+          const recovered = yield* mcp
+            .writeMemory(scope, {
+              clientRequestId: "intent-1",
+              path: "MEMORY.md",
+              content: "written on B",
+              baseVersion: 1,
+            })
+            .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+          assert.equal(recovered.revision, 2);
+          assert.equal(recovered.content, "written on B");
+          const committedRows = yield* sql<{
+            readonly status: string;
+            readonly committed_revision: number | null;
+          }>`
+            SELECT status, committed_revision
+            FROM bot_home_file_write_intents
+            WHERE bot_id = ${BOT_ID} AND client_request_id = 'intent-1'
+          `;
+          assert.equal(committedRows[0]?.status, "committed");
+          assert.equal(Number(committedRows[0]?.committed_revision), 2);
+          const afterRecovery = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(afterRecovery.content, "written on B");
+          assert.equal(afterRecovery.revision, 2);
+
+          // A conflicting intent is refused and never overwrites the snapshot.
+          const conflict = yield* Effect.flip(
+            mcp
+              .writeMemory(scope, {
+                clientRequestId: "intent-conflict",
+                path: "MEMORY.md",
+                content: "conflicting write",
+                baseVersion: 1,
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks)),
+          );
+          assert.equal(conflict._tag, "OrchestratorMcpFailure");
+          const afterConflict = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(afterConflict.content, "written on B");
+          assert.equal(afterConflict.revision, 2);
+          const conflictRows = yield* sql<{ readonly status: string }>`
+            SELECT status FROM bot_home_file_write_intents
+            WHERE bot_id = ${BOT_ID} AND client_request_id = 'intent-conflict'
+          `;
+          assert.equal(conflictRows[0]?.status, "conflict");
+
+          // A baseVersion-less remote write is refused before anything is sent.
+          const noVersion = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-no-version",
+              path: "MEMORY.md",
+              content: "no version",
+            }),
+          );
+          assert.equal(noVersion._tag, "OrchestratorMcpFailure");
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
+);
+
+it.effect(
+  "an explicit re-bind restores a changed Home authority, and without it requests stay fenced",
+  () =>
+    withForwardingEnv("http://127.0.0.1:9", () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const repository = yield* BotRepository.BotRepository;
+        yield* repository.createBot({ botId: BOT_ID, name: "Rebind" });
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+            active_switch_id, home_machine_id
+          ) VALUES (
+            ${BOT_ID}, ${LOCAL_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+            'switch-1', 'machine-old-home'
+          )
+        `;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS bot_switch_prepares (
+            switch_id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            home_machine_id TEXT
+          )
+        `;
+        yield* sql`
+          INSERT INTO bot_switch_prepares (switch_id, bot_id, home_machine_id)
+          VALUES ('switch-2', ${BOT_ID}, 'machine-old-home')
+        `;
+        const stale = yield* Effect.flip(
+          BotSwitchPeerHttp.checkLocalCoordinatorActive(database, LOCAL_MACHINE, {
+            botId: BOT_ID,
+            expectedEpoch: 2,
+            expectedHomeMachineId: "machine-new-home",
+          }),
+        );
+        assert.equal(stale._tag, "BotSwitchPeerError");
+        if (stale._tag === "BotSwitchPeerError") {
+          assert.equal(stale.code, "home_authority_mismatch");
+        }
+        const mismatch = yield* Effect.flip(
+          rebindHomeAuthority(database, {
+            botId: BOT_ID,
+            expectedHomeMachineId: "machine-not-recorded",
+            homeMachineId: "machine-new-home",
+          }),
+        );
+        assert.equal(mismatch._tag, "BotSwitchConflictError");
+        const rebound = yield* rebindHomeAuthority(database, {
+          botId: BOT_ID,
+          expectedHomeMachineId: "machine-old-home",
+          homeMachineId: "machine-new-home",
+        });
+        assert.equal(rebound.previousHomeMachineId, "machine-old-home");
+        assert.equal(rebound.homeMachineId, "machine-new-home");
+        assert.equal(rebound.reboundPreparations, 1);
+        const active = yield* BotSwitchPeerHttp.checkLocalCoordinatorActive(
+          database,
+          LOCAL_MACHINE,
+          {
+            botId: BOT_ID,
+            expectedEpoch: 2,
+            expectedHomeMachineId: "machine-new-home",
+          },
+        );
+        assert.equal(active.activeMachineId, LOCAL_MACHINE);
+        assert.equal(active.activeEpoch, 2);
+        // Epoch fencing is untouched by a re-bind.
+        const state = yield* sql<{
+          readonly active_machine_id: string;
+          readonly active_epoch: number;
+          readonly status: string;
+          readonly active_switch_id: string;
+          readonly home_machine_id: string;
+        }>`
+          SELECT active_machine_id, active_epoch, status, active_switch_id, home_machine_id
+          FROM bot_coordinator_state WHERE bot_id = ${BOT_ID}
+        `;
+        assert.equal(state[0]?.active_machine_id, LOCAL_MACHINE);
+        assert.equal(Number(state[0]?.active_epoch), 2);
+        assert.equal(state[0]?.status, "active");
+        assert.equal(state[0]?.active_switch_id, "switch-1");
+        assert.equal(state[0]?.home_machine_id, "machine-new-home");
+        const prepare = yield* sql<{ readonly home_machine_id: string }>`
+          SELECT home_machine_id FROM bot_switch_prepares WHERE switch_id = 'switch-2'
+        `;
+        assert.equal(prepare[0]?.home_machine_id, "machine-new-home");
+        const noop = yield* Effect.flip(
+          rebindHomeAuthority(database, {
+            botId: BOT_ID,
+            expectedHomeMachineId: "machine-new-home",
+            homeMachineId: "machine-new-home",
+          }),
+        );
+        assert.equal(noop._tag, "BotValidationError");
+      }),
+    ),
 );

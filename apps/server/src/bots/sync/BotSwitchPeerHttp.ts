@@ -18,9 +18,10 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
-import * as BotChatHistoryMirror from "../runtime/BotChatHistoryMirror.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
+import { materializeBotTurnTarget } from "../domain/botTurnTarget.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerConfig from "../../config.ts";
@@ -37,7 +38,7 @@ import {
   BOT_SWITCH_CONFIRM_COORDINATOR_PATH,
   BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
   BOT_SWITCH_EXECUTE_TURN_PATH,
-  BOT_SWITCH_MIRROR_EVENTS_PATH,
+  BOT_SWITCH_HOME_WRITE_PATH,
   BOT_SWITCH_PROBE_PATH,
   BOT_SWITCH_RENEW_LEASE_PATH,
   BOT_SWITCH_RESTORE_SCHEDULES_PATH,
@@ -60,9 +61,9 @@ import {
   type BotSwitchPeerDemoteSchedulesResult,
   type BotSwitchPeerExecuteLocalTurnInput,
   type BotSwitchPeerExecuteLocalTurnOutput,
+  type BotSwitchPeerHomeWriteIntentInput,
+  type BotSwitchPeerHomeWriteIntentResult,
   type BotSwitchPeerHttpHandler,
-  type BotSwitchPeerMirrorEventsInput,
-  type BotSwitchPeerMirrorEventsResult,
   type BotSwitchPeerPrepareLocalCoordinatorInput,
   type BotSwitchPeerPrepareLocalCoordinatorResult,
   type BotSwitchPeerPreparePrecheckInput,
@@ -357,6 +358,46 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
           epoch: expectedEpoch,
           commandId,
           textSha256: sha256Hex(new TextEncoder().encode(text)),
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+          }
+        : reject(verified);
+    }
+    if (input.purpose === "home-write") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const switchId = bodyString(record, "switchId");
+      const clientRequestId = bodyString(record, "clientRequestId");
+      const content = typeof record["content"] === "string" ? record["content"] : null;
+      const executionEpoch = bodyInteger(record, "executionEpoch");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        switchId === null ||
+        clientRequestId === null ||
+        content === null ||
+        executionEpoch === null
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: executionEpoch,
+          switchId,
+          commandId: clientRequestId,
+          textSha256: sha256Hex(new TextEncoder().encode(content)),
         },
         nowMs,
       });
@@ -2753,9 +2794,10 @@ export const checkLocalCoordinatorActive = (
     );
 
 /**
- * Runs a turn H forwarded to this active coordinator: resolves the bot's Home chat, sends the
- * prompt through the orchestrator, waits for its reply, and returns deterministic history events
- * plus the current memory files so H can mirror both back.
+ * Runs a turn H forwarded to this active coordinator: resolves the explicitly named target chat,
+ * sends the prompt through the orchestrator, waits for its reply, and returns the turn's history
+ * events for H to order. A missing or closed target is refused with a specific code; it is never
+ * redirected to the Home chat, and no Home file is written back — H is the single writer.
  */
 export const makeExecuteLocalTurn =
   (options: {
@@ -2789,18 +2831,29 @@ export const makeExecuteLocalTurn =
       const chats = yield* options.repository
         .listChats(input.botId)
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_lookup_failed")));
-      const chat =
-        (input.chatId === undefined
-          ? undefined
-          : chats.find((candidate) => candidate.chatId === input.chatId)) ??
-        chats.find((candidate) => candidate.kind === "home" && candidate.status === "open") ??
-        chats.find((candidate) => candidate.kind === "home");
-      if (chat === undefined) {
-        return yield* failure(
-          `Bot ${input.botId} has no Home chat to execute the turn in`,
-          "chat_missing",
-        );
+      const targetChatId = input.target?.chatId;
+      const localBindingGeneration =
+        targetChatId === undefined
+          ? null
+          : yield* options.conversation.getChatLocation(targetChatId).pipe(
+              Effect.map((location) =>
+                Option.isSome(location) && location.value.state === "ready"
+                  ? Number(location.value.generation)
+                  : null,
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+      const resolved = yield* materializeBotTurnTarget({
+        botId: input.botId,
+        target: input.target,
+        chats,
+        createChat: options.repository.createChat,
+        localBindingGeneration,
+      }).pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_lookup_failed")));
+      if (!resolved.ok) {
+        return yield* failure(resolved.reason, resolved.code);
       }
+      const chat = resolved.chat;
       const ready = yield* options.conversation
         .ensureChatReady(input.botId, chat.chatId)
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_not_ready")));
@@ -2881,17 +2934,6 @@ export const makeExecuteLocalTurn =
           occurredAt,
         },
       ];
-      const memoryFiles: Array<{
-        readonly path: string;
-        readonly content: string;
-        readonly revision: number;
-      }> = [];
-      for (const path of ["MEMORY.md", "SOUL.md"] as const) {
-        const file = yield* options.repository
-          .readHomeFile(input.botId, path)
-          .pipe(Effect.orElseSucceed(() => null));
-        memoryFiles.push({ path, content: file?.content ?? "", revision: file?.revision ?? 0 });
-      }
       const generation = ready.generation ?? 1;
       return {
         chatId: ready.chat.chatId,
@@ -2900,9 +2942,108 @@ export const makeExecuteLocalTurn =
         runId,
         replyText,
         events,
-        memoryFiles,
       };
     });
+
+/**
+ * H's side of a Home write intent: the sender must be the bot's active coordinator at that epoch and
+ * the bot must be homed here. A stale `baseVersion` is refused and never overwrites; the intent
+ * stays recoverable on the executor when H is unreachable.
+ */
+export const makeCommitHomeWriteIntent =
+  (options: { readonly localMachineId: string; readonly database: BotSwitchDatabase }) =>
+  (
+    input: BotSwitchPeerHomeWriteIntentInput,
+  ): Effect.Effect<BotSwitchPeerHomeWriteIntentResult, BotSwitchPeerError> =>
+    options.database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const reject = (detail: string) =>
+            Effect.succeed({
+              committed: false as const,
+              reason: "authority_rejected" as const,
+              detail,
+            });
+          if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
+            return yield* reject("this machine has no coordinator state for any bot");
+          }
+          const columns = yield* tableColumns(sql, "bot_coordinator_state");
+          const rows = yield* sql.unsafe<Record<string, unknown>>(
+            "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+            [input.botId],
+          );
+          const row = rows[0];
+          if (row === undefined) return yield* reject(`bot ${input.botId} is not registered here`);
+          const activeMachineId = String(row["active_machine_id"] ?? "");
+          const activeEpoch = Number(row["active_epoch"] ?? 0);
+          const status = String(row["status"] ?? "");
+          if (status !== "active") {
+            return yield* reject(`bot ${input.botId} coordinator is ${status}, not active`);
+          }
+          if (activeMachineId !== input.sourceMachineId) {
+            return yield* reject(
+              `bot ${input.botId} is coordinated by ${activeMachineId}, not ${input.sourceMachineId}`,
+            );
+          }
+          if (activeEpoch !== input.executionEpoch) {
+            return yield* reject(
+              `bot ${input.botId} is at epoch ${activeEpoch}, not ${input.executionEpoch}`,
+            );
+          }
+          if (input.switchId !== undefined && columns.has("active_switch_id")) {
+            const activeSwitch =
+              typeof row["active_switch_id"] === "string" ? row["active_switch_id"] : null;
+            if (activeSwitch !== input.switchId) {
+              return yield* reject(
+                `bot ${input.botId} active switch is ${activeSwitch ?? "none"}, not ${input.switchId}`,
+              );
+            }
+          }
+          if (columns.has("home_machine_id")) {
+            const home = typeof row["home_machine_id"] === "string" ? row["home_machine_id"] : null;
+            if (home !== null && home !== options.localMachineId) {
+              return yield* reject(
+                `bot ${input.botId} is homed on ${home}, not ${options.localMachineId}`,
+              );
+            }
+          }
+          const botColumns = yield* tableColumns(sql, "bots");
+          if (botColumns.has("status")) {
+            const botRows = yield* sql<{ readonly status: string }>`
+              SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+            `;
+            const botStatus = botRows[0]?.status;
+            if (botStatus === "paused" || botStatus === "archived") {
+              return yield* reject(`bot ${input.botId} is ${botStatus}; refusing a Home write`);
+            }
+          }
+          const outcome = yield* BotHomeWriteIntent.commitHomeWrite(sql, {
+            botId: input.botId,
+            path: input.path,
+            clientRequestId: input.clientRequestId,
+            baseVersion: input.baseVersion,
+            content: input.content,
+          });
+          if (outcome.status === "conflict") {
+            return {
+              committed: false as const,
+              reason: "version_conflict" as const,
+              currentVersion: outcome.currentVersion,
+            };
+          }
+          return {
+            committed: true as const,
+            revision: outcome.revision,
+            replayed: outcome.replayed,
+          };
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(input.sourceMachineId, "commitHomeWriteIntent", cause),
+        ),
+      );
 
 /**
  * Runs the local turn executor behind the coordinator check, so a revoked or replaced process can
@@ -2974,235 +3115,6 @@ export const makeExecuteLocalTurnGate =
       ),
     );
 
-const readMirrorString = (
-  record: Readonly<Record<string, unknown>>,
-  ...names: ReadonlyArray<string>
-): string | null => {
-  for (const name of names) {
-    const value = record[name];
-    if (typeof value === "string" && value.trim().length > 0) return value;
-  }
-  return null;
-};
-
-const readMirrorNumber = (
-  record: Readonly<Record<string, unknown>>,
-  ...names: ReadonlyArray<string>
-): number | null => {
-  for (const name of names) {
-    const value = record[name];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-    if (typeof value === "string" && value.trim().length > 0) {
-      const parsed = Number(value);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return null;
-};
-
-const toMirrorEvent = (
-  record: Readonly<Record<string, unknown>>,
-): BotChatHistoryMirror.RemoteChatEvent | null => {
-  const originEventId = readMirrorString(record, "originEventId", "origin_event_id");
-  const originSeq = readMirrorNumber(record, "originSeq", "origin_seq");
-  const role = readMirrorString(record, "role");
-  const text = typeof record["text"] === "string" ? (record["text"] as string) : null;
-  const occurredAt = readMirrorString(record, "occurredAt", "occurred_at");
-  if (
-    originEventId === null ||
-    originSeq === null ||
-    role === null ||
-    text === null ||
-    occurredAt === null ||
-    !Number.isInteger(originSeq) ||
-    originSeq < 0 ||
-    !(BotChatHistoryMirror.CHAT_HISTORY_ROLES as ReadonlyArray<string>).includes(role)
-  ) {
-    return null;
-  }
-  const commandId = readMirrorString(record, "commandId", "command_id");
-  const messageId = readMirrorString(record, "messageId", "message_id");
-  const status = readMirrorString(record, "status");
-  const attachmentsValue = record["attachments"];
-  const attachments = Array.isArray(attachmentsValue)
-    ? (attachmentsValue as ReadonlyArray<BotChatHistoryMirror.RemoteChatAttachmentRef>)
-    : undefined;
-  return {
-    originEventId,
-    originSeq,
-    role: role as BotChatHistoryMirror.ChatHistoryRole,
-    commandId,
-    messageId,
-    text,
-    status: status === "interrupted" ? "interrupted" : "complete",
-    occurredAt,
-    ...(attachments === undefined ? {} : { attachments }),
-  };
-};
-
-/**
- * Mirrors an executor's chat events onto the bot's Home, plus optional Home file contents, so H's
- * history and memory survive the executor being killed.
- */
-export const makeIngestMirrorEvents =
-  (options: {
-    readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape;
-    readonly database: BotSwitchDatabase;
-    readonly localMachineId?: string;
-  }) =>
-  (
-    input: BotSwitchPeerMirrorEventsInput,
-  ): Effect.Effect<BotSwitchPeerMirrorEventsResult, BotSwitchPeerError> =>
-    Effect.gen(function* () {
-      const events: Array<BotChatHistoryMirror.RemoteChatEvent> = [];
-      for (const [index, record] of input.events.entries()) {
-        const event = toMirrorEvent(record);
-        if (event === null) {
-          return yield* new BotSwitchPeerError({
-            machineId: input.sourceMachineId,
-            operation: "ingestMirrorEvents",
-            reason: `mirror event ${index} is missing a safe originEventId, originSeq, role, text or occurredAt`,
-            code: "invalid_mirror_event",
-          });
-        }
-        events.push(event);
-      }
-      const first = input.events[0] ?? {};
-      const generation = Math.max(1, Math.floor(readMirrorNumber(first, "generation") ?? 1));
-      const environmentId =
-        readMirrorString(first, "environmentId", "environment_id") ?? input.sourceMachineId;
-      const threadId = readMirrorString(first, "threadId", "thread_id");
-      if (threadId === null) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: "mirror events carry no threadId, so they cannot be attributed to a thread",
-          code: "invalid_mirror_scope",
-        });
-      }
-      if (
-        options.localMachineId !== undefined &&
-        input.sourceMachineId === options.localMachineId
-      ) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: "a peer cannot mirror events as this machine",
-          code: "coordinator_not_active",
-        });
-      }
-      const coordinator = yield* options.database
-        .transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{
-                readonly active_machine_id: string;
-                readonly active_epoch: number;
-                readonly status: string;
-              }>`
-              SELECT active_machine_id, active_epoch, status
-              FROM bot_coordinator_state
-              WHERE bot_id = ${input.botId}
-              LIMIT 1
-            `,
-          ),
-        )
-        .pipe(
-          Effect.map((rows) => rows[0] ?? null),
-          Effect.mapError((cause) =>
-            peerFailure(
-              input.sourceMachineId,
-              "ingestMirrorEvents",
-              cause,
-              "coordinator_unavailable",
-            ),
-          ),
-        );
-      if (coordinator === null) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: `bot ${input.botId} has no coordinator state on this machine`,
-          code: "coordinator_not_active",
-        });
-      }
-      if (coordinator.status !== "active") {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: `bot ${input.botId} coordinator is ${coordinator.status}, not active`,
-          code: "coordinator_not_active",
-        });
-      }
-      if (coordinator.active_machine_id !== input.sourceMachineId) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: `bot ${input.botId} is coordinated by ${coordinator.active_machine_id}, not ${input.sourceMachineId}`,
-          code: "coordinator_not_active",
-        });
-      }
-      if (input.epoch !== undefined && Number(coordinator.active_epoch) !== input.epoch) {
-        return yield* new BotSwitchPeerError({
-          machineId: input.sourceMachineId,
-          operation: "ingestMirrorEvents",
-          reason: `bot ${input.botId} is at epoch ${Number(coordinator.active_epoch)}, not ${input.epoch}`,
-          code: "epoch_stale",
-        });
-      }
-      const ingested = yield* options.mirror
-        .ingestRemoteEvents({
-          chatId: input.chatId,
-          generation,
-          environmentId,
-          threadId,
-          events,
-        })
-        .pipe(
-          Effect.mapError((cause) =>
-            peerFailure(input.sourceMachineId, "ingestMirrorEvents", cause),
-          ),
-        );
-      const homeFiles = input.homeFiles ?? [];
-      if (homeFiles.length > 0) {
-        yield* options.database
-          .transaction(
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              if (!(yield* tableExists(sql, "bot_home_files"))) return;
-              const columns = yield* tableColumns(sql, "bot_home_files");
-              const mirroredAt = DateTime.formatIso(yield* DateTime.now);
-              for (const file of homeFiles) {
-                yield* validateBotHomePath(file.path);
-                const bytes = new TextEncoder().encode(file.content);
-                yield* upsertBotHomeFile(sql, columns, {
-                  botId: input.botId,
-                  path: file.path,
-                  content: file.content,
-                  sha256: sha256Hex(bytes),
-                  bytes: bytes.byteLength,
-                  minimumRevision: 0,
-                  nowIso: mirroredAt,
-                });
-              }
-            }),
-          )
-          .pipe(
-            Effect.mapError((cause) =>
-              peerFailure(input.sourceMachineId, "mirrorHomeFiles", cause),
-            ),
-            Effect.asVoid,
-          );
-      }
-      const cursor = Option.isSome(ingested.cursor) ? ingested.cursor.value.lastOriginSeq : null;
-      return {
-        accepted: ingested.inserted,
-        deduplicated: ingested.duplicates + ingested.upgraded,
-        cursor,
-      } satisfies BotSwitchPeerMirrorEventsResult;
-    });
-
 /**
  * The receiving half of the cross-machine switch, mounted beside the linked-thread routes. The
  * peer link authenticates the caller, so the handler itself carries no shared secret.
@@ -3217,7 +3129,6 @@ export const layer = Layer.unwrap(
     const machineId = yield* environment.getEnvironmentId;
     const localMachineId = String(machineId);
     const database = yield* Effect.serviceOption(BotPersistence.BotDatabase);
-    const mirror = yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror);
     const conversation = yield* Effect.serviceOption(BotConversationService.BotConversationService);
     const repository = yield* Effect.serviceOption(BotRepository.BotRepository);
     const threadManagement = yield* Effect.serviceOption(
@@ -3341,13 +3252,12 @@ export const layer = Layer.unwrap(
                 }
               : {}),
           });
-    const ingestMirrorEvents =
-      Option.isNone(mirror) || usableDatabase === undefined
+    const commitHomeWriteIntent =
+      usableDatabase === undefined
         ? undefined
-        : makeIngestMirrorEvents({
-            mirror: mirror.value,
-            database: usableDatabase,
+        : makeCommitHomeWriteIntent({
             localMachineId,
+            database: usableDatabase,
           });
     const handler = createBotSwitchPeerHttpHandler({
       machineId: localMachineId,
@@ -3363,7 +3273,7 @@ export const layer = Layer.unwrap(
       ...(demoteSourceSchedules === undefined ? {} : { demoteSourceSchedules }),
       ...(restoreSourceSchedules === undefined ? {} : { restoreSourceSchedules }),
       ...(executeLocalTurn === undefined ? {} : { executeLocalTurn }),
-      ...(ingestMirrorEvents === undefined ? {} : { ingestMirrorEvents }),
+      ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
@@ -3376,7 +3286,7 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_RESTORE_SCHEDULES_PATH, handler, {}),
       route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
-      route(BOT_SWITCH_MIRROR_EVENTS_PATH, handler, {}),
+      route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
     );
   }),
 );

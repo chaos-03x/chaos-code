@@ -22,6 +22,7 @@ import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts"
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import { rebindHomeAuthority } from "./bots/sync/BotHomeAuthority.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
@@ -5450,6 +5451,29 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               botId: input.botId,
               machineId: input.targetEnvironmentId,
               ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+            }),
+          ),
+        [WS_METHODS.botHomeAuthorityRebind]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const localEnvironmentId = String(yield* serverEnvironment.getEnvironmentId);
+              if (input.homeMachineId !== localEnvironmentId) {
+                const linked = yield* peerLinks.get(EnvironmentId.make(input.homeMachineId)).pipe(
+                  Effect.map((link) => Option.isSome(link)),
+                  Effect.orElseSucceed(() => false),
+                );
+                if (!linked) {
+                  return yield* new BotValidationError({
+                    field: "homeMachineId",
+                    message: `${input.homeMachineId} is neither this machine nor a linked peer environment, so it cannot be re-bound as Home`,
+                  });
+                }
+              }
+              return yield* rebindHomeAuthority(botDatabase, {
+                botId: input.botId,
+                expectedHomeMachineId: input.expectedHomeMachineId,
+                homeMachineId: input.homeMachineId,
+              });
             }),
           ),
         [WS_METHODS.botBackupCreate]: (input) =>

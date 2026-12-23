@@ -132,8 +132,8 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 7);
-      assert.equal(first.health.latestMigrationVersion, 7);
+      assert.equal(first.health.schemaVersion, 8);
+      assert.equal(first.health.latestMigrationVersion, 8);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -143,6 +143,7 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
         { version: 5, name: "BotRunOutcomesAndGroupMemberChats" },
         { version: 6, name: "BotFoldersAndOrder" },
         { version: 7, name: "BotCoordinatorActiveSwitch" },
+        { version: 8, name: "BotSingleWriterHistoryOrder" },
       ]);
       assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
       for (const column of [
@@ -306,7 +307,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 7);
+      assert.equal(upgraded.health.schemaVersion, 8);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -947,7 +948,7 @@ it.effect(
         );
 
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 7);
+        assert.equal(upgraded.health.schemaVersion, 8);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_proactive_settings");
         assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
@@ -1055,7 +1056,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 7);
+        assert.equal(upgraded.health.schemaVersion, 8);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_run_outcomes");
         assert.include(upgraded.tables, "bot_group_member_chats");
@@ -1166,7 +1167,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 7);
+        assert.equal(upgraded.health.schemaVersion, 8);
         assert.deepStrictEqual(upgraded.columns, [
           "bot_id",
           "chat_id",
@@ -1251,7 +1252,7 @@ it.effect("upgrades a v5 database to v6 with bot_folders and bot placement colum
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 7);
+      assert.equal(upgraded.health.schemaVersion, 8);
       assert.deepStrictEqual(upgraded.reapplied, []);
       assert.include(upgraded.tables, "bot_folders");
       for (const column of ["folder_id", "position", "pinned"]) {

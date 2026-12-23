@@ -388,10 +388,10 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly executeLocalTurn?: (
     input: BotSwitchPeerExecuteLocalTurnInput,
   ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
-  /** Accepts mirrored chat history (and optional Home files) from the machine that ran the turn. */
-  readonly ingestMirrorEvents?: (
-    input: BotSwitchPeerMirrorEventsInput,
-  ) => Effect.Effect<BotSwitchPeerMirrorEventsResult, BotSwitchPeerError>;
+  /** Commits one structured Home write intent from the machine that executed the turn. */
+  readonly commitHomeWriteIntent?: (
+    input: BotSwitchPeerHomeWriteIntentInput,
+  ) => Effect.Effect<BotSwitchPeerHomeWriteIntentResult, BotSwitchPeerError>;
 }
 
 export interface BotSwitchPeerActivateLocalCoordinatorInput {
@@ -419,13 +419,29 @@ export interface BotSwitchPeerActivateLocalCoordinatorResult {
   readonly activeSessionBindings?: number;
 }
 
+/**
+ * The logical chat a turn must answer in. H builds this from its own authoritative chat record and
+ * sends it with the turn, so the executing machine never has to guess a chat (and never falls back
+ * to Home). `generation` is H's binding generation for the chat when it had one.
+ */
+export interface BotSwitchExecuteTurnTarget {
+  readonly chatId: string;
+  readonly kind: "home" | "side" | "automation" | "external" | "group";
+  readonly title?: string | null;
+  readonly parentChatId?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly createdEpoch?: number;
+  readonly generation?: number;
+}
+
 export interface BotSwitchPeerExecuteLocalTurnInput {
   readonly targetMachineId: string;
   readonly botId: string;
   readonly expectedEpoch: number;
   readonly commandId: string;
   readonly text: string;
-  readonly chatId?: string;
+  /** Explicit target from H. Required: a turn with no target is refused, never guessed. */
+  readonly target?: BotSwitchExecuteTurnTarget;
   readonly timeoutMs?: number;
   /** The verified request's switch; checked against local coordinator state. */
   readonly switchId?: string;
@@ -440,11 +456,6 @@ export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
-  readonly memoryFiles?: ReadonlyArray<{
-    readonly path: string;
-    readonly content: string;
-    readonly revision: number;
-  }>;
 }
 
 export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLocalTurnOutput {
@@ -454,25 +465,32 @@ export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLoca
   readonly botEpoch: number;
 }
 
-export interface BotSwitchPeerMirrorHomeFile {
-  readonly path: string;
-  readonly content: string;
-}
-
-export interface BotSwitchPeerMirrorEventsInput {
+/**
+ * One proposed Home write. `baseVersion` is required: it is the revision the executor actually
+ * read, so H can refuse a write whose basis is stale instead of overwriting content nobody saw.
+ */
+export interface BotSwitchPeerHomeWriteIntentInput {
   readonly botId: string;
-  readonly chatId: string;
   readonly sourceMachineId: string;
-  readonly epoch?: number;
-  readonly events: ReadonlyArray<Record<string, unknown>>;
-  readonly homeFiles?: ReadonlyArray<BotSwitchPeerMirrorHomeFile>;
+  readonly path: string;
+  readonly baseVersion: number;
+  readonly content: string;
+  readonly clientRequestId: string;
+  readonly executionEpoch: number;
+  /** The verified request's switch, when the route verified one. */
+  readonly switchId?: string;
+  readonly commandId?: string;
+  readonly chatId?: string;
 }
 
-export interface BotSwitchPeerMirrorEventsResult {
-  readonly accepted: number;
-  readonly deduplicated: number;
-  readonly cursor: number | null;
-}
+export type BotSwitchPeerHomeWriteIntentResult =
+  | { readonly committed: true; readonly revision: number; readonly replayed: boolean }
+  | {
+      readonly committed: false;
+      readonly reason: "version_conflict";
+      readonly currentVersion: number;
+    }
+  | { readonly committed: false; readonly reason: "authority_rejected"; readonly detail: string };
 
 /** The authenticated peer-link caller of a bot-switch route, as proved by EnvironmentAuth. */
 export interface BotSwitchAuthenticatedPeer {
@@ -492,7 +510,7 @@ export interface BotSwitchPeerHttpRequest {
   readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
   /** Present when the HTTP layer verified the mutating call's structured execution request. */
   readonly verifiedRequest?: {
-    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke";
+    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke" | "home-write";
     readonly switchId: string;
     readonly issuer: string;
     readonly expiresAt: number;
@@ -518,12 +536,11 @@ export const BOT_SWITCH_DEMOTE_SCHEDULES_PATH = "/bot-switch/demote-schedules";
 export const BOT_SWITCH_RESTORE_SCHEDULES_PATH = "/bot-switch/restore-schedules";
 export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
 export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
-export const BOT_SWITCH_MIRROR_EVENTS_PATH = "/bot-switch/mirror-events";
+export const BOT_SWITCH_HOME_WRITE_PATH = "/bot-switch/home-write";
 
 /** Bounds on the non-file state a transfer may carry, so a peer cannot flood a receiver. */
 export const BOT_SWITCH_MAX_TRANSFER_WAITS = 200;
-export const BOT_SWITCH_MAX_MIRROR_EVENTS = 500;
-export const BOT_SWITCH_MAX_MIRROR_HOME_FILES = 200;
+export const BOT_SWITCH_MAX_HOME_WRITE_CONTENT_CHARS = 2_000_000;
 export const BOT_SWITCH_MAX_EXECUTE_TURN_TEXT_CHARS = 200_000;
 export const BOT_SWITCH_MAX_COMMAND_ID_CHARS = 200;
 
@@ -1940,6 +1957,16 @@ const RevokeRequestPayloadSchema = Schema.Struct({
   grant: Schema.optionalKey(Schema.String),
 });
 
+const ExecuteTurnTargetPayloadSchema = Schema.Struct({
+  chatId: Schema.String,
+  kind: Schema.Literals(["home", "side", "automation", "external", "group"]),
+  title: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  parentChatId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  createdEpoch: Schema.optionalKey(Schema.Int),
+  generation: Schema.optionalKey(Schema.Int),
+});
+
 const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   targetMachineId: Schema.String,
   botId: Schema.String,
@@ -1947,22 +1974,22 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   commandId: Schema.String,
   text: Schema.String,
   chatId: Schema.optionalKey(Schema.String),
+  target: Schema.optionalKey(Schema.NullOr(ExecuteTurnTargetPayloadSchema)),
   timeoutMs: Schema.optionalKey(Schema.Number),
   grant: Schema.optionalKey(Schema.String),
 });
 
-const MirrorHomeFilePayloadSchema = Schema.Struct({
-  path: Schema.String,
-  content: Schema.String,
-});
-
-const MirrorEventsRequestPayloadSchema = Schema.Struct({
+const HomeWriteIntentRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
   botId: Schema.String,
-  chatId: Schema.String,
-  sourceMachineId: Schema.String,
-  epoch: Schema.optionalKey(Schema.Int),
-  events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
-  homeFiles: Schema.optionalKey(Schema.Array(MirrorHomeFilePayloadSchema)),
+  path: Schema.String,
+  baseVersion: Schema.Int,
+  content: Schema.String,
+  clientRequestId: Schema.String,
+  executionEpoch: Schema.Int,
+  switchId: Schema.String,
+  commandId: Schema.optionalKey(Schema.String),
+  chatId: Schema.optionalKey(Schema.String),
 });
 
 const decodeProbeRequestPayload = Schema.decodeUnknownOption(
@@ -1992,8 +2019,8 @@ const decodeRevokeRequestPayload = Schema.decodeUnknownOption(
 const decodeExecuteTurnRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(ExecuteTurnRequestPayloadSchema),
 );
-const decodeMirrorEventsRequestPayload = Schema.decodeUnknownOption(
-  Schema.fromJsonString(MirrorEventsRequestPayloadSchema),
+const decodeHomeWriteIntentRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(HomeWriteIntentRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -2109,8 +2136,20 @@ const peerHttpFailure = (
       if (error.code === "execute_handler_not_configured") {
         return peerHttpResponse(501, { error: "execute_handler_not_configured" });
       }
-      if (error.code === "mirror_handler_not_configured") {
-        return peerHttpResponse(501, { error: "mirror_handler_not_configured" });
+      if (error.code === "home_write_handler_not_configured") {
+        return peerHttpResponse(501, { error: "home_write_handler_not_configured" });
+      }
+      if (error.code === "target_chat_missing") {
+        return peerHttpResponse(409, { error: "target_chat_missing", reason: error.reason });
+      }
+      if (error.code === "target_chat_closed") {
+        return peerHttpResponse(409, { error: "target_chat_closed", reason: error.reason });
+      }
+      if (error.code === "target_binding_stale") {
+        return peerHttpResponse(409, { error: "target_binding_stale", reason: error.reason });
+      }
+      if (error.code === "version_conflict") {
+        return peerHttpResponse(409, { error: "version_conflict", reason: error.reason });
       }
       return peerHttpResponse(400, {
         error: "peer_error",
@@ -2490,7 +2529,9 @@ export const createBotSwitchPeerHttpHandler = (
         expectedEpoch: payload.expectedEpoch,
         commandId: payload.commandId,
         text: payload.text,
-        ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
+        ...(payload.target === undefined || payload.target === null
+          ? {}
+          : { target: payload.target }),
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
         ...(request.verifiedRequest === undefined
           ? {}
@@ -2510,70 +2551,66 @@ export const createBotSwitchPeerHttpHandler = (
         generation: output.generation,
         replyText: output.replyText,
         events: output.events,
-        ...(output.memoryFiles === undefined ? {} : { memoryFiles: output.memoryFiles }),
       } satisfies BotSwitchPeerExecuteTurnResult);
     }
 
-    if (pathname === BOT_SWITCH_MIRROR_EVENTS_PATH) {
-      const input = decodeMirrorEventsRequestPayload(request.body);
+    if (pathname === BOT_SWITCH_HOME_WRITE_PATH) {
+      const input = decodeHomeWriteIntentRequestPayload(request.body);
       if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
       const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
       const unsafeBotId = rejectUnsafeBotId(payload.botId);
       if (unsafeBotId !== null) return unsafeBotId;
-      if (!isBotSwitchPeerIdSafe(payload.chatId)) {
-        return peerHttpResponse(400, { error: "invalid_chat_id" });
+      if (!isBotSwitchPeerIdSafe(payload.path) || !isBotSwitchPeerIdSafe(payload.clientRequestId)) {
+        return peerHttpResponse(400, { error: "invalid_request" });
       }
-      if (!isBotSwitchPeerIdSafe(payload.sourceMachineId)) {
-        return peerHttpResponse(400, { error: "invalid_source_machine_id" });
+      if (payload.baseVersion < 0 || payload.executionEpoch < 1) {
+        return peerHttpResponse(400, { error: "invalid_request" });
       }
-      if (payload.sourceMachineId === options.machineId) {
-        return peerHttpResponse(409, {
-          error: "coordinator_not_active",
-          reason: "a peer cannot mirror events as this machine",
-        });
-      }
-      if (payload.epoch !== undefined && payload.epoch < 1) {
-        return peerHttpResponse(400, { error: "invalid_epoch" });
+      if (payload.content.length > BOT_SWITCH_MAX_HOME_WRITE_CONTENT_CHARS) {
+        return peerHttpResponse(400, { error: "content_too_large" });
       }
       const authenticatedSource = request.authenticatedPeer?.peerEnvironmentId;
-      if (authenticatedSource === undefined || authenticatedSource !== payload.sourceMachineId) {
-        return peerHttpResponse(409, {
-          error: "coordinator_not_active",
-          reason: "mirror-events requires the authenticated peer identity to match sourceMachineId",
-        });
+      if (authenticatedSource === undefined) {
+        return peerHttpResponse(403, { error: "peer_identity_required" });
       }
-      if (payload.events.length > BOT_SWITCH_MAX_MIRROR_EVENTS) {
-        return peerHttpResponse(400, {
-          error: "too_many_events",
-          limit: BOT_SWITCH_MAX_MIRROR_EVENTS,
-        });
+      if (options.commitHomeWriteIntent === undefined) {
+        return peerHttpResponse(501, { error: "home_write_handler_not_configured" });
       }
-      const homeFiles = payload.homeFiles ?? [];
-      if (homeFiles.length > BOT_SWITCH_MAX_MIRROR_HOME_FILES) {
-        return peerHttpResponse(400, {
-          error: "too_many_home_files",
-          limit: BOT_SWITCH_MAX_MIRROR_HOME_FILES,
-        });
-      }
-      for (const file of homeFiles) {
-        yield* validateBotHomePath(file.path);
-      }
-      if (options.ingestMirrorEvents === undefined) {
-        return peerHttpResponse(501, { error: "mirror_handler_not_configured" });
-      }
-      const result = yield* options.ingestMirrorEvents({
+      const result = yield* options.commitHomeWriteIntent({
         botId: payload.botId,
-        chatId: payload.chatId,
-        sourceMachineId: payload.sourceMachineId,
-        ...(payload.epoch === undefined ? {} : { epoch: payload.epoch }),
-        events: payload.events,
-        ...(homeFiles.length === 0 ? {} : { homeFiles }),
+        sourceMachineId: authenticatedSource,
+        path: payload.path,
+        baseVersion: payload.baseVersion,
+        content: payload.content,
+        clientRequestId: payload.clientRequestId,
+        executionEpoch: payload.executionEpoch,
+        ...(request.verifiedRequest === undefined
+          ? {}
+          : { switchId: request.verifiedRequest.switchId }),
+        ...(payload.commandId === undefined ? {} : { commandId: payload.commandId }),
+        ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
       });
+      if (result.committed) {
+        return peerHttpResponse(200, {
+          committed: true,
+          revision: result.revision,
+          replayed: result.replayed,
+        });
+      }
+      if (result.reason === "version_conflict") {
+        return peerHttpResponse(200, {
+          committed: false,
+          reason: "version_conflict",
+          currentVersion: result.currentVersion,
+        });
+      }
       return peerHttpResponse(200, {
-        ok: true,
-        accepted: result.accepted,
-        deduplicated: result.deduplicated,
-        cursor: result.cursor,
+        committed: false,
+        reason: "authority_rejected",
+        detail: result.detail,
       });
     }
 

@@ -1526,6 +1526,93 @@ export const BOT_V7_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V7,
 ];
 
+/**
+ * 2C′ single-writer foundation: H's per-chat authoritative history order (`home_seq`) and the
+ * durable structured Home write intent, plus the persistent definition of business execution
+ * identity (U2) and execution provenance (U11) for 2D′ to resolve. Every addition is nullable and
+ * idempotent, so a V5-rerun or a fresh store converges to the same shape.
+ */
+export const BOT_SCHEMA_MIGRATIONS_V8: BotPersistence.BotMigration = {
+  version: 8,
+  name: "BotSingleWriterHistoryOrder",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_chat_history_migrations (
+        chat_id TEXT PRIMARY KEY,
+        segments INTEGER NOT NULL DEFAULT 0,
+        completed_at TEXT NOT NULL
+      )
+    `;
+
+    // BotChatHistoryMirror owns this table and creates it at layer build, which can happen after
+    // this migration on a fresh store. Both sides add the columns idempotently, so either order
+    // converges on the same shape.
+    if (yield* tableExists(sql, "bot_chat_history_segments")) {
+      yield* addColumnIfMissing(sql, "bot_chat_history_segments", "home_seq", "INTEGER");
+      yield* addColumnIfMissing(sql, "bot_chat_history_segments", "home_order_state", "TEXT");
+      yield* addColumnIfMissing(sql, "bot_chat_history_segments", "home_seq_origin", "TEXT");
+      yield* sql`
+        CREATE UNIQUE INDEX IF NOT EXISTS bot_chat_history_segments_home_seq_uidx
+        ON bot_chat_history_segments (chat_id, home_seq)
+        WHERE home_seq IS NOT NULL
+      `;
+    }
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_home_file_write_intents (
+        intent_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        base_version INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        client_request_id TEXT NOT NULL,
+        execution_environment_id TEXT NOT NULL,
+        execution_epoch INTEGER NOT NULL,
+        execution_generation INTEGER,
+        binding_version INTEGER,
+        binding_id TEXT,
+        command_id TEXT,
+        chat_id TEXT,
+        source TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'conflict', 'rejected')),
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        conflict_reason TEXT,
+        last_error TEXT,
+        committed_revision INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        committed_at TEXT,
+        UNIQUE (bot_id, client_request_id)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_home_file_write_intents_pending_idx
+      ON bot_home_file_write_intents (status, updated_at)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_home_file_write_intents_target_idx
+      ON bot_home_file_write_intents (bot_id, path, status)
+    `;
+
+    if (yield* tableExists(sql, "bot_run_outcomes")) {
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "execution_environment_id", "TEXT");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "execution_generation", "INTEGER");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "binding_version", "INTEGER");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "binding_id", "TEXT");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "root_run_id", "TEXT");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "answering_run_id", "TEXT");
+      yield* addColumnIfMissing(sql, "bot_run_outcomes", "continuations_json", "TEXT");
+    }
+  }),
+};
+
+export const BOT_V8_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V8,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1534,4 +1621,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V5_MIGRATIONS,
   ...BOT_V6_MIGRATIONS,
   ...BOT_V7_MIGRATIONS,
+  ...BOT_V8_MIGRATIONS,
 ];

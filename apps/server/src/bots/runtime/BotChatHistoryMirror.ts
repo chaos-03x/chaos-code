@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- attachment content addresses and atomic staging names need synchronous SHA-256.
 import * as NodeCrypto from "node:crypto";
 
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import {
+  assignHomeSeqForChat,
+  type BackfillHomeSeqResult,
+  backfillHomeSeq,
+  type HomeOrderState,
+  type HomeSeqOrigin,
+} from "../store/BotHomeHistoryOrder.ts";
 
 export const CHAT_ATTACHMENT_DIR_NAME = "chat-attachments";
 export const CHAT_ATTACHMENT_STAGING_DIR_NAME = "chat-attachments-staging";
@@ -104,6 +112,10 @@ export interface ChatHistorySegment extends ChatHistoryScope {
   readonly status: ChatHistoryStatus;
   readonly occurredAt: string;
   readonly syncedAt: string;
+  /** H's authoritative position in this chat, or `null` for a row the backfill has not placed. */
+  readonly homeSeq: number | null;
+  readonly homeOrderState: HomeOrderState | null;
+  readonly homeSeqOrigin: HomeSeqOrigin | null;
 }
 
 export interface ChatHistoryCursor extends ChatHistoryScope {
@@ -118,6 +130,8 @@ export interface IngestRemoteEventsResult extends ChatHistoryScope {
   readonly upgraded: number;
   readonly storedAttachments: number;
   readonly cursor: Options.Option<ChatHistoryCursor>;
+  /** Segments this ingest placed at the end of H's authoritative order for the chat. */
+  readonly placed: number;
 }
 
 export interface ReadChatHistoryInput {
@@ -159,6 +173,11 @@ export interface BotChatHistoryMirrorShape {
     Options.Option<ChatHistoryCursor>,
     BotChatHistoryInvalidInputError | MirrorStorageError
   >;
+  /**
+   * Places history mirrored before H owned the order. Each chat is marked once, so a second run
+   * skips it: no duplicate messages, no changed assigned sequence, no lost history.
+   */
+  readonly backfillHomeOrder: () => Effect.Effect<BackfillHomeSeqResult, MirrorStorageError>;
 }
 
 export class BotChatHistoryMirror extends Context.Service<
@@ -215,6 +234,32 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
       updated_at TEXT NOT NULL,
       PRIMARY KEY (chat_id, generation, environment_id, thread_id)
     )
+  `;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS bot_chat_history_migrations (
+      chat_id TEXT PRIMARY KEY,
+      segments INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT NOT NULL
+    )
+  `;
+  // The mirror owns this table but V8 owns these columns. Both add them idempotently so a fresh
+  // store and an upgraded one converge whichever runs first.
+  const columns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_chat_history_segments"})
+  `;
+  const existing = new Set(columns.map((row) => row.name));
+  for (const [column, definition] of [
+    ["home_seq", "INTEGER"],
+    ["home_order_state", "TEXT"],
+    ["home_seq_origin", "TEXT"],
+  ] as const) {
+    if (existing.has(column)) continue;
+    yield* sql.unsafe(`ALTER TABLE bot_chat_history_segments ADD COLUMN ${column} ${definition}`);
+  }
+  yield* sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS bot_chat_history_segments_home_seq_uidx
+    ON bot_chat_history_segments (chat_id, home_seq)
+    WHERE home_seq IS NOT NULL
   `;
 });
 
@@ -301,6 +346,9 @@ interface SegmentRow {
   readonly status: string;
   readonly occurred_at: string;
   readonly synced_at: string;
+  readonly home_seq: number | null;
+  readonly home_order_state: string | null;
+  readonly home_seq_origin: string | null;
 }
 
 interface CursorRow {
@@ -336,6 +384,19 @@ const rowToSegment = (row: SegmentRow): ChatHistorySegment => {
     status: row.status as ChatHistoryStatus,
     occurredAt: row.occurred_at,
     syncedAt: row.synced_at,
+    homeSeq: row.home_seq === null ? null : Number(row.home_seq),
+    homeOrderState:
+      row.home_order_state === null
+        ? null
+        : row.home_order_state === "recovered"
+          ? "recovered"
+          : "assigned",
+    homeSeqOrigin:
+      row.home_seq_origin === null
+        ? null
+        : row.home_seq_origin === "legacy_backfill"
+          ? "legacy_backfill"
+          : "arrival",
   };
 };
 
@@ -586,6 +647,15 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
         duplicates += 1;
       }
 
+      // H owns the order: every segment this batch recorded but did not place yet gets the next
+      // home_seq for the chat. A replay places nothing, and an assigned position never moves.
+      const order = yield* assignHomeSeqForChat(sql, {
+        chatId: input.chatId,
+        state: "assigned",
+        origin: "arrival",
+        ordering: "insertion",
+      });
+
       // Another thread's numbering leaves gaps here, so a gap is never a missing message. An
       // interrupted segment of this thread is: the watermark stops before the earliest one
       // instead of jumping past a message H cannot rebuild yet.
@@ -653,7 +723,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
         }
       }
 
-      return { inserted, duplicates, upgraded };
+      return { inserted, duplicates, upgraded, placed: order.placed };
     }),
   );
 });
@@ -677,6 +747,19 @@ export const layer = (
       yield* fs.makeDirectory(attachmentDir, { recursive: true, mode: 0o700 });
       yield* fs.makeDirectory(stagingDir, { recursive: true, mode: 0o700 });
       yield* db.transaction(initBotChatHistoryMirrorSchema);
+      // Places history mirrored before H owned the order. The per-chat marker makes every later
+      // boot a no-op, so this is both the one-time backfill and its own resume point.
+      yield* db
+        .transaction(Effect.flatMap(SqlClient.SqlClient, (sql) => backfillHomeSeq(sql)))
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Could not backfill mirrored chat history order", { cause }).pipe(
+                  Effect.asVoid,
+                ),
+          ),
+        );
       const deps: MirrorDeps = { db, fs, path, attachmentDir, stagingDir };
 
       const getCursor = Effect.fn("BotChatHistoryMirror.getCursor")(function* (
@@ -728,6 +811,7 @@ export const layer = (
                   upgraded: counts.upgraded,
                   storedAttachments: input.attachments?.length ?? 0,
                   cursor,
+                  placed: counts.placed,
                 }) satisfies IngestRemoteEventsResult,
             ),
         ),
@@ -755,10 +839,14 @@ export const layer = (
                           attachments_json,
                           status,
                           occurred_at,
-                          synced_at
+                          synced_at,
+                          home_seq,
+                          home_order_state,
+                          home_seq_origin
                         FROM bot_chat_history_segments
                         WHERE chat_id = ${input.chatId}
-                        ORDER BY generation ASC, origin_seq ASC, origin_event_id ASC
+                        ORDER BY home_seq IS NULL, home_seq ASC, generation ASC, origin_seq ASC,
+                          origin_event_id ASC
                       `
                     : yield* sql<SegmentRow>`
                         SELECT
@@ -775,10 +863,13 @@ export const layer = (
                           attachments_json,
                           status,
                           occurred_at,
-                          synced_at
+                          synced_at,
+                          home_seq,
+                          home_order_state,
+                          home_seq_origin
                         FROM bot_chat_history_segments
                         WHERE chat_id = ${input.chatId} AND generation = ${input.generation}
-                        ORDER BY origin_seq ASC, origin_event_id ASC
+                        ORDER BY home_seq IS NULL, home_seq ASC, origin_seq ASC, origin_event_id ASC
                       `;
                 }),
               );
@@ -803,6 +894,9 @@ export const layer = (
         ),
         getCursor: Effect.fn("BotChatHistoryMirror.getCursor")((scope: ChatHistoryScope) =>
           getCursor(scope),
+        ),
+        backfillHomeOrder: Effect.fn("BotChatHistoryMirror.backfillHomeOrder")(() =>
+          db.transaction(Effect.flatMap(SqlClient.SqlClient, (sql) => backfillHomeSeq(sql))),
         ),
       });
     }),
