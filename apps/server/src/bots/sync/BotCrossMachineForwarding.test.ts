@@ -5,7 +5,7 @@ import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -20,7 +20,9 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as Mirror from "../runtime/BotChatHistoryMirror.ts";
+import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 
@@ -261,6 +263,65 @@ it.effect("forwards a turn to a remote active coordinator and mirrors its reply 
   }),
 );
 
+it.effect("executes locally when this machine is the active coordinator", () =>
+  withForwardingEnv("http://127.0.0.1:9", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const repository = yield* BotRepository.BotRepository;
+      yield* repository.createBot({ botId: BOT_ID, name: "Local" });
+      const home = yield* repository.getHomeChat(BOT_ID);
+      yield* sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+        ) VALUES (${BOT_ID}, ${LOCAL_MACHINE}, 1, 'active', NULL, '2026-12-23T00:00:00.000Z')
+      `;
+      const conversation = {
+        ensureChatReady: (_botId: string, chatId: string) =>
+          Effect.succeed({
+            chat: { chatId },
+            threadId: ThreadId.make("thread-local"),
+            environmentId: EnvironmentId.make(LOCAL_MACHINE),
+            location: null,
+            generation: 1,
+            locationState: "ready",
+          }),
+      } as unknown as BotConversationService.BotConversationService["Service"];
+      const threadManagement = {
+        getThreadShell: () => Effect.succeed({ projectId: ProjectId.make("project-1") }),
+        sendToThread: () => Effect.succeed({ run: { id: RunId.make("run-local") } }),
+        waitForThread: () =>
+          Effect.succeed({
+            threadId: ThreadId.make("thread-local"),
+            run: null,
+            timedOut: false,
+          }),
+        getThreadProjection: () =>
+          Effect.succeed({
+            messages: [
+              {
+                id: MessageId.make("assistant-local"),
+                role: "assistant",
+                runId: RunId.make("run-local"),
+                text: "Local reply",
+              },
+            ],
+          }),
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+      const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+        botId: BOT_ID,
+        text: "Hello locally",
+        commandId: "cmd-local-1",
+      }).pipe(
+        Effect.provideService(BotConversationService.BotConversationService, conversation),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
+      );
+      assert.equal(result.executedOnMachineId, LOCAL_MACHINE);
+      assert.equal(result.chatId, home.chatId);
+      assert.equal(result.replyText, "Local reply");
+    }),
+  ),
+);
+
 it.effect("fails closed on a paused or revoked coordinator instead of executing on H", () =>
   Effect.gen(function* () {
     const peer = yield* startPeerServer(() => {
@@ -274,7 +335,7 @@ it.effect("fails closed on a paused or revoked coordinator instead of executing 
         yield* sql`
           INSERT INTO bot_coordinator_state (
             bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-          ) VALUES (${BOT_ID}, 'restore-pending', 2, 'recovering', NULL, '2026-12-23T00:00:00.000Z')
+          ) VALUES (${BOT_ID}, ${LOCAL_MACHINE}, 2, 'paused_switching', NULL, '2026-12-23T00:00:00.000Z')
         `;
         const refused = yield* Effect.flip(
           BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
@@ -285,6 +346,21 @@ it.effect("fails closed on a paused or revoked coordinator instead of executing 
         );
         assert.equal(refused._tag, "BotSwitchPeerError");
         assert.equal(refused.code, "coordinator_not_active");
+        assert.lengthOf(peer.requests, 0);
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET active_machine_id = 'revoked-superseded', status = 'recovering'
+          WHERE bot_id = ${BOT_ID}
+        `;
+        const revoked = yield* Effect.flip(
+          BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+            botId: BOT_ID,
+            text: "Do not run this either",
+            commandId: "cmd-revoked-1",
+          }),
+        );
+        assert.equal(revoked._tag, "BotSwitchPeerError");
+        assert.equal(revoked.code, "coordinator_not_active");
         assert.lengthOf(peer.requests, 0);
       }),
     );

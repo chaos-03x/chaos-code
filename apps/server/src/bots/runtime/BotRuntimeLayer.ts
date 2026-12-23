@@ -2758,7 +2758,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
     }
     const coordinator = yield* readBotCoordinatorTurnState(services.database, input.botId);
     // A bot without a coordinator row predates cross-machine coordination: it still runs here.
-    if (coordinator === null || coordinator.active_machine_id === machineId) {
+    if (coordinator === null) {
       return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
     }
     if (
@@ -2770,6 +2770,9 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         `bot ${input.botId} coordinator is ${coordinator.status} on ${coordinator.active_machine_id}`,
         "coordinator_not_active",
       );
+    }
+    if (coordinator.active_machine_id === machineId) {
+      return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
     }
     const activeMachineId = coordinator.active_machine_id;
     if (services.peerLinks === undefined) {
