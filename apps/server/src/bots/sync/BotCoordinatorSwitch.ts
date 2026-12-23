@@ -919,7 +919,8 @@ export const readRemoteRunStatus = (
     readonly url: string;
     readonly token?: string;
     readonly fetchImpl?: typeof fetch;
-    readonly request?: BotSwitchRequest.BotSwitchRequest;
+    /** Required: the receiver only answers a run-scoped request it can verify. */
+    readonly request: BotSwitchRequest.BotSwitchRequest;
   },
   input: BotSwitchPeerRunStatusInput,
 ): Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError> =>
@@ -933,9 +934,11 @@ export const readRemoteRunStatus = (
       botId: input.botId,
       commandId: input.commandId,
       threadId: input.threadId,
+      expectedEpoch: input.expectedEpoch ?? 0,
+      switchId: target.request.switchId,
       runId: input.runId ?? null,
       userMessageId: input.userMessageId ?? null,
-      ...(target.request === undefined ? {} : { request: target.request }),
+      request: target.request,
     },
     decode: (text) => {
       const decoded = decodeRunStatus(text);
@@ -989,7 +992,8 @@ export const interruptRemoteRun = (
     readonly url: string;
     readonly token?: string;
     readonly fetchImpl?: typeof fetch;
-    readonly request?: BotSwitchRequest.BotSwitchRequest;
+    /** Required: the receiver only acts on a run-scoped request it can verify. */
+    readonly request: BotSwitchRequest.BotSwitchRequest;
   },
   input: BotSwitchPeerInterruptRunInput,
 ): Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError> =>
@@ -1004,8 +1008,10 @@ export const interruptRemoteRun = (
       commandId: input.commandId,
       runId: input.runId,
       threadId: input.threadId,
+      expectedEpoch: input.expectedEpoch ?? 0,
+      switchId: target.request.switchId,
       reason: input.reason,
-      ...(target.request === undefined ? {} : { request: target.request }),
+      request: target.request,
     },
     decode: (text) => {
       const decoded = decodeInterruptRun(text);

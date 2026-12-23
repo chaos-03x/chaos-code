@@ -244,6 +244,8 @@ type BotSwitchPeerHttpRequestVerification = {
   readonly switchId: string;
   readonly issuer: string;
   readonly expiresAt: number;
+  /** The verified request's epoch, carried so a run-scoped route is bound to one generation. */
+  readonly epoch: number;
 };
 
 const parseBodyRecord = (body: string): Readonly<Record<string, unknown>> | null => {
@@ -337,6 +339,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -374,6 +377,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -414,6 +418,53 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
+          }
+        : reject(verified);
+    }
+    if (input.purpose === "run-status" || input.purpose === "interrupt-run") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const commandId = bodyString(record, "commandId");
+      const threadId = bodyString(record, "threadId");
+      const expectedEpoch = bodyInteger(record, "expectedEpoch");
+      const switchId = bodyString(record, "switchId");
+      const runId = bodyString(record, "runId");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        commandId === null ||
+        threadId === null ||
+        expectedEpoch === null ||
+        switchId === null ||
+        (input.purpose === "interrupt-run" && runId === null)
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      // The request must name this bot's execution on this exact thread (and, for an interrupt,
+      // this run), so a routed request can never reach an unrelated thread or run.
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: expectedEpoch,
+          switchId,
+          commandId,
+          threadId,
+          ...(runId === null ? {} : { runId }),
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -442,6 +493,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
           switchId: verified.request.switchId,
           issuer: verified.request.issuer,
           expiresAt: verified.request.expiresAt,
+          epoch: verified.request.epoch,
         }
       : reject(verified);
   },
@@ -3160,6 +3212,43 @@ export const makeExecuteLocalTurnGate =
  * own orchestrator sees: a projection it cannot read is `unreadable`, never a failed run, and a
  * thread it does not host is `not_here`.
  */
+/**
+ * Whether a thread is one this bot's own execution is bound to. A bound conversation thread or a
+ * bot-managed work thread counts; anything else — another bot's chat, an ordinary thread — does not.
+ */
+const makeThreadBelongsToBot =
+  (database: BotSwitchDatabase, localMachineId: string) =>
+  (input: { readonly botId: string; readonly threadId: string }): Effect.Effect<boolean> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          // Only a binding on this machine counts: the same thread id elsewhere is another copy.
+          const boundConversation = yield* sql<{ readonly one: number }>`
+            SELECT 1 AS one
+            FROM chat_bindings
+            WHERE bot_id = ${input.botId}
+              AND thread_id = ${input.threadId}
+              AND environment_id = ${localMachineId}
+              AND is_current = 1
+              AND status = 'ready'
+            LIMIT 1
+          `;
+          if (boundConversation.length > 0) return true;
+          const managedThread = yield* sql<{ readonly one: number }>`
+            SELECT 1 AS one
+            FROM bot_thread_control
+            WHERE bot_id = ${input.botId}
+              AND thread_id = ${input.threadId}
+              AND environment_id = ${localMachineId}
+              AND state IN ('bot_managed', 'user_taken_over')
+            LIMIT 1
+          `;
+          return managedThread.length > 0;
+        }),
+      )
+      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+
 export const makeReadRunStatus =
   (options: {
     readonly localMachineId: string;
@@ -3468,6 +3557,9 @@ export const layer = Layer.unwrap(
       ...(readRunStatus === undefined ? {} : { readRunStatus }),
       ...(interruptRun === undefined ? {} : { interruptRun }),
       ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
+      ...(usableDatabase === undefined
+        ? {}
+        : { threadBelongsToBot: makeThreadBelongsToBot(usableDatabase, localMachineId) }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
@@ -3481,8 +3573,8 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
-      route(BOT_SWITCH_RUN_STATUS_PATH, handler, {}),
-      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, {}),
+      route(BOT_SWITCH_RUN_STATUS_PATH, handler, { requestPurpose: "run-status" }),
+      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, { requestPurpose: "interrupt-run" }),
     );
   }),
 );

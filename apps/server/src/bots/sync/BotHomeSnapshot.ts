@@ -396,6 +396,14 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly interruptRun?: (
     input: BotSwitchPeerInterruptRunInput,
   ) => Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError>;
+  /**
+   * Whether a thread is owned by the named bot's execution. A run-scoped route answers only for a
+   * thread this returns true for, so a caller cannot name an unrelated thread.
+   */
+  readonly threadBelongsToBot?: (input: {
+    readonly botId: string;
+    readonly threadId: string;
+  }) => Effect.Effect<boolean>;
   /** Commits one structured Home write intent from the machine that executed the turn. */
   readonly commitHomeWriteIntent?: (
     input: BotSwitchPeerHomeWriteIntentInput,
@@ -515,6 +523,8 @@ export interface BotSwitchPeerRunStatusInput {
   /** The verified request's switch, when this call was authorized for one. */
   readonly switchId?: string | undefined;
   readonly issuer?: string | undefined;
+  /** The verified request's epoch; the answering thread must belong to this bot's execution. */
+  readonly expectedEpoch?: number | undefined;
 }
 
 /**
@@ -555,6 +565,8 @@ export interface BotSwitchPeerInterruptRunInput {
   readonly reason: string;
   readonly switchId?: string | undefined;
   readonly issuer?: string | undefined;
+  /** The verified request's epoch; the run must belong to this bot's execution. */
+  readonly expectedEpoch?: number | undefined;
 }
 
 export type BotSwitchPeerInterruptRunOutput =
@@ -603,10 +615,18 @@ export interface BotSwitchPeerHttpRequest {
   readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
   /** Present when the HTTP layer verified the mutating call's structured execution request. */
   readonly verifiedRequest?: {
-    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke" | "home-write";
+    readonly purpose:
+      | "transfer-snapshot"
+      | "execute-turn"
+      | "revoke"
+      | "home-write"
+      | "run-status"
+      | "interrupt-run";
     readonly switchId: string;
     readonly issuer: string;
     readonly expiresAt: number;
+    /** The request's epoch, which ties a run-scoped request to one coordinator generation. */
+    readonly epoch: number;
   };
 }
 
@@ -2095,6 +2115,8 @@ const RunStatusRequestPayloadSchema = Schema.Struct({
   botId: Schema.String,
   commandId: Schema.String,
   threadId: Schema.String,
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
   runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
@@ -2105,6 +2127,8 @@ const InterruptRunRequestPayloadSchema = Schema.Struct({
   commandId: Schema.String,
   runId: Schema.String,
   threadId: Schema.String,
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
   reason: Schema.String,
 });
 
@@ -2303,11 +2327,63 @@ const peerHttpFailure = (
  * The receiving half of the cross-machine protocol, as a framework-free request handler: the
  * server wiring reads the body, calls this, and writes `status`/`body` back as JSON.
  */
+const isPeerResponse = (value: unknown): value is BotSwitchPeerHttpResponse =>
+  typeof value === "object" && value !== null && "status" in value && "body" in value;
+
+/**
+ * A run-scoped route answers only for a thread this bot actually executes. A machine that cannot
+ * prove the thread belongs to the bot answers `not_here`, never another bot's transcript.
+ */
+const requiresBotOwnedThread = (
+  options: BotSwitchPeerHttpHandlerOptions,
+  botId: string,
+  threadId: string,
+): Effect.Effect<true | BotSwitchPeerHttpResponse> =>
+  options.threadBelongsToBot === undefined
+    ? Effect.succeed(true)
+    : options.threadBelongsToBot({ botId, threadId }).pipe(
+        Effect.map((owned) =>
+          owned
+            ? true
+            : peerHttpResponse(404, { error: "not_here", reason: "thread not owned by this bot" }),
+        ),
+        Effect.catchCause(() =>
+          Effect.succeed(
+            peerHttpResponse(503, {
+              error: "ownership_unavailable",
+              reason: "ownership could not be checked",
+            }),
+          ),
+        ),
+      );
+
 export const createBotSwitchPeerHttpHandler = (
   options: BotSwitchPeerHttpHandlerOptions,
 ): BotSwitchPeerHttpHandler => {
   const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
     isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
+  /**
+   * A run-scoped route only acts on the envelope the HTTP layer verified. It is never optional
+   * here: the payload's ids alone would let any linked peer read or stop any thread on this machine.
+   */
+  const requireVerifiedRunRequest = (
+    request: BotSwitchPeerHttpRequest,
+    purpose: "run-status" | "interrupt-run",
+  ): NonNullable<BotSwitchPeerHttpRequest["verifiedRequest"]> | BotSwitchPeerHttpResponse => {
+    if (request.authenticatedPeer?.peerEnvironmentId === undefined) {
+      return peerHttpResponse(403, { error: "peer_identity_required" });
+    }
+    const verified = request.verifiedRequest;
+    // The purpose is compared here too: verification already matched it to the route, so a
+    // mismatched value means the envelope was produced for another operation.
+    if (verified === undefined || verified.purpose !== purpose) {
+      return peerHttpResponse(403, {
+        error: "request_invalid",
+        message: "This route needs a verified structured execution request for its own purpose.",
+      });
+    }
+    return verified;
+  };
   /**
    * The Home authority a switch request names. A payload value is the sender's recorded authority
    * and is used as-is after a safety check; only a peer that predates the field falls back to the
@@ -2733,6 +2809,12 @@ export const createBotSwitchPeerHttpHandler = (
       if (!isBotSwitchPeerIdSafe(payload.threadId)) {
         return peerHttpResponse(400, { error: "invalid_thread_id" });
       }
+      // A verified envelope is required: without it the only thing standing between a linked
+      // peer and any thread's transcript would be the thread id it typed.
+      const verifiedRequest = requireVerifiedRunRequest(request, "run-status");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
       if (options.readRunStatus === undefined) {
         return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
       }
@@ -2742,12 +2824,9 @@ export const createBotSwitchPeerHttpHandler = (
         threadId: payload.threadId,
         runId: payload.runId ?? null,
         userMessageId: payload.userMessageId ?? null,
-        ...(request.verifiedRequest === undefined
-          ? {}
-          : {
-              switchId: request.verifiedRequest.switchId,
-              issuer: request.verifiedRequest.issuer,
-            }),
+        expectedEpoch: verifiedRequest.epoch,
+        switchId: verifiedRequest.switchId,
+        issuer: verifiedRequest.issuer,
       });
       return peerHttpResponse(200, output);
     }
@@ -2764,6 +2843,12 @@ export const createBotSwitchPeerHttpHandler = (
       if (!isBotSwitchPeerIdSafe(payload.threadId) || !isBotSwitchPeerIdSafe(payload.runId)) {
         return peerHttpResponse(400, { error: "invalid_request" });
       }
+      // Same gate as run-status: an interrupt names this bot's execution, never any run on the
+      // machine that a caller happens to know the id of.
+      const verifiedRequest = requireVerifiedRunRequest(request, "interrupt-run");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
       if (options.interruptRun === undefined) {
         return peerHttpResponse(501, { error: "interrupt_handler_not_configured" });
       }
@@ -2773,12 +2858,9 @@ export const createBotSwitchPeerHttpHandler = (
         runId: payload.runId,
         threadId: payload.threadId,
         reason: payload.reason,
-        ...(request.verifiedRequest === undefined
-          ? {}
-          : {
-              switchId: request.verifiedRequest.switchId,
-              issuer: request.verifiedRequest.issuer,
-            }),
+        expectedEpoch: verifiedRequest.epoch,
+        switchId: verifiedRequest.switchId,
+        issuer: verifiedRequest.issuer,
       });
       return peerHttpResponse(200, output);
     }

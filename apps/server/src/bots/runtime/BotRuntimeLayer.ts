@@ -1665,7 +1665,11 @@ const readBotThreadProjection = (
  * reads as "keep pending", never as a failure.
  */
 const makeRemoteProjectionReader =
-  (peerLinks: PeerLinks.PeerLinks["Service"] | undefined) =>
+  (options: {
+    readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
+    readonly database: BotPersistence.BotDatabase["Service"];
+    readonly localMachineId: string;
+  }) =>
   (
     botId: string,
     commandId: string,
@@ -1676,24 +1680,54 @@ const makeRemoteProjectionReader =
     threadId: string,
   ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>) =>
   (environmentId, threadId) => {
+    const peerLinks = options.peerLinks;
     if (peerLinks === undefined) return Effect.succeed(null);
-    return peerLinks.resolve(EnvironmentId.make(environmentId)).pipe(
-      Effect.flatMap((peer) =>
-        BotCoordinatorSwitch.readRemoteRunStatus(
-          { url: peer.url, token: peer.token, fetchImpl: peer.fetchImpl },
-          {
-            botId,
-            commandId,
-            threadId,
-            runId,
-            userMessageId,
-            issuer: environmentId,
-          },
-        ),
-      ),
-      Effect.map((status) =>
-        status.state === "readable" ? { runs: status.runs, messages: status.messages } : null,
-      ),
+    return Effect.gen(function* () {
+      // The execution request is signed by this machine against the coordinator generation the
+      // executor is currently serving; without one there is nothing to verify, so ask nothing.
+      const coordinator = yield* readBotCoordinatorTurnState(options.database, botId).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (
+        coordinator === null ||
+        coordinator.active_machine_id !== environmentId ||
+        coordinator.active_switch_id === null ||
+        coordinator.active_switch_id.trim().length === 0
+      ) {
+        return null;
+      }
+      const request = BotSwitchRequest.makeBotSwitchRequest({
+        purpose: "run-status",
+        issuer: options.localMachineId,
+        targetMachineId: environmentId,
+        botId,
+        epoch: Number(coordinator.active_epoch),
+        switchId: coordinator.active_switch_id,
+        expiresAt: DateTime.toEpochMillis(yield* DateTime.now) + 60_000,
+        commandId,
+        threadId,
+        ...(runId === null ? {} : { runId }),
+      });
+      const peer = yield* peerLinks.resolve(EnvironmentId.make(environmentId));
+      const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+        {
+          url: peer.url,
+          token: peer.token,
+          fetchImpl: peer.fetchImpl,
+          request,
+        },
+        {
+          botId,
+          commandId,
+          threadId,
+          runId,
+          userMessageId,
+          issuer: options.localMachineId,
+          expectedEpoch: Number(coordinator.active_epoch),
+        },
+      );
+      return status.state === "readable" ? { runs: status.runs, messages: status.messages } : null;
+    }).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
       ),
@@ -1910,7 +1944,11 @@ export const layerBotTurnContextHook: Layer.Layer<
               outcome.environmentId,
               outcome.threadId,
               {
-                read: makeRemoteProjectionReader(peerLinks)(
+                read: makeRemoteProjectionReader({
+                  peerLinks,
+                  database,
+                  localMachineId: environmentId,
+                })(
                   outcome.botId,
                   outcome.commandId,
                   outcome.userMessageId,
@@ -4713,7 +4751,11 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               outcome.environmentId,
               outcome.threadId,
               {
-                read: makeRemoteProjectionReader(peerLinks)(
+                read: makeRemoteProjectionReader({
+                  peerLinks,
+                  database,
+                  localMachineId: String(currentEnvironmentId),
+                })(
                   outcome.botId,
                   outcome.commandId,
                   outcome.userMessageId,
