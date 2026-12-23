@@ -1069,6 +1069,101 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect("a repeated scan keeps timer B's anchor instead of restarting the reply wait", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const row = yield* registerOutcome(service, {
+          commandId: "cmd-timer-anchor",
+          runId: "run-no-reply",
+        });
+        const createdMs = Date.parse(row.createdAt);
+        const readProjection = () =>
+          Effect.succeed(
+            projection({
+              runs: [{ id: "run-no-reply", status: "completed" }],
+              messages: [],
+            }),
+          );
+        // Each scan samples the same terminal-but-silent run. The first observation is the anchor;
+        // later scans must not push it forward, or a slow reply could never time out.
+        yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          nowMillis: createdMs + 1_000,
+          missingGraceMs: 15_000,
+          readProjection,
+        });
+        const first = yield* service.getOutcome(row.outcomeId);
+        const anchor = first?.terminalObservedAt;
+        assert.isNotNull(anchor);
+        yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          nowMillis: createdMs + 10_000,
+          missingGraceMs: 15_000,
+          readProjection,
+        });
+        const second = yield* service.getOutcome(row.outcomeId);
+        assert.equal(second?.terminalObservedAt, anchor);
+
+        // A fresh service instance (the restart case) reads the stored anchor, never "now".
+        const scanned = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          nowMillis: createdMs + 16_000,
+          missingGraceMs: 15_000,
+          readProjection,
+        });
+        assert.equal(scanned.failed, 1);
+        assert.equal(
+          (yield* service.getOutcome(row.outcomeId))?.errorCode,
+          "missing_run_assistant_reply",
+        );
+      }),
+    ),
+  );
+
+  it.effect("a backlog with an unreadable head still settles ready work behind it", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        // The stuck row comes first in the due queue, exactly as U3 describes.
+        const stuck = yield* registerOutcome(service, {
+          commandId: "cmd-stuck",
+          threadId: "thread-busy",
+          runId: "run-stuck",
+        });
+        const ready = yield* registerOutcome(service, {
+          commandId: "cmd-ready",
+          threadId: "thread-ready",
+          runId: "run-ready",
+        });
+        const readProjection = (environmentId: string, threadId: string) => {
+          if (threadId === "thread-busy") {
+            return Effect.fail(new TestOutcomeFailure({ detail: "projection unreachable" }));
+          }
+          assert.equal(environmentId, ENV);
+          return Effect.succeed(
+            projection({
+              runs: [{ id: "run-ready", status: "completed" }],
+              messages: [
+                { id: "a-ready", role: "assistant", runId: "run-ready", text: "Behind it" },
+              ],
+            }),
+          );
+        };
+        const first = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          missingGraceMs: 0,
+          limit: 10,
+          readProjection,
+        });
+        assert.equal(first.scanned, 2);
+        assert.equal((yield* service.getOutcome(ready.outcomeId))?.resultState, "success");
+        // The unreadable head is retried later, never dropped and never judged.
+        assert.equal((yield* service.getOutcome(stuck.outcomeId))?.resultState, "pending");
+      }),
+    ),
+  );
+
   it.effect(
     "V5 schema adds the outcome tables and native automation columns and repairs a v5 rerun",
     () =>
