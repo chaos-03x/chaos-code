@@ -951,15 +951,26 @@ describe("BotRunOutcomeService", () => {
           for (const column of automationColumns.slice(0, 5)) {
             yield* sql.unsafe(`ALTER TABLE bot_automation_runs DROP COLUMN ${column}`);
           }
-          yield* sql`DELETE FROM bot_schema_migrations WHERE version IN (5, 6)`;
+          // Rewind the recorded history to V4 as a whole: the migrator rejects a pending
+          // migration older than the highest recorded version, so the V5 rerun fixture cannot
+          // leave V6/V7 (or any later version) recorded above a hole at V5.
+          const v5Version = BotSchema.BOT_SCHEMA_MIGRATIONS_V5.version;
+          const rewoundVersions = BotSchema.BOT_FULL_MIGRATIONS.map(
+            (migration) => migration.version,
+          ).filter((version) => version >= v5Version);
+          yield* sql`DELETE FROM bot_schema_migrations WHERE version >= ${v5Version}`;
           yield* sql`DROP TABLE bot_run_outcomes`;
           const reapplied = yield* database.migrate;
-          assert.deepStrictEqual([...reapplied], [5, 6]);
+          assert.deepStrictEqual([...reapplied], rewoundVersions);
           const repairedColumns = yield* columnsOf("bot_automation_runs");
           for (const column of automationColumns) {
             assert.include(repairedColumns, column);
           }
           assert.include(yield* columnsOf("bot_run_outcomes"), "outcome_id");
+          const coordinatorColumns = yield* columnsOf("bot_coordinator_state");
+          for (const column of ["active_switch_id", "home_machine_id", "home_grant_public_key"]) {
+            assert.include(coordinatorColumns, column);
+          }
         }),
       ),
   );
