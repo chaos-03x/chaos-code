@@ -113,6 +113,71 @@ it.effect("initializes bots.sqlite in an isolated temp directory", () =>
   ),
 );
 
+// §20.3: a read-then-write transaction must not interleave, or `assignHomeSeqForChat` could read
+// the same maximum twice. A real conflict must surface as an error, never a silent overwrite.
+
+it.effect("serializes concurrent transactions on its one connection", () =>
+  withTempDir((stateDir) =>
+    openBotDatabase(
+      stateDir,
+      Effect.gen(function* () {
+        const database = yield* BotPersistence.BotDatabase;
+        // The database's private connection is handed back by an empty transaction, exactly as
+        // the backup restore does; the test holds no ambient SqlClient of its own.
+        const sql = yield* database.transaction(SqlClient.SqlClient);
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS serial_probe (
+            probe_id TEXT PRIMARY KEY,
+            sequence INTEGER NOT NULL
+          )
+        `;
+        const append = (probeId: string) =>
+          database.transaction(
+            Effect.gen(function* () {
+              const rows = yield* sql<{ readonly max: number | null }>`
+                SELECT MAX(sequence) AS max FROM serial_probe
+              `;
+              const next = Number(rows[0]?.max ?? 0) + 1;
+              // A yield between the read and the write is what would expose a missing lock.
+              yield* Effect.yieldNow;
+              yield* sql`
+                INSERT INTO serial_probe (probe_id, sequence) VALUES (${probeId}, ${next})
+              `;
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          );
+        yield* Effect.all(
+          Array.from({ length: 8 }, (_, index) => append(`probe-${index}`)),
+          { concurrency: "unbounded" },
+        );
+        const rows = yield* sql<{ readonly sequence: number }>`
+          SELECT sequence FROM serial_probe ORDER BY sequence
+        `;
+        // Serialized read-then-write gives every caller its own sequence, exactly once.
+        assert.deepStrictEqual(
+          rows.map((row) => Number(row.sequence)),
+          [1, 2, 3, 4, 5, 6, 7, 8],
+        );
+
+        // A real constraint conflict is a visible error, never a silent drop.
+        const conflict = yield* Effect.exit(
+          database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (inner) =>
+                inner`INSERT INTO serial_probe (probe_id, sequence) VALUES ('probe-0', 99)`,
+            ),
+          ),
+        );
+        assert.equal(conflict._tag, "Failure");
+        const after = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM serial_probe
+        `;
+        assert.equal(Number(after[0]?.count ?? 0), 8);
+      }),
+    ),
+  ),
+);
+
 it.effect("re-running migrations is idempotent and preserves rows across reopen", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
