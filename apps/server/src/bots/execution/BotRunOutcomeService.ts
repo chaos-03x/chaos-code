@@ -53,6 +53,12 @@ export const BOT_OUTCOME_FINAL_REPLY_GRACE_MS = 120_000;
 export const BOT_OUTCOME_RECHECK_BASE_MS = 5_000;
 export const BOT_OUTCOME_RECHECK_MAX_MS = 300_000;
 export const BOT_OUTCOME_RECHECK_SHORT_MS = 1_000;
+/**
+ * Delivery retries stop here and the row waits for a human. Automatic re-sending only repeats a
+ * transport that already failed to confirm its send; after a few honest attempts the delivery is
+ * a fact to review, never something to replay forever (spec §18.4).
+ */
+export const BOT_OUTCOME_DELIVERY_MAX_ATTEMPTS = 5;
 
 /**
  * A native instant as the orchestrator projects it (`DateTime.Utc`), an ISO string, or epoch millis.
@@ -618,14 +624,6 @@ export interface RegisterBotRunOutcomeInput {
   readonly originActionId?: string | null | undefined;
 }
 
-export interface ListOpenBotRunOutcomesFilter {
-  readonly environmentId?: string | undefined;
-  readonly threadId?: string | undefined;
-  readonly consumerKind?: BotRunOutcomeConsumerKind | undefined;
-  readonly includeArchived?: boolean | undefined;
-  readonly limit?: number | undefined;
-}
-
 export interface SettleBotRunOutcomeInput {
   readonly outcomeId: string;
   readonly resultState: Exclude<BotRunOutcomeResultState, "pending">;
@@ -711,19 +709,6 @@ export interface BotRunOutcomeServiceShape {
     commandId: string,
     consumerKind: BotRunOutcomeConsumerKind,
   ) => Effect.Effect<BotRunOutcomeRecord | null, BotRunOutcomeServiceError>;
-  readonly listOpenOutcomes: (
-    filter?: ListOpenBotRunOutcomesFilter | undefined,
-  ) => Effect.Effect<ReadonlyArray<BotRunOutcomeRecord>, BotRunOutcomeServiceError>;
-  /** Legacy name for `listOpenOutcomes`: the open results a client may still see settle. */
-  readonly listPendingOrSettled: (
-    filter?: ListOpenBotRunOutcomesFilter | undefined,
-  ) => Effect.Effect<ReadonlyArray<BotRunOutcomeRecord>, BotRunOutcomeServiceError>;
-  /** User stop / pause / group deletion / restore freeze. Never merges into a provider failure. */
-  readonly markInterruptedForBot: (
-    botId: string,
-    reason: string,
-    options?: { readonly errorCode?: string | undefined } | undefined,
-  ) => Effect.Effect<number, BotRunOutcomeServiceError>;
   /** A machine switch: the old environment's open results become explicitly unknown. */
   readonly markEnvironmentOutcomesUnknown: (input: {
     readonly botId: string;
@@ -931,6 +916,12 @@ const attemptCountOf = (outcome: BotRunOutcomeRecord): number => {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 };
 
+/** Delivery attempts, kept apart from the reconcile counter so a retry can back off on its own. */
+const deliveryAttemptsOf = (outcome: BotRunOutcomeRecord): number => {
+  const value = outcome.evidence.deliveryAttempts;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+};
+
 /**
  * Timer B's anchor (spec §18.2, ruled): the later of the executor's `completedAt` and H's first
  * observation. A missing or invalid timestamp falls back to H's observation, so a machine with a
@@ -946,6 +937,54 @@ export const finalReplyAnchorMs = (
   if (completed === null) return observed;
   return Math.max(observed, completed);
 };
+
+/**
+ * One definition of U11's move fact, shared by the outcome service and the switch commit: the old
+ * environment's open rows become `unknown`, archived, and settlement-less. Since `unknown` is not
+ * terminal `settled_at` stays NULL, and the archive blocks review only, never correction.
+ */
+export const markEnvironmentOutcomesUnknownSql = Effect.fn(
+  "BotRunOutcomeService.markEnvironmentOutcomesUnknownSql",
+)(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly fromEnvironmentId: string;
+    readonly toEnvironmentId: string;
+    readonly newEpoch: number | null;
+    readonly nowMillis: number;
+  },
+) {
+  const nowIso = DateTime.formatIso(DateTime.makeUnsafe(input.nowMillis));
+  const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch ?? "unknown"}; the old run's result is unknown until evidence arrives.`;
+  const rows = yield* sql<BotRunOutcomeRow>`
+    UPDATE bot_run_outcomes
+    SET
+      result_state = 'unknown',
+      result_revision = result_revision + 1,
+      error_code = 'execution_environment_changed',
+      error_message = ${detail},
+      settled_at = NULL,
+      next_check_at = NULL,
+      archived_at = COALESCE(archived_at, ${nowIso}),
+      evidence_json = json_set(
+        COALESCE(evidence_json, '{}'),
+        '$.lastSettlement',
+        json_object(
+          'source', 'projection',
+          'observedAt', ${nowIso},
+          'detail', ${detail},
+          'previousResultState', result_state
+        )
+      ),
+      updated_at = ${nowIso}
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.fromEnvironmentId}
+      AND result_state = 'pending'
+    RETURNING *
+  `;
+  return rows.map(rowToOutcome);
+});
 
 const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function* (
   database: BotPersistence.BotDatabase["Service"],
@@ -1131,33 +1170,6 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     );
   });
 
-  const listOpenOutcomes: BotRunOutcomeServiceShape["listOpenOutcomes"] = Effect.fn(
-    "BotRunOutcomeService.listOpenOutcomes",
-  )(function* (filter) {
-    const environmentId = filter?.environmentId ?? null;
-    const threadId = filter?.threadId ?? null;
-    const consumerKind = filter?.consumerKind ?? null;
-    const includeArchived = filter?.includeArchived === true;
-    const limit = Math.max(1, Math.min(filter?.limit ?? 100, 1000));
-    return yield* runDb(
-      "listOpenOutcomes",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<BotRunOutcomeRow>`
-          SELECT * FROM bot_run_outcomes
-          WHERE result_state IN ('pending', 'unknown')
-            AND (${includeArchived} = 1 OR archived_at IS NULL)
-            AND (${environmentId} IS NULL OR environment_id = ${environmentId})
-            AND (${threadId} IS NULL OR thread_id = ${threadId})
-            AND (${consumerKind} IS NULL OR consumer_kind = ${consumerKind})
-          ORDER BY updated_at ASC, outcome_id ASC
-          LIMIT ${limit}
-        `;
-        return rows.map(rowToOutcome);
-      }),
-    );
-  });
-
   const settleOutcomeUnlocked = Effect.fn("BotRunOutcomeService.settleOutcome")(function* (
     input: SettleBotRunOutcomeInput,
   ): Effect.fn.Return<SettleBotRunOutcomeResult, BotRunOutcomeServiceError> {
@@ -1211,7 +1223,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             final_text = COALESCE(${input.finalText ?? null}, final_text),
             error_code = ${input.errorCode ?? null},
             error_message = ${input.errorMessage ?? null},
-            settled_at = ${terminal ? nowIso : current.settledAt},
+            settled_at = ${terminal ? nowIso : null},
             terminal_observed_at = COALESCE(terminal_observed_at, ${nowIso}),
             continuations_json = ${serializeJson(continuations)},
             delivery_action_id = COALESCE(
@@ -1291,68 +1303,20 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     );
   });
 
-  const markInterrupted: BotRunOutcomeServiceShape["markInterruptedForBot"] = Effect.fn(
-    "BotRunOutcomeService.markInterruptedForBot",
-  )(function* (botId, reason, options) {
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    return yield* runDb(
-      "markInterruptedForBot",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<{ readonly outcome_id: string }>`
-          UPDATE bot_run_outcomes
-          SET
-            result_state = 'interrupted',
-            result_revision = result_revision + 1,
-            error_code = ${options?.errorCode ?? "cancelled"},
-            error_message = ${reason},
-            settled_at = COALESCE(settled_at, ${nowIso}),
-            next_check_at = NULL,
-            updated_at = ${nowIso}
-          WHERE bot_id = ${botId} AND result_state = 'pending'
-          RETURNING outcome_id
-        `;
-        return rows.length;
-      }),
-    );
-  });
-
   const markEnvironmentOutcomesUnknown: BotRunOutcomeServiceShape["markEnvironmentOutcomesUnknown"] =
     Effect.fn("BotRunOutcomeService.markEnvironmentOutcomesUnknown")(function* (input) {
       const nowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
-      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis));
-      const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch ?? "unknown"}; the old run's result is unknown until evidence arrives.`;
       return yield* runDb(
         "markEnvironmentOutcomesUnknown",
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<BotRunOutcomeRow>`
-            UPDATE bot_run_outcomes
-            SET
-              result_state = 'unknown',
-              result_revision = result_revision + 1,
-              error_code = 'execution_environment_changed',
-              error_message = ${detail},
-              settled_at = ${nowIso},
-              next_check_at = NULL,
-              evidence_json = json_set(
-                COALESCE(evidence_json, '{}'),
-                '$.lastSettlement',
-                json_object(
-                  'source', 'projection',
-                  'observedAt', ${nowIso},
-                  'detail', ${detail},
-                  'previousResultState', result_state
-                )
-              ),
-              updated_at = ${nowIso}
-            WHERE bot_id = ${input.botId}
-              AND environment_id = ${input.fromEnvironmentId}
-              AND result_state = 'pending'
-            RETURNING *
-          `;
-          return rows.map(rowToOutcome);
-        }),
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          markEnvironmentOutcomesUnknownSql(sql, {
+            botId: input.botId,
+            fromEnvironmentId: input.fromEnvironmentId,
+            toEnvironmentId: input.toEnvironmentId,
+            newEpoch: input.newEpoch ?? null,
+            nowMillis,
+          }),
+        ),
       );
     });
 
@@ -1368,18 +1332,42 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     const clockNowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
     /**
      * Finishes one already-terminal row's delivery. Idempotent: a delivered row is left alone, a
-     * retry only records the error, and a permanent failure never rewrites the run's verdict.
+     * retry only records the delivery error and its own next attempt, and a row with no deliverer
+     * or an exhausted retry budget stops being scanned instead of being re-sent forever (§18.4).
      */
     const deliverSettled = Effect.fn("BotRunOutcomeService.deliverSettled")(function* (
       row: BotRunOutcomeRecord,
     ): Effect.fn.Return<"delivered" | "retried" | "skipped", BotRunOutcomeServiceError> {
       if (row.deliveredAt !== null) return "delivered" as const;
+      // `unknown` and `pending` are not results yet: nothing may be delivered for them (§4.4).
+      if (!TERMINAL_RESULT_STATES.has(row.resultState)) return "skipped" as const;
       // Only a settlement that recorded an owed delivery is picked up here: a restored or frozen
       // row never is. A permanent verdict is final for this revision.
       if (row.evidence.deliveryOwed !== true) return "skipped" as const;
       if (row.evidence.deliveryPermanent !== undefined) return "skipped" as const;
+      const deliveredAt = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
       const deliverer = input.deliverers?.[row.consumerKind];
-      if (deliverer === undefined) return "skipped" as const;
+      if (deliverer === undefined) {
+        // A kind without a deliverer would otherwise satisfy the terminal scan predicate forever
+        // and starve every row behind it. Keep the verdict; record the refusal as its own fact.
+        yield* runDb(
+          "reconcileOutcomes.noDeliverer",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET
+                  evidence_json = json_set(
+                    COALESCE(evidence_json, '{}'),
+                    '$.deliveryPermanent', 'no_deliverer'
+                  ),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "skipped" as const;
+      }
       // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected deliverer is typed unknown; every cause is caught into a retry result here
       const result = yield* Effect.suspend(() => deliverer(row)).pipe(
         Effect.catchCause(() =>
@@ -1389,7 +1377,6 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           }),
         ),
       );
-      const deliveredAt = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
       if (result.status === "delivered") {
         yield* runDb(
           "reconcileOutcomes.delivered",
@@ -1398,7 +1385,14 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             (sql) => sql`
                 UPDATE bot_run_outcomes
                 SET delivered_at = COALESCE(delivered_at, ${deliveredAt}),
-                  evidence_json = json_remove(COALESCE(evidence_json, '{}'), '$.deliveryOwed'),
+                  next_check_at = NULL,
+                  evidence_json = json_remove(
+                    COALESCE(evidence_json, '{}'),
+                    '$.deliveryOwed',
+                    '$.deliveryAttempts',
+                    '$.deliveryLastError',
+                    '$.deliveryLastErrorMessage'
+                  ),
                   updated_at = ${deliveredAt}
                 WHERE outcome_id = ${row.outcomeId}
               `,
@@ -1406,7 +1400,13 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         );
         return "delivered" as const;
       }
-      if (result.status === "retry") {
+      const attempts = deliveryAttemptsOf(row) + 1;
+      if (result.status === "retry" && attempts < BOT_OUTCOME_DELIVERY_MAX_ATTEMPTS) {
+        const nextIso = DateTime.formatIso(
+          DateTime.makeUnsafe(clockNowMillis + recheckBackoffMs(attempts)),
+        );
+        // The delivery error is a delivery fact, never the run's verdict: it lives in evidence and
+        // its own next attempt keeps a persistently failing row out of the head of the queue.
         yield* runDb(
           "reconcileOutcomes.retry",
           Effect.flatMap(
@@ -1414,8 +1414,13 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             (sql) => sql`
                 UPDATE bot_run_outcomes
                 SET
-                  error_code = COALESCE(${result.errorCode ?? null}, error_code),
-                  error_message = COALESCE(${"errorMessage" in result ? (result.errorMessage ?? null) : null}, error_message),
+                  next_check_at = ${nextIso},
+                  evidence_json = json_set(
+                    COALESCE(evidence_json, '{}'),
+                    '$.deliveryAttempts', ${attempts},
+                    '$.deliveryLastError', ${result.errorCode ?? null},
+                    '$.deliveryLastErrorMessage', ${result.errorMessage ?? null}
+                  ),
                   updated_at = ${deliveredAt}
                 WHERE outcome_id = ${row.outcomeId}
               `,
@@ -1423,8 +1428,34 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         );
         return "retried" as const;
       }
-      // A permanent delivery failure is a delivery fact, not a new run result: the original reply
-      // stays readable and only the error is recorded. It is skipped from then on.
+      // A permanent delivery failure — or an exhausted retry budget — is a delivery fact, not a new
+      // run result: the original reply stays readable and the row stops automatic delivery so a
+      // human decides what happens next (§18.4: never blindly re-send).
+      const exhausted = result.status === "retry";
+      const permanentCode = exhausted ? "delivery_retries_exhausted" : result.errorCode;
+      if (exhausted) {
+        // The run's own verdict stays untouched; only the delivery evidence names the exhaustion.
+        yield* runDb(
+          "reconcileOutcomes.retryExhausted",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET
+                  evidence_json = json_set(
+                    COALESCE(evidence_json, '{}'),
+                    '$.deliveryAttempts', ${attempts},
+                    '$.deliveryPermanent', ${permanentCode},
+                    '$.deliveryLastError', ${result.errorCode ?? null},
+                    '$.deliveryLastErrorMessage', ${result.errorMessage ?? null}
+                  ),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "skipped" as const;
+      }
       yield* runDb(
         "reconcileOutcomes.permanentFailure",
         Effect.flatMap(
@@ -1432,12 +1463,14 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           (sql) => sql`
               UPDATE bot_run_outcomes
               SET
-                error_code = ${result.errorCode},
+                error_code = ${permanentCode},
                 error_message = ${result.errorMessage ?? null},
                 evidence_json = json_set(
                   COALESCE(evidence_json, '{}'),
-                  '$.deliveryPermanent',
-                  ${result.errorCode}
+                  '$.deliveryAttempts', ${attempts},
+                  '$.deliveryPermanent', ${permanentCode},
+                  '$.deliveryLastError', ${result.errorCode ?? null},
+                  '$.deliveryLastErrorMessage', ${result.errorMessage ?? null}
                 ),
                 updated_at = ${deliveredAt}
               WHERE outcome_id = ${row.outcomeId}
@@ -1453,27 +1486,37 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         const sql = yield* SqlClient.SqlClient;
         const threadId = input.threadId ?? null;
         const nowIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
-        // Rows that cannot progress still move their own `next_check_at` so they never block the
-        // queue (U3). Forwarded runs are scanned here because their business record is in this
-        // database, and a terminal row with no delivery is scanned so a crash between the
-        // settlement commit and the delivery cannot leave a result un-notified forever.
+        // Rows that cannot progress move their own `next_check_at` so they never block the queue
+        // (U3); a terminal row with no delivery is scanned so a crash cannot leave it un-notified.
+        // An `unknown` row is scanned only under the remote reader's own two gates - its environment
+        // is the bot's active machine with a switch - and archived rows stay correctable (§4.4).
         return yield* sql<BotRunOutcomeRow>`
             SELECT * FROM bot_run_outcomes
             WHERE (${threadId} IS NULL OR thread_id = ${threadId})
               AND (
                 (
                   result_state = 'pending'
-                  AND (
-                    next_check_at IS NULL
-                    OR next_check_at <= ${nowIso}
-                    OR terminal_observed_at IS NOT NULL
-                  )
+                  AND (next_check_at IS NULL OR next_check_at <= ${nowIso})
                 )
                 OR (
                   result_state IN ('success', 'quiet', 'failed', 'interrupted')
                   AND delivered_at IS NULL
+                  AND (next_check_at IS NULL OR next_check_at <= ${nowIso})
                   AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryOwed') = 1
                   AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryPermanent') IS NULL
+                )
+                OR (
+                  result_state = 'unknown'
+                  AND delivered_at IS NULL
+                  AND (next_check_at IS NULL OR next_check_at <= ${nowIso})
+                  AND EXISTS (
+                    SELECT 1
+                    FROM bot_coordinator_state AS coordinator
+                    WHERE coordinator.bot_id = bot_run_outcomes.bot_id
+                      AND coordinator.active_machine_id = bot_run_outcomes.environment_id
+                      AND coordinator.active_switch_id IS NOT NULL
+                      AND trim(coordinator.active_switch_id) <> ''
+                  )
                 )
               )
             ORDER BY COALESCE(next_check_at, created_at) ASC, outcome_id ASC
@@ -1524,7 +1567,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const nextIso = DateTime.formatIso(
-            DateTime.makeUnsafe(Math.max(clockNowMillis, clockNowMillis) + Math.max(0, delayMs)),
+            DateTime.makeUnsafe(clockNowMillis + Math.max(0, delayMs)),
           );
           const evidence = {
             ...outcome.evidence,
@@ -1535,7 +1578,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
               UPDATE bot_run_outcomes
               SET next_check_at = ${nextIso}, evidence_json = ${serializeJson(evidence)}
               WHERE outcome_id = ${outcome.outcomeId}
-                AND result_state = 'pending'
+                AND result_state IN ('pending', 'unknown')
                 AND result_revision = ${outcome.resultRevision}
             `;
         }),
@@ -1563,17 +1606,21 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       let row = rowToOutcome(candidate);
       // A terminal row only needs its delivery finished: re-reading its run could contradict a
       // verdict that already committed. Delivery is idempotent, so a second scan is harmless.
-      if (row.resultState !== "pending") {
+      // An `unknown` row is not terminal either: it re-reads the executor's projection and only
+      // later reliable evidence may correct it into a real result (§4.4).
+      if (row.resultState !== "pending" && row.resultState !== "unknown") {
         const delivered = yield* deliverSettled(row);
         if (delivered === "delivered") deliveredCount += 1;
         else if (delivered === "retried") retriedCount += 1;
         continue;
       }
+      const correcting = row.resultState === "unknown";
       // Only a local run needs this machine to be the bot's active coordinator; a forwarded one
-      // is reconciled where its business record lives.
+      // is reconciled where its business record lives. An `unknown` row was already gated by the
+      // scan's active-machine predicate, so a stale coordinator row here says nothing about it.
       const remoteExecution =
         row.executionEnvironmentId !== null && row.executionEnvironmentId !== input.environmentId;
-      if (input.canReconcileBot !== undefined && !remoteExecution) {
+      if (input.canReconcileBot !== undefined && !remoteExecution && !correcting) {
         const canReconcileBot = input.canReconcileBot;
         const allowed = yield* Effect.suspend(() => canReconcileBot(row.botId)).pipe(
           Effect.catchCause(() => Effect.succeed(false)),
@@ -1626,16 +1673,20 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       const settle = (
         resultState: Exclude<BotRunOutcomeResultState, "pending">,
         fields: Partial<SettleBotRunOutcomeInput>,
-      ) =>
-        settleOutcomeUnlocked({
+      ) => {
+        const write = {
           outcomeId: row.outcomeId,
           resultState,
+          // One CAS for both paths: the revision and the state the row is actually in.
           expectedRevision: row.resultRevision,
-          fromStates: ["pending"],
+          fromStates: [correcting ? ("unknown" as const) : ("pending" as const)],
           nowMillis: clockNowMillis,
           ...(input.settler === undefined ? {} : { apply: input.settler(row)?.apply }),
           ...fields,
-        });
+        };
+        // A correction reuses `correctOutcome`; a first settlement reuses `settleOutcome`.
+        return correcting ? correctOutcome(write) : settleOutcomeUnlocked(write);
+      };
 
       let terminalRow: BotRunOutcomeRecord | null = null;
       let outcomeKind: "success" | "quiet" | "failed" | "interrupted" | null = null;
@@ -1652,7 +1703,19 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           continue;
         }
         case "run_not_found": {
-          const waited = clockNowMillis - Date.parse(row.runWaitStartedAt);
+          if (correcting) {
+            // A readable projection that simply lacks the run is not evidence of a result: the old
+            // machine's thread may be trimmed. Keep the row unknown and look again later.
+            yield* scheduleNextCheck(row, recheckBackoffMs(attemptCountOf(row)), {
+              kind: "unknown_run_not_found",
+            });
+            pendingCount += 1;
+            continue;
+          }
+          const runWaitStarted = Date.parse(row.runWaitStartedAt);
+          // An unparseable registration instant must never settle a row as failed on its first
+          // tick: without a start time, the honest reading is that the grace has not elapsed.
+          const waited = Number.isFinite(runWaitStarted) ? clockNowMillis - runWaitStarted : 0;
           if (waited < modelStartGraceMs) {
             const remaining = modelStartGraceMs - Math.max(0, waited);
             yield* scheduleNextCheck(
@@ -1772,10 +1835,16 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           break;
         }
         case "pending": {
-          yield* scheduleNextCheck(row, BOT_OUTCOME_RECHECK_SHORT_MS, {
-            kind: "run_active",
-            runId: observation.runId,
-          });
+          // A still-active run on an `unknown` row gets the normal recheck backoff rather than the
+          // one-second live cadence: nothing is waiting on this old result right now.
+          yield* scheduleNextCheck(
+            row,
+            correcting ? recheckBackoffMs(attemptCountOf(row)) : BOT_OUTCOME_RECHECK_SHORT_MS,
+            {
+              kind: "run_active",
+              runId: observation.runId,
+            },
+          );
           pendingCount += 1;
           continue;
         }
@@ -1822,9 +1891,6 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     registerPending,
     getOutcome,
     getByCommand,
-    listOpenOutcomes,
-    listPendingOrSettled: listOpenOutcomes,
-    markInterruptedForBot: markInterrupted,
     markEnvironmentOutcomesUnknown,
     correctOutcome,
     settleOutcome,
