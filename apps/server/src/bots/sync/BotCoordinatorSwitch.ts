@@ -16,6 +16,10 @@ import type {
   BotHomeSnapshotBundle,
   BotHomeSnapshotManifest,
   BotHomeSnapshotShape,
+  BotSwitchPeerInterruptRunInput,
+  BotSwitchPeerInterruptRunOutput,
+  BotSwitchPeerRunStatusInput,
+  BotSwitchPeerRunStatusOutput,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -349,6 +353,8 @@ export interface BotSwitchExecuteTurnInput {
   readonly text: string;
   readonly target: BotSwitchExecuteTurnTarget;
   readonly timeoutMs?: number;
+  /** The turn's session mode, applied on the executing machine before its thread is used (#7). */
+  readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
 }
 
 export interface BotSwitchExecuteTurnResult {
@@ -361,6 +367,7 @@ export interface BotSwitchExecuteTurnResult {
   readonly generation?: number;
   readonly runId: string;
   readonly replyText: string;
+  readonly settlement?: string | undefined;
   readonly events: ReadonlyArray<Record<string, unknown>>;
 }
 
@@ -637,6 +644,7 @@ const ExecuteTurnPayloadSchema = Schema.Struct({
   generation: Schema.optionalKey(Schema.Int),
   runId: Schema.String,
   replyText: Schema.String,
+  settlement: Schema.optionalKey(Schema.String),
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
 });
 
@@ -667,6 +675,50 @@ const decodeConfirmCoordinator = Schema.decodeUnknownOption(
   Schema.fromJsonString(ConfirmCoordinatorPayloadSchema),
 );
 
+const RunStatusPayloadSchema = Schema.Struct({
+  state: Schema.String,
+  threadId: Schema.optionalKey(Schema.String),
+  reason: Schema.optionalKey(Schema.String),
+  runs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        status: Schema.String,
+        userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        completedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        requestedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        startedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        restartContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        usageLimitContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        manualContinuationOfRunId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+  messages: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        role: Schema.String,
+        runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        text: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        streaming: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
+  ),
+});
+
+const InterruptRunPayloadSchema = Schema.Struct({
+  state: Schema.String,
+  threadId: Schema.optionalKey(Schema.String),
+  reason: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(Schema.String),
+});
+
+const decodeRunStatus = Schema.decodeUnknownOption(Schema.fromJsonString(RunStatusPayloadSchema));
+const decodeInterruptRun = Schema.decodeUnknownOption(
+  Schema.fromJsonString(InterruptRunPayloadSchema),
+);
+
 const BotSwitchProbePath = "/bot-switch/probe";
 const BotSwitchTransferPath = "/bot-switch/transfer-snapshot";
 const BotSwitchCommitPath = "/bot-switch/commit-activation";
@@ -678,6 +730,8 @@ const BotSwitchRevokePath = "/bot-switch/revoke";
 const BotSwitchExecuteTurnPath = "/bot-switch/execute-turn";
 const BotSwitchHomeWritePath = "/bot-switch/home-write";
 const BotSwitchConfirmPath = "/bot-switch/confirm-coordinator";
+const BotSwitchRunStatusPath = "/bot-switch/run-status";
+const BotSwitchInterruptRunPath = "/bot-switch/interrupt-run";
 
 const PEER_RESPONSE_TOO_LARGE = Symbol("peer_response_too_large");
 interface PeerResponseTooLarge {
@@ -847,11 +901,145 @@ export const executeRemoteBotTurn = (
       text: input.text,
       target: input.target,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+      ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
       ...(target.request === undefined ? {} : { request: target.request }),
     },
     decode: decodeExecuteTurnResult,
     fetchImpl: target.fetchImpl ?? fetch,
     timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
+  });
+
+/**
+ * Pulls one business execution's native projection from the machine that ran it (spec §18.1). H
+ * never accepts a pushed result; it asks, so the answer is the executor's own current state.
+ * An unreachable or unreadable executor is reported as such, never as a failed run.
+ */
+export const readRemoteRunStatus = (
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+    /** Required: the receiver only answers a run-scoped request it can verify. */
+    readonly request: BotSwitchRequest.BotSwitchRequest;
+  },
+  input: BotSwitchPeerRunStatusInput,
+): Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchRunStatusPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.botId,
+    operation: "readRemoteRunStatus",
+    payload: {
+      // Read straight off the envelope: the receiving side compares the body to the envelope
+      // field by field, so a body built from anything else could never match its own request.
+      targetMachineId: target.request.targetMachineId,
+      botId: input.botId,
+      commandId: input.commandId,
+      threadId: input.threadId,
+      expectedEpoch: target.request.epoch,
+      switchId: target.request.switchId,
+      runId: input.runId ?? null,
+      userMessageId: input.userMessageId ?? null,
+      request: target.request,
+    },
+    decode: (text) => {
+      const decoded = decodeRunStatus(text);
+      if (Option.isNone(decoded)) return Option.none();
+      const value = decoded.value;
+      if (value.state === "readable") {
+        return Option.some({
+          state: "readable" as const,
+          threadId: value.threadId ?? input.threadId,
+          runs: (value.runs ?? []).map((run) => ({
+            id: run.id,
+            status: run.status,
+            userMessageId: run.userMessageId ?? null,
+            completedAt: run.completedAt ?? null,
+            requestedAt: run.requestedAt ?? null,
+            startedAt: run.startedAt ?? null,
+            restartContinuationOfRunId: run.restartContinuationOfRunId ?? null,
+            usageLimitContinuationOfRunId: run.usageLimitContinuationOfRunId ?? null,
+            manualContinuationOfRunId: run.manualContinuationOfRunId ?? null,
+          })),
+          messages: (value.messages ?? []).map((message) => ({
+            id: message.id,
+            role: message.role,
+            runId: message.runId ?? null,
+            text: message.text ?? null,
+            streaming: message.streaming,
+          })),
+        } satisfies BotSwitchPeerRunStatusOutput);
+      }
+      if (value.state === "not_here") {
+        return Option.some({
+          state: "not_here" as const,
+          reason: value.reason ?? "The run is not on this machine.",
+        });
+      }
+      return Option.some({
+        state: "unreadable" as const,
+        reason: value.reason ?? "The executor could not read the run.",
+      });
+    },
+    fetchImpl: target.fetchImpl ?? fetch,
+    timeoutMs: 30_000,
+  });
+
+/**
+ * H's one interrupt request for a run it no longer waits for (spec §18.1). The command id is
+ * stable for the run, so a retry never interrupts twice.
+ */
+export const interruptRemoteRun = (
+  target: {
+    readonly url: string;
+    readonly token?: string;
+    readonly fetchImpl?: typeof fetch;
+    /** Required: the receiver only acts on a run-scoped request it can verify. */
+    readonly request: BotSwitchRequest.BotSwitchRequest;
+  },
+  input: BotSwitchPeerInterruptRunInput,
+): Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError> =>
+  postPeerJson({
+    url: joinPeerUrl(target.url, BotSwitchInterruptRunPath),
+    ...(target.token === undefined ? {} : { token: target.token }),
+    machineId: input.botId,
+    operation: "interruptRemoteRun",
+    payload: {
+      // Same rule as the pull: the body's target fields come from the envelope it carries.
+      targetMachineId: target.request.targetMachineId,
+      botId: input.botId,
+      commandId: input.commandId,
+      runId: input.runId,
+      threadId: input.threadId,
+      expectedEpoch: target.request.epoch,
+      switchId: target.request.switchId,
+      reason: input.reason,
+      request: target.request,
+    },
+    decode: (text) => {
+      const decoded = decodeInterruptRun(text);
+      if (Option.isNone(decoded)) return Option.none();
+      const value = decoded.value;
+      if (value.state === "interrupted") {
+        return Option.some({
+          state: "interrupted" as const,
+          threadId: value.threadId ?? input.threadId,
+        });
+      }
+      if (value.state === "already_terminal") {
+        return Option.some({
+          state: "already_terminal" as const,
+          threadId: value.threadId ?? input.threadId,
+          status: value.status ?? "completed",
+        });
+      }
+      return Option.some({
+        state: "unreadable" as const,
+        reason: value.reason ?? "The executor could not read the run.",
+      });
+    },
+    fetchImpl: target.fetchImpl ?? fetch,
+    timeoutMs: 30_000,
   });
 
 /**
@@ -2229,6 +2417,53 @@ const runInitiateSwitch = Effect.fn("BotCoordinatorSwitch.runInitiateSwitch")(fu
   );
 });
 
+/**
+ * A moved bot's open results on the machine it left are no longer observable as pending work: they
+ * become `unknown` with the switch as their evidence. This is deliberately not a failure and not a
+ * delivery — the row keeps whatever the old machine last reported, and only later reliable evidence
+ * may correct it.
+ */
+const markOldEnvironmentOutcomesUnknownInSwitch = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly fromEnvironmentId: string;
+    readonly toEnvironmentId: string;
+    readonly newEpoch: number;
+    readonly nowIso: string;
+  },
+) {
+  const table = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_run_outcomes' LIMIT 1
+  `;
+  if (table.length === 0) return;
+  const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch}; this run's result is unknown on the new machine.`;
+  yield* sql`
+    UPDATE bot_run_outcomes
+    SET
+      result_state = 'unknown',
+      result_revision = result_revision + 1,
+      error_code = 'execution_environment_changed',
+      error_message = ${detail},
+      settled_at = ${input.nowIso},
+      next_check_at = NULL,
+      evidence_json = json_set(
+        COALESCE(evidence_json, '{}'),
+        '$.lastSettlement',
+        json_object(
+          'source', 'projection',
+          'observedAt', ${input.nowIso},
+          'detail', ${detail},
+          'previousResultState', result_state
+        )
+      ),
+      updated_at = ${input.nowIso}
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.fromEnvironmentId}
+      AND result_state = 'pending'
+  `;
+});
+
 const runCommitSwitch = (
   sql: SqlClient.SqlClient,
   botId: string,
@@ -2326,6 +2561,15 @@ const runCommitSwitch = (
         WHERE bot_id = ${botId}
       `;
       yield* syncBotActiveEpoch(sql, botId, newEpoch, nowIso);
+      // U11: the old machine's unfinished results become explicitly unknown in the same
+      // transaction that moves authority, so nothing from there can settle as a success later.
+      yield* markOldEnvironmentOutcomesUnknownInSwitch(sql, {
+        botId,
+        fromEnvironmentId: stateRow.active_machine_id,
+        toEnvironmentId: targetMachineId,
+        newEpoch,
+        nowIso,
+      });
       const updatedRows = yield* sql<SwitchRow>`
         UPDATE bot_switch_log
         SET new_epoch = ${newEpoch},

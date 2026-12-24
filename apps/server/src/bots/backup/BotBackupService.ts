@@ -842,13 +842,26 @@ const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
            frozen_at = COALESCE(frozen_at, ${at}),
            updated_at = ${at}
        WHERE status = 'pending'`,
+    // A restored result must never resume on its own: an open run becomes `interrupted`, and a
+    // terminal result that never reached its target keeps its verdict but stops auto-delivery.
     freezeRunOutcomes: `UPDATE ${schema}bot_run_outcomes
+       SET result_state = 'interrupted',
+           result_revision = result_revision + 1,
+           error_code = 'frozen_after_restore',
+           error_message = 'Frozen after backup restore',
+           settled_at = COALESCE(settled_at, ${at}),
+           next_check_at = NULL,
+           updated_at = ${at}
+       WHERE result_state IN ('pending', 'unknown')`,
+    // A backup taken before V9 still has the old `status`; freezing it here keeps an offline
+    // restore possible, and the migration on open maps `cancelled` to `interrupted`.
+    freezeLegacyRunOutcomes: `UPDATE ${schema}bot_run_outcomes
        SET status = 'cancelled',
            error_code = 'frozen_after_restore',
            error_message = 'Frozen after backup restore',
+           settled_at = COALESCE(settled_at, ${at}),
            updated_at = ${at}
-       WHERE status IN ('pending', 'settled')
-          OR (status = 'failed' AND delivered_at IS NULL)`,
+       WHERE status = 'pending'`,
   };
 };
 
@@ -883,7 +896,18 @@ const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => 
       }
       if (hasTable("bot_automation_runs")) db.exec(statements.freezeAutomationRuns);
       if (hasTable("bot_connector_outbound_intents")) db.exec(statements.freezeConnectorIntents);
-      if (hasTable("bot_run_outcomes")) db.exec(statements.freezeRunOutcomes);
+      if (hasTable("bot_run_outcomes")) {
+        // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
+        const outcomeColumns = db
+          .prepare("SELECT name FROM pragma_table_info('bot_run_outcomes')")
+          .all()
+          .map((row) => String((row as { readonly name: unknown }).name));
+        db.exec(
+          outcomeColumns.includes("result_state")
+            ? statements.freezeRunOutcomes
+            : statements.freezeLegacyRunOutcomes,
+        );
+      }
       if (hasTable("bot_coordinator_state") && hasTable("bots")) {
         for (const statement of statements.reconfirmCoordinator) db.exec(statement);
       }
@@ -963,7 +987,14 @@ const freezeRestoredInFlightStateWithSql = Effect.fn(
     yield* sql.unsafe(statements.freezeConnectorIntents);
   }
   if (yield* mainTableExistsWithSql(sql, "bot_run_outcomes")) {
-    yield* sql.unsafe(statements.freezeRunOutcomes);
+    // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
+    const outcomeColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info('bot_run_outcomes', 'main')
+    `;
+    const hasResultState = outcomeColumns.some((column) => column.name === "result_state");
+    yield* sql.unsafe(
+      hasResultState ? statements.freezeRunOutcomes : statements.freezeLegacyRunOutcomes,
+    );
   }
   if (
     (yield* mainTableExistsWithSql(sql, "bot_coordinator_state")) &&
@@ -1456,6 +1487,18 @@ const applySnapshotToLive = Effect.fn("BotBackupService.applySnapshotToLive")(fu
           path: stagedDbPath,
         });
       }
+      if (
+        table === "bot_run_outcomes" &&
+        !restoredNames.has("result_state") &&
+        !restoredNames.has("status")
+      ) {
+        return yield* new BotBackupError({
+          operation: "restoreBackup",
+          detail:
+            "The backup's bot_run_outcomes has neither a result column; refusing to restore run results without their state.",
+          path: stagedDbPath,
+        });
+      }
       const columnList = sharedColumns.map((name) => `"${name}"`).join(", ");
       yield* sql.unsafe(
         `INSERT INTO main."${table}" (${columnList}) SELECT ${columnList} FROM ${alias}."${table}"`,
@@ -1542,9 +1585,15 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
     `;
     const liveSchemaVersion = Number(schemaRows[0]?.version ?? 0);
     if (liveSchemaVersion !== verification.manifest.db.schemaVersion) {
+      // Restoring a V8 backup into a V9 store would copy `bot_run_outcomes` by shared columns only,
+      // which silently drops the result each row carried. Refuse and say what to do instead; an
+      // offline restore into a fresh file still works because the migrator maps it on open.
+      const preV9Outcomes = verification.manifest.db.schemaVersion < 9 && liveSchemaVersion >= 9;
       return yield* new BotBackupError({
         operation: "restoreBackup",
-        detail: `Backup schema version ${verification.manifest.db.schemaVersion} does not match live bot schema version ${liveSchemaVersion}.`,
+        detail: preV9Outcomes
+          ? `Backup schema version ${verification.manifest.db.schemaVersion} predates the run-outcome settlement schema (V9) and cannot be restored into a V${liveSchemaVersion} store without dropping recorded results. Restore it offline into an empty state directory (which migrates the backup on open), or take a fresh backup from a V${liveSchemaVersion} build.`
+          : `Backup schema version ${verification.manifest.db.schemaVersion} does not match live bot schema version ${liveSchemaVersion}.`,
         path: options.backupDir,
       });
     }

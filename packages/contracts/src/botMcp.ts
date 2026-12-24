@@ -58,12 +58,12 @@ export const BotMemoryWriteInput = Schema.Struct({
   clientRequestId: OrchestratorMcpClientRequestId,
   path: BotMemoryPath.annotate({ description: "Home file path to write." }),
   content: Schema.String.annotate({ description: "Full replacement content for the file." }),
-  baseVersion: Schema.optionalKey(
-    NonNegativeInt.annotate({
-      description:
-        "Latest revision the caller has seen for this path. Stale values are rejected with a version conflict.",
-    }),
-  ),
+  // Required on every path: a write without a basis cannot be checked against a newer revision,
+  // so a stale client would silently overwrite content nobody read (spec M10.3).
+  baseVersion: NonNegativeInt.annotate({
+    description:
+      "The revision you last read for this path. Required: a stale value is rejected with a version conflict instead of overwriting a newer revision.",
+  }),
   expectedEpoch: Schema.optionalKey(
     PositiveInt.annotate({
       description: "Optional assertion for the bound bot's current active epoch.",

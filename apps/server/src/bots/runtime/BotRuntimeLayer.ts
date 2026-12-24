@@ -45,6 +45,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
@@ -53,6 +54,7 @@ import type { ConnectorExternalMessage } from "../connectors/LocalConnectorContr
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotExecutionService from "../execution/BotExecutionService.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
+import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -609,10 +611,11 @@ export const makeBotConnectorInboundDispatcher = (
           yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
         ),
       };
+      const movedCommandId = `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
       const moved = yield* executeBotTurnWithServices(movedServices, {
         botId: bot.botId,
         text: movedText,
-        commandId: `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
+        commandId: movedCommandId,
         chatId: movedHome.chatId,
         timeoutMs: 30_000,
       }).pipe(
@@ -633,6 +636,31 @@ export const makeBotConnectorInboundDispatcher = (
           retryable: true,
         };
       }
+      // #6: the forwarded connector run gets its own H-side result, so a lost reply is reconciled.
+      yield* recordForwardedRunOutcome({
+        runOutcomes,
+        botId: bot.botId,
+        commandId: movedCommandId,
+        userMessageId: `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
+        consumerKind: "connector",
+        consumerRef: {
+          platform: input.message.platform,
+          accountId: input.account.accountId,
+          inboundEventId: input.message.eventId,
+        },
+        forwarded: moved,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Forwarded connector outcome could not be recorded", {
+                botId: bot.botId,
+                accountId: input.account.accountId,
+                eventId: input.message.eventId,
+                cause,
+              }),
+        ),
+      );
       return {
         dispatched: true,
         ...(moved.replyText.trim().length === 0 ? {} : { replyText: moved.replyText }),
@@ -1224,6 +1252,93 @@ const setThreadSessionMode = (
     }),
   );
 
+/**
+ * Registers H's result row for a run it forwarded to another machine (#6). The executing machine
+ * reports the run id and the settlement it observed, so H records the outcome instead of leaving a
+ * lost reply to a frozen outbox action that would re-fire. Evidence from the executor is a lower
+ * bound for timing, never authority: H's own row stays the only result it delivers.
+ */
+const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunOutcome")(
+  function* (input: {
+    readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+    readonly botId: string;
+    readonly commandId: string;
+    readonly userMessageId: string;
+    readonly consumerKind: BotRunOutcomeService.BotRunOutcomeConsumerKind;
+    readonly consumerRef: Readonly<Record<string, unknown>>;
+    readonly forwarded: BotCoordinatorTurnResult;
+  }) {
+    const registered = yield* input.runOutcomes.registerPending({
+      botId: input.botId,
+      environmentId: input.forwarded.executedOnMachineId,
+      threadId: input.forwarded.threadId,
+      commandId: input.commandId,
+      userMessageId: input.userMessageId,
+      runId: input.forwarded.runId,
+      consumerKind: input.consumerKind,
+      consumerRef: input.consumerRef,
+      executionEnvironmentId: input.forwarded.executedOnMachineId,
+    });
+    const settlement = input.forwarded.settlement ?? "pending";
+    // A terminal settlement arrives with the run, so record it now; anything still pending is left
+    // for the reconciler to settle from the executor's projection.
+    if (settlement === "pending" || settlement === "unknown") return registered;
+    const resultState = settlement;
+    yield* input.runOutcomes.settleOutcome({
+      outcomeId: registered.outcomeId,
+      resultState,
+      answeringRunId: input.forwarded.runId,
+      finalText: input.forwarded.replyText,
+      errorCode: resultState === "failed" || resultState === "interrupted" ? "run_terminal" : null,
+      errorMessage:
+        resultState === "failed" || resultState === "interrupted"
+          ? `The run on ${input.forwarded.executedOnMachineId} ended ${settlement}.`
+          : null,
+      evidence: {
+        source: "remote_projection",
+        environmentId: input.forwarded.executedOnMachineId,
+        threadId: input.forwarded.threadId,
+        runId: input.forwarded.runId,
+        runStatus: settlement,
+      },
+    });
+    return registered;
+  },
+);
+
+/**
+ * The owner's own turns and the bot's replies to them, in order. A reply with no owner turn before
+ * it belongs to another context and is left out; a turn is identified by its `commandId`.
+ */
+const ownerChatLines = (
+  segments: ReadonlyArray<BotChatHistoryMirror.ChatHistorySegment>,
+): ReadonlyArray<BotMemoryTidyUpOps.TidyUpChatLine> => {
+  const lines: Array<BotMemoryTidyUpOps.TidyUpChatLine> = [];
+  const ownerTurnCommands = new Set<string>();
+  let currentCommand: string | null = null;
+  for (const segment of segments) {
+    const text = segment.text.replace(/\s+/g, " ").trim();
+    if (segment.commandId !== null && segment.commandId.length > 0) {
+      currentCommand = segment.commandId;
+    }
+    if (segment.role === "user") {
+      if (currentCommand !== null) ownerTurnCommands.add(currentCommand);
+      if (text.length > 0) lines.push({ by: "owner", text });
+      continue;
+    }
+    if (segment.role !== "assistant") continue;
+    if (currentCommand === null || !ownerTurnCommands.has(currentCommand)) continue;
+    if (text.length > 0) lines.push({ by: "bot", text });
+  }
+  return lines;
+};
+
+/**
+ * Tidy-up's own run limit, aligned with Orca's: memory tidy-up reads several files and a long run
+ * is normal, so the old 45s hard-coded timeout cut real work short (spec §18.8).
+ */
+const TIDY_UP_RUN_LIMIT_MS = 10 * 60_000;
+
 const makeBotRunOutcomeDeliverers = (
   services: BotRunOutcomeDelivererServices,
 ): Partial<
@@ -1250,7 +1365,7 @@ const makeBotRunOutcomeDeliverers = (
     if (automations === undefined) {
       return { status: "retry" as const, errorCode: "automation_service_unavailable" };
     }
-    if (outcome.status === "settled") {
+    if (outcome.resultState === "success" || outcome.resultState === "quiet") {
       yield* automations.completeRun(automationRunId, {
         resultNote: outcome.quiet ? "NO_REPLY (quiet)" : (outcome.finalText ?? "").slice(0, 500),
         quiet: outcome.quiet,
@@ -1259,14 +1374,17 @@ const makeBotRunOutcomeDeliverers = (
       });
       return { status: "delivered" as const };
     }
-    if (outcome.status === "failed") {
+    if (
+      outcome.resultState === "failed" ||
+      outcome.resultState === "interrupted" ||
+      outcome.resultState === "unknown"
+    ) {
+      // An interrupted or unknown result still ends the automation run it was dispatched for, but
+      // its `execution_status` keeps the four values an automation run understands.
       yield* automations.failDispatchedRun(automationRunId, {
         errorCode: outcome.errorCode ?? "native_run_failed",
         errorMessage: outcome.errorMessage ?? "Native automation run failed",
-        executionStatus:
-          outcome.errorCode === "run_cancelled" || outcome.errorCode === "run_canceled"
-            ? "cancelled"
-            : "failed",
+        executionStatus: outcome.resultState === "interrupted" ? "cancelled" : "failed",
       });
       return { status: "delivered" as const };
     }
@@ -1297,7 +1415,10 @@ const makeBotRunOutcomeDeliverers = (
       Number.isFinite(outcome.consumerRef.nextDueAt)
         ? outcome.consumerRef.nextDueAt
         : undefined;
-    const failed = outcome.status === "failed" || outcome.status === "cancelled";
+    const failed =
+      outcome.resultState === "failed" ||
+      outcome.resultState === "interrupted" ||
+      outcome.resultState === "unknown";
     const quiet = !failed && outcome.quiet;
     const error = failed
       ? (outcome.errorMessage ?? outcome.errorCode ?? "Look around failed.")
@@ -1376,7 +1497,10 @@ const makeBotRunOutcomeDeliverers = (
       inboundEventId,
       finalText: outcome.finalText ?? "",
       quiet: outcome.quiet,
-      failed: outcome.status === "failed",
+      failed:
+        outcome.resultState === "failed" ||
+        outcome.resultState === "interrupted" ||
+        outcome.resultState === "unknown",
       errorCode: outcome.errorCode,
     });
     if (
@@ -1389,9 +1513,12 @@ const makeBotRunOutcomeDeliverers = (
     if (result.status === "reply_pending") {
       return { status: "retry" as const, errorCode: result.status };
     }
+    // `reply_unknown` is not a refusal: the send may have reached the platform, so it stops
+    // automatic re-sending and stays for review instead of being reported as delivered (§9.2).
     return {
       status: "permanent_failure" as const,
-      errorCode: result.status,
+      errorCode:
+        result.status === "reply_unknown" ? "unknown_outcome_requires_review" : result.status,
       errorMessage: `Connector reply ended in ${result.status}.`,
     };
   }),
@@ -1422,7 +1549,7 @@ const makeBotRunOutcomeDeliverers = (
     if (botGroups === undefined) {
       return { status: "retry" as const, errorCode: "group_service_unavailable" };
     }
-    if (outcome.status === "settled") {
+    if (outcome.resultState === "success" || outcome.resultState === "quiet") {
       return yield* Effect.gen(function* () {
         if (outcome.quiet) {
           yield* botGroups.settleQuietBotTurn({
@@ -1494,26 +1621,118 @@ const emptyRunOutcomeReconcileResult: BotRunOutcomeService.ReconcileBotRunOutcom
   settled: 0,
   delivered: 0,
   failed: 0,
+  interrupted: 0,
   pending: 0,
+  deferred: 0,
   retried: 0,
 };
 
+/**
+ * Reads one run's native projection. A local environment is read from this process's orchestrator;
+ * a remote one is pulled from the executor over the authenticated peer link (spec §18.1), so a run
+ * that happened elsewhere is settled from its own machine's state instead of being guessed.
+ */
 const readBotThreadProjection = (
   threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined,
   expectedEnvironmentId: string,
   environmentId: string,
   threadId: string,
+  remote?: {
+    readonly read: (
+      environmentId: string,
+      threadId: string,
+    ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>;
+  },
 ): Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null> => {
-  if (threadManagement === undefined || environmentId !== expectedEnvironmentId) {
-    return Effect.succeed(null);
+  if (threadManagement === undefined) return Effect.succeed(null);
+  if (environmentId !== expectedEnvironmentId) {
+    return remote === undefined ? Effect.succeed(null) : remote.read(environmentId, threadId);
   }
   return threadManagement.getThreadProjection(ThreadId.make(threadId)).pipe(
-    Effect.map((projection) => ({ runs: projection.runs, messages: projection.messages })),
+    Effect.map((projection) => ({
+      runs: projection.runs ?? [],
+      messages: projection.messages ?? [],
+    })),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
     ),
   );
 };
+
+/**
+ * The pull half of H's remote reconciliation: asks the peer that hosts `environmentId` for the run's
+ * projection. An unreachable peer or an unreadable projection answers `null`, which the reconciler
+ * reads as "keep pending", never as a failure.
+ */
+const makeRemoteProjectionReader =
+  (options: {
+    readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
+    readonly database: BotPersistence.BotDatabase["Service"];
+    readonly localMachineId: string;
+  }) =>
+  (
+    botId: string,
+    commandId: string,
+    userMessageId: string | null,
+    runId: string | null,
+  ): ((
+    environmentId: string,
+    threadId: string,
+  ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>) =>
+  (environmentId, threadId) => {
+    const peerLinks = options.peerLinks;
+    if (peerLinks === undefined) return Effect.succeed(null);
+    return Effect.gen(function* () {
+      // The execution request is signed by this machine against the coordinator generation the
+      // executor is currently serving; without one there is nothing to verify, so ask nothing.
+      const coordinator = yield* readBotCoordinatorTurnState(options.database, botId).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (
+        coordinator === null ||
+        coordinator.active_machine_id !== environmentId ||
+        coordinator.active_switch_id === null ||
+        coordinator.active_switch_id.trim().length === 0
+      ) {
+        return null;
+      }
+      const request = BotSwitchRequest.makeBotSwitchRequest({
+        purpose: "run-status",
+        issuer: options.localMachineId,
+        targetMachineId: environmentId,
+        botId,
+        epoch: Number(coordinator.active_epoch),
+        switchId: coordinator.active_switch_id,
+        expiresAt: DateTime.toEpochMillis(yield* DateTime.now) + 60_000,
+        commandId,
+        threadId,
+        ...(runId === null ? {} : { runId }),
+      });
+      const peer = yield* peerLinks.resolve(EnvironmentId.make(environmentId));
+      const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+        {
+          url: peer.url,
+          token: peer.token,
+          fetchImpl: peer.fetchImpl,
+          request,
+        },
+        {
+          botId,
+          commandId,
+          threadId,
+          runId,
+          userMessageId,
+          issuer: options.localMachineId,
+          expectedEpoch: Number(coordinator.active_epoch),
+        },
+      );
+      return status.state === "readable" ? { runs: status.runs, messages: status.messages } : null;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+      ),
+    );
+  };
 
 const isBotActiveCoordinatorOnEnvironment = (
   database: BotPersistence.BotDatabase["Service"],
@@ -1695,6 +1914,7 @@ export const layerBotTurnContextHook: Layer.Layer<
       const threadManagement = yield* Effect.serviceOption(
         ThreadManagementService.ThreadManagementService,
       );
+      const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
       const automations = Option.getOrUndefined(
         yield* Effect.serviceOption(BotAutomationService.BotAutomationService),
       );
@@ -1715,6 +1935,26 @@ export const layerBotTurnContextHook: Layer.Layer<
               environmentId,
               envId,
               threadId,
+            ),
+          // A run another machine executed is read from that machine (spec §18.1).
+          readOutcomeProjection: (outcome) =>
+            readBotThreadProjection(
+              Option.getOrUndefined(threadManagement),
+              environmentId,
+              outcome.environmentId,
+              outcome.threadId,
+              {
+                read: makeRemoteProjectionReader({
+                  peerLinks,
+                  database,
+                  localMachineId: environmentId,
+                })(
+                  outcome.botId,
+                  outcome.commandId,
+                  outcome.userMessageId,
+                  outcome.answeringRunId ?? outcome.rootRunId,
+                ),
+              },
             ),
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, environmentId),
@@ -2438,7 +2678,15 @@ export interface BotCoordinatorTurnInput {
   /** The logical chat the turn answers in. Required: no chat is ever assumed in its place. */
   readonly chatId: string;
   readonly timeoutMs?: number | undefined;
+  /**
+   * The turn's session mode (`look_around` / `reply_only`). It is applied on whichever machine runs
+   * the turn, so a moved bot keeps its tool restrictions (#7).
+   */
+  readonly sessionMode?: BotTurnSessionMode | null | undefined;
 }
+
+/** The two per-turn session modes the tool policy understands. */
+export type BotTurnSessionMode = "look_around" | "reply_only";
 
 export interface BotCoordinatorTurnResult {
   readonly botId: string;
@@ -2451,7 +2699,67 @@ export interface BotCoordinatorTurnResult {
   readonly userMessageId: string;
   /** Forwarded events a mirror ingest had to drop; the turn itself already completed. */
   readonly mirrorDropped?: number;
+  /** What the shared runner decided the run produced; never inferred from the RPC's success. */
+  readonly settlement?: BotTurnRunner.BotTurnSettlementKind | undefined;
+  /** The turn's own history events, when the caller mirrors them instead of the reply alone. */
+  readonly events?: ReadonlyArray<Record<string, unknown>> | undefined;
 }
+
+/**
+ * The one shape a settled turn reports for history: the question, then the answer it produced.
+ * A quiet or failed turn still records its question; the answer is present only when the run
+ * actually produced one.
+ */
+const buildTurnHistoryEvents = (input: {
+  readonly commandId: string;
+  readonly userMessageId: string;
+  readonly text: string;
+  readonly runId: string;
+  readonly messages: ReadonlyArray<{
+    readonly id: unknown;
+    readonly role: string;
+    readonly runId?: unknown;
+    readonly text?: string | null;
+    readonly streaming?: boolean | undefined;
+  }>;
+  readonly occurredAt?: string;
+  readonly nowMillis?: number;
+}): ReadonlyArray<Record<string, unknown>> => {
+  const occurredAt =
+    input.occurredAt ?? DateTime.formatIso(DateTime.makeUnsafe(input.nowMillis ?? 0));
+  const reply = [...input.messages]
+    .reverse()
+    .find(
+      (message) =>
+        message.role === "assistant" &&
+        message.streaming !== true &&
+        message.runId !== null &&
+        message.runId !== undefined &&
+        String(message.runId) === input.runId,
+    );
+  return [
+    {
+      originEventId: `${input.commandId}:user`,
+      originSeq: 0,
+      role: "user",
+      commandId: input.commandId,
+      messageId: input.userMessageId,
+      text: input.text,
+      status: "complete",
+      occurredAt,
+    },
+    {
+      originEventId: `${input.commandId}:assistant`,
+      originSeq: 1,
+      role: "assistant",
+      commandId: input.commandId,
+      messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
+      text: reply?.text?.trim() ?? "",
+      status: "complete",
+      occurredAt,
+    },
+  ];
+};
 
 interface BotCoordinatorTurnServices {
   readonly environmentId: EnvironmentId;
@@ -2757,41 +3065,46 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       );
     }
     const userMessageId = `bot-switch-user-message:${input.commandId}`;
-    const sent = yield* threadManagement
-      .sendToThread({
-        projectId: shell.projectId,
-        commandId: CommandId.make(input.commandId),
-        threadId: ThreadId.make(threadId),
-        messageId: MessageId.make(userMessageId),
-        text: input.text,
-        attachments: [],
-        mode: "queue",
-        createdBy: "user",
-        creationSource: "server",
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "turn_send_failed"),
-        ),
-      );
-    const runId = String(sent.run.id);
-    const waited = yield* threadManagement
-      .waitForThread({
-        projectId: shell.projectId,
-        threadId: ThreadId.make(threadId),
-        runId: sent.run.id,
-        timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "turn_wait_failed"),
-        ),
-      );
-    if (waited.timedOut) {
+    // The shared runner owns the wait, the timeout-interrupt rule and reply settlement, so this
+    // path and the peer path can never disagree about what a finished run means.
+    const turn = yield* BotTurnRunner.runBotTurn({
+      threadManagement,
+      projectId: String(shell.projectId),
+      threadId,
+      commandId: input.commandId,
+      send: () =>
+        threadManagement
+          .sendToThread({
+            projectId: shell.projectId,
+            commandId: CommandId.make(input.commandId),
+            threadId: ThreadId.make(threadId),
+            messageId: MessageId.make(userMessageId),
+            text: input.text,
+            attachments: [],
+            mode: "queue",
+            createdBy: "user",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.map((sent) => ({ runId: String(sent.run.id) })),
+            Effect.mapError(
+              (cause) =>
+                new BotTurnRunner.BotTurnSendFailure({
+                  reason: `${errorMessageOf(cause)}${isDeterministicTargetRejection(cause) ? " (target_rejected)" : ""}`,
+                }),
+            ),
+          ),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: Math.min(input.timeoutMs, 60_000) }),
+    });
+    if (turn.status === "rejected") {
+      return yield* botCoordinatorTurnFailure(machineId, turn.reason, turn.code);
+    }
+    const runId = turn.runId;
+    if (runId === null) {
       return yield* botCoordinatorTurnFailure(
         machineId,
-        `turn ${runId} timed out on ${machineId}`,
-        "turn_timed_out",
+        `turn ${input.commandId} started without a run`,
+        "turn_send_failed",
       );
     }
     const projection = yield* threadManagement
@@ -2801,23 +3114,26 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
           botCoordinatorTurnFailure(machineId, errorMessageOf(cause), "projection_failed"),
         ),
       );
-    const reply = [...projection.messages]
-      .reverse()
-      .find(
-        (message) =>
-          message.role === "assistant" && message.runId !== null && String(message.runId) === runId,
-      );
-    const replyText = reply?.text.trim() ?? "";
+    const events = buildTurnHistoryEvents({
+      nowMillis: DateTime.toEpochMillis(yield* DateTime.now),
+      commandId: input.commandId,
+      userMessageId,
+      text: input.text,
+      runId,
+      messages: projection.messages,
+    });
     return {
       botId: bot.botId,
       executedOnMachineId: machineId,
       chatId: ready.chat.chatId,
       threadId,
       runId,
-      replyText,
+      replyText: turn.settlement.finalText,
       commandId: input.commandId,
       userMessageId,
       mirrorDropped: 0,
+      events,
+      settlement: turn.settlement.kind,
     };
   },
 );
@@ -2998,6 +3314,8 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         text: input.text,
         target: botTurnTargetFromChat(targetChat, targetGeneration),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        // The per-turn session mode travels with the intent so B applies it locally (#7).
+        ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
@@ -3718,14 +4036,29 @@ const makeBotGroupTurnExecutor = (
 
 interface BotGroupDispatchedTurnCheckerServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  /**
+   * The two timers the turn's registered outcome owns: timer A's registration instant and timer B's
+   * first terminal observation. Without them the turn's own `startedAt` anchors both, so the
+   * checker and the reconciler can never disagree about the window by much.
+   */
+  readonly readOutcomeTimers?:
+    | ((turn: BotGroupService.BotGroupDispatchTurn) => Effect.Effect<{
+        readonly runWaitStartedAt: string;
+        readonly terminalObservedAt: string | null;
+      } | null>)
+    | undefined;
+  /** Test seam for the two grace windows; production reads the same defaults as reconciliation. */
+  readonly modelStartGraceMs?: number | undefined;
+  readonly finalReplyGraceMs?: number | undefined;
 }
 
 const BOT_GROUP_TURN_MESSAGE_PREFIX = "bot-group-turn-message:";
 
 /**
- * Reads the live thread run a dispatched group turn started: still in flight, finished with the
- * reply text the room should record, or gone. A missing thread, run or answer is a failure so
- * the turn settles instead of waiting on a run that will never post.
+ * Reads the live thread run a dispatched group turn started (spec M11 / F9). A projection that
+ * cannot be read stays `pending` so the reply is never swallowed by a transient failure; the two
+ * grace windows come from the same rules the outcome reconciler uses (timer A from the turn's own
+ * dispatch, timer B from the observed run end).
  */
 const makeBotGroupDispatchedTurnChecker = (
   services: BotGroupDispatchedTurnCheckerServices,
@@ -3735,6 +4068,14 @@ const makeBotGroupDispatchedTurnChecker = (
     if (threadId === undefined || threadId === null || threadId.length === 0) {
       return { status: "failed" as const, error: "dispatched_turn_without_thread" };
     }
+    const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
+    const timers =
+      services.readOutcomeTimers === undefined
+        ? null
+        : yield* services
+            .readOutcomeTimers(turn)
+            .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const dispatchedAtMillis = Date.parse(timers?.runWaitStartedAt ?? turn.turn.startedAt);
     const projection = yield* services.threadManagement
       .getThreadProjection(ThreadId.make(threadId))
       .pipe(
@@ -3752,26 +4093,55 @@ const makeBotGroupDispatchedTurnChecker = (
               }).pipe(Effect.as(null)),
         ),
       );
-    if (projection === null) {
-      return { status: "failed" as const, error: "dispatched_thread_projection_unavailable" };
-    }
-    const extraction = BotRunOutcomeService.extractSettledRunOutcome(projection, {
+    const observation = BotRunOutcomeService.classifyRunObservation(projection, {
       runId: turn.turn.dispatchedRunId ?? null,
       userMessageId: `${BOT_GROUP_TURN_MESSAGE_PREFIX}${turn.turn.turnId}`,
+      threadId,
+      readError: `Dispatched thread ${threadId} could not be read.`,
     });
-    switch (extraction.kind) {
+    const modelStartGraceMs =
+      services.modelStartGraceMs ?? BotRunOutcomeService.BOT_OUTCOME_MODEL_START_GRACE_MS;
+    const finalReplyGraceMs =
+      services.finalReplyGraceMs ?? BotRunOutcomeService.BOT_OUTCOME_FINAL_REPLY_GRACE_MS;
+    switch (observation.kind) {
+      case "unreadable":
+      case "environment_mismatch":
       case "pending":
         return { status: "pending" as const };
-      case "missing_run":
+      case "run_not_found": {
+        if (
+          !Number.isFinite(dispatchedAtMillis) ||
+          nowMillis - dispatchedAtMillis < modelStartGraceMs
+        ) {
+          return { status: "pending" as const };
+        }
         return { status: "failed" as const, error: "dispatched_run_missing" };
+      }
       case "run_failed":
-        return { status: "failed" as const, error: `run_${extraction.runStatus}` };
-      case "missing_reply":
+        return { status: "failed" as const, error: `run_${observation.runStatus}` };
+      case "run_interrupted": {
+        // A continuation may still answer inside timer B; only then is the turn interrupted.
+        const anchor = BotRunOutcomeService.finalReplyAnchorMs(
+          observation.completedAt,
+          timers?.terminalObservedAt,
+          nowMillis,
+        );
+        if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
+        return { status: "failed" as const, error: `run_${observation.runStatus}` };
+      }
+      case "run_completed_no_reply": {
+        const anchor = BotRunOutcomeService.finalReplyAnchorMs(
+          observation.completedAt,
+          timers?.terminalObservedAt,
+          nowMillis,
+        );
+        if (nowMillis - anchor < finalReplyGraceMs) return { status: "pending" as const };
         return { status: "failed" as const, error: "missing_run_assistant_reply" };
+      }
       case "settled":
-        return extraction.quiet
+        return observation.quiet
           ? { status: "quiet" as const }
-          : { status: "completed" as const, text: extraction.finalText };
+          : { status: "completed" as const, text: observation.finalText };
     }
   });
 
@@ -4361,6 +4731,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
 
   // Every consumer that starts a native run records its outcome here; one reconciler settles
   // them all so automation, connector and group replies share the same terminal-state rules.
+  const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+
   const runOutcomeStats = database.enabled
     ? yield* runOutcomes
         .reconcileOutcomes({
@@ -4371,6 +4743,25 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               String(currentEnvironmentId),
               envId,
               threadId,
+            ),
+          readOutcomeProjection: (outcome) =>
+            readBotThreadProjection(
+              threadManagement,
+              String(currentEnvironmentId),
+              outcome.environmentId,
+              outcome.threadId,
+              {
+                read: makeRemoteProjectionReader({
+                  peerLinks,
+                  database,
+                  localMachineId: String(currentEnvironmentId),
+                })(
+                  outcome.botId,
+                  outcome.commandId,
+                  outcome.userMessageId,
+                  outcome.answeringRunId ?? outcome.rootRunId,
+                ),
+              },
             ),
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, String(currentEnvironmentId)),
@@ -4411,7 +4802,38 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   const groupChecker =
     threadManagement === undefined
       ? undefined
-      : makeBotGroupDispatchedTurnChecker({ threadManagement });
+      : makeBotGroupDispatchedTurnChecker({
+          threadManagement,
+          // The registered outcome is the durable timer-A anchor for this turn's run.
+          readOutcomeTimers: (turn) =>
+            database
+              .transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{
+                      readonly run_wait_started_at: string;
+                      readonly terminal_observed_at: string | null;
+                    }>`
+                    SELECT run_wait_started_at, terminal_observed_at FROM bot_run_outcomes
+                    WHERE command_id = ${`bot-group-turn:${turn.turn.turnId}`}
+                      AND consumer_kind = 'group'
+                    LIMIT 1
+                  `,
+                ),
+              )
+              .pipe(
+                Effect.map((rows) =>
+                  rows[0] === undefined
+                    ? null
+                    : {
+                        runWaitStartedAt: rows[0].run_wait_started_at,
+                        terminalObservedAt: rows[0].terminal_observed_at,
+                      },
+                ),
+                Effect.orElseSucceed(() => null),
+              ),
+        });
   const groupTurns = database.enabled
     ? yield* botGroups
         .drivePendingGroupTurns({
@@ -4599,6 +5021,31 @@ export const layerServerIntegrations: Layer.Layer<
               commandId,
               chatId: chat.chatId,
             }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+            // #6: a forwarded run needs its own H-side result row, or a lost reply leaves the
+            // automation with nothing to reconcile and a frozen action to re-fire.
+            yield* recordForwardedRunOutcome({
+              runOutcomes,
+              botId: bot.botId,
+              commandId,
+              userMessageId: forwarded.userMessageId,
+              consumerKind: "automation",
+              consumerRef: {
+                automationRunId: input.run.runId,
+                automationId: input.automation.automationId,
+                wakeBot: input.wakeBot,
+              },
+              forwarded,
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Forwarded automation outcome could not be recorded", {
+                      botId: bot.botId,
+                      automationRunId: input.run.runId,
+                      cause,
+                    }),
+              ),
+            );
             return {
               environmentId: forwarded.executedOnMachineId,
               threadId: forwarded.threadId,
@@ -4681,6 +5128,77 @@ export const layerServerIntegrations: Layer.Layer<
               }),
         ),
       );
+
+    /**
+     * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
+     * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
+     * group rooms are excluded, since they are not personal memory (spec M10).
+     */
+    const readTidyUpChats: NonNullable<
+      BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
+    > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
+      const chats = yield* repository
+        .listChats(input.botId)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+      const eligible = chats.filter((chat) => {
+        if (chat.kind === "group" || chat.status !== "open") return false;
+        // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
+        const metadata = chat.metadata ?? {};
+        if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
+        return true;
+      });
+      // A chat qualifies when its newest segment is inside the window. A row that arrived late is
+      // still read: it is marked `late` and its arrival time is what counts for the window, so a
+      // delayed report can never be skipped just because its own timestamp is older.
+      const perChat = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly chat_id: string;
+                readonly latest_at: string | null;
+              }>`
+              SELECT chat_id, MAX(
+                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
+              ) AS latest_at
+              FROM bot_chat_history_segments
+              GROUP BY chat_id
+            `,
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => []));
+      const latestByChat = new Map(
+        perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
+      );
+      const mirror = Option.getOrUndefined(
+        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+      );
+      if (mirror === undefined) return [];
+      const selected = eligible
+        .filter((chat) => {
+          const latest = latestByChat.get(chat.chatId);
+          return (
+            latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis
+          );
+        })
+        .sort((left, right) => {
+          const leftAt = latestByChat.get(left.chatId) ?? 0;
+          const rightAt = latestByChat.get(right.chatId) ?? 0;
+          return rightAt - leftAt;
+        })
+        .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
+      const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
+      for (const chat of selected) {
+        const segments = yield* mirror
+          .readChatHistory({ chatId: chat.chatId })
+          .pipe(Effect.orElseSucceed(() => []));
+        const lines = ownerChatLines(segments);
+        if (lines.length === 0) continue;
+        result.push({ title: chat.title ?? null, lines });
+      }
+      return result;
+    });
 
     const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
 
@@ -4831,7 +5349,35 @@ export const layerServerIntegrations: Layer.Layer<
             text,
             commandId,
             chatId: home.chatId,
+            // A look keeps its read-only mode on whichever machine runs it.
+            sessionMode: "look_around",
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
+          yield* recordForwardedRunOutcome({
+            runOutcomes,
+            botId: bot.botId,
+            commandId,
+            userMessageId: forwarded.userMessageId,
+            consumerKind: "look_around",
+            consumerRef: {
+              automationRunId: input.runId,
+              botId: bot.botId,
+              chatId: forwarded.chatId,
+              focus: input.focus,
+              ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+            },
+            forwarded,
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
+                    botId: bot.botId,
+                    automationRunId: input.runId,
+                    cause,
+                  }),
+            ),
+          );
           return {
             environmentId: forwarded.executedOnMachineId,
             threadId: forwarded.threadId,
@@ -4982,12 +5528,14 @@ export const layerServerIntegrations: Layer.Layer<
           const upkeepChat = yield* botConversation
             .ensureProactiveChat(bot.botId, "tidy_up")
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          // `reply_only` travels with the intent, so the relocated bot keeps its tool-free mode.
           const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
             botId: bot.botId,
             text: input.prompt,
             commandId: `bot-tidy-up:${NodeCrypto.randomUUID()}`,
             chatId: upkeepChat.chatId,
-            timeoutMs: 45_000,
+            sessionMode: "reply_only",
+            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           return forwarded.replyText;
         }
@@ -5046,7 +5594,7 @@ export const layerServerIntegrations: Layer.Layer<
             projectId: shell.projectId,
             threadId: ThreadId.make(threadId),
             runId: nativeRunId,
-            timeoutMs: 45_000,
+            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
           })
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         if (waited.timedOut) {
@@ -5112,6 +5660,7 @@ export const layerServerIntegrations: Layer.Layer<
         observeOpenThreads,
         dispatchLookAround,
         runTidyUpModelTurn,
+        readTidyUpChats,
       }),
       Layer.succeed(ThreadObserverService.ThreadObserverService, threadObserver),
     ).pipe(

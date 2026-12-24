@@ -336,8 +336,11 @@ it.effect("executes locally when this machine is the active coordinator", () =>
             run: null,
             timedOut: false,
           }),
+        // A real projection always carries the run itself; settlement matches on it, never on
+        // message position.
         getThreadProjection: () =>
           Effect.succeed({
+            runs: [{ id: RunId.make("run-local"), status: "completed" }],
             messages: [
               {
                 id: MessageId.make("assistant-local"),
@@ -1194,13 +1197,15 @@ it.effect(
           `;
           assert.equal(conflictRows[0]?.status, "conflict");
 
-          // A baseVersion-less remote write is refused before anything is sent.
+          // A baseVersion-less remote write is refused before anything is sent. The field is
+          // required by the contract, so the call is cast to keep exercising the runtime guard an
+          // older or hand-written client could still hit.
           const noVersion = yield* Effect.flip(
             mcp.writeMemory(scope, {
               clientRequestId: "intent-no-version",
               path: "MEMORY.md",
               content: "no version",
-            }),
+            } as unknown as Parameters<typeof mcp.writeMemory>[1]),
           );
           assert.equal(noVersion._tag, "OrchestratorMcpFailure");
           assert.isTrue(env.stateDir.length > 0);

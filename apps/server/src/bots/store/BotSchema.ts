@@ -1613,6 +1613,222 @@ export const BOT_V8_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V8,
 ];
 
+/**
+ * The result columns of the 2D′ settlement model (spec M2). Writing them as a list keeps the V9
+ * rebuild, the runtime DDL in `BotRunOutcomeService`, and the backup import mapping in one place.
+ */
+export const BOT_RUN_OUTCOME_RESULT_STATES = [
+  "pending",
+  "success",
+  "quiet",
+  "failed",
+  "interrupted",
+  "unknown",
+] as const;
+
+/**
+ * Consumer kinds that can still register an outcome. `sidechat_close` and `tidy_up` are gone: no
+ * production caller ever registered them and no deliverer exists (spec M13 / §19.3). `first_run`
+ * stays because the first-greeting flow (F11) may still need it.
+ */
+export const BOT_RUN_OUTCOME_CONSUMER_KINDS = [
+  "group",
+  "automation",
+  "connector",
+  "first_run",
+  "look_around",
+] as const;
+
+const OUTCOME_RESULT_STATE_CHECK = BOT_RUN_OUTCOME_RESULT_STATES.map((state) => `'${state}'`).join(
+  ", ",
+);
+const OUTCOME_CONSUMER_KIND_CHECK = BOT_RUN_OUTCOME_CONSUMER_KINDS.map((kind) => `'${kind}'`).join(
+  ", ",
+);
+
+const createBotRunOutcomesV9Sql = (table: string): string =>
+  `
+  CREATE TABLE ${table} (
+    outcome_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    environment_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    user_message_id TEXT,
+    consumer_kind TEXT NOT NULL CHECK (consumer_kind IN (${OUTCOME_CONSUMER_KIND_CHECK})),
+    consumer_ref_json TEXT NOT NULL,
+    result_state TEXT NOT NULL CHECK (result_state IN (${OUTCOME_RESULT_STATE_CHECK})),
+    result_revision INTEGER NOT NULL DEFAULT 0,
+    final_text TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    settled_at TEXT,
+    delivered_at TEXT,
+    run_wait_started_at TEXT NOT NULL,
+    terminal_observed_at TEXT,
+    root_run_id TEXT,
+    answering_run_id TEXT,
+    continuations_json TEXT NOT NULL DEFAULT '[]',
+    execution_environment_id TEXT,
+    execution_epoch INTEGER,
+    execution_generation INTEGER,
+    binding_id TEXT,
+    binding_version INTEGER,
+    control_version INTEGER,
+    origin_action_id TEXT,
+    delivery_action_id TEXT,
+    next_check_at TEXT,
+    archived_at TEXT,
+    evidence_json TEXT
+  )
+`.trim();
+
+/** A pre-V9 row becomes the six-state model without losing anything (spec M2.2). */
+const legacyResultStateSql = (hasStatus: boolean, hasQuiet: boolean): string => {
+  if (!hasStatus) return "'pending'";
+  const quiet = hasQuiet ? "quiet = 1" : "0 = 1";
+  return `
+  CASE
+    WHEN status = 'pending' THEN 'pending'
+    WHEN status = 'delivered' AND ${quiet} THEN 'quiet'
+    WHEN status = 'delivered' THEN 'success'
+    WHEN status = 'settled' AND ${quiet} THEN 'quiet'
+    WHEN status = 'settled' THEN 'success'
+    WHEN status = 'cancelled' THEN 'interrupted'
+    ELSE 'failed'
+  END`.trim();
+};
+
+/**
+ * `sidechat_close` and `tidy_up` are retired consumer kinds (spec M13 / §19.3). A retired row keeps
+ * its data and its unique business key by moving to `first_run` — the only remaining kind without a
+ * production producer — instead of the migration deleting rows or failing on them.
+ */
+const legacyConsumerKindSql = `
+  CASE
+    WHEN consumer_kind IN (${OUTCOME_CONSUMER_KIND_CHECK}) THEN consumer_kind
+    ELSE 'first_run'
+  END`.trim();
+
+/**
+ * Brings `bot_run_outcomes` to the six-state settlement shape (spec M2 / §19.1). Safe to run on
+ * every layer build: a fresh store gets the table, a pre-V9 store is rebuilt with its rows mapped,
+ * and a V9 store only has its two indexes re-checked. Both the migration and the runtime DDL call
+ * it, so there is one definition of the table.
+ */
+export const ensureBotRunOutcomeSettlementSchema = Effect.fn(
+  "BotSchema.ensureBotRunOutcomeSettlementSchema",
+)(function* (sql: SqlClient.SqlClient) {
+  const ensureIndexes = Effect.gen(function* () {
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_run_outcomes_command_consumer_uidx
+      ON bot_run_outcomes (command_id, consumer_kind)
+    `;
+    yield* sql`DROP INDEX IF EXISTS bot_run_outcomes_pending_idx`;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_run_outcomes_pending_idx
+      ON bot_run_outcomes (result_state, environment_id, next_check_at)
+    `;
+    yield* sql`DROP INDEX IF EXISTS bot_run_outcomes_thread_run_idx`;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_run_outcomes_thread_run_idx
+      ON bot_run_outcomes (environment_id, thread_id, answering_run_id)
+    `;
+  });
+
+  if (!(yield* tableExists(sql, "bot_run_outcomes"))) {
+    yield* sql.unsafe(createBotRunOutcomesV9Sql("bot_run_outcomes"));
+    yield* ensureIndexes;
+    return;
+  }
+
+  const columns = yield* tableColumns(sql, "bot_run_outcomes");
+  // A store whose runtime already created the V9 shape keeps its rows untouched.
+  if (columns.has("result_state")) {
+    yield* ensureIndexes;
+    return;
+  }
+
+  const hasStatus = columns.has("status");
+  const hasQuiet = columns.has("quiet");
+  const hasRunId = columns.has("run_id");
+  yield* sql`DROP INDEX IF EXISTS bot_run_outcomes_command_consumer_uidx`;
+  yield* sql`DROP INDEX IF EXISTS bot_run_outcomes_pending_idx`;
+  yield* sql`DROP INDEX IF EXISTS bot_run_outcomes_thread_run_idx`;
+  yield* sql`DROP TABLE IF EXISTS bot_run_outcomes_v9`;
+  yield* sql.unsafe(createBotRunOutcomesV9Sql("bot_run_outcomes_v9"));
+  // `delivered_at` is preserved verbatim: it is the only proof a result reached its target.
+  // `settled_at` stays for terminal rows and is NULL for `unknown`, which is not terminal.
+  const runId = hasRunId ? "run_id" : "NULL";
+  const rootRunId = columns.has("root_run_id") ? `COALESCE(root_run_id, ${runId})` : runId;
+  const answeringRunId = columns.has("answering_run_id")
+    ? `COALESCE(answering_run_id, ${runId})`
+    : runId;
+  const continuations = columns.has("continuations_json")
+    ? "COALESCE(continuations_json, '[]')"
+    : "'[]'";
+  const executionEnvironment = columns.has("execution_environment_id")
+    ? "COALESCE(execution_environment_id, environment_id)"
+    : "environment_id";
+  const nullable = (column: string) => (columns.has(column) ? column : "NULL");
+  yield* sql.unsafe(`
+    INSERT INTO bot_run_outcomes_v9 (
+      outcome_id, bot_id, environment_id, thread_id, command_id, user_message_id,
+      consumer_kind, consumer_ref_json, result_state, result_revision, final_text,
+      error_code, error_message, created_at, updated_at, settled_at, delivered_at,
+      run_wait_started_at, terminal_observed_at, root_run_id, answering_run_id,
+      continuations_json, execution_environment_id, execution_epoch,
+      execution_generation, binding_id, binding_version, control_version,
+      origin_action_id, delivery_action_id, next_check_at, archived_at, evidence_json
+    )
+    SELECT
+      outcome_id, bot_id, environment_id, thread_id, command_id, user_message_id,
+      ${legacyConsumerKindSql}, consumer_ref_json,
+      ${legacyResultStateSql(hasStatus, hasQuiet)},
+      0, final_text, error_code, error_message, created_at, updated_at, settled_at,
+      delivered_at, created_at, NULL, ${rootRunId}, ${answeringRunId}, ${continuations},
+      ${executionEnvironment}, NULL, ${nullable("execution_generation")},
+      ${nullable("binding_id")}, ${nullable("binding_version")},
+      ${nullable("binding_version")}, NULL, NULL, NULL, NULL, NULL
+    FROM bot_run_outcomes
+  `);
+  yield* sql`DROP TABLE bot_run_outcomes`;
+  yield* sql`ALTER TABLE bot_run_outcomes_v9 RENAME TO bot_run_outcomes`;
+  yield* ensureIndexes;
+});
+
+export const BOT_SCHEMA_MIGRATIONS_V9: BotPersistence.BotMigration = {
+  version: 9,
+  name: "BotRunOutcomeSettlement",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* ensureBotRunOutcomeSettlementSchema(sql);
+    // H's own result delivery must survive a coordinator epoch change, so the outbox states who
+    // owns each action and when it is next due (spec M7 / §18.4).
+    yield* addColumnIfMissing(
+      sql,
+      "bot_outbox_actions",
+      "authority",
+      "TEXT NOT NULL DEFAULT 'coordinator' CHECK (authority IN ('coordinator', 'home'))",
+    );
+    yield* addColumnIfMissing(sql, "bot_outbox_actions", "next_attempt_at", "TEXT");
+    // Tidy-up's read position: `through` is the last successfully processed instant, `first_from`
+    // the start of the first run that did not finish. A failed run never moves either (M10).
+    yield* addColumnIfMissing(sql, "bot_look_around_state", "tidy_through_ms", "INTEGER");
+    yield* addColumnIfMissing(sql, "bot_look_around_state", "tidy_first_from_ms", "INTEGER");
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_outbox_actions_authority_due
+      ON bot_outbox_actions (authority, status, next_attempt_at)
+    `;
+  }),
+};
+
+export const BOT_V9_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V9,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1622,4 +1838,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V6_MIGRATIONS,
   ...BOT_V7_MIGRATIONS,
   ...BOT_V8_MIGRATIONS,
+  ...BOT_V9_MIGRATIONS,
 ];

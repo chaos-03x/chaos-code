@@ -1485,7 +1485,8 @@ it.effect(
                 (sql) =>
                   sql`
                   UPDATE bot_run_outcomes
-                  SET status = 'settled', final_text = 'Frozen before backup', quiet = 0,
+                  SET result_state = 'success', result_revision = result_revision + 1,
+                      final_text = 'Frozen before backup',
                       settled_at = '2026-01-01T00:00:00.000Z'
                   WHERE outcome_id IN (
                     'outcome-restore-connector-settled',
@@ -1571,11 +1572,11 @@ it.effect(
                 (sql) =>
                   sql<{
                     readonly outcome_id: string;
-                    readonly status: string;
+                    readonly result_state: string;
                     readonly error_code: string | null;
                     readonly error_message: string | null;
                   }>`
-                    SELECT outcome_id, status, error_code, error_message
+                    SELECT outcome_id, result_state, error_code, error_message
                     FROM bot_run_outcomes
                     WHERE outcome_id LIKE 'outcome-restore-%'
                     ORDER BY outcome_id ASC
@@ -1584,7 +1585,12 @@ it.effect(
             );
             assert.lengthOf(restoredOutcomes, frozenOutcomeIds.length);
             for (const outcome of restoredOutcomes) {
-              assert.equal(outcome.status, "cancelled");
+              // Only the not-yet-finished results are retired; a finished one keeps its verdict.
+              if (outcome.outcome_id.endsWith("-settled")) {
+                assert.equal(outcome.result_state, "success");
+                continue;
+              }
+              assert.equal(outcome.result_state, "interrupted");
               assert.equal(outcome.error_code, "frozen_after_restore");
               assert.equal(outcome.error_message, "Frozen after backup restore");
             }
@@ -4293,6 +4299,32 @@ const seedConversationBinding = (input: {
   readonly threadId: string;
 }) => seedChatBinding({ ...input, status: "ready", isCurrent: true });
 
+/**
+ * Ages every open group outcome past both grace windows. A projection that lost its run, or a
+ * completed run with no reply, is only a failure after its own window (F9), so the test moves the
+ * timers instead of the clock. `it.effect` runs on the test clock, which sits at the epoch.
+ */
+/** Far enough before the test clock's epoch that both grace windows are spent. */
+const AGED_INSTANT = "1900-01-01T00:00:00.000Z";
+
+const expireGroupTurnGraceWindows = () =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql`
+          UPDATE bot_run_outcomes
+          SET
+            run_wait_started_at = ${AGED_INSTANT},
+            terminal_observed_at = ${AGED_INSTANT}
+          WHERE consumer_kind = 'group' AND result_state = 'pending'
+        `,
+      ),
+    );
+  });
+
 const botThreadControlRows = (threadId: string) =>
   Effect.gen(function* () {
     const database = yield* BotDatabase.BotDatabase;
@@ -4942,7 +4974,8 @@ it.effect(
           assert.equal(state.turns[0]?.status, "completed");
           assert.lengthOf(state.activeTurns, 0);
 
-          // The run is gone from the projection: the turn fails instead of waiting forever.
+          // The run is gone from the projection. Timer A keeps the turn dispatched first, so a
+          // projection that merely lost the run cannot fail it early (F9 / spec M3).
           yield* groups.sendMessage({
             groupId: group.id,
             senderKind: "user",
@@ -4951,6 +4984,12 @@ it.effect(
           });
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           projections[groupThreadId] = { runs: [], messages: [] };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const stillWaiting = yield* groups.getTurnState(group.id);
+          assert.equal(stillWaiting.turns[1]?.status, "dispatched");
+          // Once the model-start window has passed without a run, the turn fails instead of
+          // waiting forever.
+          yield* expireGroupTurnGraceWindows();
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const afterGone = yield* groups.getTurnState(group.id);
           assert.equal(afterGone.turns[1]?.status, "failed");
@@ -4989,6 +5028,10 @@ it.effect(
               },
             ],
           };
+          // Observing the completed run starts timer B; the turn is not failed on first sight.
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal((yield* groups.getTurnState(group.id)).turns[2]?.status, "dispatched");
+          yield* expireGroupTurnGraceWindows();
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const afterMissingReply = yield* groups.getTurnState(group.id);
           assert.equal(afterMissingReply.turns[2]?.status, "failed");
@@ -5253,6 +5296,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "after-old",
             path: "MEMORY.md",
             content: "former coordinator wrote this (old session)",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(oldSessionResult));
@@ -5285,6 +5329,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "after",
             path: "MEMORY.md",
             content: "former coordinator wrote this",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(result));
@@ -5376,6 +5421,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
             clientRequestId: "review-worker-write",
             path: "MEMORY.md",
             content: "worker must not write memory",
+            baseVersion: 0,
           }),
         );
         assert.isTrue(Exit.isFailure(workerWrite));
@@ -5440,6 +5486,7 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
           clientRequestId: "review-b-write",
           path: "MEMORY.md",
           content: "written by verified B",
+          baseVersion: 1,
         });
         const finalContent = yield* client[WS_METHODS.botHomeFileRead]({
           botId,
@@ -5744,7 +5791,8 @@ it.effect(
           assert.equal(failed?.status, "failed");
           assert.equal(failed?.executionStatus, "failed");
           assert.equal(failed?.errorCode, "run_failed");
-          assert.equal(failed?.errorMessage, "Native automation run failed");
+          // The settlement's own evidence travels with the failure instead of a generic label.
+          assert.include(failed?.errorMessage ?? "", "provider reported the run as failed");
         }),
       { wiredAutomation: true, nativeProjections: projections },
     );
@@ -6040,6 +6088,11 @@ it.effect(
               },
             ],
           };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          // A cancelled run is `interrupted`, not a provider failure: timer B comes first so a
+          // continuation can still answer.
+          assert.equal((yield* groups.getTurnState(groupA.id)).turns[2]?.status, "dispatched");
+          yield* expireGroupTurnGraceWindows();
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           assert.equal((yield* groups.getTurnState(groupA.id)).turns[2]?.status, "failed");
           assert.lengthOf(yield* groups.listMessages(groupA.id), 4);
@@ -6364,9 +6417,13 @@ it.effect(
 );
 
 it.effect(
-  "R2 P1-3: a group dispatched-turn checker fails its turn when projection reads fail",
+  "R2 P1-3: a group dispatched-turn checker keeps its turn dispatched while projection reads fail",
   () => {
     const failingProjectionThreads: Array<string> = [];
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
     return withBotWsClient(
       stage2Scopes,
       ({ client }) =>
@@ -6391,12 +6448,34 @@ it.effect(
           const threadId = dispatched?.dispatchedThreadId ?? "";
           assert.isTrue(threadId.length > 0);
           failingProjectionThreads.push(threadId);
+          // F9: an unreadable projection is inconclusive, never a failed run or a lost reply.
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
           const after = (yield* groups.getTurnState(group.id)).turns[0];
-          assert.equal(after?.status, "failed");
-          assert.lengthOf((yield* groups.getTurnState(group.id)).activeTurns, 0);
+          assert.equal(after?.status, "dispatched");
+          assert.lengthOf((yield* groups.getTurnState(group.id)).activeTurns, 1);
+          // Reads recover and the run has its answer: the same turn records it, so the transient
+          // read failure swallowed nothing.
+          failingProjectionThreads.length = 0;
+          const runId = after?.dispatchedRunId ?? "run:bots-ws-test";
+          projections[threadId] = {
+            runs: [{ id: runId, status: "completed" }],
+            messages: [
+              {
+                id: "message:r2-checker-recovered",
+                role: "assistant",
+                runId,
+                text: "Recovered reply",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const recovered = (yield* groups.getTurnState(group.id)).turns[0];
+          assert.equal(recovered?.status, "completed");
+          const messages = yield* groups.listMessages(group.id);
+          assert.equal(messages.at(-1)?.text, "Recovered reply");
         }),
-      { wiredAutomation: true, failingProjectionThreads },
+      { wiredAutomation: true, failingProjectionThreads, nativeProjections: projections },
     );
   },
 );
@@ -6454,7 +6533,15 @@ it.effect("R2 P0-1: reconcile skips outcomes until the bot is the active local c
         const recoveringTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         assert.equal(recoveringTick.runOutcomes.delivered, 0);
         assert.equal(recoveringTick.runOutcomes.settled, 0);
-        assert.equal((yield* runOutcomes.getOutcome(outcome.outcomeId))?.status, "pending");
+        assert.equal((yield* runOutcomes.getOutcome(outcome.outcomeId))?.resultState, "pending");
+        // A deferred row is only re-scanned when its own next check is due.
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE bot_run_outcomes SET next_check_at = NULL WHERE result_state = 'pending'`,
+          ),
+        );
 
         yield* database.transaction(
           Effect.flatMap(
@@ -6470,9 +6557,12 @@ it.effect("R2 P0-1: reconcile skips outcomes until the bot is the active local c
         const activeTick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         assert.isAtLeast(activeTick.runOutcomes.settled + activeTick.runOutcomes.failed, 1);
         const after = yield* runOutcomes.getOutcome(outcome.outcomeId);
-        assert.equal(after?.status, "failed");
+        // The reply settled the run; the group consumer then refused it as a permanent delivery
+        // failure, so the result keeps its verdict and the delivery stays unconfirmed.
+        assert.equal(after?.resultState, "success");
+        assert.equal(after?.finalText, "Gate reply");
         assert.equal(after?.errorCode, "group_not_found");
-        assert.isNotNull(after?.deliveredAt);
+        assert.isNull(after?.deliveredAt);
       }),
     { wiredAutomation: true, nativeProjections: projections },
   );
@@ -6730,9 +6820,12 @@ it.effect(
                 `bot-connector:telegram:tg-r2-fail-account:${eventId}`,
                 "connector",
               );
-              assert.equal(outcome?.status, "failed");
-              assert.equal(outcome?.errorCode, "reply_unknown");
-              assert.isNotNull(outcome?.deliveredAt);
+              // The run succeeded; the send's fate is unknown, so it stops auto-retry, stays
+              // un-delivered for review, and the reply itself is still readable.
+              assert.equal(outcome?.resultState, "success");
+              assert.equal(outcome?.finalText, "This reply will fail");
+              assert.equal(outcome?.errorCode, "unknown_outcome_requires_review");
+              assert.isNull(outcome?.deliveredAt);
               assert.lengthOf(mock.sends(), 1);
               yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
               assert.lengthOf(mock.sends(), 1);

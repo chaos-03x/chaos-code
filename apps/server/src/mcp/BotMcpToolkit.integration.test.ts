@@ -824,7 +824,7 @@ it.effect("a bound session writes and reads bot memory with baseVersion checks",
 
       const written = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "write-1", path: memoryPath, content: "first" },
+        { clientRequestId: "write-1", path: memoryPath, content: "first", baseVersion: 0 },
         boundScope,
       );
       expect(written.isError).toBe(false);
@@ -907,7 +907,7 @@ it.effect("P0-2: MCP writes fail while a maintenance restore holds the gate", ()
       const blocked = yield* gate.runExclusive(
         callTool(
           "bot_memory_write",
-          { clientRequestId: "gated-write", path: memoryPath, content: "blocked" },
+          { clientRequestId: "gated-write", path: memoryPath, content: "blocked", baseVersion: 0 },
           boundScope,
         ),
       );
@@ -938,7 +938,7 @@ it.effect("P0-2: MCP writes fail while a maintenance restore holds the gate", ()
       // The identical write is accepted once the restore releases the gate.
       const allowed = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "gated-write", path: memoryPath, content: "allowed" },
+        { clientRequestId: "gated-write", path: memoryPath, content: "allowed", baseVersion: 0 },
         boundScope,
       );
       expect(allowed.isError).toBe(false);
@@ -980,7 +980,7 @@ it.effect("replays the same clientRequestId after reopen without a duplicate rev
         });
         const written = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "persist-1", path: memoryPath, content: "durable" },
+          { clientRequestId: "persist-1", path: memoryPath, content: "durable", baseVersion: 0 },
           boundScope,
         );
         expect(written.isError).toBe(false);
@@ -1018,7 +1018,7 @@ it.effect("replays the same clientRequestId after reopen without a duplicate rev
       yield* Effect.gen(function* () {
         const replay = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "persist-1", path: memoryPath, content: "durable" },
+          { clientRequestId: "persist-1", path: memoryPath, content: "durable", baseVersion: 0 },
           boundScope,
         );
         expect(replay.isError).toBe(false);
@@ -1083,14 +1083,14 @@ it.effect("rejects reusing a clientRequestId for different content", () =>
 
       const first = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "dup-key", path: memoryPath, content: "alpha" },
+        { clientRequestId: "dup-key", path: memoryPath, content: "alpha", baseVersion: 0 },
         boundScope,
       );
       expect(first.isError).toBe(false);
 
       const conflict = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "dup-key", path: memoryPath, content: "beta" },
+        { clientRequestId: "dup-key", path: memoryPath, content: "beta", baseVersion: 0 },
         boundScope,
       );
       expect(conflict.isError).toBe(true);
@@ -1127,7 +1127,7 @@ it.effect("rejects unbound threads and mismatched session credentials", () =>
 
       const unboundWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "unbound-write", path: memoryPath, content: "nope" },
+        { clientRequestId: "unbound-write", path: memoryPath, content: "nope", baseVersion: 0 },
         ordinaryScope,
       );
       expect(unboundWrite.isError).toBe(true);
@@ -1155,7 +1155,7 @@ it.effect("rejects unbound threads and mismatched session credentials", () =>
       const mismatchedSession = threadScope(boundThreadId, "session-someone-else");
       const sessionWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "wrong-session", path: memoryPath, content: "nope" },
+        { clientRequestId: "wrong-session", path: memoryPath, content: "nope", baseVersion: 0 },
         mismatchedSession,
       );
       expect(sessionWrite.isError).toBe(true);
@@ -1197,7 +1197,7 @@ it.effect("rejects stale epoch bindings after the bot's active epoch advances", 
 
       const accepted = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "epoch-1", path: memoryPath, content: "before" },
+        { clientRequestId: "epoch-1", path: memoryPath, content: "before", baseVersion: 0 },
         boundScope,
       );
       expect(accepted.isError).toBe(false);
@@ -1224,7 +1224,7 @@ it.effect("rejects stale epoch bindings after the bot's active epoch advances", 
 
       const staleWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "epoch-2", path: memoryPath, content: "after" },
+        { clientRequestId: "epoch-2", path: memoryPath, content: "after", baseVersion: 0 },
         boundScope,
       );
       expect(staleWrite.isError).toBe(true);
@@ -1473,7 +1473,7 @@ it.effect("refuses writes for paused bots, inactive coordinators, and cross-bot 
       yield* setBotStatus("bot-1", "paused");
       const pausedWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "paused-1", path: memoryPath, content: "nope" },
+        { clientRequestId: "paused-1", path: memoryPath, content: "nope", baseVersion: 0 },
         boundScope,
       );
       expect(pausedWrite.isError).toBe(true);
@@ -1498,7 +1498,7 @@ it.effect("refuses writes for paused bots, inactive coordinators, and cross-bot 
       );
       const recoveringWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "recovering-1", path: memoryPath, content: "nope" },
+        { clientRequestId: "recovering-1", path: memoryPath, content: "nope", baseVersion: 0 },
         boundScope,
       );
       expect(recoveringWrite.isError).toBe(true);
@@ -1518,7 +1518,7 @@ it.effect("refuses writes for paused bots, inactive coordinators, and cross-bot 
       );
       const activeWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "active-1", path: memoryPath, content: "allowed" },
+        { clientRequestId: "active-1", path: memoryPath, content: "allowed", baseVersion: 0 },
         boundScope,
       );
       expect(activeWrite.isError).toBe(false);
@@ -1587,7 +1587,12 @@ it.effect(
         const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
         const initialWrite = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "authority-before", path: memoryPath, content: "before" },
+          {
+            clientRequestId: "authority-before",
+            path: memoryPath,
+            content: "before",
+            baseVersion: 0,
+          },
           boundScope,
         );
         expect(initialWrite.isError).toBe(false);
@@ -1617,7 +1622,12 @@ it.effect(
         const forgedScope = threadScope(forgedThreadId, "session-forged-on-a");
         const forgedWrite = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "authority-forged", path: memoryPath, content: "forged" },
+          {
+            clientRequestId: "authority-forged",
+            path: memoryPath,
+            content: "forged",
+            baseVersion: 0,
+          },
           forgedScope,
         );
         expect(forgedWrite.isError).toBe(true);
@@ -1628,7 +1638,12 @@ it.effect(
         });
         const staleWrite = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "authority-stale", path: memoryPath, content: "stale" },
+          {
+            clientRequestId: "authority-stale",
+            path: memoryPath,
+            content: "stale",
+            baseVersion: 0,
+          },
           boundScope,
         );
         expect(staleWrite.isError).toBe(true);
@@ -1668,7 +1683,13 @@ it.effect(
         };
         const bWrite = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "authority-b-write", path: memoryPath, content: "from B" },
+          {
+            clientRequestId: "authority-b-write",
+            path: memoryPath,
+            // A's successful write is revision 1 already, so B must name it as its basis.
+            content: "from B",
+            baseVersion: 1,
+          },
           bScope,
         );
         expect(bWrite.isError).toBe(false);
@@ -1747,6 +1768,7 @@ it.effect(
             clientRequestId: "worker-write-w",
             path: memoryPath,
             content: "worker must not write memory",
+            baseVersion: 0,
           },
           workerScope,
         );
@@ -1850,7 +1872,7 @@ it.effect(
         const coordinatorOnlyCalls = [
           [
             "bot_memory_write",
-            { clientRequestId: "work-memory", path: memoryPath, content: "nope" },
+            { clientRequestId: "work-memory", path: memoryPath, content: "nope", baseVersion: 0 },
           ],
           ["bot_chat_reset", { chatId: "chat-work-reset", title: "Reset by worker" }],
           [
@@ -1946,7 +1968,7 @@ it.effect(
           Effect.gen(function* () {
             const result = yield* callTool(
               "bot_memory_write",
-              { clientRequestId, path: memoryPath, content: "denied" },
+              { clientRequestId, path: memoryPath, content: "denied", baseVersion: 0 },
               boundScope,
             );
             expect(result.isError, clientRequestId).toBe(true);
@@ -1957,7 +1979,12 @@ it.effect(
           });
         const allowed = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "chat-binding-allowed", path: memoryPath, content: "allowed" },
+          {
+            clientRequestId: "chat-binding-allowed",
+            path: memoryPath,
+            content: "allowed",
+            baseVersion: 0,
+          },
           boundScope,
         );
         expect(allowed.isError).toBe(false);
@@ -2032,7 +2059,13 @@ it.effect(
         const plainScope = threadScope(plainThreadId, plainSessionId);
         const plainAllowed = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "plain-binding-allowed", path: memoryPath, content: "allowed" },
+          {
+            clientRequestId: "plain-binding-allowed",
+            path: memoryPath,
+            content: "allowed",
+            // Memory was already written earlier in this test, so the current revision is 1.
+            baseVersion: 1,
+          },
           plainScope,
         );
         expect(plainAllowed.isError).toBe(false);
@@ -2047,7 +2080,12 @@ it.effect(
         );
         const plainDenied = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "plain-binding-missing", path: memoryPath, content: "denied" },
+          {
+            clientRequestId: "plain-binding-missing",
+            path: memoryPath,
+            content: "denied",
+            baseVersion: 0,
+          },
           plainScope,
         );
         expect(plainDenied.isError).toBe(true);
@@ -2093,7 +2131,12 @@ it.effect(
           });
           const write = yield* callTool(
             "bot_memory_write",
-            { clientRequestId: `legacy-write-${index}`, path: memoryPath, content: "denied" },
+            {
+              clientRequestId: `legacy-write-${index}`,
+              path: memoryPath,
+              content: "denied",
+              baseVersion: 0,
+            },
             legacyScope,
           );
           expect(write.isError, bindingId).toBe(true);
@@ -2160,7 +2203,7 @@ it.effect("rejects a mismatched botId claim and keeps each bot's memory isolated
       const secondPath = "memory/second.md";
       const secondWritten = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "second-1", path: secondPath, content: "bot-2 secret" },
+        { clientRequestId: "second-1", path: secondPath, content: "bot-2 secret", baseVersion: 0 },
         secondScope,
       );
       expect(secondWritten.isError).toBe(false);
@@ -2188,6 +2231,7 @@ it.effect("rejects a mismatched botId claim and keeps each bot's memory isolated
           path: secondPath,
           content: "hijacked",
           botId: "bot-2",
+          baseVersion: 0,
         },
         boundScope,
       );
@@ -2228,7 +2272,7 @@ it.effect("undoes bot memory revisions idempotently with clientRequestId", () =>
       });
       const first = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "m-1", path: memoryPath, content: "# v1" },
+        { clientRequestId: "m-1", path: memoryPath, content: "# v1", baseVersion: 0 },
         boundScope,
       );
       expect(first.isError).toBe(false);
@@ -3256,7 +3300,7 @@ it.effect("rejects traversal and absolute Bot Home paths on read and write", () 
 
         const write = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: `bad-${path}`, path, content: "nope" },
+          { clientRequestId: `bad-${path}`, path, content: "nope", baseVersion: 0 },
           boundScope,
         );
         expect(write.isError).toBe(true);
@@ -3293,7 +3337,12 @@ it.effect("keeps MCP memory in the read-only snapshot across an A to B coordinat
 
       const first = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "switch-write-1", path: homePath, content: "# Committed on A\n" },
+        {
+          clientRequestId: "switch-write-1",
+          path: homePath,
+          content: "# Committed on A\n",
+          baseVersion: 0,
+        },
         boundScope,
       );
       expect(first.isError).toBe(false);
@@ -3348,7 +3397,12 @@ it.effect("keeps MCP memory in the read-only snapshot across an A to B coordinat
 
       const staleWrite = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "switch-write-late", path: homePath, content: "# Late from A\n" },
+        {
+          clientRequestId: "switch-write-late",
+          path: homePath,
+          content: "# Late from A\n",
+          baseVersion: 0,
+        },
         boundScope,
       );
       expect(staleWrite.isError).toBe(true);
@@ -3400,7 +3454,12 @@ it.effect(
         const handoffScope = threadScope(handoffThreadId, handoffProviderSessionId);
         const beforeIssue = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "handoff-before-issue", path: memoryPath, content: "too early" },
+          {
+            clientRequestId: "handoff-before-issue",
+            path: memoryPath,
+            content: "too early",
+            baseVersion: 0,
+          },
           handoffScope,
         );
         expect(beforeIssue.isError).toBe(true);
@@ -3435,7 +3494,12 @@ it.effect(
 
         const deniedWrite = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "handoff-write", path: memoryPath, content: "from handoff" },
+          {
+            clientRequestId: "handoff-write",
+            path: memoryPath,
+            content: "from handoff",
+            baseVersion: 0,
+          },
           handoffScope,
         );
         expect(deniedWrite.isError).toBe(true);
@@ -3459,7 +3523,7 @@ it.effect(
         const spoofedScope = threadScope(handoffThreadId, "session-someone-else");
         const spoofed = yield* callTool(
           "bot_memory_write",
-          { clientRequestId: "handoff-spoof", path: memoryPath, content: "stolen" },
+          { clientRequestId: "handoff-spoof", path: memoryPath, content: "stolen", baseVersion: 0 },
           spoofedScope,
         );
         expect(spoofed.isError).toBe(true);
@@ -3498,7 +3562,7 @@ it.effect("initializes memory tools on the V1 BotDatabase scaffold", () =>
       });
       const written = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "v1-write", path: memoryPath, content: "v1 scaffold" },
+        { clientRequestId: "v1-write", path: memoryPath, content: "v1 scaffold", baseVersion: 0 },
         boundScope,
       );
       expect(written.isError).toBe(false);
@@ -4675,7 +4739,7 @@ it.effect("bot_suggest records suggestions in a look-around session that cannot 
 
       const writeRefused = yield* callTool(
         "bot_memory_write",
-        { clientRequestId: "look-write", path: memoryPath, content: "nope" },
+        { clientRequestId: "look-write", path: memoryPath, content: "nope", baseVersion: 0 },
         boundScope,
       );
       expect(writeRefused.isError).toBe(true);

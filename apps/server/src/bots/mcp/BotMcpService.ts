@@ -2276,7 +2276,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       LIMIT 1
     `;
     const currentVersion = fileRows[0]?.revision ?? 0;
-    if (input.baseVersion !== undefined && input.baseVersion !== currentVersion) {
+    // `baseVersion` is required on every path, local included: an unchecked write could overwrite
+    // a newer revision a person already saw.
+    if (input.baseVersion !== currentVersion) {
       return yield* invalidRequest(
         `Version conflict for "${input.path}": baseVersion ${input.baseVersion} is stale; the latest revision is ${currentVersion}. Read it again and retry with a new clientRequestId.`,
       );

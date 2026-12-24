@@ -29,6 +29,18 @@ const LEGACY_V4_MIGRATIONS = [...LEGACY_V3_MIGRATIONS, ...BotSchema.BOT_V4_MIGRA
 
 const LEGACY_V5_MIGRATIONS = [...LEGACY_V4_MIGRATIONS, ...BotSchema.BOT_V5_MIGRATIONS];
 
+/** Everything up to V8: the store a real install has the moment before V9 runs. */
+const BOT_FULL_MIGRATIONS_BEFORE_V9 = [
+  ...BotPersistence.CORE_BOT_MIGRATIONS,
+  ...BotSchema.BOT_V2_MIGRATIONS,
+  ...BotSchema.BOT_V3_MIGRATIONS,
+  ...BotSchema.BOT_V4_MIGRATIONS,
+  ...BotSchema.BOT_V5_MIGRATIONS,
+  ...BotSchema.BOT_V6_MIGRATIONS,
+  ...BotSchema.BOT_V7_MIGRATIONS,
+  ...BotSchema.BOT_V8_MIGRATIONS,
+];
+
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -132,8 +144,8 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 8);
-      assert.equal(first.health.latestMigrationVersion, 8);
+      assert.equal(first.health.schemaVersion, 9);
+      assert.equal(first.health.latestMigrationVersion, 9);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -144,6 +156,7 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
         { version: 6, name: "BotFoldersAndOrder" },
         { version: 7, name: "BotCoordinatorActiveSwitch" },
         { version: 8, name: "BotSingleWriterHistoryOrder" },
+        { version: 9, name: "BotRunOutcomeSettlement" },
       ]);
       assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
       for (const column of [
@@ -307,7 +320,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 8);
+      assert.equal(upgraded.health.schemaVersion, 9);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -948,7 +961,7 @@ it.effect(
         );
 
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 8);
+        assert.equal(upgraded.health.schemaVersion, 9);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_proactive_settings");
         assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
@@ -1056,7 +1069,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 8);
+        assert.equal(upgraded.health.schemaVersion, 9);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_run_outcomes");
         assert.include(upgraded.tables, "bot_group_member_chats");
@@ -1167,7 +1180,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 8);
+        assert.equal(upgraded.health.schemaVersion, 9);
         assert.deepStrictEqual(upgraded.columns, [
           "bot_id",
           "chat_id",
@@ -1252,7 +1265,7 @@ it.effect("upgrades a v5 database to v6 with bot_folders and bot placement colum
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 8);
+      assert.equal(upgraded.health.schemaVersion, 9);
       assert.deepStrictEqual(upgraded.reapplied, []);
       assert.include(upgraded.tables, "bot_folders");
       for (const column of ["folder_id", "position", "pinned"]) {
@@ -1271,6 +1284,143 @@ it.effect("upgrades a v5 database to v6 with bot_folders and bot placement colum
       assert.equal(upgraded.invalidPinned._tag, "SqlError");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+    }),
+  ),
+);
+
+/**
+ * The V9 rebuild is the only path that turns a store's old `status`/`quiet` into the six-state model.
+ * Every legacy value must map to its documented successor, and the run identity must survive.
+ */
+it.effect("rebuilds a v8 bot_run_outcomes table into the six-state model without losing rows", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* openWith(
+        stateDir,
+        BOT_FULL_MIGRATIONS_BEFORE_V9,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const now = "2026-01-01T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO bots (bot_id, name, created_at, updated_at)
+                  VALUES ('bot-v9', 'V9', ${now}, ${now})
+                `;
+                const rows = [
+                  ["v9-pending", "pending", 0, null],
+                  ["v9-settled", "settled", 0, null],
+                  ["v9-quiet", "settled", 1, null],
+                  ["v9-failed", "failed", 0, null],
+                  ["v9-cancelled", "cancelled", 0, null],
+                  ["v9-delivered", "delivered", 0, now],
+                  ["v9-delivered-quiet", "delivered", 1, now],
+                ] as const;
+                for (const [outcomeId, status, quiet, deliveredAt] of rows) {
+                  yield* sql`
+                    INSERT INTO bot_run_outcomes (
+                      outcome_id, bot_id, environment_id, thread_id, command_id, run_id,
+                      consumer_kind, consumer_ref_json, status, final_text, quiet,
+                      created_at, updated_at, delivered_at
+                    ) VALUES (
+                      ${outcomeId}, 'bot-v9', 'env-old', 'thread-old', ${`cmd-${outcomeId}`},
+                      ${`run-${outcomeId}`}, 'group', '{"groupId":"group-v9"}', ${status},
+                      ${status === "settled" ? "Ready" : null}, ${quiet}, ${now}, ${now},
+                      ${deliveredAt}
+                    )
+                  `;
+                }
+                // A retired consumer kind must not make the rebuild fail, and its row is kept.
+                yield* sql`
+                  INSERT INTO bot_run_outcomes (
+                    outcome_id, bot_id, environment_id, thread_id, command_id, run_id,
+                    consumer_kind, consumer_ref_json, status, final_text, quiet,
+                    created_at, updated_at
+                  ) VALUES (
+                    'v9-retired', 'bot-v9', 'env-old', 'thread-old', 'cmd-v9-retired', 'run-v9-retired',
+                    'sidechat_close', '{}', 'settled', 'Retired kind', 0, ${now}, ${now}
+                  )
+                `;
+              }),
+            ),
+          );
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return {
+            health: yield* db.health,
+            rows: yield* db.transaction(
+              sqlRows<{
+                readonly outcome_id: string;
+                readonly result_state: string;
+                readonly root_run_id: string | null;
+                readonly answering_run_id: string | null;
+                readonly delivered_at: string | null;
+                readonly consumer_kind: string;
+                readonly run_wait_started_at: string;
+              }>`
+                SELECT outcome_id, result_state, root_run_id, answering_run_id, delivered_at,
+                  consumer_kind, run_wait_started_at
+                FROM bot_run_outcomes
+                ORDER BY outcome_id
+              `,
+            ),
+            columns: yield* db.transaction(columnNames("bot_run_outcomes")),
+            indexes: yield* db.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly name: string; readonly sql: string | null }>`
+                  SELECT name, sql FROM sqlite_master
+                  WHERE type = 'index' AND tbl_name = 'bot_run_outcomes'
+                  ORDER BY name
+                `,
+              ),
+            ),
+            checks: yield* db.transaction(integrityCheck),
+          };
+        }),
+      );
+
+      assert.isTrue(upgraded.health.ok);
+      assert.equal(upgraded.health.schemaVersion, 9);
+      // The old result columns are gone: the six-state column is now the only verdict.
+      assert.notInclude(upgraded.columns, "status");
+      assert.notInclude(upgraded.columns, "quiet");
+      assert.notInclude(upgraded.columns, "run_id");
+      const byId = new Map(upgraded.rows.map((row) => [row.outcome_id, row]));
+      const expectState = (outcomeId: string, resultState: string) =>
+        assert.equal(byId.get(outcomeId)?.result_state, resultState, outcomeId);
+      expectState("v9-pending", "pending");
+      expectState("v9-settled", "success");
+      expectState("v9-quiet", "quiet");
+      expectState("v9-failed", "failed");
+      expectState("v9-cancelled", "interrupted");
+      expectState("v9-delivered", "success");
+      expectState("v9-delivered-quiet", "quiet");
+      expectState("v9-retired", "success");
+      // A retired consumer kind is folded into `first_run` so no row is dropped.
+      assert.equal(byId.get("v9-retired")?.consumer_kind, "first_run");
+      // The run identity and delivery proof carry over.
+      assert.equal(byId.get("v9-settled")?.root_run_id, "run-v9-settled");
+      assert.equal(byId.get("v9-settled")?.answering_run_id, "run-v9-settled");
+      assert.equal(byId.get("v9-delivered")?.delivered_at, "2026-01-01T00:00:00.000Z");
+      assert.equal(byId.get("v9-pending")?.delivered_at, null);
+      // Timer A's anchor exists on every row, including migrated ones.
+      for (const row of upgraded.rows) assert.isNotEmpty(row.run_wait_started_at);
+
+      // Both legacy indexes are rebuilt on the new columns, never left dangling.
+      const indexSql = new Map(upgraded.indexes.map((index) => [index.name, index.sql ?? ""]));
+      assert.include(indexSql.get("bot_run_outcomes_pending_idx") ?? "", "result_state");
+      assert.include(indexSql.get("bot_run_outcomes_pending_idx") ?? "", "next_check_at");
+      assert.include(indexSql.get("bot_run_outcomes_thread_run_idx") ?? "", "answering_run_id");
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
     }),
   ),
 );

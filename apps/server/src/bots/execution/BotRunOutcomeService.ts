@@ -2,36 +2,80 @@
 import * as NodeCrypto from "node:crypto";
 
 import { isQuietBotResult, quietBotResultText } from "@t3tools/shared/botQuietResult";
-import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotSchema from "../store/BotSchema.ts";
+import {
+  BOT_RUN_OUTCOME_CONSUMER_KINDS,
+  BOT_RUN_OUTCOME_RESULT_STATES,
+} from "../store/BotSchema.ts";
 
-export const BOT_RUN_OUTCOME_CONSUMER_KINDS = [
-  "group",
-  "automation",
-  "connector",
-  "sidechat_close",
-  "first_run",
-  "look_around",
-  "tidy_up",
-] as const;
+export { BOT_RUN_OUTCOME_CONSUMER_KINDS, BOT_RUN_OUTCOME_RESULT_STATES };
+
 export type BotRunOutcomeConsumerKind = (typeof BOT_RUN_OUTCOME_CONSUMER_KINDS)[number];
 
-export type BotRunOutcomeStatus = "pending" | "settled" | "delivered" | "failed" | "cancelled";
+/** The six result states. `unknown` is not terminal: only new reliable evidence may leave it. */
+export type BotRunOutcomeResultState = (typeof BOT_RUN_OUTCOME_RESULT_STATES)[number];
+
+export const TERMINAL_RESULT_STATES: ReadonlySet<BotRunOutcomeResultState> = new Set([
+  "success",
+  "quiet",
+  "failed",
+  "interrupted",
+]);
+
+/**
+ * Legacy status words, derived for callers that predate the six-state model. Delivery is a fact on
+ * its own (`deliveredAt`), so `settled` / `delivered` only say whether a terminal result reached its
+ * target — never what the run itself produced.
+ */
+export type BotRunOutcomeStatus =
+  | "pending"
+  | "settled"
+  | "delivered"
+  | "failed"
+  | "cancelled"
+  | "unknown";
+
+/** Timer A: from registration until the model is expected to have started. */
+export const BOT_OUTCOME_MODEL_START_GRACE_MS = 120_000;
+/** Timer B: from a terminal native run until its final reply is expected. */
+export const BOT_OUTCOME_FINAL_REPLY_GRACE_MS = 120_000;
+/** Due-scheduling for the reconcile scan; never business `updated_at` (spec M8). */
+export const BOT_OUTCOME_RECHECK_BASE_MS = 5_000;
+export const BOT_OUTCOME_RECHECK_MAX_MS = 300_000;
+export const BOT_OUTCOME_RECHECK_SHORT_MS = 1_000;
+
+/**
+ * A native instant as the orchestrator projects it (`DateTime.Utc`), an ISO string, or epoch millis.
+ * Callers outside the server pass strings; the projection passes its own value untouched.
+ */
+export type BotNativeInstant =
+  | string
+  | number
+  | { readonly epochMilliseconds: number }
+  | null
+  | undefined;
 
 export interface BotNativeProjectionRun {
   readonly id: string;
   readonly status: string;
   readonly userMessageId?: string | null | undefined;
+  /** The executor's own terminal time; compared only as a lower bound for timer B. */
+  readonly completedAt?: BotNativeInstant;
+  readonly requestedAt?: BotNativeInstant;
+  readonly startedAt?: BotNativeInstant;
+  readonly restartContinuationOfRunId?: string | null | undefined;
+  readonly usageLimitContinuationOfRunId?: string | null | undefined;
+  readonly manualContinuationOfRunId?: string | null | undefined;
 }
 
 export interface BotNativeProjectionMessage {
@@ -49,8 +93,8 @@ export interface BotNativeThreadProjection {
 
 /**
  * One continuation hop of a business execution: a native run that continues a previous run after
- * an interruption, a usage limit or a manual restart. Spec 2D′ §6 owns resolving the chain and
- * settling it; this is the persisted shape it reads and appends to.
+ * an interruption, a usage limit or a manual restart. Spec 2D′ §6 owns resolving the chain; this is
+ * the persisted shape it reads and appends to.
  */
 export interface BotRunContinuation {
   readonly runId: string;
@@ -60,6 +104,20 @@ export interface BotRunContinuation {
   readonly observedAt: string;
 }
 
+export interface BotRunOutcomeEvidence {
+  readonly source: "projection" | "remote_projection" | "receipt" | "late_report";
+  readonly observedAt?: string | undefined;
+  readonly environmentId?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly runStatus?: string | null | undefined;
+  readonly completedAt?: string | null | undefined;
+  readonly detail?: string | null | undefined;
+  readonly deliverySuppressed?: boolean | undefined;
+  readonly previousResultState?: string | undefined;
+  readonly previousEvidence?: string | null | undefined;
+}
+
 export interface BotRunOutcomeRecord {
   readonly outcomeId: string;
   readonly botId: string;
@@ -67,11 +125,16 @@ export interface BotRunOutcomeRecord {
   readonly threadId: string;
   readonly commandId: string;
   readonly userMessageId: string | null;
+  /** Legacy alias of `answeringRunId`. */
   readonly runId: string | null;
   readonly consumerKind: BotRunOutcomeConsumerKind;
   readonly consumerRef: Readonly<Record<string, unknown>>;
+  readonly resultState: BotRunOutcomeResultState;
+  readonly resultRevision: number;
+  /** Legacy status derived from `resultState` + `deliveredAt`; never stored. */
   readonly status: BotRunOutcomeStatus;
   readonly finalText: string | null;
+  /** Legacy flag: `resultState === "quiet"`. */
   readonly quiet: boolean;
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
@@ -79,16 +142,25 @@ export interface BotRunOutcomeRecord {
   readonly updatedAt: string;
   readonly settledAt: string | null;
   readonly deliveredAt: string | null;
-  /** The environment that executed the run; recorded separately from the registering host. */
-  readonly executionEnvironmentId: string | null;
-  readonly executionGeneration: number | null;
-  readonly bindingVersion: number | null;
-  readonly bindingId: string | null;
+  readonly runWaitStartedAt: string;
+  readonly terminalObservedAt: string | null;
   /** The first native run bound to this business execution. Never overwritten once set. */
   readonly rootRunId: string | null;
   /** The native run that currently answers this business execution (follows continuations). */
   readonly answeringRunId: string | null;
   readonly continuations: ReadonlyArray<BotRunContinuation>;
+  /** The environment that executed the run; recorded separately from the registering host. */
+  readonly executionEnvironmentId: string | null;
+  readonly executionEpoch: number | null;
+  readonly executionGeneration: number | null;
+  readonly bindingId: string | null;
+  readonly bindingVersion: number | null;
+  readonly controlVersion: number | null;
+  readonly originActionId: string | null;
+  readonly deliveryActionId: string | null;
+  readonly nextCheckAt: string | null;
+  readonly archivedAt: string | null;
+  readonly evidence: Readonly<Record<string, unknown>>;
 }
 
 export type BotRunOutcomeDeliverResult =
@@ -108,10 +180,53 @@ export type BotRunOutcomeDeliverer = (
   outcome: BotRunOutcomeRecord,
 ) => Effect.Effect<BotRunOutcomeDeliverResult, unknown>;
 
+/**
+ * A consumer's settlement hook. `apply` is SQL only (it runs inside the settlement transaction);
+ * `delivered` says the business write *is* the delivery, so `delivered_at` is written with it.
+ */
+export interface BotRunOutcomeSettler {
+  readonly apply: (
+    outcome: BotRunOutcomeRecord,
+    evidence: BotRunOutcomeEvidence,
+  ) => Effect.Effect<{ readonly delivered?: boolean } | void, unknown>;
+}
+
+export type BotRunObservation =
+  | { readonly kind: "pending"; readonly runId: string | null }
+  | { readonly kind: "unreadable"; readonly reason: string }
+  | { readonly kind: "environment_mismatch"; readonly reason: string }
+  | { readonly kind: "run_not_found"; readonly runId: string | null }
+  | {
+      readonly kind: "run_failed";
+      readonly runId: string;
+      readonly runStatus: string;
+      readonly completedAt: string | null;
+    }
+  | {
+      readonly kind: "run_interrupted";
+      readonly runId: string;
+      readonly runStatus: string;
+      readonly completedAt: string | null;
+    }
+  | {
+      readonly kind: "run_completed_no_reply";
+      readonly runId: string;
+      readonly completedAt: string | null;
+    }
+  | {
+      readonly kind: "settled";
+      readonly runId: string;
+      readonly rawText: string;
+      readonly finalText: string;
+      readonly quiet: boolean;
+      readonly completedAt: string | null;
+    };
+
 export type BotRunOutcomeExtraction =
   | { readonly kind: "pending" }
   | { readonly kind: "missing_run" }
   | { readonly kind: "run_failed"; readonly runId: string; readonly runStatus: string }
+  | { readonly kind: "run_interrupted"; readonly runId: string; readonly runStatus: string }
   | { readonly kind: "missing_reply"; readonly runId: string }
   | {
       readonly kind: "settled";
@@ -121,21 +236,169 @@ export type BotRunOutcomeExtraction =
       readonly quiet: boolean;
     };
 
-const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
-  "completed",
-  "failed",
+/** Only these end a run as a failed run; interruptions are their own category (spec §5.1). */
+const PROVIDER_FAILURE_STATUSES: ReadonlySet<string> = new Set(["failed", "error"]);
+const INTERRUPTED_RUN_STATUSES: ReadonlySet<string> = new Set([
   "cancelled",
   "canceled",
   "interrupted",
   "aborted",
-  "error",
 ]);
+const COMPLETED_RUN_STATUSES: ReadonlySet<string> = new Set(["completed"]);
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  ...PROVIDER_FAILURE_STATUSES,
+  ...INTERRUPTED_RUN_STATUSES,
+  ...COMPLETED_RUN_STATUSES,
+]);
+
+const isoFromMillis = (millis: number): string => DateTime.formatIso(DateTime.makeUnsafe(millis));
 
 const trimmedOrNull = (value: string | null | undefined): string | null => {
   if (value === null || value === undefined) return null;
   const trimmed = value.trim();
   return trimmed.length === 0 ? null : trimmed;
 };
+
+const instantToMillis = (value: BotNativeInstant): number | null => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "object") {
+    const millis = value.epochMilliseconds;
+    return Number.isFinite(millis) ? millis : null;
+  }
+  const millis = Date.parse(value);
+  return Number.isFinite(millis) ? millis : null;
+};
+
+const parseMillisOrNull = (value: string | null | undefined): number | null => {
+  if (value === null || value === undefined) return null;
+  const millis = Date.parse(value);
+  return Number.isFinite(millis) ? millis : null;
+};
+
+export interface BotBusinessExecutionResolution {
+  readonly rootRunId: string | null;
+  readonly answeringRunId: string | null;
+  readonly run: BotNativeProjectionRun | null;
+  readonly continuations: ReadonlyArray<BotRunContinuation>;
+}
+
+const continuationChildOf = (
+  runs: ReadonlyArray<BotNativeProjectionRun>,
+  parentId: string,
+): {
+  readonly run: BotNativeProjectionRun;
+  readonly relation: BotRunContinuation["relation"];
+} | null => {
+  const candidates: Array<{
+    readonly run: BotNativeProjectionRun;
+    readonly relation: BotRunContinuation["relation"];
+  }> = [];
+  for (const run of runs) {
+    if (String(run.manualContinuationOfRunId ?? "") === parentId) {
+      candidates.push({ run, relation: "manual" });
+    }
+    if (String(run.usageLimitContinuationOfRunId ?? "") === parentId) {
+      candidates.push({ run, relation: "usage_limit" });
+    }
+    if (String(run.restartContinuationOfRunId ?? "") === parentId) {
+      candidates.push({ run, relation: "restart" });
+    }
+  }
+  if (candidates.length === 0) return null;
+  const instantOf = (run: BotNativeProjectionRun): number =>
+    instantToMillis(run.startedAt) ??
+    instantToMillis(run.requestedAt) ??
+    instantToMillis(run.completedAt) ??
+    0;
+  return [...candidates]
+    .sort((left, right) => {
+      const byTime = instantOf(left.run) - instantOf(right.run);
+      if (byTime !== 0) return byTime;
+      return String(left.run.id).localeCompare(String(right.run.id));
+    })
+    .at(-1)!;
+};
+
+/**
+ * Follows one business execution's native runs (spec M4). Matching is strictly by run id or user
+ * message id — never by position — and only this request's own continuation chain is followed, so
+ * an unrelated later turn in the same thread can never supply the answer.
+ */
+export function resolveBusinessExecution(input: {
+  readonly projection: BotNativeThreadProjection;
+  readonly rootRunId?: string | null | undefined;
+  readonly answeringRunId?: string | null | undefined;
+  readonly userMessageId?: string | null | undefined;
+  readonly continuations?: ReadonlyArray<BotRunContinuation> | undefined;
+  readonly followManualContinuation?: boolean | undefined;
+  readonly threadId?: string | undefined;
+  readonly nowIso?: string | undefined;
+}): BotBusinessExecutionResolution {
+  const runs = input.projection.runs;
+  const rootId = trimmedOrNull(input.rootRunId);
+  const answeringId = trimmedOrNull(input.answeringRunId);
+  const userMessageId = trimmedOrNull(input.userMessageId);
+  // A known run id is authoritative. The user message id only recovers a run whose id was never
+  // persisted (a send that crashed before recording it), so a stale run id can never borrow the
+  // answer of a newer turn in the same thread.
+  const knownRunId = answeringId ?? rootId;
+  const anchor =
+    knownRunId !== null
+      ? runs.find((run) => String(run.id) === knownRunId)
+      : userMessageId === null
+        ? undefined
+        : runs.find(
+            (run) =>
+              run.userMessageId !== null &&
+              run.userMessageId !== undefined &&
+              String(run.userMessageId) === userMessageId,
+          );
+  if (anchor === undefined) {
+    return {
+      rootRunId: rootId,
+      answeringRunId: answeringId,
+      run: null,
+      continuations: input.continuations ?? [],
+    };
+  }
+  const visited = new Set<string>([String(anchor.id)]);
+  const continuations: Array<BotRunContinuation> = [...(input.continuations ?? [])];
+  const known = new Set(continuations.map((entry) => entry.runId));
+  let current = anchor;
+  const followManual = input.followManualContinuation !== false;
+  for (;;) {
+    const child = continuationChildOf(runs, String(current.id));
+    if (child === null) break;
+    if (child.relation === "manual" && !followManual) break;
+    const childId = String(child.run.id);
+    // A cycle can only come from a malformed projection; stop instead of looping.
+    if (visited.has(childId)) break;
+    visited.add(childId);
+    if (!known.has(childId)) {
+      known.add(childId);
+      continuations.push({
+        runId: childId,
+        parentRunId: String(current.id),
+        relation: child.relation,
+        threadId: input.threadId ?? "",
+        // The caller's clock when it has one; otherwise the hop's own instant, never a fake now.
+        observedAt:
+          input.nowIso ??
+          isoFromMillis(
+            instantToMillis(child.run.startedAt) ?? instantToMillis(child.run.requestedAt) ?? 0,
+          ),
+      });
+    }
+    current = child.run;
+  }
+  return {
+    rootRunId: rootId ?? String(anchor.id),
+    answeringRunId: String(current.id),
+    run: current,
+    continuations,
+  };
+}
 
 /**
  * Decides one run's outcome from a native thread projection. Matching is strictly by run id or
@@ -144,25 +407,25 @@ const trimmedOrNull = (value: string | null | undefined): string | null => {
  */
 export function extractSettledRunOutcome(
   projection: BotNativeThreadProjection | null,
-  locator: { readonly runId?: string | null; readonly userMessageId?: string | null },
+  locator: {
+    readonly runId?: string | null;
+    readonly userMessageId?: string | null;
+    readonly answeringRunId?: string | null;
+    readonly continuations?: ReadonlyArray<BotRunContinuation> | undefined;
+  },
 ): BotRunOutcomeExtraction {
   if (projection === null) {
     return { kind: "pending" };
   }
-  const wantedRunId = trimmedOrNull(locator.runId);
-  const wantedUserMessageId = trimmedOrNull(locator.userMessageId);
-  const matched =
-    wantedRunId !== null
-      ? projection.runs.find((run) => String(run.id) === wantedRunId)
-      : wantedUserMessageId !== null
-        ? projection.runs.find(
-            (run) =>
-              run.userMessageId !== null &&
-              run.userMessageId !== undefined &&
-              String(run.userMessageId) === wantedUserMessageId,
-          )
-        : undefined;
-  if (matched === undefined) {
+  const resolution = resolveBusinessExecution({
+    projection,
+    rootRunId: locator.runId,
+    answeringRunId: locator.answeringRunId,
+    userMessageId: locator.userMessageId,
+    continuations: locator.continuations,
+  });
+  const matched = resolution.run;
+  if (matched === null) {
     return { kind: "missing_run" };
   }
   const matchedId = String(matched.id);
@@ -171,8 +434,11 @@ export function extractSettledRunOutcome(
   if (!TERMINAL_RUN_STATUSES.has(normalizedStatus)) {
     return { kind: "pending" };
   }
-  if (normalizedStatus !== "completed") {
+  if (PROVIDER_FAILURE_STATUSES.has(normalizedStatus)) {
     return { kind: "run_failed", runId: matchedId, runStatus };
+  }
+  if (INTERRUPTED_RUN_STATUSES.has(normalizedStatus)) {
+    return { kind: "run_interrupted", runId: matchedId, runStatus };
   }
   const streamingReply = projection.messages.some(
     (message) =>
@@ -182,6 +448,7 @@ export function extractSettledRunOutcome(
       message.runId !== undefined &&
       String(message.runId) === matchedId,
   );
+  // A streaming fragment is never a final reply; wait for the run to flush it.
   if (streamingReply) {
     return { kind: "pending" };
   }
@@ -207,6 +474,112 @@ export function extractSettledRunOutcome(
   const quiet = deliverable.length === 0;
   const finalText = quiet ? "" : deliverable.join("\n\n");
   return { kind: "settled", runId: matchedId, rawText, finalText, quiet };
+}
+
+/**
+ * The classification the reconciler acts on (spec M3). A projection that could not be read stays
+ * `unreadable` and never becomes a failure; only a readable projection that lacks the run, or a
+ * completed run with no final reply, starts a grace timer.
+ */
+export function classifyRunObservation(
+  projection: BotNativeThreadProjection | null,
+  locator: {
+    readonly runId?: string | null;
+    readonly userMessageId?: string | null;
+    readonly answeringRunId?: string | null;
+    readonly continuations?: ReadonlyArray<BotRunContinuation> | undefined;
+    readonly readError?: string | null | undefined;
+    readonly environmentMismatch?: string | null | undefined;
+    readonly threadId?: string | undefined;
+    readonly nowIso?: string | undefined;
+  },
+): BotRunObservation & { readonly continuations: ReadonlyArray<BotRunContinuation> } {
+  if (locator.environmentMismatch !== null && locator.environmentMismatch !== undefined) {
+    return {
+      kind: "environment_mismatch",
+      reason: locator.environmentMismatch,
+      continuations: locator.continuations ?? [],
+    };
+  }
+  if (projection === null) {
+    return {
+      kind: "unreadable",
+      reason: locator.readError ?? "The native thread projection could not be read.",
+      continuations: locator.continuations ?? [],
+    };
+  }
+  const resolution = resolveBusinessExecution({
+    projection,
+    rootRunId: locator.runId,
+    answeringRunId: locator.answeringRunId,
+    userMessageId: locator.userMessageId,
+    continuations: locator.continuations,
+    ...(locator.threadId === undefined ? {} : { threadId: locator.threadId }),
+    ...(locator.nowIso === undefined ? {} : { nowIso: locator.nowIso }),
+  });
+  const matched = resolution.run;
+  if (matched === null) {
+    return {
+      kind: "run_not_found",
+      runId: trimmedOrNull(locator.runId),
+      continuations: resolution.continuations,
+    };
+  }
+  const extraction = extractSettledRunOutcome(projection, {
+    runId: matched.id,
+    answeringRunId: null,
+    userMessageId: null,
+    continuations: resolution.continuations,
+  });
+  const completedMillis = instantToMillis(matched.completedAt);
+  const completedAt = completedMillis === null ? null : isoFromMillis(completedMillis);
+  switch (extraction.kind) {
+    case "pending":
+      return {
+        kind: "pending",
+        runId: String(matched.id),
+        continuations: resolution.continuations,
+      };
+    case "missing_run":
+      return {
+        kind: "run_not_found",
+        runId: trimmedOrNull(locator.runId),
+        continuations: resolution.continuations,
+      };
+    case "run_failed":
+      return {
+        kind: "run_failed",
+        runId: extraction.runId,
+        runStatus: extraction.runStatus,
+        completedAt,
+        continuations: resolution.continuations,
+      };
+    case "run_interrupted":
+      return {
+        kind: "run_interrupted",
+        runId: extraction.runId,
+        runStatus: extraction.runStatus,
+        completedAt,
+        continuations: resolution.continuations,
+      };
+    case "missing_reply":
+      return {
+        kind: "run_completed_no_reply",
+        runId: extraction.runId,
+        completedAt,
+        continuations: resolution.continuations,
+      };
+    case "settled":
+      return {
+        kind: "settled",
+        runId: extraction.runId,
+        rawText: extraction.rawText,
+        finalText: extraction.finalText,
+        quiet: extraction.quiet,
+        completedAt,
+        continuations: resolution.continuations,
+      };
+  }
 }
 
 export class BotRunOutcomeStorageError extends Schema.TaggedError<BotRunOutcomeStorageError>()(
@@ -237,17 +610,55 @@ export interface RegisterBotRunOutcomeInput {
   readonly runId?: string | null | undefined;
   /** The environment that executes the run, when it differs from the registering host. */
   readonly executionEnvironmentId?: string | null | undefined;
+  readonly executionEpoch?: number | null | undefined;
   readonly executionGeneration?: number | null | undefined;
   readonly bindingVersion?: number | null | undefined;
   readonly bindingId?: string | null | undefined;
+  readonly controlVersion?: number | null | undefined;
+  readonly originActionId?: string | null | undefined;
 }
 
-export interface ListBotRunOutcomesFilter {
+export interface ListOpenBotRunOutcomesFilter {
   readonly environmentId?: string | undefined;
   readonly threadId?: string | undefined;
   readonly consumerKind?: BotRunOutcomeConsumerKind | undefined;
+  readonly includeArchived?: boolean | undefined;
   readonly limit?: number | undefined;
 }
+
+export interface SettleBotRunOutcomeInput {
+  readonly outcomeId: string;
+  readonly resultState: Exclude<BotRunOutcomeResultState, "pending">;
+  readonly answeringRunId?: string | null | undefined;
+  readonly finalText?: string | null | undefined;
+  readonly errorCode?: string | null | undefined;
+  readonly errorMessage?: string | null | undefined;
+  /** The native run's own terminal time; timer B takes the later of it and H's observation. */
+  readonly completedAt?: string | null | undefined;
+  readonly continuations?: ReadonlyArray<BotRunContinuation> | undefined;
+  readonly evidence?: BotRunOutcomeEvidence | undefined;
+  readonly nowMillis?: number | undefined;
+  /**
+   * SQL-only business settlement executed in the same transaction as the result CAS. Returning
+   * `{ delivered: true }` means this write *is* the delivery (an H-local consumer).
+   */
+  readonly apply?: BotRunOutcomeSettler["apply"] | undefined;
+  /** Extra columns to write with the settlement, e.g. the pending delivery action id. */
+  readonly deliveryActionId?: string | null | undefined;
+  /** Rejects the write with `stale` when the row is no longer at this revision. */
+  readonly expectedRevision?: number | undefined;
+  /** Only these states may move; defaults to `pending` and `unknown`. */
+  readonly fromStates?: ReadonlyArray<BotRunOutcomeResultState> | undefined;
+}
+
+export type SettleBotRunOutcomeResult =
+  | { readonly status: "settled"; readonly outcome: BotRunOutcomeRecord }
+  | { readonly status: "stale"; readonly outcome: BotRunOutcomeRecord | null }
+  | {
+      readonly status: "ineligible";
+      readonly reason: string;
+      readonly outcome: BotRunOutcomeRecord;
+    };
 
 export interface ReconcileBotRunOutcomesInput {
   readonly environmentId: string;
@@ -256,15 +667,26 @@ export interface ReconcileBotRunOutcomesInput {
     environmentId: string,
     threadId: string,
   ) => Effect.Effect<BotNativeThreadProjection | null, unknown>;
+  /**
+   * Per-row projection source when the reader needs the row's own run identity (a remote pull asks
+   * the executor about one business execution). Takes priority over `readProjection`.
+   */
+  readonly readOutcomeProjection?:
+    | ((outcome: BotRunOutcomeRecord) => Effect.Effect<BotNativeThreadProjection | null, unknown>)
+    | undefined;
+  readonly canReconcileBot?: ((botId: string) => Effect.Effect<boolean, never>) | undefined;
+  readonly settler?: ((outcome: BotRunOutcomeRecord) => BotRunOutcomeSettler | null) | undefined;
   readonly deliverers?:
     | Partial<Record<BotRunOutcomeConsumerKind, BotRunOutcomeDeliverer>>
     | undefined;
   readonly limit?: number | undefined;
-  /** Grace window before a missing run or reply is treated as a permanent failure. */
+  /** Timer A: from registration until the model is expected to have started. */
+  readonly modelStartGraceMs?: number | undefined;
+  /** Timer B: from a terminal run until its final reply is expected. */
+  readonly finalReplyGraceMs?: number | undefined;
+  /** Compatibility for callers that pass one window: it maps onto both timers once. */
   readonly missingGraceMs?: number | undefined;
   readonly nowMillis?: number | undefined;
-  /** Skips every outcome for a bot this environment may not reconcile (e.g. not active coordinator). */
-  readonly canReconcileBot?: ((botId: string) => Effect.Effect<boolean, never>) | undefined;
 }
 
 export interface ReconcileBotRunOutcomesResult {
@@ -272,7 +694,9 @@ export interface ReconcileBotRunOutcomesResult {
   readonly settled: number;
   readonly delivered: number;
   readonly failed: number;
+  readonly interrupted: number;
   readonly pending: number;
+  readonly deferred: number;
   readonly retried: number;
 }
 
@@ -287,13 +711,36 @@ export interface BotRunOutcomeServiceShape {
     commandId: string,
     consumerKind: BotRunOutcomeConsumerKind,
   ) => Effect.Effect<BotRunOutcomeRecord | null, BotRunOutcomeServiceError>;
-  readonly listPendingOrSettled: (
-    filter?: ListBotRunOutcomesFilter | undefined,
+  readonly listOpenOutcomes: (
+    filter?: ListOpenBotRunOutcomesFilter | undefined,
   ) => Effect.Effect<ReadonlyArray<BotRunOutcomeRecord>, BotRunOutcomeServiceError>;
-  readonly markCancelledForBot: (
+  /** Legacy name for `listOpenOutcomes`: the open results a client may still see settle. */
+  readonly listPendingOrSettled: (
+    filter?: ListOpenBotRunOutcomesFilter | undefined,
+  ) => Effect.Effect<ReadonlyArray<BotRunOutcomeRecord>, BotRunOutcomeServiceError>;
+  /** User stop / pause / group deletion / restore freeze. Never merges into a provider failure. */
+  readonly markInterruptedForBot: (
     botId: string,
     reason: string,
+    options?: { readonly errorCode?: string | undefined } | undefined,
   ) => Effect.Effect<number, BotRunOutcomeServiceError>;
+  /** A machine switch: the old environment's open results become explicitly unknown. */
+  readonly markEnvironmentOutcomesUnknown: (input: {
+    readonly botId: string;
+    readonly fromEnvironmentId: string;
+    readonly toEnvironmentId: string;
+    readonly newEpoch?: number | null | undefined;
+    readonly nowMillis?: number | undefined;
+  }) => Effect.Effect<ReadonlyArray<BotRunOutcomeRecord>, BotRunOutcomeServiceError>;
+  /** Later reliable evidence corrects an `unknown` result at most once per revision. */
+  readonly correctOutcome: (
+    input: SettleBotRunOutcomeInput,
+  ) => Effect.Effect<SettleBotRunOutcomeResult, BotRunOutcomeServiceError>;
+  readonly settleOutcome: (
+    input: SettleBotRunOutcomeInput,
+  ) => Effect.Effect<SettleBotRunOutcomeResult, BotRunOutcomeServiceError>;
+  /** Hides an `unknown` row from the review list without deleting evidence. */
+  readonly archiveOutcome: (outcomeId: string) => Effect.Effect<boolean, BotRunOutcomeServiceError>;
   readonly reconcileOutcomes: (
     input: ReconcileBotRunOutcomesInput,
   ) => Effect.Effect<ReconcileBotRunOutcomesResult, BotRunOutcomeServiceError>;
@@ -306,28 +753,37 @@ interface BotRunOutcomeRow {
   readonly thread_id: string;
   readonly command_id: string;
   readonly user_message_id: string | null;
-  readonly run_id: string | null;
   readonly consumer_kind: string;
   readonly consumer_ref_json: string;
-  readonly status: string;
+  readonly result_state: string;
+  readonly result_revision: number;
   readonly final_text: string | null;
-  readonly quiet: number;
   readonly error_code: string | null;
   readonly error_message: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly settled_at: string | null;
   readonly delivered_at: string | null;
-  readonly execution_environment_id?: string | null;
-  readonly execution_generation?: number | null;
-  readonly binding_version?: number | null;
-  readonly binding_id?: string | null;
-  readonly root_run_id?: string | null;
-  readonly answering_run_id?: string | null;
-  readonly continuations_json?: string | null;
+  readonly run_wait_started_at: string;
+  readonly terminal_observed_at: string | null;
+  readonly root_run_id: string | null;
+  readonly answering_run_id: string | null;
+  readonly continuations_json: string;
+  readonly execution_environment_id: string | null;
+  readonly execution_epoch: number | null;
+  readonly execution_generation: number | null;
+  readonly binding_id: string | null;
+  readonly binding_version: number | null;
+  readonly control_version: number | null;
+  readonly origin_action_id: string | null;
+  readonly delivery_action_id: string | null;
+  readonly next_check_at: string | null;
+  readonly archived_at: string | null;
+  readonly evidence_json: string | null;
 }
 
-const parseJsonObject = (value: string): Readonly<Record<string, unknown>> => {
+const parseJsonObject = (value: string | null): Readonly<Record<string, unknown>> => {
+  if (value === null) return {};
   try {
     const parsed: unknown = JSON.parse(value);
     return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
@@ -363,39 +819,83 @@ const parseContinuations = (value: string | null): ReadonlyArray<BotRunContinuat
   }
 };
 
-const rowToOutcome = (row: BotRunOutcomeRow): BotRunOutcomeRecord => ({
-  outcomeId: row.outcome_id,
-  botId: row.bot_id,
-  environmentId: row.environment_id,
-  threadId: row.thread_id,
-  commandId: row.command_id,
-  userMessageId: row.user_message_id,
-  runId: row.run_id,
-  consumerKind: row.consumer_kind as BotRunOutcomeConsumerKind,
-  consumerRef: parseJsonObject(row.consumer_ref_json),
-  status: row.status as BotRunOutcomeStatus,
-  finalText: row.final_text,
-  quiet: Number(row.quiet) === 1,
-  errorCode: row.error_code,
-  errorMessage: row.error_message,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-  settledAt: row.settled_at,
-  deliveredAt: row.delivered_at,
-  executionEnvironmentId: row.execution_environment_id ?? null,
-  executionGeneration:
-    row.execution_generation === null || row.execution_generation === undefined
-      ? null
-      : Number(row.execution_generation),
-  bindingVersion:
-    row.binding_version === null || row.binding_version === undefined
-      ? null
-      : Number(row.binding_version),
-  bindingId: row.binding_id ?? null,
-  rootRunId: row.root_run_id ?? null,
-  answeringRunId: row.answering_run_id ?? null,
-  continuations: parseContinuations(row.continuations_json ?? null),
-});
+const legacyStatusOf = (
+  resultState: BotRunOutcomeResultState,
+  deliveredAt: string | null,
+): BotRunOutcomeStatus => {
+  switch (resultState) {
+    case "pending":
+      return "pending";
+    case "unknown":
+      return deliveredAt === null ? "unknown" : "delivered";
+    case "interrupted":
+      return deliveredAt === null ? "cancelled" : "delivered";
+    case "failed":
+      return deliveredAt === null ? "failed" : "delivered";
+    case "success":
+    case "quiet":
+      return deliveredAt === null ? "settled" : "delivered";
+  }
+};
+
+const rowToOutcome = (row: BotRunOutcomeRow): BotRunOutcomeRecord => {
+  const resultState = (BOT_RUN_OUTCOME_RESULT_STATES as ReadonlyArray<string>).includes(
+    row.result_state,
+  )
+    ? (row.result_state as BotRunOutcomeResultState)
+    : "unknown";
+  const answeringRunId = row.answering_run_id;
+  return {
+    outcomeId: row.outcome_id,
+    botId: row.bot_id,
+    environmentId: row.environment_id,
+    threadId: row.thread_id,
+    commandId: row.command_id,
+    userMessageId: row.user_message_id,
+    runId: answeringRunId,
+    consumerKind: row.consumer_kind as BotRunOutcomeConsumerKind,
+    consumerRef: parseJsonObject(row.consumer_ref_json),
+    resultState,
+    resultRevision: Number(row.result_revision ?? 0),
+    status: legacyStatusOf(resultState, row.delivered_at),
+    finalText: row.final_text,
+    quiet: resultState === "quiet",
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    settledAt: row.settled_at,
+    deliveredAt: row.delivered_at,
+    runWaitStartedAt: row.run_wait_started_at,
+    terminalObservedAt: row.terminal_observed_at,
+    rootRunId: row.root_run_id,
+    answeringRunId,
+    continuations: parseContinuations(row.continuations_json),
+    executionEnvironmentId: row.execution_environment_id,
+    executionEpoch:
+      row.execution_epoch === null || row.execution_epoch === undefined
+        ? null
+        : Number(row.execution_epoch),
+    executionGeneration:
+      row.execution_generation === null || row.execution_generation === undefined
+        ? null
+        : Number(row.execution_generation),
+    bindingId: row.binding_id,
+    bindingVersion:
+      row.binding_version === null || row.binding_version === undefined
+        ? null
+        : Number(row.binding_version),
+    controlVersion:
+      row.control_version === null || row.control_version === undefined
+        ? null
+        : Number(row.control_version),
+    originActionId: row.origin_action_id,
+    deliveryActionId: row.delivery_action_id,
+    nextCheckAt: row.next_check_at,
+    archivedAt: row.archived_at,
+    evidence: parseJsonObject(row.evidence_json),
+  };
+};
 
 const getByCommandSql = Effect.fn("BotRunOutcomeService.getByCommandSql")(function* (
   sql: SqlClient.SqlClient,
@@ -420,40 +920,32 @@ const getOutcomeSql = Effect.fn("BotRunOutcomeService.getOutcomeSql")(function* 
   return rows[0] === undefined ? null : rowToOutcome(rows[0]);
 });
 
-const delivererErrorMessage = (cause: Cause.Cause<unknown>): string => {
-  const failure = Cause.findErrorOption(cause);
-  if (Option.isSome(failure)) {
-    const value: unknown = failure.value;
-    if (typeof value === "string" && value.length > 0) {
-      return value.slice(0, 1000);
-    }
-    if (typeof value === "object" && value !== null && "message" in value) {
-      const message = (value as { readonly message?: unknown }).message;
-      if (typeof message === "string" && message.length > 0) {
-        return message.slice(0, 1000);
-      }
-    }
-  }
-  const pretty = Cause.pretty(cause);
-  return pretty.length > 1000 ? pretty.slice(0, 1000) : pretty;
+const recheckBackoffMs = (attempt: number): number =>
+  Math.min(
+    BOT_OUTCOME_RECHECK_BASE_MS * 3 ** Math.max(0, Math.min(attempt, 10)),
+    BOT_OUTCOME_RECHECK_MAX_MS,
+  );
+
+const attemptCountOf = (outcome: BotRunOutcomeRecord): number => {
+  const value = outcome.evidence.reconcileAttempts;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 };
 
-const runDeliverer = (
-  deliverer: BotRunOutcomeDeliverer,
-  outcome: BotRunOutcomeRecord,
-): Effect.Effect<BotRunOutcomeDeliverResult> =>
-  Effect.suspend(
-    // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected deliverer boundary is typed unknown and every cause is caught into a retry result here
-    () => deliverer(outcome),
-  ).pipe(
-    Effect.catchCause((cause) =>
-      Effect.succeed({
-        status: "retry",
-        errorCode: "deliverer_error",
-        errorMessage: delivererErrorMessage(cause),
-      } satisfies BotRunOutcomeDeliverResult),
-    ),
-  );
+/**
+ * Timer B's anchor (spec §18.2, ruled): the later of the executor's `completedAt` and H's first
+ * observation. A missing or invalid timestamp falls back to H's observation, so a machine with a
+ * lagging clock can never spend H's grace window for it.
+ */
+export const finalReplyAnchorMs = (
+  completedAt: string | null | undefined,
+  terminalObservedAt: string | null | undefined,
+  nowMillis: number,
+): number => {
+  const observed = parseMillisOrNull(terminalObservedAt) ?? nowMillis;
+  const completed = parseMillisOrNull(completedAt);
+  if (completed === null) return observed;
+  return Math.max(observed, completed);
+};
 
 const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function* (
   database: BotPersistence.BotDatabase["Service"],
@@ -484,33 +976,34 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         const sql = yield* SqlClient.SqlClient;
         const existing = yield* getByCommandSql(sql, input.commandId, input.consumerKind);
         if (existing !== null) {
-          if (existing.status !== "pending") {
+          if (existing.resultState !== "pending") {
             return existing;
           }
-          const userMessageId =
-            existing.userMessageId ?? trimmedOrNull(input.userMessageId) ?? null;
-          const runId = existing.runId ?? trimmedOrNull(input.runId) ?? null;
-          // Root run is the first native run bound to this business execution and is never
-          // overwritten; the answering run follows it and is filled in when the send returns.
-          const rootRunId = existing.rootRunId ?? trimmedOrNull(input.runId) ?? null;
-          const answeringRunId = existing.answeringRunId ?? trimmedOrNull(input.runId) ?? null;
+          const userMessageId = existing.userMessageId ?? trimmedOrNull(input.userMessageId);
+          const rootRunId = existing.rootRunId ?? trimmedOrNull(input.runId);
+          const answeringRunId = existing.answeringRunId ?? trimmedOrNull(input.runId);
           const executionEnvironmentId =
             existing.executionEnvironmentId ??
             trimmedOrNull(input.executionEnvironmentId) ??
             input.environmentId;
+          const executionEpoch = existing.executionEpoch ?? input.executionEpoch ?? null;
           const executionGeneration =
             existing.executionGeneration ?? input.executionGeneration ?? null;
           const bindingVersion = existing.bindingVersion ?? input.bindingVersion ?? null;
-          const bindingId = existing.bindingId ?? trimmedOrNull(input.bindingId) ?? null;
+          const bindingId = existing.bindingId ?? trimmedOrNull(input.bindingId);
+          const controlVersion = existing.controlVersion ?? input.controlVersion ?? null;
+          const originActionId = existing.originActionId ?? trimmedOrNull(input.originActionId);
           if (
             userMessageId === existing.userMessageId &&
-            runId === existing.runId &&
             rootRunId === existing.rootRunId &&
             answeringRunId === existing.answeringRunId &&
             executionEnvironmentId === existing.executionEnvironmentId &&
+            executionEpoch === existing.executionEpoch &&
             executionGeneration === existing.executionGeneration &&
             bindingVersion === existing.bindingVersion &&
-            bindingId === existing.bindingId
+            bindingId === existing.bindingId &&
+            controlVersion === existing.controlVersion &&
+            originActionId === existing.originActionId
           ) {
             return existing;
           }
@@ -518,21 +1011,23 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             UPDATE bot_run_outcomes
             SET
               user_message_id = ${userMessageId},
-              run_id = ${runId},
               root_run_id = ${rootRunId},
               answering_run_id = ${answeringRunId},
               execution_environment_id = ${executionEnvironmentId},
+              execution_epoch = ${executionEpoch},
               execution_generation = ${executionGeneration},
               binding_version = ${bindingVersion},
               binding_id = ${bindingId},
+              control_version = ${controlVersion},
+              origin_action_id = ${originActionId},
               updated_at = ${nowIso}
-            WHERE outcome_id = ${existing.outcomeId} AND status = 'pending'
+            WHERE outcome_id = ${existing.outcomeId} AND result_state = 'pending'
             RETURNING *
           `;
           return rows[0] === undefined ? existing : rowToOutcome(rows[0]);
         }
         const outcomeId = trimmedOrNull(input.outcomeId) ?? `outcome-${NodeCrypto.randomUUID()}`;
-        const runId = trimmedOrNull(input.runId) ?? null;
+        const runId = trimmedOrNull(input.runId);
         const rows = yield* sql<BotRunOutcomeRow>`
           INSERT INTO bot_run_outcomes (
             outcome_id,
@@ -541,25 +1036,33 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             thread_id,
             command_id,
             user_message_id,
-            run_id,
             consumer_kind,
             consumer_ref_json,
-            status,
+            result_state,
+            result_revision,
             final_text,
-            quiet,
             error_code,
             error_message,
             created_at,
             updated_at,
             settled_at,
             delivered_at,
-            execution_environment_id,
-            execution_generation,
-            binding_version,
-            binding_id,
+            run_wait_started_at,
+            terminal_observed_at,
             root_run_id,
             answering_run_id,
-            continuations_json
+            continuations_json,
+            execution_environment_id,
+            execution_epoch,
+            execution_generation,
+            binding_id,
+            binding_version,
+            control_version,
+            origin_action_id,
+            delivery_action_id,
+            next_check_at,
+            archived_at,
+            evidence_json
           ) VALUES (
             ${outcomeId},
             ${input.botId},
@@ -567,25 +1070,33 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             ${input.threadId},
             ${input.commandId},
             ${trimmedOrNull(input.userMessageId) ?? null},
-            ${runId},
             ${input.consumerKind},
             ${serializeJson(input.consumerRef ?? {})},
             'pending',
-            NULL,
             0,
             NULL,
             NULL,
+            NULL,
             ${nowIso},
             ${nowIso},
             NULL,
             NULL,
+            ${nowIso},
+            NULL,
+            ${runId},
+            ${runId},
+            '[]',
             ${trimmedOrNull(input.executionEnvironmentId) ?? input.environmentId},
+            ${input.executionEpoch ?? null},
             ${input.executionGeneration ?? null},
+            ${trimmedOrNull(input.bindingId)},
             ${input.bindingVersion ?? null},
-            ${trimmedOrNull(input.bindingId) ?? null},
-            ${runId},
-            ${runId},
-            '[]'
+            ${input.controlVersion ?? null},
+            ${trimmedOrNull(input.originActionId)},
+            NULL,
+            NULL,
+            NULL,
+            NULL
           )
           ON CONFLICT (command_id, consumer_kind) DO NOTHING
           RETURNING *
@@ -620,20 +1131,22 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     );
   });
 
-  const listPendingOrSettled: BotRunOutcomeServiceShape["listPendingOrSettled"] = Effect.fn(
-    "BotRunOutcomeService.listPendingOrSettled",
+  const listOpenOutcomes: BotRunOutcomeServiceShape["listOpenOutcomes"] = Effect.fn(
+    "BotRunOutcomeService.listOpenOutcomes",
   )(function* (filter) {
     const environmentId = filter?.environmentId ?? null;
     const threadId = filter?.threadId ?? null;
     const consumerKind = filter?.consumerKind ?? null;
+    const includeArchived = filter?.includeArchived === true;
     const limit = Math.max(1, Math.min(filter?.limit ?? 100, 1000));
     return yield* runDb(
-      "listPendingOrSettled",
+      "listOpenOutcomes",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const rows = yield* sql<BotRunOutcomeRow>`
           SELECT * FROM bot_run_outcomes
-          WHERE status IN ('pending', 'settled')
+          WHERE result_state IN ('pending', 'unknown')
+            AND (${includeArchived} = 1 OR archived_at IS NULL)
             AND (${environmentId} IS NULL OR environment_id = ${environmentId})
             AND (${threadId} IS NULL OR thread_id = ${threadId})
             AND (${consumerKind} IS NULL OR consumer_kind = ${consumerKind})
@@ -645,22 +1158,158 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     );
   });
 
-  const markCancelledForBot: BotRunOutcomeServiceShape["markCancelledForBot"] = Effect.fn(
-    "BotRunOutcomeService.markCancelledForBot",
-  )(function* (botId, reason) {
+  const settleOutcomeUnlocked = Effect.fn("BotRunOutcomeService.settleOutcome")(function* (
+    input: SettleBotRunOutcomeInput,
+  ): Effect.fn.Return<SettleBotRunOutcomeResult, BotRunOutcomeServiceError> {
+    const nowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis));
+    const fromStates = input.fromStates ?? ["pending", "unknown"];
+    return yield* runDb(
+      "settleOutcome",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* getOutcomeSql(sql, input.outcomeId);
+        if (current === null) return { status: "stale" as const, outcome: null };
+        if (!fromStates.includes(current.resultState)) {
+          return current.resultState === input.resultState
+            ? ({ status: "settled" as const, outcome: current } satisfies SettleBotRunOutcomeResult)
+            : ({ status: "stale" as const, outcome: current } satisfies SettleBotRunOutcomeResult);
+        }
+        if (
+          input.expectedRevision !== undefined &&
+          input.expectedRevision !== current.resultRevision
+        ) {
+          return { status: "stale" as const, outcome: current };
+        }
+        const terminal = input.resultState !== "unknown";
+        const priorEvidence = current.evidence;
+        // A local settlement that still owes a delivery says so here, so a crash between this
+        // commit and the delivery can be finished by a later scan. A restore freeze does not, so
+        // it is never re-delivered.
+        const owesDelivery =
+          terminal &&
+          input.deliveryActionId === undefined &&
+          input.evidence?.deliverySuppressed !== true;
+        const evidence: Readonly<Record<string, unknown>> = {
+          ...priorEvidence,
+          ...(owesDelivery ? { deliveryOwed: true } : {}),
+          lastSettlement: {
+            ...input.evidence,
+            previousResultState: current.resultState,
+            previousEvidence: serializeJson(priorEvidence),
+          },
+        };
+        const nextRevision = current.resultRevision + 1;
+        const continuations =
+          input.continuations === undefined ? current.continuations : input.continuations;
+        const rows = yield* sql<BotRunOutcomeRow>`
+          UPDATE bot_run_outcomes
+          SET
+            result_state = ${input.resultState},
+            result_revision = ${nextRevision},
+            answering_run_id = COALESCE(${trimmedOrNull(input.answeringRunId)}, answering_run_id),
+            final_text = COALESCE(${input.finalText ?? null}, final_text),
+            error_code = ${input.errorCode ?? null},
+            error_message = ${input.errorMessage ?? null},
+            settled_at = ${terminal ? nowIso : current.settledAt},
+            terminal_observed_at = COALESCE(terminal_observed_at, ${nowIso}),
+            continuations_json = ${serializeJson(continuations)},
+            delivery_action_id = COALESCE(
+              ${trimmedOrNull(input.deliveryActionId)},
+              delivery_action_id
+            ),
+            next_check_at = NULL,
+            evidence_json = ${serializeJson(evidence)},
+            updated_at = ${nowIso}
+          WHERE outcome_id = ${input.outcomeId}
+            AND result_state = ${current.resultState}
+            AND result_revision = ${current.resultRevision}
+          RETURNING *
+        `;
+        const written = rows[0];
+        if (written === undefined) {
+          // Another settler won the same revision; hand back the row it wrote.
+          const raced = yield* getOutcomeSql(sql, input.outcomeId);
+          return { status: "stale" as const, outcome: raced };
+        }
+        const settled = rowToOutcome(written);
+        if (input.apply !== undefined) {
+          // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected consumer settlement hook is typed unknown; every cause becomes a storage error below
+          const applied = yield* input
+            .apply(settled, {
+              source: "projection",
+              ...input.evidence,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                isBotRunOutcomeStorageError(cause)
+                  ? cause
+                  : new BotRunOutcomeStorageError({ operation: "settleOutcome.apply", cause }),
+              ),
+            );
+          const delivered = applied !== null && applied !== undefined && applied.delivered === true;
+          if (delivered) {
+            const stamped = yield* sql<BotRunOutcomeRow>`
+              UPDATE bot_run_outcomes
+              SET delivered_at = COALESCE(delivered_at, ${nowIso}), updated_at = ${nowIso}
+              WHERE outcome_id = ${input.outcomeId}
+              RETURNING *
+            `;
+            return {
+              status: "settled" as const,
+              outcome: stamped[0] === undefined ? settled : rowToOutcome(stamped[0]),
+            };
+          }
+        }
+        return { status: "settled" as const, outcome: settled };
+      }),
+    );
+  });
+
+  const settleOutcome: BotRunOutcomeServiceShape["settleOutcome"] = (input) =>
+    settleOutcomeUnlocked(input);
+
+  const correctOutcome: BotRunOutcomeServiceShape["correctOutcome"] = (input) =>
+    settleOutcomeUnlocked({ ...input, fromStates: input.fromStates ?? ["unknown"] });
+
+  const archiveOutcome: BotRunOutcomeServiceShape["archiveOutcome"] = Effect.fn(
+    "BotRunOutcomeService.archiveOutcome",
+  )(function* (outcomeId) {
     const nowIso = DateTime.formatIso(yield* DateTime.now);
     return yield* runDb(
-      "markCancelledForBot",
+      "archiveOutcome",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ readonly outcome_id: string }>`
+          UPDATE bot_run_outcomes
+          SET archived_at = COALESCE(archived_at, ${nowIso}), updated_at = ${nowIso}
+          WHERE outcome_id = ${outcomeId} AND result_state = 'unknown'
+          RETURNING outcome_id
+        `;
+        return rows.length > 0;
+      }),
+    );
+  });
+
+  const markInterrupted: BotRunOutcomeServiceShape["markInterruptedForBot"] = Effect.fn(
+    "BotRunOutcomeService.markInterruptedForBot",
+  )(function* (botId, reason, options) {
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    return yield* runDb(
+      "markInterruptedForBot",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const rows = yield* sql<{ readonly outcome_id: string }>`
           UPDATE bot_run_outcomes
           SET
-            status = 'cancelled',
-            error_code = 'cancelled',
+            result_state = 'interrupted',
+            result_revision = result_revision + 1,
+            error_code = ${options?.errorCode ?? "cancelled"},
             error_message = ${reason},
+            settled_at = COALESCE(settled_at, ${nowIso}),
+            next_check_at = NULL,
             updated_at = ${nowIso}
-          WHERE bot_id = ${botId} AND status IN ('pending', 'settled')
+          WHERE bot_id = ${botId} AND result_state = 'pending'
           RETURNING outcome_id
         `;
         return rows.length;
@@ -668,44 +1317,191 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     );
   });
 
+  const markEnvironmentOutcomesUnknown: BotRunOutcomeServiceShape["markEnvironmentOutcomesUnknown"] =
+    Effect.fn("BotRunOutcomeService.markEnvironmentOutcomesUnknown")(function* (input) {
+      const nowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
+      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis));
+      const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch ?? "unknown"}; the old run's result is unknown until evidence arrives.`;
+      return yield* runDb(
+        "markEnvironmentOutcomesUnknown",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<BotRunOutcomeRow>`
+            UPDATE bot_run_outcomes
+            SET
+              result_state = 'unknown',
+              result_revision = result_revision + 1,
+              error_code = 'execution_environment_changed',
+              error_message = ${detail},
+              settled_at = ${nowIso},
+              next_check_at = NULL,
+              evidence_json = json_set(
+                COALESCE(evidence_json, '{}'),
+                '$.lastSettlement',
+                json_object(
+                  'source', 'projection',
+                  'observedAt', ${nowIso},
+                  'detail', ${detail},
+                  'previousResultState', result_state
+                )
+              ),
+              updated_at = ${nowIso}
+            WHERE bot_id = ${input.botId}
+              AND environment_id = ${input.fromEnvironmentId}
+              AND result_state = 'pending'
+            RETURNING *
+          `;
+          return rows.map(rowToOutcome);
+        }),
+      );
+    });
+
   const reconcileOutcomesUnlocked = Effect.fn("BotRunOutcomeService.reconcileOutcomes")(function* (
     input: ReconcileBotRunOutcomesInput,
   ) {
     const candidateLimit = Math.max(1, Math.min(input.limit ?? 100, 1000));
-    const graceMs = input.missingGraceMs ?? 15_000;
+    // Callers that still pass one window keep their old single value for both timers (spec M3).
+    const modelStartGraceMs =
+      input.modelStartGraceMs ?? input.missingGraceMs ?? BOT_OUTCOME_MODEL_START_GRACE_MS;
+    const finalReplyGraceMs =
+      input.finalReplyGraceMs ?? input.missingGraceMs ?? BOT_OUTCOME_FINAL_REPLY_GRACE_MS;
     const clockNowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
+    /**
+     * Finishes one already-terminal row's delivery. Idempotent: a delivered row is left alone, a
+     * retry only records the error, and a permanent failure never rewrites the run's verdict.
+     */
+    const deliverSettled = Effect.fn("BotRunOutcomeService.deliverSettled")(function* (
+      row: BotRunOutcomeRecord,
+    ): Effect.fn.Return<"delivered" | "retried" | "skipped", BotRunOutcomeServiceError> {
+      if (row.deliveredAt !== null) return "delivered" as const;
+      // Only a settlement that recorded an owed delivery is picked up here: a restored or frozen
+      // row never is. A permanent verdict is final for this revision.
+      if (row.evidence.deliveryOwed !== true) return "skipped" as const;
+      if (row.evidence.deliveryPermanent !== undefined) return "skipped" as const;
+      const deliverer = input.deliverers?.[row.consumerKind];
+      if (deliverer === undefined) return "skipped" as const;
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected deliverer is typed unknown; every cause is caught into a retry result here
+      const result = yield* Effect.suspend(() => deliverer(row)).pipe(
+        Effect.catchCause(() =>
+          Effect.succeed<BotRunOutcomeDeliverResult>({
+            status: "retry",
+            errorCode: "deliverer_error",
+          }),
+        ),
+      );
+      const deliveredAt = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
+      if (result.status === "delivered") {
+        yield* runDb(
+          "reconcileOutcomes.delivered",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET delivered_at = COALESCE(delivered_at, ${deliveredAt}),
+                  evidence_json = json_remove(COALESCE(evidence_json, '{}'), '$.deliveryOwed'),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "delivered" as const;
+      }
+      if (result.status === "retry") {
+        yield* runDb(
+          "reconcileOutcomes.retry",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET
+                  error_code = COALESCE(${result.errorCode ?? null}, error_code),
+                  error_message = COALESCE(${"errorMessage" in result ? (result.errorMessage ?? null) : null}, error_message),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "retried" as const;
+      }
+      // A permanent delivery failure is a delivery fact, not a new run result: the original reply
+      // stays readable and only the error is recorded. It is skipped from then on.
+      yield* runDb(
+        "reconcileOutcomes.permanentFailure",
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+              UPDATE bot_run_outcomes
+              SET
+                error_code = ${result.errorCode},
+                error_message = ${result.errorMessage ?? null},
+                evidence_json = json_set(
+                  COALESCE(evidence_json, '{}'),
+                  '$.deliveryPermanent',
+                  ${result.errorCode}
+                ),
+                updated_at = ${deliveredAt}
+              WHERE outcome_id = ${row.outcomeId}
+            `,
+        ),
+      );
+      return "skipped" as const;
+    });
+
     const candidates = yield* runDb(
       "reconcileOutcomes.scan",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const threadId = input.threadId ?? null;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
+        // Rows that cannot progress still move their own `next_check_at` so they never block the
+        // queue (U3). Forwarded runs are scanned here because their business record is in this
+        // database, and a terminal row with no delivery is scanned so a crash between the
+        // settlement commit and the delivery cannot leave a result un-notified forever.
         return yield* sql<BotRunOutcomeRow>`
-          SELECT * FROM bot_run_outcomes
-          WHERE environment_id = ${input.environmentId}
-            AND (${threadId} IS NULL OR thread_id = ${threadId})
-            AND (
-              status IN ('pending', 'settled')
-              OR (status = 'failed' AND delivered_at IS NULL)
-            )
-          ORDER BY updated_at ASC, outcome_id ASC
-          LIMIT ${candidateLimit}
-        `;
+            SELECT * FROM bot_run_outcomes
+            WHERE (${threadId} IS NULL OR thread_id = ${threadId})
+              AND (
+                (
+                  result_state = 'pending'
+                  AND (
+                    next_check_at IS NULL
+                    OR next_check_at <= ${nowIso}
+                    OR terminal_observed_at IS NOT NULL
+                  )
+                )
+                OR (
+                  result_state IN ('success', 'quiet', 'failed', 'interrupted')
+                  AND delivered_at IS NULL
+                  AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryOwed') = 1
+                  AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryPermanent') IS NULL
+                )
+              )
+            ORDER BY COALESCE(next_check_at, created_at) ASC, outcome_id ASC
+            LIMIT ${candidateLimit}
+          `;
       }),
     );
 
     const projectionCache = new Map<string, BotNativeThreadProjection | null>();
     const readProjection = Effect.fn("BotRunOutcomeService.readProjection")(function* (
-      environmentId: string,
-      threadId: string,
+      outcome: BotRunOutcomeRecord,
     ) {
-      const key = `${environmentId}\u0000${threadId}`;
-      if (projectionCache.has(key)) {
-        return projectionCache.get(key) ?? null;
-      }
-      const projection = yield* Effect.suspend(() =>
-        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected projection reader is typed unknown and any cause reads as inconclusive (null)
-        input.readProjection(environmentId, threadId),
-      ).pipe(Effect.catchCause(() => Effect.succeed(null as BotNativeThreadProjection | null)));
+      const key = `${outcome.environmentId}\u0000${outcome.threadId}`;
+      const cached = projectionCache.get(key);
+      if (cached !== undefined) return cached;
+      const readOnce: Effect.Effect<BotNativeThreadProjection | null, unknown> = Effect.suspend(
+        () => {
+          const reader = input.readOutcomeProjection;
+          return reader === undefined
+            ? input.readProjection(outcome.environmentId, outcome.threadId)
+            : reader(outcome);
+        },
+      );
+      // Any cause reads as inconclusive: a projection that could not be read is never evidence.
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- the injected reader's error type is unknown; every cause becomes null here
+      const projection = yield* readOnce.pipe(
+        Effect.catchCause(() => Effect.succeed(null as BotNativeThreadProjection | null)),
+      );
       projectionCache.set(key, projection);
       return projection;
     });
@@ -713,218 +1509,298 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     let settledCount = 0;
     let deliveredCount = 0;
     let failedCount = 0;
+    let interruptedCount = 0;
     let pendingCount = 0;
+    let deferredCount = 0;
     let retriedCount = 0;
 
+    const scheduleNextCheck = (
+      outcome: BotRunOutcomeRecord,
+      delayMs: number,
+      extraEvidence: Readonly<Record<string, unknown>>,
+    ) =>
+      runDb(
+        "reconcileOutcomes.schedule",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const nextIso = DateTime.formatIso(
+            DateTime.makeUnsafe(Math.max(clockNowMillis, clockNowMillis) + Math.max(0, delayMs)),
+          );
+          const evidence = {
+            ...outcome.evidence,
+            reconcileAttempts: attemptCountOf(outcome) + 1,
+            lastObservation: { ...extraEvidence, observedAt: nextIso },
+          };
+          yield* sql`
+              UPDATE bot_run_outcomes
+              SET next_check_at = ${nextIso}, evidence_json = ${serializeJson(evidence)}
+              WHERE outcome_id = ${outcome.outcomeId}
+                AND result_state = 'pending'
+                AND result_revision = ${outcome.resultRevision}
+            `;
+        }),
+      );
+
+    const noteTerminalObservation = (outcome: BotRunOutcomeRecord) =>
+      outcome.terminalObservedAt !== null
+        ? Effect.succeed(outcome.terminalObservedAt)
+        : runDb(
+            "reconcileOutcomes.terminalObserved",
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const observedIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
+              const rows = yield* sql<{ readonly terminal_observed_at: string | null }>`
+                  UPDATE bot_run_outcomes
+                  SET terminal_observed_at = ${observedIso}
+                  WHERE outcome_id = ${outcome.outcomeId} AND terminal_observed_at IS NULL
+                  RETURNING terminal_observed_at
+                `;
+              return rows[0]?.terminal_observed_at ?? observedIso;
+            }),
+          );
+
     for (const candidate of candidates) {
-      if (input.canReconcileBot !== undefined) {
-        const canReconcileBot = input.canReconcileBot;
-        const allowed = yield* Effect.suspend(() => canReconcileBot(candidate.bot_id)).pipe(
-          Effect.catchCause(() => Effect.succeed(false)),
-        );
-        if (!allowed) continue;
-      }
       let row = rowToOutcome(candidate);
-      const nowIso = DateTime.formatIso(yield* DateTime.now);
-
-      if (row.status === "pending") {
-        const projection = yield* readProjection(row.environmentId, row.threadId);
-        const extraction = extractSettledRunOutcome(projection, {
-          runId: row.runId,
-          userMessageId: row.userMessageId,
-        });
-        if (extraction.kind === "pending") {
-          pendingCount += 1;
-          continue;
-        }
-        if (
-          (extraction.kind === "missing_run" || extraction.kind === "missing_reply") &&
-          clockNowMillis - Date.parse(row.createdAt) < graceMs
-        ) {
-          pendingCount += 1;
-          continue;
-        }
-        if (extraction.kind === "run_failed") {
-          const updated = yield* runDb(
-            "reconcileOutcomes.failRun",
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              const rows = yield* sql<BotRunOutcomeRow>`
-                UPDATE bot_run_outcomes
-                SET
-                  status = 'failed',
-                  run_id = ${extraction.runId},
-                  error_code = ${`run_${extraction.runStatus}`},
-                  settled_at = ${nowIso},
-                  updated_at = ${nowIso}
-                WHERE outcome_id = ${row.outcomeId} AND status = 'pending'
-                RETURNING *
-              `;
-              return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-            }),
-          );
-          if (updated !== null) {
-            row = updated;
-            failedCount += 1;
-          }
-        } else if (extraction.kind === "missing_run") {
-          const updated = yield* runDb(
-            "reconcileOutcomes.failMissingRun",
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              const rows = yield* sql<BotRunOutcomeRow>`
-                UPDATE bot_run_outcomes
-                SET
-                  status = 'failed',
-                  error_code = 'run_not_found',
-                  settled_at = ${nowIso},
-                  updated_at = ${nowIso}
-                WHERE outcome_id = ${row.outcomeId} AND status = 'pending'
-                RETURNING *
-              `;
-              return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-            }),
-          );
-          if (updated !== null) {
-            row = updated;
-            failedCount += 1;
-          }
-        } else if (extraction.kind === "missing_reply") {
-          const updated = yield* runDb(
-            "reconcileOutcomes.failMissingReply",
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              const rows = yield* sql<BotRunOutcomeRow>`
-                UPDATE bot_run_outcomes
-                SET
-                  status = 'failed',
-                  run_id = ${extraction.runId},
-                  error_code = 'missing_run_assistant_reply',
-                  settled_at = ${nowIso},
-                  updated_at = ${nowIso}
-                WHERE outcome_id = ${row.outcomeId} AND status = 'pending'
-                RETURNING *
-              `;
-              return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-            }),
-          );
-          if (updated !== null) {
-            row = updated;
-            failedCount += 1;
-          }
-        } else {
-          const updated = yield* runDb(
-            "reconcileOutcomes.settle",
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              const rows = yield* sql<BotRunOutcomeRow>`
-                UPDATE bot_run_outcomes
-                SET
-                  status = 'settled',
-                  run_id = ${extraction.runId},
-                  final_text = ${extraction.finalText},
-                  quiet = ${extraction.quiet ? 1 : 0},
-                  settled_at = ${nowIso},
-                  updated_at = ${nowIso}
-                WHERE outcome_id = ${row.outcomeId} AND status = 'pending'
-                RETURNING *
-              `;
-              return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-            }),
-          );
-          if (updated !== null) {
-            row = updated;
-            settledCount += 1;
-          }
-        }
-        if (row.status === "pending") {
-          pendingCount += 1;
-          continue;
-        }
-        if (row.status === "failed" && row.deliveredAt !== null) {
-          continue;
-        }
-      }
-
-      const deliverer = input.deliverers?.[row.consumerKind];
-      if (deliverer === undefined) {
+      // A terminal row only needs its delivery finished: re-reading its run could contradict a
+      // verdict that already committed. Delivery is idempotent, so a second scan is harmless.
+      if (row.resultState !== "pending") {
+        const delivered = yield* deliverSettled(row);
+        if (delivered === "delivered") deliveredCount += 1;
+        else if (delivered === "retried") retriedCount += 1;
         continue;
       }
-      const result = yield* runDeliverer(deliverer, row);
-      const deliveredAt = DateTime.formatIso(yield* DateTime.now);
-
-      if (result.status === "delivered") {
-        const updated = yield* runDb(
-          "reconcileOutcomes.delivered",
-          Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            if (row.status === "settled") {
-              const rows = yield* sql<BotRunOutcomeRow>`
-                UPDATE bot_run_outcomes
-                SET
-                  status = 'delivered',
-                  delivered_at = ${deliveredAt},
-                  error_code = NULL,
-                  error_message = NULL,
-                  updated_at = ${deliveredAt}
-                WHERE outcome_id = ${row.outcomeId} AND status = 'settled'
-                RETURNING *
-              `;
-              return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-            }
-            const rows = yield* sql<BotRunOutcomeRow>`
-              UPDATE bot_run_outcomes
-              SET
-                delivered_at = ${deliveredAt},
-                updated_at = ${deliveredAt}
-              WHERE outcome_id = ${row.outcomeId} AND status = 'failed' AND delivered_at IS NULL
-              RETURNING *
-            `;
-            return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-          }),
+      // Only a local run needs this machine to be the bot's active coordinator; a forwarded one
+      // is reconciled where its business record lives.
+      const remoteExecution =
+        row.executionEnvironmentId !== null && row.executionEnvironmentId !== input.environmentId;
+      if (input.canReconcileBot !== undefined && !remoteExecution) {
+        const canReconcileBot = input.canReconcileBot;
+        const allowed = yield* Effect.suspend(() => canReconcileBot(row.botId)).pipe(
+          Effect.catchCause(() => Effect.succeed(false)),
         );
-        if (updated !== null) {
-          deliveredCount += 1;
-        }
-      } else if (result.status === "retry") {
-        yield* runDb(
-          "reconcileOutcomes.retry",
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) => sql`
-            UPDATE bot_run_outcomes
-            SET
-              error_code = COALESCE(${result.errorCode ?? null}, error_code),
-              error_message = COALESCE(${result.errorMessage ?? null}, error_message),
-              updated_at = ${deliveredAt}
-            WHERE outcome_id = ${row.outcomeId} AND status IN ('settled', 'failed')
-          `,
-          ),
-        );
-        retriedCount += 1;
-      } else {
-        const updated = yield* runDb(
-          "reconcileOutcomes.permanentFailure",
-          Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            const rows = yield* sql<BotRunOutcomeRow>`
-              UPDATE bot_run_outcomes
-              SET
-                status = 'failed',
-                delivered_at = ${deliveredAt},
-                error_code = ${result.errorCode},
-                error_message = ${result.errorMessage ?? null},
-                updated_at = ${deliveredAt}
-              WHERE outcome_id = ${row.outcomeId} AND status IN ('settled', 'failed')
-              RETURNING *
-            `;
-            return rows[0] === undefined ? null : rowToOutcome(rows[0]);
-          }),
-        );
-        if (updated !== null) {
-          failedCount += 1;
+        if (!allowed) {
+          // Spec M3's second mismatch condition: this environment does not coordinate the bot, so
+          // what it can read says nothing about the run. Keep it pending; only a switch (M9) may
+          // turn it unknown, and it must never be settled or delivered from here.
+          yield* scheduleNextCheck(row, recheckBackoffMs(attemptCountOf(row)), {
+            kind: "environment_mismatch",
+            detail: `This machine does not coordinate bot ${row.botId}, so it cannot settle that run.`,
+          });
+          deferredCount += 1;
+          continue;
         }
       }
+      const projection = yield* readProjection(row);
+      const observation = classifyRunObservation(projection, {
+        runId: row.rootRunId ?? row.answeringRunId,
+        answeringRunId: row.answeringRunId,
+        userMessageId: row.userMessageId,
+        continuations: row.continuations,
+        threadId: row.threadId,
+        nowIso: DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis)),
+        readError:
+          projection === null
+            ? `Thread ${row.threadId} on ${row.environmentId} could not be read.`
+            : null,
+      });
+
+      if (
+        observation.continuations.length > row.continuations.length &&
+        row.resultState === "pending"
+      ) {
+        yield* runDb(
+          "reconcileOutcomes.continuations",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+                UPDATE bot_run_outcomes
+                SET continuations_json = ${serializeJson(observation.continuations)}
+                WHERE outcome_id = ${row.outcomeId} AND result_state = 'pending'
+              `,
+          ),
+        );
+        row = { ...row, continuations: observation.continuations };
+      }
+
+      const settle = (
+        resultState: Exclude<BotRunOutcomeResultState, "pending">,
+        fields: Partial<SettleBotRunOutcomeInput>,
+      ) =>
+        settleOutcomeUnlocked({
+          outcomeId: row.outcomeId,
+          resultState,
+          expectedRevision: row.resultRevision,
+          fromStates: ["pending"],
+          nowMillis: clockNowMillis,
+          ...(input.settler === undefined ? {} : { apply: input.settler(row)?.apply }),
+          ...fields,
+        });
+
+      let terminalRow: BotRunOutcomeRecord | null = null;
+      let outcomeKind: "success" | "quiet" | "failed" | "interrupted" | null = null;
+
+      switch (observation.kind) {
+        case "unreadable":
+        case "environment_mismatch": {
+          // Never a failure: keep the row pending and retry after the backoff.
+          yield* scheduleNextCheck(row, recheckBackoffMs(attemptCountOf(row)), {
+            kind: observation.kind,
+            detail: observation.reason,
+          });
+          pendingCount += 1;
+          continue;
+        }
+        case "run_not_found": {
+          const waited = clockNowMillis - Date.parse(row.runWaitStartedAt);
+          if (waited < modelStartGraceMs) {
+            const remaining = modelStartGraceMs - Math.max(0, waited);
+            yield* scheduleNextCheck(
+              row,
+              Math.min(remaining, recheckBackoffMs(attemptCountOf(row))),
+              {
+                kind: "run_not_found_waiting_for_start",
+              },
+            );
+            pendingCount += 1;
+            continue;
+          }
+          const result = yield* settle("failed", {
+            errorCode: "run_not_found",
+            errorMessage: `No native run started for command ${row.commandId} within ${modelStartGraceMs}ms.`,
+            evidence: {
+              source: "projection",
+              detail: "The readable projection has no matching run.",
+            },
+          });
+          if (result.status === "settled") {
+            terminalRow = result.outcome;
+            outcomeKind = "failed";
+          }
+          break;
+        }
+        case "run_failed": {
+          const result = yield* settle("failed", {
+            answeringRunId: observation.runId,
+            errorCode: `run_${observation.runStatus}`,
+            errorMessage: `The provider reported the run as ${observation.runStatus}.`,
+            completedAt: observation.completedAt,
+            evidence: {
+              source: "projection",
+              runId: observation.runId,
+              runStatus: observation.runStatus,
+            },
+          });
+          if (result.status === "settled") {
+            terminalRow = result.outcome;
+            outcomeKind = "failed";
+          }
+          break;
+        }
+        case "run_interrupted": {
+          const observedAt = yield* noteTerminalObservation(row);
+          const anchor = finalReplyAnchorMs(observation.completedAt, observedAt, clockNowMillis);
+          const remaining = finalReplyGraceMs - (clockNowMillis - anchor);
+          if (remaining > 0) {
+            // A continuation may still pick the work up inside the same window (U2), so the
+            // recheck waits for the deadline itself, never earlier.
+            yield* scheduleNextCheck(row, Math.min(remaining, finalReplyGraceMs), {
+              kind: "run_interrupted_waiting_for_continuation",
+              runId: observation.runId,
+            });
+            pendingCount += 1;
+            continue;
+          }
+          const result = yield* settle("interrupted", {
+            answeringRunId: observation.runId,
+            errorCode: `run_${observation.runStatus}`,
+            errorMessage: `The run was interrupted and no continuation answered within ${finalReplyGraceMs}ms.`,
+            completedAt: observation.completedAt,
+            evidence: {
+              source: "projection",
+              runId: observation.runId,
+              runStatus: observation.runStatus,
+            },
+          });
+          if (result.status === "settled") {
+            terminalRow = result.outcome;
+            outcomeKind = "interrupted";
+          }
+          break;
+        }
+        case "run_completed_no_reply": {
+          const observedAt = yield* noteTerminalObservation(row);
+          const anchor = finalReplyAnchorMs(observation.completedAt, observedAt, clockNowMillis);
+          const remaining = finalReplyGraceMs - (clockNowMillis - anchor);
+          if (remaining > 0) {
+            yield* scheduleNextCheck(row, Math.min(remaining, finalReplyGraceMs), {
+              kind: "run_completed_waiting_for_reply",
+              runId: observation.runId,
+            });
+            pendingCount += 1;
+            continue;
+          }
+          const result = yield* settle("failed", {
+            answeringRunId: observation.runId,
+            errorCode: "missing_run_assistant_reply",
+            errorMessage: `The run completed without a final reply within ${finalReplyGraceMs}ms.`,
+            completedAt: observation.completedAt,
+            evidence: { source: "projection", runId: observation.runId },
+          });
+          if (result.status === "settled") {
+            terminalRow = result.outcome;
+            outcomeKind = "failed";
+          }
+          break;
+        }
+        case "settled": {
+          const resultState = observation.quiet ? "quiet" : "success";
+          const result = yield* settle(resultState, {
+            answeringRunId: observation.runId,
+            finalText: observation.finalText,
+            completedAt: observation.completedAt,
+            evidence: {
+              source: "projection",
+              runId: observation.runId,
+              runStatus: "completed",
+            },
+          });
+          if (result.status === "settled") {
+            terminalRow = result.outcome;
+            outcomeKind = observation.quiet ? "quiet" : "success";
+          }
+          break;
+        }
+        case "pending": {
+          yield* scheduleNextCheck(row, BOT_OUTCOME_RECHECK_SHORT_MS, {
+            kind: "run_active",
+            runId: observation.runId,
+          });
+          pendingCount += 1;
+          continue;
+        }
+      }
+
+      if (terminalRow === null) {
+        // The CAS missed: another settler wrote this revision, or a stop did.
+        const current = yield* getOutcome(row.outcomeId);
+        if (current !== null && current.resultState === "pending") {
+          pendingCount += 1;
+        } else {
+          deferredCount += 1;
+        }
+        continue;
+      }
+      row = terminalRow;
+      if (outcomeKind === "failed") failedCount += 1;
+      else if (outcomeKind === "interrupted") interruptedCount += 1;
+      else settledCount += 1;
+
+      // An external consumer keeps its own delivery path; H-local consumers already delivered by
+      // writing their business record inside the settlement transaction.
+      const delivered = yield* deliverSettled(row);
+      if (delivered === "delivered") deliveredCount += 1;
+      else if (delivered === "retried") retriedCount += 1;
     }
 
     return {
@@ -932,7 +1808,9 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       settled: settledCount,
       delivered: deliveredCount,
       failed: failedCount,
+      interrupted: interruptedCount,
       pending: pendingCount,
+      deferred: deferredCount,
       retried: retriedCount,
     } satisfies ReconcileBotRunOutcomesResult;
   });
@@ -944,86 +1822,24 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     registerPending,
     getOutcome,
     getByCommand,
-    listPendingOrSettled,
-    markCancelledForBot,
+    listOpenOutcomes,
+    listPendingOrSettled: listOpenOutcomes,
+    markInterruptedForBot: markInterrupted,
+    markEnvironmentOutcomesUnknown,
+    correctOutcome,
+    settleOutcome,
+    archiveOutcome,
     reconcileOutcomes,
   };
 });
 
+/** The runtime DDL for a store that builds the outcome table before its migrator reaches V9. */
 export const initBotRunOutcomeSchema: Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> =
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    yield* sql.unsafe(`
-      CREATE TABLE IF NOT EXISTS bot_run_outcomes (
-        outcome_id TEXT PRIMARY KEY,
-        bot_id TEXT NOT NULL,
-        environment_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        command_id TEXT NOT NULL,
-        user_message_id TEXT,
-        run_id TEXT,
-        consumer_kind TEXT NOT NULL CHECK (
-          consumer_kind IN (
-            'group',
-            'automation',
-            'connector',
-            'sidechat_close',
-            'first_run',
-            'look_around',
-            'tidy_up'
-          )
-        ),
-        consumer_ref_json TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (
-          status IN ('pending', 'settled', 'delivered', 'failed', 'cancelled')
-        ),
-        final_text TEXT,
-        quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
-        error_code TEXT,
-        error_message TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        settled_at TEXT,
-        delivered_at TEXT,
-        execution_environment_id TEXT,
-        execution_generation INTEGER,
-        binding_version INTEGER,
-        binding_id TEXT,
-        root_run_id TEXT,
-        answering_run_id TEXT,
-        continuations_json TEXT
-      )
-    `);
-    // A database that created this table before V8 (or through this schema alone) still gets the
-    // business execution identity columns; each addition is idempotent.
-    const existingColumns = yield* sql<{ readonly name: string }>`
-      SELECT name FROM pragma_table_info(${"bot_run_outcomes"})
-    `;
-    const present = new Set(existingColumns.map((column) => column.name));
-    for (const [column, definition] of [
-      ["execution_environment_id", "TEXT"],
-      ["execution_generation", "INTEGER"],
-      ["binding_version", "INTEGER"],
-      ["binding_id", "TEXT"],
-      ["root_run_id", "TEXT"],
-      ["answering_run_id", "TEXT"],
-      ["continuations_json", "TEXT"],
-    ] as const) {
-      if (present.has(column)) continue;
-      yield* sql.unsafe(`ALTER TABLE bot_run_outcomes ADD COLUMN ${column} ${definition}`);
-    }
-    yield* sql.unsafe(`
-      CREATE UNIQUE INDEX IF NOT EXISTS bot_run_outcomes_command_consumer_uidx
-      ON bot_run_outcomes (command_id, consumer_kind)
-    `);
-    yield* sql.unsafe(`
-      CREATE INDEX IF NOT EXISTS bot_run_outcomes_pending_idx
-      ON bot_run_outcomes (status, environment_id, updated_at)
-    `);
-    yield* sql.unsafe(`
-      CREATE INDEX IF NOT EXISTS bot_run_outcomes_thread_run_idx
-      ON bot_run_outcomes (environment_id, thread_id, run_id)
-    `);
+    // The V9 migration owns the shape; running the same function here keeps one definition for
+    // both paths (a fresh store's layer build and a pre-V9 store's migration).
+    yield* BotSchema.ensureBotRunOutcomeSettlementSchema(sql);
   });
 
 export class BotRunOutcomeService extends Context.Service<

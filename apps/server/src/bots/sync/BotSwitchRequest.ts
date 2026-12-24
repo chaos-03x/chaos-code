@@ -13,6 +13,8 @@ export const BotSwitchRequestPurpose = Schema.Literals([
   "execute-turn",
   "revoke",
   "home-write",
+  "run-status",
+  "interrupt-run",
 ]);
 export type BotSwitchRequestPurpose = typeof BotSwitchRequestPurpose.Type;
 
@@ -28,6 +30,10 @@ export const BotSwitchRequest = Schema.Struct({
   expiresAt: Schema.Number,
   commandId: Schema.optionalKey(Schema.String),
   textSha256: Schema.optionalKey(Schema.String),
+  /** The exact thread the request is about, so a routed request cannot be replayed elsewhere. */
+  threadId: Schema.optionalKey(Schema.String),
+  /** The exact native run the request is about (interrupt-run). */
+  runId: Schema.optionalKey(Schema.String),
 });
 export type BotSwitchRequest = typeof BotSwitchRequest.Type;
 
@@ -43,6 +49,8 @@ export const makeBotSwitchRequest = (fields: {
   readonly expiresAt: number;
   readonly commandId?: string;
   readonly textSha256?: string;
+  readonly threadId?: string;
+  readonly runId?: string;
 }): BotSwitchRequest => ({
   v: BOT_SWITCH_REQUEST_VERSION,
   purpose: fields.purpose,
@@ -54,6 +62,8 @@ export const makeBotSwitchRequest = (fields: {
   expiresAt: fields.expiresAt,
   ...(fields.commandId === undefined ? {} : { commandId: fields.commandId }),
   ...(fields.textSha256 === undefined ? {} : { textSha256: fields.textSha256 }),
+  ...(fields.threadId === undefined ? {} : { threadId: fields.threadId }),
+  ...(fields.runId === undefined ? {} : { runId: fields.runId }),
 });
 
 export type BotSwitchRequestRejectionCode =
@@ -86,6 +96,8 @@ export const verifyBotSwitchRequest = (input: {
     readonly switchId?: string;
     readonly commandId?: string;
     readonly textSha256?: string;
+    readonly threadId?: string;
+    readonly runId?: string;
   };
   readonly nowMs: number;
 }): BotSwitchRequestVerification => {
@@ -171,6 +183,20 @@ export const verifyBotSwitchRequest = (input: {
       ok: false,
       code: "request_scope_mismatch",
       message: "The structured bot-switch execution request names another text digest.",
+    };
+  }
+  if (expected.threadId !== undefined && request.threadId !== expected.threadId) {
+    return {
+      ok: false,
+      code: "request_scope_mismatch",
+      message: "The structured bot-switch execution request names another thread.",
+    };
+  }
+  if (expected.runId !== undefined && request.runId !== expected.runId) {
+    return {
+      ok: false,
+      code: "request_scope_mismatch",
+      message: "The structured bot-switch execution request names another run.",
     };
   }
   return { ok: true, request };

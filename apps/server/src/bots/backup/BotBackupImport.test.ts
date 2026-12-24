@@ -292,7 +292,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 8);
+        assert.equal(verification.manifest.db.schemaVersion, 9);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1282,6 +1282,36 @@ const rewriteFlatBackupManifest = (contentDir: string) =>
     );
   });
 
+/** Rewrites a flat backup's manifest with a stated schema version, keeping it internally consistent. */
+const rewriteFlatBackupManifestAt = (contentDir: string, schemaVersion: number) =>
+  attempt(async () => {
+    const dbPath = NodePath.join(contentDir, "bots.sqlite");
+    const dbBytes = await NodeFSP.readFile(dbPath);
+    const manifestPath = NodePath.join(contentDir, "manifest.json");
+    const manifest = JSON.parse(
+      await NodeFSP.readFile(manifestPath, "utf8"),
+    ) as BotBackup.BotBackupManifest;
+    const payload = {
+      format: manifest.format,
+      manifestVersion: manifest.manifestVersion,
+      createdAt: manifest.createdAt,
+      db: {
+        path: manifest.db.path,
+        sha256: sha256Bytes(dbBytes),
+        bytes: dbBytes.byteLength,
+        schemaVersion,
+      },
+      blobs: manifest.blobs,
+    };
+    await NodeFSP.writeFile(
+      manifestPath,
+      JSON.stringify({
+        ...payload,
+        manifestDigest: BotBackup.computeBackupManifestDigest(payload),
+      }),
+    );
+  });
+
 it.effect(
   "P0-1: a live restore reconfirms every bot and freezes outbox, automation runs and connector intents",
   () =>
@@ -1686,7 +1716,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 8);
+        assert.equal(outcome.restored.schemaVersion, 9);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -1929,20 +1959,21 @@ it.effect(
               Effect.gen(function* () {
                 const rows = [
                   ["outcome-freeze-pending", "pending", null],
-                  ["outcome-freeze-settled", "settled", null],
+                  ["outcome-freeze-settled", "success", null],
                   ["outcome-freeze-failed-undelivered", "failed", null],
                   ["outcome-freeze-failed-delivered", "failed", nowIso],
+                  ["outcome-freeze-unknown", "unknown", null],
                 ] as const;
-                for (const [outcomeId, status, deliveredAt] of rows) {
+                for (const [outcomeId, resultState, deliveredAt] of rows) {
                   yield* sql`
                     INSERT INTO bot_run_outcomes (
                       outcome_id, bot_id, environment_id, thread_id, command_id,
-                      consumer_kind, consumer_ref_json, status, final_text, quiet,
-                      created_at, updated_at, delivered_at
+                      consumer_kind, consumer_ref_json, result_state, run_wait_started_at,
+                      final_text, created_at, updated_at, delivered_at
                     ) VALUES (
-                      ${outcomeId}, 'bot-outcome-freeze', 'env-old', 'thread-old', ${`cmd-${outcomeId}`},
-                      'group', '{"groupId":"group-old"}', ${status}, NULL, 0,
-                      ${nowIso}, ${nowIso}, ${deliveredAt}
+                      ${outcomeId}, 'bot-outcome-freeze', 'env-old', 'thread-old',
+                      ${`cmd-${outcomeId}`}, 'group', '{"groupId":"group-old"}', ${resultState},
+                      ${nowIso}, NULL, ${nowIso}, ${nowIso}, ${deliveredAt}
                     )
                   `;
                 }
@@ -1970,12 +2001,12 @@ it.effect(
               (sql) =>
                 sql<{
                   readonly outcome_id: string;
-                  readonly status: string;
+                  readonly result_state: string;
                   readonly error_code: string | null;
                   readonly error_message: string | null;
                   readonly delivered_at: string | null;
                 }>`
-                SELECT outcome_id, status, error_code, error_message, delivered_at
+                SELECT outcome_id, result_state, error_code, error_message, delivered_at
                 FROM bot_run_outcomes
                 ORDER BY outcome_id ASC
               `,
@@ -1983,21 +2014,177 @@ it.effect(
           );
         }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
 
-        for (const id of [
-          "outcome-freeze-pending",
-          "outcome-freeze-settled",
-          "outcome-freeze-failed-undelivered",
-        ]) {
+        // Everything that could still resume becomes interrupted; a finished result keeps its
+        // verdict and its delivery evidence.
+        for (const id of ["outcome-freeze-pending", "outcome-freeze-unknown"]) {
           const row = outcomes.find((candidate) => candidate.outcome_id === id);
-          assert.equal(row?.status, "cancelled");
+          assert.equal(row?.result_state, "interrupted");
           assert.equal(row?.error_code, "frozen_after_restore");
           assert.equal(row?.error_message, "Frozen after backup restore");
         }
+        assert.equal(
+          outcomes.find((candidate) => candidate.outcome_id === "outcome-freeze-settled")
+            ?.result_state,
+          "success",
+        );
+        assert.equal(
+          outcomes.find((candidate) => candidate.outcome_id === "outcome-freeze-failed-undelivered")
+            ?.result_state,
+          "failed",
+        );
         const delivered = outcomes.find(
           (candidate) => candidate.outcome_id === "outcome-freeze-failed-delivered",
         );
-        assert.equal(delivered?.status, "failed");
+        assert.equal(delivered?.result_state, "failed");
         assert.equal(delivered?.delivered_at, nowIso);
       }),
     ),
+);
+
+/**
+ * A backup taken before V9 must never be dropped into a V9 live store row-by-shared-column: the
+ * old `status`/`quiet` columns would not survive. It is refused with instructions, while an
+ * offline restore into an empty directory still migrates the backup on open and keeps its rows.
+ */
+it.effect("refuses a pre-V9 backup into a live V9 store but still migrates it offline", () =>
+  withTempRoot((root) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const stateDir = path.join(root, "pre-v9-state");
+      const blobDir = path.join(root, "pre-v9-blobs");
+      const backupDir = path.join(root, "pre-v9-backup");
+      const nowIso = "2026-01-01T00:00:00.000Z";
+
+      yield* Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        const repo = yield* BotRepository.BotRepository;
+        yield* repo.createBot({ botId: "bot-pre-v9", name: "Pre V9" });
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_run_outcomes (
+                outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
+                consumer_ref_json, result_state, run_wait_started_at, final_text, created_at,
+                updated_at
+              ) VALUES (
+                'outcome-pre-v9', 'bot-pre-v9', 'env-old', 'thread-old', 'cmd-pre-v9',
+                'group', '{"groupId":"group-pre-v9"}', 'success', ${nowIso},
+                'Recorded before V9', ${nowIso}, ${nowIso}
+              )
+            `,
+          ),
+        );
+        yield* BotBackup.createBackup({
+          sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+          blobDir,
+          backupDir,
+        });
+      }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+      // Rewrite the release as a V8-era database: the old outcome table and a v8 migration row.
+      const verification = yield* BotBackup.verifyBackup(backupDir);
+      const v8Dir = path.join(root, "pre-v9-flat");
+      yield* attempt(() =>
+        NodeFSP.cp(NodePath.dirname(verification.dbPath), v8Dir, {
+          recursive: true,
+        }),
+      );
+      yield* execOnDatabase(
+        NodePath.join(v8Dir, "bots.sqlite"),
+        `
+        CREATE TABLE bot_run_outcomes_v8 (
+          outcome_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          environment_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          command_id TEXT NOT NULL,
+          user_message_id TEXT,
+          run_id TEXT,
+          consumer_kind TEXT NOT NULL CHECK (
+            consumer_kind IN (
+              'group', 'automation', 'connector', 'sidechat_close', 'first_run', 'look_around',
+              'tidy_up'
+            )
+          ),
+          consumer_ref_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (
+            status IN ('pending', 'settled', 'delivered', 'failed', 'cancelled')
+          ),
+          final_text TEXT,
+          quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          settled_at TEXT,
+          delivered_at TEXT,
+          execution_environment_id TEXT,
+          execution_generation INTEGER,
+          binding_version INTEGER,
+          binding_id TEXT,
+          root_run_id TEXT,
+          answering_run_id TEXT,
+          continuations_json TEXT
+        );
+        INSERT INTO bot_run_outcomes_v8 (
+          outcome_id, bot_id, environment_id, thread_id, command_id, run_id, consumer_kind,
+          consumer_ref_json, status, final_text, quiet, created_at, updated_at,
+          execution_environment_id
+        )
+        SELECT
+          outcome_id, bot_id, environment_id, thread_id, command_id, root_run_id, 'group',
+          consumer_ref_json, 'settled', final_text, 0, created_at, updated_at, environment_id
+        FROM bot_run_outcomes;
+        DROP TABLE bot_run_outcomes;
+        ALTER TABLE bot_run_outcomes_v8 RENAME TO bot_run_outcomes;
+        DELETE FROM bot_schema_migrations WHERE version >= 9;
+        `,
+      );
+      yield* rewriteFlatBackupManifestAt(v8Dir, 8);
+
+      // A live V9 store refuses it instead of silently losing the recorded result.
+      const refused = yield* Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        return yield* Effect.flip(
+          BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir: v8Dir,
+            stateDir,
+            blobDir,
+          }),
+        );
+      }).pipe(Effect.provide(botLayerFor(stateDir)));
+      assert.equal(refused._tag, "BotBackupError");
+      if (refused._tag !== "BotBackupError") return;
+      assert.include(refused.detail, "predates the run-outcome settlement schema");
+      assert.include(refused.detail, "offline");
+
+      // The same backup restores offline into an empty directory and migrates on open.
+      const offlineStateDir = path.join(root, "pre-v9-offline");
+      const restored = yield* BotBackup.restoreBackup({
+        backupDir: v8Dir,
+        targetDbPath: path.join(offlineStateDir, "bots.sqlite"),
+        targetBlobDir: path.join(offlineStateDir, "home-blobs"),
+      });
+      assert.equal(restored.manifest.db.schemaVersion, 8);
+      const rows = yield* Effect.gen(function* () {
+        const db = yield* BotPersistence.BotDatabase;
+        return {
+          health: yield* db.health,
+          outcomes: yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly outcome_id: string; readonly result_state: string }>`
+                  SELECT outcome_id, result_state FROM bot_run_outcomes
+                `,
+            ),
+          ),
+        };
+      }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
+      assert.equal(rows.health.schemaVersion, 9);
+      assert.deepEqual(rows.outcomes, [{ outcome_id: "outcome-pre-v9", result_state: "success" }]);
+    }),
+  ),
 );

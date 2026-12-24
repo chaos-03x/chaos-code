@@ -69,10 +69,26 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
   run_id TEXT,
   source_lifecycle_version INTEGER,
   last_error TEXT,
+  authority TEXT NOT NULL DEFAULT 'coordinator' CHECK (authority IN ('coordinator', 'home')),
+  next_attempt_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )
 `.trim();
+
+/**
+ * Who owns delivery. A coordinator action dies with its epoch; a Home action is H's own delivery
+ * (a result the user must still receive after the bot moved), so an epoch change never freezes it.
+ */
+export const BOT_OUTBOX_AUTHORITIES = ["coordinator", "home"] as const;
+export type BotOutboxAuthority = (typeof BOT_OUTBOX_AUTHORITIES)[number];
+
+/** Retry backoff for a transient delivery failure: base · 3ⁿ, capped at `BOT_OUTBOX_MAX_ATTEMPTS`. */
+export const BOT_OUTBOX_RETRY_BASE_MS = 10_000;
+export const BOT_OUTBOX_MAX_ATTEMPTS = 5;
+
+export const botOutboxBackoffMs = (attemptNumber: number): number =>
+  BOT_OUTBOX_RETRY_BASE_MS * 3 ** Math.max(0, Math.min(attemptNumber - 1, 4));
 
 const DEFAULT_LEASE_DURATION_MS = 60_000;
 
@@ -183,6 +199,10 @@ export interface BotOutboxActionInput {
   readonly botEpoch: number;
   readonly controlVersion?: number | null | undefined;
   readonly bindingId?: string | null | undefined;
+  /** Defaults to `coordinator`: only H's own result delivery passes `home`. */
+  readonly authority?: BotOutboxAuthority | undefined;
+  /** Delays the first claim; omitted means immediately eligible. */
+  readonly nextAttemptAt?: string | null | undefined;
 }
 
 export interface BotOutboxAction {
@@ -202,6 +222,8 @@ export interface BotOutboxAction {
   readonly controlVersion: number | null;
   readonly bindingId: string | null;
   readonly status: BotOutboxActionStatus;
+  readonly authority: BotOutboxAuthority;
+  readonly nextAttemptAt: string | null;
   readonly leaseId: string | null;
   readonly leaseExpiresAt: string | null;
   readonly attemptNumber: number;
@@ -262,6 +284,8 @@ interface OutboxRow {
   readonly control_version: number | null;
   readonly binding_id: string | null;
   readonly status: string;
+  readonly authority: string | null;
+  readonly next_attempt_at: string | null;
   readonly lease_id: string | null;
   readonly lease_expires_at: string | null;
   readonly attempt_number: number;
@@ -319,6 +343,8 @@ function rowToAction(row: OutboxRow): BotOutboxAction {
     controlVersion: row.control_version,
     bindingId: row.binding_id,
     status: asStatus(row.status),
+    authority: row.authority === "home" ? "home" : "coordinator",
+    nextAttemptAt: row.next_attempt_at,
     leaseId: row.lease_id,
     leaseExpiresAt: row.lease_expires_at,
     attemptNumber: Number(row.attempt_number ?? 0),
@@ -415,6 +441,7 @@ const writeTransition = (
     UPDATE bot_outbox_actions
     SET
       status = ${status},
+      next_attempt_at = NULL,
       receipt_sequence = ${receiptSequence},
       receipt_json = COALESCE(${evidence.receiptJson ?? null}, receipt_json),
       run_id = COALESCE(${evidence.runId ?? null}, run_id),
@@ -536,6 +563,8 @@ function normalizeAction(action: BotOutboxActionInput) {
     botEpoch: action.botEpoch,
     controlVersion: action.controlVersion ?? null,
     bindingId: action.bindingId ?? null,
+    authority: action.authority ?? ("coordinator" as const),
+    nextAttemptAt: action.nextAttemptAt ?? null,
   };
 }
 
@@ -570,6 +599,8 @@ export const initOutboxSchema: Effect.Effect<void, BotOutboxStorageError, SqlCli
         ["receipt_json", "TEXT"],
         ["run_id", "TEXT"],
         ["source_lifecycle_version", "INTEGER"],
+        ["authority", "TEXT NOT NULL DEFAULT 'coordinator'"],
+        ["next_attempt_at", "TEXT"],
       ] as const) {
         if (!present.has(name)) {
           yield* sql.unsafe(`ALTER TABLE bot_outbox_actions ADD COLUMN ${name} ${definition}`);
@@ -587,6 +618,10 @@ export const initOutboxSchema: Effect.Effect<void, BotOutboxStorageError, SqlCli
         CREATE UNIQUE INDEX IF NOT EXISTS bot_outbox_actions_operation_step
         ON bot_outbox_actions (operation_id, step_key)
         WHERE operation_id IS NOT NULL AND step_key IS NOT NULL
+      `;
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS bot_outbox_actions_authority_due
+        ON bot_outbox_actions (authority, status, next_attempt_at)
       `;
     }),
   );
@@ -677,6 +712,7 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               existing.botEpoch !== normalized.botEpoch ||
               existing.controlVersion !== normalized.controlVersion ||
               existing.bindingId !== normalized.bindingId ||
+              existing.authority !== normalized.authority ||
               (normalized.commandId !== null &&
                 existing.commandId !== null &&
                 existing.commandId !== normalized.commandId)
@@ -710,6 +746,8 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               control_version,
               binding_id,
               status,
+              authority,
+              next_attempt_at,
               lease_id,
               lease_expires_at,
               attempt_number,
@@ -734,6 +772,8 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               ${normalized.controlVersion},
               ${normalized.bindingId},
               'pending',
+              ${normalized.authority},
+              ${normalized.nextAttemptAt},
               NULL,
               NULL,
               0,
@@ -795,7 +835,12 @@ export const claimPending = (
             if (row.status !== "pending") {
               return yield* illegalTransition(row.action_id, asStatus(row.status), "claimPending");
             }
-            if (row.bot_epoch !== activeEpochForBot) {
+            // A Home-owned action is H's own delivery: a coordinator epoch change must not freeze
+            // the result the user still has to receive (spec M7 / §18.4).
+            if (row.next_attempt_at !== null && row.next_attempt_at > nowIso) {
+              return [];
+            }
+            if (row.authority !== "home" && row.bot_epoch !== activeEpochForBot) {
               return yield* epochRejected(
                 row.action_id,
                 row.bot_id,
@@ -833,7 +878,7 @@ export const claimPending = (
                 updated_at = ${nowIso}
               WHERE action_id = ${row.action_id}
                 AND status = 'pending'
-                AND bot_epoch = ${activeEpochForBot}
+                ${row.authority === "home" ? sql`` : sql`AND bot_epoch = ${activeEpochForBot}`}
               RETURNING *
             `;
             const updated = updatedRows[0];
@@ -858,7 +903,7 @@ export const claimPending = (
             limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.trunc(limit));
           const claimed: BotOutboxAction[] = [];
           for (const candidate of candidates) {
-            if (candidate.bot_epoch !== activeEpochForBot) {
+            if (candidate.authority !== "home" && candidate.bot_epoch !== activeEpochForBot) {
               const staleReason =
                 candidate.bot_epoch < activeEpochForBot
                   ? `Stale coordinator epoch ${candidate.bot_epoch} < active epoch ${activeEpochForBot}`
@@ -872,6 +917,9 @@ export const claimPending = (
                 "pending",
                 "claimPending",
               );
+              continue;
+            }
+            if (candidate.next_attempt_at !== null && candidate.next_attempt_at > nowIso) {
               continue;
             }
             if (claimed.length >= count) continue;
@@ -908,7 +956,7 @@ export const claimPending = (
                 updated_at = ${nowIso}
               WHERE action_id = ${candidate.action_id}
                 AND status = 'pending'
-                AND bot_epoch = ${activeEpochForBot}
+                ${candidate.authority === "home" ? sql`` : sql`AND bot_epoch = ${activeEpochForBot}`}
               RETURNING *
             `;
             const updated = updatedRows[0];
@@ -1461,12 +1509,20 @@ export const releasePreSendFailure = (
             }
             return rowToAction(rejected);
           }
+          // A provably unsent action retries on the same stable command id after the backoff, so a
+          // transient failure cannot hot-loop and an unknown fate is never re-sent blind.
+          const nextAttemptAt = DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(Date.parse(nowIso)), {
+              milliseconds: botOutboxBackoffMs(Number(row.attempt_number)),
+            }),
+          );
           const updatedRows = yield* sql<OutboxRow>`
             UPDATE bot_outbox_actions
             SET
               status = 'pending',
               lease_id = NULL,
               lease_expires_at = NULL,
+              next_attempt_at = ${nextAttemptAt},
               last_error = ${input.errorMessage ?? null},
               updated_at = ${nowIso}
             WHERE action_id = ${input.actionId}

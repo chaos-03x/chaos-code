@@ -706,6 +706,318 @@ it.effect(
 );
 
 it.effect(
+  "answers H's run-status and interrupt pulls only for a verified, bot-scoped request",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-run-status-state");
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+        const nowMs = yield* Clock.currentTimeMillis;
+        // The handler sees only what the HTTP layer dispatched: a verified purpose and the ids.
+        const statusBody = (request: unknown) => ({
+          targetMachineId: "review-target",
+          botId: "bot-pull",
+          commandId: "bot-automation:run-pull",
+          threadId: "thread-pull",
+          expectedEpoch: 2,
+          switchId: "switch-pull",
+          runId: "run-pull",
+          ...(request === undefined ? {} : { request }),
+        });
+        const interruptBody = (request: unknown) => ({
+          targetMachineId: "review-target",
+          botId: "bot-pull",
+          commandId: "bot-automation:run-pull",
+          threadId: "thread-pull",
+          expectedEpoch: 2,
+          switchId: "switch-pull",
+          runId: "run-pull",
+          reason: "H stopped waiting",
+          ...(request === undefined ? {} : { request }),
+        });
+        const peer = {
+          sessionId: "peer-session",
+          label: "peer",
+          peerEnvironmentId: "machine-H",
+        };
+
+        // 501 stays for a machine that has no handler at all — but only after the envelope passes.
+        const unconfigured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+        });
+        const refusedStatus = yield* unconfigured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: JSON.stringify(statusBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest: {
+            purpose: "run-status",
+            switchId: "switch-pull",
+            issuer: "machine-H",
+            expiresAt: nowMs + 60_000,
+            epoch: 2,
+          },
+        });
+        assert.equal(refusedStatus.status, 501);
+        assert.equal(
+          (refusedStatus.body as { readonly error: string }).error,
+          "run_status_handler_not_configured",
+        );
+        const refusedInterrupt = yield* unconfigured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: JSON.stringify(interruptBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest: {
+            purpose: "interrupt-run",
+            switchId: "switch-pull",
+            issuer: "machine-H",
+            expiresAt: nowMs + 60_000,
+            epoch: 2,
+          },
+        });
+        assert.equal(refusedInterrupt.status, 501);
+        assert.equal(
+          (refusedInterrupt.body as { readonly error: string }).error,
+          "interrupt_handler_not_configured",
+        );
+
+        const interrupts: Array<{ readonly runId: string; readonly reason: string }> = [];
+        const reads: Array<{ readonly botId: string; readonly threadId: string }> = [];
+        const ownedThreads = new Set(["thread-pull"]);
+        const configured = Home.createBotSwitchPeerHttpHandler({
+          machineId: "review-target",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          threadBelongsToBot: (input) =>
+            Effect.succeed(input.botId === "bot-pull" && ownedThreads.has(input.threadId)),
+          readRunStatus: (input) => {
+            reads.push({ botId: input.botId, threadId: input.threadId });
+            return Effect.succeed({
+              state: "readable" as const,
+              threadId: input.threadId,
+              runs: [{ id: "run-pull", status: "completed", completedAt: null }],
+              messages: [
+                {
+                  id: "message-pull",
+                  role: "assistant",
+                  runId: "run-pull",
+                  text: "Pulled reply",
+                  streaming: false,
+                },
+              ],
+            });
+          },
+          interruptRun: (input) =>
+            Effect.sync(() => {
+              interrupts.push({ runId: input.runId, reason: input.reason });
+              return { state: "interrupted" as const, threadId: input.threadId };
+            }),
+        });
+        const post = (
+          route: string,
+          body: unknown,
+          authenticatedPeer: Home.BotSwitchAuthenticatedPeer | undefined,
+        ) =>
+          configured({
+            method: "POST",
+            path: route,
+            headers: {},
+            body: JSON.stringify(body),
+            ...(authenticatedPeer === undefined ? {} : { authenticatedPeer }),
+          });
+
+        // The handler only acts on an envelope the HTTP layer verified. Without one it refuses
+        // outright: the payload's own ids are never enough authority.
+        const noVerified = yield* post(
+          Home.BOT_SWITCH_RUN_STATUS_PATH,
+          statusBody(undefined),
+          peer,
+        );
+        assert.equal(noVerified.status, 403);
+        assert.equal((noVerified.body as { readonly error: string }).error, "request_invalid");
+        const verifiedRequest = {
+          purpose: "run-status" as const,
+          switchId: "switch-pull",
+          issuer: "machine-H",
+          expiresAt: nowMs + 60_000,
+          epoch: 2,
+        };
+        // A verified request with no `penv` on the session still has no proven origin.
+        const noIdentity = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: JSON.stringify(statusBody(undefined)),
+          authenticatedPeer: { sessionId: "peer-session", label: "peer" },
+          verifiedRequest,
+        });
+        assert.equal(noIdentity.status, 403);
+        assert.equal(
+          (noIdentity.body as { readonly error: string }).error,
+          "peer_identity_required",
+        );
+        // An envelope verified for one purpose cannot be presented to the other route.
+        const crossPurpose = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: JSON.stringify(interruptBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest,
+        });
+        assert.equal(crossPurpose.status, 403);
+        assert.equal((crossPurpose.body as { readonly error: string }).error, "request_invalid");
+
+        // A thread this bot does not execute is never answered, even with a valid envelope.
+        ownedThreads.clear();
+        const notOwned = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: JSON.stringify(statusBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest,
+        });
+        assert.equal(notOwned.status, 404);
+        assert.equal((notOwned.body as { readonly error: string }).error, "not_here");
+        const notOwnedInterrupt = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: JSON.stringify(interruptBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest: { ...verifiedRequest, purpose: "interrupt-run" },
+        });
+        assert.equal(notOwnedInterrupt.status, 404);
+        assert.deepStrictEqual(reads, []);
+        assert.deepStrictEqual(interrupts, []);
+
+        // The correct envelope reads and interrupts this bot's own execution.
+        ownedThreads.add("thread-pull");
+        const pulled = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_RUN_STATUS_PATH,
+          headers: {},
+          body: JSON.stringify(statusBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest,
+        });
+        assert.equal(pulled.status, 200);
+        assert.deepStrictEqual(pulled.body, {
+          state: "readable",
+          threadId: "thread-pull",
+          runs: [{ id: "run-pull", status: "completed", completedAt: null }],
+          messages: [
+            {
+              id: "message-pull",
+              role: "assistant",
+              runId: "run-pull",
+              text: "Pulled reply",
+              streaming: false,
+            },
+          ],
+        });
+        assert.deepStrictEqual(reads, [{ botId: "bot-pull", threadId: "thread-pull" }]);
+        const interrupted = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: JSON.stringify(interruptBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest: { ...verifiedRequest, purpose: "interrupt-run" },
+        });
+        assert.equal(interrupted.status, 200);
+        assert.deepStrictEqual(interrupted.body, { state: "interrupted", threadId: "thread-pull" });
+        assert.deepStrictEqual(interrupts, [{ runId: "run-pull", reason: "H stopped waiting" }]);
+        // A run-status envelope is refused by the interrupt route, so neither route can borrow
+        // the other's authority.
+        const statusAtInterrupt = yield* configured({
+          method: "POST",
+          path: Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          headers: {},
+          body: JSON.stringify(interruptBody(undefined)),
+          authenticatedPeer: peer,
+          verifiedRequest,
+        });
+        assert.equal(statusAtInterrupt.status, 403);
+        assert.equal(
+          (statusAtInterrupt.body as { readonly error: string }).error,
+          "request_invalid",
+        );
+      }),
+    ),
+);
+
+it.effect("a run-status answer holds only the named execution, not the whole thread", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      const bot = yield* repository.createBot({ botId: "bot-scope", name: "Scope" });
+      const read = BotSwitchPeerHttp.makeReadRunStatus({
+        localMachineId: "machine-A",
+        threadManagement: {
+          getThreadShell: () => Effect.succeed({ projectId: "project-scope" }),
+          getThreadProjection: () =>
+            Effect.succeed({
+              runs: [
+                { id: "run-a", status: "completed" },
+                // A later, unrelated turn in the same thread.
+                { id: "run-b", status: "completed" },
+                // A usage-limit continuation of run-a, which is part of the same execution.
+                { id: "run-a2", status: "completed", usageLimitContinuationOfRunId: "run-a" },
+              ],
+              messages: [
+                { id: "u-a", role: "user", runId: "run-a", text: "first question" },
+                { id: "a-a", role: "assistant", runId: "run-a", text: "first answer" },
+                { id: "a-a2", role: "assistant", runId: "run-a2", text: "continued answer" },
+                { id: "u-b", role: "user", runId: "run-b", text: "unrelated later question" },
+                { id: "a-b", role: "assistant", runId: "run-b", text: "unrelated later answer" },
+              ],
+            } as never),
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeReadRunStatus
+        >[0]["threadManagement"],
+      });
+      const status = yield* read({
+        botId: bot.botId,
+        commandId: "cmd-scope",
+        threadId: "thread-scope",
+        runId: "run-a",
+        userMessageId: "u-a",
+      });
+      assert.equal(status.state, "readable");
+      if (status.state !== "readable") return;
+      // The chain of the named run is answered; the later turn is not.
+      assert.deepStrictEqual(status.runs.map((run) => run.id).sort(), ["run-a", "run-a2"]);
+      assert.deepStrictEqual(
+        status.messages.map((message) => message.id),
+        ["u-a", "a-a", "a-a2"],
+      );
+      // A run this thread does not have answers about nothing, never about everything.
+      const missing = yield* read({
+        botId: bot.botId,
+        commandId: "cmd-scope",
+        threadId: "thread-scope",
+        runId: "run-nobody-has",
+      });
+      assert.equal(missing.state, "not_here");
+    }),
+  ),
+);
+
+it.effect(
   "revokeLocalCoordinator fences the coordinator with a sentinel, syncs bots.active_epoch, and keeps worker bindings",
   () =>
     withTestEnv(() =>
@@ -2380,6 +2692,84 @@ it.effect(
     ),
 );
 
+it.effect(
+  "forwarded local turns apply the intent's session mode on the machine that executes them",
+  () =>
+    withTestEnv(() =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const repository = yield* BotRepository.BotRepository;
+        const bot = yield* repository.createBot({ botId: "bot-mode", name: "Mode" });
+        const chat = yield* repository.getHomeChat(bot.botId);
+        yield* sql`
+          INSERT INTO bot_session_bindings (
+            bot_id, session_id, environment_id, thread_id, session_mode, status, created_at,
+            updated_at
+          ) VALUES (
+            ${bot.botId}, 'session-mode', 'machine-A', 'thread-mode', '', 'active',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+        const waits: Array<number | undefined> = [];
+        const execute = BotSwitchPeerHttp.makeExecuteLocalTurn({
+          localMachineId: "machine-A",
+          repository,
+          conversation: {
+            ensureChatReady: () => Effect.succeed({ threadId: "thread-mode", chat }),
+            getChatLocation: () => Effect.succeedNone,
+          } as unknown as Parameters<
+            typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+          >[0]["conversation"],
+          threadManagement: {
+            getThreadShell: () => Effect.succeed({ projectId: "project-mode" }),
+            sendToThread: () => Effect.succeed({ run: { id: "run-mode" } }),
+            waitForThread: (input: unknown) => {
+              waits.push((input as { readonly timeoutMs?: number }).timeoutMs);
+              return Effect.succeed({ timedOut: false, messages: [] });
+            },
+            getThreadProjection: () =>
+              Effect.succeed({
+                runs: [{ id: "run-mode", status: "completed" as const }],
+                messages: [
+                  {
+                    id: "message-mode",
+                    role: "assistant" as const,
+                    runId: "run-mode",
+                    text: "Looked around",
+                    streaming: false,
+                  },
+                ],
+              }),
+          } as unknown as Parameters<
+            typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+          >[0]["threadManagement"],
+        });
+        yield* execute({
+          targetMachineId: "machine-A",
+          botId: bot.botId,
+          expectedEpoch: 1,
+          commandId: "cmd-mode",
+          text: "look around",
+          target: { chatId: chat.chatId, kind: "home" },
+          sessionMode: "look_around",
+        });
+        const binding = yield* sql<{ readonly session_mode: string }>`
+          SELECT session_mode FROM bot_session_bindings
+          WHERE bot_id = ${bot.botId} AND thread_id = 'thread-mode'
+        `;
+        // The tool restriction is what keeps a moved bot safe: it must be on this machine, not
+        // only on the one that sent the intent.
+        assert.equal(binding[0]?.session_mode, "look_around");
+        const chatRow = yield* sql<{ readonly metadata_json: string }>`
+          SELECT metadata_json FROM chats WHERE chat_id = ${chat.chatId}
+        `;
+        assert.include(chatRow[0]?.metadata_json ?? "", "look_around");
+        // The same runner serves this path, so the intent's timeout bounds the wait here too.
+        assert.deepEqual(waits, [30_000]);
+      }),
+    ),
+);
+
 it.effect("forwarded local turns refuse paused and archived bots", () =>
   withTestEnv(() =>
     Effect.gen(function* () {
@@ -2715,6 +3105,30 @@ it.live(
               },
             ],
             [
+              Home.BOT_SWITCH_RUN_STATUS_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                commandId: "cmd-1",
+                threadId: "thread-1",
+                expectedEpoch: 2,
+                switchId: "switch-1",
+              },
+            ],
+            [
+              Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+              {
+                targetMachineId: "machine-A",
+                botId: "bot-guard",
+                commandId: "cmd-1",
+                runId: "run-1",
+                threadId: "thread-1",
+                expectedEpoch: 2,
+                switchId: "switch-1",
+                reason: "stop",
+              },
+            ],
+            [
               Home.BOT_SWITCH_COMMIT_PATH,
               {
                 targetMachineId: "machine-A",
@@ -2969,6 +3383,104 @@ it.live(
           assert.equal(foreignState[0]?.active_machine_id, "machine-A");
           assert.equal(foreignState[0]?.status, "active");
           assert.equal(Number(foreignState[0]?.active_epoch), 3);
+
+          // The two run-scoped routes reject every envelope a linked peer could improvise.
+          const runBody = (extra: Record<string, unknown> = {}) => ({
+            targetMachineId: "machine-A",
+            botId: "bot-guard",
+            commandId: "cmd-run",
+            threadId: "thread-run",
+            expectedEpoch: 2,
+            switchId: "switch-1",
+            runId: "run-scoped",
+            ...extra,
+          });
+          const runRequestFor = (overrides: Record<string, unknown> = {}) => ({
+            v: 2,
+            purpose: "run-status",
+            issuer: "machine-H",
+            targetMachineId: "machine-A",
+            botId: "bot-guard",
+            epoch: 2,
+            switchId: "switch-1",
+            expiresAt: nowMs + 60_000,
+            commandId: "cmd-run",
+            threadId: "thread-run",
+            runId: "run-scoped",
+            ...overrides,
+          });
+          for (const route of [
+            Home.BOT_SWITCH_RUN_STATUS_PATH,
+            Home.BOT_SWITCH_INTERRUPT_RUN_PATH,
+          ] as const) {
+            // No envelope: a bare payload is never enough authority.
+            const bare = yield* post(route, runBody(), operate.token);
+            assert.equal(bare.status, 400, route);
+            assert.equal(bare.body["error"], "invalid_request", route);
+            // A v1 signed grant is a protocol mismatch with a specific message.
+            const grant = yield* post(
+              route,
+              { ...runBody(), grant: "cGF5bG9hZA.c2lnbmF0dXJl" },
+              operate.token,
+            );
+            assert.equal(grant.status, 409, route);
+            assert.equal(grant.body["error"], "protocol_version_mismatch", route);
+            const v1 = yield* post(
+              route,
+              { ...runBody(), request: runRequestFor({ v: 1 }) },
+              operate.token,
+            );
+            assert.equal(v1.status, 409, route);
+            assert.equal(v1.body["error"], "protocol_version_mismatch", route);
+            // Origin must be the link session's own `penv`.
+            const issuer = yield* post(
+              route,
+              { ...runBody(), request: runRequestFor({ issuer: "machine-OTHER" }) },
+              operate.token,
+            );
+            assert.equal(issuer.status, 403, route);
+            assert.equal(issuer.body["error"], "issuer_mismatch", route);
+            const expired = yield* post(
+              route,
+              { ...runBody(), request: runRequestFor({ expiresAt: nowMs - 1_000 }) },
+              operate.token,
+            );
+            assert.equal(expired.status, 403, route);
+            assert.equal(expired.body["error"], "request_expired", route);
+            // A home-write envelope replayed here, and this route's envelope at the other route.
+            const wrongPurpose = yield* post(
+              route,
+              { ...runBody(), request: runRequestFor({ purpose: "home-write" }) },
+              operate.token,
+            );
+            assert.equal(wrongPurpose.status, 403, route);
+            assert.equal(wrongPurpose.body["error"], "request_scope_mismatch", route);
+            for (const [label, override] of [
+              ["threadId", { threadId: "thread-other" }],
+              ["runId", { runId: "run-other" }],
+              ["commandId", { commandId: "cmd-other" }],
+              ["epoch", { epoch: 3 }],
+            ] as const) {
+              const mismatch = yield* post(
+                route,
+                { ...runBody(), request: runRequestFor(override) },
+                operate.token,
+              );
+              assert.equal(mismatch.status, 403, `${route} ${label}`);
+              assert.equal(mismatch.body["error"], "request_scope_mismatch", `${route} ${label}`);
+            }
+            // Nothing reached a handler on any of the refused paths.
+            const untouchedThreads = yield* db.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_thread_control
+                  `,
+              ),
+            );
+            assert.equal(Number(untouchedThreads[0]?.count ?? 0), 0);
+          }
         }).pipe(Effect.ensuring(Effect.promise(() => dispose())));
       }),
     ),

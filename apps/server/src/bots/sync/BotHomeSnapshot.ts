@@ -388,6 +388,22 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly executeLocalTurn?: (
     input: BotSwitchPeerExecuteLocalTurnInput,
   ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
+  /** Reads one run's native projection for H's pull-based reconciliation (spec §18.1). */
+  readonly readRunStatus?: (
+    input: BotSwitchPeerRunStatusInput,
+  ) => Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError>;
+  /** Interrupts one run H no longer waits for; idempotent per command id. */
+  readonly interruptRun?: (
+    input: BotSwitchPeerInterruptRunInput,
+  ) => Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError>;
+  /**
+   * Whether a thread is owned by the named bot's execution. A run-scoped route answers only for a
+   * thread this returns true for, so a caller cannot name an unrelated thread.
+   */
+  readonly threadBelongsToBot?: (input: {
+    readonly botId: string;
+    readonly threadId: string;
+  }) => Effect.Effect<boolean>;
   /** Commits one structured Home write intent from the machine that executed the turn. */
   readonly commitHomeWriteIntent?: (
     input: BotSwitchPeerHomeWriteIntentInput,
@@ -447,7 +463,22 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
   readonly switchId?: string;
   /** The verified request's issuer; must match the bot's recorded home authority. */
   readonly issuer?: string;
+  /**
+   * The turn's session mode, applied on this machine before the turn is sent. It travels with the
+   * intent so a moved bot keeps its tool restrictions instead of inheriting a stale local binding
+   * row (#7).
+   */
+  readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
 }
+
+/** What the executing machine's runner decided a finished run produced. */
+export type BotSwitchPeerTurnSettlement =
+  | "success"
+  | "quiet"
+  | "failed"
+  | "interrupted"
+  | "unknown"
+  | "pending";
 
 export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly chatId: string;
@@ -456,6 +487,18 @@ export interface BotSwitchPeerExecuteLocalTurnOutput {
   readonly runId: string;
   readonly replyText: string;
   readonly events: ReadonlyArray<Record<string, unknown>>;
+  /**
+   * What the shared runner decided the run produced. H records this instead of inferring a result
+   * from the RPC's success, so a failed or partially streamed remote run cannot settle as success.
+   */
+  readonly settlement?:
+    | "success"
+    | "quiet"
+    | "failed"
+    | "interrupted"
+    | "unknown"
+    | "pending"
+    | undefined;
 }
 
 export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLocalTurnOutput {
@@ -463,12 +506,74 @@ export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLoca
   readonly machineId: string;
   readonly botId: string;
   readonly botEpoch: number;
+  readonly settlement?: BotSwitchPeerTurnSettlement | undefined;
 }
 
 /**
  * One proposed Home write. `baseVersion` is required: it is the revision the executor actually
  * read, so H can refuse a write whose basis is stale instead of overwriting content nobody saw.
  */
+/** One business execution H asks an executor about. */
+export interface BotSwitchPeerRunStatusInput {
+  readonly botId: string;
+  readonly commandId: string;
+  readonly threadId: string;
+  readonly runId?: string | null | undefined;
+  readonly userMessageId?: string | null | undefined;
+  /** The verified request's switch, when this call was authorized for one. */
+  readonly switchId?: string | undefined;
+  readonly issuer?: string | undefined;
+  /** The verified request's epoch; the answering thread must belong to this bot's execution. */
+  readonly expectedEpoch?: number | undefined;
+}
+
+/**
+ * The executor's view of one run. `unreadable` is a projection this machine cannot read right now;
+ * it is not evidence that the run failed, so H keeps its own result pending.
+ */
+export type BotSwitchPeerRunStatusOutput =
+  | {
+      readonly state: "readable";
+      readonly threadId: string;
+      readonly runs: ReadonlyArray<{
+        readonly id: string;
+        readonly status: string;
+        readonly userMessageId?: string | null | undefined;
+        readonly completedAt?: string | null | undefined;
+        readonly requestedAt?: string | null | undefined;
+        readonly startedAt?: string | null | undefined;
+        readonly restartContinuationOfRunId?: string | null | undefined;
+        readonly usageLimitContinuationOfRunId?: string | null | undefined;
+        readonly manualContinuationOfRunId?: string | null | undefined;
+      }>;
+      readonly messages: ReadonlyArray<{
+        readonly id: string;
+        readonly role: string;
+        readonly runId?: string | null | undefined;
+        readonly text?: string | null | undefined;
+        readonly streaming?: boolean | undefined;
+      }>;
+    }
+  | { readonly state: "unreadable"; readonly reason: string }
+  | { readonly state: "not_here"; readonly reason: string };
+
+export interface BotSwitchPeerInterruptRunInput {
+  readonly botId: string;
+  readonly commandId: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly reason: string;
+  readonly switchId?: string | undefined;
+  readonly issuer?: string | undefined;
+  /** The verified request's epoch; the run must belong to this bot's execution. */
+  readonly expectedEpoch?: number | undefined;
+}
+
+export type BotSwitchPeerInterruptRunOutput =
+  | { readonly state: "interrupted"; readonly threadId: string }
+  | { readonly state: "already_terminal"; readonly threadId: string; readonly status: string }
+  | { readonly state: "unreadable"; readonly reason: string };
+
 export interface BotSwitchPeerHomeWriteIntentInput {
   readonly botId: string;
   readonly sourceMachineId: string;
@@ -510,10 +615,18 @@ export interface BotSwitchPeerHttpRequest {
   readonly authenticatedPeer?: BotSwitchAuthenticatedPeer;
   /** Present when the HTTP layer verified the mutating call's structured execution request. */
   readonly verifiedRequest?: {
-    readonly purpose: "transfer-snapshot" | "execute-turn" | "revoke" | "home-write";
+    readonly purpose:
+      | "transfer-snapshot"
+      | "execute-turn"
+      | "revoke"
+      | "home-write"
+      | "run-status"
+      | "interrupt-run";
     readonly switchId: string;
     readonly issuer: string;
     readonly expiresAt: number;
+    /** The request's epoch, which ties a run-scoped request to one coordinator generation. */
+    readonly epoch: number;
   };
 }
 
@@ -537,6 +650,14 @@ export const BOT_SWITCH_RESTORE_SCHEDULES_PATH = "/bot-switch/restore-schedules"
 export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
 export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
 export const BOT_SWITCH_HOME_WRITE_PATH = "/bot-switch/home-write";
+/**
+ * Read-only pull of a business execution's native status and projection (spec §18.1). H never
+ * accepts a pushed result: it asks the executor that owns the run, over the same authenticated peer
+ * link and the same structured request envelope.
+ */
+export const BOT_SWITCH_RUN_STATUS_PATH = "/bot-switch/run-status";
+/** H's one interrupt request for a run it no longer waits for (spec §18.1). */
+export const BOT_SWITCH_INTERRUPT_RUN_PATH = "/bot-switch/interrupt-run";
 
 /** Bounds on the non-file state a transfer may carry, so a peer cannot flood a receiver. */
 export const BOT_SWITCH_MAX_TRANSFER_WAITS = 200;
@@ -1985,7 +2106,30 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   chatId: Schema.optionalKey(Schema.String),
   target: Schema.optionalKey(Schema.NullOr(ExecuteTurnTargetPayloadSchema)),
   timeoutMs: Schema.optionalKey(Schema.Number),
+  sessionMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
   grant: Schema.optionalKey(Schema.String),
+});
+
+const RunStatusRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  commandId: Schema.String,
+  threadId: Schema.String,
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
+  runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  userMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+const InterruptRunRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  commandId: Schema.String,
+  runId: Schema.String,
+  threadId: Schema.String,
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
+  reason: Schema.String,
 });
 
 const HomeWriteIntentRequestPayloadSchema = Schema.Struct({
@@ -2030,6 +2174,12 @@ const decodeExecuteTurnRequestPayload = Schema.decodeUnknownOption(
 );
 const decodeHomeWriteIntentRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(HomeWriteIntentRequestPayloadSchema),
+);
+const decodeRunStatusRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(RunStatusRequestPayloadSchema),
+);
+const decodeInterruptRunRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(InterruptRunRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -2177,11 +2327,69 @@ const peerHttpFailure = (
  * The receiving half of the cross-machine protocol, as a framework-free request handler: the
  * server wiring reads the body, calls this, and writes `status`/`body` back as JSON.
  */
+const isPeerResponse = (value: unknown): value is BotSwitchPeerHttpResponse =>
+  typeof value === "object" && value !== null && "status" in value && "body" in value;
+
+/**
+ * A run-scoped route answers only for a thread this bot actually executes, and only when ownership
+ * can actually be checked. Without the check the route answers `503`, never the thread: a machine
+ * with a thread service but no bot database must not fall open to a caller-supplied thread id.
+ */
+const requiresBotOwnedThread = (
+  options: BotSwitchPeerHttpHandlerOptions,
+  botId: string,
+  threadId: string,
+): Effect.Effect<true | BotSwitchPeerHttpResponse> =>
+  options.threadBelongsToBot === undefined
+    ? Effect.succeed(
+        peerHttpResponse(503, {
+          error: "ownership_unavailable",
+          reason: "this machine cannot prove which bot owns a thread",
+        }),
+      )
+    : options.threadBelongsToBot({ botId, threadId }).pipe(
+        Effect.map((owned) =>
+          owned
+            ? true
+            : peerHttpResponse(404, { error: "not_here", reason: "thread not owned by this bot" }),
+        ),
+        Effect.catchCause(() =>
+          Effect.succeed(
+            peerHttpResponse(503, {
+              error: "ownership_unavailable",
+              reason: "ownership could not be checked",
+            }),
+          ),
+        ),
+      );
+
 export const createBotSwitchPeerHttpHandler = (
   options: BotSwitchPeerHttpHandlerOptions,
 ): BotSwitchPeerHttpHandler => {
   const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
     isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
+  /**
+   * A run-scoped route only acts on the envelope the HTTP layer verified. It is never optional
+   * here: the payload's ids alone would let any linked peer read or stop any thread on this machine.
+   */
+  const requireVerifiedRunRequest = (
+    request: BotSwitchPeerHttpRequest,
+    purpose: "run-status" | "interrupt-run",
+  ): NonNullable<BotSwitchPeerHttpRequest["verifiedRequest"]> | BotSwitchPeerHttpResponse => {
+    if (request.authenticatedPeer?.peerEnvironmentId === undefined) {
+      return peerHttpResponse(403, { error: "peer_identity_required" });
+    }
+    const verified = request.verifiedRequest;
+    // The purpose is compared here too: verification already matched it to the route, so a
+    // mismatched value means the envelope was produced for another operation.
+    if (verified === undefined || verified.purpose !== purpose) {
+      return peerHttpResponse(403, {
+        error: "request_invalid",
+        message: "This route needs a verified structured execution request for its own purpose.",
+      });
+    }
+    return verified;
+  };
   /**
    * The Home authority a switch request names. A payload value is the sender's recorded authority
    * and is used as-is after a safety check; only a peer that predates the field falls back to the
@@ -2558,6 +2766,10 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.executeLocalTurn === undefined) {
         return peerHttpResponse(501, { error: "execute_handler_not_configured" });
       }
+      const sessionMode =
+        payload.sessionMode === "look_around" || payload.sessionMode === "reply_only"
+          ? payload.sessionMode
+          : null;
       const output = yield* options.executeLocalTurn({
         targetMachineId: payload.targetMachineId,
         botId: payload.botId,
@@ -2567,6 +2779,7 @@ export const createBotSwitchPeerHttpHandler = (
         ...(payload.target === undefined || payload.target === null
           ? {}
           : { target: payload.target }),
+        sessionMode,
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
         ...(request.verifiedRequest === undefined
           ? {}
@@ -2585,8 +2798,77 @@ export const createBotSwitchPeerHttpHandler = (
         runId: output.runId,
         generation: output.generation,
         replyText: output.replyText,
+        ...(output.settlement === undefined ? {} : { settlement: output.settlement }),
         events: output.events,
       } satisfies BotSwitchPeerExecuteTurnResult);
+    }
+
+    if (pathname === BOT_SWITCH_RUN_STATUS_PATH) {
+      const input = decodeRunStatusRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.threadId)) {
+        return peerHttpResponse(400, { error: "invalid_thread_id" });
+      }
+      // A verified envelope is required: without it the only thing standing between a linked
+      // peer and any thread's transcript would be the thread id it typed.
+      const verifiedRequest = requireVerifiedRunRequest(request, "run-status");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      if (options.readRunStatus === undefined) {
+        return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
+      }
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
+      const output = yield* options.readRunStatus({
+        botId: payload.botId,
+        commandId: payload.commandId,
+        threadId: payload.threadId,
+        runId: payload.runId ?? null,
+        userMessageId: payload.userMessageId ?? null,
+        expectedEpoch: verifiedRequest.epoch,
+        switchId: verifiedRequest.switchId,
+        issuer: verifiedRequest.issuer,
+      });
+      return peerHttpResponse(200, output);
+    }
+
+    if (pathname === BOT_SWITCH_INTERRUPT_RUN_PATH) {
+      const input = decodeInterruptRunRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.threadId) || !isBotSwitchPeerIdSafe(payload.runId)) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      // Same gate as run-status: an interrupt names this bot's execution, never any run on the
+      // machine that a caller happens to know the id of.
+      const verifiedRequest = requireVerifiedRunRequest(request, "interrupt-run");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      if (options.interruptRun === undefined) {
+        return peerHttpResponse(501, { error: "interrupt_handler_not_configured" });
+      }
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
+      const output = yield* options.interruptRun({
+        botId: payload.botId,
+        commandId: payload.commandId,
+        runId: payload.runId,
+        threadId: payload.threadId,
+        reason: payload.reason,
+        expectedEpoch: verifiedRequest.epoch,
+        switchId: verifiedRequest.switchId,
+        issuer: verifiedRequest.issuer,
+      });
+      return peerHttpResponse(200, output);
     }
 
     if (pathname === BOT_SWITCH_HOME_WRITE_PATH) {

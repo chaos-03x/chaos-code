@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -19,6 +19,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
+import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { materializeBotTurnTarget } from "../domain/botTurnTarget.ts";
@@ -39,6 +40,8 @@ import {
   BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
   BOT_SWITCH_EXECUTE_TURN_PATH,
   BOT_SWITCH_HOME_WRITE_PATH,
+  BOT_SWITCH_INTERRUPT_RUN_PATH,
+  BOT_SWITCH_RUN_STATUS_PATH,
   BOT_SWITCH_PROBE_PATH,
   BOT_SWITCH_RENEW_LEASE_PATH,
   BOT_SWITCH_RESTORE_SCHEDULES_PATH,
@@ -63,6 +66,10 @@ import {
   type BotSwitchPeerExecuteLocalTurnOutput,
   type BotSwitchPeerHomeWriteIntentInput,
   type BotSwitchPeerHomeWriteIntentResult,
+  type BotSwitchPeerInterruptRunInput,
+  type BotSwitchPeerInterruptRunOutput,
+  type BotSwitchPeerRunStatusInput,
+  type BotSwitchPeerRunStatusOutput,
   type BotSwitchPeerHttpHandler,
   type BotSwitchPeerPrepareLocalCoordinatorInput,
   type BotSwitchPeerPrepareLocalCoordinatorResult,
@@ -237,6 +244,8 @@ type BotSwitchPeerHttpRequestVerification = {
   readonly switchId: string;
   readonly issuer: string;
   readonly expiresAt: number;
+  /** The verified request's epoch, carried so a run-scoped route is bound to one generation. */
+  readonly epoch: number;
 };
 
 const parseBodyRecord = (body: string): Readonly<Record<string, unknown>> | null => {
@@ -330,6 +339,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -367,6 +377,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -407,6 +418,53 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
+          }
+        : reject(verified);
+    }
+    if (input.purpose === "run-status" || input.purpose === "interrupt-run") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const commandId = bodyString(record, "commandId");
+      const threadId = bodyString(record, "threadId");
+      const expectedEpoch = bodyInteger(record, "expectedEpoch");
+      const switchId = bodyString(record, "switchId");
+      const runId = bodyString(record, "runId");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        commandId === null ||
+        threadId === null ||
+        expectedEpoch === null ||
+        switchId === null ||
+        (input.purpose === "interrupt-run" && runId === null)
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      // The request must name this bot's execution on this exact thread (and, for an interrupt,
+      // this run), so a routed request can never reach an unrelated thread or run.
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: expectedEpoch,
+          switchId,
+          commandId,
+          threadId,
+          ...(runId === null ? {} : { runId }),
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
           }
         : reject(verified);
     }
@@ -435,6 +493,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
           switchId: verified.request.switchId,
           issuer: verified.request.issuer,
           expiresAt: verified.request.expiresAt,
+          epoch: verified.request.epoch,
         }
       : reject(verified);
   },
@@ -2876,47 +2935,74 @@ export const makeExecuteLocalTurn =
         return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
       }
       const userMessageId = `bot-switch-user-message:${input.commandId}`;
-      const sent = yield* options.threadManagement
-        .sendToThread({
-          projectId: shell.projectId,
-          commandId: CommandId.make(input.commandId),
-          threadId,
-          messageId: MessageId.make(userMessageId),
-          text: input.text,
-          attachments: [],
-          mode: "queue",
-          createdBy: "user",
-          creationSource: "server",
-        })
-        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_send_failed")));
-      const runId = String(sent.run.id);
-      const waited = yield* options.threadManagement
-        .waitForThread({
-          projectId: shell.projectId,
-          threadId,
-          runId: sent.run.id,
-          timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
-        })
-        .pipe(Effect.mapError((cause) => failure(errorText(cause), "turn_wait_failed")));
-      if (waited.timedOut) {
-        return yield* failure(
-          `Turn ${runId} timed out on ${options.localMachineId}`,
-          "turn_timed_out",
-        );
+      // The intent's session mode lands on this machine before the turn is sent, so a moved bot
+      // keeps its per-turn tool restrictions (#7).
+      if (input.sessionMode !== undefined && input.sessionMode !== null) {
+        yield* BotTurnRunner.applyBotTurnSessionMode(
+          yield* Effect.serviceOption(BotPersistence.BotDatabase).pipe(
+            Effect.flatMap((option) =>
+              Option.isSome(option) && option.value.enabled
+                ? Effect.succeed(option.value)
+                : Effect.fail(failure("bot persistence is unavailable", "storage_unavailable")),
+            ),
+          ),
+          {
+            botId: input.botId,
+            environmentId: options.localMachineId,
+            threadId: String(threadId),
+            chatId: ready.chat.chatId,
+            mode: input.sessionMode,
+          },
+        ).pipe(Effect.mapError((cause) => failure(errorText(cause), "session_mode_failed")));
       }
+      // The same runner H's local path uses: it owns the timeout-interrupt rule and decides what
+      // the run actually produced, so a failed or partial remote run is never reported as success.
+      const turn = yield* BotTurnRunner.runBotTurn({
+        threadManagement: options.threadManagement,
+        projectId: String(shell.projectId),
+        threadId: String(threadId),
+        commandId: input.commandId,
+        timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
+        send: () =>
+          options.threadManagement
+            .sendToThread({
+              projectId: shell.projectId,
+              commandId: CommandId.make(input.commandId),
+              threadId,
+              messageId: MessageId.make(userMessageId),
+              text: input.text,
+              attachments: [],
+              mode: "queue",
+              createdBy: "user",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.map((sent) => ({ runId: String(sent.run.id) })),
+              Effect.mapError(
+                (cause) => new BotTurnRunner.BotTurnSendFailure({ reason: errorText(cause) }),
+              ),
+            ),
+      });
+      if (turn.status === "rejected") {
+        return yield* failure(turn.reason, turn.code);
+      }
+      if (turn.runId === null) {
+        return yield* failure(`Turn ${input.commandId} started without a run`, "turn_send_failed");
+      }
+      const runId = turn.runId;
       const projection = yield* options.threadManagement
         .getThreadProjection(threadId)
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "projection_failed")));
+      const occurredAt = DateTime.formatIso(yield* DateTime.now);
       const reply = [...projection.messages]
         .reverse()
         .find(
           (message) =>
             message.role === "assistant" &&
+            message.streaming !== true &&
             message.runId !== null &&
             String(message.runId) === runId,
         );
-      const replyText = reply?.text.trim() ?? "";
-      const occurredAt = DateTime.formatIso(yield* DateTime.now);
       const events: ReadonlyArray<Record<string, unknown>> = [
         {
           originEventId: `${input.commandId}:user`,
@@ -2934,7 +3020,7 @@ export const makeExecuteLocalTurn =
           role: "assistant",
           commandId: input.commandId,
           messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
-          text: replyText,
+          text: turn.settlement.finalText,
           status: "complete",
           occurredAt,
         },
@@ -2945,7 +3031,8 @@ export const makeExecuteLocalTurn =
         threadId: String(threadId),
         generation,
         runId,
-        replyText,
+        replyText: turn.settlement.finalText,
+        settlement: turn.settlement.kind,
         events,
       };
     });
@@ -3121,6 +3208,266 @@ export const makeExecuteLocalTurnGate =
     );
 
 /**
+ * Answers H's pull for one run's native projection (spec §18.1). This machine only reports what its
+ * own orchestrator sees: a projection it cannot read is `unreadable`, never a failed run, and a
+ * thread it does not host is `not_here`.
+ */
+/**
+ * Whether a thread is one this bot's own execution is bound to. A bound conversation thread or a
+ * bot-managed work thread counts; anything else — another bot's chat, an ordinary thread — does not.
+ */
+const makeThreadBelongsToBot =
+  (database: BotSwitchDatabase, localMachineId: string) =>
+  (input: { readonly botId: string; readonly threadId: string }): Effect.Effect<boolean> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          // Only a binding on this machine counts: the same thread id elsewhere is another copy.
+          const boundConversation = yield* sql<{ readonly one: number }>`
+            SELECT 1 AS one
+            FROM chat_bindings
+            WHERE bot_id = ${input.botId}
+              AND thread_id = ${input.threadId}
+              AND environment_id = ${localMachineId}
+              AND is_current = 1
+              AND status = 'ready'
+            LIMIT 1
+          `;
+          if (boundConversation.length > 0) return true;
+          const managedThread = yield* sql<{ readonly one: number }>`
+            SELECT 1 AS one
+            FROM bot_thread_control
+            WHERE bot_id = ${input.botId}
+              AND thread_id = ${input.threadId}
+              AND environment_id = ${localMachineId}
+              AND state IN ('bot_managed', 'user_taken_over')
+            LIMIT 1
+          `;
+          return managedThread.length > 0;
+        }),
+      )
+      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+
+export const makeReadRunStatus =
+  (options: {
+    readonly localMachineId: string;
+    readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  }) =>
+  (
+    input: BotSwitchPeerRunStatusInput,
+  ): Effect.Effect<BotSwitchPeerRunStatusOutput, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const failure = (reason: string): BotSwitchPeerError =>
+        new BotSwitchPeerError({
+          machineId: options.localMachineId,
+          operation: "readRunStatus",
+          reason,
+        });
+      const shell = yield* options.threadManagement
+        .getThreadShell(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(cause instanceof Error ? cause.message : String(cause)),
+          ),
+        );
+      if (shell === null) {
+        return { state: "not_here" as const, reason: `thread ${input.threadId} is not here` };
+      }
+      const projection = yield* options.threadManagement
+        .getThreadProjection(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError((cause) =>
+            failure(cause instanceof Error ? cause.message : String(cause)),
+          ),
+          Effect.catch((cause) =>
+            Effect.succeed({
+              readable: false as const,
+              reason: cause.reason,
+            }),
+          ),
+        );
+      if ("readable" in projection) {
+        return { state: "unreadable" as const, reason: projection.reason };
+      }
+      // The answer is one business execution's own runs and their messages, never the whole
+      // thread: another turn in the same thread is not this caller's result to read.
+      const anchorRunId = input.runId ?? null;
+      const anchorRun =
+        anchorRunId === null
+          ? undefined
+          : projection.runs.find((run) => String(run.id) === anchorRunId);
+      if (anchorRunId !== null && anchorRun === undefined) {
+        // The caller named a run this thread does not have: answer about nothing, not everything.
+        return {
+          state: "not_here" as const,
+          reason: `thread ${input.threadId} has no run ${anchorRunId}`,
+        };
+      }
+      const chainIds = new Set<string>([anchorRunId ?? ""]);
+      for (;;) {
+        const before = chainIds.size;
+        for (const run of projection.runs) {
+          const id = String(run.id);
+          if (!chainIds.has(id)) continue;
+          for (const child of [
+            run.restartContinuationOfRunId,
+            run.usageLimitContinuationOfRunId,
+            run.manualContinuationOfRunId,
+          ]) {
+            if (child !== undefined && child !== null) chainIds.add(String(child));
+          }
+        }
+        for (const run of projection.runs) {
+          const id = String(run.id);
+          for (const parent of [
+            run.restartContinuationOfRunId,
+            run.usageLimitContinuationOfRunId,
+            run.manualContinuationOfRunId,
+          ]) {
+            if (parent !== undefined && parent !== null && chainIds.has(String(parent))) {
+              chainIds.add(id);
+            }
+          }
+        }
+        if (chainIds.size === before) break;
+      }
+      chainIds.delete("");
+      const scopedRuns =
+        anchorRunId === null
+          ? projection.runs
+          : projection.runs.filter((run) => chainIds.has(String(run.id)));
+      const scopedRunIds = new Set(scopedRuns.map((run) => String(run.id)));
+      const byUserMessage =
+        input.userMessageId === undefined || input.userMessageId === null
+          ? []
+          : projection.messages.filter(
+              (message) =>
+                message.role === "user" &&
+                message.id !== undefined &&
+                message.id !== null &&
+                String(message.id) === input.userMessageId,
+            );
+      const messages = projection.messages.filter((message) => {
+        // Only this execution's own turns: an assistant reply bound to one of the chain's runs, or
+        // the one user message that started it.
+        if (message.role === "assistant") {
+          return (
+            message.runId !== undefined &&
+            message.runId !== null &&
+            scopedRunIds.has(String(message.runId))
+          );
+        }
+        return byUserMessage.includes(message);
+      });
+      return {
+        state: "readable" as const,
+        threadId: input.threadId,
+        runs: scopedRuns.map((run) => ({
+          id: String(run.id),
+          status: String(run.status),
+          userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
+          completedAt: run.completedAt === null ? null : String(run.completedAt),
+          requestedAt: run.requestedAt === undefined ? null : String(run.requestedAt),
+          startedAt: run.startedAt === null ? null : String(run.startedAt),
+          restartContinuationOfRunId:
+            run.restartContinuationOfRunId === undefined
+              ? null
+              : String(run.restartContinuationOfRunId),
+          usageLimitContinuationOfRunId:
+            run.usageLimitContinuationOfRunId === undefined
+              ? null
+              : String(run.usageLimitContinuationOfRunId),
+          manualContinuationOfRunId:
+            run.manualContinuationOfRunId === undefined
+              ? null
+              : String(run.manualContinuationOfRunId),
+        })),
+        messages: messages.map((message) => ({
+          id: String(message.id),
+          role: String(message.role),
+          runId:
+            message.runId === null || message.runId === undefined ? null : String(message.runId),
+          text: typeof message.text === "string" ? message.text : null,
+          streaming: message.streaming === true,
+        })),
+      };
+    });
+
+/**
+ * Delivers H's one interrupt request for a run it no longer waits for (spec §18.1). The command id
+ * is derived from the run, so repeating the request never interrupts twice.
+ */
+export const makeInterruptRun =
+  (options: {
+    readonly localMachineId: string;
+    readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  }) =>
+  (
+    input: BotSwitchPeerInterruptRunInput,
+  ): Effect.Effect<BotSwitchPeerInterruptRunOutput, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const shell = yield* options.threadManagement
+        .getThreadShell(ThreadId.make(input.threadId))
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: options.localMachineId,
+                operation: "interruptRun",
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+          ),
+        );
+      if (shell === null) {
+        return {
+          state: "unreadable" as const,
+          reason: `thread ${input.threadId} is not here`,
+        };
+      }
+      const projection = yield* options.threadManagement
+        .getThreadProjection(ThreadId.make(input.threadId))
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      const run =
+        projection === null
+          ? undefined
+          : projection.runs.find((candidate) => String(candidate.id) === input.runId);
+      if (projection !== null && run === undefined) {
+        // A readable thread that does not hold this run is not this bot's execution to stop.
+        return {
+          state: "unreadable" as const,
+          reason: `thread ${input.threadId} has no run ${input.runId}`,
+        };
+      }
+      if (run !== undefined && run.status !== "running" && run.status !== "queued") {
+        return {
+          state: "already_terminal" as const,
+          threadId: input.threadId,
+          status: String(run.status),
+        };
+      }
+      yield* options.threadManagement
+        .interruptThread({
+          projectId: shell.projectId,
+          commandId: CommandId.make(`bot-interrupt:${input.runId}`),
+          threadId: ThreadId.make(input.threadId),
+          runId: RunId.make(input.runId),
+          reason: input.reason,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: options.localMachineId,
+                operation: "interruptRun",
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+          ),
+        );
+      return { state: "interrupted" as const, threadId: input.threadId };
+    });
+
+/**
  * The receiving half of the cross-machine switch, mounted beside the linked-thread routes. The
  * peer link authenticates the caller, so the handler itself carries no shared secret.
  */
@@ -3257,6 +3604,12 @@ export const layer = Layer.unwrap(
                 }
               : {}),
           });
+    const readRunStatus = Option.isNone(threadManagement)
+      ? undefined
+      : makeReadRunStatus({ localMachineId, threadManagement: threadManagement.value });
+    const interruptRun = Option.isNone(threadManagement)
+      ? undefined
+      : makeInterruptRun({ localMachineId, threadManagement: threadManagement.value });
     const commitHomeWriteIntent =
       usableDatabase === undefined
         ? undefined
@@ -3278,7 +3631,12 @@ export const layer = Layer.unwrap(
       ...(demoteSourceSchedules === undefined ? {} : { demoteSourceSchedules }),
       ...(restoreSourceSchedules === undefined ? {} : { restoreSourceSchedules }),
       ...(executeLocalTurn === undefined ? {} : { executeLocalTurn }),
+      ...(readRunStatus === undefined ? {} : { readRunStatus }),
+      ...(interruptRun === undefined ? {} : { interruptRun }),
       ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
+      ...(usableDatabase === undefined
+        ? {}
+        : { threadBelongsToBot: makeThreadBelongsToBot(usableDatabase, localMachineId) }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),
@@ -3292,6 +3650,8 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
+      route(BOT_SWITCH_RUN_STATUS_PATH, handler, { requestPurpose: "run-status" }),
+      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, { requestPurpose: "interrupt-run" }),
     );
   }),
 );

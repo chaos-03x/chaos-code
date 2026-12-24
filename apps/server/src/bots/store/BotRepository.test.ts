@@ -119,8 +119,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 8);
-      assert.equal(first.health.latestMigrationVersion, 8);
+      assert.equal(first.health.schemaVersion, 9);
+      assert.equal(first.health.latestMigrationVersion, 9);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -131,6 +131,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         { version: 6, name: "BotFoldersAndOrder" },
         { version: 7, name: "BotCoordinatorActiveSwitch" },
         { version: 8, name: "BotSingleWriterHistoryOrder" },
+        { version: 9, name: "BotRunOutcomeSettlement" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -842,12 +843,13 @@ it.effect("deleteBot retires work that could still run but keeps its audit histo
             (sql) => sql`
               INSERT INTO bot_run_outcomes (
                 outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
-                consumer_ref_json, status, created_at, updated_at
+                consumer_ref_json, result_state, run_wait_started_at, created_at, updated_at,
+                delivered_at
               ) VALUES
                 ('outcome-pending', ${botId}, 'environment:delete', 'thread-1', 'command-1', 'group',
-                 '{}', 'pending', ${deleteNow}, ${deleteNow}),
-                ('outcome-delivered', ${botId}, 'environment:delete', 'thread-1', 'command-2', 'group',
-                 '{}', 'delivered', ${deleteNow}, ${deleteNow})
+                 '{}', 'pending', ${deleteNow}, ${deleteNow}, ${deleteNow}, NULL),
+                ('outcome-delivered', ${botId}, 'environment:delete', 'thread-1', 'command-2',
+                 'group', '{}', 'success', ${deleteNow}, ${deleteNow}, ${deleteNow}, ${deleteNow})
             `,
           ),
         );
@@ -957,13 +959,16 @@ it.effect("deleteBot retires work that could still run but keeps its audit histo
 
         const outcomes = yield* select<{
           outcome_id: string;
-          status: string;
+          result_state: string;
           error_code: string | null;
-        }>("SELECT outcome_id, status, error_code FROM bot_run_outcomes WHERE bot_id = ?", [botId]);
+        }>("SELECT outcome_id, result_state, error_code FROM bot_run_outcomes WHERE bot_id = ?", [
+          botId,
+        ]);
         const byOutcomeId = new Map(outcomes.map((row) => [row.outcome_id, row]));
-        assert.equal(byOutcomeId.get("outcome-pending")?.status, "cancelled");
+        // Only the open result is retired; the delivered one keeps its audit history.
+        assert.equal(byOutcomeId.get("outcome-pending")?.result_state, "interrupted");
         assert.equal(byOutcomeId.get("outcome-pending")?.error_code, "bot_deleted");
-        assert.equal(byOutcomeId.get("outcome-delivered")?.status, "delivered");
+        assert.equal(byOutcomeId.get("outcome-delivered")?.result_state, "success");
 
         const intents = yield* select<{ intent_id: string; status: string }>(
           "SELECT intent_id, status FROM bot_connector_outbound_intents WHERE account_id = 'account-1'",
