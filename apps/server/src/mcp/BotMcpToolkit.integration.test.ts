@@ -76,7 +76,9 @@ const threadScope = (
   instanceId: ProviderInstanceId = providerInstanceId,
 ): McpInvocationContext.McpInvocationScope => ({
   environmentId,
-  requestNamespace: "bot-mcp-test",
+  // Production derives this from the provider session (McpSessionRegistry.issue), so a rebuilt
+  // session carries a new namespace here exactly as it does there.
+  requestNamespace: providerSessionId,
   thread: {
     threadId,
     providerSessionId,
@@ -4123,7 +4125,7 @@ it.effect(
 );
 
 it.effect(
-  "bot_worker_dispatch scopes native launch and send command ids per bot and request namespace",
+  "bot_worker_dispatch names native launch and send commands from the persisted dispatch, not the session",
   () =>
     withRuntimeDir((_stateDir, runtime) =>
       Effect.gen(function* () {
@@ -4199,7 +4201,23 @@ it.effect(
         for (const commandId of sendCommandIds) {
           expect(commandId).toMatch(/^bot-worker-send:[0-9a-f]{64}$/);
         }
-        expect(workerThreadB).not.toBe(workerThreadA);
+
+        // A rebuilt provider session on the same thread re-sends one of them: the persisted
+        // dispatch owns the native command ids, so the replay names the same launch and send.
+        const rebuiltSession = "session-bot-scoped-rebuilt";
+        yield* bindSession({ botId: botA, threadId: threadA, providerSessionId: rebuiltSession });
+        const rebuilt = yield* callTool(
+          "bot_worker_dispatch",
+          { ...sharedArgs, itemId: itemIdA, chatId: chatA },
+          threadScope(threadA, rebuiltSession),
+        );
+        expect(rebuilt.isError).toBe(false);
+        expect(rebuilt.structuredContent).toMatchObject({
+          workerThreadId: workerThreadA,
+          replayed: true,
+        });
+        expect(runtime.threadLaunches).toHaveLength(2);
+        expect(runtime.threadMessages).toHaveLength(2);
       }),
     ),
 );
@@ -4561,6 +4579,188 @@ it.effect(
           remote_run_id: remoteThread.runId,
           dispatch_status: "launched",
         });
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch replays the same worker when the reply was lost, the session was rebuilt and the side chat closed",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-dispatch-identity";
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        // The side chat is the original requester; closing it migrates the worker and item to Home.
+        const openedSide = yield* callTool(
+          "bot_chat_open",
+          { kind: "side", title: "Dispatch identity" },
+          boundScope,
+        );
+        expect(openedSide.isError).toBe(false);
+        const chatId = (openedSide.structuredContent as { chat: { chatId: string } }).chat.chatId;
+        const createdItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "identity-item", title: "Identity worker", chatId },
+          boundScope,
+        );
+        expect(createdItem.isError).toBe(false);
+        const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+        const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+        const args = {
+          clientRequestId: "identity-dispatch",
+          itemId,
+          chatId,
+          targetEnvironmentId: peerEnvironmentId,
+          payload: { prompt: "Run once, however often this is retried" },
+        };
+
+        // 1. The peer creates the worker thread, but its reply never reaches Home.
+        runtime.remotePeer.disconnectAfterCreate = true;
+        const lost = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(lost.isError).toBe(true);
+        expect(runtime.remotePeer.threads.size).toBe(1);
+        const launch = runtime.remotePeer.launches[0];
+        if (launch === undefined) throw new Error("expected one remote launch");
+        const remoteThread = runtime.remotePeer.threads.get(launch.key);
+        if (remoteThread === undefined) throw new Error("expected one remote thread");
+
+        const db = yield* BotDatabase.BotDatabase;
+        const selectWorkers = () =>
+          db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly worker_id: string;
+                  readonly chat_id: string;
+                  readonly origin_chat_id: string | null;
+                  readonly dispatch_status: string;
+                  readonly worker_thread_id: string;
+                }>`
+                  SELECT worker_id, chat_id, origin_chat_id, dispatch_status, worker_thread_id
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"identity-dispatch"}
+                `,
+            ),
+          );
+        const afterLost = yield* selectWorkers();
+        expect(afterLost).toHaveLength(1);
+        expect(afterLost[0]).toMatchObject({
+          chat_id: chatId,
+          origin_chat_id: chatId,
+          dispatch_status: "unknown_outcome",
+          worker_thread_id: "",
+        });
+        const workerId = String(afterLost[0]?.worker_id ?? "");
+
+        // 2. A rebuilt session has to authenticate on its own: before it is bound, the same
+        //    request is refused even though the old session's worker record exists.
+        const rebuiltSession = "session-bot-dispatch-rebuilt";
+        const unbound = yield* callTool(
+          "bot_worker_dispatch",
+          args,
+          threadScope(boundThreadId, rebuiltSession),
+        );
+        expect(unbound.isError).toBe(true);
+        expect(String(declaredFailure(unbound)?.["message"])).toContain(
+          "No active bot session binding",
+        );
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: rebuiltSession,
+        });
+        const rebuiltScope = threadScope(boundThreadId, rebuiltSession);
+
+        // 3. The side chat closes; its worker, item and report route move to Home.
+        const bots = yield* BotService.BotService;
+        yield* bots.closeSideChat({ botId, chatId });
+
+        // 4. The same request from the rebuilt session is the same dispatch: one worker, one thread.
+        const replayed = yield* callTool("bot_worker_dispatch", args, rebuiltScope);
+        expect(replayed.isError).toBe(false);
+        expect(replayed.structuredContent).toMatchObject({
+          workerId,
+          dispatchStatus: "launched",
+          workerThreadId: remoteThread.threadId,
+          remoteThreadKey: remoteThread.threadId,
+          targetEnvironmentId: peerEnvironmentId,
+        });
+        expect(runtime.remotePeer.attempts).toHaveLength(2);
+        expect(runtime.remotePeer.attempts[0]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.attempts[1]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        expect(runtime.remotePeer.threads.size).toBe(1);
+        const afterReplay = yield* selectWorkers();
+        expect(afterReplay).toHaveLength(1);
+        expect(afterReplay[0]).toMatchObject({
+          worker_id: workerId,
+          dispatch_status: "launched",
+          worker_thread_id: remoteThread.threadId,
+        });
+
+        // 5. A changed payload under the same dispatch id is refused; no second worker appears.
+        const changed = yield* callTool(
+          "bot_worker_dispatch",
+          { ...args, payload: { prompt: "A different job under the same id" } },
+          rebuiltScope,
+        );
+        expect(changed.isError).toBe(true);
+        expect(String(declaredFailure(changed)?.["message"])).toContain(
+          "already used for a different worker dispatch",
+        );
+        expect(yield* selectWorkers()).toHaveLength(1);
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+
+        // 6. A late worker report still lands on Home, not on the closed side chat.
+        const workerSession = "session-worker-reporter";
+        const workerThread = ThreadId.make("thread-bot-worker-reporter");
+        const workerBindingId = `binding-${botId}-${String(workerThread)}-${workerSession}`;
+        const controlStore = yield* ThreadControlStore.ThreadControlStore;
+        const workerControl = yield* controlStore.bindToBot(
+          environmentId,
+          workerThread,
+          botId,
+          workerBindingId,
+          0,
+        );
+        yield* bindSession({
+          botId,
+          threadId: workerThread,
+          providerSessionId: workerSession,
+          roleKind: "work",
+          bindingId: workerBindingId,
+          controlVersion: workerControl.controlVersion,
+        });
+        const reported = yield* callTool(
+          "bot_worker_report",
+          { workerId, body: "The worker finished after the side chat closed." },
+          threadScope(workerThread, workerSession),
+        );
+        expect(reported.isError).toBe(false);
+        expect(reported.structuredContent).toMatchObject({
+          workerId,
+          destination: "home",
+          handedOver: true,
+        });
+        const comments = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly body: string }>`
+                SELECT body FROM item_comments WHERE item_id = ${itemId} ORDER BY created_at ASC
+              `,
+          ),
+        );
+        expect(comments.map((comment) => comment.body)).toContain(
+          "The worker finished after the side chat closed.",
+        );
       }),
     ),
 );

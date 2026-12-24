@@ -1296,17 +1296,23 @@ const forwardedWorkerCommandKey = (
   return `fwd:${digest}`;
 };
 
-// Native worker launch/send commands are scoped to the caller's bot and request namespace so
-// identical caller-supplied clientRequestIds from two bots never share or replay each other's
-// thread command receipts.
-const scopedWorkerCommandId = (
+/**
+ * The transport identity of a worker dispatch is its persisted dispatch id, never the calling
+ * provider session: a rebuilt session must retry into the same native launch instead of creating a
+ * second worker thread. The bot id keeps identical caller-supplied ids from two bots apart.
+ */
+const workerDispatchNamespace = (botId: string): string => `bot-worker-dispatch:${botId}`;
+
+// Native worker launch/send commands are scoped to the persisted dispatch id so identical
+// caller-supplied ids from two bots never share a thread command receipt, while a retry from a
+// rebuilt provider session replays the original one instead of launching a second thread.
+const stableWorkerCommandId = (
   prefix: "bot-worker-launch" | "bot-worker-send",
-  scope: McpInvocationContext.McpInvocationScope,
   botId: string,
-  clientRequestId: string,
+  dispatchId: string,
 ): string => {
   const digest = NodeCrypto.createHash("sha256")
-    .update(`${scope.requestNamespace}\n${botId}\n${clientRequestId}`, "utf8")
+    .update(`${botId}\n${dispatchId}`, "utf8")
     .digest("hex");
   return `${prefix}:${digest}`;
 };
@@ -1391,8 +1397,6 @@ interface LocalWorkerLaunchServices {
   readonly repository: BotRepository.BotRepository["Service"] | undefined;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
-  readonly launchCommandId: string;
-  readonly sendCommandId: string;
 }
 
 const localWorkerLaunchAdapter =
@@ -1416,7 +1420,15 @@ const localWorkerLaunchAdapter =
     const threadManagement = services.threadManagement!;
     const providerRegistry = services.providerRegistry!;
     const repository = services.repository;
-    const { runtimeMode, interactionMode, launchCommandId, sendCommandId } = services;
+    const { runtimeMode, interactionMode } = services;
+    // The native launch and send commands are named by the persisted dispatch, so a retry from a
+    // rebuilt provider session replays the same thread instead of launching a second one.
+    const launchCommandId = stableWorkerCommandId(
+      "bot-worker-launch",
+      target.botId,
+      target.dispatchId,
+    );
+    const sendCommandId = stableWorkerCommandId("bot-worker-send", target.botId, target.dispatchId);
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
     const sendPrompt = (threadId: ThreadId, projectId: ProjectId, modelSelection: ModelSelection) =>
@@ -1516,10 +1528,9 @@ const remoteWorkerDispatchAdapter =
   (input: {
     readonly scope: McpInvocationContext.McpInvocationScope;
     readonly peerForwarding: PeerForwarding.PeerForwarding["Service"] | undefined;
-    readonly launchRequestId: string;
   }): BotHandoffService.WorkerDispatchAdapter =>
   (target) => {
-    const { scope, peerForwarding, launchRequestId } = input;
+    const { peerForwarding } = input;
     if (peerForwarding === undefined) {
       return Effect.succeed({
         ok: false,
@@ -1528,14 +1539,19 @@ const remoteWorkerDispatchAdapter =
         retryable: true,
       });
     }
-    if (launchRequestId.length > 256) {
-      return Effect.succeed({
-        ok: false,
-        code: "target_rejected",
-        message:
-          "Worker dispatch commandId is too long for a remote launch request (maximum 256 characters).",
-      });
-    }
+    const launchRequestId = stableWorkerCommandId(
+      "bot-worker-launch",
+      target.botId,
+      target.dispatchId,
+    );
+    // PeerForwarding scopes every forwarded request id by the caller's request namespace. That
+    // namespace is the provider session, which a rebuild replaces, so it is pinned to the bot's
+    // dispatch here: the peer replays the thread this dispatch already created instead of making
+    // a second one.
+    const scope = {
+      ...input.scope,
+      requestNamespace: workerDispatchNamespace(target.botId),
+    };
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
     const projectId = optionalTrimmed(target.projectId);
@@ -3602,18 +3618,6 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
     const launchesThread = optionalTrimmed(input.workerThreadId) === null;
     const localTarget = String(targetEnvironmentId) === String(originEnvironmentId);
-    const scopedLaunchCommandId = scopedWorkerCommandId(
-      "bot-worker-launch",
-      scope,
-      binding.botId,
-      input.clientRequestId,
-    );
-    const scopedSendCommandId = scopedWorkerCommandId(
-      "bot-worker-send",
-      scope,
-      binding.botId,
-      input.clientRequestId,
-    );
     const localLaunchAdapter =
       launchesThread && localTarget
         ? yield* Effect.gen(function* () {
@@ -3645,8 +3649,6 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               repository: yield* resolveRepository(),
               runtimeMode,
               interactionMode,
-              launchCommandId: scopedLaunchCommandId,
-              sendCommandId: scopedSendCommandId,
             });
           }).pipe(
             Effect.catchDefect((defect) =>
@@ -3664,7 +3666,6 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         ? remoteWorkerDispatchAdapter({
             scope,
             peerForwarding: yield* resolvePeerForwarding(),
-            launchRequestId: scopedLaunchCommandId,
           })
         : undefined;
     const result = yield* handoff
@@ -3683,7 +3684,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         attachments: input.attachments ?? [],
         payload: input.payload,
         botEpoch: binding.epoch,
-        idempotencyKey: `bot-mcp:${scope.requestNamespace}:${binding.botId}:worker-dispatch:${input.clientRequestId}`,
+        // A dispatch's identity is its persisted dispatch id; the caller's provider session is not
+        // part of it, so a rebuilt session retries into the same worker record.
+        idempotencyKey: `bot-mcp:${binding.botId}:worker-dispatch:${dispatchId}`,
         ...(localLaunchAdapter === undefined ? {} : { localLaunchAdapter }),
         ...(remoteDispatchAdapter === undefined ? {} : { remoteDispatchAdapter }),
       })

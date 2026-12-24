@@ -1746,6 +1746,28 @@ describe("BotHandoffService", () => {
             assert.equal(adapterCalls, 1);
             assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
             assert.equal((yield* outboxRowsForKey("dispatch-conflict-retry-key")).length, 1);
+
+            // A different provider session (a rebuilt one) and a newer epoch are not part of the
+            // request: the same dispatch is still recognised and no second worker appears.
+            const rebuilt = yield* handoff.dispatchWorkerForItem({
+              ...baseInput,
+              idempotencyKey: "dispatch-conflict-retry-key-rebuilt-session",
+              botEpoch: bot.activeEpoch + 1,
+            });
+            assert.equal(rebuilt.replayed, true);
+            assert.equal(rebuilt.workerId, dispatched.workerId);
+            assert.equal(rebuilt.dispatchId, dispatched.dispatchId);
+            assert.equal(adapterCalls, 1);
+            assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
+
+            // A changed payload under the same dispatch id is still a conflict.
+            const payloadConflict = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                ...baseInput,
+                payload: { prompt: "A different request" },
+              }),
+            );
+            assert.equal(payloadConflict._tag, "BotHandoffConflictError");
           }),
         ),
       ),

@@ -933,6 +933,11 @@ const normalizedDispatchRequest = (input: DispatchWorkerForItemInput) => {
   };
 };
 
+/**
+ * The dispatch id and original request content decide whether a persisted worker record is the same
+ * dispatch. The provider session, epoch and current chat are not request content: a side chat that
+ * migrated to Home moved only `chat_id`, so `origin_chat_id` still names it.
+ */
 const workerRequestMatches = (
   row: WorkerRow,
   input: DispatchWorkerForItemInput,
@@ -951,18 +956,19 @@ const workerRequestMatches = (
   const storedAttachmentsDigest = BotActionOutbox.computePayloadDigest(
     parseAttachmentsJson(row.attachments_json ?? "[]"),
   );
+  const requestedChatId = input.chatId.trim();
+  const chatMatches =
+    row.chat_id === requestedChatId || (row.origin_chat_id ?? "").trim() === requestedChatId;
   return (
     row.bot_id === input.botId.trim() &&
     row.item_id === input.itemId.trim() &&
-    row.chat_id === input.chatId.trim() &&
+    chatMatches &&
     row.worker_environment_id === input.workerEnvironmentId &&
     storedTargetEnvironment === normalized.targetEnvironmentId &&
     (normalized.workerThreadId === "" || row.worker_thread_id === normalized.workerThreadId) &&
     storedDispatchId === normalized.dispatchId &&
     row.command_id === normalized.commandId &&
     row.command_type === commandType &&
-    row.bot_epoch === input.botEpoch &&
-    row.idempotency_key === normalized.idempotencyKey &&
     optionalTrimmed(row.project_id) === normalized.projectId &&
     optionalTrimmed(row.workspace_root) === normalized.workspaceRoot &&
     storedAttachmentsDigest === normalized.attachmentsDigest &&
