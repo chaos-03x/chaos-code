@@ -1,4 +1,4 @@
-import type { RunId } from "@t3tools/contracts";
+import { EnvironmentId, type RunId } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
@@ -10,6 +10,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
@@ -34,11 +35,24 @@ const answerLayer = (stateDir: string) => {
     dbPath: `${stateDir}/bots.sqlite`,
     migrations: BotSchema.BOT_FULL_MIGRATIONS,
   });
-  return Layer.mergeAll(
-    BotAnswer.layer.pipe(Layer.provide(database)),
-    BotRepository.layer.pipe(Layer.provide(database)),
-    database,
-  ).pipe(
+  const environment = Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make(HOME_ENV)),
+      getDescriptor: Effect.succeed({
+        environmentId: EnvironmentId.make(HOME_ENV),
+        label: "test-home",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "test",
+        capabilities: {},
+      } as never),
+    }),
+  );
+  // `provideMerge` puts the environment and the database in the layer's own construction context,
+  // so the answer service can resolve this machine's id while it is built.
+  return Layer.merge(BotAnswer.layer, BotRepository.layer).pipe(
+    Layer.provideMerge(database),
+    Layer.provideMerge(environment),
     Layer.provideMerge(NodeSqliteClient.layer({ filename: `${stateDir}/bots.sqlite` })),
     Layer.provide(NodeServices.layer),
   );
@@ -105,6 +119,7 @@ interface OutboxRow {
   readonly step_key: string | null;
   readonly command_id: string | null;
   readonly status: string;
+  readonly authority: string;
 }
 
 const listOutbox = () =>
@@ -123,7 +138,8 @@ const listOutbox = () =>
             operation_id,
             step_key,
             command_id,
-            status
+            status,
+            authority
           FROM bot_outbox_actions
           ORDER BY created_at ASC, action_id ASC
         `;
@@ -352,6 +368,59 @@ it.effect(
         );
       }),
     ),
+);
+
+it.effect("H's own delivery is Home only on this bot's recorded Home machine", () =>
+  withAnswerEnv(
+    Effect.gen(function* () {
+      const answer = yield* BotAnswer.BotAnswerService;
+      const repository = yield* BotRepository.BotRepository;
+      const db = yield* BotPersistence.BotDatabase;
+      const home = yield* seedBotWithHome;
+      const setHome = (homeMachineId: string) =>
+        db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                home_machine_id, updated_at
+              ) VALUES (
+                ${BOT_ID}, ${HOME_ENV}, 1, 'active', NULL, ${homeMachineId}, ${NOW}
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET home_machine_id = excluded.home_machine_id
+            `,
+          ),
+        );
+      const askAndAnswer = (waitSuffix: string) =>
+        Effect.gen(function* () {
+          const wait = yield* repository.upsertWait({
+            botId: BOT_ID,
+            chatId: home.chatId,
+            kind: "question",
+            reason: `Which branch for ${waitSuffix}?`,
+          });
+          yield* answer.answerPending({
+            callerNamespace: `desktop-${waitSuffix}`,
+            botId: BOT_ID,
+            waitId: wait.waitId,
+            clientRequestId: `answer-${waitSuffix}`,
+            decision: { kind: "answer", text: "main" },
+          });
+          const outbox = yield* listOutbox();
+          return outbox.find((row) => row.action_id === BotAnswer.botAnswerActionId(wait.waitId));
+        });
+
+      // The bot store records another machine as Home: this machine executes, so its epoch fence
+      // must stay in force (a `home` action would skip it).
+      yield* setHome("env-other-home");
+      assert.equal((yield* askAndAnswer("elsewhere"))?.authority, "coordinator");
+
+      // On the recorded Home machine the delivery is H's own and survives an epoch change.
+      yield* setHome(HOME_ENV);
+      assert.equal((yield* askAndAnswer("here"))?.authority, "home");
+    }),
+  ),
 );
 
 it.effect("a passive external CI wait is not a human decision and stays out of needs_you", () =>

@@ -22,6 +22,8 @@ import type {
   BotSwitchPeerRunStatusOutput,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
+import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
+import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotSwitchRequest from "./BotSwitchRequest.ts";
 
@@ -906,7 +908,9 @@ export const executeRemoteBotTurn = (
     },
     decode: decodeExecuteTurnResult,
     fetchImpl: target.fetchImpl ?? fetch,
-    timeoutMs: input.timeoutMs === undefined ? 300_000 : Math.floor(input.timeoutMs) + 5_000,
+    // H must outwait the executor's whole turn: the run limit plus its interrupt settlement and
+    // reply flush, never just the run limit (a forwarded tidy-up uses all 10 minutes of it).
+    timeoutMs: BotTurnRunner.botTurnTransportTimeoutMs(input.timeoutMs),
   });
 
 /**
@@ -2418,10 +2422,9 @@ const runInitiateSwitch = Effect.fn("BotCoordinatorSwitch.runInitiateSwitch")(fu
 });
 
 /**
- * A moved bot's open results on the machine it left are no longer observable as pending work: they
- * become `unknown` with the switch as their evidence. This is deliberately not a failure and not a
- * delivery — the row keeps whatever the old machine last reported, and only later reliable evidence
- * may correct it.
+ * A moved bot's open results on the machine it left are no longer observable as pending work: the
+ * shared outcome service marks them `unknown`, archives them, and clears their settlement time. It
+ * is deliberately not a failure and not a delivery — only later reliable evidence may correct it.
  */
 const markOldEnvironmentOutcomesUnknownInSwitch = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
@@ -2430,38 +2433,20 @@ const markOldEnvironmentOutcomesUnknownInSwitch = Effect.fnUntraced(function* (
     readonly fromEnvironmentId: string;
     readonly toEnvironmentId: string;
     readonly newEpoch: number;
-    readonly nowIso: string;
+    readonly nowMillis: number;
   },
 ) {
   const table = yield* sql<{ readonly name: string }>`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_run_outcomes' LIMIT 1
   `;
   if (table.length === 0) return;
-  const detail = `The bot moved from ${input.fromEnvironmentId} to ${input.toEnvironmentId} at epoch ${input.newEpoch}; this run's result is unknown on the new machine.`;
-  yield* sql`
-    UPDATE bot_run_outcomes
-    SET
-      result_state = 'unknown',
-      result_revision = result_revision + 1,
-      error_code = 'execution_environment_changed',
-      error_message = ${detail},
-      settled_at = ${input.nowIso},
-      next_check_at = NULL,
-      evidence_json = json_set(
-        COALESCE(evidence_json, '{}'),
-        '$.lastSettlement',
-        json_object(
-          'source', 'projection',
-          'observedAt', ${input.nowIso},
-          'detail', ${detail},
-          'previousResultState', result_state
-        )
-      ),
-      updated_at = ${input.nowIso}
-    WHERE bot_id = ${input.botId}
-      AND environment_id = ${input.fromEnvironmentId}
-      AND result_state = 'pending'
-  `;
+  yield* BotRunOutcomeService.markEnvironmentOutcomesUnknownSql(sql, {
+    botId: input.botId,
+    fromEnvironmentId: input.fromEnvironmentId,
+    toEnvironmentId: input.toEnvironmentId,
+    newEpoch: input.newEpoch,
+    nowMillis: input.nowMillis,
+  });
 });
 
 const runCommitSwitch = (
@@ -2568,7 +2553,7 @@ const runCommitSwitch = (
         fromEnvironmentId: stateRow.active_machine_id,
         toEnvironmentId: targetMachineId,
         newEpoch,
-        nowIso,
+        nowMillis: DateTime.toEpochMillis(now),
       });
       const updatedRows = yield* sql<SwitchRow>`
         UPDATE bot_switch_log

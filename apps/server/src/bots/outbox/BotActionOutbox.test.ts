@@ -759,6 +759,47 @@ it.effect("freezes stale-epoch rows in batch claims while claiming current-epoch
   ),
 );
 
+it.effect("a Home action outlives its epoch and a coordinator action keeps the fence", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const home = makeAction({
+        actionId: "action-home-authority",
+        idempotencyKey: "key-home-authority",
+        botEpoch: 1,
+        authority: "home",
+      });
+      const coordinator = makeAction({
+        actionId: "action-coordinator-authority",
+        idempotencyKey: "key-coordinator-authority",
+        botEpoch: 1,
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(home, insertBusiness("item-home"));
+          yield* outbox.enqueueWithBusinessEffect(coordinator, insertBusiness("item-coordinator"));
+        }),
+      );
+      // The bot moved on (epoch 2). Only H's own delivery may still be claimed.
+      const claimed = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* outbox.claimPending({ botId: "bot-1", limit: 10 }, 2);
+        }),
+      );
+      assert.deepEqual(
+        claimed.map((item) => [item.actionId, item.authority]),
+        [["action-home-authority", "home"]],
+      );
+      const fenced = yield* getAction(filename, "action-coordinator-authority");
+      assert.equal(fenced.status, "frozen_unknown");
+    }),
+  ),
+);
+
 it.effect("filters batch claims by targetEnvironmentId", () =>
   runTest((filename) =>
     Effect.gen(function* () {

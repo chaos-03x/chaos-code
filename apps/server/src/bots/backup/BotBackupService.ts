@@ -843,7 +843,17 @@ const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
            updated_at = ${at}
        WHERE status = 'pending'`,
     // A restored result must never resume on its own: an open run becomes `interrupted`, and a
-    // terminal result that never reached its target keeps its verdict but stops auto-delivery.
+    // terminal result that still owed a delivery keeps its verdict (and the fact that delivery was
+    // owed) but is marked permanent so the first tick after restore cannot send it again.
+    freezeOwedDeliveries: `UPDATE ${schema}bot_run_outcomes
+       SET evidence_json = json_set(
+             COALESCE(evidence_json, '{}'),
+             '$.deliveryPermanent', 'frozen_after_restore'
+           ),
+           updated_at = ${at}
+       WHERE result_state IN ('success', 'quiet', 'failed', 'interrupted')
+         AND delivered_at IS NULL
+         AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryOwed') = 1`,
     freezeRunOutcomes: `UPDATE ${schema}bot_run_outcomes
        SET result_state = 'interrupted',
            result_revision = result_revision + 1,
@@ -902,11 +912,12 @@ const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => 
           .prepare("SELECT name FROM pragma_table_info('bot_run_outcomes')")
           .all()
           .map((row) => String((row as { readonly name: unknown }).name));
-        db.exec(
-          outcomeColumns.includes("result_state")
-            ? statements.freezeRunOutcomes
-            : statements.freezeLegacyRunOutcomes,
-        );
+        if (outcomeColumns.includes("result_state")) {
+          db.exec(statements.freezeRunOutcomes);
+          db.exec(statements.freezeOwedDeliveries);
+        } else {
+          db.exec(statements.freezeLegacyRunOutcomes);
+        }
       }
       if (hasTable("bot_coordinator_state") && hasTable("bots")) {
         for (const statement of statements.reconfirmCoordinator) db.exec(statement);
@@ -992,9 +1003,12 @@ const freezeRestoredInFlightStateWithSql = Effect.fn(
       SELECT name FROM pragma_table_info('bot_run_outcomes', 'main')
     `;
     const hasResultState = outcomeColumns.some((column) => column.name === "result_state");
-    yield* sql.unsafe(
-      hasResultState ? statements.freezeRunOutcomes : statements.freezeLegacyRunOutcomes,
-    );
+    if (hasResultState) {
+      yield* sql.unsafe(statements.freezeRunOutcomes);
+      yield* sql.unsafe(statements.freezeOwedDeliveries);
+    } else {
+      yield* sql.unsafe(statements.freezeLegacyRunOutcomes);
+    }
   }
   if (
     (yield* mainTableExistsWithSql(sql, "bot_coordinator_state")) &&

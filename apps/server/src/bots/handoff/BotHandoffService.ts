@@ -31,7 +31,9 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotService from "../runtime/BotService.ts";
+import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_WORKER_DISPATCH_COMMAND_TYPE = "bot.worker.dispatch";
 export const BOT_HANDOFF_WORKER_LINK_KIND = "worker";
@@ -1049,6 +1051,7 @@ const recordCompletedOutboxAction = Effect.fn("BotHandoffService.recordCompleted
     readonly acceptedCommandKey: string;
     readonly runId?: string | null | undefined;
     readonly nowIso: string;
+    readonly localMachineId: string | null;
   }) {
     const sql = yield* SqlClient.SqlClient;
     const { action } = input;
@@ -1075,7 +1078,14 @@ const recordCompletedOutboxAction = Effect.fn("BotHandoffService.recordCompleted
     }
     let actionId = matches[0]?.action_id;
     if (actionId === undefined) {
-      const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(action, Effect.void);
+      const authority = yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
+        botId: action.botId,
+        localMachineId: input.localMachineId,
+      }).pipe(Effect.orElseSucceed(() => "coordinator" as const));
+      const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
+        { ...action, authority },
+        Effect.void,
+      );
       actionId = enqueued.actionId;
     }
     yield* sql`
@@ -1143,6 +1153,14 @@ const make = Effect.gen(function* () {
   const bots = yield* BotService.BotService;
   const controlStore = yield* ThreadControlStore.ThreadControlStore;
   const database = yield* BotPersistence.BotDatabase;
+  // Only H's own delivery may outrun the coordinator epoch, and only on the bot's recorded Home.
+  const localEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const localMachineId = Option.isSome(localEnvironment)
+    ? yield* localEnvironment.value.getEnvironmentId.pipe(
+        Effect.map((id) => String(id)),
+        Effect.orElseSucceed(() => null),
+      )
+    : null;
   const conversationServiceAtMake = yield* Effect.serviceOption(
     BotConversationService.BotConversationService,
   );
@@ -2133,6 +2151,10 @@ const make = Effect.gen(function* () {
           botEpoch: normalized.botEpoch,
           controlVersion: bound.controlVersion,
           bindingId,
+          authority: yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
+            botId: dispatch.botId,
+            localMachineId,
+          }).pipe(Effect.orElseSucceed(() => "coordinator" as const)),
         };
 
         const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
@@ -2402,6 +2424,7 @@ const make = Effect.gen(function* () {
         let outboxActionId = persisted.outboxActionId;
         if (!knownThread) {
           outboxActionId = yield* recordCompletedOutboxAction({
+            localMachineId,
             action: {
               actionId: outboxActionId,
               idempotencyKey,

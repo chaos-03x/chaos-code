@@ -112,3 +112,17 @@ export const assertLocalHomeWriter = Effect.fn("BotHomeWriterGuard.assertLocalHo
     });
   },
 );
+
+/**
+ * Which epoch rule an outbox action must obey (spec §18.4). Only H's own delivery is `home`, and
+ * only when this machine is the bot's recorded Home; every other machine keeps `coordinator`, so an
+ * epoch change still freezes it. `unmigrated` fails closed on the fence, exactly like the write
+ * guard, because a store that cannot name its Home cannot prove who may outrun the epoch.
+ */
+export const localOutboxAuthority = Effect.fn("BotHomeWriterGuard.localOutboxAuthority")(function* (
+  sql: SqlClient.SqlClient,
+  input: { readonly botId: string; readonly localMachineId: string | null },
+): Effect.fn.Return<"home" | "coordinator", SqlError.SqlError> {
+  const verdict = yield* classifyLocalHomeWriter(sql, input);
+  return verdict.kind === "local" ? ("home" as const) : ("coordinator" as const);
+});

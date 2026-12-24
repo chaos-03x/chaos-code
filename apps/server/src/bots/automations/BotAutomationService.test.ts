@@ -6,6 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -3943,6 +3944,87 @@ describe("BotAutomationService", () => {
           // The next run reads from the advanced ceiling.
           yield* service.runTidyUp(bot.botId, { nowMillis: atMillis + 120_000 });
           assert.equal(windows.at(-1)?.fromMillis, atMillis + 60_000);
+        }),
+      );
+    }),
+  );
+
+  it.effect("R4: an unreadable tidy-up window fails the run and never advances the watermark", () =>
+    withTempDir((stateDir) => {
+      let readable = true;
+      let modelCalls = 0;
+      return withServices(
+        stateDir,
+        {
+          readTidyUpChats: () =>
+            readable
+              ? Effect.succeed([
+                  {
+                    title: "Tea",
+                    lines: [{ by: "owner" as const, text: "I now prefer green tea." }],
+                  },
+                ])
+              : Effect.fail(
+                  new BotAutomationService.BotAutomationDispatchError({
+                    reason: "the chat history read failed",
+                    code: "tidy_up_history_unreadable",
+                  }),
+                ),
+          runTidyUpModelTurn: () =>
+            Effect.sync(() => {
+              modelCalls += 1;
+            }).pipe(Effect.andThen(Effect.succeed("[]"))),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Tidy Unreadable Bot" });
+          yield* repository.writeHomeFile({
+            botId: bot.botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+            baseVersion: 0,
+            clientRequestId: "seed-memory",
+          });
+          const readWatermarks = () =>
+            withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql<{
+                  readonly tidy_through_ms: number | null;
+                  readonly tidy_first_from_ms: number | null;
+                }>`
+                      SELECT tidy_through_ms, tidy_first_from_ms
+                      FROM bot_look_around_state
+                      WHERE bot_id = ${bot.botId} AND kind = 'tidy-up'
+                      LIMIT 1
+                    `,
+              ),
+            ).pipe(Effect.map((rows) => rows[0] ?? null));
+
+          const atMillis = Date.parse("2027-01-02T03:00:00.000Z");
+          yield* service.runTidyUp(bot.botId, { nowMillis: atMillis });
+          const afterSuccess = yield* readWatermarks();
+          assert.equal(afterSuccess?.tidy_through_ms, atMillis);
+          const callsAfterSuccess = modelCalls;
+
+          // The history read fails: the run must fail before the model runs, and the processed
+          // position must stay where the last successful read left it (spec §18.3).
+          readable = false;
+          const failed = yield* Effect.exit(
+            service.runTidyUp(bot.botId, { nowMillis: atMillis + 60_000 }),
+          );
+          assert.isTrue(Exit.isFailure(failed));
+          const afterFailure = yield* readWatermarks();
+          assert.equal(afterFailure?.tidy_through_ms, atMillis);
+          assert.equal(afterFailure?.tidy_first_from_ms, afterSuccess?.tidy_first_from_ms);
+          assert.equal(modelCalls, callsAfterSuccess);
+
+          // Once readable again the same window is processed and only then advances.
+          readable = true;
+          yield* service.runTidyUp(bot.botId, { nowMillis: atMillis + 120_000 });
+          const afterRecovery = yield* readWatermarks();
+          assert.equal(afterRecovery?.tidy_through_ms, atMillis + 120_000);
         }),
       );
     }),

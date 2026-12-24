@@ -37,6 +37,7 @@ import {
 } from "../domain/mailRouting.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -1668,6 +1669,11 @@ const make = Effect.gen(function* () {
               { botId: input.botId, chatId: input.chatId },
             );
           } else {
+            // H's own summary survives an epoch change only when this machine is the bot's Home.
+            const summaryAuthority = yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
+              botId: input.botId,
+              localMachineId: capturedEnvironmentId,
+            }).pipe(Effect.orElseSucceed(() => "coordinator" as const));
             const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
               {
                 actionId: summaryActionId,
@@ -1681,6 +1687,7 @@ const make = Effect.gen(function* () {
                 botEpoch: bot.activeEpoch,
                 controlVersion: null,
                 bindingId: null,
+                authority: summaryAuthority,
               },
               Effect.void,
             );

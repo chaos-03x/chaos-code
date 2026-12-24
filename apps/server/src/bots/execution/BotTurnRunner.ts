@@ -138,6 +138,35 @@ export interface BotTurnRunnerInput {
   readonly pollInterval?: number | undefined;
 }
 
+/**
+ * The most a single bot turn may work before it is interrupted. Ten minutes is the tidy-up floor
+ * (spec §18.8, Orca's own limit); the extra headroom keeps a caller from hitting the ceiling on a
+ * legitimate long run, while still bounding a peer request. Documented here because H's own wait
+ * and the executor's run limit must agree.
+ */
+export const BOT_TURN_MAX_TIMEOUT_MS = 15 * 60_000;
+/** The default wait when the caller names no run limit. */
+export const BOT_TURN_DEFAULT_TIMEOUT_MS = 30_000;
+/** The post-interrupt wait for the run to report what it actually produced (spec M12). */
+export const BOT_TURN_SETTLE_WINDOW_MS = 120_000;
+/** The wait for a finished run to flush its final reply (F3). */
+export const BOT_TURN_REPLY_WINDOW_MS = 30_000;
+
+/** One clamp for every caller: the run's own limit, never the transport's convenience. */
+export const clampBotTurnTimeoutMs = (timeoutMs: number | undefined): number =>
+  Math.min(
+    Math.max(1_000, Math.trunc(timeoutMs ?? BOT_TURN_DEFAULT_TIMEOUT_MS)),
+    BOT_TURN_MAX_TIMEOUT_MS,
+  );
+
+/**
+ * The full wait a caller must allow for one forwarded turn: the run limit, then the executor's
+ * own interrupt settlement and reply flush. A transport that stops earlier would drop a result the
+ * executor is still producing.
+ */
+export const botTurnTransportTimeoutMs = (timeoutMs: number | undefined): number =>
+  clampBotTurnTimeoutMs(timeoutMs) + BOT_TURN_SETTLE_WINDOW_MS + BOT_TURN_REPLY_WINDOW_MS + 5_000;
+
 const describeFailure = (cause: unknown): string =>
   typeof cause === "object" &&
   cause !== null &&
@@ -294,7 +323,7 @@ export const runBotTurn = Effect.fn("BotTurnRunner.run")(function* (
       projectId: ProjectId.make(input.projectId),
       threadId,
       runId: RunId.make(runId),
-      timeoutMs: input.timeoutMs ?? 30_000,
+      timeoutMs: clampBotTurnTimeoutMs(input.timeoutMs),
     })
     .pipe(
       Effect.catchCause((cause) =>
@@ -325,7 +354,7 @@ export const runBotTurn = Effect.fn("BotTurnRunner.run")(function* (
       threadManagement: input.threadManagement,
       threadId,
       runId,
-      windowMs: input.replyWindowMs ?? 30_000,
+      windowMs: input.replyWindowMs ?? BOT_TURN_REPLY_WINDOW_MS,
       timedOut: false,
       interruptedOnExpiry: false,
       pollInterval,
@@ -355,7 +384,7 @@ export const runBotTurn = Effect.fn("BotTurnRunner.run")(function* (
     threadManagement: input.threadManagement,
     threadId,
     runId,
-    windowMs: input.settleWindowMs ?? 120_000,
+    windowMs: input.settleWindowMs ?? BOT_TURN_SETTLE_WINDOW_MS,
     timedOut: true,
     interruptedOnExpiry: true,
     pollInterval,

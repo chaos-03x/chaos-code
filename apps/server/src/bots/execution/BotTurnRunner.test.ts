@@ -193,3 +193,22 @@ it.effect("reports a send failure as rejected with the reason instead of a fabri
     assert.include(result.reason, "taken over");
   }),
 );
+
+it("keeps a ten-minute tidy-up limit intact instead of the old one-minute clamp", () => {
+  // The tidy-up forwards its own Orca-aligned limit; a transport clamp below it used to interrupt
+  // the run while Home still waited (spec §18.8).
+  assert.equal(BotTurnRunner.clampBotTurnTimeoutMs(10 * 60_000), 10 * 60_000);
+  assert.equal(
+    BotTurnRunner.clampBotTurnTimeoutMs(undefined),
+    BotTurnRunner.BOT_TURN_DEFAULT_TIMEOUT_MS,
+  );
+  assert.equal(
+    BotTurnRunner.clampBotTurnTimeoutMs(60 * 60_000),
+    BotTurnRunner.BOT_TURN_MAX_TIMEOUT_MS,
+  );
+  // Home's request lifetime covers the run limit plus the executor's own interrupt settlement.
+  assert.isAtLeast(
+    BotTurnRunner.botTurnTransportTimeoutMs(10 * 60_000),
+    10 * 60_000 + BotTurnRunner.BOT_TURN_SETTLE_WINDOW_MS,
+  );
+});

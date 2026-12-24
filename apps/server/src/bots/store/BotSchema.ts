@@ -1773,6 +1773,29 @@ export const ensureBotRunOutcomeSettlementSchema = Effect.fn(
     ? "COALESCE(execution_environment_id, environment_id)"
     : "environment_id";
   const nullable = (column: string) => (columns.has(column) ? column : "NULL");
+  // A retired kind folds to `first_run`; if that command id already has a `first_run` row (or two
+  // retired rows), the new unique index (command_id, consumer_kind) cannot be created and the store
+  // would retry this migration forever. Refuse up front with the exact ids; no row is deleted or
+  // rewritten (F5 keeps all history), and the operator decides how to resolve the collision.
+  const collisions = yield* sql<{ readonly command_id: string; readonly outcome_ids: string }>`
+    SELECT command_id, group_concat(outcome_id, ',') AS outcome_ids
+    FROM bot_run_outcomes
+    WHERE consumer_kind = 'first_run'
+      OR consumer_kind NOT IN (${OUTCOME_CONSUMER_KIND_CHECK})
+    GROUP BY command_id
+    HAVING COUNT(*) > 1
+    LIMIT 5
+  `;
+  if (collisions.length > 0) {
+    const detail = collisions
+      .map((row) => `command ${row.command_id} has outcomes ${row.outcome_ids}`)
+      .join("; ");
+    return yield* Effect.die(
+      new Error(
+        `Bot run outcome migration cannot fold a retired consumer kind into "first_run": another outcome already exists for the same command id. Resolve the collision and retry the migration (${detail}).`,
+      ),
+    );
+  }
   yield* sql.unsafe(`
     INSERT INTO bot_run_outcomes_v9 (
       outcome_id, bot_id, environment_id, thread_id, command_id, user_message_id,
@@ -1791,7 +1814,7 @@ export const ensureBotRunOutcomeSettlementSchema = Effect.fn(
       delivered_at, created_at, NULL, ${rootRunId}, ${answeringRunId}, ${continuations},
       ${executionEnvironment}, NULL, ${nullable("execution_generation")},
       ${nullable("binding_id")}, ${nullable("binding_version")},
-      ${nullable("binding_version")}, NULL, NULL, NULL, NULL, NULL
+      ${nullable("control_version")}, NULL, NULL, NULL, NULL, NULL
     FROM bot_run_outcomes
   `);
   yield* sql`DROP TABLE bot_run_outcomes`;

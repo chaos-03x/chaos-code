@@ -11,7 +11,9 @@ import type * as SqlError from "effect/sql/SqlError";
 import { computeCanonicalPayloadDigest, Decision, OriginalRequest } from "../core/BotCoreTypes.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 /**
  * The single authoritative pending-decision handler (architecture §6 答复).
@@ -541,6 +543,15 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
   BotAnswerService,
   Effect.gen(function* () {
     const database = yield* BotPersistence.BotDatabase;
+    // H is only the delivery authority on the machine its bot store records as Home; everywhere
+    // else the outbox keeps `coordinator` so an epoch change still freezes the action (§18.4).
+    const localEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const localMachineId = Option.isSome(localEnvironment)
+      ? yield* localEnvironment.value.getEnvironmentId.pipe(
+          Effect.map((id) => String(id)),
+          Effect.orElseSucceed(() => null),
+        )
+      : null;
 
     const runTransaction = Effect.fnUntraced(function* <A, E, R>(
       effect: Effect.Effect<A, E, R>,
@@ -666,6 +677,11 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
       readonly payload: Readonly<Record<string, unknown>>;
     }) {
       const waitId = input.wait.wait_id;
+      const sql = yield* SqlClient.SqlClient;
+      const authority = yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
+        botId: input.botId,
+        localMachineId,
+      }).pipe(Effect.orElseSucceed(() => "coordinator" as const));
       return yield* BotActionOutbox.enqueueWithBusinessEffect(
         {
           actionId: botAnswerActionId(waitId),
@@ -680,6 +696,7 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
           itemId: input.wait.item_id,
           botId: input.botId,
           botEpoch: input.botEpoch,
+          authority,
         },
         Effect.void,
       );
