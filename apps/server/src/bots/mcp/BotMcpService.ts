@@ -3376,11 +3376,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitUpsertInput,
   ) {
-    // The wake channel is armed before any write: a watch that could never fire must not exist,
-    // and a failure here has nothing to roll back. Binding resolution is read-mode outside the
-    // write transaction, so it cannot deadlock the single-connection store.
-    if (optionalTrimmed(input.prKey) !== null) {
-      const caller = yield* authorizeBotAction(scope, input, "read", "worker");
+    // The wake channel is armed before any write, but only for a request that can become a watch.
+    // Authorization is the write path's own: a read-only session is refused here, before anything
+    // is armed, and the gate below skips malformed requests so they raise only their own error.
+    if (
+      optionalTrimmed(input.prKey) !== null &&
+      optionalTrimmed(input.headSha) !== null &&
+      optionalTrimmed(input.itemId) !== null &&
+      Option.isSome(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge))
+    ) {
+      const caller = yield* authorizeBotAction(scope, input, "write", "worker");
       yield* armPrWatchWakeChannel(caller.botId, null);
     }
     return yield* withBotWrite(
