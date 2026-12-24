@@ -5486,6 +5486,222 @@ export const makeBotTidyUpChatsReader = (options: {
   return readTidyUpChats;
 };
 
+export const makeBotLookAroundDispatcher = (options: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly botConversation: BotConversationService.BotConversationService["Service"];
+  readonly turnContext: BotTurnContextService.BotTurnContextService["Service"];
+  readonly coordinatorTurnServices: BotCoordinatorTurnServices;
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+}) => {
+  const {
+    currentEnvironmentId,
+    database,
+    repository,
+    botConversation,
+    turnContext,
+    coordinatorTurnServices,
+    threadManagement,
+    threadControl,
+    runOutcomes,
+  } = options;
+  const dispatchLookAround: NonNullable<
+    BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
+  > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
+    function* (input) {
+      const dispatchError = (reason: string, code?: string) =>
+        new BotAutomationService.BotAutomationDispatchError({
+          reason,
+          ...(code === undefined ? {} : { code }),
+        });
+      const bot = yield* repository
+        .getBot(input.botId)
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      if (bot.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
+      }
+      const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+        Effect.mapError((cause) =>
+          dispatchError(
+            `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+            "coordinator_unavailable",
+          ),
+        ),
+      );
+      if (coordinator !== null && coordinator.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
+      }
+      if (coordinator !== null && coordinator.active_machine_id !== String(currentEnvironmentId)) {
+        // A moved bot keeps its scheduler on H: the look still runs on the active machine, in
+        // the same hidden look-around chat the local path uses, never in the owner's Home chat.
+        const activeChat = yield* botConversation
+          .ensureProactiveChat(bot.botId, "look_around")
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const turn = yield* turnContext
+          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
+          .pipe(
+            Effect.provideService(BotRepository.BotRepository, repository),
+            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+          );
+        const text = [turn.preamble, turn.changeNote, input.prompt]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join("\n\n");
+        const commandId = `bot-look-around:${input.runId}`;
+        const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
+          botId: bot.botId,
+          text,
+          commandId,
+          chatId: activeChat.chatId,
+          // A look keeps its read-only mode on whichever machine runs it.
+          sessionMode: "look_around",
+          source: "look_around",
+        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
+        yield* recordForwardedRunOutcome({
+          runOutcomes,
+          botId: bot.botId,
+          commandId,
+          userMessageId: forwarded.userMessageId,
+          consumerKind: "look_around",
+          consumerRef: {
+            automationRunId: input.runId,
+            botId: bot.botId,
+            chatId: forwarded.chatId,
+            focus: input.focus,
+            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+          },
+          forwarded,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
+                  botId: bot.botId,
+                  automationRunId: input.runId,
+                  cause,
+                }),
+          ),
+        );
+        return {
+          environmentId: forwarded.executedOnMachineId,
+          threadId: forwarded.threadId,
+          runId: forwarded.runId,
+          commandId,
+          userMessageId: forwarded.userMessageId,
+          chatId: forwarded.chatId,
+        } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+      }
+      // The look runs in its own hidden proactive chat, never in the owner's Home chat.
+      const proactive = yield* botConversation
+        .ensureProactiveChatReady(bot.botId, "look_around")
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const activeChat = proactive.chat;
+      if (proactive.threadId === null) {
+        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+      }
+      const threadId = String(proactive.threadId);
+      if (
+        proactive.environmentId !== null &&
+        String(proactive.environmentId) !== String(currentEnvironmentId)
+      ) {
+        return yield* dispatchError(
+          `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
+        );
+      }
+      const turn = yield* turnContext
+        .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
+        .pipe(
+          Effect.provideService(BotRepository.BotRepository, repository),
+          Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+        );
+      const text = [turn.preamble, turn.changeNote, input.prompt]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join("\n\n");
+      const commandId = `bot-look-around:${input.runId}`;
+      const userMessageId = `bot-look-around-message:${input.runId}`;
+      const outcomeInput = {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        commandId,
+        userMessageId,
+        executionGeneration: proactive.generation,
+        consumerKind: "look_around" as const,
+        consumerRef: {
+          automationRunId: input.runId,
+          botId: bot.botId,
+          chatId: activeChat.chatId,
+          focus: input.focus,
+          ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+        },
+      };
+      yield* setThreadSessionMode(database, {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        chatId: activeChat.chatId,
+        mode: "look_around",
+      }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const registered = yield* runOutcomes
+        .registerPending({ ...outcomeInput, runId: null })
+        .pipe(Effect.exit);
+      if (Exit.isFailure(registered)) {
+        return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
+      }
+      const sent = yield* sendBotThreadTurn(
+        { threadManagement, threadControl, conversation: botConversation, database },
+        {
+          environmentId: currentEnvironmentId,
+          botId: bot.botId,
+          threadId,
+          text,
+          commandId,
+          messageId: userMessageId,
+          mode: "queue",
+          createdBy: "agent",
+          allowInitialBind: true,
+        },
+      ).pipe(Effect.exit);
+      if (Exit.isFailure(sent)) {
+        return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
+      }
+      const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
+      if (runId !== null) {
+        yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Look around could not enrich its run outcome", {
+                  botId: bot.botId,
+                  automationRunId: input.runId,
+                  cause,
+                }),
+          ),
+        );
+      }
+      return {
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        runId,
+        commandId,
+        userMessageId,
+        chatId: activeChat.chatId,
+      } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+    },
+    Effect.mapError((cause) =>
+      isBotAutomationDispatchError(cause)
+        ? cause
+        : new BotAutomationService.BotAutomationDispatchError({
+            reason: errorMessageOf(cause),
+          }),
+    ),
+  );
+  return dispatchLookAround;
+};
+
 export const layerServerIntegrations: Layer.Layer<
   BotAutomationService.BotAutomationService | ThreadObserverService.ThreadObserverService,
   never,
@@ -5818,206 +6034,17 @@ export const layerServerIntegrations: Layer.Layer<
       return observed;
     });
 
-    const dispatchLookAround: NonNullable<
-      BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
-    > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
-      function* (input) {
-        const dispatchError = (reason: string, code?: string) =>
-          new BotAutomationService.BotAutomationDispatchError({
-            reason,
-            ...(code === undefined ? {} : { code }),
-          });
-        const bot = yield* repository
-          .getBot(input.botId)
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        if (bot.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
-        }
-        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
-          Effect.mapError((cause) =>
-            dispatchError(
-              `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
-              "coordinator_unavailable",
-            ),
-          ),
-        );
-        if (coordinator !== null && coordinator.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
-        }
-        if (
-          coordinator !== null &&
-          coordinator.active_machine_id !== String(currentEnvironmentId)
-        ) {
-          // A moved bot keeps its scheduler on H: the look still runs, on the active machine, in
-          // the chat H names explicitly (the Home chat), never an implicit fallback there.
-          const chats = yield* repository
-            .listChats(bot.botId)
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const home = chats.find(
-            (candidate) => candidate.kind === "home" && candidate.status === "open",
-          );
-          if (home === undefined) {
-            return yield* dispatchError(`Bot ${bot.botId} has no Home chat to look around from.`);
-          }
-          const turn = yield* turnContext
-            .prepareTurnContext(bot.botId, chatSessionIdOf(home), { firstRun: false })
-            .pipe(
-              Effect.provideService(BotRepository.BotRepository, repository),
-              Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-            );
-          const text = [turn.preamble, turn.changeNote, input.prompt]
-            .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-            .join("\n\n");
-          const commandId = `bot-look-around:${input.runId}`;
-          const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-            botId: bot.botId,
-            text,
-            commandId,
-            chatId: home.chatId,
-            // A look keeps its read-only mode on whichever machine runs it.
-            sessionMode: "look_around",
-            source: "look_around",
-          }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
-          yield* recordForwardedRunOutcome({
-            runOutcomes,
-            botId: bot.botId,
-            commandId,
-            userMessageId: forwarded.userMessageId,
-            consumerKind: "look_around",
-            consumerRef: {
-              automationRunId: input.runId,
-              botId: bot.botId,
-              chatId: forwarded.chatId,
-              focus: input.focus,
-              ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
-            },
-            forwarded,
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
-                    botId: bot.botId,
-                    automationRunId: input.runId,
-                    cause,
-                  }),
-            ),
-          );
-          return {
-            environmentId: forwarded.executedOnMachineId,
-            threadId: forwarded.threadId,
-            runId: forwarded.runId,
-            commandId,
-            userMessageId: forwarded.userMessageId,
-            chatId: forwarded.chatId,
-          } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-        }
-        // The look runs in its own hidden proactive chat, never in the owner's Home chat.
-        const proactive = yield* botConversation
-          .ensureProactiveChatReady(bot.botId, "look_around")
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const activeChat = proactive.chat;
-        if (proactive.threadId === null) {
-          return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
-        }
-        const threadId = String(proactive.threadId);
-        if (
-          proactive.environmentId !== null &&
-          String(proactive.environmentId) !== String(currentEnvironmentId)
-        ) {
-          return yield* dispatchError(
-            `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
-          );
-        }
-        const turn = yield* turnContext
-          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
-          .pipe(
-            Effect.provideService(BotRepository.BotRepository, repository),
-            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-          );
-        const text = [turn.preamble, turn.changeNote, input.prompt]
-          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-          .join("\n\n");
-        const commandId = `bot-look-around:${input.runId}`;
-        const userMessageId = `bot-look-around-message:${input.runId}`;
-        const outcomeInput = {
-          botId: bot.botId,
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          commandId,
-          userMessageId,
-          executionGeneration: proactive.generation,
-          consumerKind: "look_around" as const,
-          consumerRef: {
-            automationRunId: input.runId,
-            botId: bot.botId,
-            chatId: activeChat.chatId,
-            focus: input.focus,
-            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
-          },
-        };
-        yield* setThreadSessionMode(database, {
-          botId: bot.botId,
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          chatId: activeChat.chatId,
-          mode: "look_around",
-        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const registered = yield* runOutcomes
-          .registerPending({ ...outcomeInput, runId: null })
-          .pipe(Effect.exit);
-        if (Exit.isFailure(registered)) {
-          return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
-        }
-        const sent = yield* sendBotThreadTurn(
-          { threadManagement, threadControl, conversation: botConversation, database },
-          {
-            environmentId: currentEnvironmentId,
-            botId: bot.botId,
-            threadId,
-            text,
-            commandId,
-            messageId: userMessageId,
-            mode: "queue",
-            createdBy: "agent",
-            allowInitialBind: true,
-          },
-        ).pipe(Effect.exit);
-        if (Exit.isFailure(sent)) {
-          return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
-        }
-        const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
-        if (runId !== null) {
-          yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Look around could not enrich its run outcome", {
-                    botId: bot.botId,
-                    automationRunId: input.runId,
-                    cause,
-                  }),
-            ),
-          );
-        }
-        return {
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          runId,
-          commandId,
-          userMessageId,
-          chatId: activeChat.chatId,
-        } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-      },
-      Effect.mapError((cause) =>
-        isBotAutomationDispatchError(cause)
-          ? cause
-          : new BotAutomationService.BotAutomationDispatchError({
-              reason: errorMessageOf(cause),
-            }),
-      ),
-    );
+    const dispatchLookAround = makeBotLookAroundDispatcher({
+      currentEnvironmentId,
+      database,
+      repository,
+      botConversation,
+      turnContext,
+      coordinatorTurnServices,
+      threadManagement,
+      threadControl,
+      runOutcomes,
+    });
 
     const runTidyUpModelTurn = makeBotTidyUpModelTurn({
       currentEnvironmentId,

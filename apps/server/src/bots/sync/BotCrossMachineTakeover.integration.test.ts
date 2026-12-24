@@ -1066,12 +1066,19 @@ it.live(
           assert.equal(run1.run.epoch, 2);
           const runId1 = run1.run.runId;
 
+          const lookChatId = `proactive:look-around:${botId}`;
           const mirrorA = queryRows<MirrorRow>(
             botsDbPath(dirH),
             "SELECT role, text, environment_id, thread_id, command_id FROM bot_chat_history_segments WHERE chat_id = ? AND environment_id = ? ORDER BY origin_seq",
-            [homeChatId, envA],
+            [lookChatId, envA],
           );
           assert.equal(mirrorA.length, 2);
+          const homeMirror = queryRows<MirrorRow>(
+            botsDbPath(dirH),
+            "SELECT role, text, environment_id, thread_id, command_id FROM bot_chat_history_segments WHERE chat_id = ?",
+            [homeChatId],
+          );
+          assert.lengthOf(homeMirror, 0, "a forwarded look-around never pollutes Home's history");
           const aUser = mirrorA.find((row) => row.role === "user");
           const aAssistant = mirrorA.find((row) => row.role === "assistant");
           assert.ok(aUser, "H mirror is missing Turn 1 user event from A");
@@ -1083,9 +1090,9 @@ it.live(
           const bindingA = queryRows<BindingRow>(
             botsDbPath(dirA),
             "SELECT thread_id, status, environment_id, is_current FROM chat_bindings WHERE chat_id = ? AND bot_id = ?",
-            [homeChatId, botId],
+            [lookChatId, botId],
           ).find((row) => row.status === "ready" && row.is_current === 1);
-          assert.ok(bindingA, "A has no ready Home chat binding");
+          assert.ok(bindingA, "A has no ready look-around chat binding");
           assert.equal(bindingA.thread_id, aUser.thread_id);
           assert.equal(aUser.thread_id, aAssistant.thread_id);
           yield* note(
@@ -1352,8 +1359,14 @@ it.live(
           const allMirror = queryRows<MirrorRow>(
             botsDbPath(dirH),
             "SELECT role, text, environment_id, thread_id, command_id FROM bot_chat_history_segments WHERE chat_id = ?",
-            [homeChatId],
+            [lookChatId],
           );
+          const bindingLookB = queryRows<BindingRow>(
+            botsDbPath(dirB),
+            "SELECT thread_id, status, environment_id, is_current FROM chat_bindings WHERE chat_id = ? AND bot_id = ?",
+            [lookChatId, botId],
+          ).find((row) => row.status === "ready" && row.is_current === 1);
+          assert.ok(bindingLookB, "B has no ready look-around chat binding");
           const mirrorFromA = allMirror.filter((row) => row.environment_id === envA);
           const mirrorFromB = allMirror.filter((row) => row.environment_id === envB);
           assert.equal(mirrorFromA.length, 2);
@@ -1376,7 +1389,7 @@ it.live(
           );
           assert.ok(mirrorFromA.every((row) => row.command_id === `bot-look-around:${runId1}`));
           assert.ok(mirrorFromB.every((row) => row.command_id === `bot-look-around:${runId2}`));
-          assert.ok(mirrorFromB.every((row) => row.thread_id === bindingB.thread_id));
+          assert.ok(mirrorFromB.every((row) => row.thread_id === bindingLookB.thread_id));
           assert.notEqual(mirrorFromA[0]?.thread_id, mirrorFromB[0]?.thread_id);
           yield* note(
             `Turn 2 via H ran native devReplay on B thread=${bindingB.thread_id} run=${runId2}; H mirror holds Turn 1 from A (${envA}) and Turn 2 from B (${envB})`,

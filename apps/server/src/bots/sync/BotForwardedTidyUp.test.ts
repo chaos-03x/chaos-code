@@ -302,6 +302,21 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
         title: "Memory upkeep",
         metadata: { proactiveKind: "tidy_up", hidden: true, sessionMode: "reply_only" },
       });
+      const lookChatId = `proactive:look-around:${BOT}`;
+      yield* homeRepository.createChat({
+        botId: BOT,
+        kind: "side",
+        chatId: lookChatId,
+        title: "Look around",
+        metadata: { proactiveKind: "look_around", hidden: true, sessionMode: "look_around" },
+      });
+      yield* executorRepository.createChat({
+        botId: BOT,
+        kind: "side",
+        chatId: lookChatId,
+        title: "Look around",
+        metadata: { proactiveKind: "look_around", hidden: true, sessionMode: "look_around" },
+      });
 
       yield* homeDatabase.transaction(
         Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -381,10 +396,11 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
               readonly result_state: string;
               readonly final_text: string | null;
               readonly execution_environment_id: string | null;
+              readonly consumer_ref_json: string;
               readonly evidence_json: string | null;
             }>`
               SELECT command_id, consumer_kind, result_state, final_text,
-                execution_environment_id, evidence_json
+                execution_environment_id, consumer_ref_json, evidence_json
               FROM bot_run_outcomes
               WHERE bot_id = ${BOT}
             `,
@@ -397,6 +413,8 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
       assert.equal(row?.result_state, "success");
       assert.equal(row?.final_text, TIDY_REPLY);
       assert.equal(row?.execution_environment_id, EXECUTOR);
+      const tidyRef = JSON.parse(row?.consumer_ref_json ?? "{}") as { readonly chatId?: string };
+      assert.equal(tidyRef.chatId, tidyChatId);
       const evidence = JSON.parse(row?.evidence_json ?? "{}") as {
         readonly deliveryOwed?: boolean;
         readonly lastSettlement?: { readonly completedAt?: string | null };
@@ -407,6 +425,94 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
         COMPLETED_AT_MILLIS,
         "the executor's end instant is part of H's settlement evidence",
       );
+
+      const homeTurnContext = yield* Effect.orDie(
+        Effect.service(BotTurnContextService.BotTurnContextService).pipe(
+          Effect.provideContext(homeContext),
+        ),
+      );
+      const homeChatBefore = yield* homeRepository.getHomeChat(BOT);
+      const botBefore = yield* homeDatabase.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly kickoff_status: string | null }>`
+              SELECT kickoff_status FROM bots WHERE bot_id = ${BOT} LIMIT 1
+            `,
+        ),
+      );
+      const dispatchLookAround = BotRuntimeLayer.makeBotLookAroundDispatcher({
+        currentEnvironmentId: EnvironmentId.make(HOME),
+        database: homeDatabase,
+        repository: homeRepository,
+        botConversation: localConversation,
+        turnContext: homeTurnContext,
+        coordinatorTurnServices: {
+          environmentId: EnvironmentId.make(HOME),
+          database: homeDatabase,
+          repository: homeRepository,
+          conversation: localConversation,
+          threadManagement: executorThread,
+          peerLinks: homePeerLinks,
+          mirror: undefined,
+        },
+        threadManagement: executorThread,
+        threadControl: localThreadControl,
+        runOutcomes: homeOutcomes,
+      });
+      const lookReceipt = yield* dispatchLookAround({
+        botId: BOT,
+        prompt: "Look around prompt",
+        runId: "run-forwarded-look",
+        focus: null,
+      }).pipe(
+        Effect.provideContext(
+          Context.add(homeContext, PeerLinks.PeerLinks, homePeerLinks as never) as never,
+        ),
+      );
+      assert.isDefined(lookReceipt);
+      if (lookReceipt === undefined) return;
+      assert.equal(lookReceipt.chatId, lookChatId);
+      assert.equal(lookReceipt.environmentId, EXECUTOR);
+      const lookRows = yield* homeDatabase.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{
+              readonly result_state: string;
+              readonly consumer_ref_json: string;
+            }>`
+              SELECT result_state, consumer_ref_json FROM bot_run_outcomes
+              WHERE bot_id = ${BOT} AND consumer_kind = 'look_around'
+            `,
+        ),
+      );
+      assert.lengthOf(lookRows, 1);
+      assert.equal(lookRows[0]?.result_state, "success");
+      const lookRef = JSON.parse(lookRows[0]?.consumer_ref_json ?? "{}") as {
+        readonly chatId?: string;
+      };
+      assert.equal(lookRef.chatId, lookChatId);
+      const homeChatAfter = yield* homeRepository.getHomeChat(BOT);
+      assert.equal(homeChatAfter.chatId, homeChatBefore.chatId);
+      assert.notEqual(homeChatAfter.chatId, lookChatId);
+      assert.equal(homeChatAfter.metadata.proactiveKind, undefined);
+      assert.notEqual(homeChatAfter.metadata.hidden, true);
+      const botAfter = yield* homeDatabase.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly kickoff_status: string | null }>`
+              SELECT kickoff_status FROM bots WHERE bot_id = ${BOT} LIMIT 1
+            `,
+        ),
+      );
+      assert.equal(botAfter[0]?.kickoff_status, botBefore[0]?.kickoff_status);
+      const executorLookChats = yield* executorRepository.listChats(BOT);
+      const executorLook = executorLookChats.find((chat) => chat.chatId === lookChatId);
+      assert.equal(executorLook?.metadata.sessionMode, "look_around");
+      assert.equal(executorLook?.metadata.proactiveKind, "look_around");
+      assert.equal(executorLook?.metadata.hidden, true);
 
       yield* Effect.promise(() => homeWeb.dispose());
       yield* Effect.promise(() => executorWeb.dispose());
