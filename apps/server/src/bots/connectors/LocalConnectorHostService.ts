@@ -230,6 +230,7 @@ const LOCAL_CONNECTOR_HOST_SCHEMA = [
     acked_at TEXT,
     frozen_at TEXT,
     requires_owner_approval_url TEXT,
+    external_message_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -260,6 +261,14 @@ export const initLocalConnectorHostSchema: Effect.Effect<
   `;
   if (!inboundColumns.some((column) => column.name === "dispatch_status")) {
     yield* sql`ALTER TABLE bot_connector_inbound_events ADD COLUMN dispatch_status TEXT`;
+  }
+  // The platform's own id for a sent reply is the only receipt a later crash can be checked
+  // against, so stores created before it existed gain the column instead of dropping the fact.
+  const outboundColumns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_connector_outbound_intents"})
+  `;
+  if (!outboundColumns.some((column) => column.name === "external_message_id")) {
+    yield* sql`ALTER TABLE bot_connector_outbound_intents ADD COLUMN external_message_id TEXT`;
   }
 });
 
@@ -298,6 +307,7 @@ interface OutboundRow {
   readonly acked_at: string | null;
   readonly frozen_at: string | null;
   readonly requires_owner_approval_url: string | null;
+  readonly external_message_id: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -416,6 +426,9 @@ const rowToOutboundRecord = (row: OutboundRow): ConnectorOutboundRecord => ({
   ...(row.last_attempt_at !== null ? { lastAttemptAt: row.last_attempt_at } : {}),
   ...(row.acked_at !== null ? { ackedAt: row.acked_at } : {}),
   ...(row.frozen_at !== null ? { frozenAt: row.frozen_at } : {}),
+  // The platform's own id for a reply that reached it. Its presence is the receipt a restart or a
+  // later duplicate check reads instead of re-sending.
+  ...(row.external_message_id !== null ? { externalMessageId: row.external_message_id } : {}),
 });
 
 const readOptionalString = (
@@ -621,6 +634,23 @@ const blockedResult = (
   dispatched: false,
   reason,
 });
+
+/**
+ * The platform's own id for a delivered reply, when its transport reports one: Lark's message id,
+ * Telegram's `message_id`. Anything else leaves the intent `sent` under its own stable uuid, which
+ * is all the evidence a restart can honour.
+ */
+const readExternalMessageId = (sent: unknown): string | null => {
+  if (typeof sent !== "object" || sent === null) return null;
+  const record = sent as { readonly externalMessageId?: unknown; readonly messageId?: unknown };
+  const value =
+    typeof record.externalMessageId === "string" && record.externalMessageId.trim().length > 0
+      ? record.externalMessageId
+      : typeof record.messageId === "string" && record.messageId.trim().length > 0
+        ? record.messageId
+        : null;
+  return value === null ? null : value.trim();
+};
 
 const buildExternalMessage = (
   event: ConnectorInboundEvent,
@@ -1865,11 +1895,17 @@ const makeService = (
       }),
     );
     let succeeded: boolean;
+    let externalMessageId: string | null = null;
     if (options.sendTimeoutMs !== undefined) {
       const timed = yield* Effect.timeoutOption(attempt, Duration.millis(options.sendTimeoutMs));
       succeeded = Option.isSome(timed) && Exit.isSuccess(timed.value);
+      if (Option.isSome(timed) && Exit.isSuccess(timed.value)) {
+        externalMessageId = readExternalMessageId(timed.value);
+      }
     } else {
-      succeeded = Exit.isSuccess(yield* attempt);
+      const completed = yield* attempt;
+      succeeded = Exit.isSuccess(completed);
+      if (Exit.isSuccess(completed)) externalMessageId = readExternalMessageId(completed.value);
     }
 
     const updatedRow = yield* runTransaction(
@@ -1879,9 +1915,14 @@ const makeService = (
         const sql = yield* SqlClient.SqlClient;
         const nowIso = yield* currentNow();
         if (succeeded) {
+          const storedId = externalMessageId;
           const rows = yield* sql<OutboundRow>`
             UPDATE bot_connector_outbound_intents
-            SET status = 'sent', acked_at = ${nowIso}, updated_at = ${nowIso}
+            SET
+              status = 'sent',
+              acked_at = ${nowIso},
+              external_message_id = COALESCE(${storedId}, external_message_id),
+              updated_at = ${nowIso}
             WHERE intent_id = ${intentId} AND status = 'pending'
             RETURNING *
           `;

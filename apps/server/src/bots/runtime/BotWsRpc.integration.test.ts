@@ -728,6 +728,85 @@ it.effect("reads a whole bot workspace with per-item comments and the change wat
   ),
 );
 
+it.effect(
+  "keeps a finished result whose delivery never confirmed findable in the workspace view",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Undelivered Bot" });
+        const botId = created.bot.botId;
+        const threadId = String(created.homeChat.threadId);
+        const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const reviewed = yield* runOutcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId,
+          commandId: "cmd-undelivered-reviewed",
+          runId: "run-undelivered-reviewed",
+          consumerKind: "connector",
+          consumerRef: { platform: "telegram", accountId: "tg", inboundEventId: "e1" },
+        });
+        yield* runOutcomes.settleOutcome({
+          outcomeId: reviewed.outcomeId,
+          resultState: "success",
+          finalText: "Already sent, cannot be proven",
+        });
+        // A delivery that gave up keeps the verdict and is flagged for review.
+        yield* runOutcomes.reconcileOutcomes({
+          environmentId: String(environmentId),
+          readProjection: () => Effect.succeed(null),
+          deliverers: {
+            connector: () =>
+              Effect.succeed({
+                status: "permanent_failure" as const,
+                errorCode: "unknown_outcome_requires_review",
+                errorMessage: "The platform cannot confirm the send.",
+              }),
+          },
+        });
+        const owed = yield* runOutcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId,
+          commandId: "cmd-undelivered-owed",
+          runId: "run-undelivered-owed",
+          consumerKind: "automation",
+          consumerRef: { automationRunId: "run-undelivered-owed" },
+        });
+        yield* runOutcomes.settleOutcome({
+          outcomeId: owed.outcomeId,
+          resultState: "success",
+          finalText: "The answer that never reached the chat",
+        });
+
+        const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+        const rows = snapshot.undeliveredResults ?? [];
+        const byId = new Map(rows.map((row) => [row.outcomeId, row]));
+        // The owed row is still scheduled for a retry.
+        assert.equal(byId.get(owed.outcomeId)?.finalText, "The answer that never reached the chat");
+        assert.equal(byId.get(owed.outcomeId)?.deliveryState, "owed");
+        // The connector row stopped automatic delivery and waits for the owner.
+        assert.equal(byId.get(reviewed.outcomeId)?.deliveryState, "waiting_for_review");
+        assert.equal(byId.get(reviewed.outcomeId)?.finalText, "Already sent, cannot be proven");
+        assert.equal(byId.get(reviewed.outcomeId)?.resultState, "success");
+
+        // A delivered result leaves the list: its receipt is no longer missing.
+        yield* runOutcomes.reconcileOutcomes({
+          environmentId: String(environmentId),
+          readProjection: () => Effect.succeed(null),
+          deliverers: {
+            automation: () => Effect.succeed({ status: "delivered" as const }),
+          },
+        });
+        const afterDelivery = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        const deliveredIds = (afterDelivery.undeliveredResults ?? []).map((row) => row.outcomeId);
+        assert.notInclude(deliveredIds, owed.outcomeId);
+        assert.include(deliveredIds, reviewed.outcomeId);
+      }),
+    ),
+);
+
 it.effect("streams bot_changes from a cursor after create, home writes and delete", () =>
   withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
     Effect.gen(function* () {

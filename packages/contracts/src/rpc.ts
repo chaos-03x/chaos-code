@@ -3356,6 +3356,23 @@ const BotActionTraceView = Schema.Struct({
 });
 export type BotActionTraceView = typeof BotActionTraceView.Type;
 
+/**
+ * One finished result whose delivery never confirmed. `deliveryState` tells whether a retry is
+ * still owed, or automatic delivery was given up and only a person can decide what happens next.
+ */
+const BotUndeliveredResultView = Schema.Struct({
+  outcomeId: TrimmedNonEmptyString,
+  consumerKind: Schema.String,
+  resultState: Schema.Literals(["success", "quiet", "failed", "interrupted"]),
+  deliveryState: Schema.Literals(["owed", "waiting_for_review"]),
+  finalText: Schema.NullOr(Schema.String),
+  errorCode: Schema.NullOr(Schema.String),
+  errorMessage: Schema.NullOr(Schema.String),
+  settledAt: Schema.NullOr(IsoDateTime),
+  updatedAt: IsoDateTime,
+});
+export type BotUndeliveredResultView = typeof BotUndeliveredResultView.Type;
+
 const BotWorkerView = Schema.Struct({
   workerId: TrimmedNonEmptyString,
   idempotencyKey: TrimmedNonEmptyString,
@@ -3596,6 +3613,11 @@ export const BotWorkspaceSnapshotView = Schema.Struct({
   switchStatus: Schema.NullOr(BotCoordinatorStateView),
   /** Recent actions including `frozen_unknown`, so the trace needs no second round trip. */
   actions: Schema.optionalKey(Schema.Array(BotActionTraceView)),
+  /**
+   * Finished results whose delivery never confirmed, newest first: the reply the user did not
+   * receive yet but can still read here instead of looking for it in the original chat.
+   */
+  undeliveredResults: Schema.optionalKey(Schema.Array(BotUndeliveredResultView)),
   /** `bot_changes` watermark of this view; poll `bots.changes.list` after it. */
   changeSeq: NonNegativeInt,
 });
