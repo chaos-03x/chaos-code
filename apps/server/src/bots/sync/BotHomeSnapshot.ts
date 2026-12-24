@@ -499,6 +499,11 @@ export interface BotSwitchPeerExecuteLocalTurnOutput {
     | "unknown"
     | "pending"
     | undefined;
+  /**
+   * The run's own terminal instant as an ISO string, or null when the projection has none. H keeps
+   * it only as a lower bound for its delivery grace; its own row stays the only result it delivers.
+   */
+  readonly settlementCompletedAt?: string | null | undefined;
 }
 
 export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLocalTurnOutput {
@@ -2799,6 +2804,9 @@ export const createBotSwitchPeerHttpHandler = (
         generation: output.generation,
         replyText: output.replyText,
         ...(output.settlement === undefined ? {} : { settlement: output.settlement }),
+        ...(output.settlementCompletedAt === undefined
+          ? {}
+          : { settlementCompletedAt: output.settlementCompletedAt }),
         events: output.events,
       } satisfies BotSwitchPeerExecuteTurnResult);
     }

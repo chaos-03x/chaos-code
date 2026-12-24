@@ -3027,6 +3027,10 @@ export const makeExecuteLocalTurn =
         },
       ];
       const generation = ready.generation ?? 1;
+      // The run's own end, as this machine's projection holds it: H only ever uses it as a lower
+      // bound for its delivery grace, so it travels as an ISO instant — never `DateTime.Utc(...)`,
+      // which a peer's `Date.parse` reads as NaN.
+      const settledRun = projection.runs.find((run) => String(run.id) === runId);
       return {
         chatId: ready.chat.chatId,
         threadId: String(threadId),
@@ -3034,6 +3038,7 @@ export const makeExecuteLocalTurn =
         runId,
         replyText: turn.settlement.finalText,
         settlement: turn.settlement.kind,
+        settlementCompletedAt: isoInstantOrNull(settledRun?.completedAt),
         events,
       };
     });
