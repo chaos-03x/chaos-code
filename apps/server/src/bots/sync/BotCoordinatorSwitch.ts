@@ -370,6 +370,8 @@ export interface BotSwitchExecuteTurnResult {
   readonly runId: string;
   readonly replyText: string;
   readonly settlement?: string | undefined;
+  /** The run's own terminal instant (ISO), or null when the executor's projection has none. */
+  readonly settlementCompletedAt?: string | null | undefined;
   readonly events: ReadonlyArray<Record<string, unknown>>;
 }
 
@@ -647,6 +649,7 @@ const ExecuteTurnPayloadSchema = Schema.Struct({
   runId: Schema.String,
   replyText: Schema.String,
   settlement: Schema.optionalKey(Schema.String),
+  settlementCompletedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   events: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
 });
 

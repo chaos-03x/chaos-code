@@ -1293,12 +1293,16 @@ const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunO
         resultState === "failed" || resultState === "interrupted"
           ? `The run on ${input.forwarded.executedOnMachineId} ended ${settlement}.`
           : null,
+      // The executor's own end instant, never `String(DateTime.Utc)` — a peer's `Date.parse`
+      // reads that form as NaN and silently loses timer B's anchor.
+      completedAt: input.forwarded.settlementCompletedAt ?? null,
       evidence: {
         source: "remote_projection",
         environmentId: input.forwarded.executedOnMachineId,
         threadId: input.forwarded.threadId,
         runId: input.forwarded.runId,
         runStatus: settlement,
+        completedAt: input.forwarded.settlementCompletedAt ?? null,
       },
     });
     return registered;
@@ -2718,6 +2722,51 @@ export interface BotCoordinatorTurnInput {
 /** The two per-turn session modes the tool policy understands. */
 export type BotTurnSessionMode = "look_around" | "reply_only";
 
+/**
+ * Narrows the wire's settlement word to the runner's own vocabulary. An unknown word is not
+ * evidence of anything, so it stays `undefined` and the row waits for the pull like a `pending`.
+ */
+const botTurnSettlementKind = (
+  value: string | undefined,
+): BotTurnRunner.BotTurnSettlementKind | undefined => {
+  switch (value) {
+    case "success":
+    case "quiet":
+    case "failed":
+    case "interrupted":
+    case "unknown":
+    case "pending":
+      return value;
+    default:
+      return undefined;
+  }
+};
+
+/**
+ * One run's own terminal instant as an ISO string. The projection holds a native instant, and its
+ * `String()` form (`DateTime.Utc(...)`) parses to `NaN`, which would silently lose timer B's anchor.
+ */
+const isoInstantOfRun = (
+  runs: ReadonlyArray<{ readonly id: unknown; readonly completedAt?: unknown }>,
+  runId: string,
+): string | null => {
+  const run = runs.find((candidate) => String(candidate.id) === runId);
+  const value = run?.completedAt;
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const millis = Date.parse(value);
+    return Number.isFinite(millis) ? DateTime.formatIso(DateTime.makeUnsafe(millis)) : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? DateTime.formatIso(DateTime.makeUnsafe(value)) : null;
+  }
+  if (typeof value === "object" && "epochMilliseconds" in value) {
+    const millis = Number((value as { readonly epochMilliseconds: unknown }).epochMilliseconds);
+    return Number.isFinite(millis) ? DateTime.formatIso(DateTime.makeUnsafe(millis)) : null;
+  }
+  return null;
+};
+
 export interface BotCoordinatorTurnResult {
   readonly botId: string;
   readonly executedOnMachineId: string;
@@ -2731,6 +2780,11 @@ export interface BotCoordinatorTurnResult {
   readonly mirrorDropped?: number;
   /** What the shared runner decided the run produced; never inferred from the RPC's success. */
   readonly settlement?: BotTurnRunner.BotTurnSettlementKind | undefined;
+  /**
+   * The run's own terminal instant (ISO), as the executor's projection holds it. Evidence only:
+   * a lower bound for H's delivery grace, never authority over H's own result.
+   */
+  readonly settlementCompletedAt?: string | null | undefined;
   /** The turn's own history events, when the caller mirrors them instead of the reply alone. */
   readonly events?: ReadonlyArray<Record<string, unknown>> | undefined;
 }
@@ -3165,6 +3219,9 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       mirrorDropped: 0,
       events,
       settlement: turn.settlement.kind,
+      // The local path reports its own run's end the same way the peer path does, so both
+      // branches of this function describe a forwarded turn identically.
+      settlementCompletedAt: isoInstantOfRun(projection.runs, runId),
     };
   },
 );
@@ -3366,6 +3423,11 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
       commandId,
       userMessageId: `bot-switch-user-message:${commandId}`,
       mirrorDropped: mirrored.dropped,
+      // B's own verdict on the run it executed. Dropping it here left every forwarded run
+      // "pending" even though H had already been told the result: the pull then rediscovered
+      // what the turn itself carried.
+      settlement: botTurnSettlementKind(result.settlement),
+      settlementCompletedAt: result.settlementCompletedAt ?? null,
     };
   },
 );
