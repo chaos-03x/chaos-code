@@ -1183,8 +1183,16 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         }
         const terminal = input.resultState !== "unknown";
         const priorEvidence = current.evidence;
+        // A local settlement that still owes a delivery says so here, so a crash between this
+        // commit and the delivery can be finished by a later scan. A restore freeze does not, so
+        // it is never re-delivered.
+        const owesDelivery =
+          terminal &&
+          input.deliveryActionId === undefined &&
+          input.evidence?.deliverySuppressed !== true;
         const evidence: Readonly<Record<string, unknown>> = {
           ...priorEvidence,
+          ...(owesDelivery ? { deliveryOwed: true } : {}),
           lastSettlement: {
             ...input.evidence,
             previousResultState: current.resultState,
@@ -1358,24 +1366,115 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     const finalReplyGraceMs =
       input.finalReplyGraceMs ?? input.missingGraceMs ?? BOT_OUTCOME_FINAL_REPLY_GRACE_MS;
     const clockNowMillis = input.nowMillis ?? DateTime.toEpochMillis(yield* DateTime.now);
+    /**
+     * Finishes one already-terminal row's delivery. Idempotent: a delivered row is left alone, a
+     * retry only records the error, and a permanent failure never rewrites the run's verdict.
+     */
+    const deliverSettled = Effect.fn("BotRunOutcomeService.deliverSettled")(function* (
+      row: BotRunOutcomeRecord,
+    ): Effect.fn.Return<"delivered" | "retried" | "skipped", BotRunOutcomeServiceError> {
+      if (row.deliveredAt !== null) return "delivered" as const;
+      // Only a settlement that recorded an owed delivery is picked up here: a restored or frozen
+      // row never is. A permanent verdict is final for this revision.
+      if (row.evidence.deliveryOwed !== true) return "skipped" as const;
+      if (row.evidence.deliveryPermanent !== undefined) return "skipped" as const;
+      const deliverer = input.deliverers?.[row.consumerKind];
+      if (deliverer === undefined) return "skipped" as const;
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected deliverer is typed unknown; every cause is caught into a retry result here
+      const result = yield* Effect.suspend(() => deliverer(row)).pipe(
+        Effect.catchCause(() =>
+          Effect.succeed<BotRunOutcomeDeliverResult>({
+            status: "retry",
+            errorCode: "deliverer_error",
+          }),
+        ),
+      );
+      const deliveredAt = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
+      if (result.status === "delivered") {
+        yield* runDb(
+          "reconcileOutcomes.delivered",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET delivered_at = COALESCE(delivered_at, ${deliveredAt}),
+                  evidence_json = json_remove(COALESCE(evidence_json, '{}'), '$.deliveryOwed'),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "delivered" as const;
+      }
+      if (result.status === "retry") {
+        yield* runDb(
+          "reconcileOutcomes.retry",
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_run_outcomes
+                SET
+                  error_code = COALESCE(${result.errorCode ?? null}, error_code),
+                  error_message = COALESCE(${"errorMessage" in result ? (result.errorMessage ?? null) : null}, error_message),
+                  updated_at = ${deliveredAt}
+                WHERE outcome_id = ${row.outcomeId}
+              `,
+          ),
+        );
+        return "retried" as const;
+      }
+      // A permanent delivery failure is a delivery fact, not a new run result: the original reply
+      // stays readable and only the error is recorded. It is skipped from then on.
+      yield* runDb(
+        "reconcileOutcomes.permanentFailure",
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+              UPDATE bot_run_outcomes
+              SET
+                error_code = ${result.errorCode},
+                error_message = ${result.errorMessage ?? null},
+                evidence_json = json_set(
+                  COALESCE(evidence_json, '{}'),
+                  '$.deliveryPermanent',
+                  ${result.errorCode}
+                ),
+                updated_at = ${deliveredAt}
+              WHERE outcome_id = ${row.outcomeId}
+            `,
+        ),
+      );
+      return "skipped" as const;
+    });
+
     const candidates = yield* runDb(
       "reconcileOutcomes.scan",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const threadId = input.threadId ?? null;
         const nowIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
-        // Every row that may not progress moves its own `next_check_at` so it never blocks the
-        // queue (U3); rows waiting on timer B stay scannable because their run already ended.
-        // Rows whose run happened on another machine are scanned here too: their business record
-        // is in this database, and the machines' separate databases still settle each row once.
+        // Rows that cannot progress still move their own `next_check_at` so they never block the
+        // queue (U3). Forwarded runs are scanned here because their business record is in this
+        // database, and a terminal row with no delivery is scanned so a crash between the
+        // settlement commit and the delivery cannot leave a result un-notified forever.
         return yield* sql<BotRunOutcomeRow>`
             SELECT * FROM bot_run_outcomes
             WHERE (${threadId} IS NULL OR thread_id = ${threadId})
-              AND result_state = 'pending'
               AND (
-                next_check_at IS NULL
-                OR next_check_at <= ${nowIso}
-                OR terminal_observed_at IS NOT NULL
+                (
+                  result_state = 'pending'
+                  AND (
+                    next_check_at IS NULL
+                    OR next_check_at <= ${nowIso}
+                    OR terminal_observed_at IS NOT NULL
+                  )
+                )
+                OR (
+                  result_state IN ('success', 'quiet', 'failed', 'interrupted')
+                  AND delivered_at IS NULL
+                  AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryOwed') = 1
+                  AND json_extract(COALESCE(evidence_json, '{}'), '$.deliveryPermanent') IS NULL
+                )
               )
             ORDER BY COALESCE(next_check_at, created_at) ASC, outcome_id ASC
             LIMIT ${candidateLimit}
@@ -1462,6 +1561,14 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
 
     for (const candidate of candidates) {
       let row = rowToOutcome(candidate);
+      // A terminal row only needs its delivery finished: re-reading its run could contradict a
+      // verdict that already committed. Delivery is idempotent, so a second scan is harmless.
+      if (row.resultState !== "pending") {
+        const delivered = yield* deliverSettled(row);
+        if (delivered === "delivered") deliveredCount += 1;
+        else if (delivered === "retried") retriedCount += 1;
+        continue;
+      }
       // Only a local run needs this machine to be the bot's active coordinator; a forwarded one
       // is reconciled where its business record lives.
       const remoteExecution =
@@ -1689,73 +1796,11 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       else if (outcomeKind === "interrupted") interruptedCount += 1;
       else settledCount += 1;
 
-      if (row.deliveredAt !== null) {
-        deliveredCount += 1;
-        continue;
-      }
-
       // An external consumer keeps its own delivery path; H-local consumers already delivered by
       // writing their business record inside the settlement transaction.
-      const deliverer = input.deliverers?.[row.consumerKind];
-      if (deliverer === undefined) continue;
-      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- injected deliverer is typed unknown; every cause is caught into a retry result here
-      const result = yield* Effect.suspend(() => deliverer(row)).pipe(
-        Effect.catchCause(() =>
-          Effect.succeed<BotRunOutcomeDeliverResult>({
-            status: "retry",
-            errorCode: "deliverer_error",
-          }),
-        ),
-      );
-      const deliveredAt = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
-      if (result.status === "delivered") {
-        yield* runDb(
-          "reconcileOutcomes.delivered",
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) => sql`
-                UPDATE bot_run_outcomes
-                SET delivered_at = COALESCE(delivered_at, ${deliveredAt}), updated_at = ${deliveredAt}
-                WHERE outcome_id = ${row.outcomeId}
-              `,
-          ),
-        );
-        deliveredCount += 1;
-      } else if (result.status === "retry") {
-        yield* runDb(
-          "reconcileOutcomes.retry",
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) => sql`
-                UPDATE bot_run_outcomes
-                SET
-                  error_code = COALESCE(${result.errorCode ?? null}, error_code),
-                  error_message = COALESCE(${"errorMessage" in result ? (result.errorMessage ?? null) : null}, error_message),
-                  updated_at = ${deliveredAt}
-                WHERE outcome_id = ${row.outcomeId}
-              `,
-          ),
-        );
-        retriedCount += 1;
-      } else {
-        // A permanent delivery failure is a delivery fact, not a new run result: the original
-        // reply stays readable and only the error is recorded.
-        yield* runDb(
-          "reconcileOutcomes.permanentFailure",
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) => sql`
-                UPDATE bot_run_outcomes
-                SET
-                  error_code = ${result.errorCode},
-                  error_message = ${result.errorMessage ?? null},
-                  updated_at = ${deliveredAt}
-                WHERE outcome_id = ${row.outcomeId}
-              `,
-          ),
-        );
-        failedCount += 0;
-      }
+      const delivered = yield* deliverSettled(row);
+      if (delivered === "delivered") deliveredCount += 1;
+      else if (delivered === "retried") retriedCount += 1;
     }
 
     return {
