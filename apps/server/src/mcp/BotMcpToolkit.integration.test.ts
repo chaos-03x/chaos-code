@@ -39,9 +39,11 @@ import * as BotAutomationService from "../bots/automations/BotAutomationService.
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
+import * as BotPrWatchBridge from "../bots/github/BotPrWatchBridge.ts";
 import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
 import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
 import * as BotService from "../bots/runtime/BotService.ts";
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as BotSchema from "../bots/store/BotSchema.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
@@ -278,6 +280,9 @@ const layerHarness = (
           ),
         );
   const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
+    // The PR watch bridge is production wiring: upstream PR transitions reach it through
+    // makeBotPrWatchEventHookLayer, exactly as server.ts mounts them.
+    Layer.provideMerge(BotPrWatchBridge.layer),
     Layer.provideMerge(layerHandoff),
     Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -797,6 +802,119 @@ const countWaits = (botId: string) =>
       ),
     );
     return rows[0]?.count ?? 0;
+  });
+
+const pairGithubConnector = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql`
+          INSERT INTO connector_accounts (
+            account_id,
+            bot_id,
+            platform,
+            external_account_id,
+            display_name,
+            status,
+            config_json,
+            created_at,
+            updated_at,
+            revoked_at
+          ) VALUES (
+            ${`account-${botId}-github`},
+            ${botId},
+            'github',
+            'octocat',
+            'octocat',
+            'paired',
+            '{}',
+            ${seededAt},
+            ${seededAt},
+            NULL
+          )
+          ON CONFLICT(bot_id, platform, external_account_id) DO UPDATE SET
+            status = 'paired',
+            updated_at = excluded.updated_at,
+            revoked_at = NULL
+        `,
+      ),
+    );
+  });
+
+const prWatchRows = (prKey: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    return yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly watch_id: string;
+            readonly bot_id: string;
+            readonly item_id: string;
+            readonly pr_key: string;
+            readonly head_sha: string;
+            readonly status: string;
+            readonly wait_id: string;
+            readonly deadline_at: string | null;
+            readonly end_reason: string | null;
+          }>`
+          SELECT watch_id, bot_id, item_id, pr_key, head_sha, status, wait_id, deadline_at, end_reason
+          FROM bot_pr_watches
+          WHERE pr_key = ${prKey}
+          ORDER BY created_at ASC, watch_id ASC
+        `,
+      ),
+    );
+  });
+
+const prWatchDeliveries = (prKey: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    return yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly watch_id: string;
+            readonly head_sha: string;
+            readonly event_kind: string;
+            readonly wake_bot: number;
+            readonly outcome: string;
+          }>`
+          SELECT watch_id, head_sha, event_kind, wake_bot, outcome
+          FROM bot_pr_watch_deliveries
+          WHERE pr_key = ${prKey}
+          ORDER BY created_at ASC, delivery_id ASC
+        `,
+      ),
+    );
+  });
+
+/** Every external CI failure event that reached this bot as an automation run (the wake itself). */
+const prWatchWakeRuns = (botId: string, prKey: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    return yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly automation_id: string;
+            readonly head_sha: string;
+            readonly event_kind: string;
+            readonly status: string;
+          }>`
+          SELECT automation_id, head_sha, event_kind, status
+          FROM bot_automation_runs
+          WHERE bot_id = ${botId} AND pr_key = ${prKey}
+          ORDER BY created_at ASC, run_id ASC
+        `,
+      ),
+    );
   });
 
 const activeEpoch = (botId: string) =>
@@ -2989,6 +3107,102 @@ it.effect("upserts and resolves waits, and lists and upserts automations", () =>
       expect(listed.structuredContent).toMatchObject({
         automations: [{ automationId: "auto-1", name: "Updated triage" }],
       });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a bot's PR watch never reaches the watch table", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+
+      // The wake channel the preamble points at: the bot's own GitHub event automation. Delivery
+      // refuses a bot with no paired GitHub account, so pair one first.
+      yield* pairGithubConnector("bot-1");
+      const automationUpsert = yield* callTool(
+        "bot_automation_upsert",
+        {
+          automationId: "auto-pr-watch",
+          name: "PR watch",
+          timeZone: "UTC",
+          enabled: true,
+          eventSource: "github",
+          config: { prompt: "Read the pull request fresh, then continue its watch." },
+        },
+        boundScope,
+      );
+      expect(automationUpsert.isError).toBe(false);
+
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-pr-watch", title: "Watch PR owner/repo#12" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      // The only production entry the preamble offers for watching a pull request by hand.
+      // Commit 1 uses the arguments bot_wait_upsert documents today.
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#12 at 1a2b3c4d",
+          dueAt: "2026-01-01T02:00:00.000Z",
+        },
+        boundScope,
+      );
+      expect(armed.isError).toBe(false);
+
+      const watches = yield* prWatchRows("owner/repo#12");
+      expect(watches).toHaveLength(1);
+      expect(watches[0]).toMatchObject({
+        bot_id: "bot-1",
+        item_id: itemId,
+        pr_key: "owner/repo#12",
+        head_sha: "1a2b3c4d",
+        status: "active",
+        deadline_at: "2026-01-01T02:00:00.000Z",
+      });
+
+      // The production hook chain, mounted exactly as server.ts mounts it.
+      const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+      const deliverUpstream = (event: BotUpstreamHooks.BotPrWatchEvent) =>
+        Effect.gen(function* () {
+          const eventHook = yield* BotUpstreamHooks.BotPrWatchEventHook;
+          yield* eventHook.onPullRequestEvent(event);
+        }).pipe(Effect.provide(BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge)));
+
+      const ciFailed = {
+        threadId: boundThreadId,
+        projectId: ProjectId.make("project:bot-mcp-pr-watch"),
+        prKey: "owner/repo#12",
+        headSha: "1a2b3c4d",
+        eventKind: "ci_failed",
+      } satisfies BotUpstreamHooks.BotPrWatchEvent;
+
+      yield* deliverUpstream(ciFailed);
+      const firstDeliveries = yield* prWatchDeliveries("owner/repo#12");
+      expect(firstDeliveries).toHaveLength(1);
+      expect(firstDeliveries[0]).toMatchObject({
+        head_sha: "1a2b3c4d",
+        event_kind: "ci_failed",
+        wake_bot: 1,
+        outcome: "worker_retry",
+      });
+      const woken = yield* prWatchWakeRuns("bot-1", "owner/repo#12");
+      expect(woken).toHaveLength(1);
+      expect(woken[0]).toMatchObject({ event_kind: "ci_failed", head_sha: "1a2b3c4d" });
+
+      // A replay of the same commit's failure must not wake the bot a second time.
+      yield* deliverUpstream(ciFailed);
+      expect(yield* prWatchDeliveries("owner/repo#12")).toHaveLength(1);
+      expect(yield* prWatchWakeRuns("bot-1", "owner/repo#12")).toHaveLength(1);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
