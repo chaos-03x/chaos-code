@@ -32,6 +32,20 @@ export type ChatHistoryRole = (typeof CHAT_HISTORY_ROLES)[number];
 export const CHAT_HISTORY_STATUSES = ["complete", "interrupted"] as const;
 export type ChatHistoryStatus = (typeof CHAT_HISTORY_STATUSES)[number];
 
+/** The real business source of a chat turn; a null source is a legacy row with no provenance. */
+export const CHAT_HISTORY_SOURCES = [
+  "owner",
+  "automation",
+  "connector",
+  "worker",
+  "look_around",
+  "tidy_up",
+  "group",
+  "system",
+  "other",
+] as const;
+export type ChatHistorySource = (typeof CHAT_HISTORY_SOURCES)[number];
+
 const sha256Hex = (bytes: Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
@@ -81,6 +95,7 @@ export interface RemoteChatEvent {
   readonly text: string;
   readonly attachments?: ReadonlyArray<RemoteChatAttachmentRef> | undefined;
   readonly status?: ChatHistoryStatus | undefined;
+  readonly source?: ChatHistorySource | null | undefined;
   readonly occurredAt: string;
 }
 
@@ -105,6 +120,7 @@ export interface ChatHistorySegment extends ChatHistoryScope {
   readonly originEventId: string;
   readonly originSeq: number;
   readonly role: ChatHistoryRole;
+  readonly source: ChatHistorySource | null;
   readonly commandId: string | null;
   readonly messageId: string | null;
   readonly text: string;
@@ -200,6 +216,7 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
       origin_event_id TEXT NOT NULL,
       origin_seq INTEGER NOT NULL,
       role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+      source TEXT,
       command_id TEXT,
       message_id TEXT,
       text TEXT NOT NULL,
@@ -242,8 +259,9 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
       completed_at TEXT NOT NULL
     )
   `;
-  // The mirror owns this table but V8 owns these columns. Both add them idempotently so a fresh
-  // store and an upgraded one converge whichever runs first.
+  // The mirror owns this table but V8 owns the home-order columns. Both add them idempotently so
+  // a fresh store and an upgraded one converge whichever runs first. `source` is the mirror's own
+  // column, so an upgraded store needs it here or every write that names it fails.
   const columns = yield* sql<{ readonly name: string }>`
     SELECT name FROM pragma_table_info(${"bot_chat_history_segments"})
   `;
@@ -252,6 +270,7 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
     ["home_seq", "INTEGER"],
     ["home_order_state", "TEXT"],
     ["home_seq_origin", "TEXT"],
+    ["source", "TEXT"],
   ] as const) {
     if (existing.has(column)) continue;
     yield* sql.unsafe(`ALTER TABLE bot_chat_history_segments ADD COLUMN ${column} ${definition}`);
@@ -339,6 +358,7 @@ interface SegmentRow {
   readonly origin_event_id: string;
   readonly origin_seq: number;
   readonly role: string;
+  readonly source: string | null;
   readonly command_id: string | null;
   readonly message_id: string | null;
   readonly text: string;
@@ -377,6 +397,9 @@ const rowToSegment = (row: SegmentRow): ChatHistorySegment => {
     originEventId: row.origin_event_id,
     originSeq: Number(row.origin_seq),
     role: row.role as ChatHistoryRole,
+    source: (CHAT_HISTORY_SOURCES as ReadonlyArray<string>).includes(row.source ?? "")
+      ? (row.source as ChatHistorySource)
+      : null,
     commandId: row.command_id,
     messageId: row.message_id,
     text: row.text,
@@ -573,6 +596,12 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
         const attachmentsJson = encodeJson(refs);
         const commandId = event.commandId ?? null;
         const messageId = event.messageId ?? null;
+        const source =
+          event.source !== undefined &&
+          event.source !== null &&
+          (CHAT_HISTORY_SOURCES as ReadonlyArray<string>).includes(event.source)
+            ? event.source
+            : null;
         const existing = yield* sql<{ readonly origin_event_id: string; readonly status: string }>`
           SELECT origin_event_id, status
           FROM bot_chat_history_segments
@@ -602,6 +631,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
               origin_event_id,
               origin_seq,
               role,
+              source,
               command_id,
               message_id,
               text,
@@ -617,6 +647,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
               ${event.originEventId},
               ${event.originSeq},
               ${event.role},
+              ${source},
               ${commandId},
               ${messageId},
               ${event.text},
@@ -635,6 +666,7 @@ const runIngestRemoteEvents = Effect.fn("BotChatHistoryMirror.ingestRemoteEvents
             SET text = ${event.text},
                 attachments_json = ${attachmentsJson},
                 status = ${status},
+                source = COALESCE(${source}, source),
                 occurred_at = ${event.occurredAt},
                 synced_at = ${nowIso}
             WHERE chat_id = ${input.chatId}
@@ -835,6 +867,7 @@ export const layer = (
                           origin_event_id,
                           origin_seq,
                           role,
+                          source,
                           command_id,
                           message_id,
                           text,
@@ -859,6 +892,7 @@ export const layer = (
                           origin_event_id,
                           origin_seq,
                           role,
+                          source,
                           command_id,
                           message_id,
                           text,

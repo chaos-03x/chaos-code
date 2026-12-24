@@ -743,6 +743,19 @@ export interface BotTidyUpModelTurnInput {
  * the owner's own chats only, newest first. Internal proactive chats and group rooms are excluded
  * by the reader, so a look-around or another room's conversation never becomes personal memory.
  */
+export interface BotTidyUpChatsReadResult {
+  readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>;
+  /**
+   * Set only when the read stopped at its bounded capacity: the latest chat activity it actually
+   * covered. The tidy-up watermark must stop here so the omitted chats stay unread, never skip.
+   */
+  readonly coveredThroughMillis?: number | undefined;
+}
+
+export type BotTidyUpChatsRead =
+  | ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>
+  | BotTidyUpChatsReadResult;
+
 export interface BotTidyUpChatsInput {
   readonly botId: string;
   /**
@@ -788,7 +801,7 @@ export interface BotAutomationServiceOptions {
   readonly readTidyUpChats?:
     | ((
         input: BotTidyUpChatsInput,
-      ) => Effect.Effect<ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>, BotAutomationDispatchError>)
+      ) => Effect.Effect<BotTidyUpChatsRead, BotAutomationDispatchError>)
     | undefined;
   /** The open threads of every project the bot is not in, for a look to read. */
   readonly observeOpenThreads?:
@@ -3199,7 +3212,11 @@ export const layerWithOptions = (
         botId: string,
         nowMillis: number,
       ): Effect.fn.Return<
-        | { readonly kind: "ok"; readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> }
+        | {
+            readonly kind: "ok";
+            readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>;
+            readonly coveredThroughMillis?: number | undefined;
+          }
         | { readonly kind: "unreadable"; readonly reason: string }
         | {
             readonly kind: "no_reader";
@@ -3256,17 +3273,22 @@ export const layerWithOptions = (
         if (options.readTidyUpChats === undefined) {
           return { kind: "no_reader" as const, chats: [] };
         }
-        const chats = yield* options
+        const read = yield* options
           .readTidyUpChats({ botId, fromMillis: readFrom, throughMillis: nowMillis, nowMillis })
-          .pipe(
-            Effect.catchCause(() =>
-              Effect.succeed(null as ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> | null),
-            ),
-          );
-        if (chats === null) {
+          .pipe(Effect.catchCause(() => Effect.succeed(null as BotTidyUpChatsRead | null)));
+        if (read === null) {
           return { kind: "unreadable" as const, reason: "the chat history read failed" };
         }
-        return { kind: "ok" as const, chats };
+        const normalized: BotTidyUpChatsReadResult = Array.isArray(read)
+          ? { chats: read as ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> }
+          : (read as BotTidyUpChatsReadResult);
+        return {
+          kind: "ok" as const,
+          chats: normalized.chats,
+          ...(normalized.coveredThroughMillis === undefined
+            ? {}
+            : { coveredThroughMillis: normalized.coveredThroughMillis }),
+        };
       });
 
       const applyTidyUpOpsToHome = Effect.fnUntraced(function* (
@@ -3288,6 +3310,7 @@ export const layerWithOptions = (
         const today = nowIso.slice(0, 10);
         const beforeMemoryFiles = yield* readMemoryFiles(botId);
         const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+        let coveredThroughMillis: number | undefined;
         let ops: readonly unknown[] | null;
         if (input.ops !== undefined) {
           ops = input.ops;
@@ -3301,6 +3324,7 @@ export const layerWithOptions = (
               reason: `The tidy-up could not read its recent chats: ${window.reason}`,
             });
           }
+          coveredThroughMillis = window.kind === "ok" ? window.coveredThroughMillis : undefined;
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
             files: Object.entries(beforeMemoryFiles.contents).map(([name, text]) => ({
@@ -3450,16 +3474,16 @@ export const layerWithOptions = (
         const diff = changed ? memoryDiff(freshMemory.content, nextMemory) : "";
         const appliedCount = applied?.appliedCount ?? 0;
         const unchanged = writes.length === 0;
-        // A model-driven tidy-up that reached this point read its chats and applied (or accepted)
-        // its ops, so the window advances to the instant captured before the read. A no-op run
-        // counts as success too: nothing worth changing is not a failure.
+        // A model-driven tidy-up advances only through what its bounded read covered: a truncated
+        // read stops at the last chat it included so omitted chats stay eligible next run.
         if (input.ops === undefined && options.runTidyUpModelTurn !== undefined) {
+          const nextThroughMillis = coveredThroughMillis ?? nowMillis;
           yield* withSql(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) => sql`
                 INSERT INTO bot_look_around_state (bot_id, kind, updated_at, tidy_through_ms)
-                VALUES (${botId}, 'tidy-up', ${nowIso}, ${nowMillis})
+                VALUES (${botId}, 'tidy-up', ${nowIso}, ${nextThroughMillis})
                 ON CONFLICT(bot_id, kind) DO UPDATE SET
                   tidy_through_ms = MAX(
                     COALESCE(bot_look_around_state.tidy_through_ms, 0),

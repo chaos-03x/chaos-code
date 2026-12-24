@@ -617,6 +617,7 @@ export const makeBotConnectorInboundDispatcher = (
         commandId: movedCommandId,
         chatId: movedHome.chatId,
         timeoutMs: 30_000,
+        source: "connector",
       }).pipe(
         Effect.mapError(errorMessageOf),
         Effect.catch((reason) =>
@@ -1266,6 +1267,8 @@ const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunO
     readonly consumerKind: BotRunOutcomeService.BotRunOutcomeConsumerKind;
     readonly consumerRef: Readonly<Record<string, unknown>>;
     readonly forwarded: BotCoordinatorTurnResult;
+    /** H's own business write already counts as the delivery, so no later scan re-sends it. */
+    readonly deliverySuppressed?: boolean;
   }) {
     const registered = yield* input.runOutcomes.registerPending({
       botId: input.botId,
@@ -1303,15 +1306,35 @@ const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunO
         runId: input.forwarded.runId,
         runStatus: settlement,
         completedAt: input.forwarded.settlementCompletedAt ?? null,
+        ...(input.deliverySuppressed === true ? { deliverySuppressed: true } : {}),
       },
     });
     return registered;
   },
 );
 
+/** Legacy rows have no stored source; only their command convention can keep bot mail out. */
+const legacyNonOwnerCommandPrefixes = [
+  "bot-automation:",
+  "bot-connector:",
+  "bot-look-around:",
+  "bot-tidy-up:",
+  "bot-group-turn:",
+  "bot-worker-",
+  "command:bot:outbox:",
+] as const;
+
+const segmentIsOwnerTurn = (segment: BotChatHistoryMirror.ChatHistorySegment): boolean => {
+  if (segment.source !== null) return segment.source === "owner";
+  const commandId = segment.commandId;
+  if (commandId === null || commandId.length === 0) return false;
+  return !legacyNonOwnerCommandPrefixes.some((prefix) => commandId.startsWith(prefix));
+};
+
 /**
- * The owner's own turns and the bot's replies to them, in order. A reply with no owner turn before
- * it belongs to another context and is left out; a turn is identified by its `commandId`.
+ * The owner's own turns and the bot's replies to them, in order. A turn is included only when its
+ * recorded business source says the owner started it: a model message's `user` role alone does not
+ * make a prompt, connector message, worker report or look-around an owner's voice.
  */
 const ownerChatLines = (
   segments: ReadonlyArray<BotChatHistoryMirror.ChatHistorySegment>,
@@ -1320,6 +1343,7 @@ const ownerChatLines = (
   const ownerTurnCommands = new Set<string>();
   let currentCommand: string | null = null;
   for (const segment of segments) {
+    if (!segmentIsOwnerTurn(segment)) continue;
     const text = segment.text.replace(/\s+/g, " ").trim();
     if (segment.commandId !== null && segment.commandId.length > 0) {
       currentCommand = segment.commandId;
@@ -1347,6 +1371,11 @@ const makeBotRunOutcomeDeliverers = (
   automation: Effect.fn("BotRuntimeLayer.deliverAutomationOutcome")(function* (
     outcome: BotRunOutcomeService.BotRunOutcomeRecord,
   ) {
+    // A forwarded tidy-up's reply is applied to memory by H itself as soon as the turn returns;
+    // its outcome row records the run's verdict only and has no automation run to complete.
+    if (outcome.consumerRef.kind === "tidy-up") {
+      return { status: "delivered" as const };
+    }
     const automationRunId =
       typeof outcome.consumerRef.automationRunId === "string"
         ? outcome.consumerRef.automationRunId
@@ -1943,6 +1972,20 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (input.status === "completed" && input.ownerTurn && input.hasAssistantReply) {
         yield* conversation.markKickoffDeliveredForHomeThread(input.environmentId, input.threadId);
       }
+      // The mirror is H's authoritative history for tidy-up; a local owner chat turn is recorded
+      // here too, not only turns forwarded from another machine.
+      yield* ingestLocalOwnerTurnHistory(
+        {
+          conversation,
+          threadManagement: Option.getOrUndefined(
+            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+          ),
+          mirror: Option.getOrUndefined(
+            yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+          ),
+        },
+        input,
+      );
       const runOutcomes = yield* Effect.serviceOption(BotRunOutcomeService.BotRunOutcomeService);
       if (Option.isNone(runOutcomes)) return;
       const threadManagement = yield* Effect.serviceOption(
@@ -2717,6 +2760,8 @@ export interface BotCoordinatorTurnInput {
    * the turn, so a moved bot keeps its tool restrictions (#7).
    */
   readonly sessionMode?: BotTurnSessionMode | null | undefined;
+  /** The real business source of the turn; carried to the executor and back into H's mirror. */
+  readonly source?: BotCoordinatorSwitch.BotSwitchTurnSource | null | undefined;
 }
 
 /** The two per-turn session modes the tool policy understands. */
@@ -2799,6 +2844,7 @@ const buildTurnHistoryEvents = (input: {
   readonly userMessageId: string;
   readonly text: string;
   readonly runId: string;
+  readonly source?: BotChatHistoryMirror.ChatHistorySource | undefined;
   readonly messages: ReadonlyArray<{
     readonly id: unknown;
     readonly role: string;
@@ -2826,6 +2872,7 @@ const buildTurnHistoryEvents = (input: {
       originEventId: `${input.commandId}:user`,
       originSeq: 0,
       role: "user",
+      ...(input.source === undefined ? {} : { source: input.source }),
       commandId: input.commandId,
       messageId: input.userMessageId,
       text: input.text,
@@ -2836,6 +2883,7 @@ const buildTurnHistoryEvents = (input: {
       originEventId: `${input.commandId}:assistant`,
       originSeq: 1,
       role: "assistant",
+      ...(input.source === undefined ? {} : { source: input.source }),
       commandId: input.commandId,
       messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
       text: reply?.text?.trim() ?? "",
@@ -3004,10 +3052,18 @@ const toMirroredChatEvent = (
   const commandId = readMirroredString(record, "commandId", "command_id");
   const messageId = readMirroredString(record, "messageId", "message_id");
   const status = readMirroredString(record, "status");
+  const rawSource = readMirroredString(record, "source");
+  const source =
+    rawSource === null
+      ? null
+      : (BotChatHistoryMirror.CHAT_HISTORY_SOURCES as ReadonlyArray<string>).includes(rawSource)
+        ? (rawSource as BotChatHistoryMirror.ChatHistorySource)
+        : "other";
   return {
     originEventId,
     originSeq,
     role: role as BotChatHistoryMirror.ChatHistoryRole,
+    source,
     commandId,
     messageId,
     text,
@@ -3149,6 +3205,8 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       );
     }
     const userMessageId = `bot-switch-user-message:${input.commandId}`;
+    const source =
+      input.source ?? BotCoordinatorSwitch.botSwitchTurnSourceFromCommandId(input.commandId);
     // The shared runner owns the wait, the timeout-interrupt rule and reply settlement, so this
     // path and the peer path can never disagree about what a finished run means.
     const turn = yield* BotTurnRunner.runBotTurn({
@@ -3166,7 +3224,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
             text: input.text,
             attachments: [],
             mode: "queue",
-            createdBy: "user",
+            createdBy: source === "owner" ? "user" : "agent",
             creationSource: "server",
           })
           .pipe(
@@ -3205,6 +3263,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       userMessageId,
       text: input.text,
       runId,
+      source,
       messages: projection.messages,
     });
     return {
@@ -3410,6 +3469,8 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         // The per-turn session mode travels with the intent so B applies it locally (#7).
         ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
+        // The business source travels too, so B's native turn and H's mirror keep it.
+        ...(input.source === undefined ? {} : { source: input.source }),
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
@@ -4987,11 +5048,660 @@ const layerServerIntegrationsDisabled = Layer.merge(
   unavailableThreadObserverService,
 );
 
+export const makeBotTidyUpModelTurn = (options: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly botConversation: BotConversationService.BotConversationService["Service"];
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly coordinatorTurnServices: BotCoordinatorTurnServices;
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+}) => {
+  const {
+    currentEnvironmentId,
+    database,
+    repository,
+    botConversation,
+    threadManagement,
+    threadControl,
+    coordinatorTurnServices,
+    runOutcomes,
+  } = options;
+  const runTidyUpModelTurn: NonNullable<
+    BotAutomationService.BotAutomationServiceOptions["runTidyUpModelTurn"]
+  > = Effect.fn("BotRuntimeLayer.runTidyUpModelTurn")(
+    function* (input) {
+      const dispatchError = (reason: string, code?: string) =>
+        new BotAutomationService.BotAutomationDispatchError({
+          reason,
+          ...(code === undefined ? {} : { code }),
+        });
+      const bot = yield* repository
+        .getBot(input.botId)
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      if (bot.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; tidy-up does not run.`);
+      }
+      const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+        Effect.mapError((cause) =>
+          dispatchError(
+            `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+            "coordinator_unavailable",
+          ),
+        ),
+      );
+      if (coordinator !== null && coordinator.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
+      }
+      if (coordinator !== null && coordinator.active_machine_id !== String(currentEnvironmentId)) {
+        // Tidy-up edits the bot's memory where the bot lives now, in its own upkeep chat; H keeps
+        // the scheduler and the reply.
+        const upkeepChat = yield* botConversation
+          .ensureProactiveChat(bot.botId, "tidy_up")
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
+        // `reply_only` travels with the intent, so the relocated bot keeps its tool-free mode.
+        const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
+          botId: bot.botId,
+          text: input.prompt,
+          commandId,
+          chatId: upkeepChat.chatId,
+          sessionMode: "reply_only",
+          timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
+        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        // #6: a forwarded tidy-up turn gets its own H-side result row, like every other branch.
+        // H applies the returned ops and advances the watermark itself, so delivery is H's own
+        // write and a later scan must not try to re-deliver it.
+        yield* recordForwardedRunOutcome({
+          runOutcomes,
+          botId: bot.botId,
+          commandId,
+          userMessageId: forwarded.userMessageId,
+          consumerKind: "automation",
+          consumerRef: {
+            kind: "tidy-up",
+            botId: bot.botId,
+            chatId: forwarded.chatId,
+          },
+          forwarded,
+          deliverySuppressed: true,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Forwarded tidy-up outcome could not be recorded", {
+                  botId: bot.botId,
+                  commandId,
+                  cause,
+                }),
+          ),
+        );
+        return forwarded.replyText;
+      }
+      // Tidy-up runs in its own hidden reply-only chat, never in the owner's Home chat.
+      const proactive = yield* botConversation
+        .ensureProactiveChatReady(bot.botId, "tidy_up")
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const activeChat = proactive.chat;
+      if (proactive.threadId === null) {
+        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+      }
+      const threadId = String(proactive.threadId);
+      if (
+        proactive.environmentId !== null &&
+        String(proactive.environmentId) !== String(currentEnvironmentId)
+      ) {
+        return yield* dispatchError(
+          `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
+        );
+      }
+      const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
+      const userMessageId = `bot-tidy-up-message:${NodeCrypto.randomUUID()}`;
+      yield* setThreadSessionMode(database, {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        chatId: activeChat.chatId,
+        mode: "reply_only",
+      }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      // The shared runner owns send, the wait, the timeout-interrupt rule and reply settlement,
+      // so a tidy-up fails for the same reasons a normal turn does (spec M1/M12).
+      const shell = yield* threadManagement
+        .getThreadShell(ThreadId.make(threadId))
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      if (shell === null) {
+        return yield* dispatchError(`Thread ${threadId} was not found.`);
+      }
+      const turn = yield* BotTurnRunner.runBotTurn({
+        threadManagement,
+        projectId: String(shell.projectId),
+        threadId,
+        commandId,
+        timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
+        // A timed-out tidy-up is interrupted and reported at once; it never keeps a post-timeout
+        // window open the way an owner-facing turn does.
+        settleWindowMs: 0,
+        send: () =>
+          sendBotThreadTurn(
+            { threadManagement, threadControl, conversation: botConversation, database },
+            {
+              environmentId: currentEnvironmentId,
+              botId: bot.botId,
+              threadId,
+              text: input.prompt,
+              commandId,
+              messageId: userMessageId,
+              mode: "queue",
+              createdBy: "agent",
+              allowInitialBind: true,
+            },
+          ).pipe(
+            Effect.map((sent) => ({
+              runId: sent.run?.id === undefined ? null : String(sent.run.id),
+            })),
+            Effect.mapError(
+              (cause) => new BotTurnRunner.BotTurnSendFailure({ reason: errorMessageOf(cause) }),
+            ),
+          ),
+      });
+      if (turn.status === "rejected") {
+        return yield* dispatchError(turn.reason, turn.code);
+      }
+      if (turn.runId === null) {
+        return yield* dispatchError("The tidy-up turn started without a run.");
+      }
+      if (turn.timedOut) {
+        return yield* dispatchError("The tidy-up turn timed out.");
+      }
+      if (turn.settlement.kind === "failed") {
+        return yield* dispatchError(
+          `The tidy-up turn ended failed${turn.settlement.errorCode === null ? "" : ` (${turn.settlement.errorCode})`}.`,
+          turn.settlement.errorCode ?? undefined,
+        );
+      }
+      if (turn.settlement.kind === "interrupted") {
+        return yield* dispatchError(
+          `The tidy-up turn ended ${turn.settlement.errorCode ?? "interrupted"}.`,
+          turn.settlement.errorCode ?? undefined,
+        );
+      }
+      if (turn.settlement.kind === "quiet") {
+        return yield* dispatchError("The tidy-up turn produced no reply.");
+      }
+      if (turn.settlement.kind !== "success") {
+        return yield* dispatchError(
+          `The tidy-up turn has not settled yet (${turn.settlement.kind}); it produced no usable reply.`,
+        );
+      }
+      const reply = turn.settlement.finalText.trim();
+      if (reply.length === 0) {
+        return yield* dispatchError("The tidy-up turn produced no reply.");
+      }
+      return reply;
+    },
+    Effect.mapError((cause) =>
+      isBotAutomationDispatchError(cause)
+        ? cause
+        : new BotAutomationService.BotAutomationDispatchError({
+            reason: errorMessageOf(cause),
+          }),
+    ),
+  );
+  return runTidyUpModelTurn;
+};
+
+/**
+ * Records a completed local conversation turn into the chat history mirror, so a bot chat on this
+ * machine reaches the same history tidy-up reads as a forwarded turn. Best-effort: a mirror
+ * problem never fails the native turn.
+ */
+const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerTurnHistory")(
+  function* (
+    services: {
+      readonly conversation: BotConversationService.BotConversationService["Service"];
+      readonly threadManagement:
+        | ThreadManagementService.ThreadManagementService["Service"]
+        | undefined;
+      readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
+    },
+    input: BotUpstreamHooks.BotTurnCompletedInput,
+  ) {
+    if (input.status !== "completed") return;
+    if (services.threadManagement === undefined || services.mirror === undefined) return;
+    const role = yield* services.conversation
+      .resolveThreadRole(input.environmentId, input.threadId)
+      .pipe(Effect.orElseSucceed(() => ({ kind: "ordinary" as const })));
+    if (role.kind !== "conversation") return;
+    const projection = yield* services.threadManagement
+      .getThreadProjection(input.threadId)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+        ),
+      );
+    if (projection === null) return;
+    const run = projection.runs.find((candidate) => String(candidate.id) === String(input.runId));
+    if (run === undefined) return;
+    const userMessage = projection.messages.find(
+      (message) => String(message.id) === String(run.userMessageId),
+    );
+    if (userMessage === undefined) return;
+    const source = localChatTurnSource(input, userMessage);
+    const assistantMessages = projection.messages.filter(
+      (message) =>
+        message.role === "assistant" &&
+        message.runId !== null &&
+        String(message.runId) === String(input.runId) &&
+        message.streaming !== true,
+    );
+    const events: Array<BotChatHistoryMirror.RemoteChatEvent> = [
+      {
+        originEventId: `${String(input.runId)}:user`,
+        originSeq: 0,
+        role: "user",
+        source,
+        commandId: String(input.runId),
+        messageId: String(userMessage.id),
+        text: userMessage.text,
+        status: "complete",
+        occurredAt: DateTime.formatIso(userMessage.createdAt),
+      },
+      ...assistantMessages.map((message, index) => ({
+        originEventId: `${String(input.runId)}:assistant:${String(message.id)}`,
+        originSeq: index + 1,
+        role: "assistant" as const,
+        source,
+        commandId: String(input.runId),
+        messageId: String(message.id),
+        text: message.text,
+        status: "complete" as const,
+        occurredAt: DateTime.formatIso(message.createdAt),
+      })),
+    ];
+    yield* services.mirror
+      .ingestRemoteEvents({
+        chatId: role.chatId,
+        generation: role.generation,
+        environmentId: String(input.environmentId),
+        threadId: String(input.threadId),
+        events,
+      })
+      .pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Local bot chat history could not be mirrored", {
+                botId: role.botId,
+                chatId: role.chatId,
+                threadId: String(input.threadId),
+                cause,
+              }),
+        ),
+      );
+  },
+);
+
+/** The source of a local native turn, read from the real message and its send purpose. */
+const localChatTurnSource = (
+  input: BotUpstreamHooks.BotTurnCompletedInput,
+  userMessage: {
+    readonly id: unknown;
+    readonly createdBy?: string | undefined;
+    readonly notification?: unknown;
+    readonly scheduledTaskId?: unknown;
+    readonly delegatedCompletion?: unknown;
+  },
+): BotChatHistoryMirror.ChatHistorySource => {
+  if (input.ownerTurn) return "owner";
+  const id = String(userMessage.id);
+  if (id.startsWith("bot-automation-message:")) return "automation";
+  if (id.startsWith("bot-connector-message:")) return "connector";
+  if (id.startsWith("bot-look-around-message:")) return "look_around";
+  if (id.startsWith("bot-tidy-up-message:")) return "tidy_up";
+  if (id.startsWith("bot-group-turn-message:")) return "group";
+  if (id.includes("worker")) return "worker";
+  if (id.startsWith("outbox-message:")) return "system";
+  return "other";
+};
+
 /**
  * Scheduler startup and thread observation share the bot runtime's single database.
  * With bot persistence off (or a failed startup) the services fail on use without
  * registering a scheduler source or opening any file, so bots never stop the server.
  */
+export const makeBotTidyUpChatsReader = (options: {
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly mirror?: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
+}) => {
+  const { repository, database } = options;
+  const readTidyUpChats: NonNullable<
+    BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
+  > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
+    // An unreadable window is a failure, never an empty one: the automation layer keeps the
+    // tidy-up watermark where it was when the read fails (spec §18.3).
+    const unreadable = (detail: string) =>
+      new BotAutomationService.BotAutomationDispatchError({
+        reason: `The tidy-up could not read its recent chats: ${detail}`,
+        code: "tidy_up_history_unreadable",
+      });
+    const chats = yield* repository
+      .listChats(input.botId)
+      .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+    const eligible = chats.filter((chat) => {
+      if (chat.kind === "group" || chat.status !== "open") return false;
+      // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
+      const metadata = chat.metadata ?? {};
+      if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
+      return true;
+    });
+    // A chat qualifies when its newest segment is inside the window. A row that arrived late is
+    // still read: it is marked `late` and its arrival time is what counts for the window, so a
+    // delayed report can never be skipped just because its own timestamp is older.
+    const perChat = yield* database
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{
+              readonly chat_id: string;
+              readonly latest_at: string | null;
+            }>`
+              SELECT chat_id, MAX(
+                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
+              ) AS latest_at
+              FROM bot_chat_history_segments
+              GROUP BY chat_id
+            `,
+        ),
+      )
+      .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+    const latestByChat = new Map(
+      perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
+    );
+    const mirror =
+      options.mirror ??
+      Option.getOrUndefined(yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror));
+    if (mirror === undefined) {
+      return yield* unreadable("the chat history mirror is unavailable on this machine");
+    }
+    // Oldest first, so a bounded read covers a contiguous window: when capacity stops the run,
+    // the watermark can stop at the last covered chat and newer chats wait for the next run.
+    const candidates = eligible
+      .map((chat) => ({
+        chat,
+        latestAt: latestByChat.get(chat.chatId) ?? Number.NaN,
+      }))
+      .filter(
+        (candidate) =>
+          Number.isFinite(candidate.latestAt) &&
+          candidate.latestAt >= input.fromMillis &&
+          candidate.latestAt <= input.throughMillis,
+      )
+      .sort(
+        (left, right) =>
+          left.latestAt - right.latestAt || left.chat.chatId.localeCompare(right.chat.chatId),
+      );
+    const selected: Array<{
+      readonly chat: BotMemoryTidyUpOps.TidyUpChat;
+      readonly latestAt: number;
+    }> = [];
+    let truncated = false;
+    for (const candidate of candidates) {
+      if (selected.length >= BotMemoryTidyUpOps.TIDY_UP_CHATS.max) {
+        truncated = true;
+        break;
+      }
+      const segments = yield* mirror
+        .readChatHistory({ chatId: candidate.chat.chatId })
+        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+      const lines = ownerChatLines(segments);
+      if (lines.length === 0) continue;
+      const tidyChat: BotMemoryTidyUpOps.TidyUpChat = {
+        title: candidate.chat.title ?? null,
+        lines,
+        latestAtMillis: candidate.latestAt,
+      };
+      const bounded = BotMemoryTidyUpOps.boundTidyUpChats([
+        ...selected.map((entry) => entry.chat),
+        tidyChat,
+      ]);
+      if (!bounded.includes(tidyChat)) {
+        truncated = true;
+        break;
+      }
+      selected.push({ chat: tidyChat, latestAt: candidate.latestAt });
+    }
+    // The prompt still reads newest chat first inside this batch.
+    const tidyChats = [...selected].reverse().map((entry) => entry.chat);
+    const coveredThroughMillis =
+      truncated && selected.length > 0 ? selected[selected.length - 1]?.latestAt : undefined;
+    return {
+      chats: tidyChats,
+      ...(coveredThroughMillis === undefined ? {} : { coveredThroughMillis }),
+    };
+  });
+  return readTidyUpChats;
+};
+
+export const makeBotLookAroundDispatcher = (options: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly botConversation: BotConversationService.BotConversationService["Service"];
+  readonly turnContext: BotTurnContextService.BotTurnContextService["Service"];
+  readonly coordinatorTurnServices: BotCoordinatorTurnServices;
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+}) => {
+  const {
+    currentEnvironmentId,
+    database,
+    repository,
+    botConversation,
+    turnContext,
+    coordinatorTurnServices,
+    threadManagement,
+    threadControl,
+    runOutcomes,
+  } = options;
+  const dispatchLookAround: NonNullable<
+    BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
+  > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
+    function* (input) {
+      const dispatchError = (reason: string, code?: string) =>
+        new BotAutomationService.BotAutomationDispatchError({
+          reason,
+          ...(code === undefined ? {} : { code }),
+        });
+      const bot = yield* repository
+        .getBot(input.botId)
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      if (bot.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
+      }
+      const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+        Effect.mapError((cause) =>
+          dispatchError(
+            `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+            "coordinator_unavailable",
+          ),
+        ),
+      );
+      if (coordinator !== null && coordinator.status !== "active") {
+        return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
+      }
+      if (coordinator !== null && coordinator.active_machine_id !== String(currentEnvironmentId)) {
+        // A moved bot keeps its scheduler on H: the look still runs on the active machine, in
+        // the same hidden look-around chat the local path uses, never in the owner's Home chat.
+        const activeChat = yield* botConversation
+          .ensureProactiveChat(bot.botId, "look_around")
+          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        const turn = yield* turnContext
+          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
+          .pipe(
+            Effect.provideService(BotRepository.BotRepository, repository),
+            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+          );
+        const text = [turn.preamble, turn.changeNote, input.prompt]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join("\n\n");
+        const commandId = `bot-look-around:${input.runId}`;
+        const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
+          botId: bot.botId,
+          text,
+          commandId,
+          chatId: activeChat.chatId,
+          // A look keeps its read-only mode on whichever machine runs it.
+          sessionMode: "look_around",
+          source: "look_around",
+        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+        // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
+        yield* recordForwardedRunOutcome({
+          runOutcomes,
+          botId: bot.botId,
+          commandId,
+          userMessageId: forwarded.userMessageId,
+          consumerKind: "look_around",
+          consumerRef: {
+            automationRunId: input.runId,
+            botId: bot.botId,
+            chatId: forwarded.chatId,
+            focus: input.focus,
+            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+          },
+          forwarded,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
+                  botId: bot.botId,
+                  automationRunId: input.runId,
+                  cause,
+                }),
+          ),
+        );
+        return {
+          environmentId: forwarded.executedOnMachineId,
+          threadId: forwarded.threadId,
+          runId: forwarded.runId,
+          commandId,
+          userMessageId: forwarded.userMessageId,
+          chatId: forwarded.chatId,
+        } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+      }
+      // The look runs in its own hidden proactive chat, never in the owner's Home chat.
+      const proactive = yield* botConversation
+        .ensureProactiveChatReady(bot.botId, "look_around")
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const activeChat = proactive.chat;
+      if (proactive.threadId === null) {
+        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+      }
+      const threadId = String(proactive.threadId);
+      if (
+        proactive.environmentId !== null &&
+        String(proactive.environmentId) !== String(currentEnvironmentId)
+      ) {
+        return yield* dispatchError(
+          `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
+        );
+      }
+      const turn = yield* turnContext
+        .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
+        .pipe(
+          Effect.provideService(BotRepository.BotRepository, repository),
+          Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
+        );
+      const text = [turn.preamble, turn.changeNote, input.prompt]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join("\n\n");
+      const commandId = `bot-look-around:${input.runId}`;
+      const userMessageId = `bot-look-around-message:${input.runId}`;
+      const outcomeInput = {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        commandId,
+        userMessageId,
+        executionGeneration: proactive.generation,
+        consumerKind: "look_around" as const,
+        consumerRef: {
+          automationRunId: input.runId,
+          botId: bot.botId,
+          chatId: activeChat.chatId,
+          focus: input.focus,
+          ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+        },
+      };
+      yield* setThreadSessionMode(database, {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        chatId: activeChat.chatId,
+        mode: "look_around",
+      }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const registered = yield* runOutcomes
+        .registerPending({ ...outcomeInput, runId: null })
+        .pipe(Effect.exit);
+      if (Exit.isFailure(registered)) {
+        return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
+      }
+      const sent = yield* sendBotThreadTurn(
+        { threadManagement, threadControl, conversation: botConversation, database },
+        {
+          environmentId: currentEnvironmentId,
+          botId: bot.botId,
+          threadId,
+          text,
+          commandId,
+          messageId: userMessageId,
+          mode: "queue",
+          createdBy: "agent",
+          allowInitialBind: true,
+        },
+      ).pipe(Effect.exit);
+      if (Exit.isFailure(sent)) {
+        return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
+      }
+      const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
+      if (runId !== null) {
+        yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Look around could not enrich its run outcome", {
+                  botId: bot.botId,
+                  automationRunId: input.runId,
+                  cause,
+                }),
+          ),
+        );
+      }
+      return {
+        environmentId: String(currentEnvironmentId),
+        threadId,
+        runId,
+        commandId,
+        userMessageId,
+        chatId: activeChat.chatId,
+      } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+    },
+    Effect.mapError((cause) =>
+      isBotAutomationDispatchError(cause)
+        ? cause
+        : new BotAutomationService.BotAutomationDispatchError({
+            reason: errorMessageOf(cause),
+          }),
+    ),
+  );
+  return dispatchLookAround;
+};
+
 export const layerServerIntegrations: Layer.Layer<
   BotAutomationService.BotAutomationService | ThreadObserverService.ThreadObserverService,
   never,
@@ -5119,6 +5829,7 @@ export const layerServerIntegrations: Layer.Layer<
               text,
               commandId,
               chatId: chat.chatId,
+              source: "automation",
             }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
             // #6: a forwarded run needs its own H-side result row, or a lost reply leaves the
             // automation with nothing to reconcile and a frozen action to re-fire.
@@ -5228,85 +5939,7 @@ export const layerServerIntegrations: Layer.Layer<
         ),
       );
 
-    /**
-     * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
-     * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
-     * group rooms are excluded, since they are not personal memory (spec M10).
-     */
-    const readTidyUpChats: NonNullable<
-      BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
-    > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
-      // An unreadable window is a failure, never an empty one: the automation layer keeps the
-      // tidy-up watermark where it was when the read fails (spec §18.3).
-      const unreadable = (detail: string) =>
-        new BotAutomationService.BotAutomationDispatchError({
-          reason: `The tidy-up could not read its recent chats: ${detail}`,
-          code: "tidy_up_history_unreadable",
-        });
-      const chats = yield* repository
-        .listChats(input.botId)
-        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-      const eligible = chats.filter((chat) => {
-        if (chat.kind === "group" || chat.status !== "open") return false;
-        // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
-        const metadata = chat.metadata ?? {};
-        if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
-        return true;
-      });
-      // A chat qualifies when its newest segment is inside the window. A row that arrived late is
-      // still read: it is marked `late` and its arrival time is what counts for the window, so a
-      // delayed report can never be skipped just because its own timestamp is older.
-      const perChat = yield* database
-        .transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{
-                readonly chat_id: string;
-                readonly latest_at: string | null;
-              }>`
-              SELECT chat_id, MAX(
-                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
-              ) AS latest_at
-              FROM bot_chat_history_segments
-              GROUP BY chat_id
-            `,
-          ),
-        )
-        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-      const latestByChat = new Map(
-        perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
-      );
-      const mirror = Option.getOrUndefined(
-        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
-      );
-      if (mirror === undefined) {
-        return yield* unreadable("the chat history mirror is unavailable on this machine");
-      }
-      const selected = eligible
-        .filter((chat) => {
-          const latest = latestByChat.get(chat.chatId);
-          return (
-            latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis
-          );
-        })
-        .sort((left, right) => {
-          const leftAt = latestByChat.get(left.chatId) ?? 0;
-          const rightAt = latestByChat.get(right.chatId) ?? 0;
-          return rightAt - leftAt;
-        })
-        .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
-      const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
-      for (const chat of selected) {
-        const segments = yield* mirror
-          .readChatHistory({ chatId: chat.chatId })
-          .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-        const lines = ownerChatLines(segments);
-        if (lines.length === 0) continue;
-        result.push({ title: chat.title ?? null, lines });
-      }
-      return result;
-    });
+    const readTidyUpChats = makeBotTidyUpChatsReader({ repository, database });
 
     const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
 
@@ -5401,361 +6034,28 @@ export const layerServerIntegrations: Layer.Layer<
       return observed;
     });
 
-    const dispatchLookAround: NonNullable<
-      BotAutomationService.BotAutomationServiceOptions["dispatchLookAround"]
-    > = Effect.fn("BotRuntimeLayer.dispatchLookAround")(
-      function* (input) {
-        const dispatchError = (reason: string, code?: string) =>
-          new BotAutomationService.BotAutomationDispatchError({
-            reason,
-            ...(code === undefined ? {} : { code }),
-          });
-        const bot = yield* repository
-          .getBot(input.botId)
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        if (bot.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; the look does not run.`);
-        }
-        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
-          Effect.mapError((cause) =>
-            dispatchError(
-              `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
-              "coordinator_unavailable",
-            ),
-          ),
-        );
-        if (coordinator !== null && coordinator.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
-        }
-        if (
-          coordinator !== null &&
-          coordinator.active_machine_id !== String(currentEnvironmentId)
-        ) {
-          // A moved bot keeps its scheduler on H: the look still runs, on the active machine, in
-          // the chat H names explicitly (the Home chat), never an implicit fallback there.
-          const chats = yield* repository
-            .listChats(bot.botId)
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const home = chats.find(
-            (candidate) => candidate.kind === "home" && candidate.status === "open",
-          );
-          if (home === undefined) {
-            return yield* dispatchError(`Bot ${bot.botId} has no Home chat to look around from.`);
-          }
-          const turn = yield* turnContext
-            .prepareTurnContext(bot.botId, chatSessionIdOf(home), { firstRun: false })
-            .pipe(
-              Effect.provideService(BotRepository.BotRepository, repository),
-              Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-            );
-          const text = [turn.preamble, turn.changeNote, input.prompt]
-            .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-            .join("\n\n");
-          const commandId = `bot-look-around:${input.runId}`;
-          const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-            botId: bot.botId,
-            text,
-            commandId,
-            chatId: home.chatId,
-            // A look keeps its read-only mode on whichever machine runs it.
-            sessionMode: "look_around",
-          }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
-          yield* recordForwardedRunOutcome({
-            runOutcomes,
-            botId: bot.botId,
-            commandId,
-            userMessageId: forwarded.userMessageId,
-            consumerKind: "look_around",
-            consumerRef: {
-              automationRunId: input.runId,
-              botId: bot.botId,
-              chatId: forwarded.chatId,
-              focus: input.focus,
-              ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
-            },
-            forwarded,
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
-                    botId: bot.botId,
-                    automationRunId: input.runId,
-                    cause,
-                  }),
-            ),
-          );
-          return {
-            environmentId: forwarded.executedOnMachineId,
-            threadId: forwarded.threadId,
-            runId: forwarded.runId,
-            commandId,
-            userMessageId: forwarded.userMessageId,
-            chatId: forwarded.chatId,
-          } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-        }
-        // The look runs in its own hidden proactive chat, never in the owner's Home chat.
-        const proactive = yield* botConversation
-          .ensureProactiveChatReady(bot.botId, "look_around")
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const activeChat = proactive.chat;
-        if (proactive.threadId === null) {
-          return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
-        }
-        const threadId = String(proactive.threadId);
-        if (
-          proactive.environmentId !== null &&
-          String(proactive.environmentId) !== String(currentEnvironmentId)
-        ) {
-          return yield* dispatchError(
-            `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
-          );
-        }
-        const turn = yield* turnContext
-          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
-          .pipe(
-            Effect.provideService(BotRepository.BotRepository, repository),
-            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-          );
-        const text = [turn.preamble, turn.changeNote, input.prompt]
-          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-          .join("\n\n");
-        const commandId = `bot-look-around:${input.runId}`;
-        const userMessageId = `bot-look-around-message:${input.runId}`;
-        const outcomeInput = {
-          botId: bot.botId,
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          commandId,
-          userMessageId,
-          executionGeneration: proactive.generation,
-          consumerKind: "look_around" as const,
-          consumerRef: {
-            automationRunId: input.runId,
-            botId: bot.botId,
-            chatId: activeChat.chatId,
-            focus: input.focus,
-            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
-          },
-        };
-        yield* setThreadSessionMode(database, {
-          botId: bot.botId,
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          chatId: activeChat.chatId,
-          mode: "look_around",
-        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const registered = yield* runOutcomes
-          .registerPending({ ...outcomeInput, runId: null })
-          .pipe(Effect.exit);
-        if (Exit.isFailure(registered)) {
-          return yield* dispatchError(errorMessageOf(Cause.squash(registered.cause)));
-        }
-        const sent = yield* sendBotThreadTurn(
-          { threadManagement, threadControl, conversation: botConversation, database },
-          {
-            environmentId: currentEnvironmentId,
-            botId: bot.botId,
-            threadId,
-            text,
-            commandId,
-            messageId: userMessageId,
-            mode: "queue",
-            createdBy: "agent",
-            allowInitialBind: true,
-          },
-        ).pipe(Effect.exit);
-        if (Exit.isFailure(sent)) {
-          return yield* dispatchError(errorMessageOf(Cause.squash(sent.cause)));
-        }
-        const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
-        if (runId !== null) {
-          yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Look around could not enrich its run outcome", {
-                    botId: bot.botId,
-                    automationRunId: input.runId,
-                    cause,
-                  }),
-            ),
-          );
-        }
-        return {
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          runId,
-          commandId,
-          userMessageId,
-          chatId: activeChat.chatId,
-        } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-      },
-      Effect.mapError((cause) =>
-        isBotAutomationDispatchError(cause)
-          ? cause
-          : new BotAutomationService.BotAutomationDispatchError({
-              reason: errorMessageOf(cause),
-            }),
-      ),
-    );
+    const dispatchLookAround = makeBotLookAroundDispatcher({
+      currentEnvironmentId,
+      database,
+      repository,
+      botConversation,
+      turnContext,
+      coordinatorTurnServices,
+      threadManagement,
+      threadControl,
+      runOutcomes,
+    });
 
-    const runTidyUpModelTurn: NonNullable<
-      BotAutomationService.BotAutomationServiceOptions["runTidyUpModelTurn"]
-    > = Effect.fn("BotRuntimeLayer.runTidyUpModelTurn")(
-      function* (input) {
-        const dispatchError = (reason: string, code?: string) =>
-          new BotAutomationService.BotAutomationDispatchError({
-            reason,
-            ...(code === undefined ? {} : { code }),
-          });
-        const bot = yield* repository
-          .getBot(input.botId)
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        if (bot.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} is ${bot.status}; tidy-up does not run.`);
-        }
-        const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
-          Effect.mapError((cause) =>
-            dispatchError(
-              `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
-              "coordinator_unavailable",
-            ),
-          ),
-        );
-        if (coordinator !== null && coordinator.status !== "active") {
-          return yield* dispatchError(`Bot ${bot.botId} coordinator is ${coordinator.status}.`);
-        }
-        if (
-          coordinator !== null &&
-          coordinator.active_machine_id !== String(currentEnvironmentId)
-        ) {
-          // Tidy-up edits the bot's memory where the bot lives now, in its own upkeep chat; H keeps
-          // the scheduler and the reply.
-          const upkeepChat = yield* botConversation
-            .ensureProactiveChat(bot.botId, "tidy_up")
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          // `reply_only` travels with the intent, so the relocated bot keeps its tool-free mode.
-          const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-            botId: bot.botId,
-            text: input.prompt,
-            commandId: `bot-tidy-up:${NodeCrypto.randomUUID()}`,
-            chatId: upkeepChat.chatId,
-            sessionMode: "reply_only",
-            timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
-          }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          return forwarded.replyText;
-        }
-        // Tidy-up runs in its own hidden reply-only chat, never in the owner's Home chat.
-        const proactive = yield* botConversation
-          .ensureProactiveChatReady(bot.botId, "tidy_up")
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const activeChat = proactive.chat;
-        if (proactive.threadId === null) {
-          return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
-        }
-        const threadId = String(proactive.threadId);
-        if (
-          proactive.environmentId !== null &&
-          String(proactive.environmentId) !== String(currentEnvironmentId)
-        ) {
-          return yield* dispatchError(
-            `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
-          );
-        }
-        const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
-        const userMessageId = `bot-tidy-up-message:${NodeCrypto.randomUUID()}`;
-        yield* setThreadSessionMode(database, {
-          botId: bot.botId,
-          environmentId: String(currentEnvironmentId),
-          threadId,
-          chatId: activeChat.chatId,
-          mode: "reply_only",
-        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        // The shared runner owns send, the wait, the timeout-interrupt rule and reply settlement,
-        // so a tidy-up fails for the same reasons a normal turn does (spec M1/M12).
-        const shell = yield* threadManagement
-          .getThreadShell(ThreadId.make(threadId))
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        if (shell === null) {
-          return yield* dispatchError(`Thread ${threadId} was not found.`);
-        }
-        const turn = yield* BotTurnRunner.runBotTurn({
-          threadManagement,
-          projectId: String(shell.projectId),
-          threadId,
-          commandId,
-          timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
-          // A timed-out tidy-up is interrupted and reported at once; it never keeps a post-timeout
-          // window open the way an owner-facing turn does.
-          settleWindowMs: 0,
-          send: () =>
-            sendBotThreadTurn(
-              { threadManagement, threadControl, conversation: botConversation, database },
-              {
-                environmentId: currentEnvironmentId,
-                botId: bot.botId,
-                threadId,
-                text: input.prompt,
-                commandId,
-                messageId: userMessageId,
-                mode: "queue",
-                createdBy: "agent",
-                allowInitialBind: true,
-              },
-            ).pipe(
-              Effect.map((sent) => ({
-                runId: sent.run?.id === undefined ? null : String(sent.run.id),
-              })),
-              Effect.mapError(
-                (cause) => new BotTurnRunner.BotTurnSendFailure({ reason: errorMessageOf(cause) }),
-              ),
-            ),
-        });
-        if (turn.status === "rejected") {
-          return yield* dispatchError(turn.reason, turn.code);
-        }
-        if (turn.runId === null) {
-          return yield* dispatchError("The tidy-up turn started without a run.");
-        }
-        if (turn.timedOut) {
-          return yield* dispatchError("The tidy-up turn timed out.");
-        }
-        if (turn.settlement.kind === "failed") {
-          return yield* dispatchError(
-            `The tidy-up turn ended failed${turn.settlement.errorCode === null ? "" : ` (${turn.settlement.errorCode})`}.`,
-            turn.settlement.errorCode ?? undefined,
-          );
-        }
-        if (turn.settlement.kind === "interrupted") {
-          return yield* dispatchError(
-            `The tidy-up turn ended ${turn.settlement.errorCode ?? "interrupted"}.`,
-            turn.settlement.errorCode ?? undefined,
-          );
-        }
-        if (turn.settlement.kind === "quiet") {
-          return yield* dispatchError("The tidy-up turn produced no reply.");
-        }
-        if (turn.settlement.kind !== "success") {
-          return yield* dispatchError(
-            `The tidy-up turn has not settled yet (${turn.settlement.kind}); it produced no usable reply.`,
-          );
-        }
-        const reply = turn.settlement.finalText.trim();
-        if (reply.length === 0) {
-          return yield* dispatchError("The tidy-up turn produced no reply.");
-        }
-        return reply;
-      },
-      Effect.mapError((cause) =>
-        isBotAutomationDispatchError(cause)
-          ? cause
-          : new BotAutomationService.BotAutomationDispatchError({
-              reason: errorMessageOf(cause),
-            }),
-      ),
-    );
+    const runTidyUpModelTurn = makeBotTidyUpModelTurn({
+      currentEnvironmentId,
+      database,
+      repository,
+      botConversation,
+      threadManagement,
+      threadControl,
+      coordinatorTurnServices,
+      runOutcomes,
+    });
 
     return Layer.merge(
       BotAutomationService.layerWithOptions({

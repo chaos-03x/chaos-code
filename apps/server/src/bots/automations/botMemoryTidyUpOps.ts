@@ -455,6 +455,8 @@ export interface TidyUpChatLine {
 export interface TidyUpChat {
   readonly title: string | null;
   readonly lines: readonly TidyUpChatLine[];
+  /** Latest activity in this chat; carried by the reader so capacity can bound the watermark. */
+  readonly latestAtMillis?: number | undefined;
 }
 
 /** Source: stablyai/orca @ fd496e64a (MIT) `bot-memory-tidy-up.ts:46`. */
@@ -484,17 +486,35 @@ const memoryFilesText = (
   return { topics: topics.join("\n\n"), archive };
 };
 
+const tidyUpChatText = (chat: TidyUpChat, left: number): string => {
+  const rows = chat.lines.map(({ by, text }) =>
+    by === "owner"
+      ? `Owner: ${text.replace(/\s+/g, " ").trim()}`
+      : `You: ${text.replace(/\s+/g, " ").trim()}`,
+  );
+  return rows.join("\n").slice(-Math.min(TIDY_UP_CHATS.chars, left));
+};
+
+/** The chats whose text fits one prompt's bounded capacity (max chats, per-chat and total chars). */
+export function boundTidyUpChats(chats: readonly TidyUpChat[]): ReadonlyArray<TidyUpChat> {
+  let left: number = TIDY_UP_CHATS.total;
+  const included: Array<TidyUpChat> = [];
+  for (const chat of chats.slice(0, TIDY_UP_CHATS.max)) {
+    if (left <= 0) break;
+    const text = tidyUpChatText(chat, left);
+    if (text === "") break;
+    left -= text.length;
+    included.push(chat);
+  }
+  return included;
+}
+
 const chatsText = (chats: readonly TidyUpChat[]): string => {
   let left: number = TIDY_UP_CHATS.total;
   const parts: string[] = [];
   for (const chat of chats.slice(0, TIDY_UP_CHATS.max)) {
     if (left <= 0) break;
-    const rows = chat.lines.map(({ by, text }) =>
-      by === "owner"
-        ? `Owner: ${text.replace(/\s+/g, " ").trim()}`
-        : `You: ${text.replace(/\s+/g, " ").trim()}`,
-    );
-    const text = rows.join("\n").slice(-Math.min(TIDY_UP_CHATS.chars, left));
+    const text = tidyUpChatText(chat, left);
     if (text === "") break;
     left -= text.length;
     parts.push(`## Chat${chat.title === null ? "" : ` "${chat.title}"`}\n${text}`);
