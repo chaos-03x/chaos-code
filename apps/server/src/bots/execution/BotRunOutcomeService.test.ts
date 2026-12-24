@@ -1,4 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+// oxlint-disable effecttsgo/node-builtin-import -- reads BotRuntimeLayer.ts source to prove its produced consumer kinds keep their deliverers.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -1279,6 +1282,43 @@ describe("BotRunOutcomeService", () => {
         assert.equal(calls, BotRunOutcomeService.BOT_OUTCOME_DELIVERY_MAX_ATTEMPTS);
       }),
     ),
+  );
+
+  it.effect(
+    "registers only consumer kinds with a production producer, and first_run has neither a producer nor a deliverer",
+    () =>
+      Effect.sync(() => {
+        // U10 verdict: every kind a production caller registers must be listed, and the one kind
+        // kept only for the future first-greeting flow must stay unproduced. A new producer or a
+        // retired kind is a deliberate change to this list, not a silent drift.
+        const runtimeSource = NodeFS.readFileSync(
+          NodePath.join(import.meta.dirname, "../runtime/BotRuntimeLayer.ts"),
+          "utf8",
+        );
+        const produced = [...runtimeSource.matchAll(/consumerKind: "([a-z_]+)"/g)].map(
+          (match) => match[1],
+        );
+        assert.isAbove(produced.length, 0);
+        const producedKinds = new Set(produced);
+        for (const kind of producedKinds) {
+          assert.include(
+            BotSchema.BOT_RUN_OUTCOME_CONSUMER_KINDS as ReadonlyArray<string>,
+            kind,
+            `${kind} is registered in production but not a declared consumer kind`,
+          );
+        }
+        assert.notInclude([...producedKinds], "first_run");
+        // The deliverer map covers exactly the produced kinds, so no result is left unprocessed
+        // and no handler exists for a kind nothing produces.
+        const delivered = [
+          ...runtimeSource.matchAll(/^ {2}([a-z_]+): Effect\.fn\("BotRuntimeLayer\.deliver/gm),
+        ].map((match) => match[1]);
+        assert.deepStrictEqual(
+          [...new Set(delivered)].toSorted(),
+          [...producedKinds].toSorted(),
+          "every produced kind needs a deliverer, and every deliverer needs a producer",
+        );
+      }),
   );
 
   it.effect("leaves a row whose consumer kind has no deliverer out of the scan", () =>
