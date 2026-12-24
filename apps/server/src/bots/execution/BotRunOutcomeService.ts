@@ -1487,16 +1487,23 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         const threadId = input.threadId ?? null;
         const nowIso = DateTime.formatIso(DateTime.makeUnsafe(clockNowMillis));
         // Rows that cannot progress move their own `next_check_at` so they never block the queue
-        // (U3); a terminal row with no delivery is scanned so a crash cannot leave it un-notified.
-        // An `unknown` row is scanned only under the remote reader's own two gates - its environment
-        // is the bot's active machine with a switch - and archived rows stay correctable (§4.4).
+        // (U3); a terminal row with no delivery is scanned so a crash cannot leave it un-notified, and
+        // an `unknown` row only under the remote reader's two gates. A row inside timer B's reply wait
+        // is re-read every tick so a late reply settles at once (U1); every other row keeps its backoff.
         return yield* sql<BotRunOutcomeRow>`
             SELECT * FROM bot_run_outcomes
             WHERE (${threadId} IS NULL OR thread_id = ${threadId})
               AND (
                 (
                   result_state = 'pending'
-                  AND (next_check_at IS NULL OR next_check_at <= ${nowIso})
+                  AND (
+                    next_check_at IS NULL
+                    OR next_check_at <= ${nowIso}
+                    OR json_extract(COALESCE(evidence_json, '{}'), '$.lastObservation.kind') IN (
+                      'run_completed_waiting_for_reply',
+                      'run_interrupted_waiting_for_continuation'
+                    )
+                  )
                 )
                 OR (
                   result_state IN ('success', 'quiet', 'failed', 'interrupted')

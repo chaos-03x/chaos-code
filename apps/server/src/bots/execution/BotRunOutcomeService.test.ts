@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -1516,6 +1517,55 @@ describe("BotRunOutcomeService", () => {
           (yield* service.getOutcome(row.outcomeId))?.errorCode,
           "missing_run_assistant_reply",
         );
+      }),
+    ),
+  );
+
+  it.effect("settles a reply that lands inside timer B without waiting for the deadline", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const row = yield* registerOutcome(service, {
+          commandId: "cmd-late-reply",
+          runId: "run-late-reply",
+        });
+        const now = Date.parse(row.createdAt) + 60_000;
+        const readProjection = (withReply: boolean) =>
+          Effect.succeed(
+            projection({
+              runs: [
+                {
+                  id: "run-late-reply",
+                  status: "completed",
+                  completedAt: DateTime.formatIso(DateTime.makeUnsafe(now - 10)),
+                },
+              ],
+              messages: withReply
+                ? [{ id: "m-late", role: "assistant", runId: "run-late-reply", text: "done" }]
+                : [],
+            }),
+          );
+        yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          nowMillis: now,
+          missingGraceMs: 15_000,
+          readProjection: () => readProjection(false),
+        });
+        const waiting = yield* service.getOutcome(row.outcomeId);
+        assert.equal(waiting?.resultState, "pending");
+        assert.isNotNull(waiting?.terminalObservedAt);
+
+        // The deadline is 15s out; the answer arrives 100ms after the first observation.
+        const scanned = yield* service.reconcileOutcomes({
+          environmentId: ENV,
+          nowMillis: now + 100,
+          missingGraceMs: 15_000,
+          readProjection: () => readProjection(true),
+        });
+        assert.equal(scanned.settled, 1);
+        const settled = yield* service.getOutcome(row.outcomeId);
+        assert.equal(settled?.resultState, "success");
+        assert.equal(settled?.finalText, "done");
       }),
     ),
   );
