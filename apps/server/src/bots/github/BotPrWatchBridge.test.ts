@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  EnvironmentId,
   ProjectId,
   SourceControlProviderKind,
   ThreadId,
@@ -22,6 +23,7 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestWatchReactor from "../../orchestration-v2/PullRequestWatchReactor.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotUpstreamHooks from "../runtime/BotUpstreamHooks.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -46,6 +48,22 @@ const bridgeLayer = (stateDir: string) => {
   const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
   return BotPrWatchBridgeModule.layer.pipe(Layer.provideMerge(repository));
 };
+
+/** The bridge plus thread control, so a test can release a bot's resources and read the ledger. */
+const bridgeWithControlLayer = (stateDir: string) => {
+  const database = BotPersistence.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+  const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+  const control = ThreadControlStore.layer.pipe(Layer.provideMerge(database));
+  return Layer.mergeAll(
+    BotPrWatchBridgeModule.layer.pipe(Layer.provideMerge(repository)),
+    repository,
+    control,
+  );
+};
+
+const environmentIdForRelease = EnvironmentId.make("environment:pr-watch-release");
 
 const withBridge = <A, E>(
   stateDir: string,
@@ -445,6 +463,62 @@ describe("BotPrWatchBridge", () => {
           }),
         ),
       ),
+  );
+
+  it.effect("keeps a still-valid PR watch after the bot's resources are released", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        let watchId = "";
+        let waitId = "";
+        let itemId = "";
+        yield* Effect.gen(function* () {
+          const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+          const control = yield* ThreadControlStore.ThreadControlStore;
+          const { bot, item } = yield* setupItem("Released Bot");
+          itemId = item.itemId;
+          const workerThread = ThreadId.make("thread:released-worker");
+          yield* control.bindToBot(
+            environmentIdForRelease,
+            workerThread,
+            bot.botId,
+            "binding-1",
+            0,
+          );
+          const registration = yield* bridge.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey: "owner/repo#9",
+            headSha: "sha-released",
+            deadlineAt: "2027-01-01T12:00:00.000Z",
+            source: "t3_watch",
+          });
+          watchId = registration.watchId;
+          waitId = registration.waitId;
+
+          // Releasing the bot's execution resources (a takeover revokes session bindings and
+          // cancels bot commands) must leave the PR observation itself intact.
+          yield* control.takeOverByUser(environmentIdForRelease, workerThread);
+          const releaseAll = control.releaseAllForBot;
+          assert.isDefined(releaseAll);
+          if (releaseAll === undefined) return;
+          const released = yield* releaseAll(bot.botId);
+          assert.equal(released.releasedThreads, 1);
+
+          const watch = yield* bridge.getWatch(watchId);
+          assert.equal(watch?.status, "active");
+          assert.equal(watch?.headSha, "sha-released");
+          const repository = yield* BotRepository.BotRepository;
+          const wait = yield* repository.getWait(waitId);
+          assert.equal(wait.status, "active");
+          assert.equal(wait.itemId, itemId);
+          const links = yield* repository.listItemLinks(itemId);
+          assert.deepEqual(
+            links.map((link) => link.kind),
+            ["pr"],
+          );
+        }).pipe(Effect.provide(bridgeWithControlLayer(stateDir)));
+      }),
+    ),
   );
 
   it.effect("reopening bots.sqlite preserves watches and the delivery dedup ledger", () =>

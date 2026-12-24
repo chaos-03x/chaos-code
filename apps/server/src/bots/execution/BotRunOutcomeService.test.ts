@@ -1714,6 +1714,69 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect(
+    "delivers a failed result at once, and a bounded scan still reaches every ready result",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const failed = yield* registerOutcome(service, {
+            commandId: "cmd-urgent-failed",
+            runId: "run-urgent-failed",
+          });
+          const settledOne = yield* registerOutcome(service, {
+            commandId: "cmd-batch-1",
+            runId: "run-batch-1",
+            threadId: "thread-batch-1",
+          });
+          const settledTwo = yield* registerOutcome(service, {
+            commandId: "cmd-batch-2",
+            runId: "run-batch-2",
+            threadId: "thread-batch-2",
+          });
+          const delivered: Array<string> = [];
+          const readProjection = () =>
+            Effect.succeed(
+              projection({
+                runs: [
+                  { id: "run-urgent-failed", status: "failed" },
+                  { id: "run-batch-1", status: "completed" },
+                  { id: "run-batch-2", status: "completed" },
+                ],
+                messages: [
+                  { id: "a-b1", role: "assistant", runId: "run-batch-1", text: "One" },
+                  { id: "a-b2", role: "assistant", runId: "run-batch-2", text: "Two" },
+                ],
+              }),
+            );
+          const deliverers = {
+            group: (candidate: BotRunOutcomeService.BotRunOutcomeRecord) =>
+              Effect.sync(() => {
+                delivered.push(candidate.outcomeId);
+                return { status: "delivered" as const };
+              }),
+          };
+          // A scan bounded to one row still makes progress on the next, and the failure does not
+          // wait behind the completed rows: every ready result is delivered.
+          for (let scan = 0; scan < 3; scan += 1) {
+            yield* service.reconcileOutcomes({
+              environmentId: ENV,
+              missingGraceMs: 0,
+              limit: 1,
+              readProjection,
+              deliverers,
+            });
+          }
+          assert.lengthOf(delivered, 3);
+          assert.include(delivered, failed.outcomeId);
+          assert.include(delivered, settledOne.outcomeId);
+          assert.include(delivered, settledTwo.outcomeId);
+          assert.equal((yield* service.getOutcome(failed.outcomeId))?.resultState, "failed");
+          assert.isNotNull((yield* service.getOutcome(failed.outcomeId))?.deliveredAt);
+        }),
+      ),
+  );
+
   it.effect("a pre-V9 fold keeps binding_version and leaves control_version honestly NULL", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {
