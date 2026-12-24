@@ -25,6 +25,7 @@ import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
@@ -1963,6 +1964,7 @@ it.effect(
                   ["outcome-freeze-failed-undelivered", "failed", null],
                   ["outcome-freeze-failed-delivered", "failed", nowIso],
                   ["outcome-freeze-unknown", "unknown", null],
+                  ["outcome-freeze-owed", "success", null],
                 ] as const;
                 for (const [outcomeId, resultState, deliveredAt] of rows) {
                   yield* sql`
@@ -1977,6 +1979,12 @@ it.effect(
                     )
                   `;
                 }
+                // A terminal result that owed a delivery is the row a restore used to re-send.
+                yield* sql`
+                  UPDATE bot_run_outcomes
+                  SET evidence_json = '{"deliveryOwed":true}'
+                  WHERE outcome_id = 'outcome-freeze-owed'
+                `;
               }),
             ),
           );
@@ -2005,8 +2013,10 @@ it.effect(
                   readonly error_code: string | null;
                   readonly error_message: string | null;
                   readonly delivered_at: string | null;
+                  readonly evidence_json: string | null;
                 }>`
-                SELECT outcome_id, result_state, error_code, error_message, delivered_at
+                SELECT outcome_id, result_state, error_code, error_message, delivered_at,
+                  evidence_json
                 FROM bot_run_outcomes
                 ORDER BY outcome_id ASC
               `,
@@ -2037,6 +2047,39 @@ it.effect(
         );
         assert.equal(delivered?.result_state, "failed");
         assert.equal(delivered?.delivered_at, nowIso);
+
+        // A result that still owed a delivery keeps that fact but stops auto-delivery: the restore
+        // added the permanent marker without removing the debt.
+        const owed = outcomes.find((candidate) => candidate.outcome_id === "outcome-freeze-owed");
+        assert.equal(owed?.result_state, "success");
+        assert.isNull(owed?.delivered_at);
+        const owedEvidence = JSON.parse(owed?.evidence_json ?? "{}") as Record<string, unknown>;
+        assert.equal(owedEvidence.deliveryOwed, true);
+        assert.equal(owedEvidence.deliveryPermanent, "frozen_after_restore");
+
+        // The first reconciliation after the restore must find nothing to deliver on its own.
+        const baseLayer = botLayerFor(restoredStateDir);
+        const reconciled = yield* Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          return yield* service.reconcileOutcomes({
+            environmentId: "env-old",
+            readProjection: () => Effect.succeed({ runs: [], messages: [] }),
+            deliverers: {
+              group: () =>
+                Effect.fail(
+                  new TestFixtureError({
+                    detail: "a restored owed row must never be auto-delivered",
+                  }),
+                ),
+            },
+          });
+        }).pipe(
+          Effect.provide(
+            Layer.merge(BotRunOutcomeService.layer.pipe(Layer.provide(baseLayer)), baseLayer),
+          ),
+        );
+        assert.equal(reconciled.scanned, 0);
+        assert.equal(reconciled.delivered, 0);
       }),
     ),
 );
