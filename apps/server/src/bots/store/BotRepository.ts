@@ -440,6 +440,11 @@ export interface AddItemCommentInput {
   readonly authorKind: ItemAuthorKind;
   readonly authorId?: string | null | undefined;
   readonly body: string;
+  /**
+   * Whether the comment counts as new activity on the item. A late report kept only as history on
+   * an archived item or a thread someone else now owns must not make it look freshly worked on.
+   */
+  readonly touchActivity?: boolean | undefined;
 }
 
 export interface ItemLinkRecord {
@@ -3103,7 +3108,9 @@ const make = Effect.gen(function* () {
         `;
         yield* sql`
           UPDATE items
-          SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
+          SET
+            last_activity_at = CASE WHEN ${input.touchActivity === false} THEN last_activity_at ELSE ${nowIso} END,
+            updated_at = ${nowIso}
           WHERE item_id = ${input.itemId}
         `;
         const rows = yield* sql<ItemCommentRow>`

@@ -115,6 +115,8 @@ export const ConnectorOutboundRecord = Schema.Struct({
   lastAttemptAt: Schema.optionalKey(Schema.String),
   ackedAt: Schema.optionalKey(Schema.String),
   frozenAt: Schema.optionalKey(Schema.String),
+  /** The platform's own id for a reply that reached it: the receipt a restart reads. */
+  externalMessageId: Schema.optionalKey(Schema.String),
 });
 export type ConnectorOutboundRecord = typeof ConnectorOutboundRecord.Type;
 

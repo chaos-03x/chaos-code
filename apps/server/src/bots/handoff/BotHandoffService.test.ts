@@ -874,9 +874,264 @@ describe("BotHandoffService", () => {
             assert.include(bodies, "Late evidence via the migrated route");
             assert.notInclude(bodies, "Must not be rerouted silently");
             assert.notInclude(bodies, "Wrong bot target");
+            assert.equal(openReport.retainedOnly, false);
+            // Handing the chat over to Home is a route change, not a loss of ownership.
+            assert.equal(fallbackReport.retainedOnly, false);
+            assert.equal(migratedReport.retainedOnly, false);
           }),
         ),
       ),
+  );
+
+  it.effect(
+    "keeps a taken-over worker's late report as history without claiming the new ownership",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Ownership Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Work the owner took over",
+            });
+            const workerThread = ThreadId.make("thread-ownership-1");
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-ownership-1",
+              payload: { prompt: "Work until the owner steps in" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-ownership-1",
+            });
+            const before = yield* repository.getItem(item.itemId);
+            // Seed an older activity stamp: the frozen test clock cannot show a touch by itself.
+            const seededActivity = "2000-01-01T00:00:00.000Z";
+            const database = yield* BotPersistence.BotDatabase;
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE items SET last_activity_at = ${seededActivity} WHERE item_id = ${item.itemId}
+                `,
+              ),
+            );
+
+            // The owner takes the worker over mid-run.
+            const taken = yield* handoff.takeOverWorker({
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+            });
+            assert.equal(taken.control.state, "user_taken_over");
+            assert.equal(taken.control.controlVersion, 2);
+
+            // The worker's late result is still recorded, but it does not claim the new ownership
+            // and it does not make the item look freshly worked on.
+            const late = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              body: "The run finished after the owner took over",
+            });
+            assert.equal(late.ok, true);
+            if (!late.ok) throw new Error("expected a retained report");
+            assert.equal(late.retainedOnly, true);
+            assert.equal(late.chatId, home.chatId);
+            const comments = yield* repository.listItemComments(item.itemId);
+            assert.equal(comments.length, 1);
+            assert.equal(comments[0]?.body, "The run finished after the owner took over");
+            const after = yield* repository.getItem(item.itemId);
+            assert.equal(after.status, before.status);
+            assert.equal(after.lastActivityAt, seededActivity);
+            assert.equal(
+              (yield* handoff.listWorkers({ botId: bot.botId }))[0]?.control.state,
+              "user_taken_over",
+            );
+
+            // Handing it back makes the worker the owner again, so a later report is live.
+            const handedBack = yield* handoff.handBackWorker({
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              botId: bot.botId,
+              bindingId: dispatched.bindingId,
+              expectedVersion: taken.control.controlVersion,
+            });
+            assert.equal(handedBack.control.state, "bot_managed");
+            const resumed = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              body: "Back in charge, the run continued",
+            });
+            assert.equal(resumed.ok, true);
+            if (!resumed.ok) throw new Error("expected a live report");
+            assert.equal(resumed.retainedOnly, false);
+            const resumedItem = yield* repository.getItem(item.itemId);
+            assert.notEqual(resumedItem.lastActivityAt, seededActivity);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "records a late worker report on an archived item as history, not as new activity",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Archived Item Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Owner already closed this",
+            });
+            const workerThread = ThreadId.make("thread-archived-1");
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-archived-1",
+              payload: { prompt: "A long job" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-archived-1",
+            });
+            const archived = yield* repository.updateItem({
+              itemId: item.itemId,
+              status: "done",
+              closeNote: "Owner finished it",
+            });
+            const seededActivity = "2000-01-01T00:00:00.000Z";
+            const database = yield* BotPersistence.BotDatabase;
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE items SET last_activity_at = ${seededActivity} WHERE item_id = ${item.itemId}
+                `,
+              ),
+            );
+            const commentsBefore = yield* repository.listItemComments(item.itemId);
+
+            const late = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              body: "The long job finished anyway",
+            });
+            assert.equal(late.ok, true);
+            if (!late.ok) throw new Error("expected a retained report");
+            assert.equal(late.retainedOnly, true);
+
+            const comments = yield* repository.listItemComments(item.itemId);
+            assert.equal(comments.length, commentsBefore.length + 1);
+            assert.equal(comments.at(-1)?.body, "The long job finished anyway");
+            const after = yield* repository.getItem(item.itemId);
+            assert.equal(after.status, "done");
+            assert.equal(after.closeNote, "Owner finished it");
+            assert.equal(after.version, archived.version);
+            assert.equal(after.lastActivityAt, seededActivity);
+          }),
+        ),
+      ),
+  );
+
+  it.effect("refuses to bind a launched worker thread a user already took over", () =>
+    withTempDir((stateDir) =>
+      withHandoff(
+        stateDir,
+        Effect.gen(function* () {
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const repository = yield* BotRepository.BotRepository;
+          const bots = yield* BotService.BotService;
+          const control = yield* ThreadControlStore.ThreadControlStore;
+
+          const createdBot = yield* bots.createBotBlank({ name: "Late Bind Bot" });
+          const bot = createdBot.bot;
+          const home = yield* bots.openOrGetHomeChat(bot.botId);
+          const item = yield* repository.createItem({
+            botId: bot.botId,
+            chatId: home.chatId,
+            title: "Owned before the prompt",
+          });
+          const launchedThread = ThreadId.make("thread-taken-before-bind");
+          // The adapter hands back a thread the owner already owns: the bot must not reclaim it.
+          const refused = yield* Effect.flip(
+            handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              payload: { prompt: "Start work" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-taken-before-bind",
+              remoteDispatchAdapter: () =>
+                Effect.gen(function* () {
+                  // The owner takes the freshly created thread over before the bot binds it.
+                  const bound = yield* control.bindToBot(
+                    workerEnvironment,
+                    launchedThread,
+                    bot.botId,
+                    "theirs",
+                    0,
+                  );
+                  yield* control.takeOverByUser(workerEnvironment, launchedThread);
+                  return {
+                    ok: true as const,
+                    threadId: launchedThread,
+                    acceptedCommandKey: "fwd:taken-before-bind",
+                    runId: `run-${bound.controlVersion}`,
+                  };
+                }).pipe(
+                  Effect.catchCause(() =>
+                    Effect.succeed({
+                      ok: false as const,
+                      code: "target_rejected" as const,
+                      message: "the takeover setup failed",
+                    }),
+                  ),
+                ),
+            }),
+          );
+          assert.equal(refused._tag, "BotHandoffCapabilityError");
+          if (refused._tag !== "BotHandoffCapabilityError") return;
+          assert.equal(refused.code, "target_rejected");
+          assert.equal(refused.retryable, false);
+          assert.match(refused.reason, /refusing to overwrite its ownership/);
+
+          // The user's ownership stands and the dispatch is recorded as blocked, not launched.
+          const state = yield* control.getState(workerEnvironment, launchedThread);
+          assert.notEqual(state.state, "bot_managed");
+          assert.equal(state.botId, bot.botId);
+          const workers = yield* handoff.listWorkers({ itemId: item.itemId });
+          assert.equal(workers.length, 1);
+          assert.equal(workers[0]?.dispatchStatus, "blocked");
+          assert.equal(workers[0]?.control.state, state.state);
+          assert.equal(
+            (yield* outboxRowsForKey("dispatch-taken-before-bind")).filter(
+              (row) => row.status === "completed",
+            ).length,
+            0,
+          );
+        }),
+      ),
+    ),
   );
 
   it.effect(
@@ -1746,6 +2001,28 @@ describe("BotHandoffService", () => {
             assert.equal(adapterCalls, 1);
             assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
             assert.equal((yield* outboxRowsForKey("dispatch-conflict-retry-key")).length, 1);
+
+            // A different provider session (a rebuilt one) and a newer epoch are not part of the
+            // request: the same dispatch is still recognised and no second worker appears.
+            const rebuilt = yield* handoff.dispatchWorkerForItem({
+              ...baseInput,
+              idempotencyKey: "dispatch-conflict-retry-key-rebuilt-session",
+              botEpoch: bot.activeEpoch + 1,
+            });
+            assert.equal(rebuilt.replayed, true);
+            assert.equal(rebuilt.workerId, dispatched.workerId);
+            assert.equal(rebuilt.dispatchId, dispatched.dispatchId);
+            assert.equal(adapterCalls, 1);
+            assert.equal((yield* handoff.listWorkers({ itemId: item.itemId })).length, 1);
+
+            // A changed payload under the same dispatch id is still a conflict.
+            const payloadConflict = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                ...baseInput,
+                payload: { prompt: "A different request" },
+              }),
+            );
+            assert.equal(payloadConflict._tag, "BotHandoffConflictError");
           }),
         ),
       ),

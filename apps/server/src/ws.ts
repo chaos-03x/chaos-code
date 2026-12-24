@@ -3411,6 +3411,7 @@ const botErrorMessage = (cause: unknown): string => {
 const BOT_WORKSPACE_ITEM_COMMENT_LIMIT = 20;
 /** Recent action trace rows shipped with the snapshot, frozen ones included. */
 const BOT_WORKSPACE_ACTION_LIMIT = 20;
+const BOT_WORKSPACE_UNDELIVERED_RESULT_LIMIT = 20;
 /** `bot_changes` reads stay bounded; a client keeps paging with the seq it last saw. */
 const BOT_CHANGES_DEFAULT_LIMIT = 200;
 const BOT_CHANGES_MAX_LIMIT = 500;
@@ -4150,6 +4151,52 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const actions = yield* botExecution.listActionsForBot(input.botId, {
               limit: BOT_WORKSPACE_ACTION_LIMIT,
             });
+            // A result that finished but never reached its chat must stay findable, so the read
+            // view carries it with the same delivery verdict the reconciler recorded.
+            const undeliveredRows = yield* sql<{
+              readonly outcome_id: string;
+              readonly consumer_kind: string;
+              readonly result_state: string;
+              readonly final_text: string | null;
+              readonly error_code: string | null;
+              readonly error_message: string | null;
+              readonly settled_at: string | null;
+              readonly updated_at: string;
+              readonly evidence_json: string | null;
+            }>`
+              SELECT
+                outcome_id, consumer_kind, result_state, final_text, error_code, error_message,
+                settled_at, updated_at, evidence_json
+              FROM bot_run_outcomes
+              WHERE bot_id = ${input.botId}
+                AND delivered_at IS NULL
+                AND result_state IN ('success', 'quiet', 'failed', 'interrupted')
+              ORDER BY updated_at DESC, outcome_id DESC
+              LIMIT ${BOT_WORKSPACE_UNDELIVERED_RESULT_LIMIT}
+            `;
+            const undeliveredResults = undeliveredRows.map((row) => {
+              let permanent: unknown;
+              try {
+                const evidence = JSON.parse(row.evidence_json ?? "{}") as Record<string, unknown>;
+                permanent = evidence["deliveryPermanent"];
+              } catch {
+                permanent = undefined;
+              }
+              return {
+                outcomeId: row.outcome_id,
+                consumerKind: row.consumer_kind,
+                resultState: row.result_state as "success" | "quiet" | "failed" | "interrupted",
+                deliveryState:
+                  permanent === undefined || permanent === null
+                    ? ("owed" as const)
+                    : ("waiting_for_review" as const),
+                finalText: row.final_text,
+                errorCode: row.error_code,
+                errorMessage: row.error_message,
+                settledAt: row.settled_at,
+                updatedAt: row.updated_at,
+              };
+            });
             return {
               bot: toBotRecordView(bot),
               homeChat: toBotChatView(homeChat),
@@ -4168,6 +4215,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               groups,
               switchStatus: Option.isSome(coordinator) ? coordinator.value : null,
               actions,
+              undeliveredResults,
               changeSeq,
             };
           }),

@@ -814,6 +814,80 @@ describe("local connector host service", () => {
       ),
   );
 
+  it.effect("keeps the platform's message id as the receipt of a sent reply across a restart", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const mock = makeTelegramMock();
+        mock.setUpdates([
+          {
+            ...telegramGroupTopicUpdate,
+            update_id: 3501,
+            message: { ...telegramGroupTopicUpdate.message, message_id: 351 },
+          },
+        ]);
+        mock.setSendImpl(async () => ({
+          messageId: "tg-receipt-351",
+          externalMessageId: "tg-receipt-351",
+        }));
+        const first = yield* withHostStore(
+          stateDir,
+          { telegramTransport: mock.transport },
+          Effect.gen(function* () {
+            yield* seedBot("bot-tg-receipt");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "tg-receipt-account",
+              botId: "bot-tg-receipt",
+              platform: "telegram",
+              externalAccountId: "tg-bot-receipt",
+              ownerExternalId: "777",
+              botUsername: "fixture_bot",
+              config: {
+                responsibilities: ["answer_allowed_messages", "stay_within_origin_topic"],
+                allowInboundConfigMutation: false,
+              },
+            });
+            const poll = yield* service.pollTelegramOnce("tg-receipt-account");
+            requireAccepted(poll.events[0]!);
+            const reply = yield* service.sendReply({
+              inboundEventId: "3501",
+              platform: "telegram",
+              accountId: "tg-receipt-account",
+              body: "Sent once, then the process died",
+            });
+            return reply;
+          }),
+        );
+        assert.strictEqual(first.intent.status, "sent");
+
+        // A restart over the same store answers from the recorded receipt instead of sending
+        // again, and the platform's own id is still readable afterwards.
+        const afterRestart = yield* withHostStore(
+          stateDir,
+          { telegramTransport: mock.transport },
+          Effect.gen(function* () {
+            const service = yield* LocalConnectorHostService;
+            const retry = yield* service.sendReply({
+              inboundEventId: "3501",
+              platform: "telegram",
+              accountId: "tg-receipt-account",
+              body: "Sent once, then the process died",
+            });
+            const record = yield* service.getOutboundRecord(
+              "reply:telegram:tg-receipt-account:3501",
+            );
+            return { retry, record };
+          }),
+        );
+        assert.strictEqual(afterRestart.retry.dispatched, false);
+        assert.strictEqual(afterRestart.retry.reason, "already_sent");
+        assert.strictEqual(mock.sends.length, 1);
+        assert.strictEqual(afterRestart.record?.intent.status, "sent");
+        assert.strictEqual(afterRestart.record?.externalMessageId, "tg-receipt-351");
+      }),
+    ),
+  );
+
   it.effect(
     "keeps prompt-injection text as untrusted external data without mutating bot config",
     () =>

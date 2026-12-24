@@ -1,4 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+// oxlint-disable effecttsgo/node-builtin-import -- reads BotRuntimeLayer.ts source to prove its produced consumer kinds keep their deliverers.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -1281,6 +1284,43 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect(
+    "registers only consumer kinds with a production producer, and first_run has neither a producer nor a deliverer",
+    () =>
+      Effect.sync(() => {
+        // U10 verdict: every kind a production caller registers must be listed, and the one kind
+        // kept only for the future first-greeting flow must stay unproduced. A new producer or a
+        // retired kind is a deliberate change to this list, not a silent drift.
+        const runtimeSource = NodeFS.readFileSync(
+          NodePath.join(import.meta.dirname, "../runtime/BotRuntimeLayer.ts"),
+          "utf8",
+        );
+        const produced = [...runtimeSource.matchAll(/consumerKind: "([a-z_]+)"/g)].map(
+          (match) => match[1],
+        );
+        assert.isAbove(produced.length, 0);
+        const producedKinds = new Set(produced);
+        for (const kind of producedKinds) {
+          assert.include(
+            BotSchema.BOT_RUN_OUTCOME_CONSUMER_KINDS as ReadonlyArray<string>,
+            kind,
+            `${kind} is registered in production but not a declared consumer kind`,
+          );
+        }
+        assert.notInclude([...producedKinds], "first_run");
+        // The deliverer map covers exactly the produced kinds, so no result is left unprocessed
+        // and no handler exists for a kind nothing produces.
+        const delivered = [
+          ...runtimeSource.matchAll(/^ {2}([a-z_]+): Effect\.fn\("BotRuntimeLayer\.deliver/gm),
+        ].map((match) => match[1]);
+        assert.deepStrictEqual(
+          [...new Set(delivered)].toSorted(),
+          [...producedKinds].toSorted(),
+          "every produced kind needs a deliverer, and every deliverer needs a producer",
+        );
+      }),
+  );
+
   it.effect("leaves a row whose consumer kind has no deliverer out of the scan", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {
@@ -1672,6 +1712,69 @@ describe("BotRunOutcomeService", () => {
         assert.equal((yield* service.getOutcome(stuck.outcomeId))?.resultState, "pending");
       }),
     ),
+  );
+
+  it.effect(
+    "delivers a failed result at once, and a bounded scan still reaches every ready result",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const failed = yield* registerOutcome(service, {
+            commandId: "cmd-urgent-failed",
+            runId: "run-urgent-failed",
+          });
+          const settledOne = yield* registerOutcome(service, {
+            commandId: "cmd-batch-1",
+            runId: "run-batch-1",
+            threadId: "thread-batch-1",
+          });
+          const settledTwo = yield* registerOutcome(service, {
+            commandId: "cmd-batch-2",
+            runId: "run-batch-2",
+            threadId: "thread-batch-2",
+          });
+          const delivered: Array<string> = [];
+          const readProjection = () =>
+            Effect.succeed(
+              projection({
+                runs: [
+                  { id: "run-urgent-failed", status: "failed" },
+                  { id: "run-batch-1", status: "completed" },
+                  { id: "run-batch-2", status: "completed" },
+                ],
+                messages: [
+                  { id: "a-b1", role: "assistant", runId: "run-batch-1", text: "One" },
+                  { id: "a-b2", role: "assistant", runId: "run-batch-2", text: "Two" },
+                ],
+              }),
+            );
+          const deliverers = {
+            group: (candidate: BotRunOutcomeService.BotRunOutcomeRecord) =>
+              Effect.sync(() => {
+                delivered.push(candidate.outcomeId);
+                return { status: "delivered" as const };
+              }),
+          };
+          // A scan bounded to one row still makes progress on the next, and the failure does not
+          // wait behind the completed rows: every ready result is delivered.
+          for (let scan = 0; scan < 3; scan += 1) {
+            yield* service.reconcileOutcomes({
+              environmentId: ENV,
+              missingGraceMs: 0,
+              limit: 1,
+              readProjection,
+              deliverers,
+            });
+          }
+          assert.lengthOf(delivered, 3);
+          assert.include(delivered, failed.outcomeId);
+          assert.include(delivered, settledOne.outcomeId);
+          assert.include(delivered, settledTwo.outcomeId);
+          assert.equal((yield* service.getOutcome(failed.outcomeId))?.resultState, "failed");
+          assert.isNotNull((yield* service.getOutcome(failed.outcomeId))?.deliveredAt);
+        }),
+      ),
   );
 
   it.effect("a pre-V9 fold keeps binding_version and leaves control_version honestly NULL", () =>
