@@ -788,7 +788,7 @@ export interface BotAutomationServiceOptions {
   readonly readTidyUpChats?:
     | ((
         input: BotTidyUpChatsInput,
-      ) => Effect.Effect<ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>, never>)
+      ) => Effect.Effect<ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>, BotAutomationDispatchError>)
     | undefined;
   /** The open threads of every project the bot is not in, for a look to read. */
   readonly observeOpenThreads?:

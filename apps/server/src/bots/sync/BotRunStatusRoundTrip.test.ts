@@ -3,6 +3,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { EnvironmentId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -59,15 +60,21 @@ const withEnv = <A, E>(
     );
   }).pipe(Effect.provide(NodeServices.layer));
 
+/** The instant the second run finished, as the executor's projection really holds it. */
+const COMPLETED_AT_MILLIS = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+
 /** The executor's own view of one thread: the named turn, its continuation, and one other turn. */
 const projection = {
   runs: [
     // Still running, so an interrupt has something to stop.
-    { id: "run-roundtrip", status: "running" },
+    { id: "run-roundtrip", status: "running", userMessageId: "u-roundtrip" },
     {
       id: "run-roundtrip-2",
       status: "completed",
       usageLimitContinuationOfRunId: "run-roundtrip",
+      completedAt: DateTime.makeUnsafe(COMPLETED_AT_MILLIS),
+      requestedAt: DateTime.makeUnsafe(COMPLETED_AT_MILLIS - 2_000),
+      startedAt: DateTime.makeUnsafe(COMPLETED_AT_MILLIS - 1_000),
     },
     { id: "run-unrelated", status: "completed" },
   ],
@@ -243,6 +250,56 @@ it.effect("H pulls one execution from B, and the two machines have different ids
       assert.equal(status.state, "readable");
       if (status.state !== "readable") return;
       // Only the named execution's chain, never the unrelated turn in the same thread.
+      assert.deepStrictEqual(status.runs.map((run) => run.id).sort(), [
+        "run-roundtrip",
+        "run-roundtrip-2",
+      ]);
+      assert.deepStrictEqual(
+        status.messages.map((message) => message.id),
+        ["u-roundtrip", "a-roundtrip", "a-roundtrip-2"],
+      );
+      // A native instant travels as ISO, never as `DateTime.Utc(...)`; the caller parses it back.
+      const completed = status.runs.find((run) => run.id === "run-roundtrip-2");
+      assert.equal(Date.parse(completed?.completedAt ?? ""), COMPLETED_AT_MILLIS);
+      assert.equal(Date.parse(completed?.startedAt ?? ""), COMPLETED_AT_MILLIS - 1_000);
+      assert.equal(Date.parse(completed?.requestedAt ?? ""), COMPLETED_AT_MILLIS - 2_000);
+    }),
+  ),
+);
+
+it.effect("a caller that never recorded the run id still reads only its own execution", () =>
+  withEnv((env) =>
+    Effect.gen(function* () {
+      const { handler, dispose } = yield* executorHandler(env, { withBotDatabase: true });
+      const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+        {
+          url: "http://executor.test",
+          request: BotSwitchRequest.makeBotSwitchRequest({
+            purpose: "run-status",
+            issuer: HOME,
+            targetMachineId: EXECUTOR,
+            botId: BOT,
+            epoch: EPOCH,
+            switchId: SWITCH,
+            expiresAt: FAR_FUTURE,
+            commandId: COMMAND,
+            threadId: THREAD,
+          }),
+          fetchImpl: fetcher((request) => handler(request)),
+        },
+        {
+          botId: BOT,
+          commandId: COMMAND,
+          threadId: THREAD,
+          userMessageId: "u-roundtrip",
+          issuer: HOME,
+          expectedEpoch: EPOCH,
+        },
+      );
+      yield* Effect.promise(() => dispose());
+      assert.equal(status.state, "readable");
+      if (status.state !== "readable") return;
+      // Anchored on the execution's user message: the unrelated turn is never included.
       assert.deepStrictEqual(status.runs.map((run) => run.id).sort(), [
         "run-roundtrip",
         "run-roundtrip-2",

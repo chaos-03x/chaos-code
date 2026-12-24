@@ -2962,7 +2962,8 @@ export const makeExecuteLocalTurn =
         projectId: String(shell.projectId),
         threadId: String(threadId),
         commandId: input.commandId,
-        timeoutMs: Math.min(input.timeoutMs ?? 30_000, 60_000),
+        // The runner applies the documented turn ceiling; a forwarded tidy-up keeps its 10 minutes.
+        timeoutMs: input.timeoutMs,
         send: () =>
           options.threadManagement
             .sendToThread({
@@ -3249,6 +3250,24 @@ const makeThreadBelongsToBot =
       )
       .pipe(Effect.catchCause(() => Effect.succeed(false)));
 
+/**
+ * A native instant as the wire carries it: an ISO string, never `String(DateTime.Utc)`. The
+ * projection holds `DateTime.Utc` values, and the executor's `String()` form (`DateTime.Utc(...)`)
+ * parses to NaN on the caller, which silently loses timer B's anchor and its run ordering.
+ */
+const isoInstantOrNull = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return value;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? DateTime.formatIso(DateTime.makeUnsafe(value)) : null;
+  }
+  if (typeof value === "object" && "epochMilliseconds" in value) {
+    const millis = Number((value as { readonly epochMilliseconds: unknown }).epochMilliseconds);
+    return Number.isFinite(millis) ? DateTime.formatIso(DateTime.makeUnsafe(millis)) : null;
+  }
+  return null;
+};
+
 export const makeReadRunStatus =
   (options: {
     readonly localMachineId: string;
@@ -3293,10 +3312,23 @@ export const makeReadRunStatus =
       // The answer is one business execution's own runs and their messages, never the whole
       // thread: another turn in the same thread is not this caller's result to read.
       const anchorRunId = input.runId ?? null;
+      const anchorUserMessageId =
+        input.userMessageId === undefined || input.userMessageId === null
+          ? null
+          : String(input.userMessageId);
+      // A caller that never recorded the run id (a send that crashed before recording it) still
+      // names the execution's user message, so the answer stays scoped to that one turn.
       const anchorRun =
-        anchorRunId === null
-          ? undefined
-          : projection.runs.find((run) => String(run.id) === anchorRunId);
+        anchorRunId !== null
+          ? projection.runs.find((run) => String(run.id) === anchorRunId)
+          : anchorUserMessageId === null
+            ? undefined
+            : projection.runs.find(
+                (run) =>
+                  run.userMessageId !== undefined &&
+                  run.userMessageId !== null &&
+                  String(run.userMessageId) === anchorUserMessageId,
+              );
       if (anchorRunId !== null && anchorRun === undefined) {
         // The caller named a run this thread does not have: answer about nothing, not everything.
         return {
@@ -3304,7 +3336,15 @@ export const makeReadRunStatus =
           reason: `thread ${input.threadId} has no run ${anchorRunId}`,
         };
       }
-      const chainIds = new Set<string>([anchorRunId ?? ""]);
+      if (anchorRun === undefined) {
+        // No run and no user message to anchor on: answering with the whole thread would hand a
+        // caller another turn's result, so answer about nothing.
+        return {
+          state: "not_here" as const,
+          reason: `thread ${input.threadId} has no run for user message ${anchorUserMessageId ?? "(none)"}`,
+        };
+      }
+      const chainIds = new Set<string>([String(anchorRun.id)]);
       for (;;) {
         const before = chainIds.size;
         for (const run of projection.runs) {
@@ -3333,10 +3373,7 @@ export const makeReadRunStatus =
         if (chainIds.size === before) break;
       }
       chainIds.delete("");
-      const scopedRuns =
-        anchorRunId === null
-          ? projection.runs
-          : projection.runs.filter((run) => chainIds.has(String(run.id)));
+      const scopedRuns = projection.runs.filter((run) => chainIds.has(String(run.id)));
       const scopedRunIds = new Set(scopedRuns.map((run) => String(run.id)));
       const byUserMessage =
         input.userMessageId === undefined || input.userMessageId === null
@@ -3367,9 +3404,9 @@ export const makeReadRunStatus =
           id: String(run.id),
           status: String(run.status),
           userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
-          completedAt: run.completedAt === null ? null : String(run.completedAt),
-          requestedAt: run.requestedAt === undefined ? null : String(run.requestedAt),
-          startedAt: run.startedAt === null ? null : String(run.startedAt),
+          completedAt: isoInstantOrNull(run.completedAt),
+          requestedAt: isoInstantOrNull(run.requestedAt),
+          startedAt: isoInstantOrNull(run.startedAt),
           restartContinuationOfRunId:
             run.restartContinuationOfRunId === undefined
               ? null

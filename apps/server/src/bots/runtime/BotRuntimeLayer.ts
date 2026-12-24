@@ -15,7 +15,6 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
-  RunId,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -1333,12 +1332,6 @@ const ownerChatLines = (
   return lines;
 };
 
-/**
- * Tidy-up's own run limit, aligned with Orca's: memory tidy-up reads several files and a long run
- * is normal, so the old 45s hard-coded timeout cut real work short (spec §18.8).
- */
-const TIDY_UP_RUN_LIMIT_MS = 10 * 60_000;
-
 const makeBotRunOutcomeDeliverers = (
   services: BotRunOutcomeDelivererServices,
 ): Partial<
@@ -1415,6 +1408,43 @@ const makeBotRunOutcomeDeliverers = (
       Number.isFinite(outcome.consumerRef.nextDueAt)
         ? outcome.consumerRef.nextDueAt
         : undefined;
+    // A corrected `unknown` result can reach a consumer the switch flow already settled. This one
+    // is not idempotent (a repeated failure would count twice in `consecutiveFailures`), so refuse
+    // to re-report a settled run instead of silently double-writing its state.
+    if (automationRunId !== null && services.database !== undefined) {
+      const runRows = yield* services.database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly status: string; readonly context_json: string }>`
+              SELECT status, context_json FROM bot_automation_runs
+              WHERE run_id = ${automationRunId} LIMIT 1
+            `,
+          ),
+        )
+        .pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<{ status: string; context_json: string }>),
+        );
+      const existingRun = runRows[0];
+      if (existingRun !== undefined) {
+        const settledOutcomeId = parsePayloadObject(existingRun.context_json)?.outcomeId;
+        if (typeof settledOutcomeId === "string" && settledOutcomeId === outcome.outcomeId) {
+          // This exact outcome already wrote that run: correcting to the same fact is harmless.
+          return { status: "delivered" as const };
+        }
+        if (
+          existingRun.status !== "pending" &&
+          existingRun.status !== "dispatched" &&
+          existingRun.status !== "dispatching"
+        ) {
+          return {
+            status: "permanent_failure" as const,
+            errorCode: "look_around_consumer_already_settled",
+            errorMessage: `Automation run ${automationRunId} was already settled by another outcome; review it instead of writing its state twice.`,
+          };
+        }
+      }
+    }
     const failed =
       outcome.resultState === "failed" ||
       outcome.resultState === "interrupted" ||
@@ -3094,7 +3124,8 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
                 }),
             ),
           ),
-      ...(input.timeoutMs === undefined ? {} : { timeoutMs: Math.min(input.timeoutMs, 60_000) }),
+      // The runner owns the documented ceiling; a caller's tidy-up limit must reach it intact.
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     });
     if (turn.status === "rejected") {
       return yield* botCoordinatorTurnFailure(machineId, turn.reason, turn.code);
@@ -3253,7 +3284,13 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
             );
     const requestExpiresAt =
       DateTime.toEpochMillis(yield* DateTime.now) +
-      Math.max(120_000, Math.min(5 * 60_000, (input.timeoutMs ?? 30_000) + 60_000));
+      Math.max(
+        120_000,
+        Math.min(
+          BotTurnRunner.BOT_TURN_MAX_TIMEOUT_MS + 60_000,
+          (input.timeoutMs ?? 30_000) + 60_000,
+        ),
+      );
     const textSha256 = NodeCrypto.createHash("sha256").update(input.text, "utf8").digest("hex");
     const request = BotSwitchRequest.makeBotSwitchRequest({
       purpose: "execute-turn",
@@ -5137,9 +5174,16 @@ export const layerServerIntegrations: Layer.Layer<
     const readTidyUpChats: NonNullable<
       BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
     > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
+      // An unreadable window is a failure, never an empty one: the automation layer keeps the
+      // tidy-up watermark where it was when the read fails (spec §18.3).
+      const unreadable = (detail: string) =>
+        new BotAutomationService.BotAutomationDispatchError({
+          reason: `The tidy-up could not read its recent chats: ${detail}`,
+          code: "tidy_up_history_unreadable",
+        });
       const chats = yield* repository
         .listChats(input.botId)
-        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
       const eligible = chats.filter((chat) => {
         if (chat.kind === "group" || chat.status !== "open") return false;
         // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
@@ -5167,14 +5211,16 @@ export const layerServerIntegrations: Layer.Layer<
             `,
           ),
         )
-        .pipe(Effect.orElseSucceed(() => []));
+        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
       const latestByChat = new Map(
         perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
       );
       const mirror = Option.getOrUndefined(
         yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
       );
-      if (mirror === undefined) return [];
+      if (mirror === undefined) {
+        return yield* unreadable("the chat history mirror is unavailable on this machine");
+      }
       const selected = eligible
         .filter((chat) => {
           const latest = latestByChat.get(chat.chatId);
@@ -5192,7 +5238,7 @@ export const layerServerIntegrations: Layer.Layer<
       for (const chat of selected) {
         const segments = yield* mirror
           .readChatHistory({ chatId: chat.chatId })
-          .pipe(Effect.orElseSucceed(() => []));
+          .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
         const lines = ownerChatLines(segments);
         if (lines.length === 0) continue;
         result.push({ title: chat.title ?? null, lines });
@@ -5535,7 +5581,7 @@ export const layerServerIntegrations: Layer.Layer<
             commandId: `bot-tidy-up:${NodeCrypto.randomUUID()}`,
             chatId: upkeepChat.chatId,
             sessionMode: "reply_only",
-            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
+            timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           return forwarded.replyText;
         }
@@ -5565,81 +5611,76 @@ export const layerServerIntegrations: Layer.Layer<
           chatId: activeChat.chatId,
           mode: "reply_only",
         }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const sent = yield* sendBotThreadTurn(
-          { threadManagement, threadControl, conversation: botConversation, database },
-          {
-            environmentId: currentEnvironmentId,
-            botId: bot.botId,
-            threadId,
-            text: input.prompt,
-            commandId,
-            messageId: userMessageId,
-            mode: "queue",
-            createdBy: "agent",
-            allowInitialBind: true,
-          },
-        ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const nativeRunId = sent.run?.id === undefined ? null : RunId.make(String(sent.run.id));
-        if (nativeRunId === null) {
-          return yield* dispatchError("The tidy-up turn started without a run.");
-        }
+        // The shared runner owns send, the wait, the timeout-interrupt rule and reply settlement,
+        // so a tidy-up fails for the same reasons a normal turn does (spec M1/M12).
         const shell = yield* threadManagement
           .getThreadShell(ThreadId.make(threadId))
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         if (shell === null) {
           return yield* dispatchError(`Thread ${threadId} was not found.`);
         }
-        const waited = yield* threadManagement
-          .waitForThread({
-            projectId: shell.projectId,
-            threadId: ThreadId.make(threadId),
-            runId: nativeRunId,
-            timeoutMs: TIDY_UP_RUN_LIMIT_MS,
-          })
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        if (waited.timedOut) {
-          // A timed-out turn is cancelled on the proactive thread so a late reply never lands.
-          yield* threadManagement
-            .interruptThread({
-              projectId: shell.projectId,
-              commandId: CommandId.make(`bot-tidy-up-interrupt:${String(nativeRunId)}`),
-              threadId: ThreadId.make(threadId),
-              runId: nativeRunId,
-              reason: "The tidy-up turn timed out and was cancelled.",
-            })
-            .pipe(
-              Effect.asVoid,
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.interrupt
-                  : Effect.logWarning("Tidy-up could not interrupt its timed-out run", {
-                      botId: bot.botId,
-                      threadId,
-                      runId: String(nativeRunId),
-                      cause,
-                    }),
+        const turn = yield* BotTurnRunner.runBotTurn({
+          threadManagement,
+          projectId: String(shell.projectId),
+          threadId,
+          commandId,
+          timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
+          // A timed-out tidy-up is interrupted and reported at once; it never keeps a post-timeout
+          // window open the way an owner-facing turn does.
+          settleWindowMs: 0,
+          send: () =>
+            sendBotThreadTurn(
+              { threadManagement, threadControl, conversation: botConversation, database },
+              {
+                environmentId: currentEnvironmentId,
+                botId: bot.botId,
+                threadId,
+                text: input.prompt,
+                commandId,
+                messageId: userMessageId,
+                mode: "queue",
+                createdBy: "agent",
+                allowInitialBind: true,
+              },
+            ).pipe(
+              Effect.map((sent) => ({
+                runId: sent.run?.id === undefined ? null : String(sent.run.id),
+              })),
+              Effect.mapError(
+                (cause) => new BotTurnRunner.BotTurnSendFailure({ reason: errorMessageOf(cause) }),
               ),
-            );
+            ),
+        });
+        if (turn.status === "rejected") {
+          return yield* dispatchError(turn.reason, turn.code);
+        }
+        if (turn.runId === null) {
+          return yield* dispatchError("The tidy-up turn started without a run.");
+        }
+        if (turn.timedOut) {
           return yield* dispatchError("The tidy-up turn timed out.");
         }
-        if (waited.run === null || waited.run.status !== "completed") {
+        if (turn.settlement.kind === "failed") {
           return yield* dispatchError(
-            `The tidy-up turn ended ${waited.run?.status ?? "without a run"}.`,
+            `The tidy-up turn ended failed${turn.settlement.errorCode === null ? "" : ` (${turn.settlement.errorCode})`}.`,
+            turn.settlement.errorCode ?? undefined,
           );
         }
-        const projection = yield* threadManagement
-          .getThreadProjection(ThreadId.make(threadId))
-          .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const reply =
-          [...projection.messages]
-            .reverse()
-            .find(
-              (message) =>
-                message.role === "assistant" &&
-                message.runId !== null &&
-                String(message.runId) === String(nativeRunId),
-            )
-            ?.text.trim() ?? "";
+        if (turn.settlement.kind === "interrupted") {
+          return yield* dispatchError(
+            `The tidy-up turn ended ${turn.settlement.errorCode ?? "interrupted"}.`,
+            turn.settlement.errorCode ?? undefined,
+          );
+        }
+        if (turn.settlement.kind === "quiet") {
+          return yield* dispatchError("The tidy-up turn produced no reply.");
+        }
+        if (turn.settlement.kind !== "success") {
+          return yield* dispatchError(
+            `The tidy-up turn has not settled yet (${turn.settlement.kind}); it produced no usable reply.`,
+          );
+        }
+        const reply = turn.settlement.finalText.trim();
         if (reply.length === 0) {
           return yield* dispatchError("The tidy-up turn produced no reply.");
         }
