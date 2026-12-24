@@ -432,6 +432,18 @@ export const BotWaitUpsertInput = Schema.Struct({
   dueAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   resolution: Schema.optionalKey(Schema.NullOr(Schema.String)),
   metadata: Schema.optionalKey(JsonObject),
+  prKey: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Pull request to watch, as `owner/repo#123`. Requires `itemId` and `headSha` and arms a durable watch that wakes this bot on CI and review changes.",
+    }),
+  ),
+  headSha: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Commit the watch is pinned to. Read it fresh with gh; changes on other commits never wake this bot.",
+    }),
+  ),
   ...botClaimFields,
 });
 export type BotWaitUpsertInput = typeof BotWaitUpsertInput.Type;

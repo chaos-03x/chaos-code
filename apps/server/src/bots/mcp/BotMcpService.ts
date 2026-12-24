@@ -87,6 +87,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -96,6 +97,12 @@ import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+
+/**
+ * How long a pull request watch lives when the bot states no deadline. The preamble promises the
+ * model a two-hour default, so an un-timed PR watch must still end instead of waiting forever.
+ */
+const PR_WATCH_DEFAULT_HORIZON_HOURS = 2;
 
 const BOT_MCP_COLUMNS: ReadonlyArray<{
   readonly table: "bots" | "bot_session_bindings" | "bot_home_files" | "bot_memory_revisions";
@@ -1090,6 +1097,24 @@ const mapAutomationFailure = (
     case "BotMemoryVersionConflictError":
     case "BotMemoryRevisionNotFoundError":
     case "BotItemVersionConflictError":
+      return invalidRequest(error.message);
+    default:
+      return new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "The bot persistence store is unavailable.",
+      });
+  }
+};
+
+const mapPrWatchFailure = (
+  error: BotPrWatchBridge.BotPrWatchBridgeError | OrchestratorMcpFailure,
+): OrchestratorMcpFailure => {
+  if (isOrchestratorMcpFailure(error)) return error;
+  switch (error._tag) {
+    case "BotPrWatchNotFoundError":
+    case "BotValidationError":
+    case "BotNotFoundError":
+    case "BotConflictError":
       return invalidRequest(error.message);
     default:
       return new OrchestratorMcpFailure({
@@ -3297,17 +3322,175 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
   });
 
+  /**
+   * A watch only records deliveries; a wake needs an active GitHub event automation that
+   * `deliverPrWatchEvent` matches on, so arming a watch guarantees that channel exists.
+   * Strict on purpose: with nothing written yet, a channel that cannot be armed must refuse the
+   * watch rather than commit one that can never fire.
+   */
+  const armPrWatchWakeChannel = Effect.fnUntraced(function* (botId: string, chatId: string | null) {
+    const automationService = yield* resolveAutomationService();
+    const automations = yield* automationService
+      .listAutomations(botId)
+      .pipe(Effect.mapError(mapAutomationFailure));
+    // The same predicate delivery uses, so a channel this code considers present is one that will
+    // actually receive the event.
+    if (
+      automations.some((automation) =>
+        BotAutomationService.automationReceivesPrWatchEvent(automation),
+      )
+    )
+      return;
+    yield* automationService
+      .saveAutomation({
+        // Automations are one global table, so the id must carry the bot: two bots on one machine
+        // would otherwise collide on a fixed id and the second could never arm a watch.
+        automationId: `auto-pr-watch:${botId}`,
+        botId,
+        ...(chatId === null ? {} : { chatId }),
+        kind: "event",
+        name: "Pull request watch",
+        timeZone: "UTC",
+        enabled: true,
+        eventSource: "github",
+        config: {
+          prompt:
+            "A pull request you watch changed. Read it fresh with gh (state, mergeable, checks, unresolved review threads) before acting, then end with the quiet marker if nothing needs your owner.",
+        },
+      })
+      .pipe(
+        // An unpaired GitHub account must reach the model as advice, not a silent no-op.
+        Effect.catchTags({
+          BotAutomationConnectorMissingError: () =>
+            Effect.fail(
+              invalidRequest(
+                "GitHub is not connected for this bot, so a pull request cannot be watched. Tell your owner to connect GitHub, and do not promise to watch until it is connected.",
+              ),
+            ),
+        }),
+        Effect.mapError(mapAutomationFailure),
+      );
+  });
+
   const upsertWait = Effect.fn("BotMcpService.upsertWait")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitUpsertInput,
   ) {
+    // The wake channel is armed before any write, but only for a request that can become a watch.
+    // Authorization is the write path's own: a read-only session is refused here, before anything
+    // is armed, and the gate below skips malformed requests so they raise only their own error.
+    if (
+      optionalTrimmed(input.prKey) !== null &&
+      optionalTrimmed(input.headSha) !== null &&
+      optionalTrimmed(input.itemId) !== null &&
+      Option.isSome(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge))
+    ) {
+      const caller = yield* authorizeBotAction(scope, input, "write", "worker");
+      yield* armPrWatchWakeChannel(caller.botId, null);
+    }
     return yield* withBotWrite(
       scope,
       input,
       (sql, binding) =>
         Effect.gen(function* () {
-          const wait = yield* upsertWaitWithSql(sql, binding.botId, input);
-          return { botId: binding.botId, epoch: binding.epoch, wait };
+          const prKey = optionalTrimmed(input.prKey);
+          const headSha = optionalTrimmed(input.headSha);
+          const wantsWatch = input.prKey !== undefined || input.headSha !== undefined;
+          // A pull request wait is a durable watch: without the watch row, no CI or review
+          // transition can ever wake this bot, however patiently it waits.
+          const bridge = wantsWatch
+            ? yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge)
+            : Option.none<BotPrWatchBridge.BotPrWatchBridge["Service"]>();
+          if (wantsWatch) {
+            if (prKey === null || headSha === null) {
+              return yield* invalidRequest(
+                "prKey and headSha must both be set to watch a pull request; pass owner/repo#123 and the commit you just read.",
+              );
+            }
+            if (optionalTrimmed(input.itemId) === null) {
+              return yield* invalidRequest(
+                "Watching a pull request needs an itemId so the wake lands on the work it belongs to.",
+              );
+            }
+            if (Option.isNone(bridge)) {
+              return yield* new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: "Pull request watches are unavailable on this server.",
+              });
+            }
+          }
+          // A PR watch the bot did not time-box still gets the default the preamble promises.
+          // Ordinary waits keep their own semantics: this only fills a missing due date on the
+          // pull request path.
+          const watchInput: BotWaitUpsertInput =
+            prKey === null || optionalTrimmed(input.dueAt) !== null
+              ? input
+              : {
+                  ...input,
+                  dueAt: DateTime.formatIso(
+                    DateTime.add(yield* DateTime.now, {
+                      hours: PR_WATCH_DEFAULT_HORIZON_HOURS,
+                    }),
+                  ),
+                };
+          // A pull request owns one active watch. Asking again for the same commit refreshes it;
+          // asking at the new commit a worker pushed moves that watch instead of growing a second
+          // one, so the previous commit's events stop waking the bot.
+          const activeWatches =
+            prKey !== null && Option.isSome(bridge)
+              ? yield* bridge.value
+                  .listWatches({
+                    botId: binding.botId,
+                    itemId: optionalTrimmed(input.itemId) ?? undefined,
+                    prKey,
+                    status: "active",
+                  })
+                  .pipe(Effect.mapError(mapPrWatchFailure))
+              : [];
+          const sameCommit =
+            headSha === null ? undefined : activeWatches.find((watch) => watch.headSha === headSha);
+          const movable =
+            sameCommit === undefined
+              ? [...activeWatches].sort((left, right) =>
+                  right.createdAt.localeCompare(left.createdAt),
+                )[0]
+              : undefined;
+          const ownedWaitId = sameCommit?.waitId ?? movable?.waitId;
+          const wait = yield* upsertWaitWithSql(
+            sql,
+            binding.botId,
+            ownedWaitId === undefined ? watchInput : { ...watchInput, waitId: ownedWaitId },
+          );
+          if (prKey === null || headSha === null || Option.isNone(bridge)) {
+            return { botId: binding.botId, epoch: binding.epoch, wait };
+          }
+          const registration =
+            movable === undefined
+              ? yield* bridge.value
+                  .registerPrWatch({
+                    botId: binding.botId,
+                    itemId: wait.itemId ?? "",
+                    prKey,
+                    headSha,
+                    deadlineAt: wait.dueAt,
+                    source: "t3_watch",
+                    waitId: wait.waitId,
+                  })
+                  .pipe(Effect.mapError(mapPrWatchFailure))
+              : yield* bridge.value
+                  .rearmAfterFix({
+                    watchId: movable.watchId,
+                    newHeadSha: headSha,
+                    deadlineAt: wait.dueAt,
+                  })
+                  .pipe(Effect.mapError(mapPrWatchFailure));
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            wait: toWaitView(
+              yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId),
+            ),
+          };
         }),
       { access: "worker" },
     );
@@ -3348,6 +3531,29 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             return yield* invalidRequest(
               `Bot wait "${input.waitId}" was not found for the bound bot.`,
             );
+          }
+          // Ending the wait ends the watch it was standing on: a cancelled or closed watch must
+          // stop waking the bot, and expiry stays with the deadline sweep so it reports a reason.
+          const bridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
+          if (Option.isSome(bridge) && status !== "expired") {
+            const watches = yield* bridge.value
+              .listWatches({ botId: binding.botId, itemId: row.item_id ?? undefined })
+              .pipe(Effect.mapError(mapPrWatchFailure));
+            for (const watch of watches) {
+              if (watch.waitId !== input.waitId || watch.status !== "active") continue;
+              yield* bridge.value
+                .endWatch({
+                  watchId: watch.watchId,
+                  status: status === "cancelled" ? "cancelled" : "closed",
+                  reason:
+                    resolution !== null && resolution.trim().length > 0
+                      ? resolution.trim()
+                      : status === "cancelled"
+                        ? "watch_cancelled"
+                        : "watch_resolved",
+                })
+                .pipe(Effect.mapError(mapPrWatchFailure));
+            }
           }
           return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
         }),
