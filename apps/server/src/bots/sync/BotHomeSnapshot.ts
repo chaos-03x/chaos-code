@@ -2331,8 +2331,9 @@ const isPeerResponse = (value: unknown): value is BotSwitchPeerHttpResponse =>
   typeof value === "object" && value !== null && "status" in value && "body" in value;
 
 /**
- * A run-scoped route answers only for a thread this bot actually executes. A machine that cannot
- * prove the thread belongs to the bot answers `not_here`, never another bot's transcript.
+ * A run-scoped route answers only for a thread this bot actually executes, and only when ownership
+ * can actually be checked. Without the check the route answers `503`, never the thread: a machine
+ * with a thread service but no bot database must not fall open to a caller-supplied thread id.
  */
 const requiresBotOwnedThread = (
   options: BotSwitchPeerHttpHandlerOptions,
@@ -2340,7 +2341,12 @@ const requiresBotOwnedThread = (
   threadId: string,
 ): Effect.Effect<true | BotSwitchPeerHttpResponse> =>
   options.threadBelongsToBot === undefined
-    ? Effect.succeed(true)
+    ? Effect.succeed(
+        peerHttpResponse(503, {
+          error: "ownership_unavailable",
+          reason: "this machine cannot prove which bot owns a thread",
+        }),
+      )
     : options.threadBelongsToBot({ botId, threadId }).pipe(
         Effect.map((owned) =>
           owned
@@ -2813,11 +2819,11 @@ export const createBotSwitchPeerHttpHandler = (
       // peer and any thread's transcript would be the thread id it typed.
       const verifiedRequest = requireVerifiedRunRequest(request, "run-status");
       if (isPeerResponse(verifiedRequest)) return verifiedRequest;
-      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
-      if (isPeerResponse(owned)) return owned;
       if (options.readRunStatus === undefined) {
         return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
       }
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
       const output = yield* options.readRunStatus({
         botId: payload.botId,
         commandId: payload.commandId,
@@ -2847,11 +2853,11 @@ export const createBotSwitchPeerHttpHandler = (
       // machine that a caller happens to know the id of.
       const verifiedRequest = requireVerifiedRunRequest(request, "interrupt-run");
       if (isPeerResponse(verifiedRequest)) return verifiedRequest;
-      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
-      if (isPeerResponse(owned)) return owned;
       if (options.interruptRun === undefined) {
         return peerHttpResponse(501, { error: "interrupt_handler_not_configured" });
       }
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      if (isPeerResponse(owned)) return owned;
       const output = yield* options.interruptRun({
         botId: payload.botId,
         commandId: payload.commandId,

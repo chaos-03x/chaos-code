@@ -930,11 +930,13 @@ export const readRemoteRunStatus = (
     machineId: input.botId,
     operation: "readRemoteRunStatus",
     payload: {
-      targetMachineId: input.issuer ?? "",
+      // Read straight off the envelope: the receiving side compares the body to the envelope
+      // field by field, so a body built from anything else could never match its own request.
+      targetMachineId: target.request.targetMachineId,
       botId: input.botId,
       commandId: input.commandId,
       threadId: input.threadId,
-      expectedEpoch: input.expectedEpoch ?? 0,
+      expectedEpoch: target.request.epoch,
       switchId: target.request.switchId,
       runId: input.runId ?? null,
       userMessageId: input.userMessageId ?? null,
@@ -1003,12 +1005,13 @@ export const interruptRemoteRun = (
     machineId: input.botId,
     operation: "interruptRemoteRun",
     payload: {
-      targetMachineId: input.issuer ?? "",
+      // Same rule as the pull: the body's target fields come from the envelope it carries.
+      targetMachineId: target.request.targetMachineId,
       botId: input.botId,
       commandId: input.commandId,
       runId: input.runId,
       threadId: input.threadId,
-      expectedEpoch: input.expectedEpoch ?? 0,
+      expectedEpoch: target.request.epoch,
       switchId: target.request.switchId,
       reason: input.reason,
       request: target.request,
