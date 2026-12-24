@@ -3401,39 +3401,57 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               });
             }
           }
-          // One active watch per pull request commit owns exactly one wait: re-using its wait id
-          // keeps a repeated registration from leaving a second, unreachable wait behind.
-          const existingWatch =
-            prKey !== null && headSha !== null && Option.isSome(bridge)
-              ? (yield* bridge.value
+          // A pull request owns one active watch. Asking again for the same commit refreshes it;
+          // asking at the new commit a worker pushed moves that watch instead of growing a second
+          // one, so the previous commit's events stop waking the bot.
+          const activeWatches =
+            prKey !== null && Option.isSome(bridge)
+              ? yield* bridge.value
                   .listWatches({
                     botId: binding.botId,
                     itemId: optionalTrimmed(input.itemId) ?? undefined,
                     prKey,
-                    headSha,
                     status: "active",
                   })
-                  .pipe(Effect.mapError(mapPrWatchFailure)))[0]
+                  .pipe(Effect.mapError(mapPrWatchFailure))
+              : [];
+          const sameCommit =
+            headSha === null ? undefined : activeWatches.find((watch) => watch.headSha === headSha);
+          const movable =
+            sameCommit === undefined
+              ? [...activeWatches].sort((left, right) =>
+                  right.createdAt.localeCompare(left.createdAt),
+                )[0]
               : undefined;
+          const ownedWaitId = sameCommit?.waitId ?? movable?.waitId;
           const wait = yield* upsertWaitWithSql(
             sql,
             binding.botId,
-            existingWatch === undefined ? input : { ...input, waitId: existingWatch.waitId },
+            ownedWaitId === undefined ? input : { ...input, waitId: ownedWaitId },
           );
           if (prKey === null || headSha === null || Option.isNone(bridge)) {
             return { botId: binding.botId, epoch: binding.epoch, wait };
           }
-          const registration = yield* bridge.value
-            .registerPrWatch({
-              botId: binding.botId,
-              itemId: wait.itemId ?? "",
-              prKey,
-              headSha,
-              deadlineAt: wait.dueAt,
-              source: "t3_watch",
-              waitId: wait.waitId,
-            })
-            .pipe(Effect.mapError(mapPrWatchFailure));
+          const registration =
+            movable === undefined
+              ? yield* bridge.value
+                  .registerPrWatch({
+                    botId: binding.botId,
+                    itemId: wait.itemId ?? "",
+                    prKey,
+                    headSha,
+                    deadlineAt: wait.dueAt,
+                    source: "t3_watch",
+                    waitId: wait.waitId,
+                  })
+                  .pipe(Effect.mapError(mapPrWatchFailure))
+              : yield* bridge.value
+                  .rearmAfterFix({
+                    watchId: movable.watchId,
+                    newHeadSha: headSha,
+                    deadlineAt: wait.dueAt,
+                  })
+                  .pipe(Effect.mapError(mapPrWatchFailure));
           return {
             botId: binding.botId,
             epoch: binding.epoch,
@@ -3487,6 +3505,29 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             return yield* invalidRequest(
               `Bot wait "${input.waitId}" was not found for the bound bot.`,
             );
+          }
+          // Ending the wait ends the watch it was standing on: a cancelled or closed watch must
+          // stop waking the bot, and expiry stays with the deadline sweep so it reports a reason.
+          const bridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
+          if (Option.isSome(bridge) && status !== "expired") {
+            const watches = yield* bridge.value
+              .listWatches({ botId: binding.botId, itemId: row.item_id ?? undefined })
+              .pipe(Effect.mapError(mapPrWatchFailure));
+            for (const watch of watches) {
+              if (watch.waitId !== input.waitId || watch.status !== "active") continue;
+              yield* bridge.value
+                .endWatch({
+                  watchId: watch.watchId,
+                  status: status === "cancelled" ? "cancelled" : "closed",
+                  reason:
+                    resolution !== null && resolution.trim().length > 0
+                      ? resolution.trim()
+                      : status === "cancelled"
+                        ? "watch_cancelled"
+                        : "watch_resolved",
+                })
+                .pipe(Effect.mapError(mapPrWatchFailure));
+            }
           }
           return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
         }),

@@ -199,6 +199,8 @@ export interface RegisterPrWatchInput {
   readonly source?: PrWatchSource | undefined;
   /** Reuse an existing wait row (the MCP wait the bot already asked for) instead of minting one. */
   readonly waitId?: string | undefined;
+  /** Reuse the watch id a surviving wait still names, so a move keeps the same watch identity. */
+  readonly watchId?: string | undefined;
 }
 
 export interface IngestPrEventInput {
@@ -214,6 +216,12 @@ export interface RearmAfterFixInput {
   readonly watchId: string;
   readonly newHeadSha: string;
   readonly deadlineAt?: string | null | undefined;
+}
+
+export interface EndPrWatchInput {
+  readonly watchId: string;
+  readonly status: "cancelled" | "closed" | "merged" | "expired";
+  readonly reason: string;
 }
 
 export interface BotPrWatchRecord {
@@ -748,7 +756,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
         }
 
         const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const watchId = newWatchId();
+        const watchId = input.watchId?.trim() ? input.watchId.trim() : newWatchId();
         const waitId = input.waitId?.trim() ? input.waitId.trim() : newWaitId();
         const wait = yield* repository.upsertWait({
           waitId,
@@ -1202,6 +1210,110 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
     );
   });
 
+  /**
+   * Ends an active watch early: the bot's owner cancelled the watch, or the pull request closed or
+   * merged without a hook. The wait resolves with the same reason so no passive wait dangles.
+   */
+  const endWatch: BotPrWatchBridge["Service"]["endWatch"] = Effect.fn("BotPrWatchBridge.endWatch")(
+    function* (input) {
+      const watchId = yield* requireText("watchId", input.watchId);
+      const reason = yield* requireText("reason", input.reason);
+      return yield* withSql(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const existing = yield* requireWatchRow(sql, watchId);
+          if (existing.status !== "active") {
+            // Ending an ended watch is a no-op replay, not an error: two machines may both report.
+            return toWatchRecord(existing);
+          }
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`
+          UPDATE bot_pr_watches
+          SET
+            status = ${input.status},
+            end_reason = ${reason},
+            ended_at = ${nowIso},
+            updated_at = ${nowIso}
+          WHERE watch_id = ${watchId} AND status = 'active'
+        `;
+          yield* repository.resolveWait({
+            waitId: existing.wait_id,
+            status: input.status === "expired" ? "expired" : "resolved",
+            resolution: reason,
+          });
+          yield* addSystemComment(
+            repository,
+            existing.item_id,
+            `Pull request ${existing.pr_key} watch ended (${reason}).`,
+          );
+          return toWatchRecord(yield* requireWatchRow(sql, watchId));
+        }),
+      );
+    },
+  );
+
+  /**
+   * Rebuilds a watch that survived a machine switch as a wait but not as a watch row. A switch
+   * carries open waits; the watch table itself is machine-local additive schema. An active
+   * external-CI wait whose metadata names its pull request is enough to restore the watch, so a
+   * moved bot keeps being woken instead of silently forgetting what it was watching.
+   */
+  const recoverWatchesFromWaits: BotPrWatchBridge["Service"]["recoverWatchesFromWaits"] = Effect.fn(
+    "BotPrWatchBridge.recoverWatchesFromWaits",
+  )(function* (botIdInput) {
+    const botId = yield* requireText("botId", botIdInput);
+    return yield* withSql(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const waitRows = yield* sql<{
+          readonly wait_id: string;
+          readonly item_id: string | null;
+          readonly metadata_json: string;
+          readonly due_at: string | null;
+        }>`
+          SELECT wait_id, item_id, metadata_json, due_at
+          FROM waits
+          WHERE bot_id = ${botId} AND status = 'active' AND kind = ${EXTERNAL_CI_WAIT_KIND}
+          ORDER BY created_at ASC, wait_id ASC
+        `;
+        const recovered: Array<BotPrWatchRegistration> = [];
+        for (const row of waitRows) {
+          if (row.item_id === null) continue;
+          const metadata = parseDetail(row.metadata_json);
+          if (typeof metadata !== "object" || metadata === null) continue;
+          const record = metadata as Readonly<Record<string, unknown>>;
+          const prKey = typeof record["prKey"] === "string" ? record["prKey"].trim() : "";
+          const headSha = typeof record["headSha"] === "string" ? record["headSha"].trim() : "";
+          const sourceInput = record["source"];
+          const source =
+            typeof sourceInput === "string"
+              ? (requireSource("source", sourceInput) ?? "t3_watch")
+              : "t3_watch";
+          const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
+          if (prKey.length === 0 || headSha.length === 0) continue;
+          const already = yield* sql<{ readonly watch_id: string }>`
+            SELECT watch_id FROM bot_pr_watches
+            WHERE bot_id = ${botId} AND pr_key = ${prKey} AND status = 'active'
+            LIMIT 1
+          `;
+          if (already.length > 0) continue;
+          const registration = yield* registerPrWatch({
+            botId,
+            itemId: row.item_id,
+            prKey,
+            headSha,
+            deadlineAt: row.due_at,
+            source,
+            waitId: row.wait_id,
+            ...(watchId.length === 0 ? {} : { watchId }),
+          });
+          recovered.push(registration);
+        }
+        return recovered;
+      }),
+    );
+  });
+
   const getWatch: BotPrWatchBridge["Service"]["getWatch"] = Effect.fn("BotPrWatchBridge.getWatch")(
     function* (watchId) {
       const row = yield* withSql(
@@ -1263,6 +1375,8 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
     registerPrWatch,
     ingestPrEvent,
     rearmAfterFix,
+    endWatch,
+    recoverWatchesFromWaits,
     expireDueWatches,
     getWatch,
     listWatches,
@@ -1282,6 +1396,12 @@ export class BotPrWatchBridge extends Context.Service<
     readonly rearmAfterFix: (
       input: RearmAfterFixInput,
     ) => Effect.Effect<RearmAfterFixResult, BotPrWatchBridgeError>;
+    readonly endWatch: (
+      input: EndPrWatchInput,
+    ) => Effect.Effect<BotPrWatchRecord, BotPrWatchBridgeError>;
+    readonly recoverWatchesFromWaits: (
+      botId: string,
+    ) => Effect.Effect<ReadonlyArray<BotPrWatchRegistration>, BotPrWatchBridgeError>;
     readonly expireDueWatches: (
       nowIso: string,
     ) => Effect.Effect<ReadonlyArray<BotPrWatchRegistration>, BotPrWatchBridgeError>;

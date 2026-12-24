@@ -5022,6 +5022,21 @@ export const layerWithOptions = (
           Option.getOrUndefined(injectedPrWatchBridge) ??
           Option.getOrUndefined(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge));
         if (prWatchBridge !== undefined) {
+          // A machine switch carries open waits but not the machine-local watch table, so rebuild
+          // every watch its surviving wait still names before expiring anything: a moved bot keeps
+          // watching instead of silently forgetting.
+          for (const bot of bots) {
+            const recovered = yield* Effect.exit(prWatchBridge.recoverWatchesFromWaits(bot.botId));
+            if (Exit.isFailure(recovered)) {
+              if (Cause.hasInterruptsOnly(recovered.cause)) {
+                return yield* Effect.interrupt;
+              }
+              yield* Effect.logWarning("Bot automation tick could not recover PR watches", {
+                botId: bot.botId,
+                cause: recovered.cause,
+              });
+            }
+          }
           const expired = yield* Effect.exit(prWatchBridge.expireDueWatches(nowIso));
           if (Exit.isFailure(expired)) {
             if (Cause.hasInterruptsOnly(expired.cause)) {

@@ -587,6 +587,113 @@ describe("BotPrWatchBridge", () => {
     ),
   );
   it.effect(
+    "a watch rebuilt from its surviving wait keeps waking the bot after a machine switch",
+    () =>
+      withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const database = yield* BotPersistence.BotDatabase;
+            const { bot, item } = yield* setupItem("Switch Bot");
+            const registration = yield* bridge.registerPrWatch({
+              botId: bot.botId,
+              itemId: item.itemId,
+              prKey: "owner/repo#11",
+              headSha: "sha-switch",
+              deadlineAt: "2027-01-01T12:00:00.000Z",
+              source: "t3_watch",
+            });
+
+            // A machine switch carries open waits and leaves the machine-local watch table behind:
+            // the target database has the wait and the item, but no watch row pointing at them.
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`DELETE FROM bot_pr_watches WHERE bot_id = ${bot.botId}`,
+              ),
+            );
+            assert.lengthOf(yield* bridge.listWatches({ botId: bot.botId, status: "active" }), 0);
+
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 1);
+            assert.equal(recovered[0]?.watchId, registration.watchId);
+            assert.equal(recovered[0]?.headSha, "sha-switch");
+            assert.equal(recovered[0]?.waitId, registration.waitId);
+            assert.equal(recovered[0]?.deadlineAt, "2027-01-01T12:00:00.000Z");
+
+            // Recovery is idempotent: a tick that runs twice must not grow a second watch.
+            assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
+            assert.lengthOf(yield* bridge.listWatches({ botId: bot.botId, status: "active" }), 1);
+
+            // The rebuilt watch wakes the bot on the very commit it was watching.
+            const delivered = yield* bridge.ingestPrEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-switch",
+              eventKind: "ci_failed",
+              source: "t3_watch",
+            });
+            assert.isTrue(delivered.delivered);
+            assert.equal(delivered.watchId, registration.watchId);
+          }),
+        ),
+      ),
+  );
+  it.effect("cancelling a bot's wait ends its watch so later events wake nobody", () =>
+    withTempDir((stateDir) =>
+      withBridge(
+        stateDir,
+        Effect.gen(function* () {
+          const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+          const repository = yield* BotRepository.BotRepository;
+          const { bot, item } = yield* setupItem("Cancel Bot");
+          const registration = yield* bridge.registerPrWatch({
+            botId: bot.botId,
+            itemId: item.itemId,
+            prKey: "owner/repo#13",
+            headSha: "sha-cancel",
+            source: "t3_watch",
+          });
+
+          const ended = yield* bridge.endWatch({
+            watchId: registration.watchId,
+            status: "cancelled",
+            reason: "watch_cancelled",
+          });
+          assert.equal(ended.status, "cancelled");
+          assert.equal(ended.endReason, "watch_cancelled");
+          assert.isNotNull(ended.endedAt);
+          const endedWait = yield* repository.getWait(registration.waitId);
+          assert.equal(endedWait.status, "resolved");
+          assert.equal(endedWait.resolution, "watch_cancelled");
+          const endedItem = yield* repository.getItem(item.itemId);
+          assert.equal(endedItem.status, "waiting");
+
+          const later = yield* bridge.ingestPrEvent({
+            botId: bot.botId,
+            prKey: "owner/repo#13",
+            headSha: "sha-cancel",
+            eventKind: "ci_failed",
+            source: "t3_watch",
+          });
+          assert.isFalse(later.delivered);
+          assert.equal(later.reason, "no_active_watch");
+          assert.lengthOf(yield* bridge.listDeliveries({ botId: bot.botId }), 0);
+
+          // Ending an ended watch is a replay, not an error: two machines may both report it.
+          const replay = yield* bridge.endWatch({
+            watchId: registration.watchId,
+            status: "closed",
+            reason: "pr_closed",
+          });
+          assert.equal(replay.status, "cancelled");
+          assert.equal(replay.endReason, "watch_cancelled");
+        }),
+      ),
+    ),
+  );
+  it.effect(
     "A12: multi-source CI failure on a watched PR wakes the bot exactly once through BotAutomationService",
     () =>
       withTempDir((stateDir) => {

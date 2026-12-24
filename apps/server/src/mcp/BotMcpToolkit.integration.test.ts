@@ -3158,7 +3158,7 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
       });
 
       // Asking again for the same commit is the same watch, not a second one.
-      const rearmed = yield* callTool(
+      const repeated = yield* callTool(
         "bot_wait_upsert",
         {
           itemId,
@@ -3170,7 +3170,7 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
         },
         boundScope,
       );
-      expect(rearmed.isError).toBe(false);
+      expect(repeated.isError).toBe(false);
       const afterRepeat = yield* prWatchRows("owner/repo#12");
       expect(afterRepeat).toHaveLength(1);
       expect(afterRepeat[0]?.watch_id).toBe(watches[0]?.watch_id);
@@ -3209,6 +3209,71 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
       yield* deliverUpstream(ciFailed);
       expect(yield* prWatchDeliveries("owner/repo#12")).toHaveLength(1);
       expect(yield* prWatchWakeRuns("bot-1", "owner/repo#12")).toHaveLength(1);
+
+      // The worker pushed a fix, so the bot re-arms the same wait at the new commit.
+      const rearmed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#12 at 9f8e7d6c",
+          dueAt: "2026-01-01T03:00:00.000Z",
+          prKey: "owner/repo#12",
+          headSha: "9f8e7d6c",
+        },
+        boundScope,
+      );
+      expect(rearmed.isError).toBe(false);
+      const afterRearm = yield* prWatchRows("owner/repo#12");
+      expect(afterRearm).toHaveLength(1);
+      expect(afterRearm[0]).toMatchObject({
+        watch_id: watches[0]?.watch_id,
+        head_sha: "9f8e7d6c",
+        status: "active",
+        deadline_at: "2026-01-01T03:00:00.000Z",
+      });
+      expect(yield* countWaits("bot-1")).toBe(1);
+
+      // The previous commit is history: its failure must not wake the bot again.
+      yield* deliverUpstream({
+        ...ciFailed,
+        headSha: "9f8e7d6c",
+        eventKind: "ci_passed",
+      });
+      // Nor may a late event on the old commit.
+      yield* deliverUpstream({
+        ...ciFailed,
+        eventKind: "changes_requested",
+      });
+      const afterRearmDeliveries = yield* prWatchDeliveries("owner/repo#12");
+      expect(
+        afterRearmDeliveries
+          .map((row) => `${row.head_sha}/${row.event_kind}`)
+          .sort((left, right) => left.localeCompare(right)),
+      ).toEqual(["1a2b3c4d/ci_failed", "9f8e7d6c/ci_passed"]);
+
+      // Cancelling the wait ends the watch, so nothing wakes the bot afterwards.
+      const waitId = (rearmed.structuredContent as { wait: { waitId: string } }).wait.waitId;
+      const cancelled = yield* callTool(
+        "bot_wait_resolve",
+        { waitId, status: "cancelled", resolution: "Owner cancelled the watch" },
+        boundScope,
+      );
+      expect(cancelled.isError).toBe(false);
+      const afterCancel = yield* prWatchRows("owner/repo#12");
+      expect(afterCancel).toHaveLength(1);
+      expect(afterCancel[0]).toMatchObject({
+        status: "cancelled",
+        end_reason: "Owner cancelled the watch",
+      });
+      // A fresh, otherwise-new event on the watched commit lands nowhere once the watch ended.
+      yield* deliverUpstream({
+        ...ciFailed,
+        headSha: "9f8e7d6c",
+        eventKind: "approved",
+      });
+      expect(yield* prWatchDeliveries("owner/repo#12")).toHaveLength(2);
+      expect(yield* prWatchWakeRuns("bot-1", "owner/repo#12")).toHaveLength(2);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
