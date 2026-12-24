@@ -29,6 +29,7 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { rebindHomeAuthority } from "./BotHomeAuthority.ts";
 
 const BOT_ID = "bot-forwarding";
@@ -1394,6 +1395,134 @@ it.effect(
             assert.include(undoRefused.message, "machine-h");
           }
           assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
+);
+
+it.effect(
+  "a Home write the executor never got confirmed survives a restart and completes once",
+  () =>
+    Effect.gen(function* () {
+      const peer = yield* startPeerServer((_body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        return { committed: true, revision: 2, replayed: false };
+      });
+      yield* withForwardingEnv("http://127.0.0.1:9", () =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const mcp = yield* BotMcpService.BotMcpService;
+          yield* repository.createBot({ botId: BOT_ID, name: "Restarted Writer" });
+          const home = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-b', 'machine-h'
+            )
+          `;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                  botId: BOT_ID,
+                  environmentId: "machine-b",
+                  threadId: "thread-b",
+                  providerInstanceId: "codex",
+                  providerSessionId: "session-b",
+                  bindingId: `chat:${home.chatId}:g1`,
+                  botEpoch: 2,
+                  roleKind: "conversation",
+                  controlVersion: 0,
+                });
+                const nowIso = "2026-12-23T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                    is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${home.chatId}, 1, ${BOT_ID}, 'machine-b', 'thread-b', 'ready', NULL, 1, NULL,
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const scope = {
+            environmentId: EnvironmentId.make("machine-b"),
+            thread: {
+              threadId: ThreadId.make("thread-b"),
+              providerInstanceId: "codex",
+              providerSessionId: "session-b",
+            },
+          } as never;
+          const write = {
+            clientRequestId: "intent-restart",
+            path: "MEMORY.md",
+            content: "written after the restart",
+            baseVersion: 1,
+          };
+
+          // Home is unreachable, so the intent is recorded here and the write is refused: this
+          // machine never reports an unconfirmed Home write as a success.
+          const unreachable = yield* Effect.flip(mcp.writeMemory(scope, write));
+          assert.equal(unreachable._tag, "OrchestratorMcpFailure");
+          assert.equal((yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content, "before");
+          const pending = yield* BotHomeWriteIntent.readBotHomeWriteIntent(sql, {
+            botId: BOT_ID,
+            clientRequestId: write.clientRequestId,
+          });
+          assert.equal(pending?.status, "pending");
+          assert.equal(pending?.attemptCount, 1);
+
+          // Restart: a fresh service over the same files. The pending intent is still readable,
+          // and retrying the same clientRequestId with Home reachable commits it: H is asked once
+          // and this machine's read-only copy is healed to H's revision. H's own single commit
+          // and replay are covered against a real store by the stale-intent case above.
+          const restarted = yield* Effect.service(BotMcpService.BotMcpService).pipe(
+            Effect.provide(BotMcpService.layerFromDatabase(database)),
+          );
+          const workingPeerLinks = {
+            resolve: () =>
+              Effect.succeed({
+                link: {},
+                url: peer.url,
+                token: PEER_TOKEN,
+                capabilities: {},
+              }),
+          } as unknown as PeerLinks.PeerLinks["Service"];
+          const completed = yield* restarted
+            .writeMemory(scope, write)
+            .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+          assert.equal(completed.revision, 2);
+          assert.equal(completed.content, write.content);
+          assert.isFalse(completed.replayed);
+          assert.lengthOf(peer.requests, 1, "the restarted process asked Home exactly once");
+          assert.equal(peer.requests[0]?.["clientRequestId"], write.clientRequestId);
+          assert.equal(
+            (yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content,
+            write.content,
+          );
+          const committed = yield* BotHomeWriteIntent.readBotHomeWriteIntent(sql, {
+            botId: BOT_ID,
+            clientRequestId: write.clientRequestId,
+          });
+          assert.equal(committed?.status, "committed");
+          assert.equal(committed?.committedRevision, 2);
+          assert.equal(committed?.attemptCount, 2);
+
+          // A third call is the same committed write: nothing new is asked, nothing is written.
+          const replayed = yield* restarted
+            .writeMemory(scope, write)
+            .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+          assert.equal(replayed.revision, 2);
+          assert.isTrue(replayed.replayed);
+          assert.lengthOf(peer.requests, 1, "a committed intent never reaches Home again");
         }),
       );
     }),
