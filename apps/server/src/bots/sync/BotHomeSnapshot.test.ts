@@ -960,6 +960,63 @@ it.effect(
     ),
 );
 
+it.effect("a run-status answer holds only the named execution, not the whole thread", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      const bot = yield* repository.createBot({ botId: "bot-scope", name: "Scope" });
+      const read = BotSwitchPeerHttp.makeReadRunStatus({
+        localMachineId: "machine-A",
+        threadManagement: {
+          getThreadShell: () => Effect.succeed({ projectId: "project-scope" }),
+          getThreadProjection: () =>
+            Effect.succeed({
+              runs: [
+                { id: "run-a", status: "completed" },
+                // A later, unrelated turn in the same thread.
+                { id: "run-b", status: "completed" },
+                // A usage-limit continuation of run-a, which is part of the same execution.
+                { id: "run-a2", status: "completed", usageLimitContinuationOfRunId: "run-a" },
+              ],
+              messages: [
+                { id: "u-a", role: "user", runId: "run-a", text: "first question" },
+                { id: "a-a", role: "assistant", runId: "run-a", text: "first answer" },
+                { id: "a-a2", role: "assistant", runId: "run-a2", text: "continued answer" },
+                { id: "u-b", role: "user", runId: "run-b", text: "unrelated later question" },
+                { id: "a-b", role: "assistant", runId: "run-b", text: "unrelated later answer" },
+              ],
+            } as never),
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeReadRunStatus
+        >[0]["threadManagement"],
+      });
+      const status = yield* read({
+        botId: bot.botId,
+        commandId: "cmd-scope",
+        threadId: "thread-scope",
+        runId: "run-a",
+        userMessageId: "u-a",
+      });
+      assert.equal(status.state, "readable");
+      if (status.state !== "readable") return;
+      // The chain of the named run is answered; the later turn is not.
+      assert.deepStrictEqual(status.runs.map((run) => run.id).sort(), ["run-a", "run-a2"]);
+      assert.deepStrictEqual(
+        status.messages.map((message) => message.id),
+        ["u-a", "a-a", "a-a2"],
+      );
+      // A run this thread does not have answers about nothing, never about everything.
+      const missing = yield* read({
+        botId: bot.botId,
+        commandId: "cmd-scope",
+        threadId: "thread-scope",
+        runId: "run-nobody-has",
+      });
+      assert.equal(missing.state, "not_here");
+    }),
+  ),
+);
+
 it.effect(
   "revokeLocalCoordinator fences the coordinator with a sentinel, syncs bots.active_epoch, and keeps worker bindings",
   () =>

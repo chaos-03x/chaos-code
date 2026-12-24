@@ -3290,10 +3290,80 @@ export const makeReadRunStatus =
       if ("readable" in projection) {
         return { state: "unreadable" as const, reason: projection.reason };
       }
+      // The answer is one business execution's own runs and their messages, never the whole
+      // thread: another turn in the same thread is not this caller's result to read.
+      const anchorRunId = input.runId ?? null;
+      const anchorRun =
+        anchorRunId === null
+          ? undefined
+          : projection.runs.find((run) => String(run.id) === anchorRunId);
+      if (anchorRunId !== null && anchorRun === undefined) {
+        // The caller named a run this thread does not have: answer about nothing, not everything.
+        return {
+          state: "not_here" as const,
+          reason: `thread ${input.threadId} has no run ${anchorRunId}`,
+        };
+      }
+      const chainIds = new Set<string>([anchorRunId ?? ""]);
+      for (;;) {
+        const before = chainIds.size;
+        for (const run of projection.runs) {
+          const id = String(run.id);
+          if (!chainIds.has(id)) continue;
+          for (const child of [
+            run.restartContinuationOfRunId,
+            run.usageLimitContinuationOfRunId,
+            run.manualContinuationOfRunId,
+          ]) {
+            if (child !== undefined && child !== null) chainIds.add(String(child));
+          }
+        }
+        for (const run of projection.runs) {
+          const id = String(run.id);
+          for (const parent of [
+            run.restartContinuationOfRunId,
+            run.usageLimitContinuationOfRunId,
+            run.manualContinuationOfRunId,
+          ]) {
+            if (parent !== undefined && parent !== null && chainIds.has(String(parent))) {
+              chainIds.add(id);
+            }
+          }
+        }
+        if (chainIds.size === before) break;
+      }
+      chainIds.delete("");
+      const scopedRuns =
+        anchorRunId === null
+          ? projection.runs
+          : projection.runs.filter((run) => chainIds.has(String(run.id)));
+      const scopedRunIds = new Set(scopedRuns.map((run) => String(run.id)));
+      const byUserMessage =
+        input.userMessageId === undefined || input.userMessageId === null
+          ? []
+          : projection.messages.filter(
+              (message) =>
+                message.role === "user" &&
+                message.id !== undefined &&
+                message.id !== null &&
+                String(message.id) === input.userMessageId,
+            );
+      const messages = projection.messages.filter((message) => {
+        // Only this execution's own turns: an assistant reply bound to one of the chain's runs, or
+        // the one user message that started it.
+        if (message.role === "assistant") {
+          return (
+            message.runId !== undefined &&
+            message.runId !== null &&
+            scopedRunIds.has(String(message.runId))
+          );
+        }
+        return byUserMessage.includes(message);
+      });
       return {
         state: "readable" as const,
         threadId: input.threadId,
-        runs: projection.runs.map((run) => ({
+        runs: scopedRuns.map((run) => ({
           id: String(run.id),
           status: String(run.status),
           userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
@@ -3313,7 +3383,7 @@ export const makeReadRunStatus =
               ? null
               : String(run.manualContinuationOfRunId),
         })),
-        messages: projection.messages.map((message) => ({
+        messages: messages.map((message) => ({
           id: String(message.id),
           role: String(message.role),
           runId:
@@ -3362,6 +3432,13 @@ export const makeInterruptRun =
         projection === null
           ? undefined
           : projection.runs.find((candidate) => String(candidate.id) === input.runId);
+      if (projection !== null && run === undefined) {
+        // A readable thread that does not hold this run is not this bot's execution to stop.
+        return {
+          state: "unreadable" as const,
+          reason: `thread ${input.threadId} has no run ${input.runId}`,
+        };
+      }
       if (run !== undefined && run.status !== "running" && run.status !== "queued") {
         return {
           state: "already_terminal" as const,
