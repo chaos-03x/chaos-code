@@ -3778,6 +3778,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       destination: result.destination,
       handedOver: result.handedOver,
       delivered: true,
+      retainedOnly: result.retainedOnly,
     } satisfies BotWorkerReportResult;
   });
 

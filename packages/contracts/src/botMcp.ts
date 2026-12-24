@@ -695,5 +695,9 @@ export const BotWorkerReportResult = Schema.Struct({
   destination: Schema.Literals(["chat", "home"]),
   handedOver: Schema.Boolean,
   delivered: Schema.Boolean,
+  retainedOnly: Schema.Boolean.annotate({
+    description:
+      "True when the worker no longer owns its thread or its item is closed: the report was kept as history and did not count as new activity.",
+  }),
 });
 export type BotWorkerReportResult = typeof BotWorkerReportResult.Type;

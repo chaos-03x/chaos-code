@@ -425,6 +425,8 @@ export type WorkerReportRouteResult =
       readonly sessionId: string;
       readonly destination: "chat" | "home";
       readonly handedOver: boolean;
+      /** The worker no longer owns its thread; the report is history, not a live result. */
+      readonly retainedOnly: boolean;
     }
   | {
       readonly ok: false;
@@ -2334,18 +2336,49 @@ const make = Effect.gen(function* () {
     // reuses the existing control version instead of failing the transition.
     let boundVersion = persisted.result.controlVersion;
     if (!knownThread) {
+      const currentControl = yield* controlStore.getState(
+        dispatch.targetEnvironmentId,
+        acceptedThreadId,
+      );
+      const alreadyBound =
+        currentControl.state === "bot_managed" &&
+        currentControl.botId === dispatch.botId &&
+        currentControl.bindingId === persisted.bindingId;
+      // A brand-new worker thread for this dispatch is user_owned. Any other pre-existing state
+      // belongs to someone else — most often a user who took the thread over — and taking it back
+      // would overwrite that ownership. The dispatch is recorded as blocked instead.
+      if (!alreadyBound && currentControl.controlVersion > 0) {
+        yield* database.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              UPDATE bot_workers
+              SET
+                dispatch_status = 'blocked',
+                worker_thread_id = ${acceptedThreadId},
+                remote_thread_key = ${String(acceptedThreadId)},
+                updated_at = ${nowIso}
+              WHERE worker_id = ${persisted.result.workerId}
+            `;
+            yield* BotActionOutbox.reject(
+              persisted.outboxActionId,
+              `Thread ${acceptedThreadId} belongs to ${currentControl.state}; the dispatch did not start there.`,
+            ).pipe(Effect.ignore);
+          }),
+        );
+        return yield* new BotHandoffCapabilityError({
+          code: "target_rejected",
+          dispatchId: target.dispatchId,
+          reason: `Worker thread ${acceptedThreadId} is ${currentControl.state}${currentControl.botId === null ? "" : ` by ${currentControl.botId}`}; refusing to overwrite its ownership.`,
+          retryable: false,
+          preservedFiles: target.attachments,
+        });
+      }
       boundVersion = yield* database.transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const nowIso = DateTime.formatIso(yield* DateTime.now);
-          const currentControl = yield* controlStore.getState(
-            dispatch.targetEnvironmentId,
-            acceptedThreadId,
-          );
-          const alreadyBound =
-            currentControl.state === "bot_managed" &&
-            currentControl.botId === dispatch.botId &&
-            currentControl.bindingId === persisted.bindingId;
           let version = currentControl.controlVersion;
           if (!alreadyBound) {
             const bound = yield* controlStore.bindToBot(
@@ -2620,6 +2653,24 @@ const make = Effect.gen(function* () {
     const reportClientRequestId = optionalTrimmed(input.clientRequestId);
     const homeChat = yield* bots.openOrGetHomeChat(input.botId);
     const chats = yield* repository.listChats(input.botId);
+    // Re-read who owns the worker and whether its work is still open before writing anything. A
+    // late report is history: it may not touch an item the owner archived, and it may not speak for
+    // a thread someone took over, so its comment never counts as fresh activity there.
+    const retainedOnly = yield* Effect.gen(function* () {
+      const item = yield* repository.getItem(worker.item_id);
+      const itemClosed = item.status === "done" || item.status === "canceled";
+      const workerThreadId = optionalTrimmed(worker.worker_thread_id);
+      if (workerThreadId === null) return itemClosed;
+      const control = yield* controlStore.getState(
+        effectiveEnvironmentOf(worker),
+        workerThreadId as ThreadId,
+      );
+      const stillOwned =
+        control.state === "bot_managed" &&
+        control.botId === worker.bot_id &&
+        control.bindingId === worker.binding_id;
+      return itemClosed || !stillOwned;
+    }).pipe(Effect.orElseSucceed(() => true));
     const explicitRequested =
       input.explicitDeliveryChatId !== undefined && input.explicitDeliveryChatId !== null;
     const explicitChatId = optionalTrimmed(input.explicitDeliveryChatId);
@@ -2652,6 +2703,7 @@ const make = Effect.gen(function* () {
         authorKind: "worker",
         authorId: worker.worker_id,
         body,
+        ...(retainedOnly ? { touchActivity: false } : {}),
         ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
       });
       return {
@@ -2664,6 +2716,7 @@ const make = Effect.gen(function* () {
         sessionId: explicitChatId,
         destination: explicitChat.kind === "home" ? "home" : "chat",
         handedOver: false,
+        retainedOnly,
       } satisfies WorkerReportRouteResult;
     }
 
@@ -2699,6 +2752,7 @@ const make = Effect.gen(function* () {
       authorKind: "worker",
       authorId: worker.worker_id,
       body,
+      ...(retainedOnly ? { touchActivity: false } : {}),
       ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
     });
     return {
@@ -2711,6 +2765,7 @@ const make = Effect.gen(function* () {
       sessionId: route.sessionId,
       destination,
       handedOver,
+      retainedOnly,
     } satisfies WorkerReportRouteResult;
   });
 
