@@ -617,6 +617,7 @@ export const makeBotConnectorInboundDispatcher = (
         commandId: movedCommandId,
         chatId: movedHome.chatId,
         timeoutMs: 30_000,
+        source: "connector",
       }).pipe(
         Effect.mapError(errorMessageOf),
         Effect.catch((reason) =>
@@ -1312,9 +1313,28 @@ const recordForwardedRunOutcome = Effect.fn("BotRuntimeLayer.recordForwardedRunO
   },
 );
 
+/** Legacy rows have no stored source; only their command convention can keep bot mail out. */
+const legacyNonOwnerCommandPrefixes = [
+  "bot-automation:",
+  "bot-connector:",
+  "bot-look-around:",
+  "bot-tidy-up:",
+  "bot-group-turn:",
+  "bot-worker-",
+  "command:bot:outbox:",
+] as const;
+
+const segmentIsOwnerTurn = (segment: BotChatHistoryMirror.ChatHistorySegment): boolean => {
+  if (segment.source !== null) return segment.source === "owner";
+  const commandId = segment.commandId;
+  if (commandId === null || commandId.length === 0) return false;
+  return !legacyNonOwnerCommandPrefixes.some((prefix) => commandId.startsWith(prefix));
+};
+
 /**
- * The owner's own turns and the bot's replies to them, in order. A reply with no owner turn before
- * it belongs to another context and is left out; a turn is identified by its `commandId`.
+ * The owner's own turns and the bot's replies to them, in order. A turn is included only when its
+ * recorded business source says the owner started it: a model message's `user` role alone does not
+ * make a prompt, connector message, worker report or look-around an owner's voice.
  */
 const ownerChatLines = (
   segments: ReadonlyArray<BotChatHistoryMirror.ChatHistorySegment>,
@@ -1323,6 +1343,7 @@ const ownerChatLines = (
   const ownerTurnCommands = new Set<string>();
   let currentCommand: string | null = null;
   for (const segment of segments) {
+    if (!segmentIsOwnerTurn(segment)) continue;
     const text = segment.text.replace(/\s+/g, " ").trim();
     if (segment.commandId !== null && segment.commandId.length > 0) {
       currentCommand = segment.commandId;
@@ -2739,6 +2760,8 @@ export interface BotCoordinatorTurnInput {
    * the turn, so a moved bot keeps its tool restrictions (#7).
    */
   readonly sessionMode?: BotTurnSessionMode | null | undefined;
+  /** The real business source of the turn; carried to the executor and back into H's mirror. */
+  readonly source?: BotCoordinatorSwitch.BotSwitchTurnSource | null | undefined;
 }
 
 /** The two per-turn session modes the tool policy understands. */
@@ -2821,6 +2844,7 @@ const buildTurnHistoryEvents = (input: {
   readonly userMessageId: string;
   readonly text: string;
   readonly runId: string;
+  readonly source?: BotChatHistoryMirror.ChatHistorySource | undefined;
   readonly messages: ReadonlyArray<{
     readonly id: unknown;
     readonly role: string;
@@ -2848,6 +2872,7 @@ const buildTurnHistoryEvents = (input: {
       originEventId: `${input.commandId}:user`,
       originSeq: 0,
       role: "user",
+      ...(input.source === undefined ? {} : { source: input.source }),
       commandId: input.commandId,
       messageId: input.userMessageId,
       text: input.text,
@@ -2858,6 +2883,7 @@ const buildTurnHistoryEvents = (input: {
       originEventId: `${input.commandId}:assistant`,
       originSeq: 1,
       role: "assistant",
+      ...(input.source === undefined ? {} : { source: input.source }),
       commandId: input.commandId,
       messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
       text: reply?.text?.trim() ?? "",
@@ -3026,10 +3052,18 @@ const toMirroredChatEvent = (
   const commandId = readMirroredString(record, "commandId", "command_id");
   const messageId = readMirroredString(record, "messageId", "message_id");
   const status = readMirroredString(record, "status");
+  const rawSource = readMirroredString(record, "source");
+  const source =
+    rawSource === null
+      ? null
+      : (BotChatHistoryMirror.CHAT_HISTORY_SOURCES as ReadonlyArray<string>).includes(rawSource)
+        ? (rawSource as BotChatHistoryMirror.ChatHistorySource)
+        : "other";
   return {
     originEventId,
     originSeq,
     role: role as BotChatHistoryMirror.ChatHistoryRole,
+    source,
     commandId,
     messageId,
     text,
@@ -3171,6 +3205,8 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       );
     }
     const userMessageId = `bot-switch-user-message:${input.commandId}`;
+    const source =
+      input.source ?? BotCoordinatorSwitch.botSwitchTurnSourceFromCommandId(input.commandId);
     // The shared runner owns the wait, the timeout-interrupt rule and reply settlement, so this
     // path and the peer path can never disagree about what a finished run means.
     const turn = yield* BotTurnRunner.runBotTurn({
@@ -3188,7 +3224,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
             text: input.text,
             attachments: [],
             mode: "queue",
-            createdBy: "user",
+            createdBy: source === "owner" ? "user" : "agent",
             creationSource: "server",
           })
           .pipe(
@@ -3227,6 +3263,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
       userMessageId,
       text: input.text,
       runId,
+      source,
       messages: projection.messages,
     });
     return {
@@ -3432,6 +3469,8 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         // The per-turn session mode travels with the intent so B applies it locally (#7).
         ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
+        // The business source travels too, so B's native turn and H's mirror keep it.
+        ...(input.source === undefined ? {} : { source: input.source }),
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
@@ -5213,12 +5252,7 @@ export const makeBotTidyUpModelTurn = (options: {
 };
 
 /**
- * Scheduler startup and thread observation share the bot runtime's single database.
- * With bot persistence off (or a failed startup) the services fail on use without
- * registering a scheduler source or opening any file, so bots never stop the server.
- */
-/**
- * Records a completed local owner turn into the chat history mirror, so a bot chat on this
+ * Records a completed local conversation turn into the chat history mirror, so a bot chat on this
  * machine reaches the same history tidy-up reads as a forwarded turn. Best-effort: a mirror
  * problem never fails the native turn.
  */
@@ -5233,7 +5267,7 @@ const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerT
     },
     input: BotUpstreamHooks.BotTurnCompletedInput,
   ) {
-    if (input.status !== "completed" || !input.ownerTurn) return;
+    if (input.status !== "completed") return;
     if (services.threadManagement === undefined || services.mirror === undefined) return;
     const role = yield* services.conversation
       .resolveThreadRole(input.environmentId, input.threadId)
@@ -5253,6 +5287,7 @@ const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerT
       (message) => String(message.id) === String(run.userMessageId),
     );
     if (userMessage === undefined) return;
+    const source = localChatTurnSource(input, userMessage);
     const assistantMessages = projection.messages.filter(
       (message) =>
         message.role === "assistant" &&
@@ -5265,6 +5300,7 @@ const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerT
         originEventId: `${String(input.runId)}:user`,
         originSeq: 0,
         role: "user",
+        source,
         commandId: String(input.runId),
         messageId: String(userMessage.id),
         text: userMessage.text,
@@ -5275,6 +5311,7 @@ const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerT
         originEventId: `${String(input.runId)}:assistant:${String(message.id)}`,
         originSeq: index + 1,
         role: "assistant" as const,
+        source,
         commandId: String(input.runId),
         messageId: String(message.id),
         text: message.text,
@@ -5306,10 +5343,33 @@ const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerT
   },
 );
 
+/** The source of a local native turn, read from the real message and its send purpose. */
+const localChatTurnSource = (
+  input: BotUpstreamHooks.BotTurnCompletedInput,
+  userMessage: {
+    readonly id: unknown;
+    readonly createdBy?: string | undefined;
+    readonly notification?: unknown;
+    readonly scheduledTaskId?: unknown;
+    readonly delegatedCompletion?: unknown;
+  },
+): BotChatHistoryMirror.ChatHistorySource => {
+  if (input.ownerTurn) return "owner";
+  const id = String(userMessage.id);
+  if (id.startsWith("bot-automation-message:")) return "automation";
+  if (id.startsWith("bot-connector-message:")) return "connector";
+  if (id.startsWith("bot-look-around-message:")) return "look_around";
+  if (id.startsWith("bot-tidy-up-message:")) return "tidy_up";
+  if (id.startsWith("bot-group-turn-message:")) return "group";
+  if (id.includes("worker")) return "worker";
+  if (id.startsWith("outbox-message:")) return "system";
+  return "other";
+};
+
 /**
- * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
- * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
- * group rooms are excluded, since they are not personal memory (spec M10).
+ * Scheduler startup and thread observation share the bot runtime's single database.
+ * With bot persistence off (or a failed startup) the services fail on use without
+ * registering a scheduler source or opening any file, so bots never stop the server.
  */
 export const makeBotTidyUpChatsReader = (options: {
   readonly repository: BotRepository.BotRepository["Service"];
@@ -5519,6 +5579,7 @@ export const layerServerIntegrations: Layer.Layer<
               text,
               commandId,
               chatId: chat.chatId,
+              source: "automation",
             }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
             // #6: a forwarded run needs its own H-side result row, or a lost reply leaves the
             // automation with nothing to reconcile and a frozen action to re-fire.
@@ -5781,6 +5842,7 @@ export const layerServerIntegrations: Layer.Layer<
             chatId: home.chatId,
             // A look keeps its read-only mode on whichever machine runs it.
             sessionMode: "look_around",
+            source: "look_around",
           }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
           // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
           yield* recordForwardedRunOutcome({

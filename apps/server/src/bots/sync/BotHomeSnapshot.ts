@@ -16,6 +16,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import { BotEpochStaleError } from "./BotCoordinatorSwitch.ts";
 import { BotSwitchPeerError, type PreflightChecks } from "./BotCoordinatorSwitch.ts";
+import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
 
 export { BotEpochStaleError };
 export { BotSwitchPeerError };
@@ -469,6 +470,19 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
    * row (#7).
    */
   readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
+  /** Who started this turn; travels so the executor and H keep the real business source. */
+  readonly source?:
+    | "owner"
+    | "automation"
+    | "connector"
+    | "worker"
+    | "look_around"
+    | "tidy_up"
+    | "group"
+    | "system"
+    | "other"
+    | null
+    | undefined;
 }
 
 /** What the executing machine's runner decided a finished run produced. */
@@ -2112,6 +2126,7 @@ const ExecuteTurnRequestPayloadSchema = Schema.Struct({
   target: Schema.optionalKey(Schema.NullOr(ExecuteTurnTargetPayloadSchema)),
   timeoutMs: Schema.optionalKey(Schema.Number),
   sessionMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  source: Schema.optionalKey(Schema.NullOr(Schema.String)),
   grant: Schema.optionalKey(Schema.String),
 });
 
@@ -2775,6 +2790,11 @@ export const createBotSwitchPeerHttpHandler = (
         payload.sessionMode === "look_around" || payload.sessionMode === "reply_only"
           ? payload.sessionMode
           : null;
+      const turnSource = (
+        BotCoordinatorSwitch.BOT_SWITCH_TURN_SOURCES as ReadonlyArray<string>
+      ).includes(payload.source ?? "")
+        ? (payload.source as BotCoordinatorSwitch.BotSwitchTurnSource)
+        : null;
       const output = yield* options.executeLocalTurn({
         targetMachineId: payload.targetMachineId,
         botId: payload.botId,
@@ -2785,6 +2805,7 @@ export const createBotSwitchPeerHttpHandler = (
           ? {}
           : { target: payload.target }),
         sessionMode,
+        ...(turnSource === null ? {} : { source: turnSource }),
         ...(payload.timeoutMs === undefined ? {} : { timeoutMs: payload.timeoutMs }),
         ...(request.verifiedRequest === undefined
           ? {}

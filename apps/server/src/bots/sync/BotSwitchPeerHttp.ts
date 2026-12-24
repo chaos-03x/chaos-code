@@ -30,7 +30,10 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import {
   BOT_SWITCH_PEER_MAX_BODY_BYTES,
+  BOT_SWITCH_TURN_SOURCES,
+  botSwitchTurnSourceFromCommandId,
   makeCoordinatorConfirmation,
+  type BotSwitchTurnSource,
   type CoordinatorConfirmationRequest,
 } from "./BotCoordinatorSwitch.ts";
 import {
@@ -2935,6 +2938,12 @@ export const makeExecuteLocalTurn =
         return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
       }
       const userMessageId = `bot-switch-user-message:${input.commandId}`;
+      const source: BotSwitchTurnSource =
+        input.source !== undefined &&
+        input.source !== null &&
+        (BOT_SWITCH_TURN_SOURCES as ReadonlyArray<string>).includes(input.source)
+          ? input.source
+          : botSwitchTurnSourceFromCommandId(input.commandId);
       // The intent's session mode lands on this machine before the turn is sent, so a moved bot
       // keeps its per-turn tool restrictions (#7).
       if (input.sessionMode !== undefined && input.sessionMode !== null) {
@@ -2974,7 +2983,7 @@ export const makeExecuteLocalTurn =
               text: input.text,
               attachments: [],
               mode: "queue",
-              createdBy: "user",
+              createdBy: source === "owner" ? "user" : "agent",
               creationSource: "server",
             })
             .pipe(
@@ -3009,6 +3018,7 @@ export const makeExecuteLocalTurn =
           originEventId: `${input.commandId}:user`,
           originSeq: 0,
           role: "user",
+          source,
           commandId: input.commandId,
           messageId: userMessageId,
           text: input.text,
@@ -3019,6 +3029,7 @@ export const makeExecuteLocalTurn =
           originEventId: `${input.commandId}:assistant`,
           originSeq: 1,
           role: "assistant",
+          source,
           commandId: input.commandId,
           messageId: reply === undefined ? `${input.commandId}:assistant` : String(reply.id),
           text: turn.settlement.finalText,

@@ -347,6 +347,31 @@ export interface BotSwitchExecuteTurnTarget {
   readonly generation?: number;
 }
 
+export const BOT_SWITCH_TURN_SOURCES = [
+  "owner",
+  "automation",
+  "connector",
+  "worker",
+  "look_around",
+  "tidy_up",
+  "group",
+  "system",
+  "other",
+] as const;
+export type BotSwitchTurnSource = (typeof BOT_SWITCH_TURN_SOURCES)[number];
+
+/** A turn's real source, for callers whose intent predates the explicit field. */
+export const botSwitchTurnSourceFromCommandId = (commandId: string): BotSwitchTurnSource => {
+  if (commandId.startsWith("bot-automation:")) return "automation";
+  if (commandId.startsWith("bot-connector:")) return "connector";
+  if (commandId.startsWith("bot-look-around:")) return "look_around";
+  if (commandId.startsWith("bot-tidy-up:")) return "tidy_up";
+  if (commandId.startsWith("bot-group-turn:")) return "group";
+  if (commandId.startsWith("command:bot:outbox:")) return "system";
+  if (commandId.startsWith("bot-worker-")) return "worker";
+  return "owner";
+};
+
 export interface BotSwitchExecuteTurnInput {
   readonly targetMachineId: string;
   readonly botId: string;
@@ -357,6 +382,8 @@ export interface BotSwitchExecuteTurnInput {
   readonly timeoutMs?: number;
   /** The turn's session mode, applied on the executing machine before its thread is used (#7). */
   readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
+  /** Who started this turn: keeps automation, connector, worker and look-around out of owner voice. */
+  readonly source?: BotSwitchTurnSource | null | undefined;
 }
 
 export interface BotSwitchExecuteTurnResult {
@@ -907,6 +934,7 @@ export const executeRemoteBotTurn = (
       target: input.target,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
+      ...(input.source === undefined ? {} : { source: input.source }),
       ...(target.request === undefined ? {} : { request: target.request }),
     },
     decode: decodeExecuteTurnResult,
