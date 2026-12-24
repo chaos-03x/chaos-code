@@ -3517,7 +3517,7 @@ it.effect("a PR watch whose wake channel cannot be armed writes nothing and says
       expect(armed.isError, "an unpaired GitHub account must refuse the watch").toBe(true);
       expect(failure).toMatchObject({ _tag: "OrchestratorMcpFailure", code: "invalid_request" });
       // The model must be able to act on the message: tell the owner, promise nothing.
-      expect(String(failure?.["message"])).toContain("github");
+      expect(String(failure?.["message"]).toLowerCase()).toContain("github");
       // Nothing was written: no watch that can never fire, and no wait standing on it.
       expect(yield* prWatchRows("owner/repo#61")).toHaveLength(0);
       expect(yield* countWaits("bot-1")).toBe(0);
@@ -3622,18 +3622,17 @@ it.effect("a worker session can arm a PR watch before any write", () =>
       });
       const workerScope = threadScope(workerThreadId, workerSessionId);
 
-      const created = yield* callTool(
-        "bot_item_create",
-        { clientRequestId: "item-worker-watch", title: "Worker arms its own watch" },
-        workerScope,
-      );
-      expect(created.isError).toBe(false);
-      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+      // bot_item_create is not a worker tool, so the item a worker watches is seeded directly.
+      const repository = yield* BotRepository.BotRepository;
+      const item = yield* repository.createItem({
+        botId: "bot-1",
+        title: "Worker arms its own watch",
+      });
 
       const armed = yield* callTool(
         "bot_wait_upsert",
         {
-          itemId,
+          itemId: item.itemId,
           kind: "external_ci",
           reason: "Watching pull request owner/repo#63 at 99998888",
           prKey: "owner/repo#63",

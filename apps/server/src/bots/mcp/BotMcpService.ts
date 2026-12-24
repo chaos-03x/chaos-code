@@ -63,7 +63,6 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -3326,12 +3325,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   /**
    * A watch only records deliveries; a wake needs an active GitHub event automation that
    * `deliverPrWatchEvent` matches on, so arming a watch guarantees that channel exists.
-   * Best-effort: the caller's wait and watch are already committed, so only an interrupt escapes.
+   * Strict on purpose: with nothing written yet, a channel that cannot be armed must refuse the
+   * watch rather than commit one that can never fire.
    */
-  const ensurePrWatchWakeChannel = Effect.fnUntraced(function* (
-    botId: string,
-    chatId: string | null,
-  ) {
+  const armPrWatchWakeChannel = Effect.fnUntraced(function* (botId: string, chatId: string | null) {
     const automationService = yield* resolveAutomationService();
     const automations = yield* automationService
       .listAutomations(botId)
@@ -3362,15 +3359,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         },
       })
       .pipe(
+        // An unpaired GitHub account must reach the model as advice, not a silent no-op.
+        Effect.catchTags({
+          BotAutomationConnectorMissingError: () =>
+            Effect.fail(
+              invalidRequest(
+                "GitHub is not connected for this bot, so a pull request cannot be watched. Tell your owner to connect GitHub, and do not promise to watch until it is connected.",
+              ),
+            ),
+        }),
         Effect.mapError(mapAutomationFailure),
-        // A bot with no paired GitHub account, an id already owned elsewhere, or a storage hiccup
-        // all leave the watch itself intact; only the wake channel is missing, and the log says so.
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Could not arm a PR watch wake channel", { botId, cause }),
-        ),
-        Effect.asVoid,
       );
   });
 
@@ -3378,7 +3376,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitUpsertInput,
   ) {
-    const result = yield* withBotWrite(
+    // The wake channel is armed before any write: a watch that could never fire must not exist,
+    // and a failure here has nothing to roll back. Binding resolution is read-mode outside the
+    // write transaction, so it cannot deadlock the single-connection store.
+    if (optionalTrimmed(input.prKey) !== null) {
+      const caller = yield* authorizeBotAction(scope, input, "read", "worker");
+      yield* armPrWatchWakeChannel(caller.botId, null);
+    }
+    return yield* withBotWrite(
       scope,
       input,
       (sql, binding) =>
@@ -3484,12 +3489,6 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         }),
       { access: "worker" },
     );
-    // Arming a watch also guarantees the wake channel the preamble promises: a watch records
-    // deliveries, but only an active GitHub event automation wakes the model.
-    if (optionalTrimmed(input.prKey) !== null) {
-      yield* ensurePrWatchWakeChannel(result.botId, null);
-    }
-    return result;
   });
 
   const resolveWait = Effect.fn("BotMcpService.resolveWait")(function* (
