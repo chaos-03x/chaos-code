@@ -18,6 +18,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -3564,6 +3565,69 @@ it.effect("a failing wake channel never fails the watch that was already committ
       expect(yield* countWaits("bot-1")).toBe(1);
       // Proof the channel really failed rather than quietly succeeding: bot-1 still owns none.
       expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a PR watch with no stated deadline still expires after two hours", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      yield* pairGithubConnector("bot-1");
+
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-default-deadline", title: "Watch without a deadline" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      // The preamble promises a two-hour default, so a watch the bot does not time-box must still
+      // end instead of waiting forever.
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#51 at dddd4444",
+          prKey: "owner/repo#51",
+          headSha: "dddd4444",
+        },
+        boundScope,
+      );
+      expect(armed.isError).toBe(false);
+
+      const watches = yield* prWatchRows("owner/repo#51");
+      expect(watches).toHaveLength(1);
+      const deadlineAt = watches[0]?.deadline_at ?? null;
+      expect(deadlineAt).not.toBeNull();
+      const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
+      const deadlineMillis =
+        deadlineAt === null ? 0 : DateTime.toEpochMillis(DateTime.makeUnsafe(deadlineAt));
+      const expectedMillis = nowMillis + 2 * 60 * 60 * 1000;
+      expect(Math.abs(deadlineMillis - expectedMillis)).toBeLessThan(5 * 60 * 1000);
+
+      // The wait the bot sees carries the same deadline, not a bare null.
+      expect((armed.structuredContent as { wait: { dueAt: string | null } }).wait.dueAt).toBe(
+        deadlineAt,
+      );
+
+      // And the deadline really ends it.
+      const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+      const expired = yield* bridge.expireDueWatches(
+        DateTime.formatIso(
+          DateTime.makeUnsafe(DateTime.toEpochMillis(DateTime.makeUnsafe(deadlineAt!)) + 60_000),
+        ),
+      );
+      expect(expired).toHaveLength(1);
+      expect(expired[0]?.endReason).toBe("deadline_expired");
+      const afterExpiry = yield* prWatchRows("owner/repo#51");
+      expect(afterExpiry[0]).toMatchObject({ status: "expired", end_reason: "deadline_expired" });
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );

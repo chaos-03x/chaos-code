@@ -99,6 +99,12 @@ import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 
+/**
+ * How long a pull request watch lives when the bot states no deadline. The preamble promises the
+ * model a two-hour default, so an un-timed PR watch must still end instead of waiting forever.
+ */
+const PR_WATCH_DEFAULT_HORIZON_HOURS = 2;
+
 const BOT_MCP_COLUMNS: ReadonlyArray<{
   readonly table: "bots" | "bot_session_bindings" | "bot_home_files" | "bot_memory_revisions";
   readonly column: string;
@@ -3403,6 +3409,20 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               });
             }
           }
+          // A PR watch the bot did not time-box still gets the default the preamble promises.
+          // Ordinary waits keep their own semantics: this only fills a missing due date on the
+          // pull request path.
+          const watchInput: BotWaitUpsertInput =
+            prKey === null || optionalTrimmed(input.dueAt) !== null
+              ? input
+              : {
+                  ...input,
+                  dueAt: DateTime.formatIso(
+                    DateTime.add(yield* DateTime.now, {
+                      hours: PR_WATCH_DEFAULT_HORIZON_HOURS,
+                    }),
+                  ),
+                };
           // A pull request owns one active watch. Asking again for the same commit refreshes it;
           // asking at the new commit a worker pushed moves that watch instead of growing a second
           // one, so the previous commit's events stop waking the bot.
@@ -3429,7 +3449,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const wait = yield* upsertWaitWithSql(
             sql,
             binding.botId,
-            ownedWaitId === undefined ? input : { ...input, waitId: ownedWaitId },
+            ownedWaitId === undefined ? watchInput : { ...watchInput, waitId: ownedWaitId },
           );
           if (prKey === null || headSha === null || Option.isNone(bridge)) {
             return { botId: binding.botId, epoch: binding.epoch, wait };
