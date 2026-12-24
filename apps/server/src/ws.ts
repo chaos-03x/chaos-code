@@ -4171,6 +4171,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               WHERE bot_id = ${input.botId}
                 AND delivered_at IS NULL
                 AND result_state IN ('success', 'quiet', 'failed', 'interrupted')
+                -- A settlement that suppressed delivery delivered itself through its own business
+                -- write (a forwarded tidy-up applies its memory ops on H), so nothing is owed.
+                AND COALESCE(json_extract(evidence_json, '$.deliverySuppressed'), 0) != 1
               ORDER BY updated_at DESC, outcome_id DESC
               LIMIT ${BOT_WORKSPACE_UNDELIVERED_RESULT_LIMIT}
             `;

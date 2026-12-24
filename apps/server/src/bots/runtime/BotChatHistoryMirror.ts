@@ -259,8 +259,9 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
       completed_at TEXT NOT NULL
     )
   `;
-  // The mirror owns this table but V8 owns these columns. Both add them idempotently so a fresh
-  // store and an upgraded one converge whichever runs first.
+  // The mirror owns this table but V8 owns the home-order columns. Both add them idempotently so
+  // a fresh store and an upgraded one converge whichever runs first. `source` is the mirror's own
+  // column, so an upgraded store needs it here or every write that names it fails.
   const columns = yield* sql<{ readonly name: string }>`
     SELECT name FROM pragma_table_info(${"bot_chat_history_segments"})
   `;
@@ -269,6 +270,7 @@ export const initBotChatHistoryMirrorSchema: Effect.Effect<
     ["home_seq", "INTEGER"],
     ["home_order_state", "TEXT"],
     ["home_seq_origin", "TEXT"],
+    ["source", "TEXT"],
   ] as const) {
     if (existing.has(column)) continue;
     yield* sql.unsafe(`ALTER TABLE bot_chat_history_segments ADD COLUMN ${column} ${definition}`);
