@@ -3366,6 +3366,99 @@ it.effect("a watched pull request keeps waking the bot after a server restart", 
   ),
 );
 
+it.effect("two bots on one machine each watch their own pull request", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      const secondThreadId = ThreadId.make("thread-bot-bound-2");
+      const secondProviderSessionId = "session-bot-bound-2";
+      const secondScope = threadScope(secondThreadId, secondProviderSessionId);
+
+      yield* seedBot("bot-1");
+      yield* seedBot("bot-2");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      // The second bot runs on the same machine and shares the same bot database.
+      yield* bindSession({
+        botId: "bot-2",
+        threadId: secondThreadId,
+        providerSessionId: secondProviderSessionId,
+      });
+      yield* pairGithubConnector("bot-1");
+      yield* pairGithubConnector("bot-2");
+
+      const items = new Map<string, string>();
+      for (const [botId, scope, requestId] of [
+        ["bot-1", boundScope, "item-watch-bot-1"],
+        ["bot-2", secondScope, "item-watch-bot-2"],
+      ] as const) {
+        const created = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: requestId, title: `Watch a pull request for ${botId}` },
+          scope,
+        );
+        expect(created.isError).toBe(false);
+        items.set(botId, (created.structuredContent as { item: { itemId: string } }).item.itemId);
+      }
+      const prByBot = new Map([
+        ["bot-1", "owner/repo#31"],
+        ["bot-2", "owner/repo#32"],
+      ]);
+
+      for (const [botId, scope, headSha] of [
+        ["bot-1", boundScope, "aaaa1111"],
+        ["bot-2", secondScope, "bbbb2222"],
+      ] as const) {
+        const prKey = prByBot.get(botId)!;
+        const armed = yield* callTool(
+          "bot_wait_upsert",
+          {
+            itemId: items.get(botId)!,
+            kind: "external_ci",
+            reason: `Watching pull request ${prKey} at ${headSha}`,
+            prKey,
+            headSha,
+          },
+          scope,
+        );
+        expect(
+          armed.isError,
+          `${botId} could not arm its own watch: ${JSON.stringify(declaredFailure(armed))}`,
+        ).toBe(false);
+        const watches = yield* prWatchRows(prKey);
+        expect(watches).toHaveLength(1);
+        expect(watches[0]).toMatchObject({ bot_id: botId, head_sha: headSha, status: "active" });
+      }
+
+      // The production hook chain, mounted exactly as server.ts mounts it.
+      const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+      const deliverUpstream = (event: BotUpstreamHooks.BotPrWatchEvent) =>
+        Effect.gen(function* () {
+          const eventHook = yield* BotUpstreamHooks.BotPrWatchEventHook;
+          yield* eventHook.onPullRequestEvent(event);
+        }).pipe(Effect.provide(BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge)));
+
+      for (const [botId, headSha] of [
+        ["bot-1", "aaaa1111"],
+        ["bot-2", "bbbb2222"],
+      ] as const) {
+        yield* deliverUpstream({
+          threadId: boundThreadId,
+          projectId: null,
+          prKey: prByBot.get(botId)!,
+          headSha,
+          eventKind: "ci_failed",
+        });
+        const wakes = yield* prWatchWakeRuns(botId, prByBot.get(botId)!);
+        expect(wakes).toHaveLength(1);
+        expect(wakes[0]).toMatchObject({ event_kind: "ci_failed", head_sha: headSha });
+      }
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
 it.effect("asks the owner by creating a needs_you item and wait atomically", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
