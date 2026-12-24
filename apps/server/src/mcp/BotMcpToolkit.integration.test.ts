@@ -3485,7 +3485,47 @@ it.effect("two bots on one machine each watch their own pull request", () =>
   ),
 );
 
-it.effect("a failing wake channel never fails the watch that was already committed", () =>
+it.effect("a PR watch whose wake channel cannot be armed writes nothing and says why", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      // No GitHub account is paired for this bot, so nothing could ever wake it.
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-channel-unpaired", title: "Watch with GitHub disconnected" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#61 at eeee5555",
+          prKey: "owner/repo#61",
+          headSha: "eeee5555",
+        },
+        boundScope,
+      );
+      const failure = declaredFailure(armed);
+      expect(armed.isError, "an unpaired GitHub account must refuse the watch").toBe(true);
+      expect(failure).toMatchObject({ _tag: "OrchestratorMcpFailure", code: "invalid_request" });
+      // The model must be able to act on the message: tell the owner, promise nothing.
+      expect(String(failure?.["message"])).toContain("github");
+      // Nothing was written: no watch that can never fire, and no wait standing on it.
+      expect(yield* prWatchRows("owner/repo#61")).toHaveLength(0);
+      expect(yield* countWaits("bot-1")).toBe(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a PR watch whose wake channel id belongs elsewhere writes nothing", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
       yield* seedBot("bot-1");
@@ -3496,8 +3536,7 @@ it.effect("a failing wake channel never fails the watch that was already committ
         providerSessionId: boundProviderSessionId,
       });
       yield* pairGithubConnector("bot-1");
-      // Another bot already owns the id this bot's wake channel would take, so arming it fails for
-      // sure. The wait and watch are the caller's contract; the channel is best-effort.
+      // Another bot already owns the id this bot's wake channel would take.
       const db = yield* BotDatabase.BotDatabase;
       yield* db.transaction(
         Effect.flatMap(
@@ -3535,7 +3574,7 @@ it.effect("a failing wake channel never fails the watch that was already committ
 
       const created = yield* callTool(
         "bot_item_create",
-        { clientRequestId: "item-channel-fails", title: "Watch despite a broken channel" },
+        { clientRequestId: "item-channel-taken", title: "Watch with a taken channel id" },
         boundScope,
       );
       const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
@@ -3545,26 +3584,71 @@ it.effect("a failing wake channel never fails the watch that was already committ
         {
           itemId,
           kind: "external_ci",
-          reason: "Watching pull request owner/repo#41 at cccc3333",
-          prKey: "owner/repo#41",
-          headSha: "cccc3333",
+          reason: "Watching pull request owner/repo#62 at ffff6666",
+          prKey: "owner/repo#62",
+          headSha: "ffff6666",
         },
         boundScope,
       );
+      expect(armed.isError, "a channel that cannot be armed must refuse the watch").toBe(true);
+      expect(yield* prWatchRows("owner/repo#62")).toHaveLength(0);
+      expect(yield* countWaits("bot-1")).toBe(0);
+      // The other bot's automation is untouched.
+      expect(yield* prWatchWakeAutomations("bot-2")).toHaveLength(1);
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a worker session can arm a PR watch before any write", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* pairGithubConnector("bot-1");
+      const store = yield* ThreadControlStore.ThreadControlStore;
+      const workerThreadId = ThreadId.make("thread-worker-watch");
+      const workerSessionId = "session-worker-watch";
+      // Worker sessions use `access: "worker"`, so the pre-write binding resolution must accept
+      // exactly what the write path accepts.
+      yield* store.bindToBot(environmentId, workerThreadId, "bot-1", "worker-b1", 0);
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: workerThreadId,
+        providerSessionId: workerSessionId,
+        bindingId: "worker-b1",
+        epoch: 1,
+        roleKind: "work",
+        controlVersion: 1,
+      });
+      const workerScope = threadScope(workerThreadId, workerSessionId);
+
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-worker-watch", title: "Worker arms its own watch" },
+        workerScope,
+      );
+      expect(created.isError).toBe(false);
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#63 at 99998888",
+          prKey: "owner/repo#63",
+          headSha: "99998888",
+        },
+        workerScope,
+      );
       expect(
         armed.isError,
-        `a missing wake channel must not fail the watch: ${JSON.stringify(declaredFailure(armed))}`,
+        `a worker session must be able to arm a watch: ${JSON.stringify(declaredFailure(armed))}`,
       ).toBe(false);
-      const watches = yield* prWatchRows("owner/repo#41");
+      const watches = yield* prWatchRows("owner/repo#63");
       expect(watches).toHaveLength(1);
-      expect(watches[0]).toMatchObject({
-        bot_id: "bot-1",
-        head_sha: "cccc3333",
-        status: "active",
-      });
-      expect(yield* countWaits("bot-1")).toBe(1);
-      // Proof the channel really failed rather than quietly succeeding: bot-1 still owns none.
-      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+      expect(watches[0]).toMatchObject({ bot_id: "bot-1", head_sha: "99998888", status: "active" });
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(1);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
