@@ -5427,27 +5427,61 @@ export const makeBotTidyUpChatsReader = (options: {
     if (mirror === undefined) {
       return yield* unreadable("the chat history mirror is unavailable on this machine");
     }
-    const selected = eligible
-      .filter((chat) => {
-        const latest = latestByChat.get(chat.chatId);
-        return latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis;
-      })
-      .sort((left, right) => {
-        const leftAt = latestByChat.get(left.chatId) ?? 0;
-        const rightAt = latestByChat.get(right.chatId) ?? 0;
-        return rightAt - leftAt;
-      })
-      .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
-    const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
-    for (const chat of selected) {
+    // Oldest first, so a bounded read covers a contiguous window: when capacity stops the run,
+    // the watermark can stop at the last covered chat and newer chats wait for the next run.
+    const candidates = eligible
+      .map((chat) => ({
+        chat,
+        latestAt: latestByChat.get(chat.chatId) ?? Number.NaN,
+      }))
+      .filter(
+        (candidate) =>
+          Number.isFinite(candidate.latestAt) &&
+          candidate.latestAt >= input.fromMillis &&
+          candidate.latestAt <= input.throughMillis,
+      )
+      .sort(
+        (left, right) =>
+          left.latestAt - right.latestAt || left.chat.chatId.localeCompare(right.chat.chatId),
+      );
+    const selected: Array<{
+      readonly chat: BotMemoryTidyUpOps.TidyUpChat;
+      readonly latestAt: number;
+    }> = [];
+    let truncated = false;
+    for (const candidate of candidates) {
+      if (selected.length >= BotMemoryTidyUpOps.TIDY_UP_CHATS.max) {
+        truncated = true;
+        break;
+      }
       const segments = yield* mirror
-        .readChatHistory({ chatId: chat.chatId })
+        .readChatHistory({ chatId: candidate.chat.chatId })
         .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
       const lines = ownerChatLines(segments);
       if (lines.length === 0) continue;
-      result.push({ title: chat.title ?? null, lines });
+      const tidyChat: BotMemoryTidyUpOps.TidyUpChat = {
+        title: candidate.chat.title ?? null,
+        lines,
+        latestAtMillis: candidate.latestAt,
+      };
+      const bounded = BotMemoryTidyUpOps.boundTidyUpChats([
+        ...selected.map((entry) => entry.chat),
+        tidyChat,
+      ]);
+      if (!bounded.includes(tidyChat)) {
+        truncated = true;
+        break;
+      }
+      selected.push({ chat: tidyChat, latestAt: candidate.latestAt });
     }
-    return result;
+    // The prompt still reads newest chat first inside this batch.
+    const tidyChats = [...selected].reverse().map((entry) => entry.chat);
+    const coveredThroughMillis =
+      truncated && selected.length > 0 ? selected[selected.length - 1]?.latestAt : undefined;
+    return {
+      chats: tidyChats,
+      ...(coveredThroughMillis === undefined ? {} : { coveredThroughMillis }),
+    };
   });
   return readTidyUpChats;
 };

@@ -2608,3 +2608,208 @@ it.live("automation, connector, worker and look-around text never reaches the ow
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.live("never skips chats that missed one tidy-up's capacity", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-capacity-tidy-" });
+    const NOW = Date.parse("2027-02-03T10:00:00.000Z");
+    const nativeTurns = new Map<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >();
+    let launched = 0;
+    const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+      Layer.orDie,
+      Layer.provide(NodeServices.layer),
+    );
+    const environment = Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Capacity tidy bot",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "test",
+          capabilities: {},
+        } as never),
+      }),
+    );
+    const threads = Layer.succeed(
+      ThreadManagementService.ThreadManagementService,
+      ThreadManagementService.ThreadManagementService.of({
+        getThreadProjection: (threadId: ThreadId) =>
+          Effect.succeed(
+            (nativeTurns.get(String(threadId)) ?? {
+              runs: [],
+              messages: [],
+            }) as never,
+          ),
+        dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+    );
+    const launch = Layer.succeed(
+      ThreadLaunchService.ThreadLaunchService,
+      ThreadLaunchService.ThreadLaunchService.of({
+        launch: () =>
+          Effect.sync(() => {
+            launched += 1;
+            return {
+              threadId: ThreadId.make(`thread:capacity-tidy-${launched}`),
+              projection: {} as never,
+              resumed: false,
+            };
+          }),
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die(new Error("unused")),
+        prepareRun: () => Effect.void,
+      } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
+    );
+    const folders = Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-capacity-tidy-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-capacity-tidy-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-capacity-tidy-test"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-capacity-tidy-projects",
+        createNamedProject: () => Effect.die(new Error("unused")),
+      } as never),
+    );
+    const scheduler = Layer.succeed(
+      Scheduler.Scheduler,
+      Scheduler.Scheduler.of({ register: () => Effect.void }),
+    );
+    const hooks = BotRuntimeLayer.layerBotUpstreamHooks.pipe(
+      Layer.provide(runtime),
+      Layer.provide(environment),
+      Layer.provide(NodeServices.layer),
+    );
+    const prompts: Array<string> = [];
+    const automation = Layer.unwrap(
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+        return BotAutomationService.layerWithOptions({
+          localMachineId: String(environmentId),
+          readTidyUpChats: BotRuntimeLayer.makeBotTidyUpChatsReader({
+            repository,
+            database,
+            mirror,
+          }),
+          runTidyUpModelTurn: (input) =>
+            Effect.sync(() => {
+              prompts.push(input.prompt);
+              return "[]";
+            }),
+        });
+      }),
+    ).pipe(Layer.provide(runtime), Layer.provide(scheduler));
+    const app = Layer.mergeAll(
+      runtime,
+      environment,
+      threads,
+      launch,
+      folders,
+      scheduler,
+      ProviderRegistryMock.layer([provider]),
+      hooks,
+      automation,
+    ).pipe(Layer.provide(NodeServices.layer));
+
+    return yield* Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const repository = yield* BotRepository.BotRepository;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+      const automationService = yield* BotAutomationService.BotAutomationService;
+
+      const created = yield* conversation.createBot({ name: "Capacity bot" });
+      const botId = created.bot.botId;
+      for (let index = 1; index <= 21; index += 1) {
+        const side = yield* conversation.openSideChat({ botId, title: `Chat ${index}` });
+        const threadId = side.threadId;
+        assert.isNotNull(threadId);
+        if (threadId === null) return;
+        const runId = `run-capacity-${index}`;
+        const atMillis = NOW - (100 - index) * 1_000;
+        const userMessage = {
+          id: MessageId.make(`msg-capacity-${index}`),
+          threadId,
+          runId: RunId.make(runId),
+          role: "user",
+          text: `OWNER CHAT ${index}: remember fact number ${index}.`,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(atMillis),
+          createdBy: "user",
+          creationSource: "web",
+        };
+        const assistantMessage = {
+          id: MessageId.make(`msg-capacity-reply-${index}`),
+          threadId,
+          runId: RunId.make(runId),
+          role: "assistant",
+          text: `Noted fact ${index}.`,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(atMillis + 500),
+          createdBy: "agent",
+          creationSource: "provider",
+        };
+        nativeTurns.set(String(threadId), {
+          runs: [
+            {
+              id: RunId.make(runId),
+              threadId,
+              userMessageId: userMessage.id,
+              status: "completed",
+            },
+          ],
+          messages: [userMessage, assistantMessage],
+        });
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId,
+          runId: RunId.make(runId),
+          status: "completed",
+          ownerTurn: true,
+          hasAssistantReply: true,
+        });
+      }
+
+      yield* repository.writeHomeFile({
+        botId,
+        path: "MEMORY.md",
+        content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+        baseVersion: 0,
+        clientRequestId: "seed-memory-capacity-tidy",
+      });
+      yield* automationService.runTidyUp(botId, { nowMillis: NOW });
+      const first = prompts[0] ?? "";
+      assert.include(first, "remember fact number 1.");
+      assert.include(first, "remember fact number 20.");
+      assert.notInclude(first, "remember fact number 21.");
+
+      yield* automationService.runTidyUp(botId, { nowMillis: NOW + 60_000 });
+      const second = prompts[1] ?? "";
+      assert.include(second, "remember fact number 21.");
+    }).pipe(
+      Effect.provide(app),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
