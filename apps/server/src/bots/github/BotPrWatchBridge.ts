@@ -197,6 +197,8 @@ export interface RegisterPrWatchInput {
   readonly headSha: string;
   readonly deadlineAt?: string | null | undefined;
   readonly source?: PrWatchSource | undefined;
+  /** Reuse an existing wait row (the MCP wait the bot already asked for) instead of minting one. */
+  readonly waitId?: string | undefined;
 }
 
 export interface IngestPrEventInput {
@@ -747,7 +749,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
 
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const watchId = newWatchId();
-        const waitId = newWaitId();
+        const waitId = input.waitId?.trim() ? input.waitId.trim() : newWaitId();
         const wait = yield* repository.upsertWait({
           waitId,
           botId,

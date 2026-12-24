@@ -3121,23 +3121,9 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
         providerSessionId: boundProviderSessionId,
       });
 
-      // The wake channel the preamble points at: the bot's own GitHub event automation. Delivery
-      // refuses a bot with no paired GitHub account, so pair one first.
+      // The wake channel the preamble points at. Pairing a GitHub account is the owner's job; the
+      // bot only asks to watch, and arming the watch must be enough to wake it.
       yield* pairGithubConnector("bot-1");
-      const automationUpsert = yield* callTool(
-        "bot_automation_upsert",
-        {
-          automationId: "auto-pr-watch",
-          name: "PR watch",
-          timeZone: "UTC",
-          enabled: true,
-          eventSource: "github",
-          config: { prompt: "Read the pull request fresh, then continue its watch." },
-        },
-        boundScope,
-      );
-      expect(automationUpsert.isError).toBe(false);
-
       const created = yield* callTool(
         "bot_item_create",
         { clientRequestId: "item-pr-watch", title: "Watch PR owner/repo#12" },
@@ -3146,7 +3132,6 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
       const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
 
       // The only production entry the preamble offers for watching a pull request by hand.
-      // Commit 1 uses the arguments bot_wait_upsert documents today.
       const armed = yield* callTool(
         "bot_wait_upsert",
         {
@@ -3154,6 +3139,8 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
           kind: "external_ci",
           reason: "Watching pull request owner/repo#12 at 1a2b3c4d",
           dueAt: "2026-01-01T02:00:00.000Z",
+          prKey: "owner/repo#12",
+          headSha: "1a2b3c4d",
         },
         boundScope,
       );
@@ -3169,6 +3156,25 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
         status: "active",
         deadline_at: "2026-01-01T02:00:00.000Z",
       });
+
+      // Asking again for the same commit is the same watch, not a second one.
+      const rearmed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Still watching owner/repo#12 at 1a2b3c4d",
+          dueAt: "2026-01-01T02:00:00.000Z",
+          prKey: "owner/repo#12",
+          headSha: "1a2b3c4d",
+        },
+        boundScope,
+      );
+      expect(rearmed.isError).toBe(false);
+      const afterRepeat = yield* prWatchRows("owner/repo#12");
+      expect(afterRepeat).toHaveLength(1);
+      expect(afterRepeat[0]?.watch_id).toBe(watches[0]?.watch_id);
+      expect(yield* countWaits("bot-1")).toBe(1);
 
       // The production hook chain, mounted exactly as server.ts mounts it.
       const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
@@ -3204,6 +3210,94 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
       expect(yield* prWatchDeliveries("owner/repo#12")).toHaveLength(1);
       expect(yield* prWatchWakeRuns("bot-1", "owner/repo#12")).toHaveLength(1);
     }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a watched pull request keeps waking the bot after a server restart", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      let watchCount = 0;
+      yield* Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        yield* pairGithubConnector("bot-1");
+        const created = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "restart-item", title: "Watch PR through a restart" },
+          boundScope,
+        );
+        const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+        const armed = yield* callTool(
+          "bot_wait_upsert",
+          {
+            itemId,
+            kind: "external_ci",
+            reason: "Watching pull request owner/repo#21 at aaaabbbb",
+            prKey: "owner/repo#21",
+            headSha: "aaaabbbb",
+          },
+          boundScope,
+        );
+        expect(armed.isError).toBe(false);
+        expect(yield* prWatchRows("owner/repo#21")).toHaveLength(1);
+        // The restart boundary: a fresh process opens the same database.
+        yield* (yield* BotDatabase.BotDatabase).close;
+      }).pipe(Effect.provide(layerHarness(stateDir)));
+
+      yield* Effect.gen(function* () {
+        const watches = yield* prWatchRows("owner/repo#21");
+        watchCount = watches.length;
+        expect(watches).toHaveLength(1);
+        expect(watches[0]).toMatchObject({ status: "active", head_sha: "aaaabbbb" });
+
+        // The production hook chain in the new process still finds the watch and wakes once.
+        const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+        const visible = yield* bridge.listWatches({ prKey: "owner/repo#21", status: "active" });
+        expect(visible).toHaveLength(1);
+        const direct = yield* bridge.ingestPrEvent({
+          botId: "bot-1",
+          prKey: "owner/repo#21",
+          headSha: "aaaabbbb",
+          eventKind: "ci_failed",
+          source: "t3_watch",
+        });
+        expect(direct.reason).toBeNull();
+        expect(direct.delivered).toBe(true);
+        const deliverUpstream = (event: BotUpstreamHooks.BotPrWatchEvent) =>
+          Effect.gen(function* () {
+            const eventHook = yield* BotUpstreamHooks.BotPrWatchEventHook;
+            yield* eventHook.onPullRequestEvent(event);
+          }).pipe(Effect.provide(BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge)));
+
+        // A redelivery of the same commit after the restart is still one wake, not two.
+        yield* deliverUpstream({
+          threadId: boundThreadId,
+          projectId: null,
+          prKey: "owner/repo#21",
+          headSha: "aaaabbbb",
+          eventKind: "ci_failed",
+        });
+
+        expect(yield* prWatchDeliveries("owner/repo#21")).toHaveLength(1);
+        expect(yield* prWatchWakeRuns("bot-1", "owner/repo#21")).toHaveLength(1);
+
+        // A redelivery of the same commit after the restart is still one wake, not two.
+        yield* deliverUpstream({
+          threadId: boundThreadId,
+          projectId: null,
+          prKey: "owner/repo#21",
+          headSha: "aaaabbbb",
+          eventKind: "ci_failed",
+        });
+        expect(yield* prWatchDeliveries("owner/repo#21")).toHaveLength(1);
+        expect(yield* prWatchWakeRuns("bot-1", "owner/repo#21")).toHaveLength(1);
+      }).pipe(Effect.provide(layerHarness(stateDir)));
+      expect(watchCount).toBe(1);
+    }),
   ),
 );
 
