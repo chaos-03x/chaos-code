@@ -83,9 +83,8 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
 export const BOT_OUTBOX_AUTHORITIES = ["coordinator", "home"] as const;
 export type BotOutboxAuthority = (typeof BOT_OUTBOX_AUTHORITIES)[number];
 
-/** Retry backoff for a transient delivery failure: base · 3ⁿ, capped at `BOT_OUTBOX_MAX_ATTEMPTS`. */
+/** Retry backoff for a transient delivery failure: base · 3ⁿ. */
 export const BOT_OUTBOX_RETRY_BASE_MS = 10_000;
-export const BOT_OUTBOX_MAX_ATTEMPTS = 5;
 
 export const botOutboxBackoffMs = (attemptNumber: number): number =>
   BOT_OUTBOX_RETRY_BASE_MS * 3 ** Math.max(0, Math.min(attemptNumber - 1, 4));
@@ -704,6 +703,10 @@ export const enqueueWithBusinessEffect = <A, E, R>(
                 reason: "payload digest differs from the recorded action",
               });
             }
+            // The recorded authority is a delivery policy, not part of the action's identity: a
+            // store written before Home authority existed keeps `coordinator` on replay instead of
+            // refusing the same business key, and only rows enqueued after the upgrade can be
+            // `home`. Epoch fencing therefore stays exactly as strict as it was for old rows.
             if (
               existing.commandType !== normalized.commandType ||
               existing.targetThreadId !== normalized.targetThreadId ||
@@ -712,7 +715,6 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               existing.botEpoch !== normalized.botEpoch ||
               existing.controlVersion !== normalized.controlVersion ||
               existing.bindingId !== normalized.bindingId ||
-              existing.authority !== normalized.authority ||
               (normalized.commandId !== null &&
                 existing.commandId !== null &&
                 existing.commandId !== normalized.commandId)
