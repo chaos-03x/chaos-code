@@ -1951,6 +1951,20 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (input.status === "completed" && input.ownerTurn && input.hasAssistantReply) {
         yield* conversation.markKickoffDeliveredForHomeThread(input.environmentId, input.threadId);
       }
+      // The mirror is H's authoritative history for tidy-up; a local owner chat turn is recorded
+      // here too, not only turns forwarded from another machine.
+      yield* ingestLocalOwnerTurnHistory(
+        {
+          conversation,
+          threadManagement: Option.getOrUndefined(
+            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+          ),
+          mirror: Option.getOrUndefined(
+            yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+          ),
+        },
+        input,
+      );
       const runOutcomes = yield* Effect.serviceOption(BotRunOutcomeService.BotRunOutcomeService);
       if (Option.isNone(runOutcomes)) return;
       const threadManagement = yield* Effect.serviceOption(
@@ -5203,6 +5217,181 @@ export const makeBotTidyUpModelTurn = (options: {
  * With bot persistence off (or a failed startup) the services fail on use without
  * registering a scheduler source or opening any file, so bots never stop the server.
  */
+/**
+ * Records a completed local owner turn into the chat history mirror, so a bot chat on this
+ * machine reaches the same history tidy-up reads as a forwarded turn. Best-effort: a mirror
+ * problem never fails the native turn.
+ */
+const ingestLocalOwnerTurnHistory = Effect.fn("BotRuntimeLayer.ingestLocalOwnerTurnHistory")(
+  function* (
+    services: {
+      readonly conversation: BotConversationService.BotConversationService["Service"];
+      readonly threadManagement:
+        | ThreadManagementService.ThreadManagementService["Service"]
+        | undefined;
+      readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
+    },
+    input: BotUpstreamHooks.BotTurnCompletedInput,
+  ) {
+    if (input.status !== "completed" || !input.ownerTurn) return;
+    if (services.threadManagement === undefined || services.mirror === undefined) return;
+    const role = yield* services.conversation
+      .resolveThreadRole(input.environmentId, input.threadId)
+      .pipe(Effect.orElseSucceed(() => ({ kind: "ordinary" as const })));
+    if (role.kind !== "conversation") return;
+    const projection = yield* services.threadManagement
+      .getThreadProjection(input.threadId)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+        ),
+      );
+    if (projection === null) return;
+    const run = projection.runs.find((candidate) => String(candidate.id) === String(input.runId));
+    if (run === undefined) return;
+    const userMessage = projection.messages.find(
+      (message) => String(message.id) === String(run.userMessageId),
+    );
+    if (userMessage === undefined) return;
+    const assistantMessages = projection.messages.filter(
+      (message) =>
+        message.role === "assistant" &&
+        message.runId !== null &&
+        String(message.runId) === String(input.runId) &&
+        message.streaming !== true,
+    );
+    const events: Array<BotChatHistoryMirror.RemoteChatEvent> = [
+      {
+        originEventId: `${String(input.runId)}:user`,
+        originSeq: 0,
+        role: "user",
+        commandId: String(input.runId),
+        messageId: String(userMessage.id),
+        text: userMessage.text,
+        status: "complete",
+        occurredAt: DateTime.formatIso(userMessage.createdAt),
+      },
+      ...assistantMessages.map((message, index) => ({
+        originEventId: `${String(input.runId)}:assistant:${String(message.id)}`,
+        originSeq: index + 1,
+        role: "assistant" as const,
+        commandId: String(input.runId),
+        messageId: String(message.id),
+        text: message.text,
+        status: "complete" as const,
+        occurredAt: DateTime.formatIso(message.createdAt),
+      })),
+    ];
+    yield* services.mirror
+      .ingestRemoteEvents({
+        chatId: role.chatId,
+        generation: role.generation,
+        environmentId: String(input.environmentId),
+        threadId: String(input.threadId),
+        events,
+      })
+      .pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Local bot chat history could not be mirrored", {
+                botId: role.botId,
+                chatId: role.chatId,
+                threadId: String(input.threadId),
+                cause,
+              }),
+        ),
+      );
+  },
+);
+
+/**
+ * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
+ * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
+ * group rooms are excluded, since they are not personal memory (spec M10).
+ */
+export const makeBotTidyUpChatsReader = (options: {
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly mirror?: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
+}) => {
+  const { repository, database } = options;
+  const readTidyUpChats: NonNullable<
+    BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
+  > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
+    // An unreadable window is a failure, never an empty one: the automation layer keeps the
+    // tidy-up watermark where it was when the read fails (spec §18.3).
+    const unreadable = (detail: string) =>
+      new BotAutomationService.BotAutomationDispatchError({
+        reason: `The tidy-up could not read its recent chats: ${detail}`,
+        code: "tidy_up_history_unreadable",
+      });
+    const chats = yield* repository
+      .listChats(input.botId)
+      .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+    const eligible = chats.filter((chat) => {
+      if (chat.kind === "group" || chat.status !== "open") return false;
+      // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
+      const metadata = chat.metadata ?? {};
+      if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
+      return true;
+    });
+    // A chat qualifies when its newest segment is inside the window. A row that arrived late is
+    // still read: it is marked `late` and its arrival time is what counts for the window, so a
+    // delayed report can never be skipped just because its own timestamp is older.
+    const perChat = yield* database
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{
+              readonly chat_id: string;
+              readonly latest_at: string | null;
+            }>`
+              SELECT chat_id, MAX(
+                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
+              ) AS latest_at
+              FROM bot_chat_history_segments
+              GROUP BY chat_id
+            `,
+        ),
+      )
+      .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+    const latestByChat = new Map(
+      perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
+    );
+    const mirror =
+      options.mirror ??
+      Option.getOrUndefined(yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror));
+    if (mirror === undefined) {
+      return yield* unreadable("the chat history mirror is unavailable on this machine");
+    }
+    const selected = eligible
+      .filter((chat) => {
+        const latest = latestByChat.get(chat.chatId);
+        return latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis;
+      })
+      .sort((left, right) => {
+        const leftAt = latestByChat.get(left.chatId) ?? 0;
+        const rightAt = latestByChat.get(right.chatId) ?? 0;
+        return rightAt - leftAt;
+      })
+      .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
+    const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
+    for (const chat of selected) {
+      const segments = yield* mirror
+        .readChatHistory({ chatId: chat.chatId })
+        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
+      const lines = ownerChatLines(segments);
+      if (lines.length === 0) continue;
+      result.push({ title: chat.title ?? null, lines });
+    }
+    return result;
+  });
+  return readTidyUpChats;
+};
+
 export const layerServerIntegrations: Layer.Layer<
   BotAutomationService.BotAutomationService | ThreadObserverService.ThreadObserverService,
   never,
@@ -5439,85 +5628,7 @@ export const layerServerIntegrations: Layer.Layer<
         ),
       );
 
-    /**
-     * Reads the chats a tidy-up should learn from (F6): H's authoritative mirrored history for the
-     * owner's own chats, filtered to what moved inside the window. Internal proactive chats and
-     * group rooms are excluded, since they are not personal memory (spec M10).
-     */
-    const readTidyUpChats: NonNullable<
-      BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
-    > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
-      // An unreadable window is a failure, never an empty one: the automation layer keeps the
-      // tidy-up watermark where it was when the read fails (spec §18.3).
-      const unreadable = (detail: string) =>
-        new BotAutomationService.BotAutomationDispatchError({
-          reason: `The tidy-up could not read its recent chats: ${detail}`,
-          code: "tidy_up_history_unreadable",
-        });
-      const chats = yield* repository
-        .listChats(input.botId)
-        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-      const eligible = chats.filter((chat) => {
-        if (chat.kind === "group" || chat.status !== "open") return false;
-        // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
-        const metadata = chat.metadata ?? {};
-        if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
-        return true;
-      });
-      // A chat qualifies when its newest segment is inside the window. A row that arrived late is
-      // still read: it is marked `late` and its arrival time is what counts for the window, so a
-      // delayed report can never be skipped just because its own timestamp is older.
-      const perChat = yield* database
-        .transaction(
-          Effect.flatMap(
-            SqlClient.SqlClient,
-            (sql) =>
-              sql<{
-                readonly chat_id: string;
-                readonly latest_at: string | null;
-              }>`
-              SELECT chat_id, MAX(
-                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
-              ) AS latest_at
-              FROM bot_chat_history_segments
-              GROUP BY chat_id
-            `,
-          ),
-        )
-        .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-      const latestByChat = new Map(
-        perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
-      );
-      const mirror = Option.getOrUndefined(
-        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
-      );
-      if (mirror === undefined) {
-        return yield* unreadable("the chat history mirror is unavailable on this machine");
-      }
-      const selected = eligible
-        .filter((chat) => {
-          const latest = latestByChat.get(chat.chatId);
-          return (
-            latest !== undefined && latest >= input.fromMillis && latest <= input.throughMillis
-          );
-        })
-        .sort((left, right) => {
-          const leftAt = latestByChat.get(left.chatId) ?? 0;
-          const rightAt = latestByChat.get(right.chatId) ?? 0;
-          return rightAt - leftAt;
-        })
-        .slice(0, BotMemoryTidyUpOps.TIDY_UP_CHATS.max);
-      const result: Array<BotMemoryTidyUpOps.TidyUpChat> = [];
-      for (const chat of selected) {
-        const segments = yield* mirror
-          .readChatHistory({ chatId: chat.chatId })
-          .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-        const lines = ownerChatLines(segments);
-        if (lines.length === 0) continue;
-        result.push({ title: chat.title ?? null, lines });
-      }
-      return result;
-    });
+    const readTidyUpChats = makeBotTidyUpChatsReader({ repository, database });
 
     const threadObserver = yield* ThreadObserverService.makeThreadObserverService;
 

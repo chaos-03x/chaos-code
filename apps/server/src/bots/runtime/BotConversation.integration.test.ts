@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
+  MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -11,6 +12,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -23,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
 import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
@@ -35,6 +38,7 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotService from "./BotService.ts";
@@ -42,6 +46,8 @@ import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
@@ -2097,3 +2103,246 @@ it("caps remembered provider sessions per thread by evicting the oldest entry", 
   );
   assert.deepStrictEqual([...sessions.get("thread:session-1")!], ["session-1", "session-1b"]);
 });
+
+it.live("an ordinary local Home and Side Chat turn reaches the tidy-up model input", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-local-tidy-" });
+    const NOW = Date.parse("2027-02-01T10:00:00.000Z");
+    const nativeTurns = new Map<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >();
+    let launched = 0;
+    const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+      Layer.orDie,
+      Layer.provide(NodeServices.layer),
+    );
+    const environment = Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Local tiny bot",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "test",
+          capabilities: {},
+        } as never),
+      }),
+    );
+    const threads = Layer.succeed(
+      ThreadManagementService.ThreadManagementService,
+      ThreadManagementService.ThreadManagementService.of({
+        getThreadProjection: (threadId: ThreadId) =>
+          Effect.succeed(
+            (nativeTurns.get(String(threadId)) ?? {
+              runs: [],
+              messages: [],
+            }) as never,
+          ),
+        dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+    );
+    const launch = Layer.succeed(
+      ThreadLaunchService.ThreadLaunchService,
+      ThreadLaunchService.ThreadLaunchService.of({
+        launch: () =>
+          Effect.sync(() => {
+            launched += 1;
+            return {
+              threadId: ThreadId.make(`thread:local-tidy-${launched}`),
+              projection: {} as never,
+              resumed: false,
+            };
+          }),
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die(new Error("unused")),
+        prepareRun: () => Effect.void,
+      } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
+    );
+    const folders = Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-local-tidy-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-local-tidy-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-local-tidy-test"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-local-tidy-projects",
+        createNamedProject: () => Effect.die(new Error("unused")),
+      } as never),
+    );
+    const scheduler = Layer.succeed(
+      Scheduler.Scheduler,
+      Scheduler.Scheduler.of({ register: () => Effect.void }),
+    );
+    const hooks = BotRuntimeLayer.layerBotUpstreamHooks.pipe(
+      Layer.provide(runtime),
+      Layer.provide(environment),
+      Layer.provide(NodeServices.layer),
+    );
+    const prompts: Array<string> = [];
+    const automation = Layer.unwrap(
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+        return BotAutomationService.layerWithOptions({
+          localMachineId: String(environmentId),
+          readTidyUpChats: BotRuntimeLayer.makeBotTidyUpChatsReader({
+            repository,
+            database,
+            mirror,
+          }),
+          runTidyUpModelTurn: (input) =>
+            Effect.sync(() => {
+              prompts.push(input.prompt);
+              return "[]";
+            }),
+        });
+      }),
+    ).pipe(Layer.provide(runtime), Layer.provide(scheduler));
+    const app = Layer.mergeAll(
+      runtime,
+      environment,
+      threads,
+      launch,
+      folders,
+      scheduler,
+      ProviderRegistryMock.layer([provider]),
+      hooks,
+      automation,
+    ).pipe(Layer.provide(NodeServices.layer));
+
+    return yield* Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const repository = yield* BotRepository.BotRepository;
+      const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+      const automationService = yield* BotAutomationService.BotAutomationService;
+
+      const created = yield* conversation.createBot({ name: "Local history bot" });
+      const botId = created.bot.botId;
+      const homeChatId = created.homeChat.chat.chatId;
+      const homeThreadId = created.homeChat.threadId;
+      assert.isNotNull(homeThreadId);
+      if (homeThreadId === null) return;
+      const side = yield* conversation.openSideChat({ botId, title: "Side chat" });
+      const sideChatId = side.chat.chatId;
+      const sideThreadId = side.threadId;
+      assert.isNotNull(sideThreadId);
+      if (sideThreadId === null) return;
+
+      // No mirror rows exist before the owner's local chats: the hook must create them.
+      assert.lengthOf(yield* mirror.readChatHistory({ chatId: homeChatId }), 0);
+      assert.lengthOf(yield* mirror.readChatHistory({ chatId: sideChatId }), 0);
+
+      const recordTurn = (
+        threadId: ThreadId,
+        runId: string,
+        userText: string,
+        assistantText: string,
+        atMillis: number,
+      ) => {
+        const userMessage = {
+          id: MessageId.make(`msg-user-${runId}`),
+          threadId,
+          runId: RunId.make(runId),
+          role: "user",
+          text: userText,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(atMillis),
+          createdBy: "user",
+          creationSource: "web",
+        };
+        const assistantMessage = {
+          id: MessageId.make(`msg-assistant-${runId}`),
+          threadId,
+          runId: RunId.make(runId),
+          role: "assistant",
+          text: assistantText,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(atMillis + 1_000),
+          createdBy: "agent",
+          creationSource: "provider",
+        };
+        nativeTurns.set(String(threadId), {
+          runs: [
+            {
+              id: RunId.make(runId),
+              threadId,
+              userMessageId: userMessage.id,
+              status: "completed",
+            },
+          ],
+          messages: [userMessage, assistantMessage],
+        });
+      };
+
+      recordTurn(
+        homeThreadId,
+        "run-local-home",
+        "Remember that I prefer green tea in the morning.",
+        "Noted, morning green tea.",
+        NOW - 60_000,
+      );
+      recordTurn(
+        sideThreadId,
+        "run-local-side",
+        "Remember our side chat plan to visit Kyoto in spring.",
+        "Kyoto in spring it is.",
+        NOW - 120_000,
+      );
+
+      yield* hook.onTurnCompleted!({
+        environmentId,
+        threadId: homeThreadId,
+        runId: RunId.make("run-local-home"),
+        status: "completed",
+        ownerTurn: true,
+        hasAssistantReply: true,
+      });
+      yield* hook.onTurnCompleted!({
+        environmentId,
+        threadId: sideThreadId,
+        runId: RunId.make("run-local-side"),
+        status: "completed",
+        ownerTurn: true,
+        hasAssistantReply: true,
+      });
+
+      assert.lengthOf(yield* mirror.readChatHistory({ chatId: homeChatId }), 2);
+      assert.lengthOf(yield* mirror.readChatHistory({ chatId: sideChatId }), 2);
+
+      yield* repository.writeHomeFile({
+        botId,
+        path: "MEMORY.md",
+        content: "# Memory\n- 2026-12-01 09:00 Fact alpha\n",
+        baseVersion: 0,
+        clientRequestId: "seed-memory-local-tidy",
+      });
+      yield* automationService.runTidyUp(botId, { nowMillis: NOW });
+
+      assert.lengthOf(prompts, 1);
+      assert.include(prompts[0] ?? "", "Remember that I prefer green tea in the morning.");
+      assert.include(prompts[0] ?? "", "Remember our side chat plan to visit Kyoto in spring.");
+    }).pipe(
+      Effect.provide(app),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
