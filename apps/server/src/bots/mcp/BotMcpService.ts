@@ -63,6 +63,7 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -3317,9 +3318,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   });
 
   /**
-   * A watch only records deliveries; a wake needs an active GitHub event automation, which
-   * `deliverPrWatchEvent` matches on. Arming a watch therefore guarantees the channel exists, so
-   * `bot_wait_upsert` alone does what the preamble promises: the bot wakes on its pull request.
+   * A watch only records deliveries; a wake needs an active GitHub event automation that
+   * `deliverPrWatchEvent` matches on, so arming a watch guarantees that channel exists.
+   * Best-effort: the caller's wait and watch are already committed, so only an interrupt escapes.
    */
   const ensurePrWatchWakeChannel = Effect.fnUntraced(function* (
     botId: string,
@@ -3329,41 +3330,42 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     const automations = yield* automationService
       .listAutomations(botId)
       .pipe(Effect.mapError(mapAutomationFailure));
-    const alreadyWatching = automations.some(
-      (automation) =>
-        automation.kind === "event" &&
-        automation.enabled &&
-        automation.status === "active" &&
-        (automation.eventSource === null ||
-          automation.eventSource.trim().length === 0 ||
-          automation.eventSource.trim() === "github"),
-    );
-    if (alreadyWatching) return;
-    yield* (
-      automationService
-        .saveAutomation({
-          automationId: "auto-pr-watch",
-          botId,
-          ...(chatId === null ? {} : { chatId }),
-          kind: "event",
-          name: "Pull request watch",
-          timeZone: "UTC",
-          enabled: true,
-          eventSource: "github",
-          config: {
-            prompt:
-              "A pull request you watch changed. Read it fresh with gh (state, mergeable, checks, unresolved review threads) before acting, then end with the quiet marker if nothing needs your owner.",
-          },
-        })
-        // The channel is a convenience: a bot with no paired GitHub account still keeps its watch,
-        // and the failure surfaces through the watch itself instead of failing the wait.
-        .pipe(
-          Effect.catchTags({
-            BotAutomationConnectorMissingError: () => Effect.void,
-          }),
-          Effect.mapError(mapAutomationFailure),
-        )
-    );
+    // The same predicate delivery uses, so a channel this code considers present is one that will
+    // actually receive the event.
+    if (
+      automations.some((automation) =>
+        BotAutomationService.automationReceivesPrWatchEvent(automation),
+      )
+    )
+      return;
+    yield* automationService
+      .saveAutomation({
+        // Automations are one global table, so the id must carry the bot: two bots on one machine
+        // would otherwise collide on a fixed id and the second could never arm a watch.
+        automationId: `auto-pr-watch:${botId}`,
+        botId,
+        ...(chatId === null ? {} : { chatId }),
+        kind: "event",
+        name: "Pull request watch",
+        timeZone: "UTC",
+        enabled: true,
+        eventSource: "github",
+        config: {
+          prompt:
+            "A pull request you watch changed. Read it fresh with gh (state, mergeable, checks, unresolved review threads) before acting, then end with the quiet marker if nothing needs your owner.",
+        },
+      })
+      .pipe(
+        Effect.mapError(mapAutomationFailure),
+        // A bot with no paired GitHub account, an id already owned elsewhere, or a storage hiccup
+        // all leave the watch itself intact; only the wake channel is missing, and the log says so.
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Could not arm a PR watch wake channel", { botId, cause }),
+        ),
+        Effect.asVoid,
+      );
   });
 
   const upsertWait = Effect.fn("BotMcpService.upsertWait")(function* (

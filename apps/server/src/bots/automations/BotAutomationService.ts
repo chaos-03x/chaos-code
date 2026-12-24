@@ -1083,6 +1083,27 @@ const safeLatestOccurrence = (
 const connectorPlatformFor = (source: string): string =>
   (source.split(".")[0] ?? source).trim().toLowerCase();
 
+/**
+ * The one rule that decides whether an event automation receives PR watch deliveries. The
+ * deliverer and anyone arming a watch read it here so the two can never disagree: an automation
+ * with no source (or a GitHub source) matches any event kind, and a named one matches that kind.
+ */
+export const automationReceivesPrWatchEvent = (
+  automation: Pick<
+    BotRepository.AutomationRecord,
+    "kind" | "enabled" | "status" | "eventSource" | "eventName"
+  >,
+  eventKind?: string | undefined,
+): boolean => {
+  if (automation.kind !== "event" || !isAutomationActive(automation)) return false;
+  const source = automation.eventSource?.trim();
+  if (source !== undefined && source.length > 0 && connectorPlatformFor(source) !== "github") {
+    return false;
+  }
+  const name = automation.eventName?.trim();
+  return name === undefined || name.length === 0 || name === eventKind;
+};
+
 const newId = (prefix: string): string => `${prefix}-${NodeCrypto.randomUUID()}`;
 
 const SUGGESTION_STOPWORDS = new Set([
@@ -5413,20 +5434,7 @@ export const layerWithOptions = (
             }),
           );
           const candidates = automations
-            .filter((automation) => automation.kind === "event")
-            .filter((automation) => isAutomationActive(automation))
-            .filter((automation) => {
-              const source = automation.eventSource?.trim();
-              return (
-                source === undefined ||
-                source.length === 0 ||
-                connectorPlatformFor(source) === "github"
-              );
-            })
-            .filter((automation) => {
-              const name = automation.eventName?.trim();
-              return name === undefined || name.length === 0 || name === eventKind;
-            })
+            .filter((automation) => automationReceivesPrWatchEvent(automation, eventKind))
             .sort(
               (a, b) =>
                 a.createdAt.localeCompare(b.createdAt) ||
