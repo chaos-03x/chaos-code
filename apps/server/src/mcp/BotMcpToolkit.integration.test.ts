@@ -3652,6 +3652,111 @@ it.effect("a worker session can arm a PR watch before any write", () =>
   ),
 );
 
+it.effect("a read-only session arms no PR watch wake channel", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-look-watch");
+      yield* pairGithubConnector("bot-look-watch");
+      const lookThreadId = ThreadId.make("thread-bot-look-watch");
+      const lookProviderSessionId = "session-bot-look-watch";
+      yield* bindSession({
+        botId: "bot-look-watch",
+        threadId: lookThreadId,
+        providerSessionId: lookProviderSessionId,
+        sessionMode: "look_around",
+      });
+      const lookScope = threadScope(lookThreadId, lookProviderSessionId);
+
+      const repository = yield* BotRepository.BotRepository;
+      const item = yield* repository.createItem({
+        botId: "bot-look-watch",
+        title: "A watch a read-only run must not arm",
+      });
+
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId: item.itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#71 at aaaa7777",
+          prKey: "owner/repo#71",
+          headSha: "aaaa7777",
+        },
+        lookScope,
+      );
+      expect(armed.isError, "looking around can only read").toBe(true);
+      expect(declaredFailure(armed)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
+      // A read-only run must not leave a user-visible automation behind either.
+      expect(yield* prWatchWakeAutomations("bot-look-watch")).toHaveLength(0);
+      expect(yield* prWatchRows("owner/repo#71")).toHaveLength(0);
+      expect(yield* countWaits("bot-look-watch")).toBe(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("an incomplete PR watch request arms no wake channel", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      yield* pairGithubConnector("bot-1");
+
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-shape-gate", title: "An incomplete watch request" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      // prKey without headSha can never become a watch, so it must not arm a channel first.
+      const noSha = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#72",
+          prKey: "owner/repo#72",
+        },
+        boundScope,
+      );
+      expect(noSha.isError).toBe(true);
+      expect(declaredFailure(noSha)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+      expect(yield* prWatchRows("owner/repo#72")).toHaveLength(0);
+      expect(yield* countWaits("bot-1")).toBe(0);
+
+      // Same for a request with no item to land the wake on.
+      const noItem = yield* callTool(
+        "bot_wait_upsert",
+        {
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#73 at bbbb8888",
+          prKey: "owner/repo#73",
+          headSha: "bbbb8888",
+        },
+        boundScope,
+      );
+      expect(noItem.isError).toBe(true);
+      expect(declaredFailure(noItem)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+      expect(yield* prWatchRows("owner/repo#73")).toHaveLength(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
 it.effect("a PR watch with no stated deadline still expires after two hours", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
