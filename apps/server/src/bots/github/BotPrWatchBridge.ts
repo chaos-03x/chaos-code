@@ -44,6 +44,7 @@ export const EXTERNAL_CI_WAIT_KIND = "external_ci" as const;
 export const PR_WATCH_DEADLINE_EXPIRED_REASON = "deadline_expired" as const;
 export const PR_WATCH_MERGED_REASON = "pr_merged" as const;
 export const PR_WATCH_CLOSED_REASON = "pr_closed" as const;
+const SUPERSEDED_BY_RECOVERED_WAIT_REASON = "superseded by recovered wait";
 
 export type PrWatchOutcome =
   | "passive_wait"
@@ -1258,6 +1259,33 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
    * external-CI wait whose metadata names its pull request is enough to restore the watch, so a
    * moved bot keeps being woken instead of silently forgetting what it was watching.
    */
+  const supersedeExtraWatches = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    extras: ReadonlyArray<{ readonly watch_id: string; readonly wait_id: string }>,
+    keepWaitId: string,
+  ) {
+    if (extras.length === 0) return;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    for (const extra of extras) {
+      yield* sql`
+        UPDATE bot_pr_watches
+        SET
+          status = 'cancelled',
+          end_reason = ${SUPERSEDED_BY_RECOVERED_WAIT_REASON},
+          ended_at = ${nowIso},
+          updated_at = ${nowIso}
+        WHERE watch_id = ${extra.watch_id} AND status = 'active'
+      `;
+      if (extra.wait_id !== keepWaitId) {
+        yield* repository.resolveWait({
+          waitId: extra.wait_id,
+          status: "resolved",
+          resolution: SUPERSEDED_BY_RECOVERED_WAIT_REASON,
+        });
+      }
+    }
+  });
+
   const recoverWatchesFromWaits: BotPrWatchBridge["Service"]["recoverWatchesFromWaits"] = Effect.fn(
     "BotPrWatchBridge.recoverWatchesFromWaits",
   )(function* (botIdInput) {
@@ -1274,9 +1302,10 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           SELECT wait_id, item_id, metadata_json, due_at
           FROM waits
           WHERE bot_id = ${botId} AND status = 'active' AND kind = ${EXTERNAL_CI_WAIT_KIND}
-          ORDER BY created_at ASC, wait_id ASC
+          ORDER BY created_at DESC, rowid DESC
         `;
         const recovered: Array<BotPrWatchRegistration> = [];
+        const claimedWaitKeys = new Set<string>();
         for (const row of waitRows) {
           if (row.item_id === null) continue;
           const metadata = parseDetail(row.metadata_json);
@@ -1291,29 +1320,72 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               : "t3_watch";
           const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
           if (prKey.length === 0 || headSha.length === 0) continue;
+          const waitKey = `${row.item_id}\u0000${prKey}`;
+          if (claimedWaitKeys.has(waitKey)) {
+            yield* repository.resolveWait({
+              waitId: row.wait_id,
+              status: "resolved",
+              resolution: SUPERSEDED_BY_RECOVERED_WAIT_REASON,
+            });
+            continue;
+          }
+          claimedWaitKeys.add(waitKey);
           const activeRows = yield* sql<{
             readonly watch_id: string;
             readonly head_sha: string;
             readonly wait_id: string;
+            readonly source: string;
+            readonly deadline_at: string | null;
           }>`
-            SELECT watch_id, head_sha, wait_id FROM bot_pr_watches
-            WHERE bot_id = ${botId} AND pr_key = ${prKey} AND status = 'active'
+            SELECT watch_id, head_sha, wait_id, source, deadline_at FROM bot_pr_watches
+            WHERE bot_id = ${botId}
+              AND item_id = ${row.item_id}
+              AND pr_key = ${prKey}
+              AND status = 'active'
             ORDER BY created_at ASC, watch_id ASC
           `;
-          if (
-            activeRows.some(
-              (active) => active.head_sha === headSha && active.wait_id === row.wait_id,
-            )
-          ) {
+          const sameWait = activeRows.find((active) => active.wait_id === row.wait_id);
+          if (sameWait !== undefined) {
+            const extras = activeRows.filter((active) => active.watch_id !== sameWait.watch_id);
+            const changed =
+              sameWait.head_sha !== headSha ||
+              sameWait.deadline_at !== row.due_at ||
+              sameWait.source !== source;
+            if (changed) {
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                UPDATE bot_pr_watches
+                SET
+                  head_sha = ${headSha},
+                  source = ${source},
+                  deadline_at = ${row.due_at},
+                  updated_at = ${nowIso}
+                WHERE watch_id = ${sameWait.watch_id}
+              `;
+              if (sameWait.head_sha !== headSha) {
+                yield* repository.linkItemResource({
+                  itemId: row.item_id,
+                  kind: "pr",
+                  ref: prKey,
+                  label: headSha,
+                });
+              }
+              yield* setItemStatus(repository, row.item_id, "waiting");
+            }
+            yield* supersedeExtraWatches(sql, extras, row.wait_id);
+            if (changed || extras.length > 0) {
+              const updated = toWatchRecord(yield* requireWatchRow(sql, sameWait.watch_id));
+              const wait = yield* repository.getWait(row.wait_id);
+              recovered.push({ ...updated, wait, watch: updated });
+            }
             continue;
           }
-          if (activeRows.length > 0) {
-            const existing = activeRows[0]!;
+          const existing = activeRows[0];
+          if (existing !== undefined) {
             const nowIso = DateTime.formatIso(yield* DateTime.now);
             yield* sql`
               UPDATE bot_pr_watches
               SET
-                item_id = ${row.item_id},
                 head_sha = ${headSha},
                 source = ${source},
                 wait_id = ${row.wait_id},
@@ -1324,17 +1396,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
                 updated_at = ${nowIso}
               WHERE watch_id = ${existing.watch_id}
             `;
-            for (const extra of activeRows.slice(1)) {
-              yield* sql`
-                UPDATE bot_pr_watches
-                SET
-                  status = 'cancelled',
-                  end_reason = 'superseded by recovered wait',
-                  ended_at = ${nowIso},
-                  updated_at = ${nowIso}
-                WHERE watch_id = ${extra.watch_id} AND status = 'active'
-              `;
-            }
+            yield* supersedeExtraWatches(sql, activeRows.slice(1), row.wait_id);
             yield* repository.linkItemResource({
               itemId: row.item_id,
               kind: "pr",
