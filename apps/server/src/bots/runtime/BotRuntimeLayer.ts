@@ -2343,7 +2343,7 @@ const homeProjectionHasOwnerTurn = (projection: unknown): boolean => {
 };
 
 type FirstGreetingVerdict =
-  | { readonly kind: "sendable" }
+  | { readonly kind: "sendable"; readonly templateId: string | null }
   | { readonly kind: "rejected"; readonly reason: string }
   | { readonly kind: "retry"; readonly reason: string };
 
@@ -2361,8 +2361,9 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
           sql<{
             readonly status: string | null;
             readonly kickoff_status: string | null;
+            readonly template_id: string | null;
           }>`
-            SELECT status, kickoff_status
+            SELECT status, kickoff_status, template_id
             FROM bots
             WHERE bot_id = ${input.botId}
             LIMIT 1
@@ -2375,6 +2376,7 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
           [] as ReadonlyArray<{
             readonly status: string | null;
             readonly kickoff_status: string | null;
+            readonly template_id: string | null;
           }>,
       ),
     );
@@ -2392,7 +2394,7 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
     };
   }
   if (input.threadId === null || input.threadManagement === undefined) {
-    return { kind: "sendable" };
+    return { kind: "sendable", templateId: bot.template_id ?? null };
   }
   const projection = yield* input.threadManagement
     .getThreadProjection(ThreadId.make(input.threadId))
@@ -2416,7 +2418,7 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
       reason: `Bot ${input.botId} Home chat already has an owner turn; the first greeting will not be sent after the owner.`,
     };
   }
-  return { kind: "sendable" };
+  return { kind: "sendable", templateId: bot.template_id ?? null };
 });
 
 const cancelUnsentFirstGreeting = Effect.fn("BotRuntimeLayer.cancelUnsentFirstGreeting")(function* (
@@ -5700,6 +5702,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         threadId: null,
       });
       if (initial.kind !== "sendable") return initial;
+      const fallbackTemplateId = initial.templateId;
       const currentChats = yield* chats();
       let home = currentChats.find(
         (candidate) => candidate.kind === "home" && candidate.status === "open",
@@ -5810,7 +5813,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       const instruction = BotTurnContextService.buildBotKickoffText({
         pending: true,
         source: kickoffRow?.kickoff_source ?? null,
-        templateId: kickoffRow?.template_id ?? null,
+        templateId: kickoffRow?.template_id ?? fallbackTemplateId,
         goal,
       });
       // The provider hook supplies this turn's preamble (identity, Soul, memory, core rules).
