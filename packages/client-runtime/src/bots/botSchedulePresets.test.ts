@@ -366,6 +366,9 @@ describe("bot WS method registry", () => {
     expect(BOT_WS_METHODS.suggestionsAccept).toBe("bots.suggestions.accept");
     expect(BOT_WS_METHODS.suggestionsDismiss).toBe("bots.suggestions.dismiss");
     expect(BOT_WS_METHODS.tidyUpUndo).toBe("bots.tidyUp.undo");
+    expect(BOT_WS_METHODS.homeWriteIntentsList).toBe("bots.homeWriteIntents.list");
+    expect(BOT_WS_METHODS.homeWriteIntentRetry).toBe("bots.homeWriteIntent.retry");
+    expect(BOT_WS_METHODS.homeWriteIntentAbandon).toBe("bots.homeWriteIntent.abandon");
   });
 
   it("marks only state-changing methods as mutating", () => {
@@ -378,6 +381,8 @@ describe("bot WS method registry", () => {
       BOT_WS_METHODS.suggestionsDismiss,
       BOT_WS_METHODS.tidyUpUndo,
       BOT_WS_METHODS.homeAuthorityRebind,
+      BOT_WS_METHODS.homeWriteIntentRetry,
+      BOT_WS_METHODS.homeWriteIntentAbandon,
     ]) {
       expect(BOT_MUTATING_WS_METHODS.has(method)).toBe(true);
     }
@@ -385,6 +390,7 @@ describe("bot WS method registry", () => {
       BOT_WS_METHODS.foldersList,
       BOT_WS_METHODS.proactiveGet,
       BOT_WS_METHODS.suggestionsList,
+      BOT_WS_METHODS.homeWriteIntentsList,
     ]) {
       expect(BOT_MUTATING_WS_METHODS.has(method)).toBe(false);
     }

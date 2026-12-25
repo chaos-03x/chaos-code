@@ -6,6 +6,7 @@ import {
   RunId,
   ThreadId,
   type BotFolderView,
+  type BotHomeWriteIntentView,
   type BotNeedSummary,
   type BotProactiveSettingsView,
   type BotSuggestionView,
@@ -1762,6 +1763,228 @@ describe("bots live Stage 2-5 controller actions", () => {
 
     state = reduceBotsControllerState(state, { type: "select-bot", botId: OTHER_BOT_ID });
     expect(state.undeliveredResults).toEqual([]);
+  });
+
+  it("lists open Home write intents and handles retry, conflict and abandon refusals", async () => {
+    const abandonInputs: Array<Parameters<BotRpcInvoker["homeWriteIntentAbandon"]>[0]> = [];
+    const retryInputs: Array<Parameters<BotRpcInvoker["homeWriteIntentRetry"]>[0]> = [];
+    const intent = (overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView => ({
+      intentId: "intent-pending",
+      botId: BOT_ID,
+      path: "MEMORY.md",
+      baseVersion: 2,
+      content: "proposed memory",
+      clientRequestId: "req-1",
+      status: "pending",
+      source: "mcp",
+      attemptCount: 1,
+      conflictReason: null,
+      lastError: null,
+      committedRevision: null,
+      executionEnvironmentId: ENVIRONMENT_ID,
+      executionEpoch: 1,
+      createdAt: T0,
+      updatedAt: T0,
+      committedAt: null,
+      ...overrides,
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeWriteIntentsList: async (botId) => ({
+          ok: true,
+          value: {
+            intents:
+              botId === BOT_ID
+                ? [
+                    intent(),
+                    intent({
+                      intentId: "intent-conflict",
+                      status: "conflict",
+                      conflictReason: "Version conflict: latest revision is 3.",
+                    }),
+                    intent({
+                      intentId: "intent-committed",
+                      status: "committed",
+                      committedRevision: 4,
+                    }),
+                    intent({ intentId: "intent-rejected", status: "rejected" }),
+                  ]
+                : [],
+          },
+        }),
+        homeWriteIntentRetry: async (input) => {
+          retryInputs.push(input);
+          if (input.intentId === "intent-committed") {
+            return {
+              ok: true,
+              value: {
+                intent: intent({
+                  intentId: "intent-committed",
+                  status: "committed",
+                  committedRevision: 4,
+                }),
+              },
+            };
+          }
+          if (input.intentId === "intent-conflict") {
+            return {
+              ok: true,
+              value: {
+                intent: intent({
+                  intentId: "intent-conflict",
+                  status: "conflict",
+                  conflictReason: "Version conflict: latest revision is 3.",
+                }),
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              intent: intent({ attemptCount: 2, lastError: "Home unreachable" }),
+            },
+          };
+        },
+        homeWriteIntentAbandon: async (input) => {
+          abandonInputs.push(input);
+          if (input.intentId === "intent-pending") {
+            return {
+              ok: false,
+              error: {
+                kind: "conflict",
+                message:
+                  "Intent intent-pending is already committed at revision 4; abandoning only stops local retries and cannot change a committed Home revision",
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              intent: intent({
+                intentId: "intent-conflict",
+                status: "rejected",
+                lastError:
+                  "abandoned_by_owner: the owner stopped retrying this write; commit status could not be verified (提交状态未能核实): timeout",
+              }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const listed = await useBotsStore.getState().loadHomeWriteIntents(BOT_ID);
+    expect(listed?.ok).toBe(true);
+    expect(useBotsStore.getState().controller.homeWriteIntents.map((row) => row.intentId)).toEqual([
+      "intent-pending",
+      "intent-conflict",
+    ]);
+
+    // Still pending: stays open so it can be tried again.
+    const stillPending = await useBotsStore.getState().retryHomeWriteIntent({
+      botId: BOT_ID,
+      intentId: "intent-pending",
+    });
+    expect(stillPending.ok).toBe(true);
+    expect(
+      useBotsStore
+        .getState()
+        .controller.homeWriteIntents.find((row) => row.intentId === "intent-pending"),
+    ).toMatchObject({ status: "pending", attemptCount: 2, lastError: "Home unreachable" });
+
+    // Committed: the open row leaves the list.
+    const committed = await useBotsStore.getState().retryHomeWriteIntent({
+      botId: BOT_ID,
+      intentId: "intent-committed",
+    });
+    expect(committed.ok).toBe(true);
+    expect(
+      useBotsStore
+        .getState()
+        .controller.homeWriteIntents.some((row) => row.intentId === "intent-committed"),
+    ).toBe(false);
+
+    // Conflict: stays visible with the reason, Home was not overwritten.
+    const conflict = await useBotsStore.getState().retryHomeWriteIntent({
+      botId: BOT_ID,
+      intentId: "intent-conflict",
+    });
+    expect(conflict.ok).toBe(true);
+    expect(
+      useBotsStore
+        .getState()
+        .controller.homeWriteIntents.find((row) => row.intentId === "intent-conflict"),
+    ).toMatchObject({
+      status: "conflict",
+      conflictReason: "Version conflict: latest revision is 3.",
+    });
+    expect(retryInputs).toEqual([
+      { botId: BOT_ID, intentId: "intent-pending" },
+      { botId: BOT_ID, intentId: "intent-committed" },
+      { botId: BOT_ID, intentId: "intent-conflict" },
+    ]);
+
+    // A committed refusal is returned verbatim and leaves the row open.
+    const refused = await useBotsStore.getState().abandonHomeWriteIntent({
+      botId: BOT_ID,
+      intentId: "intent-pending",
+    });
+    expect(refused).toMatchObject({
+      ok: false,
+      error: {
+        kind: "conflict",
+        message:
+          "Intent intent-pending is already committed at revision 4; abandoning only stops local retries and cannot change a committed Home revision",
+      },
+    });
+    expect(
+      useBotsStore
+        .getState()
+        .controller.homeWriteIntents.some((row) => row.intentId === "intent-pending"),
+    ).toBe(true);
+
+    // Abandon without a verifiable commit closes the row and keeps the unverified note.
+    const abandoned = await useBotsStore.getState().abandonHomeWriteIntent({
+      botId: BOT_ID,
+      intentId: "intent-conflict",
+    });
+    expect(abandoned).toMatchObject({
+      ok: true,
+      value: { intent: { status: "rejected", botId: BOT_ID } },
+    });
+    if (abandoned.ok) {
+      expect(abandoned.value.intent.lastError).toContain("提交状态未能核实");
+    }
+    expect(abandonInputs).toEqual([
+      { botId: BOT_ID, intentId: "intent-pending" },
+      { botId: BOT_ID, intentId: "intent-conflict" },
+    ]);
+    expect(
+      useBotsStore
+        .getState()
+        .controller.homeWriteIntents.some((row) => row.intentId === "intent-conflict"),
+    ).toBe(false);
+
+    const controllerSource = NodeFS.readFileSync(
+      new URL("./useBotsController.ts", import.meta.url),
+      "utf8",
+    );
+    expect(controllerSource).toContain("botHomeWriteIntentsList(client,");
+    expect(controllerSource).toContain("botHomeWriteIntentRetry(client,");
+    expect(controllerSource).toContain("botHomeWriteIntentAbandon(client,");
+    const viewSource = NodeFS.readFileSync(
+      new URL("./BotWorkspaceView.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(viewSource).toContain("HomeWriteIntentsPanel");
+    expect(viewSource).toContain(
+      "useEnvironmentScope(environmentId, AuthOrchestrationOperateScope)",
+    );
+    expect(viewSource).toContain("botHomeWriteIntentConflictReasonBody");
+    expect(viewSource).toContain("botHomeWriteIntentAbandonCopy");
+    expect(viewSource).toContain("botHomeWriteIntentUnverifiedCommitNotice");
+    expect(viewSource).toContain("clientRequestId");
+    expect(viewSource).toContain("setActionError(result.error.message)");
+    expect(viewSource).not.toContain("Overwrite Home");
   });
 
   it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {

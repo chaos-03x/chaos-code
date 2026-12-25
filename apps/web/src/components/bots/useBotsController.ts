@@ -6,6 +6,9 @@ import {
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
   botHomeAuthorityRebindFailureMessage,
+  botHomeWriteIntentAbandon,
+  botHomeWriteIntentRetry,
+  botHomeWriteIntentsList,
   botQueryKeys,
   buildBotCreateDraft,
   buildBotHomeAuthorityRebindDraft,
@@ -16,6 +19,7 @@ import {
   createBotRpcClientPool,
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
+  openBotHomeWriteIntents,
   type BotChangesSync,
   type BotChangesSyncPollResult,
   type BotRequestToken,
@@ -38,6 +42,7 @@ import {
   type BotConnectorPlatform,
   type BotFolderId,
   type BotFolderView,
+  type BotHomeWriteIntentView,
   type BotId,
   type BotMemoryPath,
   type BotNeedKind,
@@ -546,6 +551,19 @@ export interface BotRpcInvoker {
     botId: BotId,
     input: { readonly revision: number; readonly clientRequestId?: string },
   ) => Promise<BotRpcResult<BotMemoryUndoView>>;
+  readonly homeWriteIntentsList: (
+    botId: BotId,
+    limit?: number,
+  ) => Promise<BotRpcResult<{ readonly intents: ReadonlyArray<BotHomeWriteIntentView> }>>;
+  readonly homeWriteIntentRetry: (input: {
+    readonly botId: BotId;
+    readonly intentId: string;
+  }) => Promise<BotRpcResult<{ readonly intent: BotHomeWriteIntentView }>>;
+  readonly homeWriteIntentAbandon: (input: {
+    readonly botId: BotId;
+    readonly intentId: string;
+    readonly note?: string;
+  }) => Promise<BotRpcResult<{ readonly intent: BotHomeWriteIntentView }>>;
   readonly itemsList: (
     botId: BotId,
     status?: BotItemView["status"],
@@ -1256,6 +1274,8 @@ export interface BotsControllerState {
   readonly actions: ReadonlyArray<BotActionTraceView>;
   /** Results that finished but never reached their chat, newest first. */
   readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
+  /** Home writes this machine still owes; only `pending` and `conflict` rows. */
+  readonly homeWriteIntents: ReadonlyArray<BotHomeWriteIntentView>;
   /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
   readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
@@ -1328,6 +1348,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     waitVersions: {},
     actions: [],
     undeliveredResults: [],
+    homeWriteIntents: [],
     workerRuns: {},
     automations: [],
     automationRuns: [],
@@ -1442,6 +1463,16 @@ export type BotsControllerAction =
     }
   | { readonly type: "wait-upserted"; readonly wait: BotWaitView }
   | { readonly type: "wait-answered"; readonly wait: BotWaitAnswerView["wait"] }
+  | {
+      readonly type: "home-write-intents-loaded";
+      readonly botId: BotId;
+      readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
+    }
+  | {
+      readonly type: "home-write-intent-updated";
+      readonly botId: BotId;
+      readonly intent: BotHomeWriteIntentView;
+    }
   | { readonly type: "action-rechecked"; readonly action: BotActionTraceView }
   | { readonly type: "needs-replaced"; readonly needs: ReadonlyArray<BotNeedSummary> }
   | { readonly type: "side-chat-upserted"; readonly chat: BotChatView }
@@ -1668,6 +1699,7 @@ export function reduceBotsControllerState(
               lastTidyRevisionId: null,
               coordinatorState: null,
               homeAuthorityRebind: null,
+              homeWriteIntents: [],
               switchPreflight: null,
               importApplyResult: null,
             }),
@@ -1734,6 +1766,7 @@ export function reduceBotsControllerState(
         waitVersions: {},
         actions: [],
         undeliveredResults: [],
+        homeWriteIntents: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1785,6 +1818,7 @@ export function reduceBotsControllerState(
         waitVersions: selected ? {} : state.waitVersions,
         actions: selected ? [] : state.actions,
         undeliveredResults: selected ? [] : state.undeliveredResults,
+        homeWriteIntents: selected ? [] : state.homeWriteIntents,
         ...(selected
           ? {
               automations: [],
@@ -1823,6 +1857,7 @@ export function reduceBotsControllerState(
         waitVersions: {},
         actions: [],
         undeliveredResults: [],
+        homeWriteIntents: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1886,6 +1921,23 @@ export function reduceBotsControllerState(
     case "waits-loaded":
       if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
       return { ...state, waits: action.waits };
+    case "home-write-intents-loaded": {
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, homeWriteIntents: openBotHomeWriteIntents(action.intents) };
+    }
+    case "home-write-intent-updated": {
+      if (state.selectedBotId !== action.botId) return state;
+      const rest = state.homeWriteIntents.filter(
+        (intent) => intent.intentId !== action.intent.intentId,
+      );
+      if (action.intent.status !== "pending" && action.intent.status !== "conflict") {
+        return { ...state, homeWriteIntents: rest };
+      }
+      return {
+        ...state,
+        homeWriteIntents: openBotHomeWriteIntents([action.intent, ...rest]),
+      };
+    }
     case "wait-upserted":
       return {
         ...state,
@@ -2921,6 +2973,17 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
             : { clientRequestId: input.clientRequestId }),
         }),
       ),
+    homeWriteIntentsList: (botId, limit) =>
+      wrapBotRpc(environmentId, (client) =>
+        botHomeWriteIntentsList(client, {
+          botId,
+          ...(limit === undefined ? {} : { limit }),
+        }),
+      ),
+    homeWriteIntentRetry: (input) =>
+      wrapBotRpc(environmentId, (client) => botHomeWriteIntentRetry(client, input)),
+    homeWriteIntentAbandon: (input) =>
+      wrapBotRpc(environmentId, (client) => botHomeWriteIntentAbandon(client, input)),
     itemsList: (botId, status) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.itemList]({
@@ -3529,6 +3592,17 @@ export interface BotsStore {
     accountId: string,
   ) => Promise<BotRpcResult<BotConnectorAccountView>>;
   readonly loadFolders: () => Promise<void>;
+  readonly loadHomeWriteIntents: (
+    botId?: BotId,
+  ) => Promise<BotRpcResult<{ readonly intents: ReadonlyArray<BotHomeWriteIntentView> }> | null>;
+  readonly retryHomeWriteIntent: (input: {
+    readonly botId: BotId;
+    readonly intentId: string;
+  }) => Promise<BotRpcResult<{ readonly intent: BotHomeWriteIntentView }>>;
+  readonly abandonHomeWriteIntent: (input: {
+    readonly botId: BotId;
+    readonly intentId: string;
+  }) => Promise<BotRpcResult<{ readonly intent: BotHomeWriteIntentView }>>;
   readonly upsertFolder: (input: {
     readonly folderId?: BotFolderId;
     readonly name: string;
@@ -5591,6 +5665,62 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
       // The coordinator row changed, so the workspace snapshot is stale from here on.
       await loadWorkspaceFor(result.value.botId, { fresh: true });
+      return result;
+    },
+    loadHomeWriteIntents: async (botId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const target = botId ?? get().controller.selectedBotId;
+      if (target === null) return null;
+      const result = await defaultInvokerFor(environmentId).homeWriteIntentsList(target);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "home-write-intents-loaded",
+          botId: target,
+          intents: result.value.intents,
+        }),
+      }));
+      return result;
+    },
+    retryHomeWriteIntent: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).homeWriteIntentRetry(input);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "home-write-intent-updated",
+          botId: result.value.intent.botId,
+          intent: result.value.intent,
+        }),
+      }));
+      return result;
+    },
+    abandonHomeWriteIntent: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const result = await defaultInvokerFor(environmentId).homeWriteIntentAbandon({
+        botId: input.botId,
+        intentId: input.intentId,
+      });
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "home-write-intent-updated",
+          botId: result.value.intent.botId,
+          intent: result.value.intent,
+        }),
+      }));
       return result;
     },
     createBackup: async (outputDir) => {

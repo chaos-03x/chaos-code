@@ -4,6 +4,7 @@ import { useIsFocused, type StaticScreenProps } from "@react-navigation/native";
 import type {
   BotActionTraceView,
   BotConnectorPlatform,
+  BotHomeWriteIntentView,
   BotSummary,
   BotUndeliveredResultView,
   EnvironmentId,
@@ -14,6 +15,16 @@ import {
   botActionStatusLabel,
   botConnectorStatusLabel,
   botGroupDrafts,
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentAbandonLabel,
+  botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentConflictReasonBody,
+  botHomeWriteIntentLastErrorBody,
+  botHomeWriteIntentRetryLabel,
+  botHomeWriteIntentRetryNotice,
+  botHomeWriteIntentSourceLabel,
+  botHomeWriteIntentStatusLabel,
+  botHomeWriteIntentUnverifiedCommitNotice,
   botIsApprovalWaitKind,
   botItemStatusLabel,
   botUndeliveredDeliveryLabel,
@@ -28,7 +39,7 @@ import {
   safeSuggestionLink,
   suggestionLinkLabel,
 } from "@t3tools/client-runtime/bots";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -1999,6 +2010,167 @@ function MemoryCard(props: {
           ))
         )}
       </View>
+    </BotCard>
+  );
+}
+
+function HomeWriteIntentsCard(props: {
+  readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
+  readonly localEnvironmentId: EnvironmentId | null;
+  readonly onRetry: MobileBotHomeReturn["retryHomeWriteIntent"];
+  readonly onAbandon: MobileBotHomeReturn["abandonHomeWriteIntent"];
+  readonly onRefresh: () => void;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const canOperate = useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope);
+  const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const retry = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await props.onRetry(intent.intentId);
+    setBusyIntentId(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentRetryNotice(result.value.intent, resolve));
+  };
+
+  const runAbandon = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await props.onAbandon(intent.intentId);
+    setBusyIntentId(null);
+    if (result === null) return;
+    if (!result.ok) {
+      // A server refusal (for example, already committed) is shown verbatim.
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentAbandonNotice(result.value.intent, resolve));
+  };
+
+  const confirmAbandon = (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    Dialog.confirm({
+      title: botHomeWriteIntentAbandonLabel(resolve),
+      message: botHomeWriteIntentAbandonCopy(resolve),
+      confirmText: botHomeWriteIntentAbandonLabel(resolve),
+      destructive: true,
+      onConfirm: () => {
+        void runAbandon(intent);
+      },
+    });
+  };
+
+  return (
+    <BotCard
+      title={gt`Pending Home writes`}
+      subtitle={gt`Writes proposed from another machine or a tool that Home has not accepted yet`}
+    >
+      <Text className="text-xs text-foreground-muted">
+        {gt`Retrying reuses the same request id, so Home applies the change at most once.`}
+      </Text>
+      <Button
+        label={gt`Refresh`}
+        icon="arrow.clockwise"
+        tone="secondary"
+        disabled={busyIntentId !== null}
+        onPress={props.onRefresh}
+      />
+      {actionError !== null ? <Notice tone="danger" message={actionError} /> : null}
+      {actionNotice !== null ? (
+        <Notice message={actionNotice} onDismiss={() => setActionNotice(null)} />
+      ) : null}
+      {props.intents.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">{gt`No pending Home writes.`}</Text>
+      ) : (
+        props.intents.map((intent) => {
+          const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+          const unverified = botHomeWriteIntentUnverifiedCommitNotice(intent.lastError, resolve);
+          const busy = busyIntentId === intent.intentId;
+          return (
+            <View
+              key={intent.intentId}
+              className="gap-2 rounded-xl border border-border-subtle p-3"
+            >
+              <View className="flex-row flex-wrap items-center gap-2">
+                <Chip size="small" label={intent.path} />
+                <Chip size="small" label={botHomeWriteIntentStatusLabel(intent.status, resolve)} />
+                <Chip size="small" label={botHomeWriteIntentSourceLabel(intent.source, resolve)} />
+              </View>
+              <Text
+                selectable
+                className="rounded-xl bg-subtle p-3 font-mono text-xs text-foreground"
+              >
+                {intent.content}
+              </Text>
+              <Text selectable className="text-xs text-foreground-muted">
+                {gt`Base version ${{ version: String(intent.baseVersion) }} · Attempts ${{ count: String(intent.attemptCount) }}`}
+              </Text>
+              <Text selectable className="text-xs text-foreground-muted">
+                {gt`Request id: ${{ id: intent.clientRequestId }}`}
+              </Text>
+              <Text selectable className="text-xs text-foreground-muted">
+                {gt`Execution environment: ${{ id: intent.executionEnvironmentId }}`}
+              </Text>
+              {intent.status === "conflict" ? (
+                <View className="gap-1 rounded-xl border border-danger-border bg-danger p-3">
+                  <Text className="text-sm font-t3-medium text-danger-foreground">
+                    {gt`Home was not overwritten`}
+                  </Text>
+                  <Text className="text-xs text-danger-foreground">
+                    {botHomeWriteIntentConflictReasonBody(intent.conflictReason, resolve)}
+                  </Text>
+                </View>
+              ) : null}
+              {lastError !== null ? (
+                <Text selectable className="text-xs text-danger-foreground">
+                  {lastError}
+                </Text>
+              ) : null}
+              {unverified !== null ? <Notice tone="danger" message={unverified} /> : null}
+              {canOperate ? (
+                <View className="gap-2">
+                  <View className="flex-row flex-wrap gap-2">
+                    <Button
+                      label={botHomeWriteIntentRetryLabel(resolve)}
+                      icon="arrow.clockwise"
+                      tone="secondary"
+                      loading={busy}
+                      disabled={busyIntentId !== null || intent.status !== "pending"}
+                      onPress={() => void retry(intent)}
+                    />
+                    <Button
+                      label={botHomeWriteIntentAbandonLabel(resolve)}
+                      tone="danger"
+                      loading={busy}
+                      disabled={busyIntentId !== null}
+                      onPress={() => confirmAbandon(intent)}
+                    />
+                  </View>
+                  <Text className="text-xs text-foreground-muted">
+                    {botHomeWriteIntentAbandonCopy(resolve)}
+                  </Text>
+                </View>
+              ) : (
+                <Text className="text-xs text-foreground-muted">
+                  {gt`Retrying or abandoning a write needs permission to operate this environment.`}
+                </Text>
+              )}
+            </View>
+          );
+        })
+      )}
     </BotCard>
   );
 }
@@ -4353,6 +4525,13 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   {settingsOpen ? (
                     <View className="gap-5 border-t border-border-subtle p-4">
                       <MemoryCard path={memoryPath} onPathChange={setMemoryPath} memory={memory} />
+                      <HomeWriteIntentsCard
+                        intents={home.homeWriteIntents}
+                        localEnvironmentId={environmentId}
+                        onRetry={home.retryHomeWriteIntent}
+                        onAbandon={home.abandonHomeWriteIntent}
+                        onRefresh={home.refresh}
+                      />
                       <ProactiveSettingsCard
                         botId={botId === null ? null : String(botId)}
                         proactive={home.proactive}

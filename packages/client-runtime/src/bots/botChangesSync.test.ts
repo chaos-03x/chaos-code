@@ -1,7 +1,9 @@
 import {
   BotId,
   EnvironmentId,
+  WS_METHODS,
   type BotChangesListView,
+  type BotHomeWriteIntentView,
   type BotResourceChangeView,
 } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -12,6 +14,17 @@ import {
   botChangesSyncRpcError,
   botConnectorStatusLabel,
   botHomeAuthorityRebindFailureMessage,
+  botHomeWriteIntentAbandon,
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentConflictReasonBody,
+  botHomeWriteIntentLastErrorBody,
+  botHomeWriteIntentRetry,
+  botHomeWriteIntentRetryNotice,
+  botHomeWriteIntentSourceLabel,
+  botHomeWriteIntentStatusLabel,
+  botHomeWriteIntentUnverifiedCommitNotice,
+  botHomeWriteIntentsList,
   botIsApprovalWaitKind,
   botItemStatusLabel,
   botUndeliveredDeliveryLabel,
@@ -23,8 +36,11 @@ import {
   createBotChangesSync,
   createBotEnvironmentController,
   isBotHomeAuthorityMismatchText,
+  isBotHomeWriteIntentCommitUnverified,
   isBotWorkerActiveRunStatus,
+  openBotHomeWriteIntents,
   recordedHomeMachineIdFromText,
+  type BotHomeWriteIntentRpcClient,
 } from "./index.ts";
 
 const environmentId = EnvironmentId.make("environment:changes-sync-test");
@@ -679,6 +695,138 @@ describe("bot plain-language status copy", () => {
     expect(isBotHomeAuthorityMismatchText("Bot bot-1 is homed on machine-H")).toBe(true);
     expect(isBotHomeAuthorityMismatchText("home_authority_mismatch")).toBe(true);
     expect(isBotHomeAuthorityMismatchText("socket closed")).toBe(false);
+  });
+
+  it("keeps only open Home write intents and explains retry, conflict and abandonment", () => {
+    const intent = (overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView => ({
+      intentId: "intent-1",
+      botId: botOne,
+      path: "MEMORY.md",
+      baseVersion: 2,
+      content: "proposed memory",
+      clientRequestId: "req-1",
+      status: "pending",
+      source: "mcp",
+      attemptCount: 1,
+      conflictReason: null,
+      lastError: null,
+      committedRevision: null,
+      executionEnvironmentId: EnvironmentId.make("environment:executor"),
+      executionEpoch: 1,
+      createdAt: T0,
+      updatedAt: T0,
+      committedAt: null,
+      ...overrides,
+    });
+
+    const rows = [
+      intent({ intentId: "pending" }),
+      intent({ intentId: "committed", status: "committed", committedRevision: 4 }),
+      intent({ intentId: "conflict", status: "conflict", conflictReason: "latest is 3" }),
+      intent({ intentId: "rejected", status: "rejected" }),
+    ];
+    expect(openBotHomeWriteIntents(rows).map((row) => row.intentId)).toEqual([
+      "pending",
+      "conflict",
+    ]);
+
+    expect(botHomeWriteIntentStatusLabel("pending")).toBe("Waiting to retry");
+    expect(botHomeWriteIntentStatusLabel("committed")).toBe("Committed to Home");
+    expect(botHomeWriteIntentStatusLabel("conflict")).toContain("not written");
+    expect(botHomeWriteIntentStatusLabel("rejected")).toBe("Stopped");
+    expect(botHomeWriteIntentSourceLabel("mcp")).toBe("Bot tool call");
+    expect(botHomeWriteIntentSourceLabel("switch")).toBe("Home move");
+    expect(botHomeWriteIntentSourceLabel("local")).toBe("On-device write");
+
+    // A conflict never claims Home moved; both sides are kept and a new intent is required.
+    const conflict = botHomeWriteIntentConflictReasonBody("latest is 3");
+    expect(conflict).toContain("not overwritten");
+    expect(conflict).toContain("both versions are kept");
+    expect(conflict).toContain("write a new change");
+    expect(conflict).toContain("latest is 3");
+    expect(botHomeWriteIntentLastErrorBody("  Home unreachable  ")).toBe("Home unreachable");
+    expect(botHomeWriteIntentLastErrorBody("   ")).toBeNull();
+
+    // Retry outcomes: committed, still pending, and conflict that leaves Home untouched.
+    expect(
+      botHomeWriteIntentRetryNotice(intent({ status: "committed", committedRevision: 4 })),
+    ).toContain("revision 4");
+    const stillPending = botHomeWriteIntentRetryNotice(intent({ status: "pending" }));
+    expect(stillPending).toContain("you can try again");
+    const retryConflict = botHomeWriteIntentRetryNotice(
+      intent({ status: "conflict", conflictReason: "latest is 3" }),
+    );
+    expect(retryConflict).toContain("not overwritten");
+    expect(retryConflict).toContain("both versions are kept");
+
+    // Abandonment stops retries, says it cannot undo a committed Home revision, and flags an
+    // unverified commit status explicitly instead of reading like a clean rollback.
+    const abandonCopy = botHomeWriteIntentAbandonCopy();
+    expect(abandonCopy).toContain("only stops retries");
+    expect(abandonCopy).toContain("cannot change or undo");
+    expect(abandonCopy).not.toMatch(/\b(restore|revert|roll back)\b/i);
+    expect(
+      isBotHomeWriteIntentCommitUnverified(
+        "commit status could not be verified (提交状态未能核实): timeout",
+      ),
+    ).toBe(true);
+    expect(isBotHomeWriteIntentCommitUnverified("Home unreachable")).toBe(false);
+    const unverifiedRow = intent({
+      status: "rejected",
+      lastError: "commit status could not be verified (提交状态未能核实): timeout",
+    });
+    const unverifiedNotice = botHomeWriteIntentUnverifiedCommitNotice(unverifiedRow.lastError);
+    expect(unverifiedNotice).toContain("Commit status could not be verified");
+    expect(botHomeWriteIntentUnverifiedCommitNotice("Home unreachable")).toBeNull();
+    expect(botHomeWriteIntentAbandonNotice(unverifiedRow)).toBe(unverifiedNotice);
+    expect(botHomeWriteIntentAbandonNotice(intent({ lastError: null }))).toBe(
+      "Retries stopped. Home memory was not changed.",
+    );
+
+    const calls: Array<{ readonly method: string; readonly payload: unknown }> = [];
+    const fakeClient = {
+      [WS_METHODS.botHomeWriteIntentsList]: (payload: unknown) => {
+        calls.push({ method: WS_METHODS.botHomeWriteIntentsList, payload });
+        return { intents: [] };
+      },
+      [WS_METHODS.botHomeWriteIntentRetry]: (payload: unknown) => {
+        calls.push({ method: WS_METHODS.botHomeWriteIntentRetry, payload });
+        return { intent: intent() };
+      },
+      [WS_METHODS.botHomeWriteIntentAbandon]: (payload: unknown) => {
+        calls.push({ method: WS_METHODS.botHomeWriteIntentAbandon, payload });
+        return { intent: intent({ status: "rejected" }) };
+      },
+    } as unknown as BotHomeWriteIntentRpcClient;
+    const listed = botHomeWriteIntentsList(fakeClient, { botId: botOne, limit: 50 });
+    const retried = botHomeWriteIntentRetry(fakeClient, {
+      botId: botOne,
+      intentId: " intent-1 ",
+    });
+    const abandoned = botHomeWriteIntentAbandon(fakeClient, {
+      botId: botOne,
+      intentId: "intent-1",
+      note: " stopped ",
+    });
+    expect({ listed, retried, abandoned }).toMatchObject({
+      listed: { intents: [] },
+      retried: { intent: { intentId: "intent-1" } },
+      abandoned: { intent: { status: "rejected" } },
+    });
+    expect(calls).toEqual([
+      {
+        method: WS_METHODS.botHomeWriteIntentsList,
+        payload: { botId: botOne, limit: 50 },
+      },
+      {
+        method: WS_METHODS.botHomeWriteIntentRetry,
+        payload: { botId: botOne, intentId: "intent-1" },
+      },
+      {
+        method: WS_METHODS.botHomeWriteIntentAbandon,
+        payload: { botId: botOne, intentId: "intent-1", note: " stopped " },
+      },
+    ]);
   });
 
   it("reads an undelivered result's conclusion and what delivery still owes", () => {

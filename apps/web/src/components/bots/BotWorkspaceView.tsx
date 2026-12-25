@@ -3,6 +3,7 @@ import type {
   BotConnectorPlatform,
   BotFolderId,
   BotFolderView,
+  BotHomeWriteIntentView,
   BotId,
   BotMemoryPath,
   BotProactiveKind,
@@ -15,6 +16,16 @@ import {
   botActionStatusLabel,
   botConnectorStatusLabel,
   botGroupDrafts,
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentAbandonLabel,
+  botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentConflictReasonBody,
+  botHomeWriteIntentLastErrorBody,
+  botHomeWriteIntentRetryLabel,
+  botHomeWriteIntentRetryNotice,
+  botHomeWriteIntentSourceLabel,
+  botHomeWriteIntentStatusLabel,
+  botHomeWriteIntentUnverifiedCommitNotice,
   botItemStatusLabel,
   botUndeliveredDeliveryLabel,
   botUndeliveredResultBody,
@@ -28,7 +39,7 @@ import {
   type BotSchedulePreset,
 } from "@t3tools/client-runtime/bots";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
   BrainIcon,
@@ -1763,6 +1774,273 @@ export function ItemsPanel({
   );
 }
 
+function HomeWriteIntentsPanel({
+  controller,
+  botId,
+  environmentId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId | null;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const intents = controller.homeWriteIntents;
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const load = async () => {
+    if (environmentId === null) return;
+    setLoading(true);
+    setLoadError(null);
+    const result = await useBotsStore.getState().loadHomeWriteIntents(botId);
+    setLoading(false);
+    if (result === null) return;
+    setLoadError(result.ok ? null : result.error.message);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads pending Home write intents for the selected Bot
+  useEffect(() => {
+    if (environmentId === null) return;
+    let cancelled = false;
+    void useBotsStore
+      .getState()
+      .loadHomeWriteIntents(botId)
+      .then((result) => {
+        if (cancelled) return;
+        setLoading(false);
+        if (result === null) return;
+        setLoadError(result.ok ? null : result.error.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botId, environmentId]);
+
+  const retryIntent = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await useBotsStore.getState().retryHomeWriteIntent({
+      botId,
+      intentId: intent.intentId,
+    });
+    setBusyIntentId(null);
+    if (!result.ok) {
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentRetryNotice(result.value.intent, resolve));
+  };
+
+  const abandonIntent = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    const confirmed = await confirmAction(
+      `${botHomeWriteIntentAbandonLabel(resolve)}\n\n${botHomeWriteIntentAbandonCopy(resolve)}`,
+    );
+    if (!confirmed) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await useBotsStore.getState().abandonHomeWriteIntent({
+      botId,
+      intentId: intent.intentId,
+    });
+    setBusyIntentId(null);
+    if (!result.ok) {
+      // A server refusal (for example, already committed) is shown verbatim.
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentAbandonNotice(result.value.intent, resolve));
+  };
+
+  return (
+    <section
+      data-testid="bot-home-write-intents"
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ClockIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Pending Home writes`}</h2>
+          <Badge size="sm" variant="secondary">
+            {intents.length}
+          </Badge>
+        </div>
+        <Button
+          type="button"
+          size="micro"
+          variant="ghost-muted"
+          disabled={loading || busyIntentId !== null}
+          onClick={() => void load()}
+        >
+          <RefreshCwIcon />
+          {gt`Refresh`}
+        </Button>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {gt`Writes proposed from another machine or a tool that Home has not accepted yet. Retrying reuses the same request id, so Home applies the change at most once.`}
+      </p>
+      {loadError !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-home-write-intents-load-error">
+          <CircleAlertIcon />
+          <AlertDescription>{loadError}</AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="micro"
+              variant="outline"
+              disabled={loading || busyIntentId !== null}
+              onClick={() => void load()}
+            >
+              <RefreshCwIcon />
+              {gt`Retry`}
+            </Button>
+          </AlertAction>
+        </Alert>
+      ) : null}
+      {actionError !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-home-write-intent-action-error">
+          <CircleAlertIcon />
+          <AlertDescription>{actionError}</AlertDescription>
+        </Alert>
+      ) : null}
+      {actionNotice !== null ? (
+        <Alert variant="info" size="compact" data-testid="bot-home-write-intent-action-notice">
+          <AlertDescription>{actionNotice}</AlertDescription>
+        </Alert>
+      ) : null}
+      {intents.length === 0 ? (
+        <p className="text-muted-foreground text-xs" data-testid="bot-home-write-intents-empty">
+          {loading ? gt`Loading pending Home writes…` : gt`No pending Home writes.`}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {intents.map((intent) => {
+            const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+            const unverified = botHomeWriteIntentUnverifiedCommitNotice(intent.lastError, resolve);
+            const busy = busyIntentId === intent.intentId;
+            return (
+              <li
+                key={intent.intentId}
+                data-testid={`bot-home-write-intent-${intent.intentId}`}
+                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" variant="outline">
+                    {intent.path}
+                  </Badge>
+                  <Badge size="sm" variant={intent.status === "conflict" ? "error" : "warning"}>
+                    {botHomeWriteIntentStatusLabel(intent.status, resolve)}
+                  </Badge>
+                  <Badge size="sm" variant="secondary">
+                    {botHomeWriteIntentSourceLabel(intent.source, resolve)}
+                  </Badge>
+                  <span className="text-muted-foreground text-2xs">
+                    {gt`Attempts: ${{ count: String(intent.attemptCount) }}`}
+                  </span>
+                </div>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-2xs">
+                  {intent.content}
+                </pre>
+                <dl className="grid grid-cols-1 gap-1 text-2xs sm:grid-cols-2">
+                  <div className="flex gap-1">
+                    <dt className="text-muted-foreground">{gt`Base version`}</dt>
+                    <dd className="font-mono">{intent.baseVersion}</dd>
+                  </div>
+                  <div className="flex min-w-0 gap-1">
+                    <dt className="text-muted-foreground">{gt`Request id`}</dt>
+                    <dd className="min-w-0 break-all font-mono">{intent.clientRequestId}</dd>
+                  </div>
+                  <div className="flex min-w-0 gap-1">
+                    <dt className="text-muted-foreground">{gt`Execution environment`}</dt>
+                    <dd className="min-w-0 break-all font-mono">{intent.executionEnvironmentId}</dd>
+                  </div>
+                  <div className="flex gap-1">
+                    <dt className="text-muted-foreground">{gt`Updated`}</dt>
+                    <dd>{new Date(intent.updatedAt).toLocaleString()}</dd>
+                  </div>
+                </dl>
+                {intent.status === "conflict" ? (
+                  <Alert
+                    variant="warning"
+                    size="compact"
+                    data-testid={`bot-home-write-intent-conflict-${intent.intentId}`}
+                  >
+                    <CircleAlertIcon />
+                    <AlertDescription>
+                      {botHomeWriteIntentConflictReasonBody(intent.conflictReason, resolve)}
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+                {lastError !== null ? (
+                  <p
+                    className="whitespace-pre-wrap break-words text-destructive text-2xs"
+                    data-testid={`bot-home-write-intent-last-error-${intent.intentId}`}
+                  >
+                    {lastError}
+                  </p>
+                ) : null}
+                {unverified !== null ? (
+                  <Alert
+                    variant="warning"
+                    size="compact"
+                    data-testid={`bot-home-write-intent-unverified-${intent.intentId}`}
+                  >
+                    <CircleAlertIcon />
+                    <AlertDescription>{unverified}</AlertDescription>
+                  </Alert>
+                ) : null}
+                {canOperate ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid={`bot-home-write-intent-retry-${intent.intentId}`}
+                        disabled={busyIntentId !== null || intent.status !== "pending"}
+                        onClick={() => void retryIntent(intent)}
+                      >
+                        {busy ? <Spinner size="xs" /> : <RefreshCwIcon />}
+                        {botHomeWriteIntentRetryLabel(resolve)}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        data-testid={`bot-home-write-intent-abandon-${intent.intentId}`}
+                        disabled={busyIntentId !== null}
+                        onClick={() => void abandonIntent(intent)}
+                      >
+                        {busy ? <Spinner size="xs" /> : null}
+                        {botHomeWriteIntentAbandonLabel(resolve)}
+                      </Button>
+                    </div>
+                    <p className="text-muted-foreground text-2xs">
+                      {botHomeWriteIntentAbandonCopy(resolve)}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground text-2xs">
+                    {gt`Retrying or abandoning a write needs permission to operate this environment.`}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function MemoryPanel({
   controller,
   botId,
@@ -2038,6 +2316,8 @@ export function MemoryPanel({
           </div>
         </div>
       </section>
+
+      <HomeWriteIntentsPanel controller={controller} botId={botId} environmentId={environmentId} />
 
       <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
         <div className="flex items-center justify-between gap-2">
