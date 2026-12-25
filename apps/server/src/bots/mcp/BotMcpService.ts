@@ -3341,6 +3341,21 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       )
     )
       return;
+    // Re-arming must never write an owner's pause away: this channel is a row on the surface
+    // owners pause from, so a row that exists but is not active is their decision, not stale
+    // state, and only they can undo it.
+    const idleChannel = automations.find(
+      (automation) =>
+        automation.automationId === `auto-pr-watch:${botId}` &&
+        !(automation.enabled && automation.status === "active"),
+    );
+    if (idleChannel !== undefined) {
+      return yield* invalidRequest(
+        idleChannel.status === "paused"
+          ? "The pull request watch channel is paused, so a new watch would never wake you. Tell your owner the channel is paused and that resuming it in Automations lets watches wake you again; promise nothing until it is resumed."
+          : `The pull request watch channel is ${idleChannel.status}, so a new watch would never wake you. Tell your owner the channel is ${idleChannel.status} and can be restored in Automations; promise nothing until it is active again.`,
+      );
+    }
     yield* automationService
       .saveAutomation({
         // Automations are one global table, so the id must carry the bot: two bots on one machine

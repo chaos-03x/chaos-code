@@ -879,8 +879,14 @@ const prWatchWakeAutomations = (botId: string) =>
       Effect.flatMap(
         SqlClient.SqlClient,
         (sql) =>
-          sql<{ readonly automation_id: string; readonly bot_id: string; readonly kind: string }>`
-          SELECT automation_id, bot_id, kind
+          sql<{
+            readonly automation_id: string;
+            readonly bot_id: string;
+            readonly kind: string;
+            readonly enabled: number;
+            readonly status: string;
+          }>`
+          SELECT automation_id, bot_id, kind, enabled, status
           FROM automations
           WHERE bot_id = ${botId}
           ORDER BY created_at ASC, automation_id ASC
@@ -3596,6 +3602,103 @@ it.effect("a PR watch whose wake channel id belongs elsewhere writes nothing", (
       // The other bot's automation is untouched.
       expect(yield* prWatchWakeAutomations("bot-2")).toHaveLength(1);
       expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
+);
+
+it.effect("a PR watch never re-enables a wake channel the owner paused", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-1");
+      yield* bindSession({
+        botId: "bot-1",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      yield* pairGithubConnector("bot-1");
+      const created = yield* callTool(
+        "bot_item_create",
+        { clientRequestId: "item-paused-channel", title: "Watch after pausing its channel" },
+        boundScope,
+      );
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+      const armed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#81 at aaaa8181",
+          prKey: "owner/repo#81",
+          headSha: "aaaa8181",
+        },
+        boundScope,
+      );
+      expect(
+        armed.isError,
+        `the first watch must arm the channel: ${JSON.stringify(declaredFailure(armed))}`,
+      ).toBe(false);
+      const channelId = "auto-pr-watch:bot-1";
+      // Pausing the internal wake channel from the automations surface persists exactly this row
+      // state; the retry path must read it, not rewrite it.
+      const setChannelState = (state: { enabled: number; status: string }) =>
+        Effect.gen(function* () {
+          const db = yield* BotDatabase.BotDatabase;
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                UPDATE automations
+                SET enabled = ${state.enabled}, status = ${state.status}
+                WHERE automation_id = ${channelId}
+              `,
+            ),
+          );
+        });
+      yield* setChannelState({ enabled: 0, status: "paused" });
+
+      // A new watch must never write the owner's decision away.
+      const refused = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#82 at bbbb8282",
+          prKey: "owner/repo#82",
+          headSha: "bbbb8282",
+        },
+        boundScope,
+      );
+      expect(refused.isError, "a paused channel must refuse the watch").toBe(true);
+      const failure = declaredFailure(refused);
+      expect(failure).toMatchObject({ _tag: "OrchestratorMcpFailure", code: "invalid_request" });
+      // The model must be able to act: tell the owner the channel is paused and can be resumed.
+      expect(String(failure?.["message"]).toLowerCase()).toContain("paused");
+      const channels = yield* prWatchWakeAutomations("bot-1");
+      expect(channels).toHaveLength(1);
+      expect(channels[0]).toMatchObject({ automation_id: channelId, enabled: 0, status: "paused" });
+      expect(yield* prWatchRows("owner/repo#82")).toHaveLength(0);
+
+      // Resuming is the owner's call; only then does arming work again.
+      yield* setChannelState({ enabled: 1, status: "active" });
+      const rearmed = yield* callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#82 at bbbb8282",
+          prKey: "owner/repo#82",
+          headSha: "bbbb8282",
+        },
+        boundScope,
+      );
+      expect(
+        rearmed.isError,
+        `a resumed channel must arm again: ${JSON.stringify(declaredFailure(rearmed))}`,
+      ).toBe(false);
+      expect(yield* prWatchRows("owner/repo#82")).toHaveLength(1);
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(1);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
