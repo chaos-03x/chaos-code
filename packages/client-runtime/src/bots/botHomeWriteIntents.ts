@@ -1,6 +1,7 @@
 /**
- * Pending Home write intents shared by web and mobile: the three bot RPC calls, the filter that
- * keeps only open rows, and the owner-facing copy for retry, conflict and abandonment.
+ * Home write intents shared by web and mobile: the three bot RPC calls, the filters that split
+ * open rows from closed audit rows, and the owner-facing copy for retry, conflict, abandonment
+ * and closed history.
  */
 import {
   WS_METHODS,
@@ -21,6 +22,7 @@ export type BotHomeWriteIntentRpcClient = RpcClient.FromGroup<
 export interface BotHomeWriteIntentsListInput {
   readonly botId: BotId;
   readonly limit?: number;
+  readonly includeClosed?: boolean;
 }
 
 export interface BotHomeWriteIntentRetryInput {
@@ -34,7 +36,7 @@ export interface BotHomeWriteIntentAbandonInput {
   readonly note?: string;
 }
 
-/** `bots.homeWriteIntents.list`: only `pending` and `conflict` rows come back. */
+/** `bots.homeWriteIntents.list`: open rows by default; `includeClosed` adds closed audit rows. */
 export const botHomeWriteIntentsList = (
   client: BotHomeWriteIntentRpcClient,
   input: BotHomeWriteIntentsListInput,
@@ -42,6 +44,7 @@ export const botHomeWriteIntentsList = (
   client[WS_METHODS.botHomeWriteIntentsList]({
     botId: input.botId,
     ...(input.limit === undefined ? {} : { limit: input.limit }),
+    ...(input.includeClosed === undefined ? {} : { includeClosed: input.includeClosed }),
   });
 
 /** `bots.homeWriteIntent.retry`: resends the same `clientRequestId` against the current Home. */
@@ -70,6 +73,13 @@ export function openBotHomeWriteIntents(
   intents: ReadonlyArray<BotHomeWriteIntentView>,
 ): ReadonlyArray<BotHomeWriteIntentView> {
   return intents.filter((intent) => intent.status === "pending" || intent.status === "conflict");
+}
+
+/** Closed rows (`committed` or `rejected`) for the read-only recent history view. */
+export function closedBotHomeWriteIntents(
+  intents: ReadonlyArray<BotHomeWriteIntentView>,
+): ReadonlyArray<BotHomeWriteIntentView> {
+  return intents.filter((intent) => intent.status === "committed" || intent.status === "rejected");
 }
 
 export function botHomeWriteIntentStatusLabel(
@@ -137,6 +147,34 @@ export function isBotHomeWriteIntentCommitUnverified(text: string | null | undef
   return /commit status could not be verified|提交状态未能核实/i.test(text);
 }
 
+/** Owner abandonment is recorded with this prefix, so a closed row still reads as a choice. */
+export function isBotHomeWriteIntentAbandonedByOwner(text: string | null | undefined): boolean {
+  if (text === null || text === undefined) return false;
+  return /^\s*abandoned_by_owner:/i.test(text);
+}
+
+/** Explains an owner abandonment in plain words; null when the row was not abandoned. */
+export function botHomeWriteIntentAbandonReasonNotice(
+  lastError: string | null | undefined,
+  resolve: M = mSource,
+): string | null {
+  if (!isBotHomeWriteIntentAbandonedByOwner(lastError)) return null;
+  return resolve(
+    msg(
+      "You stopped retrying this write. Abandoning only stops retries; it cannot change or undo a Home revision already committed.",
+    ),
+  );
+}
+
+/** Revision a committed write landed at, or null while no revision is recorded. */
+export function botHomeWriteIntentCommittedRevisionLabel(
+  revision: number | null | undefined,
+  resolve: M = mSource,
+): string | null {
+  if (revision === null || revision === undefined) return null;
+  return resolve(msg`Committed to Home at revision ${{ revision: String(revision) }}.`);
+}
+
 /** Explicit warning when a row or abandonment says the commit status could not be verified. */
 export function botHomeWriteIntentUnverifiedCommitNotice(
   text: string | null | undefined,
@@ -173,12 +211,10 @@ export function botHomeWriteIntentRetryNotice(
   resolve: M = mSource,
 ): string {
   switch (intent.status) {
-    case "committed":
-      return intent.committedRevision === null
-        ? resolve(msg("Committed to Home."))
-        : resolve(
-            msg`Committed to Home at revision ${{ revision: String(intent.committedRevision) }}.`,
-          );
+    case "committed": {
+      const committed = botHomeWriteIntentCommittedRevisionLabel(intent.committedRevision, resolve);
+      return committed ?? resolve(msg("Committed to Home."));
+    }
     case "pending":
       return resolve(msg("Still waiting to retry. Home was not reached; you can try again."));
     case "conflict":

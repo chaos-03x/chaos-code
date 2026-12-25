@@ -19,6 +19,8 @@ import {
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentAbandonLabel,
   botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentAbandonReasonNotice,
+  botHomeWriteIntentCommittedRevisionLabel,
   botHomeWriteIntentConflictReasonBody,
   botHomeWriteIntentLastErrorBody,
   botHomeWriteIntentRetryLabel,
@@ -1792,6 +1794,9 @@ function HomeWriteIntentsPanel({
   const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [closedLoading, setClosedLoading] = useState(false);
+  const [closedError, setClosedError] = useState<string | null>(null);
+  const closedIntents = controller.closedHomeWriteIntents;
 
   const load = async () => {
     if (environmentId === null) return;
@@ -1801,6 +1806,16 @@ function HomeWriteIntentsPanel({
     setLoading(false);
     if (result === null) return;
     setLoadError(result.ok ? null : result.error.message);
+  };
+
+  const loadClosed = async () => {
+    if (environmentId === null) return;
+    setClosedLoading(true);
+    setClosedError(null);
+    const result = await useBotsStore.getState().loadClosedHomeWriteIntents(botId);
+    setClosedLoading(false);
+    if (result === null) return;
+    setClosedError(result.ok ? null : result.error.message);
   };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads pending Home write intents for the selected Bot
@@ -2037,6 +2052,134 @@ function HomeWriteIntentsPanel({
           })}
         </ul>
       )}
+      <details
+        key={botId}
+        data-testid="bot-home-write-intents-closed"
+        className="group rounded-lg border border-border/70 px-3 py-2 text-xs"
+        onToggle={(event) => {
+          if (event.currentTarget.open) void loadClosed();
+        }}
+      >
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <HistoryIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 font-medium">{gt`Recently closed`}</span>
+          {closedLoading ? <Spinner size="xs" /> : null}
+          <ChevronDownIcon
+            aria-hidden
+            className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <p className="text-muted-foreground text-2xs">
+            {gt`Read-only history of Home writes that were committed or stopped. Nothing here can be retried or abandoned.`}
+          </p>
+          {closedError !== null ? (
+            <Alert variant="error" size="compact" data-testid="bot-home-write-intents-closed-error">
+              <CircleAlertIcon />
+              <AlertDescription>{closedError}</AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="outline"
+                  disabled={closedLoading}
+                  onClick={() => void loadClosed()}
+                >
+                  <RefreshCwIcon />
+                  {gt`Refresh`}
+                </Button>
+              </AlertAction>
+            </Alert>
+          ) : null}
+          {closedLoading && closedIntents.length === 0 ? (
+            <p className="text-muted-foreground text-2xs">{gt`Loading closed Home writes…`}</p>
+          ) : closedIntents.length === 0 ? (
+            <p
+              className="text-muted-foreground text-2xs"
+              data-testid="bot-home-write-intents-closed-empty"
+            >
+              {gt`No closed Home writes.`}
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {closedIntents.map((intent) => {
+                const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+                const abandoned = botHomeWriteIntentAbandonReasonNotice(intent.lastError, resolve);
+                const unverified = botHomeWriteIntentUnverifiedCommitNotice(
+                  intent.lastError,
+                  resolve,
+                );
+                const committedRevision = botHomeWriteIntentCommittedRevisionLabel(
+                  intent.committedRevision,
+                  resolve,
+                );
+                return (
+                  <li
+                    key={intent.intentId}
+                    data-testid={`bot-home-write-intent-closed-${intent.intentId}`}
+                    className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge size="sm" variant="outline">
+                        {intent.path}
+                      </Badge>
+                      <Badge
+                        size="sm"
+                        variant={intent.status === "committed" ? "success" : "warning"}
+                      >
+                        {botHomeWriteIntentStatusLabel(intent.status, resolve)}
+                      </Badge>
+                      <Badge size="sm" variant="secondary">
+                        {botHomeWriteIntentSourceLabel(intent.source, resolve)}
+                      </Badge>
+                    </div>
+                    {committedRevision !== null ? (
+                      <p
+                        className="text-2xs"
+                        data-testid={`bot-home-write-intent-committed-revision-${intent.intentId}`}
+                      >
+                        {committedRevision}
+                      </p>
+                    ) : null}
+                    <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-2xs">
+                      {intent.content}
+                    </pre>
+                    {abandoned !== null ? (
+                      <p
+                        className="text-muted-foreground text-2xs"
+                        data-testid={`bot-home-write-intent-abandoned-${intent.intentId}`}
+                      >
+                        {abandoned}
+                      </p>
+                    ) : null}
+                    {lastError !== null ? (
+                      <p
+                        className="whitespace-pre-wrap break-words text-destructive text-2xs"
+                        data-testid={`bot-home-write-intent-closed-last-error-${intent.intentId}`}
+                      >
+                        {lastError}
+                      </p>
+                    ) : null}
+                    {unverified !== null ? (
+                      <Alert
+                        variant="warning"
+                        size="compact"
+                        data-testid={`bot-home-write-intent-closed-unverified-${intent.intentId}`}
+                      >
+                        <CircleAlertIcon />
+                        <AlertDescription>{unverified}</AlertDescription>
+                      </Alert>
+                    ) : null}
+                    <p className="text-muted-foreground text-2xs">
+                      {gt`Updated: ${{ time: new Date(intent.updatedAt).toLocaleString() }}`}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </details>
     </section>
   );
 }

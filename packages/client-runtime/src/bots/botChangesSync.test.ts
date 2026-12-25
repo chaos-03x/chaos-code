@@ -17,6 +17,8 @@ import {
   botHomeWriteIntentAbandon,
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentAbandonReasonNotice,
+  botHomeWriteIntentCommittedRevisionLabel,
   botHomeWriteIntentConflictReasonBody,
   botHomeWriteIntentLastErrorBody,
   botHomeWriteIntentRetry,
@@ -33,9 +35,11 @@ import {
   botWaitKindLabel,
   botWorkerRunStatusLabel,
   buildBotHomeAuthorityRebindDraft,
+  closedBotHomeWriteIntents,
   createBotChangesSync,
   createBotEnvironmentController,
   isBotHomeAuthorityMismatchText,
+  isBotHomeWriteIntentAbandonedByOwner,
   isBotHomeWriteIntentCommitUnverified,
   isBotWorkerActiveRunStatus,
   openBotHomeWriteIntents,
@@ -729,6 +733,10 @@ describe("bot plain-language status copy", () => {
       "pending",
       "conflict",
     ]);
+    expect(closedBotHomeWriteIntents(rows).map((row) => row.intentId)).toEqual([
+      "committed",
+      "rejected",
+    ]);
 
     expect(botHomeWriteIntentStatusLabel("pending")).toBe("Waiting to retry");
     expect(botHomeWriteIntentStatusLabel("committed")).toBe("Committed to Home");
@@ -783,6 +791,24 @@ describe("bot plain-language status copy", () => {
       "Retries stopped. Home memory was not changed.",
     );
 
+    // Closed audit rows explain an owner stop and show the committed revision they landed at.
+    const abandonedLastError =
+      "abandoned_by_owner: no longer needed; commit status could not be verified (提交状态未能核实): timeout";
+    expect(isBotHomeWriteIntentAbandonedByOwner(abandonedLastError)).toBe(true);
+    expect(isBotHomeWriteIntentAbandonedByOwner("abandoned_by_owner: note")).toBe(true);
+    expect(isBotHomeWriteIntentAbandonedByOwner("Home unreachable")).toBe(false);
+    expect(isBotHomeWriteIntentAbandonedByOwner(null)).toBe(false);
+    const abandonReason = botHomeWriteIntentAbandonReasonNotice(abandonedLastError);
+    expect(abandonReason).toContain("stopped retrying");
+    expect(abandonReason).toContain("cannot change or undo");
+    expect(botHomeWriteIntentAbandonReasonNotice("Home unreachable")).toBeNull();
+    expect(botHomeWriteIntentCommittedRevisionLabel(4)).toContain("revision 4");
+    expect(botHomeWriteIntentCommittedRevisionLabel(null)).toBeNull();
+    expect(botHomeWriteIntentCommittedRevisionLabel(undefined)).toBeNull();
+    expect(botHomeWriteIntentUnverifiedCommitNotice(abandonedLastError)).toContain(
+      "Commit status could not be verified",
+    );
+
     const calls: Array<{ readonly method: string; readonly payload: unknown }> = [];
     const fakeClient = {
       [WS_METHODS.botHomeWriteIntentsList]: (payload: unknown) => {
@@ -799,6 +825,10 @@ describe("bot plain-language status copy", () => {
       },
     } as unknown as BotHomeWriteIntentRpcClient;
     const listed = botHomeWriteIntentsList(fakeClient, { botId: botOne, limit: 50 });
+    const closedListed = botHomeWriteIntentsList(fakeClient, {
+      botId: botOne,
+      includeClosed: true,
+    });
     const retried = botHomeWriteIntentRetry(fakeClient, {
       botId: botOne,
       intentId: " intent-1 ",
@@ -808,8 +838,9 @@ describe("bot plain-language status copy", () => {
       intentId: "intent-1",
       note: " stopped ",
     });
-    expect({ listed, retried, abandoned }).toMatchObject({
+    expect({ listed, closedListed, retried, abandoned }).toMatchObject({
       listed: { intents: [] },
+      closedListed: { intents: [] },
       retried: { intent: { intentId: "intent-1" } },
       abandoned: { intent: { status: "rejected" } },
     });
@@ -817,6 +848,10 @@ describe("bot plain-language status copy", () => {
       {
         method: WS_METHODS.botHomeWriteIntentsList,
         payload: { botId: botOne, limit: 50 },
+      },
+      {
+        method: WS_METHODS.botHomeWriteIntentsList,
+        payload: { botId: botOne, includeClosed: true },
       },
       {
         method: WS_METHODS.botHomeWriteIntentRetry,
