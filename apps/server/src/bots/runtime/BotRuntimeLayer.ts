@@ -2313,6 +2313,126 @@ const isBotActiveCoordinatorOnEnvironment = (
       Effect.orElseSucceed(() => false),
     );
 
+const homeProjectionHasOwnerTurn = (projection: unknown): boolean => {
+  if (typeof projection !== "object" || projection === null) return false;
+  const messages = (projection as { readonly messages?: unknown }).messages;
+  if (!Array.isArray(messages)) return false;
+  for (const raw of messages) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const message = raw as Record<string, unknown>;
+    if (message.role !== "user" || message.createdBy !== "user") continue;
+    if (
+      message.scheduledTaskId !== undefined ||
+      message.scheduledTaskId !== null ||
+      message.notification !== undefined ||
+      message.notification !== null ||
+      message.delegatedCompletion !== undefined ||
+      message.delegatedCompletion !== null
+    ) {
+      continue;
+    }
+    const text = typeof message.text === "string" ? message.text : "";
+    if (/^\s*\/[^\s/]+(?:\s|$)/u.test(text)) continue;
+    return true;
+  }
+  return false;
+};
+
+type FirstGreetingVerdict =
+  | { readonly kind: "sendable" }
+  | { readonly kind: "rejected"; readonly reason: string }
+  | { readonly kind: "retry"; readonly reason: string };
+
+const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")(function* (input: {
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined;
+  readonly botId: string;
+  readonly threadId: string | null;
+}): Effect.fn.Return<FirstGreetingVerdict> {
+  const rows = yield* input.database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly status: string | null;
+            readonly kickoff_status: string | null;
+          }>`
+            SELECT status, kickoff_status
+            FROM bots
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `,
+      ),
+    )
+    .pipe(
+      Effect.orElseSucceed(
+        () =>
+          [] as ReadonlyArray<{
+            readonly status: string | null;
+            readonly kickoff_status: string | null;
+          }>,
+      ),
+    );
+  const bot = rows[0];
+  if (bot === undefined || bot.status !== "active") {
+    return {
+      kind: "rejected",
+      reason: `Bot ${input.botId} is ${bot?.status ?? "missing"}; the first greeting does not wake it.`,
+    };
+  }
+  if (bot.kickoff_status !== "pending") {
+    return {
+      kind: "rejected",
+      reason: `Bot ${input.botId} first run is already consumed (kickoff_status=${bot.kickoff_status ?? "missing"}); the first greeting will not be sent.`,
+    };
+  }
+  if (input.threadId === null || input.threadManagement === undefined) {
+    return { kind: "sendable" };
+  }
+  const projection = yield* input.threadManagement
+    .getThreadProjection(ThreadId.make(input.threadId))
+    .pipe(
+      Effect.map((value) => ({ ok: true as const, value })),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.succeed({ ok: false as const, value: null }),
+      ),
+    );
+  if (!projection.ok) {
+    return {
+      kind: "retry",
+      reason: `Home thread ${input.threadId} state could not be read to verify the first greeting.`,
+    };
+  }
+  if (homeProjectionHasOwnerTurn(projection.value)) {
+    return {
+      kind: "rejected",
+      reason: `Bot ${input.botId} Home chat already has an owner turn; the first greeting will not be sent after the owner.`,
+    };
+  }
+  return { kind: "sendable" };
+});
+
+const cancelUnsentFirstGreeting = Effect.fn("BotRuntimeLayer.cancelUnsentFirstGreeting")(function* (
+  outbox: BotActionOutbox.BotActionOutbox["Service"],
+  botId: string,
+  reason: string,
+) {
+  const actionId = BotService.firstGreetingActionId(botId);
+  const current = yield* outbox
+    .get(actionId)
+    .pipe(Effect.orElseSucceed(() => Option.none<BotActionOutbox.BotOutboxAction>()));
+  if (
+    Option.isNone(current) ||
+    (current.value.status !== "pending" && current.value.status !== "claimed")
+  ) {
+    return;
+  }
+  yield* outbox.cancel(actionId, reason).pipe(Effect.asVoid, Effect.ignore);
+});
+
 export const layerBotTurnContextHook: Layer.Layer<
   BotUpstreamHooks.BotTurnContextHook,
   never,
@@ -2324,6 +2444,7 @@ export const layerBotTurnContextHook: Layer.Layer<
     const repository = yield* BotRepository.BotRepository;
     const turnContext = yield* BotTurnContextService.BotTurnContextService;
     const conversation = yield* BotConversationService.BotConversationService;
+    const outbox = yield* BotActionOutbox.BotActionOutbox;
     const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -2366,6 +2487,19 @@ export const layerBotTurnContextHook: Layer.Layer<
       const threadRole = role.value;
       if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
       rememberThreadSession(input.threadId, String(input.providerSessionId));
+      if (
+        threadRole.kind === "conversation" &&
+        threadRole.chatKind === "home" &&
+        (input.firstRunEligible ?? true)
+      ) {
+        // The owner's turn already starts the Home conversation: a greeting still waiting in the
+        // outbox must not be queued behind it and sent after the owner has spoken.
+        yield* cancelUnsentFirstGreeting(
+          outbox,
+          threadRole.botId,
+          `the owner started a Home turn for bot ${threadRole.botId} before the first greeting was sent`,
+        );
+      }
 
       const bot = yield* repository.getBot(threadRole.botId);
       const kickoff = yield* database
@@ -2463,6 +2597,22 @@ export const layerBotTurnContextHook: Layer.Layer<
             input.environmentId,
             input.threadId,
           );
+          const role = yield* conversation
+            .resolveThreadRole(input.environmentId, input.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (role !== null && role.kind === "conversation") {
+            const chats = yield* repository
+              .listChats(role.botId)
+              .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+            const home = chats.find((chat) => chat.chatId === role.chatId && chat.kind === "home");
+            if (home !== undefined) {
+              yield* cancelUnsentFirstGreeting(
+                outbox,
+                String(role.botId),
+                `the owner's Home turn completed for bot ${role.botId} before the first greeting was sent`,
+              );
+            }
+          }
         } else {
           // The bot's own first greeting also ends first run. Only the exact greeting run may
           // consume it: another non-owner Home turn (group, automation, worker report) must not.
@@ -5469,13 +5619,13 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
-      const bot = yield* repository.getBot(action.botId).pipe(Effect.orElseSucceed(() => null));
-      if (bot === null || bot.status !== "active") {
-        return {
-          kind: "rejected",
-          reason: `Bot ${action.botId} is ${bot?.status ?? "missing"}; the first greeting does not wake it.`,
-        };
-      }
+      const initial = yield* evaluateFirstGreeting({
+        database,
+        threadManagement: threadService,
+        botId: action.botId,
+        threadId: null,
+      });
+      if (initial.kind !== "sendable") return initial;
       const currentChats = yield* chats();
       let home = currentChats.find(
         (candidate) => candidate.kind === "home" && candidate.status === "open",
@@ -5529,6 +5679,13 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           reason: `Home chat ${home.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
         };
       }
+      const freshness = yield* evaluateFirstGreeting({
+        database,
+        threadManagement: threadService,
+        botId: action.botId,
+        threadId: bound.value.threadId,
+      });
+      if (freshness.kind !== "sendable") return freshness;
       const turn = yield* turnContext
         .prepareTurnContext(action.botId, chatSessionIdOf(home), { firstRun: true })
         .pipe(
@@ -5579,7 +5736,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       const instruction = BotTurnContextService.buildBotKickoffText({
         pending: true,
         source: kickoffRow?.kickoff_source ?? null,
-        templateId: kickoffRow?.template_id ?? bot.templateId,
+        templateId: kickoffRow?.template_id ?? null,
         goal,
       });
       // The provider hook supplies this turn's preamble (identity, Soul, memory, core rules).
@@ -5857,6 +6014,20 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE ||
               input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE;
             if (queuedTurn) {
+              if (input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
+                const freshness = yield* evaluateFirstGreeting({
+                  database,
+                  threadManagement,
+                  botId: input.action.botId,
+                  threadId: input.targetThreadId,
+                });
+                if (freshness.kind === "rejected") {
+                  return yield* dispatchError(freshness.reason, "target_rejected");
+                }
+                if (freshness.kind === "retry") {
+                  return yield* dispatchError(freshness.reason, "pre_send_failed", true);
+                }
+              }
               const sent = yield* sendBotThreadTurn(
                 { threadManagement, threadControl, conversation: botConversation, database },
                 {
