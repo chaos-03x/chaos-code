@@ -29,6 +29,7 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
+import * as BotService from "../runtime/BotService.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { rebindHomeAuthority } from "./BotHomeAuthority.ts";
 
@@ -62,6 +63,7 @@ type TestServices =
   | BotRepository.BotRepository
   | BotPersistence.BotDatabase
   | BotMcpService.BotMcpService
+  | BotService.BotService
   | Mirror.BotChatHistoryMirror
   | SqlClient.SqlClient
   | FileSystem.FileSystem
@@ -69,21 +71,23 @@ type TestServices =
   | Scope.Scope
   | ServerEnvironment.ServerEnvironment;
 
-const serverEnvironmentLayer = Layer.succeed(
-  ServerEnvironment.ServerEnvironment,
-  ServerEnvironment.ServerEnvironment.of({
-    getEnvironmentId: Effect.succeed(EnvironmentId.make(LOCAL_MACHINE)),
-    getDescriptor: Effect.die("unused"),
-  }),
-);
+const localMachineLayer = (machineId: string) =>
+  Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make(machineId)),
+      getDescriptor: Effect.die("unused"),
+    }),
+  );
 
-const appLayer = (env: ForwardingEnv, peerUrl: string) => {
+const appLayer = (env: ForwardingEnv, peerUrl: string, localMachineId = LOCAL_MACHINE) => {
   const sqlite = NodeSqliteClient.layer({ filename: env.dbPath });
   const database = BotPersistence.layerBotDatabaseFromSqlClient({
     stateDir: env.stateDir,
     dbPath: env.dbPath,
     migrations: BotSchema.BOT_FULL_MIGRATIONS,
   });
+  const repositoryLayer = BotRepository.layer.pipe(Layer.provide(database));
   const peerLinks = {
     resolve: () =>
       Effect.succeed({
@@ -94,11 +98,12 @@ const appLayer = (env: ForwardingEnv, peerUrl: string) => {
       }),
   } as unknown as PeerLinks.PeerLinks["Service"];
   return Layer.mergeAll(
-    BotRepository.layer.pipe(Layer.provide(database)),
+    repositoryLayer,
     Mirror.layer(env.stateDir).pipe(Layer.provide(database)),
     BotMcpService.layer.pipe(Layer.provide(database)),
+    BotService.layer.pipe(Layer.provide(Layer.mergeAll(repositoryLayer, database))),
     database,
-    serverEnvironmentLayer,
+    localMachineLayer(localMachineId),
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
   ).pipe(Layer.provideMerge(sqlite), Layer.provide(NodeServices.layer));
 };
@@ -106,6 +111,7 @@ const appLayer = (env: ForwardingEnv, peerUrl: string) => {
 const withForwardingEnv = <A, E>(
   peerUrl: string,
   use: (env: ForwardingEnv) => Effect.Effect<A, E, TestServices>,
+  localMachineId = LOCAL_MACHINE,
 ): Effect.Effect<
   A,
   | E
@@ -127,7 +133,7 @@ const withForwardingEnv = <A, E>(
     };
     yield* fs.makeDirectory(env.stateDir, { recursive: true });
     return yield* use(env).pipe(
-      Effect.provide(appLayer(env, peerUrl)),
+      Effect.provide(appLayer(env, peerUrl, localMachineId)),
       Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
@@ -1049,6 +1055,198 @@ it.effect("Home refuses a stale write intent, never overwrites, and commits one 
       );
     }),
   ),
+);
+
+it.effect(
+  "the machine holding a pending intent retries it against the current Home and keeps one revision",
+  () =>
+    Effect.gen(function* () {
+      const homeRevisions: Array<{
+        readonly clientRequestId: string;
+        readonly path: string;
+        readonly content: string;
+        readonly revision: number;
+      }> = [];
+      let homeVersion = 1;
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        const clientRequestId = String(body["clientRequestId"]);
+        const content = String(body["content"]);
+        const existing = homeRevisions.find(
+          (revision) => revision.clientRequestId === clientRequestId,
+        );
+        if (existing !== undefined) {
+          if (existing.path === String(body["path"]) && existing.content === content) {
+            return { committed: true, revision: existing.revision, replayed: true };
+          }
+          return { committed: false, reason: "version_conflict", currentVersion: homeVersion };
+        }
+        if (Number(body["baseVersion"]) !== homeVersion) {
+          return { committed: false, reason: "version_conflict", currentVersion: homeVersion };
+        }
+        homeVersion += 1;
+        homeRevisions.push({
+          clientRequestId,
+          path: String(body["path"]),
+          content,
+          revision: homeVersion,
+        });
+        return { committed: true, revision: homeVersion, replayed: false };
+      });
+      yield* withForwardingEnv(
+        "http://127.0.0.1:9",
+        (env) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const database = yield* BotPersistence.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const workingPeerLinks = {
+              resolve: () =>
+                Effect.succeed({
+                  link: {},
+                  url: peer.url,
+                  token: PEER_TOKEN,
+                  capabilities: {},
+                }),
+            } as unknown as PeerLinks.PeerLinks["Service"];
+            yield* repository.createBot({ botId: BOT_ID, name: "Retry On Executor" });
+            yield* repository.writeHomeFile({
+              botId: BOT_ID,
+              path: "MEMORY.md",
+              content: "before",
+            });
+            yield* sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                'switch-current', ${LOCAL_MACHINE}
+              )
+            `;
+            const recordIntent = (input: {
+              readonly clientRequestId: string;
+              readonly content: string;
+              readonly baseVersion: number;
+            }) =>
+              database.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                    botId: BOT_ID,
+                    path: "MEMORY.md",
+                    content: input.content,
+                    baseVersion: input.baseVersion,
+                    clientRequestId: input.clientRequestId,
+                    executionEnvironmentId: REMOTE_MACHINE,
+                    // Stale on purpose: retry must use the current coordinator epoch, not this.
+                    executionEpoch: 1,
+                    source: "mcp",
+                  }),
+                ),
+              );
+
+            // Home unreachable: the row stays pending, records the failed attempt, and a later
+            // retry still succeeds.
+            const unreachableIntent = yield* recordIntent({
+              clientRequestId: "intent-cross-unreachable",
+              content: "written from B",
+              baseVersion: 1,
+            });
+            const stillPending = yield* bots.retryHomeWriteIntent({
+              botId: BOT_ID,
+              intentId: unreachableIntent.intentId,
+            });
+            assert.equal(stillPending.status, "pending");
+            assert.equal(stillPending.attemptCount, 1);
+            assert.isString(stillPending.lastError);
+            assert.lengthOf(homeRevisions, 0);
+            assert.lengthOf(peer.requests, 0);
+
+            const committed = yield* bots
+              .retryHomeWriteIntent({
+                botId: BOT_ID,
+                intentId: unreachableIntent.intentId,
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+            assert.equal(committed.status, "committed");
+            assert.equal(committed.committedRevision, 2);
+            assert.equal(committed.attemptCount, 2);
+            assert.lengthOf(homeRevisions, 1);
+            assert.lengthOf(peer.requests, 1);
+            assert.equal(peer.requests[0]?.["clientRequestId"], "intent-cross-unreachable");
+            assert.equal(peer.requests[0]?.["executionEpoch"], 2);
+            assert.equal(peer.requests[0]?.["switchId"], "switch-current");
+            const snapshot = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(snapshot.content, "written from B");
+            assert.equal(snapshot.revision, 2);
+
+            // A committed row is returned as-is: no new request, no second revision.
+            const alreadyCommitted = yield* bots
+              .retryHomeWriteIntent({
+                botId: BOT_ID,
+                intentId: unreachableIntent.intentId,
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+            assert.equal(alreadyCommitted.status, "committed");
+            assert.equal(alreadyCommitted.committedRevision, 2);
+            assert.equal(alreadyCommitted.attemptCount, 2);
+            assert.lengthOf(peer.requests, 1);
+            assert.lengthOf(homeRevisions, 1);
+
+            // H already committed this clientRequestId though B still had it pending: the retry
+            // gets H's replayed revision and never mints another one.
+            homeVersion = 3;
+            homeRevisions.push({
+              clientRequestId: "intent-cross-replayed",
+              path: "MEMORY.md",
+              content: "already on H",
+              revision: 3,
+            });
+            const replayedIntent = yield* recordIntent({
+              clientRequestId: "intent-cross-replayed",
+              content: "already on H",
+              baseVersion: 2,
+            });
+            const replayed = yield* bots
+              .retryHomeWriteIntent({
+                botId: BOT_ID,
+                intentId: replayedIntent.intentId,
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+            assert.equal(replayed.status, "committed");
+            assert.equal(replayed.committedRevision, 3);
+            assert.lengthOf(homeRevisions, 2);
+            const replayedSnapshot = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(replayedSnapshot.content, "already on H");
+            assert.equal(replayedSnapshot.revision, 3);
+
+            // A stale base conflicts: Home keeps its content and B keeps both the proposal and the
+            // conflict reason naming the current version.
+            const conflictIntent = yield* recordIntent({
+              clientRequestId: "intent-cross-conflict",
+              content: "stale from B",
+              baseVersion: 1,
+            });
+            const conflicted = yield* bots
+              .retryHomeWriteIntent({
+                botId: BOT_ID,
+                intentId: conflictIntent.intentId,
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+            assert.equal(conflicted.status, "conflict");
+            assert.equal(conflicted.content, "stale from B");
+            assert.include(conflicted.conflictReason ?? "", "latest revision is 3");
+            assert.equal(conflicted.attemptCount, 1);
+            assert.lengthOf(homeRevisions, 2);
+            const afterConflict = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(afterConflict.content, "already on H");
+            assert.equal(afterConflict.revision, 3);
+            assert.isTrue(env.stateDir.length > 0);
+          }),
+        REMOTE_MACHINE,
+      );
+    }),
 );
 
 it.effect(

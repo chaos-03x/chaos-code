@@ -5,7 +5,6 @@ import {
   BotMemoryReadResult,
   BotMemoryWriteResult,
   CommandId,
-  EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
@@ -91,12 +90,9 @@ import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
-import { classifyLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
-import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
-import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
+import * as BotHomeWriteIntentDelivery from "../sync/BotHomeWriteIntentDelivery.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
-import * as PeerLinks from "../../peer/PeerLinks.ts";
 
 /**
  * How long a pull request watch lives when the bot states no deadline. The preamble promises the
@@ -2239,44 +2235,6 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
   });
 
-  /**
-   * Where this bot's Home authority is recorded for MCP writes. The verdict comes from the shared
-   * guard, so the MCP path and every other local writer agree on what "this machine may write
-   * Home" means: an absent table or row allows the write, a NULL record means this machine is
-   * Home, and a store missing the V7 column is refused instead of silently treated as local.
-   */
-  const readHomeAuthorityWithSql = Effect.fnUntraced(function* (
-    sql: SqlClient.SqlClient,
-    botId: string,
-    localMachineId: string,
-  ) {
-    const verdict = yield* classifyLocalHomeWriter(sql, { botId, localMachineId });
-    if (verdict.kind === "local") return null;
-    if (verdict.kind === "unmigrated") {
-      return { homeMachineId: null, unmigrated: true, activeEpoch: 0, activeSwitchId: null };
-    }
-    const rows = yield* sql.unsafe<Record<string, unknown>>(
-      "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-      [botId],
-    );
-    const row = rows[0];
-    const columns = yield* sql<{ readonly name: string }>`
-      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
-    `;
-    const names = new Set(columns.map((column) => column.name));
-    const activeEpoch = Number(row?.["active_epoch"] ?? 0);
-    const activeSwitchId =
-      names.has("active_switch_id") && typeof row?.["active_switch_id"] === "string"
-        ? (row?.["active_switch_id"] as string)
-        : null;
-    return {
-      homeMachineId: verdict.homeMachineId,
-      unmigrated: false,
-      activeEpoch,
-      activeSwitchId,
-    };
-  });
-
   const writeMemoryLocallyWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     binding: BotSessionBinding,
@@ -2392,117 +2350,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     }) {
       const fail = (message: string) =>
         new OrchestratorMcpFailure({ code: "orchestration_error", message });
-      const recordAttempt = (patch: {
-        readonly status: BotHomeWriteIntent.BotHomeWriteIntentStatus;
-        readonly committedRevision?: number | null;
-        readonly conflictReason?: string | null;
-        readonly lastError?: string | null;
-      }) =>
-        database.transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
-              intentId: input.intent.intentId,
-              ...patch,
-            }),
-          ),
-        );
-
-      const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
-      if (peerLinks === undefined) {
-        yield* recordAttempt({
-          status: "pending",
-          lastError: "no peer link service is available to reach the Home machine",
-        }).pipe(Effect.ignore);
-        return yield* fail(
-          `Home machine ${input.homeMachineId} cannot be reached: this server has no peer link service. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
-        );
-      }
-      const peer = yield* peerLinks
-        .resolve(EnvironmentId.make(input.homeMachineId))
-        .pipe(Effect.orElseSucceed(() => null));
-      if (peer === null) {
-        yield* recordAttempt({
-          status: "pending",
-          lastError: `no usable peer link to ${input.homeMachineId}`,
-        }).pipe(Effect.ignore);
-        return yield* fail(
-          `Home machine ${input.homeMachineId} cannot be reached on any peer link. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
-        );
-      }
-      const now = yield* DateTime.now;
-      const request = BotSwitchRequest.makeBotSwitchRequest({
-        purpose: "home-write",
-        issuer: input.localMachineId,
-        targetMachineId: input.homeMachineId,
-        botId: input.intent.botId,
-        epoch: input.executionEpoch,
+      const result = yield* BotHomeWriteIntentDelivery.deliverHomeWriteIntentAttempt({
+        database,
+        intent: input.intent,
+        homeMachineId: input.homeMachineId,
+        executionEpoch: input.executionEpoch,
         switchId: input.switchId,
-        expiresAt: DateTime.toEpochMillis(now) + 2 * 60_000,
-        commandId: input.intent.clientRequestId,
-        textSha256: NodeCrypto.createHash("sha256")
-          .update(input.intent.content, "utf8")
-          .digest("hex"),
-      });
-      const answer = yield* BotCoordinatorSwitch.pushHomeWriteIntent(
-        {
-          url: peer.url,
-          token: peer.token,
-          fetchImpl: peer.fetchImpl,
-          request,
-        },
-        {
-          targetMachineId: input.homeMachineId,
-          botId: input.intent.botId,
-          path: input.intent.path,
-          baseVersion: input.intent.baseVersion,
-          content: input.intent.content,
-          clientRequestId: input.intent.clientRequestId,
-          executionEpoch: input.executionEpoch,
-          switchId: input.switchId,
-          ...(input.intent.commandId === null ? {} : { commandId: input.intent.commandId }),
-          ...(input.intent.chatId === null ? {} : { chatId: input.intent.chatId }),
-        },
-      ).pipe(
-        Effect.map((result) => ({ ok: true as const, result })),
-        Effect.catch((cause) => Effect.succeed({ ok: false as const, cause })),
-      );
-      if (!answer.ok) {
-        yield* recordAttempt({
-          status: "pending",
-          lastError: answer.cause.reason,
-        }).pipe(Effect.ignore);
-        return yield* fail(
-          `Home machine ${input.homeMachineId} is unreachable (${answer.cause.reason}). The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
-        );
-      }
-      const result = answer.result;
-      if (result.committed) {
-        yield* database
-          .transaction(
-            Effect.gen(function* () {
-              const sql = yield* SqlClient.SqlClient;
-              yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
-                intentId: input.intent.intentId,
-                status: "committed",
-                committedRevision: result.revision,
-              });
-              // Mirror H's committed revision into this machine's read-only snapshot copy so the next
-              // read sees what H accepted at the version H assigned.
-              const nowIso = DateTime.formatIso(yield* DateTime.now);
-              yield* sql`
-            INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
-            VALUES (
-              ${input.intent.botId}, ${input.intent.path}, ${input.intent.content},
-              ${nowIso}, ${result.revision}
-            )
-            ON CONFLICT(bot_id, path) DO UPDATE SET
-              content = excluded.content,
-              updated_at = excluded.updated_at,
-              revision = excluded.revision
-          `;
-            }),
-          )
-          .pipe(Effect.mapError(mapStorageFailure));
+        localMachineId: input.localMachineId,
+      }).pipe(Effect.mapError(mapStorageFailure));
+
+      if (result.status === "committed") {
         return {
           botId: input.intent.botId,
           path: input.intent.path,
@@ -2513,32 +2370,30 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           replayed: result.replayed,
         } satisfies BotMemoryWriteResult;
       }
-      if (result.reason === "version_conflict") {
-        const reason = `Version conflict for "${input.intent.path}": baseVersion ${input.intent.baseVersion} is stale; the latest revision is ${result.currentVersion}. Read it again and retry with a new clientRequestId.`;
-        yield* recordAttempt({
-          status: "conflict",
-          conflictReason: reason,
-        }).pipe(Effect.ignore);
-        return yield* invalidRequest(reason);
+      if (result.status === "conflict") {
+        return yield* invalidRequest(result.conflictReason);
       }
-      if (result.reason === "authority_rejected") {
-        yield* recordAttempt({
-          status: "rejected",
-          lastError: result.detail,
-        }).pipe(Effect.ignore);
+      if (result.status === "rejected") {
         return yield* fail(
-          `Home machine ${input.homeMachineId} refused the write to "${input.intent.path}": ${result.detail}`,
+          `Home machine ${input.homeMachineId} refused the write to "${input.intent.path}": ${result.lastError}`,
         );
       }
-      // Unreadable, truncated or unrecognized answer: H never named this write as refused, and
-      // `commitHomeWrite` replays by `clientRequestId`. Keeping the intent `pending` is what makes
-      // the same retry commit instead of failing forever on a transport hiccup.
-      const uncertain = `Home machine ${input.homeMachineId} did not answer whether it committed "${input.intent.path}": ${result.detail}. The write was NOT applied here and the intent is kept recoverable; retry with the same clientRequestId (${input.intent.clientRequestId}).`;
-      yield* recordAttempt({
-        status: "pending",
-        lastError: uncertain,
-      }).pipe(Effect.ignore);
-      return yield* fail(uncertain);
+      if (result.cause === "no_peer_links") {
+        return yield* fail(
+          `Home machine ${input.homeMachineId} cannot be reached: this server has no peer link service. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      if (result.cause === "no_peer_link") {
+        return yield* fail(
+          `Home machine ${input.homeMachineId} cannot be reached on any peer link. The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      if (result.cause === "transport") {
+        return yield* fail(
+          `Home machine ${input.homeMachineId} is unreachable (${result.detail}). The write to "${input.intent.path}" was NOT applied; it is kept as a recoverable intent (${input.intent.clientRequestId}).`,
+        );
+      }
+      return yield* fail(result.lastError);
     },
   );
 
@@ -2549,11 +2404,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     yield* validateMemoryPath(input.path);
     const prepared = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
-        const authority = yield* readHomeAuthorityWithSql(
-          sql,
-          binding.botId,
-          binding.environmentId,
-        );
+        const authority = yield* BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
+          botId: binding.botId,
+          localMachineId: binding.environmentId,
+        });
         // An un-migrated store cannot prove this machine is Home, and the shared guard refuses
         // the local write; say so here instead of minting a revision on an executing machine.
         if (authority !== null && authority.unmigrated) {
@@ -2662,11 +2516,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   ) {
     const undone = yield* withBotWrite(scope, input, (sql, binding) =>
       Effect.gen(function* () {
-        const authority = yield* readHomeAuthorityWithSql(
-          sql,
-          binding.botId,
-          binding.environmentId,
-        );
+        const authority = yield* BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
+          botId: binding.botId,
+          localMachineId: binding.environmentId,
+        });
         if (authority !== null && authority.unmigrated) {
           return yield* invalidRequest(
             `Bot ${binding.botId} has no recorded Home authority column in this bot store, so memory revisions are restored on the Home machine only: revision ${input.revision} was not undone here.`,

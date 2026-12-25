@@ -520,6 +520,108 @@ it.effect(
     ),
 );
 
+it.effect(
+  "retries a pending Home write intent from the executor machine through the current Home over the bot RPC",
+  () => {
+    const requests: Array<Readonly<Record<string, unknown>>> = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Readonly<Record<string, unknown>>;
+      requests.push(payload);
+      return new Response(
+        JSON.stringify({ committed: true, revision: 2, replayed: requests.length > 1 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    return withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const database = yield* BotDatabase.BotDatabase;
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Intent Bot" });
+          const botId = created.bot.botId;
+          const initial = yield* client[WS_METHODS.botHomeFileWrite]({
+            botId,
+            path: "MEMORY.md",
+            content: "Home v1\n",
+            clientRequestId: "remote-home-1",
+          });
+          assert.equal(initial.revision, 1);
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                  'switch-current', 'machine-h'
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id
+              `,
+            ),
+          );
+          const intent = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                botId,
+                path: "MEMORY.md",
+                baseVersion: 1,
+                content: "From B\n",
+                clientRequestId: "remote-intent-1",
+                executionEnvironmentId: "machine-b",
+                executionEpoch: 1,
+                source: "mcp",
+              }),
+            ),
+          );
+          const retried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+            botId,
+            intentId: intent.intentId,
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentRetry, retried);
+          assert.equal(retried.intent.status, "committed");
+          assert.equal(retried.intent.committedRevision, 2);
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.["executionEpoch"], 2);
+          assert.equal(requests[0]?.["switchId"], "switch-current");
+          assert.equal(requests[0]?.["clientRequestId"], "remote-intent-1");
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "From B\n",
+          );
+          const again = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+            botId,
+            intentId: intent.intentId,
+          });
+          assert.equal(again.intent.status, "committed");
+          assert.lengthOf(requests, 1);
+        }),
+      {
+        environmentId: EnvironmentId.make("machine-b"),
+        peerLinks: {
+          resolve: () =>
+            Effect.succeed({
+              link: {},
+              url: "http://home.test",
+              token: "peer-token",
+              capabilities: {},
+              fetchImpl,
+            }),
+        } as unknown as PeerLinks.PeerLinks["Service"],
+      },
+    );
+  },
+);
+
 it.effect("tracks items, comments, waits and the bot's needs-you summary", () =>
   withRuntime(() =>
     Effect.gen(function* () {
@@ -2105,6 +2207,7 @@ interface BotTestHarnessOptions {
   readonly timelinePosition?: number | undefined;
   readonly wiredAutomation?: boolean | undefined;
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
+  readonly peerLinks?: PeerLinks.PeerLinks["Service"] | undefined;
   readonly nativeConversation?: boolean | undefined;
   /**
    * Scripted native projection state per thread, so a worker can prove its `runStatus` comes
@@ -2416,7 +2519,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     threadManagementLayer,
     Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, providerInstances),
     Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
-    Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+    Layer.succeed(PeerLinks.PeerLinks, options.peerLinks ?? peerLinks),
     NodeCrypto.layerSecureRandom,
     ThreadCommandExecutor.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),
