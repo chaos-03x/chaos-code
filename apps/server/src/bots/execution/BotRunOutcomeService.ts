@@ -629,6 +629,19 @@ export interface RegisterBotRunOutcomeInput {
   readonly evidence?: Readonly<Record<string, unknown>> | undefined;
 }
 
+export interface RecordForwardResendResultInput {
+  readonly outcomeId: string;
+  readonly executedOnMachineId: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly executionEpoch?: number | null | undefined;
+  readonly executionGeneration?: number | null | undefined;
+}
+
+export type RecordForwardResendResultOutcome =
+  | { readonly kind: "updated"; readonly outcome: BotRunOutcomeRecord }
+  | { readonly kind: "evidence_only"; readonly outcome: BotRunOutcomeRecord };
+
 export interface SettleBotRunOutcomeInput {
   readonly outcomeId: string;
   readonly resultState: Exclude<BotRunOutcomeResultState, "pending">;
@@ -707,6 +720,17 @@ export interface BotRunOutcomeServiceShape {
   readonly registerPending: (
     input: RegisterBotRunOutcomeInput,
   ) => Effect.Effect<BotRunOutcomeRecord, BotRunOutcomeServiceError>;
+  /** CAS: only a pending row whose resend cap was never set may move to resendAttempts = 1. */
+  readonly markForwardResendAttempt: (
+    outcomeId: string,
+  ) => Effect.Effect<BotRunOutcomeRecord | null, BotRunOutcomeServiceError>;
+  /**
+   * Records a resend's actual execution machine on the pending row it belongs to. A row that no
+   * longer accepts a pending update keeps its state; the execution evidence lands in its evidence.
+   */
+  readonly recordForwardResendResult: (
+    input: RecordForwardResendResultInput,
+  ) => Effect.Effect<RecordForwardResendResultOutcome | null, BotRunOutcomeServiceError>;
   readonly getOutcome: (
     outcomeId: string,
   ) => Effect.Effect<BotRunOutcomeRecord | null, BotRunOutcomeServiceError>;
@@ -1175,6 +1199,94 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       }),
     );
   });
+
+  const markForwardResendAttempt: BotRunOutcomeServiceShape["markForwardResendAttempt"] = Effect.fn(
+    "BotRunOutcomeService.markForwardResendAttempt",
+  )(function* (outcomeId) {
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    return yield* runDb(
+      "markForwardResendAttempt",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotRunOutcomeRow>`
+            UPDATE bot_run_outcomes
+            SET
+              evidence_json = json_set(
+                COALESCE(evidence_json, '{}'),
+                '$.forwardIntent.resendAttempts', 1,
+                '$.forwardIntent.resentAt', ${nowIso}
+              ),
+              updated_at = ${nowIso}
+            WHERE outcome_id = ${outcomeId}
+              AND result_state = 'pending'
+              AND json_extract(
+                COALESCE(evidence_json, '{}'),
+                '$.forwardIntent.resendAttempts'
+              ) IS NULL
+            RETURNING *
+          `;
+        return rows[0] === undefined ? null : rowToOutcome(rows[0]);
+      }),
+    );
+  });
+
+  const recordForwardResendResult: BotRunOutcomeServiceShape["recordForwardResendResult"] =
+    Effect.fn("BotRunOutcomeService.recordForwardResendResult")(function* (input) {
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      return yield* runDb(
+        "recordForwardResendResult",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const updatedRows = yield* sql<BotRunOutcomeRow>`
+            UPDATE bot_run_outcomes
+            SET
+              environment_id = ${input.executedOnMachineId},
+              execution_environment_id = ${input.executedOnMachineId},
+              execution_epoch = COALESCE(${input.executionEpoch ?? null}, execution_epoch),
+              execution_generation = ${input.executionGeneration ?? null},
+              thread_id = ${input.threadId},
+              root_run_id = COALESCE(root_run_id, ${input.runId}),
+              answering_run_id = COALESCE(answering_run_id, ${input.runId}),
+              updated_at = ${nowIso}
+            WHERE outcome_id = ${input.outcomeId}
+              AND result_state = 'pending'
+            RETURNING *
+          `;
+          const updated = updatedRows[0];
+          if (updated !== undefined) {
+            return { kind: "updated" as const, outcome: rowToOutcome(updated) };
+          }
+          const currentRows = yield* sql<BotRunOutcomeRow>`
+            SELECT * FROM bot_run_outcomes WHERE outcome_id = ${input.outcomeId} LIMIT 1
+          `;
+          const current = currentRows[0];
+          if (current === undefined) return null;
+          const evidence = {
+            executedOnMachineId: input.executedOnMachineId,
+            previousEnvironmentId: current.environment_id,
+            threadId: input.threadId,
+            runId: input.runId,
+            executionEpoch: input.executionEpoch ?? null,
+            executionGeneration: input.executionGeneration ?? null,
+            recordedAt: nowIso,
+          };
+          const rows = yield* sql<BotRunOutcomeRow>`
+            UPDATE bot_run_outcomes
+            SET
+              evidence_json = json_set(
+                COALESCE(evidence_json, '{}'),
+                '$.forwardResendResult', json(${serializeJson(evidence)})
+              ),
+              updated_at = ${nowIso}
+            WHERE outcome_id = ${input.outcomeId}
+              AND result_state <> 'pending'
+            RETURNING *
+          `;
+          const row = rows[0] ?? current;
+          return { kind: "evidence_only" as const, outcome: rowToOutcome(row) };
+        }),
+      );
+    });
 
   const getOutcome: BotRunOutcomeServiceShape["getOutcome"] = Effect.fn(
     "BotRunOutcomeService.getOutcome",
@@ -1928,6 +2040,8 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
 
   return {
     registerPending,
+    markForwardResendAttempt,
+    recordForwardResendResult,
     getOutcome,
     getByCommand,
     markEnvironmentOutcomesUnknown,

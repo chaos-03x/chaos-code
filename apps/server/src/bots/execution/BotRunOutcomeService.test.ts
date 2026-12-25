@@ -398,6 +398,113 @@ describe("BotRunOutcomeService", () => {
     ),
   );
 
+  it.effect(
+    "claims a forwarded resend by CAS and corrects the pending row's execution machine",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const pending = yield* service.registerPending({
+            botId: "bot-1",
+            environmentId: "env-B",
+            threadId: "",
+            commandId: "cmd-resend-cas",
+            consumerKind: "connector",
+            consumerRef: {},
+            executionEnvironmentId: "env-B",
+            executionEpoch: 6,
+            evidence: {
+              forwardIntent: {
+                targetMachineId: "env-B",
+                epoch: 6,
+                switchId: "switch-1",
+                chatId: "chat-1",
+                text: "hello",
+              },
+            },
+          });
+          const marked = yield* service.markForwardResendAttempt(pending.outcomeId);
+          assert.isNotNull(marked);
+          const marker = marked?.evidence.forwardIntent as Record<string, unknown> | undefined;
+          assert.equal(marker?.resendAttempts, 1);
+          assert.isString(marker?.resentAt);
+          assert.isNull(
+            yield* service.markForwardResendAttempt(pending.outcomeId),
+            "the resend marker only moves an unset marker to 1 once",
+          );
+
+          const corrected = yield* service.recordForwardResendResult({
+            outcomeId: pending.outcomeId,
+            executedOnMachineId: "env-C",
+            threadId: "thread-c",
+            runId: "run-c",
+            executionEpoch: 7,
+            executionGeneration: 2,
+          });
+          assert.equal(corrected?.kind, "updated");
+          assert.equal(corrected?.outcome.environmentId, "env-C");
+          assert.equal(corrected?.outcome.executionEnvironmentId, "env-C");
+          assert.equal(corrected?.outcome.executionEpoch, 7);
+          assert.equal(corrected?.outcome.executionGeneration, 2);
+          assert.equal(corrected?.outcome.threadId, "thread-c");
+          assert.equal(corrected?.outcome.answeringRunId, "run-c");
+
+          const moved = yield* service.registerPending({
+            botId: "bot-1",
+            environmentId: "env-B",
+            threadId: "",
+            commandId: "cmd-resend-evidence-only",
+            consumerKind: "connector",
+            consumerRef: {},
+            executionEnvironmentId: "env-B",
+            executionEpoch: 6,
+            evidence: {
+              forwardIntent: {
+                targetMachineId: "env-B",
+                epoch: 6,
+                switchId: "switch-1",
+                chatId: "chat-1",
+                text: "hello again",
+              },
+            },
+          });
+          assert.isNotNull(yield* service.markForwardResendAttempt(moved.outcomeId));
+          yield* service.settleOutcome({
+            outcomeId: moved.outcomeId,
+            resultState: "unknown",
+            errorCode: "execution_environment_changed",
+            errorMessage: "the bot moved while the resend was in flight",
+          });
+          assert.isNull(
+            yield* service.markForwardResendAttempt(moved.outcomeId),
+            "a row that is no longer pending cannot take a new resend marker",
+          );
+          const recorded = yield* service.recordForwardResendResult({
+            outcomeId: moved.outcomeId,
+            executedOnMachineId: "env-C",
+            threadId: "thread-c",
+            runId: "run-c",
+            executionEpoch: 7,
+          });
+          assert.equal(recorded?.kind, "evidence_only");
+          assert.equal(recorded?.outcome.resultState, "unknown");
+          assert.equal(recorded?.outcome.environmentId, "env-B");
+          assert.equal(recorded?.outcome.executionEnvironmentId, "env-B");
+          const evidence = recorded?.outcome.evidence.forwardResendResult as
+            | Record<string, unknown>
+            | undefined;
+          assert.equal(evidence?.executedOnMachineId, "env-C");
+          assert.equal(evidence?.previousEnvironmentId, "env-B");
+          assert.equal(evidence?.threadId, "thread-c");
+          assert.equal(evidence?.runId, "run-c");
+          const forwardIntent = recorded?.outcome.evidence.forwardIntent as
+            | Record<string, unknown>
+            | undefined;
+          assert.equal(forwardIntent?.resendAttempts, 1);
+        }),
+      ),
+  );
+
   it.effect("settles a forwarded run's row where the business record lives", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {

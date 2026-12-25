@@ -2203,65 +2203,69 @@ export const makeBotRunOutcomeProjectionReader = (options: {
         yield* settleNotExecuted(outcome, eligibility.reason);
         return null;
       }
-      // The cap must be durable before the wire: without the outcome store there is nowhere to
-      // record it, and a failed write leaves the same hole, so neither may send.
+      // The cap must be durable before the wire: a CAS only moves a pending row whose
+      // resendAttempts was never set to 1, so a lost race or changed row sends nothing.
       if (options.runOutcomes === undefined) return null;
       const marked = yield* Effect.result(
-        options.runOutcomes.registerPending({
-          botId: outcome.botId,
-          environmentId: outcome.environmentId,
-          threadId: outcome.threadId,
-          commandId: outcome.commandId,
-          userMessageId: outcome.userMessageId,
-          consumerKind: outcome.consumerKind,
-          consumerRef: outcome.consumerRef,
-          executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
-          executionEpoch: outcome.executionEpoch,
-          executionGeneration: outcome.executionGeneration,
-          evidence: {
-            forwardIntent: {
-              ...intent,
-              resendAttempts: 1,
-              resentAt: DateTime.formatIso(yield* DateTime.now),
-            },
-          },
-        }),
+        options.runOutcomes.markForwardResendAttempt(outcome.outcomeId),
       );
       if (marked._tag === "Failure") return null;
+      if (marked.success === null) return null;
+      const afterMark = yield* resendEligibility(outcome, intent);
+      if (!afterMark.eligible) {
+        yield* markUnknown(outcome, `the resend was marked for delivery but ${afterMark.reason}`);
+        return null;
+      }
       const resent = yield* Effect.result(
-        executeBotTurnWithServices(turnServices, {
-          botId: outcome.botId,
-          text: intent.text,
-          commandId: outcome.commandId,
-          chatId: intent.chatId,
-          ...(intent.timeoutMs === undefined ? {} : { timeoutMs: intent.timeoutMs }),
-          ...(intent.sessionMode === undefined ? {} : { sessionMode: intent.sessionMode }),
-          ...(intent.source === undefined ? {} : { source: intent.source }),
-        }),
+        executeBotTurnWithServices(
+          turnServices,
+          {
+            botId: outcome.botId,
+            text: intent.text,
+            commandId: outcome.commandId,
+            chatId: intent.chatId,
+            ...(intent.timeoutMs === undefined ? {} : { timeoutMs: intent.timeoutMs }),
+            ...(intent.sessionMode === undefined ? {} : { sessionMode: intent.sessionMode }),
+            ...(intent.source === undefined ? {} : { source: intent.source }),
+          },
+          undefined,
+          {
+            targetMachineId: intent.targetMachineId,
+            epoch: intent.epoch,
+            switchId: intent.switchId,
+          },
+        ),
       );
       if (resent._tag === "Failure") {
         yield* markUnknown(
           outcome,
-          `the intent was not executed, but its resend could not be confirmed: ${errorMessageOf(resent.failure)}`,
+          resent.failure.code === "coordinator_changed"
+            ? `the resend was stopped because the bot's active coordinator or switch changed: ${errorMessageOf(resent.failure)}`
+            : `the intent was not executed, but its resend could not be confirmed: ${errorMessageOf(resent.failure)}`,
         );
         return null;
       }
       if (options.runOutcomes !== undefined) {
-        yield* options.runOutcomes
-          .registerPending({
-            botId: outcome.botId,
-            environmentId: outcome.environmentId,
+        const recorded = yield* options.runOutcomes
+          .recordForwardResendResult({
+            outcomeId: outcome.outcomeId,
+            executedOnMachineId: resent.success.executedOnMachineId,
             threadId: resent.success.threadId,
-            commandId: outcome.commandId,
-            userMessageId: outcome.userMessageId,
             runId: resent.success.runId,
-            consumerKind: outcome.consumerKind,
-            consumerRef: outcome.consumerRef,
-            executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
-            executionEpoch: outcome.executionEpoch,
-            executionGeneration: outcome.executionGeneration,
+            executionEpoch: intent.epoch,
+            executionGeneration: intent.targetGeneration ?? null,
           })
-          .pipe(Effect.ignore);
+          .pipe(Effect.orElseSucceed(() => null));
+        if (recorded?.kind === "evidence_only") {
+          yield* Effect.logWarning(
+            "A forwarded resend finished after its outcome row stopped accepting updates",
+            {
+              outcomeId: outcome.outcomeId,
+              executedOnMachineId: resent.success.executedOnMachineId,
+              resultState: recorded.outcome.resultState,
+            },
+          );
+        }
       }
       return forwardedIntentSyntheticProjection({
         runId: resent.success.runId,
@@ -3975,6 +3979,11 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
     services: BotCoordinatorTurnServices,
     input: BotCoordinatorTurnInput,
     forwardOutcome?: ForwardedOutcomeRegistration,
+    expectedCoordinator?: {
+      readonly targetMachineId: string;
+      readonly epoch: number;
+      readonly switchId: string;
+    },
   ) {
     const machineId = String(services.environmentId);
     const finishWithOutcome = (result: BotCoordinatorTurnResult) =>
@@ -4042,6 +4051,20 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         ),
       ),
     );
+    if (
+      expectedCoordinator !== undefined &&
+      (coordinator === null ||
+        coordinator.status !== "active" ||
+        coordinator.active_machine_id !== expectedCoordinator.targetMachineId ||
+        Number(coordinator.active_epoch) !== expectedCoordinator.epoch ||
+        coordinator.active_switch_id !== expectedCoordinator.switchId)
+    ) {
+      return yield* botCoordinatorTurnFailure(
+        expectedCoordinator.targetMachineId,
+        `bot ${input.botId} active coordinator or switch changed before the resend was sent`,
+        "coordinator_changed",
+      );
+    }
     // A bot without a coordinator row predates cross-machine coordination: it still runs here.
     if (coordinator === null) {
       return yield* finishWithOutcome(
