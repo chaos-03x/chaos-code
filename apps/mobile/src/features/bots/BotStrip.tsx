@@ -9,7 +9,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
-import { mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
+import { botHomeRouteTarget, mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
 import { resolveBotHomeThreadTarget, useMobileBots } from "./useMobileBots";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 
@@ -156,10 +156,8 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
   };
 
   const openBotHome = (bot: BotSummary) => {
-    navigation.navigate("BotHome", {
-      botId: String(bot.id),
-      ...(environmentId === null ? {} : { environmentId: String(environmentId) }),
-    });
+    const target = botHomeRouteTarget(bot.id, environmentId);
+    if (target !== null) navigation.navigate("BotHome", target);
   };
 
   const openBot = async (bot: BotSummary) => {

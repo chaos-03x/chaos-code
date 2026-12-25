@@ -1021,6 +1021,72 @@ describe("bot thread ownership resolution", () => {
   });
 });
 
+describe("bot chat header entry", () => {
+  const read = (path: string): string =>
+    NodeFS.readFileSync(new URL(path, import.meta.url), "utf8");
+
+  it("shows the entry only for a resolved, permitted, same-environment bot thread", () => {
+    const headerSource = read("../threads/ThreadHeader.tsx");
+    const routeSource = read("../threads/ThreadRouteScreen.tsx");
+    expect(routeSource).toContain("useThreadBotHomeTarget(");
+    expect(routeSource).toContain("selectedThread?.environmentId ?? null");
+    expect(routeSource).toContain("selectedThread?.id ?? null");
+    expect(routeSource).toContain("canOperateThread,");
+    expect(routeSource).toContain("botHomeTarget={botHomeTarget}");
+
+    const start = headerSource.indexOf("const botHomeTarget = props.botHomeTarget;");
+    const end = headerSource.indexOf("if (props.hasThreadCwd)", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const entry = headerSource.slice(start, end);
+    expect(entry).toContain("botHomeTarget != null");
+    expect(entry).toContain("canOperate");
+    expect(entry).toContain("botHomeTarget.environmentId === String(environmentId)");
+    expect(entry).toContain("actions.push({");
+    expect(entry).toContain("accessibilityLabel: gt`Open bot workspace`");
+    expect(entry).toContain('icon: "robot"');
+    expect(entry).toContain('navigation.navigate("BotHome", botHomeTarget)');
+    expect(entry).not.toContain("overflowOnly");
+  });
+
+  it("opens the existing BotHome with the same params the bots strip passes", async () => {
+    const stripSource = read("./BotStrip.tsx");
+    const stripStart = stripSource.indexOf("const openBotHome = (bot: BotSummary) => {");
+    const stripEnd = stripSource.indexOf("const openBot = async", stripStart);
+    expect(stripStart).toBeGreaterThan(-1);
+    expect(stripEnd).toBeGreaterThan(stripStart);
+    const stripEntry = stripSource.slice(stripStart, stripEnd);
+    expect(stripEntry).toContain("const target = botHomeRouteTarget(bot.id, environmentId);");
+    expect(stripEntry).toContain('navigation.navigate("BotHome", target)');
+
+    const threadTarget = await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+      invoke: async () => ({
+        ok: true,
+        value: {
+          match: { botId: String(BOT_ID), chatId: "chat-home", kind: "home" },
+        },
+      }),
+    });
+    expect(threadTarget).toEqual({ botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) });
+    expect(threadTarget).toEqual(botHomeRouteTarget(BOT_ID, ENVIRONMENT_ID));
+  });
+
+  it("puts the bot entry in the 44pt native toolbar action slot on both platforms", () => {
+    const headerSource = read("../threads/ThreadHeader.tsx");
+    const appBarSource = read("../../components/ui/AppBar.tsx");
+    const androidHeaderSource = read("../../components/ui/AndroidScreenHeader.android.tsx");
+    const iconButtonSource = read("../../components/ui/IconButton.tsx");
+    expect(headerSource).toContain("actions={actions}");
+    // iOS renders header actions as native toolbar buttons (44pt system hit target).
+    expect(appBarSource).toContain("props.actions ?? []");
+    expect(appBarSource).toContain("{actions.map(");
+    expect(appBarSource).toContain("<ScreenHeaderButton");
+    // Android renders the same action through IconButton's 48dp (size-12) hit target.
+    expect(androidHeaderSource).toContain("AndroidHeaderIconButton");
+    expect(iconButtonSource).toContain("size-12 items-center justify-center");
+  });
+});
+
 const SNAPSHOT_TIMESTAMP = "2026-12-22T00:00:00.000Z";
 
 type SnapshotChat = BotWorkspaceSnapshotView["chats"][number];
