@@ -15306,5 +15306,6 @@
   "35191466396e93e0": ["+", ["percent"], " % maintenant"],
   "eb1790e015a8b351": ["+", ["percent"], " % Réinitialisation imminente"],
   "8e371011c030c973": ["+", ["percent"], " % dans ", ["duration"]],
-  "69b9a667f6add019": ["Référence dans ", ["source"]]
+  "69b9a667f6add019": ["Référence dans ", ["source"]],
+  "546ea461d72e2f1e": "Open bot workspace"
 }

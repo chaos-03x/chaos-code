@@ -1,4 +1,5 @@
 import { useGT, useMessages } from "gt-react-native";
+import { useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
 import { View } from "react-native";
@@ -39,6 +40,7 @@ import {
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import type { BotHomeRouteTarget } from "../bots/botLogic";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -53,8 +55,11 @@ export function ThreadHeader(props: {
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  /** Present only when the thread is bound to a bot the viewer may operate. */
+  readonly botHomeTarget?: BotHomeRouteTarget | null;
 }) {
   const gt = useGT();
+  const navigation = useNavigation();
   const m = useMessages();
   const goBack = useWorkspaceBackNavigation();
   const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
@@ -127,6 +132,18 @@ export function ThreadHeader(props: {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
+  const botHomeTarget = props.botHomeTarget;
+  if (
+    botHomeTarget != null &&
+    canOperate &&
+    botHomeTarget.environmentId === String(environmentId)
+  ) {
+    actions.push({
+      accessibilityLabel: gt`Open bot workspace`,
+      icon: "robot",
+      onPress: () => navigation.navigate("BotHome", botHomeTarget),
+    });
+  }
   if (props.hasThreadCwd) {
     actions.push({
       accessibilityLabel: filesVisible ? gt`Close files` : gt`Open files`,

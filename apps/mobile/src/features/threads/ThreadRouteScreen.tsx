@@ -152,6 +152,7 @@ import {
   threadUnavailableReason,
   type ThreadUnavailableReason,
 } from "./thread-route-hydration";
+import { useThreadBotHomeTarget } from "../bots/useMobileBots";
 import { ThreadHeader } from "./ThreadHeader";
 import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
 import {
@@ -743,6 +744,11 @@ function ThreadRouteContent(
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
     AuthOrchestrationOperateScope,
+  );
+  const botHomeTarget = useThreadBotHomeTarget(
+    selectedThread?.environmentId ?? null,
+    selectedThread?.id ?? null,
+    canOperateThread,
   );
   const canReadTerminal = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
@@ -1643,6 +1649,7 @@ function ThreadRouteContent(
               inspectorMode={inspectorMode}
               onOpenFilesInspector={handleOpenFilesInspector}
               onReturnToThread={props.onReturnToThread}
+              botHomeTarget={botHomeTarget}
             />
           )
         }
