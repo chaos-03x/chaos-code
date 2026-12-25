@@ -1,10 +1,12 @@
 import {
+  AuthOrchestrationOperateScope,
   BotId,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
+  type AuthSessionState,
   type BotFolderView,
   type BotHomeWriteIntentView,
   type BotNeedSummary,
@@ -15,8 +17,13 @@ import {
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import { AsyncResult, AtomRegistry } from "effect/reactivity";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentConflictReasonBody,
+  botHomeWriteIntentUnverifiedCommitNotice,
   buildBotCreateDraft,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
@@ -36,6 +43,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { useRightPanelStore } from "../../rightPanelStore";
+import { environmentSession } from "../../state/session";
 import { BotHomePanel, safeSuggestionLink } from "./BotHomePanel";
 import { BotTopBar, groupBotsForHeader } from "./BotTopBar";
 import {
@@ -44,6 +52,7 @@ import {
   EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
   GroupsPanel,
   MachinePanel,
+  MemoryPanel,
   NativeChatThread,
   buildBotConnectorCredentials,
   clearBotConnectorSecretFields,
@@ -2010,36 +2019,233 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(controllerSource).toContain("loadClosedHomeWriteIntents:");
     expect(controllerSource).toContain("includeClosed: true");
     expect(controllerSource).toContain("closedBotHomeWriteIntents(");
-    const viewSource = NodeFS.readFileSync(
-      new URL("./BotWorkspaceView.tsx", import.meta.url),
-      "utf8",
+  });
+
+  const renderMemoryPanel = (controller: BotsControllerState, canOperate: boolean): string => {
+    const session = {
+      authenticated: true,
+      permissions: canOperate ? [AuthOrchestrationOperateScope] : [],
+      scopes: canOperate ? [AuthOrchestrationOperateScope] : [],
+      auth: {},
+    } as unknown as AuthSessionState;
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          environmentSession.sessionStateAtom(ENVIRONMENT_ID),
+          AsyncResult.success(session),
+          { skipInitialRun: true },
+        ],
+      ],
+    });
+    try {
+      return renderToStaticMarkup(
+        createElement(
+          RegistryContext.Provider,
+          { value: registry },
+          createElement(MemoryPanel, { controller, botId: BOT_ID, environmentId: ENVIRONMENT_ID }),
+        ),
+      );
+    } finally {
+      registry.dispose();
+    }
+  };
+
+  it("renders pending, conflict and recently closed Home writes at the client boundary", () => {
+    const intent = (overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView => ({
+      intentId: "intent-pending",
+      botId: BOT_ID,
+      path: "MEMORY.md",
+      baseVersion: 2,
+      content: "pending memory",
+      clientRequestId: "req-pending",
+      status: "pending",
+      source: "mcp",
+      attemptCount: 1,
+      conflictReason: null,
+      lastError: null,
+      committedRevision: null,
+      executionEnvironmentId: ENVIRONMENT_ID,
+      executionEpoch: 1,
+      createdAt: T0,
+      updatedAt: T0,
+      committedAt: null,
+      ...overrides,
+    });
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      homeWriteIntents: [
+        intent(),
+        intent({
+          intentId: "intent-conflict",
+          content: "conflict memory",
+          status: "conflict",
+          conflictReason: "Version conflict: latest revision is 3.",
+        }),
+      ],
+      closedHomeWriteIntents: [
+        intent({
+          intentId: "intent-committed",
+          content: "committed memory",
+          status: "committed",
+          committedRevision: 4,
+        }),
+        intent({
+          intentId: "intent-rejected",
+          content: "rejected memory",
+          status: "rejected",
+          lastError:
+            "abandoned_by_owner: not needed; commit status could not be verified (提交状态未能核实): timeout",
+        }),
+      ],
+    };
+
+    const html = renderMemoryPanel(controller, true);
+    expect(html).toContain('data-testid="bot-home-write-intents"');
+    const buttonTag = (markup: string, testId: string): string => {
+      const match = markup.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`));
+      expect(match).not.toBeNull();
+      return match![0];
+    };
+    const isDisabled = (tag: string): boolean => /\sdisabled(?:=|\s|>)/.test(tag);
+    const rowBetween = (markup: string, testId: string): string => {
+      const start = markup.indexOf(`data-testid="${testId}"`);
+      expect(start).toBeGreaterThan(-1);
+      const end = markup.indexOf("</li>", start);
+      expect(end).toBeGreaterThan(start);
+      return markup.slice(start, end);
+    };
+
+    const pendingRow = rowBetween(html, "bot-home-write-intent-intent-pending");
+    expect(pendingRow).toContain("pending memory");
+    expect(isDisabled(buttonTag(pendingRow, "bot-home-write-intent-retry-intent-pending"))).toBe(
+      false,
     );
-    expect(viewSource).toContain("HomeWriteIntentsPanel");
-    expect(viewSource).toContain(
-      "useEnvironmentScope(environmentId, AuthOrchestrationOperateScope)",
+    expect(isDisabled(buttonTag(pendingRow, "bot-home-write-intent-abandon-intent-pending"))).toBe(
+      false,
     );
-    expect(viewSource).toContain("botHomeWriteIntentConflictReasonBody");
-    expect(viewSource).toContain("botHomeWriteIntentAbandonCopy");
-    expect(viewSource).toContain("botHomeWriteIntentUnverifiedCommitNotice");
-    expect(viewSource).toContain("clientRequestId");
-    expect(viewSource).toContain("setActionError(result.error.message)");
-    expect(viewSource).not.toContain("Overwrite Home");
-    expect(viewSource).toContain("botHomeWriteIntentAbandonReasonNotice");
-    expect(viewSource).toContain("botHomeWriteIntentCommittedRevisionLabel");
-    const closedSectionStart = viewSource.indexOf('data-testid="bot-home-write-intents-closed"');
-    expect(closedSectionStart).toBeGreaterThan(-1);
-    const closedSectionEnd = viewSource.indexOf("</details>", closedSectionStart);
-    expect(closedSectionEnd).toBeGreaterThan(closedSectionStart);
-    const closedSection = viewSource.slice(closedSectionStart, closedSectionEnd);
-    expect(closedSection).toContain("botHomeWriteIntentUnverifiedCommitNotice");
-    expect(closedSection).toContain("botHomeWriteIntentCommittedRevisionLabel");
-    expect(closedSection).toContain("botHomeWriteIntentAbandonReasonNotice");
-    expect(closedSection).not.toContain("botHomeWriteIntentRetryLabel");
-    expect(closedSection).not.toContain("botHomeWriteIntentAbandonLabel");
+    expect(pendingRow.match(/<button/g) ?? []).toHaveLength(2);
+    expect(pendingRow).not.toMatch(/\b(overwrite|force|replace)\b/i);
+    const pendingCopy = pendingRow.match(/<p[^>]*>([^<]*Abandoning[^<]*)<\/p>/)?.[1];
+    expect(pendingCopy).toBe(botHomeWriteIntentAbandonCopy());
+    expect(pendingCopy).toContain("only stops retries");
+    expect(pendingCopy).not.toMatch(/\b(restore|revert|roll back)\b/i);
+    expect(pendingCopy!.replace(/cannot change or undo/gi, "")).not.toMatch(/\bundo\b/i);
+    expect(pendingCopy).not.toMatch(/\b(can|will|to)\s+(undo|restore|revert|roll back)\b/i);
+
+    const conflictRow = rowBetween(html, "bot-home-write-intent-intent-conflict");
+    expect(conflictRow).toContain("conflict memory");
+    expect(isDisabled(buttonTag(conflictRow, "bot-home-write-intent-retry-intent-conflict"))).toBe(
+      true,
+    );
+    expect(
+      isDisabled(buttonTag(conflictRow, "bot-home-write-intent-abandon-intent-conflict")),
+    ).toBe(false);
+    expect(conflictRow).toContain(
+      botHomeWriteIntentConflictReasonBody("Version conflict: latest revision is 3."),
+    );
+    expect(conflictRow).not.toContain("Overwrite Home");
+    expect(conflictRow).not.toMatch(/\b(overwrite|force|replace)\b/i);
+    expect(conflictRow.match(/<button/g) ?? []).toHaveLength(2);
+
+    const closedStart = html.indexOf('data-testid="bot-home-write-intents-closed"');
+    expect(closedStart).toBeGreaterThan(-1);
+    const closedEnd = html.indexOf("</details>", closedStart);
+    expect(closedEnd).toBeGreaterThan(closedStart);
+    const closedSection = html.slice(closedStart, closedEnd);
+    expect(closedSection).toContain('data-testid="bot-home-write-intent-closed-intent-committed"');
+    expect(closedSection).toContain(
+      'data-testid="bot-home-write-intent-committed-revision-intent-committed"',
+    );
+    expect(closedSection).toContain("Committed to Home at revision 4.");
+    expect(closedSection).toContain('data-testid="bot-home-write-intent-closed-intent-rejected"');
+    expect(closedSection).toContain(
+      "abandoned_by_owner: not needed; commit status could not be verified (提交状态未能核实): timeout",
+    );
+    expect(closedSection).toContain(
+      'data-testid="bot-home-write-intent-closed-unverified-intent-rejected"',
+    );
+    expect(closedSection).toContain(
+      botHomeWriteIntentUnverifiedCommitNotice(
+        "abandoned_by_owner: not needed; commit status could not be verified (提交状态未能核实): timeout",
+      )!,
+    );
+    expect(closedSection).toContain(
+      'data-testid="bot-home-write-intent-abandoned-intent-rejected"',
+    );
+    expect(closedSection).not.toContain("<button");
     expect(closedSection).not.toContain("bot-home-write-intent-retry-");
     expect(closedSection).not.toContain("bot-home-write-intent-abandon-");
-    expect(closedSection).not.toContain("retryIntent(");
-    expect(closedSection).not.toContain("abandonIntent(");
+  });
+
+  it("renders pending Home writes read-only without operate permission", () => {
+    const intent = (overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView => ({
+      intentId: "intent-pending",
+      botId: BOT_ID,
+      path: "MEMORY.md",
+      baseVersion: 2,
+      content: "pending memory",
+      clientRequestId: "req-pending",
+      status: "pending",
+      source: "mcp",
+      attemptCount: 1,
+      conflictReason: null,
+      lastError: null,
+      committedRevision: null,
+      executionEnvironmentId: ENVIRONMENT_ID,
+      executionEpoch: 1,
+      createdAt: T0,
+      updatedAt: T0,
+      committedAt: null,
+      ...overrides,
+    });
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      homeWriteIntents: [
+        intent(),
+        intent({
+          intentId: "intent-conflict",
+          content: "conflict memory",
+          status: "conflict",
+          conflictReason: "Version conflict: latest revision is 3.",
+        }),
+      ],
+      closedHomeWriteIntents: [
+        intent({ intentId: "intent-committed", status: "committed", committedRevision: 4 }),
+      ],
+    };
+
+    const html = renderMemoryPanel(controller, false);
+    const rowBetween = (markup: string, testId: string): string => {
+      const start = markup.indexOf(`data-testid="${testId}"`);
+      expect(start).toBeGreaterThan(-1);
+      const end = markup.indexOf("</li>", start);
+      expect(end).toBeGreaterThan(start);
+      return markup.slice(start, end);
+    };
+    for (const testId of [
+      "bot-home-write-intent-intent-pending",
+      "bot-home-write-intent-intent-conflict",
+    ]) {
+      const row = rowBetween(html, testId);
+      expect(row).toContain(
+        "Retrying or abandoning a write needs permission to operate this environment.",
+      );
+      expect(row).not.toContain("<button");
+      expect(row).not.toContain("bot-home-write-intent-retry-");
+      expect(row).not.toContain("bot-home-write-intent-abandon-");
+      expect(row).not.toContain("Abandon change");
+    }
+    const closedStart = html.indexOf('data-testid="bot-home-write-intents-closed"');
+    expect(closedStart).toBeGreaterThan(-1);
+    const closedEnd = html.indexOf("</details>", closedStart);
+    expect(closedEnd).toBeGreaterThan(closedStart);
+    expect(html.slice(closedStart, closedEnd)).not.toContain("<button");
   });
 
   it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {

@@ -1,0 +1,754 @@
+import { BotId, EnvironmentId, ThreadId, type BotHomeWriteIntentView } from "@t3tools/contracts";
+import {
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentConflictReasonBody,
+} from "@t3tools/client-runtime/bots";
+import { act, createElement, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
+const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
+const BOT_ID = BotId.make("bot-1");
+const THREAD_ID = ThreadId.make("thread-1");
+
+const mocks = vi.hoisted(() => ({
+  canOperate: true,
+  home: null as unknown,
+  botList: null as unknown,
+  memory: null as unknown,
+  confirmRequests: [] as Array<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmText: string;
+    readonly destructive?: boolean;
+    readonly onConfirm: () => void;
+  }>,
+  navigations: [] as Array<{ readonly name: string; readonly params: unknown }>,
+}));
+
+vi.mock("react-native", async () => {
+  const React = await import("react");
+  const Slot = ({ children }: { readonly children?: ReactNode }) =>
+    React.createElement("div", null, children);
+  const Pressable = ({
+    children,
+    accessibilityLabel,
+    accessibilityRole,
+    accessibilityState,
+    disabled,
+    onPress,
+  }: {
+    readonly children?: ReactNode;
+    readonly accessibilityLabel?: string;
+    readonly accessibilityRole?: string;
+    readonly accessibilityState?: { readonly expanded?: boolean };
+    readonly disabled?: boolean;
+    readonly onPress?: () => void;
+  }) =>
+    React.createElement(
+      "div",
+      {
+        role: accessibilityRole ?? "button",
+        "aria-label": accessibilityLabel,
+        "aria-expanded":
+          accessibilityState?.expanded === undefined
+            ? undefined
+            : String(accessibilityState.expanded),
+        "aria-disabled": disabled ? "true" : undefined,
+        onClick: disabled ? undefined : onPress,
+      },
+      children,
+    );
+  return {
+    View: Slot,
+    ScrollView: Slot,
+    Text: ({ children }: { readonly children?: ReactNode }) =>
+      React.createElement("span", null, children),
+    Pressable,
+    AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
+    Linking: { openURL: async () => {} },
+    Platform: { OS: "ios" },
+    AccessibilityInfo: { announceForAccessibility() {} },
+    Alert: { alert() {}, prompt() {} },
+    StyleSheet: {
+      create: <T,>(styles: T) => styles,
+      flatten: <T,>(style: T) => style,
+    },
+  };
+});
+
+vi.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
+}));
+
+vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
+
+vi.mock("@react-navigation/native", () => ({
+  useIsFocused: () => true,
+  useNavigation: () => ({
+    navigate: (name: string, params: unknown) => {
+      mocks.navigations.push({ name, params });
+    },
+  }),
+}));
+
+vi.mock("@effect/atom-react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@effect/atom-react")>()),
+  useAtomValue: () => null,
+}));
+
+vi.mock("../../components/ui/AppActivityIndicator", () => ({
+  AppActivityIndicator: () => null,
+}));
+
+vi.mock("../../components/ui/AppText", async () => {
+  const React = await import("react");
+  return {
+    AppText: ({ children }: { readonly children?: ReactNode }) =>
+      React.createElement("span", null, children),
+    AppTextInput: (props: {
+      readonly accessibilityLabel?: string;
+      readonly value?: string;
+      readonly onChangeText?: (value: string) => void;
+    }) =>
+      React.createElement("input", {
+        "aria-label": props.accessibilityLabel,
+        value: props.value ?? "",
+        onChange: (event: { readonly currentTarget: { readonly value: string } }) =>
+          props.onChangeText?.(event.currentTarget.value),
+      }),
+  };
+});
+
+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+
+vi.mock("../../components/ui/Button", async () => {
+  const React = await import("react");
+  return {
+    Button: (props: {
+      readonly label?: string;
+      readonly accessibilityLabel?: string;
+      readonly disabled?: boolean;
+      readonly loading?: boolean;
+      readonly onPress?: () => void;
+    }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          disabled: Boolean(props.disabled || props.loading),
+          "aria-label": props.accessibilityLabel ?? props.label,
+          onClick: props.onPress,
+        },
+        props.label,
+      ),
+  };
+});
+
+vi.mock("../../components/ui/Chip", async () => {
+  const React = await import("react");
+  return {
+    Chip: ({ label }: { readonly label: string }) => React.createElement("span", null, label),
+  };
+});
+
+vi.mock("../../components/ui/Dialog", () => ({
+  confirm: (request: {
+    readonly title: string;
+    readonly message: string;
+    readonly confirmText: string;
+    readonly destructive?: boolean;
+    readonly onConfirm: () => void;
+  }) => {
+    mocks.confirmRequests.push(request);
+  },
+  alert: () => {},
+  choose: async () => {},
+  prompt: () => {},
+  Host: () => null,
+}));
+
+vi.mock("../../components/ui/EmptyState", async () => {
+  const React = await import("react");
+  return {
+    EmptyState: ({ title, detail }: { readonly title: string; readonly detail?: string }) =>
+      React.createElement("div", null, title, detail ?? null),
+  };
+});
+
+vi.mock("../../components/ui/Menu", async () => {
+  const React = await import("react");
+  return {
+    Menu: ({ children }: { readonly children?: ReactNode }) =>
+      React.createElement("div", null, children),
+  };
+});
+
+vi.mock("../../components/ui/Notice", async () => {
+  const React = await import("react");
+  return {
+    Notice: ({ message }: { readonly message: string }) =>
+      React.createElement("div", { role: "alert" }, message),
+  };
+});
+
+vi.mock("../../components/ui/ThemedSwitch", () => ({ ThemedSwitch: () => null }));
+
+vi.mock("../../components/ui/AppBar", async () => {
+  const React = await import("react");
+  return {
+    AppBar: (props: {
+      readonly actions?: ReadonlyArray<{
+        readonly accessibilityLabel: string;
+        readonly disabled?: boolean;
+      }>;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-testid": "app-bar" },
+        (props.actions ?? []).map((action) =>
+          React.createElement(
+            "button",
+            {
+              key: action.accessibilityLabel,
+              type: "button",
+              "aria-label": action.accessibilityLabel,
+              disabled: action.disabled,
+            },
+            action.accessibilityLabel,
+          ),
+        ),
+      ),
+  };
+});
+
+vi.mock("../../state/session", () => ({
+  useEnvironmentScope: () => mocks.canOperate,
+  useEnvironmentScopeDenied: () => false,
+  readEnvironmentScope: () => mocks.canOperate,
+  usePreparedConnection: () => ({ _tag: "None" }),
+}));
+
+vi.mock("../../state/workspace", () => ({
+  useWorkspaceEnvironments: () => [],
+}));
+
+vi.mock("../../state/server", () => ({
+  serverEnvironment: { configValueAtom: () => ({}) },
+}));
+
+vi.mock("../../state/shell", () => ({
+  shellEnvironment: { openInEditor: {} },
+}));
+
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: () => async () => undefined,
+}));
+
+vi.mock("../../lib/clock", () => ({
+  useNowAfter: () => Date.parse("2026-12-22T00:00:00.000Z"),
+}));
+
+vi.mock("../home/useThreadListActions", () => ({
+  useThreadListActions: () => ({}),
+}));
+
+vi.mock("../layout/AdaptiveWorkspaceLayout", () => ({
+  useAdaptiveWorkspaceLayout: () => ({ toggleAuxiliaryPane: () => {} }),
+  useWorkspacePaneState: () => ({
+    panes: { auxiliaryPaneVisible: false, contentPaneWidth: 0 },
+  }),
+}));
+
+vi.mock("../layout/workspace/useAndroidWorkspaceNavigation", () => ({
+  useWorkspaceBackNavigation: () => () => {},
+}));
+
+vi.mock("../threads/ThreadGitControls", () => ({
+  useThreadGitMenuDefinition: () => null,
+  threadTerminalMenu: () => null,
+}));
+
+vi.mock("../threads/CustomSnoozeSheet", () => ({
+  CustomSnoozeSheet: () => null,
+}));
+
+vi.mock("../threads/use-thread-list-now", () => ({
+  useThreadListNow: () => "2026-12-22T00:00:00.000Z",
+}));
+
+vi.mock("../threads/thread-inspector-navigation", () => ({
+  useOpenThread: () => () => {},
+}));
+
+vi.mock("../settings/components/SettingsScreen", async () => {
+  const React = await import("react");
+  return {
+    SettingsScreen: ({ children }: { readonly children?: ReactNode }) =>
+      React.createElement("div", null, children),
+  };
+});
+
+vi.mock("./useMobileBots", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./useMobileBots")>();
+  return {
+    ...actual,
+    useBotHome: () => mocks.home,
+    useMobileBots: () => mocks.botList,
+    useBotMemory: () => mocks.memory,
+    useThreadBotHomeTarget: () => null,
+  };
+});
+
+import { BotHomeScreen } from "./BotHomeScreen";
+import { ThreadHeader } from "../threads/ThreadHeader";
+
+function writeIntent(overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView {
+  return {
+    intentId: "intent-pending",
+    botId: BOT_ID,
+    path: "MEMORY.md",
+    baseVersion: 2,
+    content: "pending memory",
+    clientRequestId: "req-pending",
+    status: "pending",
+    source: "mcp",
+    attemptCount: 1,
+    conflictReason: null,
+    lastError: null,
+    committedRevision: null,
+    executionEnvironmentId: ENVIRONMENT_ID,
+    executionEpoch: 1,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    committedAt: null,
+    ...overrides,
+  };
+}
+
+function botHomeFixture(overrides: Record<string, unknown> = {}) {
+  const noop = () => {};
+  const asyncNoop = async () => null;
+  return {
+    abandonHomeWriteIntent: asyncNoop,
+    acceptSuggestion: asyncNoop,
+    actions: [],
+    addItemComment: asyncNoop,
+    answerWait: asyncNoop,
+    applyImport: asyncNoop,
+    automations: [],
+    backupManifest: null,
+    backupVerification: null,
+    bot: {
+      botId: BOT_ID,
+      name: "Alpha",
+      templateId: null,
+      status: "active",
+      pausedAt: null,
+      activeEpoch: 1,
+      defaultMachine: null,
+      projectBindings: [],
+      mascot: null,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    },
+    cancelSwitch: asyncNoop,
+    closeSideChat: asyncNoop,
+    closedHomeWriteIntents: [],
+    comments: {},
+    connectConnector: asyncNoop,
+    connectorAccounts: [],
+    coordinatorStatus: null,
+    createBackup: asyncNoop,
+    createGroup: asyncNoop,
+    createGroupThread: asyncNoop,
+    createItem: asyncNoop,
+    disabled: false,
+    disconnectConnector: asyncNoop,
+    dismissSuggestion: asyncNoop,
+    ensureChatReady: asyncNoop,
+    error: null,
+    groupMessages: [],
+    groupMessagesError: null,
+    groupMessagesHasMoreOlder: false,
+    groupMessagesLoading: false,
+    groupRunStop: null,
+    groupThreads: [],
+    groupThreadsCursor: null,
+    groupThreadsError: null,
+    groupThreadsLoading: false,
+    groups: [],
+    handBackThread: asyncNoop,
+    handOffThread: asyncNoop,
+    homeAuthorityRebind: null,
+    homeChat: null,
+    homeWriteIntents: [],
+    importApplyResult: null,
+    importPlan: null,
+    inspectThreadControl: asyncNoop,
+    items: [],
+    lastTidyRevisionId: null,
+    loadClosedHomeWriteIntents: asyncNoop,
+    loadEarlierGroupMessages: asyncNoop,
+    loadMoreGroupThreads: asyncNoop,
+    loading: false,
+    moveBot: asyncNoop,
+    needsYou: 0,
+    now: null,
+    openHomeChat: asyncNoop,
+    openSideChat: asyncNoop,
+    planImport: asyncNoop,
+    proactive: null,
+    rebindHomeAuthority: asyncNoop,
+    recheckAction: asyncNoop,
+    reconfirmCoordinator: asyncNoop,
+    refresh: noop,
+    resetHomeChat: asyncNoop,
+    restoreBackup: asyncNoop,
+    retryHomeWriteIntent: asyncNoop,
+    runAutomationNow: asyncNoop,
+    runProactiveNow: asyncNoop,
+    saveProactive: asyncNoop,
+    selectGroup: noop,
+    selectGroupThread: noop,
+    selectedGroupId: null,
+    selectedGroupThreadId: null,
+    sendGroupMessage: asyncNoop,
+    setAutomationEnabled: asyncNoop,
+    setBotStatus: asyncNoop,
+    sideChats: [],
+    stopGroupRun: asyncNoop,
+    suggestions: [],
+    takeOverThread: asyncNoop,
+    threadControl: null,
+    undeliveredResults: [],
+    undoLastTidy: asyncNoop,
+    updateBotProfile: asyncNoop,
+    updateItem: asyncNoop,
+    upsertAutomation: asyncNoop,
+    verifyBackup: asyncNoop,
+    waits: [],
+    workerBindingId: () => null,
+    workers: [],
+    ...overrides,
+  };
+}
+
+function configureBotHomeMocks(input: {
+  readonly canOperate: boolean;
+  readonly intents?: ReadonlyArray<BotHomeWriteIntentView>;
+  readonly closedIntents?: ReadonlyArray<BotHomeWriteIntentView>;
+}) {
+  mocks.canOperate = input.canOperate;
+  mocks.confirmRequests = [];
+  mocks.navigations = [];
+  mocks.home = botHomeFixture({
+    homeWriteIntents: input.intents ?? [],
+    closedHomeWriteIntents: input.closedIntents ?? [],
+  });
+  mocks.botList = {
+    bots: [],
+    folders: [],
+    refresh: () => {},
+    upsertFolder: async () => null,
+    deleteFolder: async () => null,
+  };
+  mocks.memory = {
+    file: null,
+    draft: "",
+    setDraft: () => {},
+    revisions: [],
+    loading: false,
+    saving: false,
+    undoingRevision: null,
+    error: null,
+    conflict: null,
+    refresh: () => {},
+    save: async () => null,
+    undo: async () => null,
+  };
+}
+
+async function mountBotHome() {
+  const reactGlobal = globalThis as typeof globalThis & {
+    IS_REACT_ACT_ENVIRONMENT?: boolean;
+  };
+  const previousAct = reactGlobal.IS_REACT_ACT_ENVIRONMENT;
+  reactGlobal.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const cleanup = async () => {
+    try {
+      await act(async () => root.unmount());
+    } finally {
+      host.remove();
+      reactGlobal.IS_REACT_ACT_ENVIRONMENT = previousAct;
+    }
+  };
+  try {
+    await act(async () => {
+      root.render(
+        createElement(BotHomeScreen, {
+          route: {
+            key: "BotHome",
+            name: "BotHome",
+            params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+          },
+        } as unknown as Parameters<typeof BotHomeScreen>[0]),
+      );
+    });
+    const settingsToggle = host.querySelector('[aria-label="Settings & Diagnostics"]');
+    expect(settingsToggle).not.toBeNull();
+    await act(async () => {
+      (settingsToggle as HTMLElement).click();
+    });
+    return { host, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+function homeWriteIntentsCard(host: HTMLElement): HTMLElement {
+  const heading = [...host.querySelectorAll("span")].find(
+    (element) => element.textContent === "Pending Home writes",
+  );
+  expect(heading).toBeDefined();
+  const card = heading!.parentElement?.parentElement;
+  expect(card).not.toBeNull();
+  return card!;
+}
+
+function rowContaining(container: HTMLElement, text: string, stopAt: HTMLElement): HTMLElement {
+  const content = [...container.querySelectorAll("span")].find(
+    (element) => element.textContent === text,
+  );
+  expect(content).toBeDefined();
+  let node = content!.parentElement;
+  while (node !== null && node !== stopAt && node.parentElement !== stopAt) {
+    node = node.parentElement;
+  }
+  expect(node).not.toBeNull();
+  expect(node).not.toBe(stopAt);
+  return node!;
+}
+
+function buttonsWithText(root: ParentNode, label: string): HTMLButtonElement[] {
+  return [...root.querySelectorAll("button")].filter(
+    (button) => button.textContent === label,
+  ) as HTMLButtonElement[];
+}
+
+function expectNoUndoPromise(copy: string) {
+  expect(copy).toContain("only stops retries");
+  expect(copy).not.toMatch(/\b(restore|revert|roll back)\b/i);
+  expect(copy.replace(/cannot change or undo/gi, "")).not.toMatch(/\bundo\b/i);
+  expect(copy).not.toMatch(/\b(can|will|to)\s+(undo|restore|revert|roll back)\b/i);
+}
+
+describe("mobile Bot Home write intents render", () => {
+  it("renders pending and conflict Home writes with retry disabled on conflict and a read-only closed history", async () => {
+    configureBotHomeMocks({
+      canOperate: true,
+      intents: [
+        writeIntent(),
+        writeIntent({
+          intentId: "intent-conflict",
+          content: "conflict memory",
+          status: "conflict",
+          conflictReason: "Version conflict: latest revision is 3.",
+        }),
+      ],
+      closedIntents: [
+        writeIntent({
+          intentId: "intent-committed",
+          content: "committed memory",
+          status: "committed",
+          committedRevision: 4,
+        }),
+        writeIntent({
+          intentId: "intent-rejected",
+          content: "rejected memory",
+          status: "rejected",
+          lastError:
+            "abandoned_by_owner: not needed; commit status could not be verified (提交状态未能核实): timeout",
+        }),
+      ],
+    });
+    const mounted = await mountBotHome();
+    try {
+      const card = homeWriteIntentsCard(mounted.host);
+      expect(card.textContent).toContain("Pending Home writes");
+
+      const pendingRow = rowContaining(card, "pending memory", card);
+      const pendingRetry = buttonsWithText(pendingRow, "Retry");
+      const pendingAbandon = buttonsWithText(pendingRow, "Abandon change");
+      expect(pendingRetry).toHaveLength(1);
+      expect(pendingRetry[0]!.disabled).toBe(false);
+      expect(pendingAbandon).toHaveLength(1);
+      expect(pendingAbandon[0]!.disabled).toBe(false);
+      expect(pendingRow.querySelectorAll("button")).toHaveLength(2);
+      expect(pendingRow.textContent).toContain(botHomeWriteIntentAbandonCopy());
+      expectNoUndoPromise(botHomeWriteIntentAbandonCopy());
+      expect(pendingRow.textContent).not.toMatch(/\b(overwrite|force|replace)\b/i);
+
+      const conflictRow = rowContaining(card, "conflict memory", card);
+      const conflictRetry = buttonsWithText(conflictRow, "Retry");
+      const conflictAbandon = buttonsWithText(conflictRow, "Abandon change");
+      expect(conflictRetry).toHaveLength(1);
+      expect(conflictRetry[0]!.disabled).toBe(true);
+      expect(conflictAbandon).toHaveLength(1);
+      expect(conflictAbandon[0]!.disabled).toBe(false);
+      expect(conflictRow.textContent).toContain(
+        botHomeWriteIntentConflictReasonBody("Version conflict: latest revision is 3."),
+      );
+      expect(conflictRow.querySelectorAll("button")).toHaveLength(2);
+      expect(conflictRow.textContent).not.toContain("Overwrite Home");
+      expect(conflictRow.textContent).not.toMatch(/\b(overwrite|force|replace)\b/i);
+
+      await act(async () => {
+        pendingAbandon[0]!.click();
+      });
+      expect(mocks.confirmRequests).toHaveLength(1);
+      const confirmation = mocks.confirmRequests[0]!;
+      expect(confirmation.title).toBe("Abandon change");
+      expect(confirmation.message).toBe(botHomeWriteIntentAbandonCopy());
+      expectNoUndoPromise(confirmation.message);
+
+      const closedToggle = card.querySelector('[aria-label="Recently closed"]');
+      expect(closedToggle).not.toBeNull();
+      await act(async () => {
+        (closedToggle as HTMLElement).click();
+      });
+      const closedRegion = closedToggle!.nextElementSibling as HTMLElement | null;
+      expect(closedRegion).not.toBeNull();
+      expect(closedRegion!.textContent).toContain("Read-only history of Home writes");
+      expect(closedRegion!.querySelectorAll("button")).toHaveLength(0);
+      expect(buttonsWithText(closedRegion!, "Retry")).toHaveLength(0);
+      expect(buttonsWithText(closedRegion!, "Abandon change")).toHaveLength(0);
+
+      const committedRow = rowContaining(closedRegion!, "committed memory", closedRegion!);
+      expect(committedRow.textContent).toContain("Committed to Home at revision 4.");
+      expect(committedRow.querySelectorAll("button")).toHaveLength(0);
+
+      const rejectedRow = rowContaining(closedRegion!, "rejected memory", closedRegion!);
+      expect(rejectedRow.textContent).toContain(
+        "Commit status could not be verified. Check Home before writing again; this change may already be there.",
+      );
+      expect(rejectedRow.textContent).toContain("提交状态未能核实");
+      expect(rejectedRow.textContent).toContain("You stopped retrying this write.");
+      expect(rejectedRow.querySelectorAll("button")).toHaveLength(0);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("renders pending Home writes read-only without operate permission", async () => {
+    configureBotHomeMocks({
+      canOperate: false,
+      intents: [
+        writeIntent(),
+        writeIntent({
+          intentId: "intent-conflict",
+          content: "conflict memory",
+          status: "conflict",
+          conflictReason: "Version conflict: latest revision is 3.",
+        }),
+      ],
+      closedIntents: [
+        writeIntent({
+          intentId: "intent-committed",
+          content: "committed memory",
+          status: "committed",
+          committedRevision: 4,
+        }),
+      ],
+    });
+    const mounted = await mountBotHome();
+    try {
+      const card = homeWriteIntentsCard(mounted.host);
+      expect(card.textContent).toContain("Pending Home writes");
+      expect(card.textContent).toContain("Refresh");
+      for (const content of ["pending memory", "conflict memory"]) {
+        const row = rowContaining(card, content, card);
+        expect(row.textContent).toContain(
+          "Retrying or abandoning a write needs permission to operate this environment.",
+        );
+        expect(row.querySelectorAll("button")).toHaveLength(0);
+        expect(buttonsWithText(row, "Retry")).toHaveLength(0);
+        expect(buttonsWithText(row, "Abandon change")).toHaveLength(0);
+      }
+      expect(mocks.confirmRequests).toHaveLength(0);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
+describe("mobile chat header bot entry render", () => {
+  it("renders the bot workspace entry only for a permitted bot thread in the same environment", () => {
+    const gitControls = {
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      currentBranch: null,
+      gitStatus: null,
+      gitOperationLabel: null,
+      onPull: async () => {},
+      onRunAction: async () => null,
+      canOpenTerminal: false,
+      canOperateTerminal: false,
+      canOpenFiles: false,
+      projectScripts: [],
+      terminalSessions: [],
+      onOpenTerminal: () => {},
+      onOpenNewTerminal: () => {},
+      onRunProjectScript: async () => {},
+    };
+    const renderHeader = (options: {
+      readonly canOperate: boolean;
+      readonly botHomeTarget: {
+        readonly botId: string;
+        readonly environmentId?: string;
+      } | null;
+    }): string => {
+      mocks.canOperate = options.canOperate;
+      return renderToStaticMarkup(
+        createElement(ThreadHeader, {
+          title: "Thread",
+          subtitle: "",
+          gitControls,
+          hasThreadCwd: false,
+          cwd: null,
+          inspectorMode: null,
+          onOpenFilesInspector: () => {},
+          botHomeTarget: options.botHomeTarget,
+        }),
+      );
+    };
+    const ownTarget = { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) };
+
+    const permitted = renderHeader({ canOperate: true, botHomeTarget: ownTarget });
+    expect(permitted).toContain('data-testid="app-bar"');
+    expect(permitted).toContain('aria-label="Open bot workspace"');
+    expect(permitted).toContain(">Open bot workspace</button>");
+
+    expect(renderHeader({ canOperate: false, botHomeTarget: ownTarget })).not.toContain(
+      "Open bot workspace",
+    );
+    expect(renderHeader({ canOperate: true, botHomeTarget: null })).not.toContain(
+      "Open bot workspace",
+    );
+    expect(
+      renderHeader({
+        canOperate: true,
+        botHomeTarget: {
+          botId: String(BOT_ID),
+          environmentId: String(OTHER_ENVIRONMENT_ID),
+        },
+      }),
+    ).not.toContain("Open bot workspace");
+  });
+});

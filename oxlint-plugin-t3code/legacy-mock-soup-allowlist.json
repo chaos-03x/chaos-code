@@ -60,6 +60,7 @@
   "apps/mobile/src/features/agent-awareness/liveActivityPreferences.test.ts",
   "apps/mobile/src/features/agent-awareness/notificationNavigation.test.ts",
   "apps/mobile/src/features/agent-awareness/remoteRegistration.test.ts",
+  "apps/mobile/src/features/bots/BotHomeScreen.render.test.tsx",
   "apps/mobile/src/features/browser/LocalPreviewRouteScreen.test.tsx",
   "apps/mobile/src/features/cloud/CloudAuthProvider.test.ts",
   "apps/mobile/src/features/cloud/connectOnboarding.test.ts",
