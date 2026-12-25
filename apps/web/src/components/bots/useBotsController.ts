@@ -9,6 +9,7 @@ import {
   botHomeWriteIntentAbandon,
   botHomeWriteIntentRetry,
   botHomeWriteIntentsList,
+  closedBotHomeWriteIntents,
   botQueryKeys,
   buildBotCreateDraft,
   buildBotHomeAuthorityRebindDraft,
@@ -554,6 +555,7 @@ export interface BotRpcInvoker {
   readonly homeWriteIntentsList: (
     botId: BotId,
     limit?: number,
+    options?: { readonly includeClosed?: boolean },
   ) => Promise<BotRpcResult<{ readonly intents: ReadonlyArray<BotHomeWriteIntentView> }>>;
   readonly homeWriteIntentRetry: (input: {
     readonly botId: BotId;
@@ -1276,6 +1278,8 @@ export interface BotsControllerState {
   readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
   /** Home writes this machine still owes; only `pending` and `conflict` rows. */
   readonly homeWriteIntents: ReadonlyArray<BotHomeWriteIntentView>;
+  /** Closed Home writes (`committed` or `rejected`), loaded on demand for read-only audit. */
+  readonly closedHomeWriteIntents: ReadonlyArray<BotHomeWriteIntentView>;
   /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
   readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
@@ -1349,6 +1353,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     actions: [],
     undeliveredResults: [],
     homeWriteIntents: [],
+    closedHomeWriteIntents: [],
     workerRuns: {},
     automations: [],
     automationRuns: [],
@@ -1465,6 +1470,11 @@ export type BotsControllerAction =
   | { readonly type: "wait-answered"; readonly wait: BotWaitAnswerView["wait"] }
   | {
       readonly type: "home-write-intents-loaded";
+      readonly botId: BotId;
+      readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
+    }
+  | {
+      readonly type: "home-write-intents-closed-loaded";
       readonly botId: BotId;
       readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
     }
@@ -1700,6 +1710,7 @@ export function reduceBotsControllerState(
               coordinatorState: null,
               homeAuthorityRebind: null,
               homeWriteIntents: [],
+              closedHomeWriteIntents: [],
               switchPreflight: null,
               importApplyResult: null,
             }),
@@ -1767,6 +1778,7 @@ export function reduceBotsControllerState(
         actions: [],
         undeliveredResults: [],
         homeWriteIntents: [],
+        closedHomeWriteIntents: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1819,6 +1831,7 @@ export function reduceBotsControllerState(
         actions: selected ? [] : state.actions,
         undeliveredResults: selected ? [] : state.undeliveredResults,
         homeWriteIntents: selected ? [] : state.homeWriteIntents,
+        closedHomeWriteIntents: selected ? [] : state.closedHomeWriteIntents,
         ...(selected
           ? {
               automations: [],
@@ -1858,6 +1871,7 @@ export function reduceBotsControllerState(
         actions: [],
         undeliveredResults: [],
         homeWriteIntents: [],
+        closedHomeWriteIntents: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1924,6 +1938,10 @@ export function reduceBotsControllerState(
     case "home-write-intents-loaded": {
       if (state.selectedBotId !== action.botId) return state;
       return { ...state, homeWriteIntents: openBotHomeWriteIntents(action.intents) };
+    }
+    case "home-write-intents-closed-loaded": {
+      if (state.selectedBotId !== action.botId) return state;
+      return { ...state, closedHomeWriteIntents: closedBotHomeWriteIntents(action.intents) };
     }
     case "home-write-intent-updated": {
       if (state.selectedBotId !== action.botId) return state;
@@ -2973,11 +2991,12 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
             : { clientRequestId: input.clientRequestId }),
         }),
       ),
-    homeWriteIntentsList: (botId, limit) =>
+    homeWriteIntentsList: (botId, limit, options) =>
       wrapBotRpc(environmentId, (client) =>
         botHomeWriteIntentsList(client, {
           botId,
           ...(limit === undefined ? {} : { limit }),
+          ...(options?.includeClosed === undefined ? {} : { includeClosed: options.includeClosed }),
         }),
       ),
     homeWriteIntentRetry: (input) =>
@@ -3593,6 +3612,9 @@ export interface BotsStore {
   ) => Promise<BotRpcResult<BotConnectorAccountView>>;
   readonly loadFolders: () => Promise<void>;
   readonly loadHomeWriteIntents: (
+    botId?: BotId,
+  ) => Promise<BotRpcResult<{ readonly intents: ReadonlyArray<BotHomeWriteIntentView> }> | null>;
+  readonly loadClosedHomeWriteIntents: (
     botId?: BotId,
   ) => Promise<BotRpcResult<{ readonly intents: ReadonlyArray<BotHomeWriteIntentView> }> | null>;
   readonly retryHomeWriteIntent: (input: {
@@ -5680,6 +5702,29 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "home-write-intents-loaded",
+          botId: target,
+          intents: result.value.intents,
+        }),
+      }));
+      return result;
+    },
+    loadClosedHomeWriteIntents: async (botId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const target = botId ?? get().controller.selectedBotId;
+      if (target === null) return null;
+      const result = await defaultInvokerFor(environmentId).homeWriteIntentsList(
+        target,
+        undefined,
+        { includeClosed: true },
+      );
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "home-write-intents-closed-loaded",
           botId: target,
           intents: result.value.intents,
         }),

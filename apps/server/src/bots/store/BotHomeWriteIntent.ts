@@ -266,16 +266,23 @@ export const readBotHomeWriteIntentById = Effect.fn("readBotHomeWriteIntentById"
 
 /**
  * The intents an owner still has to act on: `pending` can be retried, and `conflict` holds the
- * proposal Home refused until someone reads the current file and writes a new intent.
+ * proposal Home refused until someone reads the current file and writes a new intent. With
+ * `includeClosed`, `committed` and `rejected` rows are returned too for the read-only audit view.
  */
 export const listOpenBotHomeWriteIntents = Effect.fn("listOpenBotHomeWriteIntents")(function* (
   sql: SqlClient.SqlClient,
-  input: { readonly botId: string; readonly limit?: number | undefined },
+  input: {
+    readonly botId: string;
+    readonly limit?: number | undefined;
+    readonly includeClosed?: boolean | undefined;
+  },
 ): Effect.fn.Return<ReadonlyArray<BotHomeWriteIntent>, SqlError.SqlError> {
   const limit = Math.max(1, Math.min(input.limit ?? 50, 200));
+  const includeClosed = input.includeClosed === true ? 1 : 0;
   const rows = yield* sql<BotHomeWriteIntentRow>`
     SELECT * FROM bot_home_file_write_intents
-    WHERE bot_id = ${input.botId} AND status IN ('pending', 'conflict')
+    WHERE bot_id = ${input.botId}
+      AND (${includeClosed} = 1 OR status IN ('pending', 'conflict'))
     ORDER BY updated_at DESC, intent_id DESC
     LIMIT ${limit}
   `;

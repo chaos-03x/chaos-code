@@ -1768,6 +1768,7 @@ describe("bots live Stage 2-5 controller actions", () => {
   it("lists open Home write intents and handles retry, conflict and abandon refusals", async () => {
     const abandonInputs: Array<Parameters<BotRpcInvoker["homeWriteIntentAbandon"]>[0]> = [];
     const retryInputs: Array<Parameters<BotRpcInvoker["homeWriteIntentRetry"]>[0]> = [];
+    const listInputs: Array<{ readonly botId: BotId; readonly includeClosed?: boolean }> = [];
     const intent = (overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView => ({
       intentId: "intent-pending",
       botId: BOT_ID,
@@ -1790,28 +1791,45 @@ describe("bots live Stage 2-5 controller actions", () => {
     });
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
-        homeWriteIntentsList: async (botId) => ({
-          ok: true,
-          value: {
-            intents:
-              botId === BOT_ID
-                ? [
-                    intent(),
-                    intent({
-                      intentId: "intent-conflict",
-                      status: "conflict",
-                      conflictReason: "Version conflict: latest revision is 3.",
-                    }),
-                    intent({
-                      intentId: "intent-committed",
-                      status: "committed",
-                      committedRevision: 4,
-                    }),
-                    intent({ intentId: "intent-rejected", status: "rejected" }),
-                  ]
-                : [],
-          },
-        }),
+        homeWriteIntentsList: async (botId, _limit, options) => {
+          listInputs.push({
+            botId,
+            ...(options?.includeClosed === undefined
+              ? {}
+              : { includeClosed: options.includeClosed }),
+          });
+          const all =
+            botId === BOT_ID
+              ? [
+                  intent(),
+                  intent({
+                    intentId: "intent-conflict",
+                    status: "conflict",
+                    conflictReason: "Version conflict: latest revision is 3.",
+                  }),
+                  intent({
+                    intentId: "intent-committed",
+                    status: "committed",
+                    committedRevision: 4,
+                  }),
+                  intent({
+                    intentId: "intent-rejected",
+                    status: "rejected",
+                    lastError:
+                      "abandoned_by_owner: not needed; commit status could not be verified (提交状态未能核实): timeout",
+                  }),
+                ]
+              : [];
+          return {
+            ok: true,
+            value: {
+              intents:
+                options?.includeClosed === true
+                  ? all
+                  : all.filter((row) => row.status === "pending" || row.status === "conflict"),
+            },
+          };
+        },
         homeWriteIntentRetry: async (input) => {
           retryInputs.push(input);
           if (input.intentId === "intent-committed") {
@@ -1878,6 +1896,24 @@ describe("bots live Stage 2-5 controller actions", () => {
       "intent-pending",
       "intent-conflict",
     ]);
+    // The default list never asks for closed rows and never exposes them as open.
+    expect(listInputs).toEqual([{ botId: BOT_ID }]);
+    expect(useBotsStore.getState().controller.closedHomeWriteIntents).toEqual([]);
+
+    // Closed rows are read-only audit data, loaded only when the closed section asks for them.
+    const closedListed = await useBotsStore.getState().loadClosedHomeWriteIntents(BOT_ID);
+    expect(closedListed?.ok).toBe(true);
+    expect(
+      useBotsStore.getState().controller.closedHomeWriteIntents.map((row) => row.intentId),
+    ).toEqual(["intent-committed", "intent-rejected"]);
+    expect(
+      useBotsStore.getState().controller.closedHomeWriteIntents.map((row) => row.status),
+    ).toEqual(["committed", "rejected"]);
+    expect(useBotsStore.getState().controller.homeWriteIntents.map((row) => row.intentId)).toEqual([
+      "intent-pending",
+      "intent-conflict",
+    ]);
+    expect(listInputs).toEqual([{ botId: BOT_ID }, { botId: BOT_ID, includeClosed: true }]);
 
     // Still pending: stays open so it can be tried again.
     const stillPending = await useBotsStore.getState().retryHomeWriteIntent({
@@ -1971,6 +2007,9 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(controllerSource).toContain("botHomeWriteIntentsList(client,");
     expect(controllerSource).toContain("botHomeWriteIntentRetry(client,");
     expect(controllerSource).toContain("botHomeWriteIntentAbandon(client,");
+    expect(controllerSource).toContain("loadClosedHomeWriteIntents:");
+    expect(controllerSource).toContain("includeClosed: true");
+    expect(controllerSource).toContain("closedBotHomeWriteIntents(");
     const viewSource = NodeFS.readFileSync(
       new URL("./BotWorkspaceView.tsx", import.meta.url),
       "utf8",
@@ -1985,6 +2024,22 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(viewSource).toContain("clientRequestId");
     expect(viewSource).toContain("setActionError(result.error.message)");
     expect(viewSource).not.toContain("Overwrite Home");
+    expect(viewSource).toContain("botHomeWriteIntentAbandonReasonNotice");
+    expect(viewSource).toContain("botHomeWriteIntentCommittedRevisionLabel");
+    const closedSectionStart = viewSource.indexOf('data-testid="bot-home-write-intents-closed"');
+    expect(closedSectionStart).toBeGreaterThan(-1);
+    const closedSectionEnd = viewSource.indexOf("</details>", closedSectionStart);
+    expect(closedSectionEnd).toBeGreaterThan(closedSectionStart);
+    const closedSection = viewSource.slice(closedSectionStart, closedSectionEnd);
+    expect(closedSection).toContain("botHomeWriteIntentUnverifiedCommitNotice");
+    expect(closedSection).toContain("botHomeWriteIntentCommittedRevisionLabel");
+    expect(closedSection).toContain("botHomeWriteIntentAbandonReasonNotice");
+    expect(closedSection).not.toContain("botHomeWriteIntentRetryLabel");
+    expect(closedSection).not.toContain("botHomeWriteIntentAbandonLabel");
+    expect(closedSection).not.toContain("bot-home-write-intent-retry-");
+    expect(closedSection).not.toContain("bot-home-write-intent-abandon-");
+    expect(closedSection).not.toContain("retryIntent(");
+    expect(closedSection).not.toContain("abandonIntent(");
   });
 
   it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {

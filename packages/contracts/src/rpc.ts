@@ -2967,6 +2967,8 @@ const BotHomeWriteIntentsListInput = Schema.Struct({
   botId: BotId,
   /** Bounded read; the server defaults to 50 and caps at 200. */
   limit: Schema.optionalKey(PositiveInt),
+  /** Include `committed` and `rejected` rows for the read-only audit view; default false. */
+  includeClosed: Schema.optionalKey(Schema.Boolean),
 });
 
 const BotHomeWriteIntentRetryInput = Schema.Struct({

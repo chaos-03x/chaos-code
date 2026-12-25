@@ -2627,20 +2627,29 @@ describe("bot summaries and change sync", () => {
     expect(hook).toContain("botHomeWriteIntentsList(client, { botId })");
     expect(hook).toContain("botHomeWriteIntentRetry(client, { botId, intentId })");
     expect(hook).toContain("botHomeWriteIntentAbandon(client, { botId, intentId })");
+    expect(hook).toContain("botHomeWriteIntentsList(client, { botId, includeClosed: true })");
     expect(hook).toContain("openBotHomeWriteIntents(");
+    expect(hook).toContain("closedBotHomeWriteIntents(");
     expect(hook).toContain("setHomeWriteIntents(");
+    expect(hook).toContain("setClosedHomeWriteIntents(");
     expect(hook).toContain("homeWriteIntents,");
+    expect(hook).toContain("closedHomeWriteIntents,");
     expect(hook).toContain("retryHomeWriteIntent,");
     expect(hook).toContain("abandonHomeWriteIntent,");
+    expect(hook).toContain("loadClosedHomeWriteIntents,");
 
     const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
     expect(screen).toMatch(/<MemoryCard[\s\S]*?<HomeWriteIntentsCard/);
     expect(screen).toContain("intents={home.homeWriteIntents}");
+    expect(screen).toContain("closedIntents={home.closedHomeWriteIntents}");
     expect(screen).toContain("onRetry={home.retryHomeWriteIntent}");
     expect(screen).toContain("onAbandon={home.abandonHomeWriteIntent}");
+    expect(screen).toContain("onLoadClosed={home.loadClosedHomeWriteIntents}");
     expect(screen).toContain("Home was not overwritten");
     expect(screen).toContain("botHomeWriteIntentConflictReasonBody");
     expect(screen).toContain("botHomeWriteIntentAbandonCopy");
+    expect(screen).toContain("botHomeWriteIntentAbandonReasonNotice");
+    expect(screen).toContain("botHomeWriteIntentCommittedRevisionLabel");
     expect(screen).toContain("botHomeWriteIntentUnverifiedCommitNotice");
     expect(screen).toContain("clientRequestId");
     expect(screen).toContain("setActionError(result.error.message)");
@@ -2655,6 +2664,21 @@ describe("bot summaries and change sync", () => {
     );
     expect(card).not.toContain('size="compact"');
     expect(card).toContain("Dialog.confirm({");
+
+    // The recently closed section is read-only: no retry or abandon exits, but it keeps the
+    // unverified warning, the committed revision and the owner-abandon explanation.
+    const closedStart = card.indexOf("Recently closed");
+    expect(closedStart).toBeGreaterThan(-1);
+    const closedCard = card.slice(closedStart);
+    expect(closedCard).toContain("botHomeWriteIntentUnverifiedCommitNotice");
+    expect(closedCard).toContain("botHomeWriteIntentCommittedRevisionLabel");
+    expect(closedCard).toContain("botHomeWriteIntentAbandonReasonNotice");
+    expect(closedCard).not.toContain("botHomeWriteIntentRetryLabel");
+    expect(closedCard).not.toContain("botHomeWriteIntentAbandonLabel");
+    expect(closedCard).not.toContain("props.onRetry");
+    expect(closedCard).not.toContain("props.onAbandon");
+    expect(closedCard).not.toContain("confirmAbandon");
+    expect(closedCard).not.toContain("void retry(");
 
     expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("both versions are kept");
     expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("not overwritten");

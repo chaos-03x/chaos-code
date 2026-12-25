@@ -18,6 +18,8 @@ import {
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentAbandonLabel,
   botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentAbandonReasonNotice,
+  botHomeWriteIntentCommittedRevisionLabel,
   botHomeWriteIntentConflictReasonBody,
   botHomeWriteIntentLastErrorBody,
   botHomeWriteIntentRetryLabel,
@@ -2016,9 +2018,11 @@ function MemoryCard(props: {
 
 function HomeWriteIntentsCard(props: {
   readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
+  readonly closedIntents: ReadonlyArray<BotHomeWriteIntentView>;
   readonly localEnvironmentId: EnvironmentId | null;
   readonly onRetry: MobileBotHomeReturn["retryHomeWriteIntent"];
   readonly onAbandon: MobileBotHomeReturn["abandonHomeWriteIntent"];
+  readonly onLoadClosed: MobileBotHomeReturn["loadClosedHomeWriteIntents"];
   readonly onRefresh: () => void;
 }) {
   const gt = useGT();
@@ -2027,6 +2031,24 @@ function HomeWriteIntentsCard(props: {
   const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [closedOpen, setClosedOpen] = useState(false);
+  const [closedLoading, setClosedLoading] = useState(false);
+  const [closedError, setClosedError] = useState<string | null>(null);
+
+  const loadClosed = async () => {
+    setClosedLoading(true);
+    setClosedError(null);
+    const result = await props.onLoadClosed();
+    setClosedLoading(false);
+    if (result === null) return;
+    if (!result.ok) setClosedError(result.error.message);
+  };
+
+  const toggleClosed = () => {
+    const next = !closedOpen;
+    setClosedOpen(next);
+    if (next) void loadClosed();
+  };
 
   const retry = async (intent: BotHomeWriteIntentView) => {
     if (busyIntentId !== null) return;
@@ -2171,6 +2193,94 @@ function HomeWriteIntentsCard(props: {
           );
         })
       )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Recently closed`}
+        accessibilityState={{ expanded: closedOpen }}
+        onPress={toggleClosed}
+        className="min-h-10 flex-row items-center justify-between gap-2 rounded-xl border border-border-subtle px-3 py-2 active:opacity-70"
+      >
+        <Text className="font-t3-medium text-foreground">{gt`Recently closed`}</Text>
+        {closedLoading ? (
+          <AppActivityIndicator colorClassName="accent-icon-muted" />
+        ) : (
+          <SymbolView
+            name={closedOpen ? "chevron.up" : "chevron.down"}
+            size={14}
+            tintColorClassName="accent-chevron"
+            type="monochrome"
+          />
+        )}
+      </Pressable>
+      {closedOpen ? (
+        <View className="gap-2">
+          <Text className="text-xs text-foreground-muted">
+            {gt`Read-only history of Home writes that were committed or stopped. Nothing here can be retried or abandoned.`}
+          </Text>
+          {closedError !== null ? <Notice tone="danger" message={closedError} /> : null}
+          {closedLoading && props.closedIntents.length === 0 ? (
+            <Text className="text-sm text-foreground-muted">{gt`Loading closed Home writes…`}</Text>
+          ) : props.closedIntents.length === 0 ? (
+            <Text className="text-sm text-foreground-muted">{gt`No closed Home writes.`}</Text>
+          ) : (
+            props.closedIntents.map((intent) => {
+              const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+              const abandoned = botHomeWriteIntentAbandonReasonNotice(intent.lastError, resolve);
+              const unverified = botHomeWriteIntentUnverifiedCommitNotice(
+                intent.lastError,
+                resolve,
+              );
+              const committedRevision = botHomeWriteIntentCommittedRevisionLabel(
+                intent.committedRevision,
+                resolve,
+              );
+              return (
+                <View
+                  key={intent.intentId}
+                  className="gap-2 rounded-xl border border-border-subtle p-3"
+                >
+                  <View className="flex-row flex-wrap items-center gap-2">
+                    <Chip size="small" label={intent.path} />
+                    <Chip
+                      size="small"
+                      label={botHomeWriteIntentStatusLabel(intent.status, resolve)}
+                    />
+                    <Chip
+                      size="small"
+                      label={botHomeWriteIntentSourceLabel(intent.source, resolve)}
+                    />
+                  </View>
+                  {committedRevision !== null ? (
+                    <Text selectable className="text-xs text-foreground">
+                      {committedRevision}
+                    </Text>
+                  ) : null}
+                  <Text
+                    selectable
+                    className="rounded-xl bg-subtle p-3 font-mono text-xs text-foreground"
+                  >
+                    {intent.content}
+                  </Text>
+                  {abandoned !== null ? (
+                    <Text selectable className="text-xs text-foreground-muted">
+                      {abandoned}
+                    </Text>
+                  ) : null}
+                  {lastError !== null ? (
+                    <Text selectable className="text-xs text-danger-foreground">
+                      {lastError}
+                    </Text>
+                  ) : null}
+                  {unverified !== null ? <Notice tone="danger" message={unverified} /> : null}
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {gt`Updated: ${{ time: new Date(intent.updatedAt).toLocaleString() }}`}
+                  </Text>
+                </View>
+              );
+            })
+          )}
+        </View>
+      ) : null}
     </BotCard>
   );
 }
@@ -4527,9 +4637,11 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                       <MemoryCard path={memoryPath} onPathChange={setMemoryPath} memory={memory} />
                       <HomeWriteIntentsCard
                         intents={home.homeWriteIntents}
+                        closedIntents={home.closedHomeWriteIntents}
                         localEnvironmentId={environmentId}
                         onRetry={home.retryHomeWriteIntent}
                         onAbandon={home.abandonHomeWriteIntent}
+                        onLoadClosed={home.loadClosedHomeWriteIntents}
                         onRefresh={home.refresh}
                       />
                       <ProactiveSettingsCard

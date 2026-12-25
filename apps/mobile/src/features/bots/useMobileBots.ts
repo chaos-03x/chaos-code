@@ -43,6 +43,7 @@ import {
   botHomeWriteIntentAbandon,
   botHomeWriteIntentRetry,
   botHomeWriteIntentsList,
+  closedBotHomeWriteIntents,
   buildBotCreateDraft,
   buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
@@ -1101,6 +1102,9 @@ export function useBotHome(
   const [homeWriteIntents, setHomeWriteIntents] = useState<ReadonlyArray<BotHomeWriteIntentView>>(
     [],
   );
+  const [closedHomeWriteIntents, setClosedHomeWriteIntents] = useState<
+    ReadonlyArray<BotHomeWriteIntentView>
+  >([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
@@ -1183,6 +1187,7 @@ export function useBotHome(
     setActions([]);
     setUndeliveredResults([]);
     setHomeWriteIntents([]);
+    setClosedHomeWriteIntents([]);
     setAutomations([]);
     setConnectorAccounts([]);
     setSuggestions([]);
@@ -2410,6 +2415,19 @@ export function useBotHome(
     return result;
   };
 
+  const loadClosedHomeWriteIntents = async (): Promise<BotCallResult<{
+    readonly intents: ReadonlyArray<BotHomeWriteIntentView>;
+  }> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      botHomeWriteIntentsList(client, { botId, includeClosed: true }),
+    );
+    if (result.ok) {
+      setClosedHomeWriteIntents(closedBotHomeWriteIntents(result.value.intents));
+    }
+    return result;
+  };
+
   const setBotStatus = async (
     status: "active" | "paused",
   ): Promise<BotCallResult<BotUpdateResult> | null> => {
@@ -2681,6 +2699,7 @@ export function useBotHome(
     actions,
     undeliveredResults,
     homeWriteIntents,
+    closedHomeWriteIntents,
     automations,
     connectorAccounts,
     suggestions,
@@ -2746,6 +2765,7 @@ export function useBotHome(
     rebindHomeAuthority,
     retryHomeWriteIntent,
     abandonHomeWriteIntent,
+    loadClosedHomeWriteIntents,
     setBotStatus,
     updateBotProfile,
     acceptSuggestion,

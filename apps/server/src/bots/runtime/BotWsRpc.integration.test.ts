@@ -545,6 +545,128 @@ it.effect(
           (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
           "Committed meanwhile\n",
         );
+
+        // Default list stays open-only: every row above is closed now.
+        const defaultAfterClosures = yield* client[WS_METHODS.botHomeWriteIntentsList]({ botId });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, defaultAfterClosures);
+        assert.deepStrictEqual(defaultAfterClosures.intents, []);
+
+        // includeClosed returns both committed and rejected rows with their audit fields.
+        const closedRows = yield* client[WS_METHODS.botHomeWriteIntentsList]({
+          botId,
+          includeClosed: true,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, closedRows);
+        const closedById = new Map(closedRows.intents.map((intent) => [intent.intentId, intent]));
+        assert.deepStrictEqual(
+          closedRows.intents.map((intent) => intent.intentId).toSorted(),
+          [
+            replayIntent.intentId,
+            freshIntent.intentId,
+            conflictIntent.intentId,
+            abandonIntent.intentId,
+            committedMeanwhile.intentId,
+          ].toSorted(),
+        );
+        assert.isTrue(
+          closedRows.intents.every(
+            (intent) => intent.status === "committed" || intent.status === "rejected",
+          ),
+        );
+        assert.equal(closedById.get(freshIntent.intentId)?.status, "committed");
+        assert.equal(closedById.get(freshIntent.intentId)?.committedRevision, 3);
+        assert.equal(closedById.get(committedMeanwhile.intentId)?.committedRevision, 4);
+        const closedAbandoned = closedById.get(abandonIntent.intentId);
+        assert.equal(closedAbandoned?.status, "rejected");
+        assert.include(closedAbandoned?.lastError ?? "", "abandoned_by_owner:");
+        assert.include(closedAbandoned?.lastError ?? "", "no longer needed");
+        const closedConflict = closedById.get(conflictIntent.intentId);
+        assert.equal(closedConflict?.status, "rejected");
+        assert.include(closedConflict?.lastError ?? "", "abandoned_by_owner:");
+        assert.include(closedConflict?.conflictReason ?? "", "latest revision is 3");
+
+        // Ordering and limit apply to the closed-inclusive read too.
+        const closedTimestamps: ReadonlyArray<readonly [string, string]> = [
+          [replayIntent.intentId, "2026-01-01T00:00:01.000Z"],
+          [conflictIntent.intentId, "2026-01-01T00:00:02.000Z"],
+          [abandonIntent.intentId, "2026-01-01T00:00:02.000Z"],
+          [freshIntent.intentId, "2026-01-01T00:00:03.000Z"],
+          [committedMeanwhile.intentId, "2026-01-01T00:00:04.000Z"],
+        ];
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.forEach(
+              closedTimestamps,
+              ([intentId, updatedAt]) =>
+                sql`
+                UPDATE bot_home_file_write_intents
+                SET updated_at = ${updatedAt}
+                WHERE intent_id = ${intentId}
+              `,
+            ),
+          ),
+        );
+        const tiedByIntentIdDesc = [conflictIntent.intentId, abandonIntent.intentId]
+          .toSorted()
+          .reverse();
+        const ordered = yield* client[WS_METHODS.botHomeWriteIntentsList]({
+          botId,
+          includeClosed: true,
+          limit: 3,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, ordered);
+        assert.deepStrictEqual(
+          ordered.intents.map((intent) => intent.intentId),
+          [committedMeanwhile.intentId, freshIntent.intentId, tiedByIntentIdDesc[0]],
+        );
+
+        // The server default is 50 and the cap stays 200 with includeClosed.
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.forEach(
+              Array.from({ length: 205 }, (_, index) => index),
+              (index) =>
+                sql`
+                INSERT INTO bot_home_file_write_intents (
+                  intent_id, bot_id, path, base_version, content, content_sha256,
+                  client_request_id, execution_environment_id, execution_epoch, source,
+                  status, attempt_count, created_at, updated_at
+                ) VALUES (
+                  ${`home-write-bulk-${String(index).padStart(3, "0")}`},
+                  ${botId},
+                  'MEMORY.md',
+                  1,
+                  'Bulk proposal\n',
+                  'bulk-digest',
+                  ${`bulk-request-${index}`},
+                  ${String(environmentId)},
+                  1,
+                  'mcp',
+                  'committed',
+                  1,
+                  '2025-01-01T00:00:00.000Z',
+                  '2025-01-01T00:00:00.000Z'
+                )
+              `,
+            ),
+          ),
+        );
+        const defaultLimited = yield* client[WS_METHODS.botHomeWriteIntentsList]({
+          botId,
+          includeClosed: true,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, defaultLimited);
+        assert.lengthOf(defaultLimited.intents, 50);
+        const capped = yield* client[WS_METHODS.botHomeWriteIntentsList]({
+          botId,
+          includeClosed: true,
+          limit: 500,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, capped);
+        assert.lengthOf(capped.intents, 200);
+        const stillOpenOnly = yield* client[WS_METHODS.botHomeWriteIntentsList]({ botId });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, stillOpenOnly);
+        assert.deepStrictEqual(stillOpenOnly.intents, []);
       }),
     ),
 );
