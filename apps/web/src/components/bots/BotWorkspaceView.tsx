@@ -10,6 +10,7 @@ import type {
   BotSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   botActionStatusLabel,
   botConnectorStatusLabel,
@@ -17,7 +18,9 @@ import {
   botItemStatusLabel,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
+  isBotHomeAuthorityMismatchText,
   parseScheduleToPreset,
+  recordedHomeMachineIdFromText,
   schedulePresetToCron,
   type BotSchedulePreset,
 } from "@t3tools/client-runtime/bots";
@@ -57,6 +60,7 @@ import { isElectron } from "~/env";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { cn, randomUUID } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
@@ -1071,6 +1075,13 @@ export function BotWorkspaceView() {
                 }}
               />
             ) : null}
+            <HomeAuthorityPanel
+              key={selectedBot.botId}
+              controller={controller}
+              botId={selectedBot.botId}
+              environmentId={environmentId}
+              machines={machines}
+            />
             <DiagnosticsDisclosure controller={controller} botId={selectedBot.botId} />
           </div>
         </ScrollArea>
@@ -1326,6 +1337,166 @@ export function ActionsPanel({
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The one place the owner repairs a bot whose recorded Home changed: the refusal that brought the
+ * user here is shown first, and both machine ids are required so a re-bind never guesses.
+ */
+function HomeAuthorityPanel({
+  controller,
+  botId,
+  environmentId,
+  machines,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId | null;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+}) {
+  const gt = useGT();
+  const canRebind = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const mismatchText = [controller.error, controller.notice].find(
+    (text): text is string => text !== null && isBotHomeAuthorityMismatchText(text),
+  );
+  const recorded =
+    recordedHomeMachineIdFromText(mismatchText ?? null) ??
+    controller.homeAuthorityRebind?.homeMachineId ??
+    controller.coordinatorState?.activeMachineId ??
+    "";
+  const [draftExpected, setDraftExpected] = useState("");
+  // A refusal that arrives after mount still prefills the field, which stays editable.
+  const expectedHomeMachineId = draftExpected.length === 0 ? recorded : draftExpected;
+  const [homeMachineId, setHomeMachineId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const last = controller.homeAuthorityRebind;
+  const machineItems = machines.map((machine) => ({
+    value: machine.environmentId,
+    label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
+  }));
+
+  const rebind = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await useBotsStore.getState().rebindHomeAuthority({
+        botId: String(botId),
+        expectedHomeMachineId,
+        homeMachineId,
+      });
+      if (!result.ok) {
+        setError(result.error.message);
+        return;
+      }
+      setHomeMachineId("");
+      setNotice(
+        gt`Home moved from ${{ from: result.value.previousHomeMachineId ?? "-" }} to ${{ to: result.value.homeMachineId }}.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section
+      data-testid="bot-home-authority-panel"
+      className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+    >
+      <div className="flex items-center gap-2">
+        <ServerIcon aria-hidden className="size-3.5 text-muted-foreground" />
+        <h4 className="font-medium text-xs">{gt`Home authority`}</h4>
+      </div>
+      <p className="text-muted-foreground text-2xs">
+        {gt`Only the machine recorded as this bot's Home may write its Home files. After a reinstall, a re-pairing or a restored profile, that record can name a machine that no longer exists. Re-bind it here to the machine that should own this bot.`}
+      </p>
+      {mismatchText !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-home-authority-mismatch">
+          <CircleAlertIcon />
+          <AlertDescription>{mismatchText}</AlertDescription>
+        </Alert>
+      ) : null}
+      {canRebind ? (
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="flex min-w-40 flex-1 flex-col gap-1">
+            <Label htmlFor="bot-home-authority-expected">{gt`Recorded Home today`}</Label>
+            <Input
+              id="bot-home-authority-expected"
+              value={expectedHomeMachineId}
+              disabled={busy}
+              onChange={(event) => setDraftExpected(event.currentTarget.value)}
+              placeholder={gt`Environment id recorded today`}
+            />
+          </div>
+          <div className="flex min-w-40 flex-1 flex-col gap-1">
+            <Label>{gt`New Home`}</Label>
+            <Select
+              items={machineItems}
+              value={homeMachineId.length === 0 ? null : homeMachineId}
+              onValueChange={(value) => {
+                if (typeof value === "string") setHomeMachineId(value);
+              }}
+            >
+              <SelectTrigger
+                size="sm"
+                data-testid="bot-home-authority-target"
+                aria-label={gt`New Home machine`}
+                disabled={busy || machineItems.length === 0}
+              >
+                <SelectValue placeholder={gt`Choose a machine`} />
+              </SelectTrigger>
+              <SelectPopup align="start" alignItemWithTrigger={false}>
+                {machines.map((machine) => (
+                  <SelectItem
+                    key={machine.environmentId}
+                    value={machine.environmentId}
+                    disabled={!machine.connected}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{machine.label}</span>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="bot-home-authority-rebind"
+            disabled={
+              busy || homeMachineId.length === 0 || expectedHomeMachineId.trim().length === 0
+            }
+            onClick={() => void rebind()}
+          >
+            {busy ? <Spinner size="xs" /> : <ServerIcon />}
+            {gt`Re-bind Home`}
+          </Button>
+        </div>
+      ) : (
+        <p className="text-muted-foreground text-2xs">
+          {gt`Re-binding a Home needs permission to operate this environment.`}
+        </p>
+      )}
+      {error !== null ? (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+      {notice !== null ? (
+        <Alert variant="info" size="compact" data-testid="bot-home-authority-notice">
+          <AlertDescription>{notice}</AlertDescription>
+        </Alert>
+      ) : null}
+      {last === null ? null : (
+        <p data-testid="bot-home-authority-last" className="text-muted-foreground text-2xs">
+          {gt`Last re-bind: ${{ from: last.previousHomeMachineId ?? "-" }} → ${{ to: last.homeMachineId }}. ${{ count: String(last.reboundPreparations) }} prepared switches updated.`}
+        </p>
       )}
     </section>
   );

@@ -2582,6 +2582,20 @@ describe("bot summaries and change sync", () => {
     expect(botChangeTouchesBot({ resourceKind: "wait", botId: BOT_ID }, String(BOT_ID))).toBe(true);
   });
 
+  it("offers an explicit Home re-bind from the bot screen instead of leaving the record unreachable", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("client[BOT_WS_METHODS.homeAuthorityRebind]");
+    expect(hook).toContain("buildBotHomeAuthorityRebindDraft(");
+    expect(hook).toContain("setHomeAuthorityRebind(result.value);");
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("HomeAuthorityCard");
+    expect(screen).toContain(
+      "useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope)",
+    );
+    expect(screen).toContain("home.rebindHomeAuthority");
+    expect(screen).toContain("isBotHomeAuthorityMismatchText");
+  });
+
   it("paginates persisted group threads and messages across earlier and after pages", () => {
     const loaded = [
       { id: "m-5", sequence: 5 },

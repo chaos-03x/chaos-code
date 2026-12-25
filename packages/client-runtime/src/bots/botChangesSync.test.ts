@@ -11,13 +11,17 @@ import {
   botActionStatusLabel,
   botChangesSyncRpcError,
   botConnectorStatusLabel,
+  botHomeAuthorityRebindFailureMessage,
   botIsApprovalWaitKind,
   botItemStatusLabel,
   botWaitKindLabel,
   botWorkerRunStatusLabel,
+  buildBotHomeAuthorityRebindDraft,
   createBotChangesSync,
   createBotEnvironmentController,
+  isBotHomeAuthorityMismatchText,
   isBotWorkerActiveRunStatus,
+  recordedHomeMachineIdFromText,
 } from "./index.ts";
 
 const environmentId = EnvironmentId.make("environment:changes-sync-test");
@@ -618,5 +622,59 @@ describe("bot plain-language status copy", () => {
     expect(botIsApprovalWaitKind("approval")).toBe(true);
     expect(botIsApprovalWaitKind("owner_action")).toBe(false);
     expect(botIsApprovalWaitKind("waiting_chat")).toBe(false);
+  });
+
+  it("builds the explicit Home re-bind draft and names why it is refused", () => {
+    expect(
+      buildBotHomeAuthorityRebindDraft({
+        botId: " bot-1 ",
+        expectedHomeMachineId: " machine-old ",
+        homeMachineId: "machine-new",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BotId.make("bot-1"),
+        expectedHomeMachineId: "machine-old",
+        homeMachineId: "machine-new",
+      },
+    });
+    const refused = [
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: " ", homeMachineId: "machine-new" },
+        reason: "missing_expected",
+      },
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: "machine-old", homeMachineId: " " },
+        reason: "missing_home",
+      },
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: "machine-a", homeMachineId: "machine-a" },
+        reason: "unchanged",
+      },
+      {
+        input: {
+          botId: "bot-1",
+          expectedHomeMachineId: "machine old",
+          homeMachineId: "machine-new",
+        },
+        reason: "unsafe",
+      },
+    ] as const;
+    for (const { input, reason } of refused) {
+      expect(buildBotHomeAuthorityRebindDraft(input)).toEqual({ ok: false, reason });
+      expect(botHomeAuthorityRebindFailureMessage(reason).length).toBeGreaterThan(0);
+    }
+    expect(
+      recordedHomeMachineIdFromText(
+        "Bot bot-1 is homed on machine-H; bot.homeFile.write may only rewrite its Home on machine-H.",
+      ),
+    ).toBe("machine-H");
+    expect(
+      recordedHomeMachineIdFromText("the recorded Home authority is machine-old, not machine-new"),
+    ).toBe("machine-old");
+    expect(isBotHomeAuthorityMismatchText("Bot bot-1 is homed on machine-H")).toBe(true);
+    expect(isBotHomeAuthorityMismatchText("home_authority_mismatch")).toBe(true);
+    expect(isBotHomeAuthorityMismatchText("socket closed")).toBe(false);
   });
 });

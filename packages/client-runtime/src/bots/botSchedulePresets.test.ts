@@ -377,6 +377,7 @@ describe("bot WS method registry", () => {
       BOT_WS_METHODS.suggestionsAccept,
       BOT_WS_METHODS.suggestionsDismiss,
       BOT_WS_METHODS.tidyUpUndo,
+      BOT_WS_METHODS.homeAuthorityRebind,
     ]) {
       expect(BOT_MUTATING_WS_METHODS.has(method)).toBe(true);
     }

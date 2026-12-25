@@ -1671,6 +1671,68 @@ describe("bots live Stage 2-5 controller actions", () => {
     });
   });
 
+  it("re-binds the recorded Home through bots.homeAuthority.rebind and refuses an unusable draft", async () => {
+    const rebindInputs: Array<Parameters<BotRpcInvoker["homeAuthorityRebind"]>[0]> = [];
+    let workspaceReads = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeAuthorityRebind: async (input) => {
+          rebindInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              botId: BOT_ID,
+              previousHomeMachineId: "machine-old",
+              homeMachineId: String(TARGET_ENVIRONMENT_ID),
+              reboundPreparations: 1,
+            },
+          };
+        },
+        workspaceGet: async () => {
+          workspaceReads += 1;
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "notice",
+        notice:
+          "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.",
+      }),
+    }));
+
+    const unchanged = await useBotsStore.getState().rebindHomeAuthority({
+      botId: String(BOT_ID),
+      expectedHomeMachineId: "machine-old",
+      homeMachineId: "machine-old",
+    });
+    expect(unchanged.ok).toBe(false);
+    expect(rebindInputs).toEqual([]);
+
+    const rebound = await useBotsStore.getState().rebindHomeAuthority({
+      botId: String(BOT_ID),
+      expectedHomeMachineId: "machine-old",
+      homeMachineId: String(TARGET_ENVIRONMENT_ID),
+    });
+    expect(rebound.ok).toBe(true);
+    expect(rebindInputs).toEqual([
+      {
+        botId: BOT_ID,
+        expectedHomeMachineId: "machine-old",
+        homeMachineId: String(TARGET_ENVIRONMENT_ID),
+      },
+    ]);
+    expect(useBotsStore.getState().controller.homeAuthorityRebind).toMatchObject({
+      previousHomeMachineId: "machine-old",
+      homeMachineId: String(TARGET_ENVIRONMENT_ID),
+      reboundPreparations: 1,
+    });
+    expect(useBotsStore.getState().controller.notice).toBeNull();
+    expect(workspaceReads).toBe(1);
+  });
+
   it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {
     const moveInputs: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
     let attempts = 0;
