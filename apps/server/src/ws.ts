@@ -4512,6 +4512,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             bots.listHomeWriteIntents({
               botId: input.botId,
               ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.includeClosed === undefined ? {} : { includeClosed: input.includeClosed }),
             }),
           ).pipe(Effect.map((intents) => ({ intents: intents.map(toBotHomeWriteIntentView) }))),
         [WS_METHODS.botHomeWriteIntentRetry]: (input) =>

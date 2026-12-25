@@ -1745,6 +1745,7 @@ const make = Effect.gen(function* () {
         BotHomeWriteIntent.listOpenBotHomeWriteIntents(sql, {
           botId: input.botId,
           ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.includeClosed === undefined ? {} : { includeClosed: input.includeClosed }),
         }),
       ),
     );
@@ -2294,6 +2295,7 @@ export class BotService extends Context.Service<
     readonly listHomeWriteIntents: (input: {
       readonly botId: string;
       readonly limit?: number | undefined;
+      readonly includeClosed?: boolean | undefined;
     }) => Effect.Effect<
       ReadonlyArray<BotHomeWriteIntent.BotHomeWriteIntent>,
       BotRepository.BotRepositoryError
