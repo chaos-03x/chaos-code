@@ -3315,6 +3315,9 @@ export const layerWithOptions = (
         const beforeMemoryFiles = yield* readMemoryFiles(botId);
         const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
         let coveredThroughMillis: number | undefined;
+        // Only a run that read its own window may advance the ceiling; a recovered reply
+        // (opsReplyJson) read no chats, so its window is not known here.
+        let readWindowForModel = false;
         let ops: readonly unknown[] | null;
         if (input.ops !== undefined) {
           ops = input.ops;
@@ -3329,6 +3332,7 @@ export const layerWithOptions = (
             });
           }
           coveredThroughMillis = window.kind === "ok" ? window.coveredThroughMillis : undefined;
+          readWindowForModel = true;
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
             files: Object.entries(beforeMemoryFiles.contents).map(([name, text]) => ({
@@ -3542,7 +3546,7 @@ export const layerWithOptions = (
         const unchanged = writes.length === 0;
         // A model-driven tidy-up advances only through what its bounded read covered: a truncated
         // read stops at the last chat it included so omitted chats stay eligible next run.
-        if (input.ops === undefined && options.runTidyUpModelTurn !== undefined) {
+        if (readWindowForModel) {
           const nextThroughMillis = coveredThroughMillis ?? nowMillis;
           yield* withSql(
             Effect.flatMap(

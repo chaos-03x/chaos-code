@@ -3944,6 +3944,15 @@ describe("BotAutomationService", () => {
           // The next run reads from the advanced ceiling.
           yield* service.runTidyUp(bot.botId, { nowMillis: atMillis + 120_000 });
           assert.equal(windows.at(-1)?.fromMillis, atMillis + 60_000);
+
+          // A recovered reply (opsReplyJson) applies its ops but read no chats of its own, so it
+          // must never move the ceiling past the window the original run actually read.
+          yield* service.runTidyUp(bot.botId, {
+            opsReplyJson: "[]",
+            nowMillis: atMillis + 3_600_000,
+          });
+          const afterRecovery = yield* readWatermarks();
+          assert.equal(afterRecovery?.tidy_through_ms, atMillis + 120_000);
         }),
       );
     }),
