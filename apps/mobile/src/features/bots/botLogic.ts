@@ -101,6 +101,7 @@ export interface BotRpcFailure {
   readonly message: string;
   readonly disabled: boolean;
   readonly conflict: BotVersionConflict | null;
+  readonly cause?: unknown;
 }
 
 export interface BotHomeRouteParams {
@@ -266,6 +267,7 @@ export function toBotRpcFailure(error: unknown): BotRpcFailure {
     message: botErrorMessage(error),
     disabled: isBotsDisabledError(error),
     conflict: botVersionConflict(error),
+    cause: error,
   };
 }
 

@@ -155,6 +155,32 @@ const isTerminalBotSyncError = (error: unknown): boolean => {
   return visit(error, 0);
 };
 
+export interface BotChangesSyncRpcFailure {
+  readonly message: string;
+  readonly kind?: string | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly cause?: unknown;
+}
+
+const terminalSyncFailureCause = (failure: BotChangesSyncRpcFailure): unknown => {
+  if (failure.disabled === true || failure.kind === "disabled") {
+    return { _tag: "BotRuntimeError", message: failure.message };
+  }
+  if (failure.kind === "unauthorized") {
+    return { _tag: "EnvironmentAuthorizationError", message: failure.message };
+  }
+  return undefined;
+};
+
+/**
+ * Raises a classified bot RPC failure without discarding why it failed. The cause lets the sync
+ * loop keep a dropped socket transient while auth, permission and disabled-runtime rows pause.
+ */
+export function botChangesSyncRpcError(failure: BotChangesSyncRpcFailure): Error {
+  const cause = failure.cause ?? terminalSyncFailureCause(failure);
+  return cause === undefined ? new Error(failure.message) : new Error(failure.message, { cause });
+}
+
 const jitteredBackoffDelay = (baseInterval: number, failures: number): number => {
   const ceiling = Math.min(
     BOT_CHANGES_SYNC_MAX_BACKOFF_MS,

@@ -1037,6 +1037,30 @@ describe("bot workspace loading", () => {
     expect(mapped.workers).toEqual([]);
     expect(mapped.workerBindings).toEqual({});
   });
+
+  it("carries finished-but-undelivered results through the workspace snapshot", () => {
+    const mapped = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        undeliveredResults: [
+          {
+            outcomeId: "outcome-1",
+            consumerKind: "chat",
+            resultState: "success",
+            deliveryState: "owed",
+            finalText: "Done, but the reply never reached the chat.",
+            errorCode: null,
+            errorMessage: null,
+            settledAt: SNAPSHOT_TIMESTAMP,
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+      }),
+    );
+    expect(mapped.undeliveredResults).toMatchObject([
+      { outcomeId: "outcome-1", deliveryState: "owed", resultState: "success" },
+    ]);
+    expect(botHomeSnapshotFromView(workspaceSnapshot()).undeliveredResults).toEqual([]);
+  });
 });
 
 describe("bot request guards", () => {
@@ -1197,7 +1221,12 @@ describe("pooled mobile bot RPC transport", () => {
     });
     expect(failed).toEqual({
       ok: false,
-      error: { message: "socket closed", disabled: false, conflict: null },
+      error: {
+        message: "socket closed",
+        disabled: false,
+        conflict: null,
+        cause: expect.any(Error),
+      },
     });
     expect(closed).toEqual([1]);
 
@@ -1259,7 +1288,12 @@ describe("pooled mobile bot RPC transport", () => {
 
     expect(await callerA).toEqual({
       ok: false,
-      error: { message: "socket closed", disabled: false, conflict: null },
+      error: {
+        message: "socket closed",
+        disabled: false,
+        conflict: null,
+        cause: expect.any(Error),
+      },
     });
     expect(opened).toBe(1);
     expect(closed).toEqual([]);
@@ -2570,6 +2604,20 @@ describe("bot summaries and change sync", () => {
     expect(hook).toContain("observeBotSnapshotSeq(snapshot.changeSeq)");
     expect(hook).toContain("retainBotChangesSync()");
     expect(botChangeTouchesBot({ resourceKind: "wait", botId: BOT_ID }, String(BOT_ID))).toBe(true);
+  });
+
+  it("offers an explicit Home re-bind from the bot screen instead of leaving the record unreachable", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("client[BOT_WS_METHODS.homeAuthorityRebind]");
+    expect(hook).toContain("buildBotHomeAuthorityRebindDraft(");
+    expect(hook).toContain("setHomeAuthorityRebind(result.value);");
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("HomeAuthorityCard");
+    expect(screen).toContain(
+      "useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope)",
+    );
+    expect(screen).toContain("home.rebindHomeAuthority");
+    expect(screen).toContain("isBotHomeAuthorityMismatchText");
   });
 
   it("paginates persisted group threads and messages across earlier and after pages", () => {

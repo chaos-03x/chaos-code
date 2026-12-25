@@ -14,6 +14,7 @@ import {
   type BotSummary,
   type BotTemplateCategory,
   type BotTemplateSummary,
+  type BotUndeliveredResultView,
   type BotWorkspaceSnapshotView,
   type EnvironmentId,
   type ModelSelection,
@@ -35,8 +36,11 @@ import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   BOT_WS_METHODS,
   BOT_WORKSPACE_WS_METHODS,
+  botChangesSyncRpcError,
   botGroupMessageIntentKey,
+  botHomeAuthorityRebindFailureMessage,
   buildBotCreateDraft,
+  buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
   createBotEnvironmentController,
@@ -368,6 +372,9 @@ type BotSwitchCancelResult = Effect.Success<
 type BotSwitchReconfirmResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.switchReconfirm]>
 >;
+type BotHomeAuthorityRebindResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.homeAuthorityRebind]>
+>;
 type BotBackupCreateResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.backupCreate]>
 >;
@@ -644,17 +651,17 @@ const botChangesCall = (client: BotRpcClient) =>
 
 async function invokeBotChanges(method: string, payload: unknown): Promise<unknown> {
   if (method !== BOT_WS_METHODS.changesList) {
-    throw new BotRuntimeError({ message: `Unsupported bot read: ${method}` });
+    throw new Error(`Unsupported bot read: ${method}`);
   }
   const environmentId = botHomeGuard.state().environmentId;
   if (environmentId === null) {
-    throw new BotRuntimeError({ message: "No environment is connected." });
+    throw new Error("No environment is connected.");
   }
   const input = payload as { readonly sinceSeq: number; readonly limit?: number | undefined };
   const result = await withBotClient(environmentId, (client) =>
     runBotEffect(client, () => botChangesCall(client)(input)),
   );
-  if (!result.ok) throw new BotRuntimeError({ message: result.error.message });
+  if (!result.ok) throw botChangesSyncRpcError(result.error);
   return result.value;
 }
 
@@ -773,7 +780,7 @@ function botWorkspaceInvoke(client: BotRpcClient): BotWorkspaceRpcInvoke {
   const call = client[BOT_WORKSPACE_WS_METHODS.workspaceGet] as unknown as BotRpcMethodCall;
   return async (method, payload) => {
     if (method !== BOT_WORKSPACE_WS_METHODS.workspaceGet) {
-      throw new BotRuntimeError({ message: `Unsupported bot read: ${method}` });
+      throw new Error(`Unsupported bot read: ${method}`);
     }
     return runBotEffect(client, () => call(payload));
   };
@@ -790,6 +797,8 @@ export interface BotHomeSnapshotState {
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly workerBindings: Readonly<Record<string, string>>;
   readonly actions: ReadonlyArray<BotActionTraceView>;
+  /** Results that finished but never reached their chat, newest first. */
+  readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly connectorAccounts: ReadonlyArray<BotConnectorAccountSummary>;
   readonly groups: ReadonlyArray<BotGroupView>;
@@ -810,6 +819,7 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
     workerBindings: botWorkerBindingsFromViews(view.workers),
     // The trace ships inside the same snapshot, so `frozen_unknown` needs no second round trip.
     actions: view.actions ?? [],
+    undeliveredResults: view.undeliveredResults ?? [],
     automations: view.automations,
     connectorAccounts: view.connectors.map(botConnectorAccountSummaryFromView),
     groups: view.groups,
@@ -1080,6 +1090,9 @@ export function useBotHome(
   const [workers, setWorkers] = useState<ReadonlyArray<MobileBotWorkerSummary>>([]);
   const [workerBindings, setWorkerBindings] = useState<Readonly<Record<string, string>>>({});
   const [actions, setActions] = useState<ReadonlyArray<BotActionTraceView>>([]);
+  const [undeliveredResults, setUndeliveredResults] = useState<
+    ReadonlyArray<BotUndeliveredResultView>
+  >([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
@@ -1112,6 +1125,8 @@ export function useBotHome(
   const [importPlan, setImportPlan] = useState<BotImportPlanView | null>(null);
   const [importApplyResult, setImportApplyResult] = useState<BotImportApplyResultView | null>(null);
   const [coordinatorStatus, setCoordinatorStatus] = useState<BotCoordinatorStateView | null>(null);
+  const [homeAuthorityRebind, setHomeAuthorityRebind] =
+    useState<BotHomeAuthorityRebindResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [disabled, setDisabled] = useState(false);
@@ -1158,6 +1173,7 @@ export function useBotHome(
     setWorkers([]);
     setWorkerBindings({});
     setActions([]);
+    setUndeliveredResults([]);
     setAutomations([]);
     setConnectorAccounts([]);
     setSuggestions([]);
@@ -1185,6 +1201,7 @@ export function useBotHome(
     setBackupVerification(null);
     setImportPlan(null);
     setImportApplyResult(null);
+    setHomeAuthorityRebind(null);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the reset only reruns for a different bot or environment
   }, [environmentId, botId]);
 
@@ -1223,6 +1240,7 @@ export function useBotHome(
       setWorkers(snapshot.workers);
       setWorkerBindings(snapshot.workerBindings);
       setActions(snapshot.actions);
+      setUndeliveredResults(snapshot.undeliveredResults);
       setAutomations(snapshot.automations);
       setConnectorAccounts(snapshot.connectorAccounts);
       setSuggestions(
@@ -2322,6 +2340,28 @@ export function useBotHome(
     return result;
   };
 
+  /** Replaces the bot's recorded Home after a reinstall, a re-pairing or a restored profile. */
+  const rebindHomeAuthority = async (input: {
+    readonly expectedHomeMachineId: string;
+    readonly homeMachineId: string;
+  }): Promise<BotCallResult<BotHomeAuthorityRebindResult> | null> => {
+    if (botId === null) return null;
+    const draft = buildBotHomeAuthorityRebindDraft({
+      botId: String(botId),
+      expectedHomeMachineId: input.expectedHomeMachineId,
+      homeMachineId: input.homeMachineId,
+    });
+    if (!draft.ok) return validationFailure(botHomeAuthorityRebindFailureMessage(draft.reason));
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.homeAuthorityRebind](draft.value),
+    );
+    if (result.ok) {
+      setHomeAuthorityRebind(result.value);
+      refresh();
+    }
+    return result;
+  };
+
   const setBotStatus = async (
     status: "active" | "paused",
   ): Promise<BotCallResult<BotUpdateResult> | null> => {
@@ -2591,6 +2631,7 @@ export function useBotHome(
     threadControl,
     workers,
     actions,
+    undeliveredResults,
     automations,
     connectorAccounts,
     suggestions,
@@ -2615,6 +2656,7 @@ export function useBotHome(
     importPlan,
     importApplyResult,
     coordinatorStatus,
+    homeAuthorityRebind,
     loading: environmentId === null || botId === null ? false : loading,
     error: environmentId === null || botId === null ? null : error,
     disabled: environmentId === null || botId === null ? false : disabled,
@@ -2652,6 +2694,7 @@ export function useBotHome(
     moveBot,
     cancelSwitch,
     reconfirmCoordinator,
+    rebindHomeAuthority,
     setBotStatus,
     updateBotProfile,
     acceptSuggestion,

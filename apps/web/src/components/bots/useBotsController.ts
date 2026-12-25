@@ -2,10 +2,13 @@ import {
   BOT_GROUP_MESSAGE_SEND_OPERATION,
   BOT_WS_METHODS,
   applyBotSnapshotUpdate,
+  botChangesSyncRpcError,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
+  botHomeAuthorityRebindFailureMessage,
   botQueryKeys,
   buildBotCreateDraft,
+  buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
   createBotEnvironmentController,
@@ -52,6 +55,7 @@ import {
   type BotTemplateCategory,
   type BotTemplateSummary,
   type BotTidyUpUndoResult,
+  type BotUndeliveredResultView,
   type BotWorkerControlState,
   type BotWorkerStatus,
   type BotWorkerSummary,
@@ -338,6 +342,7 @@ export interface BotFailureInfo {
   readonly code?: string;
   readonly expectedVersion?: number;
   readonly actualVersion?: number;
+  readonly cause?: unknown;
 }
 
 type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.RpcClientError>;
@@ -385,6 +390,7 @@ export type BotCoordinatorSwitchView = BotRpcSuccess<typeof BOT_WS_METHODS.switc
 export type BotSwitchMoveResultView = BotRpcSuccess<typeof BOT_WS_METHODS.switchMove>;
 export type BotBackupManifestView = BotRpcSuccess<typeof BOT_WS_METHODS.backupCreate>;
 export type BotBackupVerificationView = BotRpcSuccess<typeof BOT_WS_METHODS.backupVerify>;
+export type BotHomeAuthorityRebindView = BotRpcSuccess<typeof BOT_WS_METHODS.homeAuthorityRebind>;
 export type BotBackupRestoreView = BotRpcSuccess<typeof BOT_WS_METHODS.backupRestore>;
 export type BotImportPlanView = BotRpcSuccess<typeof BOT_WS_METHODS.importPlan>;
 export type BotImportApplyResultView = BotRpcSuccess<typeof BOT_WS_METHODS.importApply>;
@@ -776,6 +782,12 @@ export interface BotRpcInvoker {
     readonly targetEnvironmentId: EnvironmentId;
     readonly expectedEpoch?: number;
   }) => Promise<BotRpcResult<BotCoordinatorStateView>>;
+  /** Rewrites the bot's recorded Home to a machine this server can see, naming the stale value. */
+  readonly homeAuthorityRebind: (input: {
+    readonly botId: BotId;
+    readonly expectedHomeMachineId: string;
+    readonly homeMachineId: string;
+  }) => Promise<BotRpcResult<BotHomeAuthorityRebindView>>;
   readonly backupCreate: (input: {
     readonly outputDir: string;
   }) => Promise<BotRpcResult<BotBackupManifestView>>;
@@ -868,30 +880,31 @@ export function classifyBotRpcFailure(error: unknown): BotFailureInfo {
       return {
         kind: "conflict",
         message,
+        cause: error,
         ...(code === undefined ? {} : { code }),
         ...(expectedVersion === undefined ? {} : { expectedVersion }),
         ...(actualVersion === undefined ? {} : { actualVersion }),
       };
     }
     case "BotNotFoundError":
-      return { kind: "not_found", message };
+      return { kind: "not_found", message, cause: error };
     case "BotValidationError":
-      return { kind: "validation", message };
+      return { kind: "validation", message, cause: error };
     case "BotRuntimeError":
-      return { kind: "disabled", message };
+      return { kind: "disabled", message, cause: error };
     case "EnvironmentAuthorizationError":
-      return { kind: "unauthorized", message };
+      return { kind: "unauthorized", message, cause: error };
     case "EnvironmentRpcUnavailableError":
     case "EnvironmentNotRegisteredError":
     case "ConnectionBlockedError":
     case "ConnectionTransientError":
     case "RpcClientError":
-      return { kind: "unavailable", message };
+      return { kind: "unavailable", message, cause: error };
     default:
       if (/disabled|not connected|unavailable/i.test(message)) {
-        return { kind: "disabled", message };
+        return { kind: "disabled", message, cause: error };
       }
-      return { kind: "unknown", message };
+      return { kind: "unknown", message, cause: error };
   }
 }
 
@@ -1241,6 +1254,8 @@ export interface BotsControllerState {
   readonly waitVersions: Readonly<Record<string, number>>;
   /** Recent action traces, `frozen_unknown` included, from the same workspace read. */
   readonly actions: ReadonlyArray<BotActionTraceView>;
+  /** Results that finished but never reached their chat, newest first. */
+  readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
   /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
   readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
@@ -1270,6 +1285,8 @@ export interface BotsControllerState {
   readonly threadBindings: Readonly<Record<string, BotThreadBinding>>;
   readonly groupRunStop: BotGroupRunStopView | null;
   readonly coordinatorState: BotCoordinatorStateView | null;
+  /** The last successful explicit Home re-bind, so the panel shows what changed. */
+  readonly homeAuthorityRebind: BotHomeAuthorityRebindView | null;
   readonly switchPreflight: BotPreflightReportView | null;
   readonly backupManifest: BotBackupManifestView | null;
   readonly backupVerification: BotBackupVerificationView | null;
@@ -1310,6 +1327,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     serverItemStatusById: {},
     waitVersions: {},
     actions: [],
+    undeliveredResults: [],
     workerRuns: {},
     automations: [],
     automationRuns: [],
@@ -1334,6 +1352,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     threadBindings: {},
     groupRunStop: null,
     coordinatorState: null,
+    homeAuthorityRebind: null,
     switchPreflight: null,
     backupManifest: null,
     backupVerification: null,
@@ -1529,6 +1548,11 @@ export type BotsControllerAction =
       readonly state: BotCoordinatorStateView | null;
     }
   | {
+      readonly type: "home-authority-rebound";
+      readonly botId: BotId;
+      readonly result: BotHomeAuthorityRebindView;
+    }
+  | {
       readonly type: "switch-preflight-loaded";
       readonly botId: BotId;
       readonly report: BotPreflightReportView;
@@ -1643,6 +1667,7 @@ export function reduceBotsControllerState(
               suggestions: [],
               lastTidyRevisionId: null,
               coordinatorState: null,
+              homeAuthorityRebind: null,
               switchPreflight: null,
               importApplyResult: null,
             }),
@@ -1708,6 +1733,7 @@ export function reduceBotsControllerState(
         serverItemStatusById: {},
         waitVersions: {},
         actions: [],
+        undeliveredResults: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1758,6 +1784,7 @@ export function reduceBotsControllerState(
         comments: selected ? [] : state.comments,
         waitVersions: selected ? {} : state.waitVersions,
         actions: selected ? [] : state.actions,
+        undeliveredResults: selected ? [] : state.undeliveredResults,
         ...(selected
           ? {
               automations: [],
@@ -1767,6 +1794,7 @@ export function reduceBotsControllerState(
               suggestions: [],
               lastTidyRevisionId: null,
               coordinatorState: null,
+              homeAuthorityRebind: null,
               switchPreflight: null,
               importApplyResult: null,
             }
@@ -1794,6 +1822,7 @@ export function reduceBotsControllerState(
         serverItemStatusById: {},
         waitVersions: {},
         actions: [],
+        undeliveredResults: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1801,6 +1830,7 @@ export function reduceBotsControllerState(
         suggestions: [],
         lastTidyRevisionId: null,
         coordinatorState: null,
+        homeAuthorityRebind: null,
         switchPreflight: null,
         importApplyResult: null,
         notice: null,
@@ -1983,6 +2013,10 @@ export function reduceBotsControllerState(
         serverItemStatusById,
         waits: [...snapshot.waits],
         actions: snapshot.actions === undefined ? state.actions : [...snapshot.actions],
+        undeliveredResults:
+          snapshot.undeliveredResults === undefined
+            ? state.undeliveredResults
+            : [...snapshot.undeliveredResults],
         workerRuns:
           snapshotWorkers.length === 0
             ? state.workerRuns
@@ -2391,6 +2425,11 @@ export function reduceBotsControllerState(
           ? { ...state.selectedBot, activeEpoch }
           : state.selectedBot;
       return { ...state, coordinatorState: action.state, botRecords, selectedBot };
+    }
+    case "home-authority-rebound": {
+      if (state.selectedBotId !== action.botId) return state;
+      // A successful re-bind answers the mismatch that produced the notice.
+      return { ...state, homeAuthorityRebind: action.result, notice: null };
     }
     case "switch-preflight-loaded":
       if (state.selectedBotId !== action.botId) return state;
@@ -3249,6 +3288,14 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
         }),
       ),
+    homeAuthorityRebind: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.homeAuthorityRebind]({
+          botId: input.botId,
+          expectedHomeMachineId: input.expectedHomeMachineId,
+          homeMachineId: input.homeMachineId,
+        }),
+      ),
     backupCreate: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.backupCreate]({ outputDir: input.outputDir }),
@@ -3562,6 +3609,12 @@ export interface BotsStore {
       readonly expectedEpoch?: number | null | undefined;
     },
   ) => Promise<BotRpcResult<BotCoordinatorStateView>>;
+  /** Replaces the bot's recorded Home with a machine this server can reach. */
+  readonly rebindHomeAuthority: (input: {
+    readonly botId: string;
+    readonly expectedHomeMachineId: string;
+    readonly homeMachineId: string;
+  }) => Promise<BotRpcResult<BotHomeAuthorityRebindView>>;
   readonly createBackup: (outputDir: string) => Promise<BotRpcResult<BotBackupManifestView>>;
   readonly verifyBackup: (backupDir: string) => Promise<BotRpcResult<BotBackupVerificationView>>;
   readonly restoreBackup: (
@@ -4319,7 +4372,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       const result = await defaultInvokerFor(environmentId).changesList(
         payload as BotChangesListInput,
       );
-      if (!result.ok) throw new Error(result.error.message);
+      if (!result.ok) throw botChangesSyncRpcError(result.error);
       return result.value;
     },
     guard: environmentGuard,
@@ -5509,6 +5562,35 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           state: result.value,
         }),
       }));
+      return result;
+    },
+    rebindHomeAuthority: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const draft = buildBotHomeAuthorityRebindDraft(input);
+      if (!draft.ok) {
+        return {
+          ok: false,
+          error: {
+            kind: "validation",
+            message: botHomeAuthorityRebindFailureMessage(draft.reason),
+          },
+        };
+      }
+      const result = await defaultInvokerFor(environmentId).homeAuthorityRebind(draft.value);
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "home-authority-rebound",
+          botId: result.value.botId,
+          result: result.value,
+        }),
+      }));
+      // The coordinator row changed, so the workspace snapshot is stale from here on.
+      await loadWorkspaceFor(result.value.botId, { fresh: true });
       return result;
     },
     createBackup: async (outputDir) => {

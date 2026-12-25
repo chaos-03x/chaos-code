@@ -9,14 +9,22 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   BOT_CHANGES_SYNC_MAX_BACKOFF_MS,
   botActionStatusLabel,
+  botChangesSyncRpcError,
   botConnectorStatusLabel,
+  botHomeAuthorityRebindFailureMessage,
   botIsApprovalWaitKind,
   botItemStatusLabel,
+  botUndeliveredDeliveryLabel,
+  botUndeliveredResultBody,
+  botUndeliveredResultStateLabel,
   botWaitKindLabel,
   botWorkerRunStatusLabel,
+  buildBotHomeAuthorityRebindDraft,
   createBotChangesSync,
   createBotEnvironmentController,
+  isBotHomeAuthorityMismatchText,
   isBotWorkerActiveRunStatus,
+  recordedHomeMachineIdFromText,
 } from "./index.ts";
 
 const environmentId = EnvironmentId.make("environment:changes-sync-test");
@@ -462,6 +470,57 @@ describe("createBotChangesSync", () => {
     stop();
   });
 
+  it("resumes incremental sync after a dropped socket without a manual refresh", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    const guard = createBotEnvironmentController();
+    guard.selectEnvironment(environmentId);
+    let calls = 0;
+    let connected = false;
+    const relevant: Array<ReadonlyArray<BotResourceChangeView>> = [];
+    const sync = createBotChangesSync({
+      invoke: async () => {
+        calls += 1;
+        if (!connected) {
+          // The mobile pool classifies a dropped socket this way; it must stay transient.
+          throw botChangesSyncRpcError({
+            message: "Socket closed",
+            disabled: false,
+            cause: { _tag: "RpcClientError", reason: { _tag: "SocketError" } },
+          });
+        }
+        return page({
+          latestSeq: 3,
+          changes: [change({ seq: 3, resourceKind: "item", resourceId: "item-3" })],
+        });
+      },
+      guard,
+      getScope: () => ({ environmentId, selectedBotId: botOne }),
+      onRelevantChanges: (changes) => {
+        relevant.push(changes);
+      },
+      onResetRequired: () => undefined,
+      pollIntervalMs: 1000,
+    });
+    sync.observeSnapshotSeq(2);
+    const stop = sync.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(1);
+    expect(relevant).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(2);
+    connected = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(3);
+    expect(sync.getCursor()).toBe(3);
+    expect(guard.latestSeq()).toBe(3);
+    expect(relevant).toHaveLength(1);
+    expect(relevant[0]?.map((entry) => entry.seq)).toEqual([3]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(4);
+    stop();
+  });
+
   it("pauses polling on terminal auth or disabled errors and resumes on pollNow or resetCursor", async () => {
     vi.useFakeTimers();
     const guard = createBotEnvironmentController();
@@ -566,5 +625,73 @@ describe("bot plain-language status copy", () => {
     expect(botIsApprovalWaitKind("approval")).toBe(true);
     expect(botIsApprovalWaitKind("owner_action")).toBe(false);
     expect(botIsApprovalWaitKind("waiting_chat")).toBe(false);
+  });
+
+  it("builds the explicit Home re-bind draft and names why it is refused", () => {
+    expect(
+      buildBotHomeAuthorityRebindDraft({
+        botId: " bot-1 ",
+        expectedHomeMachineId: " machine-old ",
+        homeMachineId: "machine-new",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        botId: BotId.make("bot-1"),
+        expectedHomeMachineId: "machine-old",
+        homeMachineId: "machine-new",
+      },
+    });
+    const refused = [
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: " ", homeMachineId: "machine-new" },
+        reason: "missing_expected",
+      },
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: "machine-old", homeMachineId: " " },
+        reason: "missing_home",
+      },
+      {
+        input: { botId: "bot-1", expectedHomeMachineId: "machine-a", homeMachineId: "machine-a" },
+        reason: "unchanged",
+      },
+      {
+        input: {
+          botId: "bot-1",
+          expectedHomeMachineId: "machine old",
+          homeMachineId: "machine-new",
+        },
+        reason: "unsafe",
+      },
+    ] as const;
+    for (const { input, reason } of refused) {
+      expect(buildBotHomeAuthorityRebindDraft(input)).toEqual({ ok: false, reason });
+      expect(botHomeAuthorityRebindFailureMessage(reason).length).toBeGreaterThan(0);
+    }
+    expect(
+      recordedHomeMachineIdFromText(
+        "Bot bot-1 is homed on machine-H; bot.homeFile.write may only rewrite its Home on machine-H.",
+      ),
+    ).toBe("machine-H");
+    expect(
+      recordedHomeMachineIdFromText("the recorded Home authority is machine-old, not machine-new"),
+    ).toBe("machine-old");
+    expect(isBotHomeAuthorityMismatchText("Bot bot-1 is homed on machine-H")).toBe(true);
+    expect(isBotHomeAuthorityMismatchText("home_authority_mismatch")).toBe(true);
+    expect(isBotHomeAuthorityMismatchText("socket closed")).toBe(false);
+  });
+
+  it("reads an undelivered result's conclusion and what delivery still owes", () => {
+    expect(botUndeliveredResultStateLabel("success")).toBe("Finished");
+    expect(botUndeliveredResultStateLabel("quiet")).toBe("Finished quietly");
+    expect(botUndeliveredResultStateLabel("failed")).toBe("Failed");
+    expect(botUndeliveredResultStateLabel("interrupted")).toBe("Interrupted");
+    expect(botUndeliveredDeliveryLabel("owed")).toBe("Still owed to its chat");
+    expect(botUndeliveredDeliveryLabel("waiting_for_review")).toContain("review");
+    expect(botUndeliveredResultBody({ finalText: "  shipped  ", errorMessage: "boom" })).toBe(
+      "shipped",
+    );
+    expect(botUndeliveredResultBody({ finalText: null, errorMessage: " boom " })).toBe("boom");
+    expect(botUndeliveredResultBody({ finalText: " ", errorMessage: null })).toBeNull();
   });
 });
