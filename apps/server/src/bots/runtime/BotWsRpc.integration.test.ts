@@ -3855,6 +3855,77 @@ it.effect("stage 0 regression C01: same create request replays the same bot and 
   ),
 );
 
+const firstGreetingRows = (botId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    return yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly action_id: string;
+            readonly idempotency_key: string;
+            readonly command_type: string;
+            readonly status: string;
+            readonly target_environment_id: string;
+            readonly target_thread_id: string | null;
+            readonly bot_epoch: number;
+          }>`
+            SELECT
+              action_id,
+              idempotency_key,
+              command_type,
+              status,
+              target_environment_id,
+              target_thread_id,
+              bot_epoch
+            FROM bot_outbox_actions
+            WHERE bot_id = ${botId} AND command_type = ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
+            ORDER BY action_id ASC
+          `,
+      ),
+    );
+  });
+
+it.effect("queues exactly one first-greeting action per created bot and stays one on replay", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const request = { name: "Greeting Bot", clientRequestId: "greeting-create" };
+        const created = yield* client[WS_METHODS.botCreate](request);
+        const replay = yield* client[WS_METHODS.botCreate](request);
+        assert.equal(replay.bot.botId, created.bot.botId);
+
+        const greeting = yield* firstGreetingRows(created.bot.botId);
+        assert.lengthOf(greeting, 1);
+        assert.equal(greeting[0]?.action_id, BotService.firstGreetingActionId(created.bot.botId));
+        assert.equal(greeting[0]?.idempotency_key, greeting[0]?.action_id);
+        assert.equal(greeting[0]?.status, "pending");
+        assert.equal(greeting[0]?.target_environment_id, String(environmentId));
+        assert.isNull(greeting[0]?.target_thread_id ?? null);
+        assert.equal(Number(greeting[0]?.bot_epoch), created.bot.activeEpoch);
+
+        const other = yield* client[WS_METHODS.botCreate]({
+          name: "Second Greeting Bot",
+          clientRequestId: "greeting-create-2",
+        });
+        const otherGreeting = yield* firstGreetingRows(other.bot.botId);
+        assert.lengthOf(otherGreeting, 1);
+        assert.notEqual(otherGreeting[0]?.action_id, greeting[0]?.action_id);
+
+        // A pre-existing bot row created outside the service is never backfilled.
+        const repository = yield* BotRepository.BotRepository;
+        const legacy = yield* repository.createBot({
+          botId: "bot-legacy-no-greeting",
+          name: "Legacy",
+        });
+        assert.lengthOf(yield* firstGreetingRows(legacy.botId), 0);
+      }),
+    { nativeConversation: true },
+  ),
+);
+
 it.effect("bots.create binds the Home chat to its launched native thread over WS", () =>
   withBotWsClient(
     stage0Scopes,
