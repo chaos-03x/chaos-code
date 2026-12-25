@@ -1733,6 +1733,37 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(workspaceReads).toBe(1);
   });
 
+  it("keeps undelivered results until another bot is selected", () => {
+    let state = reduceBotsControllerState(createInitialBotsControllerState(), {
+      type: "select-bot",
+      botId: BOT_ID,
+    });
+    state = reduceBotsControllerState(state, {
+      type: "workspace-loaded",
+      snapshot: workspaceSnapshotFixture({
+        undeliveredResults: [
+          {
+            outcomeId: "outcome-1",
+            consumerKind: "chat",
+            resultState: "failed",
+            deliveryState: "waiting_for_review",
+            finalText: null,
+            errorCode: "connector_send_failed",
+            errorMessage: "Telegram rejected the reply.",
+            settledAt: T0,
+            updatedAt: T0,
+          },
+        ],
+      }),
+    });
+    expect(state.undeliveredResults).toMatchObject([
+      { outcomeId: "outcome-1", deliveryState: "waiting_for_review" },
+    ]);
+
+    state = reduceBotsControllerState(state, { type: "select-bot", botId: OTHER_BOT_ID });
+    expect(state.undeliveredResults).toEqual([]);
+  });
+
   it("reuses the move clientRequestId on retry and starts a fresh intent after the move settles", async () => {
     const moveInputs: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
     let attempts = 0;

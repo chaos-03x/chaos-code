@@ -16,6 +16,9 @@ import {
   botConnectorStatusLabel,
   botGroupDrafts,
   botItemStatusLabel,
+  botUndeliveredDeliveryLabel,
+  botUndeliveredResultBody,
+  botUndeliveredResultStateLabel,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
   isBotHomeAuthorityMismatchText,
@@ -1075,6 +1078,7 @@ export function BotWorkspaceView() {
                 }}
               />
             ) : null}
+            <UndeliveredResultsPanel controller={controller} />
             <HomeAuthorityPanel
               key={selectedBot.botId}
               controller={controller}
@@ -1497,6 +1501,67 @@ function HomeAuthorityPanel({
         <p data-testid="bot-home-authority-last" className="text-muted-foreground text-2xs">
           {gt`Last re-bind: ${{ from: last.previousHomeMachineId ?? "-" }} → ${{ to: last.homeMachineId }}. ${{ count: String(last.reboundPreparations) }} prepared switches updated.`}
         </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Results that finished but never reached their chat. Read-only: the view says whether delivery
+ * is still owed, or gave up and needs a person, so nobody hunts the original chat for a reply.
+ */
+function UndeliveredResultsPanel({ controller }: { readonly controller: BotsControllerState }) {
+  const gt = useGT();
+  const results = controller.undeliveredResults;
+  return (
+    <section
+      data-testid="bot-undelivered-results"
+      className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+    >
+      <div className="flex items-center gap-2">
+        <InboxIcon aria-hidden className="size-3.5 text-muted-foreground" />
+        <h4 className="font-medium text-xs">{gt`Results that never arrived`}</h4>
+        <Badge size="sm" variant="secondary">
+          {results.length}
+        </Badge>
+      </div>
+      {results.length === 0 ? (
+        <p className="text-muted-foreground text-2xs">
+          {gt`Every finished result reached its chat.`}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {results.map((result) => {
+            const body = botUndeliveredResultBody(result);
+            return (
+              <li
+                key={result.outcomeId}
+                data-testid={`bot-undelivered-${result.outcomeId}`}
+                className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-card/60 p-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" variant={result.deliveryState === "owed" ? "warning" : "error"}>
+                    {botUndeliveredDeliveryLabel(result.deliveryState)}
+                  </Badge>
+                  <Badge size="sm" variant="outline">
+                    {botUndeliveredResultStateLabel(result.resultState)}
+                  </Badge>
+                  <span className="text-muted-foreground text-2xs">
+                    {new Date(result.updatedAt).toLocaleString()}
+                  </span>
+                </div>
+                {body === null ? (
+                  <p className="text-muted-foreground text-2xs">{gt`No result text was kept.`}</p>
+                ) : (
+                  <p className="whitespace-pre-wrap break-words">{body}</p>
+                )}
+                {result.errorCode === null ? null : (
+                  <p className="font-mono text-2xs text-muted-foreground">{result.errorCode}</p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       )}
     </section>
   );

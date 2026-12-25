@@ -5,6 +5,7 @@ import type {
   BotActionTraceView,
   BotConnectorPlatform,
   BotSummary,
+  BotUndeliveredResultView,
   EnvironmentId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -15,6 +16,9 @@ import {
   botGroupDrafts,
   botIsApprovalWaitKind,
   botItemStatusLabel,
+  botUndeliveredDeliveryLabel,
+  botUndeliveredResultBody,
+  botUndeliveredResultStateLabel,
   botWaitKindLabel,
   botWorkerRunStatusLabel,
   friendlyTimeZoneLabel,
@@ -1995,6 +1999,66 @@ function MemoryCard(props: {
           ))
         )}
       </View>
+    </BotCard>
+  );
+}
+
+/**
+ * Results that finished but never reached their chat. Read-only: `deliveryState` says whether a
+ * retry is still owed, or automatic delivery gave up and only a person can decide.
+ */
+function UndeliveredResultsCard(props: {
+  readonly results: ReadonlyArray<BotUndeliveredResultView>;
+}) {
+  const gt = useGT();
+  return (
+    <BotCard
+      title={gt`Results that never arrived`}
+      subtitle={gt`Finished work whose reply did not reach its chat`}
+    >
+      {props.results.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`Every finished result reached its chat.`}
+        </Text>
+      ) : (
+        <View className="gap-2">
+          {props.results.map((result) => {
+            const body = botUndeliveredResultBody(result);
+            return (
+              <View
+                key={result.outcomeId}
+                className="gap-1.5 rounded-xl border border-border-subtle p-3"
+              >
+                <View className="flex-row flex-wrap items-center gap-2">
+                  <Chip
+                    size="small"
+                    label={botUndeliveredDeliveryLabel(result.deliveryState)}
+                    selected={result.deliveryState === "waiting_for_review"}
+                  />
+                  <Chip size="small" label={botUndeliveredResultStateLabel(result.resultState)} />
+                </View>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {formatMoment(result.updatedAt) ?? result.updatedAt}
+                </Text>
+                {body === null ? (
+                  <Text className="text-sm text-foreground-muted">
+                    {gt`No result text was kept.`}
+                  </Text>
+                ) : (
+                  <Text selectable className="text-sm text-foreground">
+                    {body}
+                  </Text>
+                )}
+                {result.errorCode === null ? null : (
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {result.errorCode}
+                  </Text>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      )}
     </BotCard>
   );
 }
@@ -4339,6 +4403,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                         onApply={home.applyImport}
                       />
                       <MaintenanceRestoreCard onRestore={home.restoreBackup} />
+                      <UndeliveredResultsCard results={home.undeliveredResults} />
                       <ActionsCard actions={home.actions} onRecheck={home.recheckAction} />
                       <ThreadControlCard
                         workers={home.workers}

@@ -1037,6 +1037,30 @@ describe("bot workspace loading", () => {
     expect(mapped.workers).toEqual([]);
     expect(mapped.workerBindings).toEqual({});
   });
+
+  it("carries finished-but-undelivered results through the workspace snapshot", () => {
+    const mapped = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        undeliveredResults: [
+          {
+            outcomeId: "outcome-1",
+            consumerKind: "chat",
+            resultState: "success",
+            deliveryState: "owed",
+            finalText: "Done, but the reply never reached the chat.",
+            errorCode: null,
+            errorMessage: null,
+            settledAt: SNAPSHOT_TIMESTAMP,
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+      }),
+    );
+    expect(mapped.undeliveredResults).toMatchObject([
+      { outcomeId: "outcome-1", deliveryState: "owed", resultState: "success" },
+    ]);
+    expect(botHomeSnapshotFromView(workspaceSnapshot()).undeliveredResults).toEqual([]);
+  });
 });
 
 describe("bot request guards", () => {

@@ -14,6 +14,9 @@ import {
   botHomeAuthorityRebindFailureMessage,
   botIsApprovalWaitKind,
   botItemStatusLabel,
+  botUndeliveredDeliveryLabel,
+  botUndeliveredResultBody,
+  botUndeliveredResultStateLabel,
   botWaitKindLabel,
   botWorkerRunStatusLabel,
   buildBotHomeAuthorityRebindDraft,
@@ -676,5 +679,19 @@ describe("bot plain-language status copy", () => {
     expect(isBotHomeAuthorityMismatchText("Bot bot-1 is homed on machine-H")).toBe(true);
     expect(isBotHomeAuthorityMismatchText("home_authority_mismatch")).toBe(true);
     expect(isBotHomeAuthorityMismatchText("socket closed")).toBe(false);
+  });
+
+  it("reads an undelivered result's conclusion and what delivery still owes", () => {
+    expect(botUndeliveredResultStateLabel("success")).toBe("Finished");
+    expect(botUndeliveredResultStateLabel("quiet")).toBe("Finished quietly");
+    expect(botUndeliveredResultStateLabel("failed")).toBe("Failed");
+    expect(botUndeliveredResultStateLabel("interrupted")).toBe("Interrupted");
+    expect(botUndeliveredDeliveryLabel("owed")).toBe("Still owed to its chat");
+    expect(botUndeliveredDeliveryLabel("waiting_for_review")).toContain("review");
+    expect(botUndeliveredResultBody({ finalText: "  shipped  ", errorMessage: "boom" })).toBe(
+      "shipped",
+    );
+    expect(botUndeliveredResultBody({ finalText: null, errorMessage: " boom " })).toBe("boom");
+    expect(botUndeliveredResultBody({ finalText: " ", errorMessage: null })).toBeNull();
   });
 });

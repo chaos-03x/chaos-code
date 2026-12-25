@@ -55,6 +55,7 @@ import {
   type BotTemplateCategory,
   type BotTemplateSummary,
   type BotTidyUpUndoResult,
+  type BotUndeliveredResultView,
   type BotWorkerControlState,
   type BotWorkerStatus,
   type BotWorkerSummary,
@@ -1253,6 +1254,8 @@ export interface BotsControllerState {
   readonly waitVersions: Readonly<Record<string, number>>;
   /** Recent action traces, `frozen_unknown` included, from the same workspace read. */
   readonly actions: ReadonlyArray<BotActionTraceView>;
+  /** Results that finished but never reached their chat, newest first. */
+  readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
   /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
   readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
@@ -1324,6 +1327,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     serverItemStatusById: {},
     waitVersions: {},
     actions: [],
+    undeliveredResults: [],
     workerRuns: {},
     automations: [],
     automationRuns: [],
@@ -1729,6 +1733,7 @@ export function reduceBotsControllerState(
         serverItemStatusById: {},
         waitVersions: {},
         actions: [],
+        undeliveredResults: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -1779,6 +1784,7 @@ export function reduceBotsControllerState(
         comments: selected ? [] : state.comments,
         waitVersions: selected ? {} : state.waitVersions,
         actions: selected ? [] : state.actions,
+        undeliveredResults: selected ? [] : state.undeliveredResults,
         ...(selected
           ? {
               automations: [],
@@ -1816,6 +1822,7 @@ export function reduceBotsControllerState(
         serverItemStatusById: {},
         waitVersions: {},
         actions: [],
+        undeliveredResults: [],
         automations: [],
         automationRuns: [],
         connectors: [],
@@ -2006,6 +2013,10 @@ export function reduceBotsControllerState(
         serverItemStatusById,
         waits: [...snapshot.waits],
         actions: snapshot.actions === undefined ? state.actions : [...snapshot.actions],
+        undeliveredResults:
+          snapshot.undeliveredResults === undefined
+            ? state.undeliveredResults
+            : [...snapshot.undeliveredResults],
         workerRuns:
           snapshotWorkers.length === 0
             ? state.workerRuns

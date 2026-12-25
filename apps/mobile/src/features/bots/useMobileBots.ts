@@ -14,6 +14,7 @@ import {
   type BotSummary,
   type BotTemplateCategory,
   type BotTemplateSummary,
+  type BotUndeliveredResultView,
   type BotWorkspaceSnapshotView,
   type EnvironmentId,
   type ModelSelection,
@@ -796,6 +797,8 @@ export interface BotHomeSnapshotState {
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly workerBindings: Readonly<Record<string, string>>;
   readonly actions: ReadonlyArray<BotActionTraceView>;
+  /** Results that finished but never reached their chat, newest first. */
+  readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly connectorAccounts: ReadonlyArray<BotConnectorAccountSummary>;
   readonly groups: ReadonlyArray<BotGroupView>;
@@ -816,6 +819,7 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
     workerBindings: botWorkerBindingsFromViews(view.workers),
     // The trace ships inside the same snapshot, so `frozen_unknown` needs no second round trip.
     actions: view.actions ?? [],
+    undeliveredResults: view.undeliveredResults ?? [],
     automations: view.automations,
     connectorAccounts: view.connectors.map(botConnectorAccountSummaryFromView),
     groups: view.groups,
@@ -1086,6 +1090,9 @@ export function useBotHome(
   const [workers, setWorkers] = useState<ReadonlyArray<MobileBotWorkerSummary>>([]);
   const [workerBindings, setWorkerBindings] = useState<Readonly<Record<string, string>>>({});
   const [actions, setActions] = useState<ReadonlyArray<BotActionTraceView>>([]);
+  const [undeliveredResults, setUndeliveredResults] = useState<
+    ReadonlyArray<BotUndeliveredResultView>
+  >([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
@@ -1166,6 +1173,7 @@ export function useBotHome(
     setWorkers([]);
     setWorkerBindings({});
     setActions([]);
+    setUndeliveredResults([]);
     setAutomations([]);
     setConnectorAccounts([]);
     setSuggestions([]);
@@ -1232,6 +1240,7 @@ export function useBotHome(
       setWorkers(snapshot.workers);
       setWorkerBindings(snapshot.workerBindings);
       setActions(snapshot.actions);
+      setUndeliveredResults(snapshot.undeliveredResults);
       setAutomations(snapshot.automations);
       setConnectorAccounts(snapshot.connectorAccounts);
       setSuggestions(
@@ -2622,6 +2631,7 @@ export function useBotHome(
     threadControl,
     workers,
     actions,
+    undeliveredResults,
     automations,
     connectorAccounts,
     suggestions,

@@ -194,6 +194,45 @@ export function isBotHomeAuthorityMismatchText(text: string | null | undefined):
   return /home_authority_mismatch|not_home_writer|\bhomed on\b/i.test(text);
 }
 
+/** What a finished run concluded, shown beside a result whose delivery never confirmed. */
+export function botUndeliveredResultStateLabel(state: string | null | undefined): string {
+  switch (state) {
+    case "success":
+      return "Finished";
+    case "quiet":
+      return "Finished quietly";
+    case "failed":
+      return "Failed";
+    case "interrupted":
+      return "Interrupted";
+    default:
+      return STATUS_UNAVAILABLE;
+  }
+}
+
+/** `owed` still retries; `waiting_for_review` gave up and only a person can decide. */
+export function botUndeliveredDeliveryLabel(state: string | null | undefined): string {
+  switch (state) {
+    case "owed":
+      return "Still owed to its chat";
+    case "waiting_for_review":
+      return "Automatic delivery gave up; a review is needed";
+    default:
+      return STATUS_UNAVAILABLE;
+  }
+}
+
+/** The result's own words when it has them, else the error that stopped it. */
+export function botUndeliveredResultBody(result: {
+  readonly finalText: string | null;
+  readonly errorMessage: string | null;
+}): string | null {
+  const text = result.finalText?.trim() ?? "";
+  if (text.length > 0) return text;
+  const error = result.errorMessage?.trim() ?? "";
+  return error.length > 0 ? error : null;
+}
+
 /** Approval waits branch the owner UI into Approve/Reject instead of Answer/Open. */
 export function botIsApprovalWaitKind(kind: string | null | undefined): boolean {
   const normalized = normalizedKind(kind);
