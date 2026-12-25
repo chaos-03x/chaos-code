@@ -1544,6 +1544,9 @@ export interface ReleaseClaimForRetryInput {
   readonly errorMessage?: string | null | undefined;
 }
 
+/** A resolver-deferred retry loop stops here instead of requeueing an action forever. */
+export const BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS = 5;
+
 /** A resolver-deferred action keeps retrying with the same backoff as a retryable pre-send failure. */
 export const releaseClaimForRetry = (
   input: ReleaseClaimForRetryInput,
@@ -1574,6 +1577,37 @@ export const releaseClaimForRetry = (
               idempotencyKey: row.idempotency_key ?? "",
               reason: "Outbox claim lease has expired",
             });
+          }
+          if (Number(row.attempt_number) >= BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS) {
+            const base = input.errorMessage?.trim();
+            const reason =
+              base === undefined || base.length === 0
+                ? `Resolver retry limit reached after ${BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS} attempts.`
+                : `${base} (gave up after ${BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS} attempts)`;
+            const rejectedRows = yield* sql<OutboxRow>`
+              UPDATE bot_outbox_actions
+              SET
+                status = 'rejected',
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = NULL,
+                last_error = ${reason},
+                updated_at = ${nowIso}
+              WHERE action_id = ${input.actionId}
+                AND status = 'claimed'
+                ${leaseId === null ? sql`` : sql`AND lease_id = ${leaseId}`}
+              RETURNING *
+            `;
+            const rejected = rejectedRows[0];
+            if (rejected === undefined) {
+              const current = rowToAction(yield* requireRow(sql, input.actionId));
+              return yield* new BotOutboxConflictError({
+                actionId: input.actionId,
+                idempotencyKey: current.idempotencyKey,
+                reason: `status changed concurrently from claimed to ${current.status}`,
+              });
+            }
+            return rowToAction(rejected);
           }
           const nextAttemptAt = DateTime.formatIso(
             DateTime.add(DateTime.makeUnsafe(Date.parse(nowIso)), {

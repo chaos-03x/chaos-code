@@ -4057,6 +4057,63 @@ it.effect(
 );
 
 it.effect(
+  "a first greeting whose resolver keeps retrying is rejected after the retry cap with a visible reason",
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
+      stage0Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Stuck Greeting Bot",
+            clientRequestId: "first-greeting-stuck",
+          });
+          const botId = created.bot.botId;
+          const actionId = BotService.firstGreetingActionId(botId);
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`DELETE FROM chat_bindings WHERE chat_id = ${created.homeChat.chatId}`;
+                yield* sql`UPDATE chats SET metadata_json = '{}' WHERE chat_id = ${created.homeChat.chatId}`;
+              }),
+            ),
+          );
+
+          const maxAttempts = BotActionOutbox.BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            threadLaunchControl.failNext = true;
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${actionId}`,
+              ),
+            );
+            yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            const current = Option.getOrThrow(yield* outbox.get(actionId));
+            if (attempt < maxAttempts) {
+              assert.equal(current.status, "pending");
+              assert.equal(current.attemptNumber, attempt);
+              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+            } else {
+              assert.equal(current.status, "rejected");
+              assert.equal(current.attemptNumber, maxAttempts);
+              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+              assert.include(current.lastError ?? "", `after ${maxAttempts} attempts`);
+            }
+          }
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+          const again = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(again.actionsRejected, 0);
+        }),
+      { nativeConversation: true, threadLaunchControl },
+    );
+  },
+);
+
+it.effect(
   "pending first greeting and worker report wakes are terminated when the coordinator moves, never left pending or frozen",
   () =>
     withBotWsClient(
