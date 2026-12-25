@@ -665,6 +665,15 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
     return yield* repositoryService.updateItem({ itemId, status });
   });
 
+  const setItemWaitingUnlessNeedsYou = Effect.fnUntraced(function* (
+    repositoryService: BotRepository.BotRepository["Service"],
+    itemId: string,
+  ) {
+    const item = yield* repositoryService.getItem(itemId);
+    if (item.status === "needs_you") return item;
+    return yield* setItemStatus(repositoryService, itemId, "waiting");
+  });
+
   const addSystemComment = Effect.fnUntraced(function* (
     repositoryService: BotRepository.BotRepository["Service"],
     itemId: string,
@@ -678,9 +687,14 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
     );
   });
 
-  const registerPrWatch: BotPrWatchBridge["Service"]["registerPrWatch"] = Effect.fn(
-    "BotPrWatchBridge.registerPrWatch",
-  )(function* (input) {
+  const registerPrWatchInternal = Effect.fnUntraced(function* (
+    input: RegisterPrWatchInput,
+    options: { readonly preserveNeedsYou?: boolean } = {},
+  ) {
+    const markItemWaiting = (itemId: string) =>
+      options.preserveNeedsYou === true
+        ? setItemWaitingUnlessNeedsYou(repository, itemId)
+        : setItemStatus(repository, itemId, "waiting");
     const botId = yield* requireText("botId", input.botId);
     const itemId = yield* requireText("itemId", input.itemId);
     const prKey = yield* requireText("prKey", input.prKey);
@@ -752,7 +766,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
             ref: prKey,
             label: headSha,
           });
-          yield* setItemStatus(repository, itemId, "waiting");
+          yield* markItemWaiting(itemId);
           return { ...watch, wait, watch } satisfies BotPrWatchRegistration;
         }
 
@@ -814,11 +828,17 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           ref: prKey,
           label: headSha,
         });
-        yield* setItemStatus(repository, itemId, "waiting");
+        yield* markItemWaiting(itemId);
         const watch = toWatchRecord(yield* requireWatchRow(sql, watchId));
         return { ...watch, wait, watch } satisfies BotPrWatchRegistration;
       }),
     );
+  });
+
+  const registerPrWatch: BotPrWatchBridge["Service"]["registerPrWatch"] = Effect.fn(
+    "BotPrWatchBridge.registerPrWatch",
+  )(function* (input) {
+    return yield* registerPrWatchInternal(input);
   });
 
   const ingestPrEvent: BotPrWatchBridge["Service"]["ingestPrEvent"] = Effect.fn(
@@ -1320,6 +1340,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               : "t3_watch";
           const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
           if (prKey.length === 0 || headSha.length === 0) continue;
+          const dueAt = yield* normalizeDeadlineAt(row.due_at);
           const waitKey = `${row.item_id}\u0000${prKey}`;
           if (claimedWaitKeys.has(waitKey)) {
             yield* repository.resolveWait({
@@ -1347,10 +1368,9 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           const sameWait = activeRows.find((active) => active.wait_id === row.wait_id);
           if (sameWait !== undefined) {
             const extras = activeRows.filter((active) => active.watch_id !== sameWait.watch_id);
+            const headChanged = sameWait.head_sha !== headSha;
             const changed =
-              sameWait.head_sha !== headSha ||
-              sameWait.deadline_at !== row.due_at ||
-              sameWait.source !== source;
+              headChanged || sameWait.deadline_at !== dueAt || sameWait.source !== source;
             if (changed) {
               const nowIso = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
@@ -1358,19 +1378,19 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
                 SET
                   head_sha = ${headSha},
                   source = ${source},
-                  deadline_at = ${row.due_at},
+                  deadline_at = ${dueAt},
                   updated_at = ${nowIso}
                 WHERE watch_id = ${sameWait.watch_id}
               `;
-              if (sameWait.head_sha !== headSha) {
+              if (headChanged) {
                 yield* repository.linkItemResource({
                   itemId: row.item_id,
                   kind: "pr",
                   ref: prKey,
                   label: headSha,
                 });
+                yield* setItemWaitingUnlessNeedsYou(repository, row.item_id);
               }
-              yield* setItemStatus(repository, row.item_id, "waiting");
             }
             yield* supersedeExtraWatches(sql, extras, row.wait_id);
             if (changed || extras.length > 0) {
@@ -1382,6 +1402,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           }
           const existing = activeRows[0];
           if (existing !== undefined) {
+            const headChanged = existing.head_sha !== headSha;
             const nowIso = DateTime.formatIso(yield* DateTime.now);
             yield* sql`
               UPDATE bot_pr_watches
@@ -1389,7 +1410,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
                 head_sha = ${headSha},
                 source = ${source},
                 wait_id = ${row.wait_id},
-                deadline_at = ${row.due_at},
+                deadline_at = ${dueAt},
                 status = 'active',
                 end_reason = NULL,
                 ended_at = NULL,
@@ -1397,28 +1418,33 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               WHERE watch_id = ${existing.watch_id}
             `;
             yield* supersedeExtraWatches(sql, activeRows.slice(1), row.wait_id);
-            yield* repository.linkItemResource({
-              itemId: row.item_id,
-              kind: "pr",
-              ref: prKey,
-              label: headSha,
-            });
-            yield* setItemStatus(repository, row.item_id, "waiting");
+            if (headChanged) {
+              yield* repository.linkItemResource({
+                itemId: row.item_id,
+                kind: "pr",
+                ref: prKey,
+                label: headSha,
+              });
+              yield* setItemWaitingUnlessNeedsYou(repository, row.item_id);
+            }
             const updated = toWatchRecord(yield* requireWatchRow(sql, existing.watch_id));
             const wait = yield* repository.getWait(row.wait_id);
             recovered.push({ ...updated, wait, watch: updated });
             continue;
           }
-          const registration = yield* registerPrWatch({
-            botId,
-            itemId: row.item_id,
-            prKey,
-            headSha,
-            deadlineAt: row.due_at,
-            source,
-            waitId: row.wait_id,
-            ...(watchId.length === 0 ? {} : { watchId }),
-          });
+          const registration = yield* registerPrWatchInternal(
+            {
+              botId,
+              itemId: row.item_id,
+              prKey,
+              headSha,
+              deadlineAt: dueAt,
+              source,
+              waitId: row.wait_id,
+              ...(watchId.length === 0 ? {} : { watchId }),
+            },
+            { preserveNeedsYou: true },
+          );
           recovered.push(registration);
         }
         return recovered;
