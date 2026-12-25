@@ -611,14 +611,27 @@ export const makeBotConnectorInboundDispatcher = (
         ),
       };
       const movedCommandId = `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
-      const moved = yield* executeBotTurnWithServices(movedServices, {
-        botId: bot.botId,
-        text: movedText,
-        commandId: movedCommandId,
-        chatId: movedHome.chatId,
-        timeoutMs: 30_000,
-        source: "connector",
-      }).pipe(
+      const moved = yield* executeBotTurnWithServices(
+        movedServices,
+        {
+          botId: bot.botId,
+          text: movedText,
+          commandId: movedCommandId,
+          chatId: movedHome.chatId,
+          timeoutMs: 30_000,
+          source: "connector",
+        },
+        {
+          runOutcomes,
+          consumerKind: "connector",
+          consumerRef: {
+            platform: input.message.platform,
+            accountId: input.account.accountId,
+            inboundEventId: input.message.eventId,
+          },
+          userMessageId: `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
+        },
+      ).pipe(
         Effect.mapError(errorMessageOf),
         Effect.catch((reason) =>
           Effect.logWarning("Forwarded connector turn was not dispatched", {
@@ -636,31 +649,6 @@ export const makeBotConnectorInboundDispatcher = (
           retryable: true,
         };
       }
-      // #6: the forwarded connector run gets its own H-side result, so a lost reply is reconciled.
-      yield* recordForwardedRunOutcome({
-        runOutcomes,
-        botId: bot.botId,
-        commandId: movedCommandId,
-        userMessageId: `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`,
-        consumerKind: "connector",
-        consumerRef: {
-          platform: input.message.platform,
-          accountId: input.account.accountId,
-          inboundEventId: input.message.eventId,
-        },
-        forwarded: moved,
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Forwarded connector outcome could not be recorded", {
-                botId: bot.botId,
-                accountId: input.account.accountId,
-                eventId: input.message.eventId,
-                cause,
-              }),
-        ),
-      );
       return {
         dispatched: true,
         ...(moved.replyText.trim().length === 0 ? {} : { replyText: moved.replyText }),
@@ -1198,7 +1186,7 @@ export const rememberBoundedThreadSession = (
   }
 };
 
-interface BotRunOutcomeDelivererServices {
+export interface BotRunOutcomeDelivererServices {
   readonly automations?: BotAutomationService.BotAutomationService["Service"] | undefined;
   readonly connectorHost?:
     | LocalConnectorHostService.LocalConnectorHostService["Service"]
@@ -1360,7 +1348,7 @@ const ownerChatLines = (
   return lines;
 };
 
-const makeBotRunOutcomeDeliverers = (
+export const makeBotRunOutcomeDeliverers = (
   services: BotRunOutcomeDelivererServices,
 ): Partial<
   Record<
@@ -1371,10 +1359,65 @@ const makeBotRunOutcomeDeliverers = (
   automation: Effect.fn("BotRuntimeLayer.deliverAutomationOutcome")(function* (
     outcome: BotRunOutcomeService.BotRunOutcomeRecord,
   ) {
-    // A forwarded tidy-up's reply is applied to memory by H itself as soon as the turn returns;
-    // its outcome row records the run's verdict only and has no automation run to complete.
+    // A forwarded tidy-up is delivered by applying its ops to H's memory. Recovery re-reads this
+    // reply after a crash, so the apply checks the base version it was built from and reuses the
+    // tidy-up's idempotency key instead of writing the same change twice.
     if (outcome.consumerRef.kind === "tidy-up") {
-      return { status: "delivered" as const };
+      // A quiet tidy-up produced no ops; only a real reply has memory to apply.
+      if (outcome.resultState !== "success") {
+        return { status: "delivered" as const };
+      }
+      const automations = services.automations;
+      if (automations === undefined) {
+        return { status: "retry" as const, errorCode: "automation_service_unavailable" };
+      }
+      const baseVersion = outcome.consumerRef.baseVersion;
+      if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || baseVersion < 0) {
+        return {
+          status: "permanent_failure" as const,
+          errorCode: "missing_tidy_up_base_version",
+          errorMessage: "A recovered tidy-up outcome has no base version to apply against.",
+        };
+      }
+      const clientRequestId =
+        typeof outcome.consumerRef.clientRequestId === "string" &&
+        outcome.consumerRef.clientRequestId.length > 0
+          ? outcome.consumerRef.clientRequestId
+          : `forwarded-tidy:${outcome.outcomeId}`;
+      const applied: Effect.Effect<BotRunOutcomeService.BotRunOutcomeDeliverResult, never, never> =
+        automations
+          .runTidyUp(outcome.botId, {
+            opsReplyJson: outcome.finalText ?? "",
+            baseVersion,
+            clientRequestId,
+          })
+          .pipe(
+            Effect.as<BotRunOutcomeService.BotRunOutcomeDeliverResult>({ status: "delivered" }),
+            Effect.catchCause((cause) => {
+              const first = Cause.squash(cause);
+              const tag =
+                typeof first === "object" && first !== null && "_tag" in first
+                  ? String((first as { readonly _tag: unknown })._tag)
+                  : "";
+              const result: BotRunOutcomeService.BotRunOutcomeDeliverResult =
+                tag === "BotMemoryVersionConflictError" || tag === "BotIdempotencyConflictError"
+                  ? {
+                      status: "permanent_failure",
+                      errorCode:
+                        tag === "BotMemoryVersionConflictError"
+                          ? "tidy_up_base_version_conflict"
+                          : "tidy_up_idempotency_conflict",
+                      errorMessage: errorMessageOf(first),
+                    }
+                  : {
+                      status: "retry",
+                      errorCode: "tidy_up_apply_failed",
+                      errorMessage: errorMessageOf(first),
+                    };
+              return Effect.succeed(result);
+            }),
+          );
+      return yield* applied;
     }
     const automationRunId =
       typeof outcome.consumerRef.automationRunId === "string"
@@ -1797,6 +1840,450 @@ const makeRemoteProjectionReader =
     );
   };
 
+/** The durable intent H writes before forwarding a turn, kept until the result is terminal. */
+interface BotForwardIntent {
+  readonly targetMachineId: string;
+  readonly epoch: number;
+  readonly switchId: string;
+  readonly chatId: string;
+  readonly text: string;
+  readonly timeoutMs?: number | undefined;
+  readonly sessionMode?: BotTurnSessionMode | null | undefined;
+  readonly source?: BotCoordinatorSwitch.BotSwitchTurnSource | null | undefined;
+  readonly targetGeneration?: number | null | undefined;
+  readonly createdAt: string;
+  /** How many times H re-sent this intent. Capped at one; see the recovery reader. */
+  readonly resendAttempts?: number | undefined;
+  readonly resentAt?: string | undefined;
+}
+
+const readForwardIntent = (
+  outcome: BotRunOutcomeService.BotRunOutcomeRecord,
+): BotForwardIntent | null => {
+  const raw = outcome.evidence.forwardIntent;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.targetMachineId !== "string" ||
+    typeof record.epoch !== "number" ||
+    typeof record.switchId !== "string" ||
+    typeof record.chatId !== "string" ||
+    typeof record.text !== "string"
+  ) {
+    return null;
+  }
+  return {
+    targetMachineId: record.targetMachineId,
+    epoch: record.epoch,
+    switchId: record.switchId,
+    chatId: record.chatId,
+    text: record.text,
+    ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),
+    ...(record.sessionMode === "look_around" || record.sessionMode === "reply_only"
+      ? { sessionMode: record.sessionMode }
+      : {}),
+    ...(typeof record.source === "string"
+      ? { source: record.source as BotCoordinatorSwitch.BotSwitchTurnSource }
+      : {}),
+    ...(typeof record.targetGeneration === "number"
+      ? { targetGeneration: record.targetGeneration }
+      : {}),
+    ...(typeof record.createdAt === "string" ? { createdAt: record.createdAt } : {}),
+    ...(typeof record.resendAttempts === "number" && Number.isFinite(record.resendAttempts)
+      ? { resendAttempts: Math.max(0, Math.floor(record.resendAttempts)) }
+      : {}),
+    ...(typeof record.resentAt === "string" ? { resentAt: record.resentAt } : {}),
+  } as BotForwardIntent;
+};
+
+const forwardedIntentSyntheticProjection = (input: {
+  readonly runId: string;
+  readonly userMessageId: string | null;
+  readonly replyText: string;
+  readonly settlement: BotTurnRunner.BotTurnSettlementKind | undefined;
+  readonly completedAt: string | null;
+}): BotRunOutcomeService.BotNativeThreadProjection => {
+  const status =
+    input.settlement === "failed"
+      ? "failed"
+      : input.settlement === "interrupted"
+        ? "interrupted"
+        : input.settlement === "success" || input.settlement === "quiet"
+          ? "completed"
+          : "running";
+  return {
+    runs: [
+      {
+        id: input.runId,
+        status,
+        ...(input.userMessageId === null ? {} : { userMessageId: input.userMessageId }),
+        ...(input.completedAt === null ? {} : { completedAt: input.completedAt }),
+      },
+    ],
+    messages:
+      input.replyText.trim().length === 0
+        ? []
+        : [
+            {
+              id: `${input.runId}:assistant`,
+              role: "assistant",
+              runId: input.runId,
+              text: input.replyText,
+              streaming: false,
+            },
+          ],
+  };
+};
+
+/**
+ * Reads one outcome's native projection. A forwarded row without a thread id is verified by its
+ * command id against the executor: executed recovers, running waits, a clearly unaccepted command
+ * is re-sent at most once while still eligible, and anything ambiguous becomes `unknown`.
+ */
+export const makeBotRunOutcomeProjectionReader = (options: {
+  readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly localMachineId: string;
+  readonly turnServices?: BotCoordinatorTurnServices | undefined;
+  readonly runOutcomes?: BotRunOutcomeService.BotRunOutcomeService["Service"] | undefined;
+}) => {
+  const remoteReader = makeRemoteProjectionReader({
+    peerLinks: options.peerLinks,
+    database: options.database,
+    localMachineId: options.localMachineId,
+  });
+  const markUnknown = (outcome: BotRunOutcomeService.BotRunOutcomeRecord, reason: string) => {
+    const runOutcomes = options.runOutcomes;
+    if (runOutcomes === undefined || outcome.resultState !== "pending") return Effect.void;
+    return runOutcomes
+      .settleOutcome({
+        outcomeId: outcome.outcomeId,
+        resultState: "unknown",
+        errorCode: "forward_intent_unverified",
+        errorMessage: reason,
+        expectedRevision: outcome.resultRevision,
+        evidence: { source: "receipt", detail: reason },
+      })
+      .pipe(Effect.asVoid, Effect.ignore);
+  };
+  const settleNotExecuted = (outcome: BotRunOutcomeService.BotRunOutcomeRecord, reason: string) => {
+    const runOutcomes = options.runOutcomes;
+    if (runOutcomes === undefined) return Effect.void;
+    if (outcome.resultState !== "pending" && outcome.resultState !== "unknown") return Effect.void;
+    // Never sent and no longer eligible is not a provider failure: "the task stopped qualifying"
+    // is the ruled `interrupted` category (architecture.md §结算语义).
+    const write = {
+      outcomeId: outcome.outcomeId,
+      resultState: "interrupted" as const,
+      errorCode: "forward_not_executed",
+      errorMessage: reason,
+      expectedRevision: outcome.resultRevision,
+      evidence: { source: "receipt" as const, detail: reason },
+    };
+    return (
+      outcome.resultState === "unknown"
+        ? runOutcomes.correctOutcome(write)
+        : runOutcomes.settleOutcome(write)
+    ).pipe(Effect.asVoid, Effect.ignore);
+  };
+  const resendEligibility = Effect.fn("BotRuntimeLayer.forwardedResendEligibility")(function* (
+    outcome: BotRunOutcomeService.BotRunOutcomeRecord,
+    intent: BotForwardIntent,
+  ): Effect.fn.Return<
+    { readonly eligible: true } | { readonly eligible: false; readonly reason: string }
+  > {
+    const coordinator = yield* readBotCoordinatorTurnState(options.database, outcome.botId).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (
+      coordinator === null ||
+      coordinator.status !== "active" ||
+      coordinator.active_machine_id !== intent.targetMachineId ||
+      Number(coordinator.active_epoch) !== intent.epoch ||
+      coordinator.active_switch_id !== intent.switchId
+    ) {
+      return {
+        eligible: false as const,
+        reason: "the bot's active coordinator or switch changed before the intent was sent",
+      };
+    }
+    if (options.turnServices === undefined) {
+      return { eligible: false as const, reason: "no turn services are available to resend" };
+    }
+    const repository = options.turnServices.repository;
+    const bot = yield* repository.getBot(outcome.botId).pipe(Effect.orElseSucceed(() => null));
+    if (bot === null || bot.status !== "active") {
+      return { eligible: false as const, reason: "the bot is no longer active" };
+    }
+    const chats = yield* repository
+      .listChats(outcome.botId)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+    const chat = chats.find((candidate) => candidate.chatId === intent.chatId);
+    if (chat === undefined || chat.status !== "open") {
+      return { eligible: false as const, reason: `chat ${intent.chatId} is no longer open` };
+    }
+    if (
+      typeof outcome.consumerRef.kind === "string" &&
+      outcome.consumerRef.kind === "tidy-up" &&
+      typeof outcome.consumerRef.baseVersion === "number"
+    ) {
+      const memory = yield* repository
+        .readHomeFile(outcome.botId, "MEMORY.md")
+        .pipe(Effect.orElseSucceed(() => null));
+      if (memory !== null && memory.revision !== outcome.consumerRef.baseVersion) {
+        return {
+          eligible: false as const,
+          reason: "MEMORY.md changed after this tidy-up read its base version",
+        };
+      }
+    }
+    if (intent.targetGeneration !== undefined && intent.targetGeneration !== null) {
+      const location = yield* options.turnServices.conversation === undefined
+        ? Effect.succeedNone
+        : options.turnServices.conversation
+            .getChatLocation(intent.chatId)
+            .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (
+        Option.isSome(location) &&
+        location.value.state === "ready" &&
+        Number(location.value.generation) !== intent.targetGeneration
+      ) {
+        return {
+          eligible: false as const,
+          reason: "the chat's binding generation changed before the intent was sent",
+        };
+      }
+    }
+    return { eligible: true as const };
+  });
+
+  const readForwardedOutcomeProjection = Effect.fn(
+    "BotRuntimeLayer.readForwardedOutcomeProjection",
+  )(function* (
+    outcome: BotRunOutcomeService.BotRunOutcomeRecord,
+  ): Effect.fn.Return<BotRunOutcomeService.BotNativeThreadProjection | null> {
+    const intent = readForwardIntent(outcome);
+    if (intent === null || outcome.threadId.trim().length > 0) {
+      return yield* readBotThreadProjection(
+        options.turnServices?.threadManagement,
+        options.localMachineId,
+        outcome.environmentId,
+        outcome.threadId,
+        {
+          read: remoteReader(
+            outcome.botId,
+            outcome.commandId,
+            outcome.userMessageId,
+            outcome.answeringRunId ?? outcome.rootRunId,
+          ),
+        },
+      );
+    }
+    const peerLinks = options.peerLinks;
+    if (peerLinks === undefined) return null;
+    const coordinator = yield* readBotCoordinatorTurnState(options.database, outcome.botId).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (
+      coordinator === null ||
+      coordinator.active_machine_id !== outcome.environmentId ||
+      coordinator.active_switch_id === null ||
+      coordinator.active_switch_id.trim().length === 0
+    ) {
+      return null;
+    }
+    const epoch = Number(coordinator.active_epoch);
+    const switchId = coordinator.active_switch_id;
+    const request = BotSwitchRequest.makeBotSwitchRequest({
+      purpose: "run-status",
+      issuer: options.localMachineId,
+      targetMachineId: outcome.environmentId,
+      botId: outcome.botId,
+      epoch,
+      switchId,
+      expiresAt: DateTime.toEpochMillis(yield* DateTime.now) + 60_000,
+      commandId: outcome.commandId,
+    });
+    const status = yield* Effect.gen(function* () {
+      const peer = yield* peerLinks.resolve(EnvironmentId.make(outcome.environmentId));
+      return yield* BotCoordinatorSwitch.readRemoteRunStatus(
+        { url: peer.url, token: peer.token, fetchImpl: peer.fetchImpl, request },
+        {
+          botId: outcome.botId,
+          commandId: outcome.commandId,
+          runId: outcome.answeringRunId ?? outcome.rootRunId,
+          // The executor names the turn it ran by the switch convention; the row may carry a
+          // consumer's own message id (a connector keeps its platform id), so ask with B's.
+          userMessageId: `bot-switch-user-message:${outcome.commandId}`,
+          issuer: options.localMachineId,
+          expectedEpoch: epoch,
+          switchId,
+        },
+      );
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.succeed({
+              state: "unreadable" as const,
+              reason: `the executor could not be asked: ${errorMessageOf(cause)}`,
+            }),
+      ),
+    );
+    if (status.state === "readable") {
+      // The scoped set is exactly this command's chain: its root carries the switch message id,
+      // a continuation has none, and the tail is what actually answered.
+      const continued = new Set(
+        status.runs.flatMap((run) => [
+          run.restartContinuationOfRunId ?? "",
+          run.usageLimitContinuationOfRunId ?? "",
+          run.manualContinuationOfRunId ?? "",
+        ]),
+      );
+      const matchedRun =
+        status.runs.find(
+          (run) =>
+            String(run.userMessageId ?? "") === `bot-switch-user-message:${outcome.commandId}`,
+        ) ??
+        status.runs.find(
+          (run) =>
+            (outcome.answeringRunId ?? outcome.rootRunId) !== null &&
+            String(run.id) === (outcome.answeringRunId ?? outcome.rootRunId),
+        ) ??
+        status.runs.findLast((run) => !continued.has(String(run.id))) ??
+        (status.runs.length === 1 ? status.runs[0] : undefined);
+      if (options.runOutcomes !== undefined) {
+        yield* options.runOutcomes
+          .registerPending({
+            botId: outcome.botId,
+            environmentId: outcome.environmentId,
+            threadId: status.threadId,
+            commandId: outcome.commandId,
+            userMessageId: outcome.userMessageId,
+            runId: matchedRun === undefined ? null : String(matchedRun.id),
+            consumerKind: outcome.consumerKind,
+            consumerRef: outcome.consumerRef,
+            executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
+            executionEpoch: outcome.executionEpoch,
+            executionGeneration: outcome.executionGeneration,
+          })
+          .pipe(Effect.ignore);
+      }
+      return { runs: status.runs, messages: status.messages };
+    }
+    if (status.state === "not_executed") {
+      const turnServices = options.turnServices;
+      // A resend needs this machine's own turn services; without them the intent stays open
+      // instead of becoming a verdict nothing verified.
+      if (turnServices === undefined) return null;
+      if ((intent.resendAttempts ?? 0) >= 1) {
+        // The one permitted resend already went to the wire (or an earlier crash cut it short).
+        // Sending a second time is how a refusal becomes duplicate work, so the intent waits for
+        // real evidence instead; only losing eligibility turns it into a settled verdict.
+        const eligibility = yield* resendEligibility(outcome, intent);
+        if (!eligibility.eligible) {
+          yield* settleNotExecuted(
+            outcome,
+            `this intent was already re-sent once and ${eligibility.reason}`,
+          );
+          return null;
+        }
+        yield* markUnknown(
+          outcome,
+          "this intent was already re-sent once and the executor still reports the command as never executed",
+        );
+        return null;
+      }
+      // Only a pending row can durably record an attempt. An `unknown` row has nowhere to put the
+      // marker, so sending from it could never be capped; it waits for real evidence instead.
+      if (outcome.resultState !== "pending") return null;
+      const eligibility = yield* resendEligibility(outcome, intent);
+      if (!eligibility.eligible) {
+        yield* settleNotExecuted(outcome, eligibility.reason);
+        return null;
+      }
+      // The cap must be durable before the wire: without the outcome store there is nowhere to
+      // record it, and a failed write leaves the same hole, so neither may send.
+      if (options.runOutcomes === undefined) return null;
+      const marked = yield* Effect.result(
+        options.runOutcomes.registerPending({
+          botId: outcome.botId,
+          environmentId: outcome.environmentId,
+          threadId: outcome.threadId,
+          commandId: outcome.commandId,
+          userMessageId: outcome.userMessageId,
+          consumerKind: outcome.consumerKind,
+          consumerRef: outcome.consumerRef,
+          executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
+          executionEpoch: outcome.executionEpoch,
+          executionGeneration: outcome.executionGeneration,
+          evidence: {
+            forwardIntent: {
+              ...intent,
+              resendAttempts: 1,
+              resentAt: DateTime.formatIso(yield* DateTime.now),
+            },
+          },
+        }),
+      );
+      if (marked._tag === "Failure") return null;
+      const resent = yield* Effect.result(
+        executeBotTurnWithServices(turnServices, {
+          botId: outcome.botId,
+          text: intent.text,
+          commandId: outcome.commandId,
+          chatId: intent.chatId,
+          ...(intent.timeoutMs === undefined ? {} : { timeoutMs: intent.timeoutMs }),
+          ...(intent.sessionMode === undefined ? {} : { sessionMode: intent.sessionMode }),
+          ...(intent.source === undefined ? {} : { source: intent.source }),
+        }),
+      );
+      if (resent._tag === "Failure") {
+        yield* markUnknown(
+          outcome,
+          `the intent was not executed, but its resend could not be confirmed: ${errorMessageOf(resent.failure)}`,
+        );
+        return null;
+      }
+      if (options.runOutcomes !== undefined) {
+        yield* options.runOutcomes
+          .registerPending({
+            botId: outcome.botId,
+            environmentId: outcome.environmentId,
+            threadId: resent.success.threadId,
+            commandId: outcome.commandId,
+            userMessageId: outcome.userMessageId,
+            runId: resent.success.runId,
+            consumerKind: outcome.consumerKind,
+            consumerRef: outcome.consumerRef,
+            executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
+            executionEpoch: outcome.executionEpoch,
+            executionGeneration: outcome.executionGeneration,
+          })
+          .pipe(Effect.ignore);
+      }
+      return forwardedIntentSyntheticProjection({
+        runId: resent.success.runId,
+        userMessageId: outcome.userMessageId,
+        replyText: resent.success.replyText,
+        settlement: resent.success.settlement,
+        completedAt: resent.success.settlementCompletedAt ?? null,
+      });
+    }
+    // An unreachable executor says nothing about the run: keep the intent open and ask again,
+    // exactly as the normal pull path keeps an unreadable projection pending.
+    if (status.state === "unreadable") return null;
+    yield* markUnknown(outcome, status.reason);
+    return null;
+  });
+  return (outcome: BotRunOutcomeService.BotRunOutcomeRecord) =>
+    readForwardedOutcomeProjection(outcome).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+      ),
+    );
+};
+
 const isBotActiveCoordinatorOnEnvironment = (
   database: BotPersistence.BotDatabase["Service"],
   botId: string,
@@ -2002,6 +2489,23 @@ export const layerBotTurnContextHook: Layer.Layer<
         yield* Effect.serviceOption(BotGroupService.BotGroupService),
       );
       const environmentId = String(input.environmentId);
+      const outcomeProjectionReader = makeBotRunOutcomeProjectionReader({
+        peerLinks,
+        database,
+        localMachineId: environmentId,
+        turnServices: {
+          environmentId: input.environmentId,
+          database,
+          repository,
+          conversation,
+          threadManagement: Option.getOrUndefined(threadManagement),
+          peerLinks,
+          mirror: Option.getOrUndefined(
+            yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+          ),
+        },
+        runOutcomes: runOutcomes.value,
+      });
       yield* runOutcomes.value
         .reconcileOutcomes({
           environmentId,
@@ -2014,25 +2518,7 @@ export const layerBotTurnContextHook: Layer.Layer<
               threadId,
             ),
           // A run another machine executed is read from that machine (spec §18.1).
-          readOutcomeProjection: (outcome) =>
-            readBotThreadProjection(
-              Option.getOrUndefined(threadManagement),
-              environmentId,
-              outcome.environmentId,
-              outcome.threadId,
-              {
-                read: makeRemoteProjectionReader({
-                  peerLinks,
-                  database,
-                  localMachineId: environmentId,
-                })(
-                  outcome.botId,
-                  outcome.commandId,
-                  outcome.userMessageId,
-                  outcome.answeringRunId ?? outcome.rootRunId,
-                ),
-              },
-            ),
+          readOutcomeProjection: outcomeProjectionReader,
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, environmentId),
           deliverers: makeBotRunOutcomeDeliverers({
@@ -2762,6 +3248,18 @@ export interface BotCoordinatorTurnInput {
   readonly sessionMode?: BotTurnSessionMode | null | undefined;
   /** The real business source of the turn; carried to the executor and back into H's mirror. */
   readonly source?: BotCoordinatorSwitch.BotSwitchTurnSource | null | undefined;
+  /**
+   * When the caller needs H's own result row for a forwarded turn, the intent is persisted before
+   * the executor is asked and enriched with the native identity when the answer arrives.
+   */
+  readonly forwardOutcome?: BotForwardedOutcomeDescriptor | undefined;
+}
+
+export interface BotForwardedOutcomeDescriptor {
+  readonly consumerKind: BotRunOutcomeService.BotRunOutcomeConsumerKind;
+  readonly consumerRef: Readonly<Record<string, unknown>>;
+  readonly userMessageId?: string | undefined;
+  readonly deliverySuppressed?: boolean | undefined;
 }
 
 /** The two per-turn session modes the tool policy understands. */
@@ -3285,9 +3783,42 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
   },
 );
 
+interface ForwardedOutcomeRegistration extends BotForwardedOutcomeDescriptor {
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+  readonly userMessageId: string;
+}
+
 const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWithServices")(
-  function* (services: BotCoordinatorTurnServices, input: BotCoordinatorTurnInput) {
+  function* (
+    services: BotCoordinatorTurnServices,
+    input: BotCoordinatorTurnInput,
+    forwardOutcome?: ForwardedOutcomeRegistration,
+  ) {
     const machineId = String(services.environmentId);
+    const finishWithOutcome = (result: BotCoordinatorTurnResult) =>
+      forwardOutcome === undefined
+        ? Effect.succeed(result)
+        : recordForwardedRunOutcome({
+            runOutcomes: forwardOutcome.runOutcomes,
+            botId: result.botId,
+            commandId: result.commandId,
+            userMessageId: forwardOutcome.userMessageId,
+            consumerKind: forwardOutcome.consumerKind,
+            consumerRef: forwardOutcome.consumerRef,
+            forwarded: result,
+            ...(forwardOutcome.deliverySuppressed === true ? { deliverySuppressed: true } : {}),
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Forwarded run outcome could not be recorded", {
+                    botId: result.botId,
+                    commandId: result.commandId,
+                    cause,
+                  }).pipe(Effect.asVoid),
+            ),
+            Effect.as(result),
+          );
     if (!BotHomeSnapshot.isBotSwitchPeerIdSafe(input.botId)) {
       return yield* botCoordinatorTurnFailure(
         machineId,
@@ -3331,7 +3862,9 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
     );
     // A bot without a coordinator row predates cross-machine coordination: it still runs here.
     if (coordinator === null) {
-      return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
+      return yield* finishWithOutcome(
+        yield* executeLocalCoordinatorTurn(services, { ...input, commandId }),
+      );
     }
     if (
       coordinator.status !== "active" ||
@@ -3350,7 +3883,9 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
         botId: input.botId,
         coordinator,
       });
-      return yield* executeLocalCoordinatorTurn(services, { ...input, commandId });
+      return yield* finishWithOutcome(
+        yield* executeLocalCoordinatorTurn(services, { ...input, commandId }),
+      );
     }
     const activeMachineId = coordinator.active_machine_id;
     if (services.peerLinks === undefined) {
@@ -3452,6 +3987,45 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
             ),
             Effect.orElseSucceed(() => undefined),
           );
+    if (forwardOutcome !== undefined) {
+      const intent: BotForwardIntent = {
+        targetMachineId: activeMachineId,
+        epoch: Number(coordinator.active_epoch),
+        switchId: activeSwitchId,
+        chatId: targetChat.chatId,
+        text: input.text,
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        ...(input.sessionMode === undefined ? {} : { sessionMode: input.sessionMode }),
+        ...(input.source === undefined ? {} : { source: input.source }),
+        ...(targetGeneration === undefined ? {} : { targetGeneration }),
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      };
+      // Durable before the wire: a crash from here on can be recovered by the original command id.
+      yield* forwardOutcome.runOutcomes
+        .registerPending({
+          botId: input.botId,
+          environmentId: activeMachineId,
+          threadId: "",
+          commandId,
+          userMessageId: forwardOutcome.userMessageId,
+          runId: null,
+          consumerKind: forwardOutcome.consumerKind,
+          consumerRef: forwardOutcome.consumerRef,
+          executionEnvironmentId: activeMachineId,
+          executionEpoch: Number(coordinator.active_epoch),
+          executionGeneration: targetGeneration ?? null,
+          evidence: { forwardIntent: intent },
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            botCoordinatorTurnFailure(
+              machineId,
+              `forward intent could not be persisted before sending: ${errorMessageOf(cause)}`,
+              "outcome_registration_failed",
+            ),
+          ),
+        );
+    }
     const result = yield* BotCoordinatorSwitch.executeRemoteBotTurn(
       {
         url: peer.url,
@@ -3474,7 +4048,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
       },
     );
     const mirrored = yield* ingestForwardedChatEvents(services, result);
-    return {
+    return yield* finishWithOutcome({
       botId: result.botId,
       executedOnMachineId: result.machineId,
       chatId: result.chatId,
@@ -3489,7 +4063,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
       // what the turn itself carried.
       settlement: botTurnSettlementKind(result.settlement),
       settlementCompletedAt: result.settlementCompletedAt ?? null,
-    };
+    });
   },
 );
 
@@ -3513,6 +4087,20 @@ export const executeBotTurnOnActiveCoordinator = Effect.fn(
       "bots_disabled",
     );
   }
+  const { forwardOutcome, ...turnInput } = input;
+  const runOutcomes =
+    forwardOutcome === undefined
+      ? undefined
+      : Option.getOrUndefined(
+          yield* Effect.serviceOption(BotRunOutcomeService.BotRunOutcomeService),
+        );
+  if (forwardOutcome !== undefined && runOutcomes === undefined) {
+    return yield* botCoordinatorTurnFailure(
+      String(environmentId),
+      "the run outcome service is unavailable on this machine",
+      "outcome_registration_failed",
+    );
+  }
   return yield* executeBotTurnWithServices(
     {
       environmentId,
@@ -3529,7 +4117,15 @@ export const executeBotTurnOnActiveCoordinator = Effect.fn(
         yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
       ),
     },
-    input,
+    turnInput,
+    forwardOutcome === undefined || runOutcomes === undefined
+      ? undefined
+      : {
+          runOutcomes,
+          ...forwardOutcome,
+          userMessageId:
+            forwardOutcome.userMessageId ?? `bot-switch-user-message:${turnInput.commandId}`,
+        },
   );
 });
 
@@ -4892,6 +5488,24 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   // Every consumer that starts a native run records its outcome here; one reconciler settles
   // them all so automation, connector and group replies share the same terminal-state rules.
   const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+  const outcomeConversation = yield* BotConversationService.BotConversationService;
+  const outcomeProjectionReader = makeBotRunOutcomeProjectionReader({
+    peerLinks,
+    database,
+    localMachineId: String(currentEnvironmentId),
+    turnServices: {
+      environmentId: currentEnvironmentId,
+      database,
+      repository,
+      conversation: outcomeConversation,
+      threadManagement,
+      peerLinks,
+      mirror: Option.getOrUndefined(
+        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+      ),
+    },
+    runOutcomes,
+  });
 
   const runOutcomeStats = database.enabled
     ? yield* runOutcomes
@@ -4904,25 +5518,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
               envId,
               threadId,
             ),
-          readOutcomeProjection: (outcome) =>
-            readBotThreadProjection(
-              threadManagement,
-              String(currentEnvironmentId),
-              outcome.environmentId,
-              outcome.threadId,
-              {
-                read: makeRemoteProjectionReader({
-                  peerLinks,
-                  database,
-                  localMachineId: String(currentEnvironmentId),
-                })(
-                  outcome.botId,
-                  outcome.commandId,
-                  outcome.userMessageId,
-                  outcome.answeringRunId ?? outcome.rootRunId,
-                ),
-              },
-            ),
+          readOutcomeProjection: outcomeProjectionReader,
           canReconcileBot: (botId) =>
             isBotActiveCoordinatorOnEnvironment(database, botId, String(currentEnvironmentId)),
           deliverers: makeBotRunOutcomeDeliverers({
@@ -5102,41 +5698,31 @@ export const makeBotTidyUpModelTurn = (options: {
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         const commandId = `bot-tidy-up:${NodeCrypto.randomUUID()}`;
         // `reply_only` travels with the intent, so the relocated bot keeps its tool-free mode.
-        const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-          botId: bot.botId,
-          text: input.prompt,
-          commandId,
-          chatId: upkeepChat.chatId,
-          sessionMode: "reply_only",
-          timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
-        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        // #6: a forwarded tidy-up turn gets its own H-side result row, like every other branch.
-        // H applies the returned ops and advances the watermark itself, so delivery is H's own
-        // write and a later scan must not try to re-deliver it.
-        yield* recordForwardedRunOutcome({
-          runOutcomes,
-          botId: bot.botId,
-          commandId,
-          userMessageId: forwarded.userMessageId,
-          consumerKind: "automation",
-          consumerRef: {
-            kind: "tidy-up",
+        const forwarded = yield* executeBotTurnWithServices(
+          coordinatorTurnServices,
+          {
             botId: bot.botId,
-            chatId: forwarded.chatId,
+            text: input.prompt,
+            commandId,
+            chatId: upkeepChat.chatId,
+            sessionMode: "reply_only",
+            timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
           },
-          forwarded,
-          deliverySuppressed: true,
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning("Forwarded tidy-up outcome could not be recorded", {
-                  botId: bot.botId,
-                  commandId,
-                  cause,
-                }),
-          ),
-        );
+          {
+            runOutcomes,
+            consumerKind: "automation",
+            consumerRef: {
+              kind: "tidy-up",
+              botId: bot.botId,
+              chatId: upkeepChat.chatId,
+              ...(input.baseVersion === undefined ? {} : { baseVersion: input.baseVersion }),
+              ...(input.clientRequestId === undefined
+                ? {}
+                : { clientRequestId: input.clientRequestId }),
+            },
+            userMessageId: `bot-switch-user-message:${commandId}`,
+          },
+        ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         return forwarded.replyText;
       }
       // Tidy-up runs in its own hidden reply-only chat, never in the owner's Home chat.
@@ -5550,41 +6136,30 @@ export const makeBotLookAroundDispatcher = (options: {
           .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
           .join("\n\n");
         const commandId = `bot-look-around:${input.runId}`;
-        const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-          botId: bot.botId,
-          text,
-          commandId,
-          chatId: activeChat.chatId,
-          // A look keeps its read-only mode on whichever machine runs it.
-          sessionMode: "look_around",
-          source: "look_around",
-        }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        // #6: the look's own H-side result, so a lost reply is reconciled rather than re-fired.
-        yield* recordForwardedRunOutcome({
-          runOutcomes,
-          botId: bot.botId,
-          commandId,
-          userMessageId: forwarded.userMessageId,
-          consumerKind: "look_around",
-          consumerRef: {
-            automationRunId: input.runId,
+        const forwarded = yield* executeBotTurnWithServices(
+          coordinatorTurnServices,
+          {
             botId: bot.botId,
-            chatId: forwarded.chatId,
-            focus: input.focus,
-            ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+            text,
+            commandId,
+            chatId: activeChat.chatId,
+            // A look keeps its read-only mode on whichever machine runs it.
+            sessionMode: "look_around",
+            source: "look_around",
           },
-          forwarded,
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning("Forwarded look-around outcome could not be recorded", {
-                  botId: bot.botId,
-                  automationRunId: input.runId,
-                  cause,
-                }),
-          ),
-        );
+          {
+            runOutcomes,
+            consumerKind: "look_around",
+            consumerRef: {
+              automationRunId: input.runId,
+              botId: bot.botId,
+              chatId: activeChat.chatId,
+              focus: input.focus,
+              ...(input.nextDueAt === undefined ? {} : { nextDueAt: input.nextDueAt }),
+            },
+            userMessageId: `bot-switch-user-message:${commandId}`,
+          },
+        ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
         return {
           environmentId: forwarded.executedOnMachineId,
           threadId: forwarded.threadId,
@@ -5824,38 +6399,26 @@ export const layerServerIntegrations: Layer.Layer<
             coordinator !== null &&
             coordinator.active_machine_id !== String(currentEnvironmentId)
           ) {
-            const forwarded = yield* executeBotTurnWithServices(coordinatorTurnServices, {
-              botId: bot.botId,
-              text,
-              commandId,
-              chatId: chat.chatId,
-              source: "automation",
-            }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-            // #6: a forwarded run needs its own H-side result row, or a lost reply leaves the
-            // automation with nothing to reconcile and a frozen action to re-fire.
-            yield* recordForwardedRunOutcome({
-              runOutcomes,
-              botId: bot.botId,
-              commandId,
-              userMessageId: forwarded.userMessageId,
-              consumerKind: "automation",
-              consumerRef: {
-                automationRunId: input.run.runId,
-                automationId: input.automation.automationId,
-                wakeBot: input.wakeBot,
+            const forwarded = yield* executeBotTurnWithServices(
+              coordinatorTurnServices,
+              {
+                botId: bot.botId,
+                text,
+                commandId,
+                chatId: chat.chatId,
+                source: "automation",
               },
-              forwarded,
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.interrupt
-                  : Effect.logWarning("Forwarded automation outcome could not be recorded", {
-                      botId: bot.botId,
-                      automationRunId: input.run.runId,
-                      cause,
-                    }),
-              ),
-            );
+              {
+                runOutcomes,
+                consumerKind: "automation",
+                consumerRef: {
+                  automationRunId: input.run.runId,
+                  automationId: input.automation.automationId,
+                  wakeBot: input.wakeBot,
+                },
+                userMessageId: `bot-switch-user-message:${commandId}`,
+              },
+            ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
             return {
               environmentId: forwarded.executedOnMachineId,
               threadId: forwarded.threadId,

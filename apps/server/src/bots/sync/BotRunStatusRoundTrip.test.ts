@@ -1,12 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { EnvironmentId } from "@t3tools/contracts";
+import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import type * as PlatformError from "effect/PlatformError";
@@ -14,6 +15,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
@@ -174,7 +176,27 @@ const executorHandler = (env: TestEnv, options: { readonly withBotDatabase: bool
         }).pipe(Effect.provide(databaseBuilt), Effect.orDie)
       : undefined;
 
+    const receipts = {
+      insertIfAbsent: () => Effect.succeed(false),
+      upsert: () => Effect.void,
+      getByCommandId: (commandId: CommandId) =>
+        Effect.succeed(
+          String(commandId) === COMMAND
+            ? Option.some({
+                commandId: CommandId.make(COMMAND),
+                threadId: ThreadId.make(THREAD),
+                commandType: "message.dispatch",
+                acceptedAt: DateTime.makeUnsafe(COMPLETED_AT_MILLIS),
+                resultSequence: 0,
+                status: "accepted" as const,
+                error: null,
+              })
+            : Option.none(),
+        ),
+      getProjectByCommandId: () => Effect.succeedNone,
+    } as unknown as CommandReceiptStore.CommandReceiptStoreV2Shape;
     const base = Layer.mergeAll(
+      Layer.succeed(CommandReceiptStore.CommandReceiptStoreV2, receipts),
       Layer.succeed(EnvironmentAuth.EnvironmentAuth, authFor(HOME)),
       Layer.succeed(ThreadManagementService.ThreadManagementService, threadManagement),
       identity,
@@ -425,6 +447,65 @@ it.effect("a run-scoped route fails closed when it cannot prove which bot owns a
       assert.deepStrictEqual(interrupts, []);
     }),
   ),
+);
+
+it.effect(
+  "a command id alone resolves the accepted thread, and an absent receipt says not executed",
+  () =>
+    withEnv((env) =>
+      Effect.gen(function* () {
+        const { handler, dispose } = yield* executorHandler(env, { withBotDatabase: true });
+        const fetchImpl = fetcher((request) => handler(request));
+        const requestFor = (commandId: string) =>
+          BotSwitchRequest.makeBotSwitchRequest({
+            purpose: "run-status",
+            issuer: HOME,
+            targetMachineId: EXECUTOR,
+            botId: BOT,
+            epoch: EPOCH,
+            switchId: SWITCH,
+            expiresAt: FAR_FUTURE,
+            commandId,
+          });
+        const readable = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+          {
+            url: "http://executor.test",
+            request: requestFor(COMMAND),
+            fetchImpl,
+          },
+          {
+            botId: BOT,
+            commandId: COMMAND,
+            userMessageId: "u-roundtrip",
+            issuer: HOME,
+            expectedEpoch: EPOCH,
+          },
+        );
+        assert.equal(readable.state, "readable");
+        if (readable.state !== "readable") return;
+        assert.equal(readable.threadId, THREAD);
+        assert.deepStrictEqual(readable.runs.map((run) => run.id).sort(), [
+          "run-roundtrip",
+          "run-roundtrip-2",
+        ]);
+
+        const missing = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+          {
+            url: "http://executor.test",
+            request: requestFor("bot-look-around:never-accepted"),
+            fetchImpl,
+          },
+          {
+            botId: BOT,
+            commandId: "bot-look-around:never-accepted",
+            issuer: HOME,
+            expectedEpoch: EPOCH,
+          },
+        );
+        yield* Effect.promise(() => dispose());
+        assert.equal(missing.state, "not_executed");
+      }),
+    ),
 );
 
 // Keeps the context import meaningful if the harness is extended to capture services.

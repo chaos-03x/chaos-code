@@ -622,6 +622,11 @@ export interface RegisterBotRunOutcomeInput {
   readonly bindingId?: string | null | undefined;
   readonly controlVersion?: number | null | undefined;
   readonly originActionId?: string | null | undefined;
+  /**
+   * Extra durable evidence written with the pending row (for example the forwarded execution
+   * intent H must be able to recover from after a crash). Merged into existing pending rows.
+   */
+  readonly evidence?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface SettleBotRunOutcomeInput {
@@ -1021,6 +1026,12 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           const userMessageId = existing.userMessageId ?? trimmedOrNull(input.userMessageId);
           const rootRunId = existing.rootRunId ?? trimmedOrNull(input.runId);
           const answeringRunId = existing.answeringRunId ?? trimmedOrNull(input.runId);
+          // A forwarded intent is registered before the executor answers, when the native thread
+          // is not known yet. The later registration fills it in; a known thread is never replaced.
+          const threadId =
+            existing.threadId.trim().length === 0 && input.threadId.trim().length > 0
+              ? input.threadId.trim()
+              : existing.threadId;
           const executionEnvironmentId =
             existing.executionEnvironmentId ??
             trimmedOrNull(input.executionEnvironmentId) ??
@@ -1032,23 +1043,35 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           const bindingId = existing.bindingId ?? trimmedOrNull(input.bindingId);
           const controlVersion = existing.controlVersion ?? input.controlVersion ?? null;
           const originActionId = existing.originActionId ?? trimmedOrNull(input.originActionId);
+          const evidence =
+            input.evidence === undefined
+              ? existing.evidence
+              : { ...existing.evidence, ...input.evidence };
+          const evidenceJson =
+            input.evidence === undefined
+              ? serializeJson(existing.evidence)
+              : serializeJson(evidence);
+          const existingEvidenceJson = serializeJson(existing.evidence);
           if (
             userMessageId === existing.userMessageId &&
             rootRunId === existing.rootRunId &&
             answeringRunId === existing.answeringRunId &&
+            threadId === existing.threadId &&
             executionEnvironmentId === existing.executionEnvironmentId &&
             executionEpoch === existing.executionEpoch &&
             executionGeneration === existing.executionGeneration &&
             bindingVersion === existing.bindingVersion &&
             bindingId === existing.bindingId &&
             controlVersion === existing.controlVersion &&
-            originActionId === existing.originActionId
+            originActionId === existing.originActionId &&
+            evidenceJson === existingEvidenceJson
           ) {
             return existing;
           }
           const rows = yield* sql<BotRunOutcomeRow>`
             UPDATE bot_run_outcomes
             SET
+              thread_id = ${threadId},
               user_message_id = ${userMessageId},
               root_run_id = ${rootRunId},
               answering_run_id = ${answeringRunId},
@@ -1059,6 +1082,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
               binding_id = ${bindingId},
               control_version = ${controlVersion},
               origin_action_id = ${originActionId},
+              evidence_json = ${evidenceJson},
               updated_at = ${nowIso}
             WHERE outcome_id = ${existing.outcomeId} AND result_state = 'pending'
             RETURNING *
@@ -1135,7 +1159,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
             NULL,
             NULL,
             NULL,
-            NULL
+            ${input.evidence === undefined ? null : serializeJson(input.evidence)}
           )
           ON CONFLICT (command_id, consumer_kind) DO NOTHING
           RETURNING *
@@ -1194,7 +1218,10 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           return { status: "stale" as const, outcome: current };
         }
         const terminal = input.resultState !== "unknown";
-        const priorEvidence = current.evidence;
+        // A terminal result no longer needs the resend payload H kept while the intent was open;
+        // an `unknown` row keeps it so a later scan can still verify or resend by commandId.
+        const priorEvidence: Record<string, unknown> = { ...current.evidence };
+        if (terminal) delete priorEvidence.forwardIntent;
         // A local settlement that still owes a delivery says so here, so a crash between this
         // commit and the delivery can be finished by a later scan. A restore freeze does not, so
         // it is never re-delivered.
@@ -1536,7 +1563,12 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     const readProjection = Effect.fn("BotRunOutcomeService.readProjection")(function* (
       outcome: BotRunOutcomeRecord,
     ) {
-      const key = `${outcome.environmentId}\u0000${outcome.threadId}`;
+      // A forwarded intent row has no thread id yet; its projection is about one command, never the
+      // empty thread every other open intent shares.
+      const key =
+        outcome.threadId.length === 0
+          ? `${outcome.environmentId}\u0000command:${outcome.commandId}`
+          : `${outcome.environmentId}\u0000${outcome.threadId}`;
       const cached = projectionCache.get(key);
       if (cached !== undefined) return cached;
       const readOnce: Effect.Effect<BotNativeThreadProjection | null, unknown> = Effect.suspend(
