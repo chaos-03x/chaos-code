@@ -3988,9 +3988,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const loadWorkspaceFor = async (
     botId: BotId,
     options: { readonly fresh?: boolean; readonly retried?: boolean } = {},
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null) return false;
     const invoker = defaultInvokerFor(environmentId);
     const token = beginRequest(environmentId, `bots.workspace:${botId}`, botId);
     const run = () => invoker.workspaceGet({ botId });
@@ -3999,16 +3999,15 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       options.fresh === true
         ? await run()
         : await dedupeRead(environmentId, botQueryKeys.detail(botId), run);
-    if (!canApply(token)) return;
+    if (!canApply(token)) return false;
     if (!result.ok) {
       reportActionFailure(result.error);
-      return;
+      return false;
     }
     const watermark = Math.max(environmentGuard.latestSeq(), changesSync?.getCursor() ?? 0);
     if (result.value.changeSeq < watermark && options.retried !== true) {
       // The snapshot predates a change already applied/polled: discard it and fetch a fresh one.
-      await loadWorkspaceFor(botId, { fresh: true, retried: true });
-      return;
+      return loadWorkspaceFor(botId, { fresh: true, retried: true });
     }
     environmentGuard.observeSnapshotSeq(result.value.changeSeq);
     changesSync?.observeSnapshotSeq(result.value.changeSeq);
@@ -4019,6 +4018,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         snapshot: result.value,
       }),
     }));
+    return true;
   };
 
   const loadGroupsData = async (): Promise<void> => {
@@ -5569,6 +5569,17 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           ? input.expectedEpoch
           : null;
       const sourceOffline = input.sourceOffline === true;
+      const originEnvironmentId = environmentId;
+      const originSelectedBotId = get().controller.selectedBotId;
+      const originToken = beginRequest(
+        environmentId,
+        `bots.switch.move:${String(botId)}`,
+        originSelectedBotId ?? undefined,
+      );
+      const isOriginCurrent = (): boolean =>
+        get().controller.environmentId === originEnvironmentId &&
+        get().controller.selectedBotId === originSelectedBotId &&
+        canApply(originToken);
       const intentKey = [
         String(botId),
         target,
@@ -5584,11 +5595,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         ...(sourceOffline ? { sourceOffline: true } : {}),
       });
       if (!result.ok) {
-        reportActionFailure(result.error);
+        if (isOriginCurrent()) reportActionFailure(result.error);
         return result;
       }
       // Settled move: a later identical move is a new intent, not a replay.
       idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
+      if (!isOriginCurrent()) return result;
       const movedState = result.value.state;
       const moveNotice =
         result.value.revokedSource === false
@@ -5624,7 +5636,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         };
       });
       if (get().controller.selectedBotId === botId) {
-        await loadWorkspaceFor(botId, { fresh: true });
+        const workspaceLoaded = await loadWorkspaceFor(botId, { fresh: true });
+        if (!isOriginCurrent()) return result;
         set((state) => {
           const current = state.controller.coordinatorState;
           const keepCurrent =
@@ -5637,7 +5650,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
             controller: {
               ...state.controller,
               ...(keepCurrent ? {} : { coordinatorState: movedState }),
-              notice: moveNotice,
+              ...(workspaceLoaded ? { notice: moveNotice } : {}),
             },
           };
         });

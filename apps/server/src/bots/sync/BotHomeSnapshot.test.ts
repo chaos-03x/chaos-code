@@ -2807,6 +2807,83 @@ it.effect(
     ),
 );
 
+it.effect("forwarded local turns force proactive target chats into approval-required/plan", () =>
+  withTestEnv(() =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      const bot = yield* repository.createBot({ botId: "bot-proactive-modes", name: "Modes" });
+      const ensureOptions: Array<unknown> = [];
+      const execute = BotSwitchPeerHttp.makeExecuteLocalTurn({
+        localMachineId: "machine-A",
+        repository,
+        conversation: {
+          ensureChatReady: (_botId: string, chatId: string, options?: unknown) => {
+            ensureOptions.push(options);
+            return Effect.succeed({
+              threadId: "thread-proactive",
+              generation: 1,
+              chat: { chatId },
+            });
+          },
+          getChatLocation: () => Effect.succeedNone,
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+        >[0]["conversation"],
+        threadManagement: {
+          getThreadShell: () => Effect.succeed({ projectId: "project-proactive" }),
+          sendToThread: () => Effect.succeed({ run: { id: "run-proactive" } }),
+          waitForThread: () => Effect.succeed({ timedOut: false, messages: [] }),
+          getThreadProjection: () =>
+            Effect.succeed({
+              runs: [{ id: "run-proactive", status: "completed" as const }],
+              messages: [
+                {
+                  id: "message-proactive",
+                  role: "assistant" as const,
+                  runId: "run-proactive",
+                  text: "Done",
+                  streaming: false,
+                },
+              ],
+            }),
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+        >[0]["threadManagement"],
+      });
+      yield* execute({
+        targetMachineId: "machine-A",
+        botId: bot.botId,
+        expectedEpoch: 1,
+        commandId: "cmd-proactive-look",
+        text: "look around",
+        target: {
+          chatId: "chat-proactive-look",
+          kind: "side",
+          title: "Look around",
+          metadata: { proactiveKind: "look_around", hidden: true, sessionMode: "look_around" },
+        },
+      });
+      yield* execute({
+        targetMachineId: "machine-A",
+        botId: bot.botId,
+        expectedEpoch: 1,
+        commandId: "cmd-proactive-tidy",
+        text: "tidy up",
+        target: {
+          chatId: "chat-proactive-tidy",
+          kind: "side",
+          title: "Memory upkeep",
+          metadata: { proactiveKind: "tidy_up", hidden: true, sessionMode: "reply_only" },
+        },
+      });
+      assert.deepEqual(ensureOptions, [
+        { runtimeMode: "approval-required", interactionMode: "plan" },
+        { runtimeMode: "approval-required", interactionMode: "plan" },
+      ]);
+    }),
+  ),
+);
+
 it.effect("forwarded local turns refuse paused and archived bots", () =>
   withTestEnv(() =>
     Effect.gen(function* () {
@@ -3798,6 +3875,37 @@ it.effect(
         });
         assert.equal(mappedError.status, 409);
         assert.equal((mappedError.body as { readonly error: string }).error, "epoch_stale");
+
+        for (const [code, status] of [
+          ["not_home", 403],
+          ["authority_rejected", 409],
+        ] as const) {
+          const failingCodeHome = Home.createBotSwitchPeerHttpHandler({
+            machineId: "machine-H",
+            snapshotTarget: { stateDir },
+            probeLocalCapabilities: probe,
+            executeHomeMcp: () =>
+              Effect.fail(
+                new Home.BotSwitchPeerError({
+                  machineId: "machine-B",
+                  operation: "executeHomeMcp",
+                  reason: `home refused ${code}`,
+                  code,
+                }),
+              ),
+          });
+          const mappedCode = yield* failingCodeHome({
+            method: "POST",
+            path: Home.BOT_SWITCH_HOME_MCP_PATH,
+            headers: {},
+            body: JSON.stringify(homeMcpBody()),
+            authenticatedPeer: peerB,
+            verifiedRequest: homeMcpVerified,
+          });
+          assert.equal(mappedCode.status, status, code);
+          assert.equal((mappedCode.body as { readonly error: string }).error, code);
+          assert.equal((mappedCode.body as { readonly code: string }).code, code);
+        }
 
         const chatCalls: Array<Home.BotSwitchPeerEnsureChatInput> = [];
         const chatHandler = Home.createBotSwitchPeerHttpHandler({

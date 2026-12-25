@@ -4399,6 +4399,19 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botCreate]: (input) =>
           botWrite(
             Effect.gen(function* () {
+              const requestedTargetMachineId = (
+                input.defaultMachine ??
+                input.preferredEnvironmentId ??
+                ""
+              ).trim();
+              const moveToRemoteDefault =
+                requestedTargetMachineId.length > 0 &&
+                requestedTargetMachineId !== String(currentEnvironmentId)
+                  ? yield* peerLinks.resolve(EnvironmentId.make(requestedTargetMachineId)).pipe(
+                      Effect.as(true),
+                      Effect.orElseSucceed(() => false),
+                    )
+                  : false;
               const created = yield* botConversation.createBot({
                 callerNamespace: botCallerNamespace,
                 ...(input.name === undefined ? {} : { name: input.name }),
@@ -4420,19 +4433,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(input.modelSelection === undefined || input.modelSelection === null
                   ? {}
                   : { modelSelection: input.modelSelection }),
+                ...(moveToRemoteDefault ? { deferHomeThread: true } : {}),
               });
               yield* registerLocalCoordinator(created.bot.botId);
-              const targetMachineId = (
-                input.defaultMachine ??
-                input.preferredEnvironmentId ??
-                ""
-              ).trim();
+              const targetMachineId = requestedTargetMachineId;
               if (targetMachineId.length > 0 && targetMachineId !== String(currentEnvironmentId)) {
-                const linked = yield* peerLinks.resolve(EnvironmentId.make(targetMachineId)).pipe(
-                  Effect.as(true),
-                  Effect.orElseSucceed(() => false),
-                );
-                if (!linked) {
+                if (!moveToRemoteDefault) {
                   yield* Effect.logWarning(
                     "Bot created on this machine; its default machine is not reachable, keeping it local",
                     { botId: created.bot.botId, targetMachineId },
@@ -4459,6 +4465,37 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     peerLinks,
                     environmentId: currentEnvironmentId,
                   });
+                  // The initial greeting is Home's delivery, aimed at the remote default machine
+                  // before the switch: the move's coordinator-wake cancellation must spare it and
+                  // H's home-authority drain then runs it on the new coordinator.
+                  const markFirstGreetingForRemote = Effect.gen(function* () {
+                    const nowIso = DateTime.formatIso(yield* DateTime.now);
+                    yield* botDatabase.transaction(
+                      Effect.flatMap(
+                        SqlClient.SqlClient,
+                        (sql) =>
+                          sql`
+                            UPDATE bot_outbox_actions
+                            SET authority = 'home',
+                              target_environment_id = ${targetMachineId},
+                              updated_at = ${nowIso}
+                            WHERE bot_id = ${created.bot.botId}
+                              AND command_type = 'first.greeting'
+                              AND status = 'pending'
+                          `,
+                      ),
+                    );
+                  }).pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.interrupt
+                        : Effect.logWarning(
+                            "Bot created but its first greeting could not be marked as Home authority",
+                            { botId: created.bot.botId, targetMachineId, cause },
+                          ),
+                    ),
+                  );
+                  yield* markFirstGreetingForRemote;
                   const moved = yield* botCoordinatorSwitch
                     .moveBot({
                       botId: created.bot.botId,
@@ -4478,7 +4515,38 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                             ).pipe(Effect.as({ ok: false as const, result: null })),
                       ),
                     );
-                  if (!moved.ok || moved.result === null) return created;
+                  if (!moved.ok || moved.result === null) {
+                    // Keep the greeting deliverable on this machine if the move failed.
+                    yield* Effect.gen(function* () {
+                      const nowIso = DateTime.formatIso(yield* DateTime.now);
+                      yield* botDatabase.transaction(
+                        Effect.flatMap(
+                          SqlClient.SqlClient,
+                          (sql) =>
+                            sql`
+                              UPDATE bot_outbox_actions
+                              SET authority = 'coordinator',
+                                target_environment_id = ${String(currentEnvironmentId)},
+                                updated_at = ${nowIso}
+                              WHERE bot_id = ${created.bot.botId}
+                                AND command_type = 'first.greeting'
+                                AND status = 'pending'
+                            `,
+                        ),
+                      );
+                    }).pipe(
+                      Effect.catchCause((cause) =>
+                        Cause.hasInterruptsOnly(cause)
+                          ? Effect.interrupt
+                          : Effect.logWarning(
+                              "Bot move failed and its first greeting authority could not be restored",
+                              { botId: created.bot.botId, targetMachineId, cause },
+                            ),
+                      ),
+                    );
+                    const homeChat = yield* openHomeChatBestEffort(created.bot.botId);
+                    return homeChat === null ? created : { ...created, homeChat };
+                  }
                   const synced = yield* syncMovedHomeChatBinding(created.bot.botId, moved.result);
                   if (synced !== null) return { ...created, homeChat: synced };
                   const homeChat = yield* openHomeChatBestEffort(created.bot.botId);
@@ -5574,21 +5642,18 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botWrite(
             Effect.gen(function* () {
               const switchId = yield* random.uuidV4().pipe(Effect.orDie);
-              // A real move to another machine needs a link to it; a local target keeps failing
-              // honestly instead of handing the switch service a transport it cannot use.
-              const peerTransport =
-                String(input.targetEnvironmentId) === String(currentEnvironmentId)
-                  ? undefined
-                  : BotRuntimeLayer.makePeerLinksBotSwitchTransport({
-                      peerLinks,
-                      environmentId: currentEnvironmentId,
-                    });
+              // A move back to this machine still needs the peer transport for its remote source's
+              // schedule demotion and revocation; a local target is activated in-process.
+              const peerTransport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
+                peerLinks,
+                environmentId: currentEnvironmentId,
+              });
               const result = yield* botCoordinatorSwitch.moveBot({
                 botId: input.botId,
                 targetMachineId: input.targetEnvironmentId,
                 switchId,
                 homeSnapshot: botHomeSnapshot,
-                ...(peerTransport === undefined ? {} : { peerTransport }),
+                peerTransport,
                 ...(input.clientRequestId === undefined
                   ? {}
                   : { clientRequestId: input.clientRequestId }),

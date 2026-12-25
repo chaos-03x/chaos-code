@@ -94,6 +94,7 @@ import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
+import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotHomeWriteIntentDelivery from "../sync/BotHomeWriteIntentDelivery.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
@@ -1045,7 +1046,7 @@ const HOME_MCP_WORK_ALLOWED_OPERATIONS: ReadonlySet<BotHomeSnapshot.BotHomeMcpOp
   "worker.report",
 ]);
 
-const assertHomeMcpRoleAllows = (
+export const assertBotMcpOperationRoleAllows = (
   roleKind: "conversation" | "work",
   operation: BotHomeSnapshot.BotHomeMcpOperation,
 ): Effect.Effect<void, OrchestratorMcpFailure> =>
@@ -2103,6 +2104,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   // Maintenance restores replace the whole bot store; write tools fail fast instead of racing
   // the swap. Captured at construction and re-resolved per call for standalone harnesses.
   const maintenanceGateAtMake = yield* Effect.serviceOption(BotMaintenanceGate);
+  const authorityLockAtMake = yield* Effect.serviceOption(
+    BotCoordinatorSwitch.BotSwitchAuthorityLock,
+  );
   const withMaintenanceWrite = Effect.fn("BotMcpService.withMaintenanceWrite")(function* <A, E, R>(
     effect: Effect.Effect<A, E, R>,
   ) {
@@ -2243,7 +2247,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     readonly payload: unknown;
   }): Effect.fn.Return<A, OrchestratorMcpFailure> {
     const { operation, mode, scope, binding, authority, payload } = input;
-    yield* assertHomeMcpRoleAllows(binding.roleKind, operation);
+    yield* assertBotMcpOperationRoleAllows(binding.roleKind, operation);
     const switchId =
       operation === "worker.report" && binding.roleKind === "work"
         ? (authority.activeSwitchId ?? "worker-report")
@@ -2308,6 +2312,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const binding = yield* resolveBindingWithSql(sql, scope, mode, options?.access);
           yield* assertClaims(binding, input);
           yield* assertSessionModeAllows(mode, binding.sessionMode);
+          yield* assertBotMcpOperationRoleAllows(binding.roleKind, operation);
           const route = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
             botId: binding.botId,
             localMachineId: String(binding.environmentId),
@@ -2358,6 +2363,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const binding = yield* resolveBindingWithSql(sql, scope, mode, access);
           yield* assertClaims(binding, input);
           yield* assertSessionModeAllows(mode, binding.sessionMode);
+          yield* assertBotMcpOperationRoleAllows(binding.roleKind, operation);
           const route = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
             botId: binding.botId,
             localMachineId: String(binding.environmentId),
@@ -2884,6 +2890,27 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     const undone = yield* withHomeRoutedBot("memory.undo", "write", scope, input, (sql, binding) =>
       undoMemoryWithSql(sql, binding, input),
     );
+    // A remote undo runs on Home; mirror its returned content and revision into this machine's
+    // read-only bot_home_files copy so bot_memory_read here immediately sees the reverted file
+    // and the next write's baseVersion matches Home. Local undo already wrote the same row.
+    yield* database
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+            VALUES (
+              ${undone.botId}, ${undone.path}, ${undone.content},
+              ${undone.createdAt}, ${undone.revision}
+            )
+            ON CONFLICT(bot_id, path) DO UPDATE SET
+              content = excluded.content,
+              updated_at = excluded.updated_at,
+              revision = excluded.revision
+          `,
+        ),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
     // Same as writeMemory: a replay re-syncs, which is a no-op unless an earlier sync failed.
     yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
     return undone;
@@ -4314,6 +4341,105 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     return yield* suggestWithBinding(route.binding, input);
   });
 
+  /**
+   * Re-checks the coordinator authority fence inside the same SQLite write transaction that
+   * commits a Home MCP mutation, so a switch that commits after the peer route's pre-check cannot
+   * let a stale epoch/switch write land. The only exception is an in-flight worker report whose
+   * worker thread is still bot-managed on this Home.
+   */
+  const assertHomeMcpAuthorityFenceWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    input: {
+      readonly botId: string;
+      readonly issuer: string;
+      readonly epoch: number;
+      readonly switchId: string;
+      readonly operation: BotHomeSnapshot.BotHomeMcpOperation;
+      readonly roleKind: "conversation" | "work";
+      readonly bindingId: string;
+      readonly environmentId: string;
+      readonly threadId: string;
+    },
+  ): Effect.fn.Return<void, OrchestratorMcpFailure | SqlError> {
+    if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
+      const hasSwitchColumn = yield* tableHasColumnWithSql(
+        sql,
+        "bot_coordinator_state",
+        "active_switch_id",
+      );
+      const rows = hasSwitchColumn
+        ? yield* sql<{
+            readonly active_machine_id: string;
+            readonly active_epoch: number;
+            readonly status: string;
+            readonly active_switch_id: string | null;
+          }>`
+            SELECT active_machine_id, active_epoch, status, active_switch_id
+            FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `
+        : yield* sql<{
+            readonly active_machine_id: string;
+            readonly active_epoch: number;
+            readonly status: string;
+            readonly active_switch_id: null;
+          }>`
+            SELECT active_machine_id, active_epoch, status, NULL AS active_switch_id
+            FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `;
+      const row = rows[0];
+      if (
+        row !== undefined &&
+        row.status === "active" &&
+        row.active_machine_id === input.issuer &&
+        Number(row.active_epoch) === input.epoch &&
+        row.active_switch_id === input.switchId
+      ) {
+        return;
+      }
+    }
+    if (input.operation === "worker.report" && input.roleKind === "work") {
+      const bindingId = input.bindingId.trim();
+      if (
+        bindingId.length > 0 &&
+        (yield* tableExistsWithSql(sql, "bot_workers")) &&
+        (yield* tableExistsWithSql(sql, "bot_thread_control"))
+      ) {
+        const workers = yield* sql<{ readonly worker_id: string }>`
+          SELECT w.worker_id
+          FROM bot_workers w
+          JOIN bot_thread_control c
+            ON c.thread_id = w.worker_thread_id
+           AND c.bot_id = w.bot_id
+           AND c.binding_id = w.binding_id
+           AND (
+             c.environment_id = w.worker_environment_id
+             OR c.environment_id = w.target_environment_id
+           )
+          WHERE w.bot_id = ${input.botId}
+            AND w.binding_id = ${bindingId}
+            AND w.worker_thread_id = ${input.threadId}
+            AND (
+              w.worker_environment_id = ${input.environmentId}
+              OR w.target_environment_id = ${input.environmentId}
+            )
+            AND c.state = 'bot_managed'
+            AND c.bot_id = ${input.botId}
+            AND c.binding_id = ${bindingId}
+          LIMIT 1
+        `;
+        if (workers.length > 0) return;
+      }
+    }
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `Bot ${input.botId} coordinator authority changed before ${input.operation} could commit; refusing the stale epoch/switch write.`,
+    });
+  });
+
   const executeTrustedHomeMcp = Effect.fn("BotMcpService.executeTrustedHomeMcp")(function* (
     input: BotHomeSnapshot.BotSwitchPeerHomeMcpInput,
   ) {
@@ -4337,7 +4463,27 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           `Home MCP operation ${input.operation} requires mode ${expectedMode}, not ${input.mode}.`,
         );
       }
-      yield* assertHomeMcpRoleAllows(input.roleKind, input.operation);
+      const authorityFence: BotHomeSnapshot.BotHomeMcpAuthorityFence = input.authorityFence ?? {
+        issuer: input.environmentId,
+        epoch: input.epoch,
+        switchId: input.switchId,
+        operation: input.operation,
+        roleKind: input.roleKind,
+        bindingId: input.bindingId ?? "",
+      };
+      if (
+        authorityFence.issuer !== input.environmentId ||
+        authorityFence.epoch !== input.epoch ||
+        authorityFence.switchId !== input.switchId ||
+        authorityFence.operation !== input.operation ||
+        authorityFence.roleKind !== input.roleKind ||
+        (authorityFence.bindingId ?? "") !== (input.bindingId ?? "")
+      ) {
+        return yield* invalidRequest(
+          "The Home MCP authority fence does not match the trusted execution request.",
+        );
+      }
+      yield* assertBotMcpOperationRoleAllows(input.roleKind, input.operation);
       yield* assertSessionModeAllows(input.mode, input.sessionMode);
       if (
         input.mode === "write" &&
@@ -4406,12 +4552,59 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         issuedAt: 0,
         capabilities: new Set(["orchestration"]),
       };
+      const verifyAuthorityFence = (sql: SqlClient.SqlClient) =>
+        assertHomeMcpAuthorityFenceWithSql(sql, {
+          botId: input.botId,
+          issuer: authorityFence.issuer,
+          epoch: authorityFence.epoch,
+          switchId: authorityFence.switchId,
+          operation: authorityFence.operation,
+          roleKind: authorityFence.roleKind,
+          bindingId: authorityFence.bindingId ?? input.bindingId ?? "",
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+        });
       const runSql = <A, E extends OrchestratorMcpFailure | SqlError>(
         effect: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>,
       ) =>
         database
-          .transaction(Effect.flatMap(SqlClient.SqlClient, effect))
+          .transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* verifyAuthorityFence(sql);
+              return yield* effect(sql);
+            }),
+          )
           .pipe(Effect.mapError(mapStorageFailure));
+      const runFenced = <A, E extends OrchestratorMcpFailure | SqlError, R>(
+        effect: Effect.Effect<A, E, R>,
+      ) =>
+        database
+          .transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* verifyAuthorityFence(sql);
+              return yield* effect;
+            }),
+          )
+          .pipe(Effect.mapError(mapStorageFailure));
+      const runLockedFence = Effect.fn("BotMcpService.runLockedFence")(function* <
+        A,
+        E extends OrchestratorMcpFailure | SqlError,
+        R,
+      >(effect: Effect.Effect<A, E, R>) {
+        const lock = Option.isSome(authorityLockAtMake)
+          ? authorityLockAtMake
+          : yield* Effect.serviceOption(BotCoordinatorSwitch.BotSwitchAuthorityLock);
+        const runWithFence = Effect.gen(function* () {
+          yield* database
+            .transaction(Effect.flatMap(SqlClient.SqlClient, verifyAuthorityFence))
+            .pipe(Effect.mapError(mapStorageFailure));
+          return yield* effect;
+        });
+        if (Option.isNone(lock)) return yield* runWithFence;
+        return yield* lock.value.withLock(runWithFence);
+      });
       switch (input.operation) {
         case "memory.undo": {
           const payload = yield* decodeTrustedPayload(
@@ -4437,7 +4630,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotChatOpenInput),
           );
-          return yield* openChatWithBinding(binding, payload);
+          return yield* runLockedFence(openChatWithBinding(binding, payload));
         }
         case "chat.reset": {
           const payload = yield* decodeTrustedPayload(
@@ -4445,7 +4638,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotChatResetInput),
           );
-          return yield* resetChatWithBinding(binding, payload);
+          return yield* runLockedFence(resetChatWithBinding(binding, payload));
         }
         case "item.list": {
           const payload = yield* decodeTrustedPayload(
@@ -4485,8 +4678,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotWaitUpsertInput),
           );
-          yield* maybeArmPrWatchWakeChannel(binding, payload);
-          return yield* runSql((sql) => upsertWaitWithSqlAndBinding(sql, binding, payload));
+          return yield* runFenced(
+            Effect.gen(function* () {
+              yield* maybeArmPrWatchWakeChannel(binding, payload);
+              const sql = yield* SqlClient.SqlClient;
+              return yield* upsertWaitWithSqlAndBinding(sql, binding, payload);
+            }),
+          );
         }
         case "wait.resolve": {
           const payload = yield* decodeTrustedPayload(
@@ -4502,7 +4700,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotAutomationListInput),
           );
-          return yield* listAutomationsWithBinding(binding);
+          return yield* runFenced(listAutomationsWithBinding(binding));
         }
         case "automation.upsert": {
           const payload = yield* decodeTrustedPayload(
@@ -4510,7 +4708,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotAutomationUpsertInput),
           );
-          return yield* upsertAutomationWithBinding(binding, payload);
+          return yield* runFenced(upsertAutomationWithBinding(binding, payload));
         }
         case "owner.ask": {
           const payload = yield* decodeTrustedPayload(
@@ -4526,7 +4724,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotWorkerDispatchInput),
           );
-          return yield* dispatchWorkerWithBinding(binding, scope, payload, { localMachineId });
+          return yield* runLockedFence(
+            dispatchWorkerWithBinding(binding, scope, payload, { localMachineId }),
+          );
         }
         case "worker.list": {
           const payload = yield* decodeTrustedPayload(
@@ -4534,7 +4734,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotWorkerListInput),
           );
-          return yield* listWorkerDispatchesWithBinding(binding, payload);
+          return yield* runFenced(listWorkerDispatchesWithBinding(binding, payload));
         }
         case "worker.report": {
           const payload = yield* decodeTrustedPayload(
@@ -4542,7 +4742,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotWorkerReportInput),
           );
-          return yield* reportWorkerWithBinding(binding, payload);
+          return yield* runFenced(reportWorkerWithBinding(binding, payload));
         }
         case "suggest": {
           const payload = yield* decodeTrustedPayload(
@@ -4550,11 +4750,12 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotSuggestInputSchema),
           );
-          return yield* suggestWithBinding(binding, payload);
+          return yield* runFenced(suggestWithBinding(binding, payload));
         }
       }
     });
-    const gated = input.mode === "write" ? withMaintenanceWrite(run) : run;
+    const gated =
+      input.mode === "write" || input.operation === "suggest" ? withMaintenanceWrite(run) : run;
     return yield* gated.pipe(
       Effect.map((result) => ({ ok: true as const, result })),
       Effect.catch((error) =>

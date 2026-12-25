@@ -3502,6 +3502,116 @@ it.live(
   },
 );
 
+it.live(
+  "remote resetHomeChat ensures the new Home on the peer before archiving the old Home",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    const requests: Array<{
+      readonly url: string;
+      readonly payload: Record<string, unknown>;
+    }> = [];
+    let respondStatus = 200;
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url: String(url), payload });
+      if (respondStatus !== 200) {
+        return new Response(JSON.stringify({ error: "coordinator_not_active" }), {
+          status: respondStatus,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          chatId: payload["chatId"],
+          environmentId: payload["targetMachineId"],
+          threadId: `thread:b-reset-${requests.length}`,
+          generation: payload["generation"],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const peerLinks = {
+      resolve: (_target: EnvironmentId) =>
+        Effect.succeed({
+          link: {} as never,
+          url: "http://peer-b.test",
+          token: "peer-token",
+          capabilities: {} as never,
+          fetchImpl,
+        }),
+    };
+    let launchCount = 0;
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        onLaunch: () =>
+          Effect.sync(() => {
+            launchCount += 1;
+            return ThreadId.make(`thread:local-${launchCount}`);
+          }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const repository = yield* BotRepository.BotRepository;
+          const created = yield* conversation.createBot({ name: "Remote reset bot" });
+          const botId = created.bot.botId;
+          const oldHomeChatId = created.homeChat.chat.chatId;
+          yield* setBotCoordinatorState({
+            botId,
+            activeMachineId: "machine-b",
+            activeEpoch: 2,
+            status: "active",
+            activeSwitchId: "switch-b",
+            homeMachineId: "machine-h",
+          });
+
+          const reset = yield* conversation.resetHomeChat({
+            botId,
+            chatId: "chat-remote-reset-1",
+          });
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.url, "http://peer-b.test/bot-switch/ensure-chat");
+          assert.equal(requests[0]?.payload["chatId"], "chat-remote-reset-1");
+          assert.equal(requests[0]?.payload["chatKind"], "home");
+          assert.equal(requests[0]?.payload["expectedEpoch"], 2);
+          assert.equal(requests[0]?.payload["switchId"], "switch-b");
+          assert.equal(String(reset.homeChat.environmentId), "machine-b");
+          assert.equal(String(reset.homeChat.threadId), "thread:b-reset-1");
+          assert.equal(reset.homeChat.locationState, "ready");
+          assert.equal(reset.archivedChat?.chat.chatId, oldHomeChatId);
+          assert.equal(reset.archivedChat?.chat.status, "archived");
+          assert.lengthOf(launched, 1);
+          const newBindings = yield* bindingRows("chat-remote-reset-1");
+          assert.equal(newBindings[0]?.environment_id, "machine-b");
+          assert.equal(newBindings[0]?.thread_id, "thread:b-reset-1");
+          assert.equal(newBindings[0]?.status, "ready");
+          assert.equal(newBindings[0]?.is_current, 1);
+
+          // An offline remote coordinator fails before the swap: the current Home stays open.
+          respondStatus = 503;
+          const offline = yield* Effect.flip(
+            conversation.resetHomeChat({ botId, chatId: "chat-remote-reset-offline" }),
+          );
+          assert.equal(offline._tag, "BotConversationError");
+          assert.lengthOf(requests, 2);
+          const chats = yield* repository.listChats(botId);
+          assert.isFalse(chats.some((chat) => chat.chatId === "chat-remote-reset-offline"));
+          const stillOpen = chats.find((chat) => chat.chatId === "chat-remote-reset-1");
+          assert.equal(stillOpen?.status, "open");
+          const stillCurrent = yield* bindingRows("chat-remote-reset-1");
+          assert.equal(stillCurrent[0]?.status, "ready");
+          assert.equal(stillCurrent[0]?.is_current, 1);
+          assert.equal(String(stillCurrent[0]?.thread_id), "thread:b-reset-1");
+          assert.lengthOf(launched, 1);
+        }),
+      { environmentId: EnvironmentId.make("machine-h"), peerLinks },
+    );
+  },
+);
+
 it.live("an inactive coordinator fails closed instead of launching a local thread", () => {
   const launched: Array<string> = [];
   const deleted: Array<string> = [];

@@ -6602,7 +6602,8 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
         });
         assert.equal(now.content, "before");
 
-        // A worker on machine W still reports on its item and comments, but cannot write memory.
+        // A worker on machine W still reports on its item but coordinator-only comments and
+        // memory writes stay denied on the canonical role policy.
         const bots = yield* BotService.BotService;
         const item = yield* bots.createItem({
           botId,
@@ -6673,12 +6674,14 @@ it.effect("FINAL-CHECK old host must not grant a new writable MCP session after 
           body: "Finished on machine W",
         });
         assert.equal(report.workerId, "review-worker-w");
-        const comment = yield* mcp.addItemComment(workerScope, {
-          clientRequestId: "review-worker-comment",
-          itemId: item.itemId,
-          body: "Comment from machine W",
-        });
-        assert.equal(comment.comment.body, "Comment from machine W");
+        const comment = yield* Effect.exit(
+          mcp.addItemComment(workerScope, {
+            clientRequestId: "review-worker-comment",
+            itemId: item.itemId,
+            body: "Comment from machine W",
+          }),
+        );
+        assert.isTrue(Exit.isFailure(comment));
         const workerWrite = yield* Effect.exit(
           mcp.writeMemory(workerScope, {
             clientRequestId: "review-worker-write",
@@ -9029,14 +9032,63 @@ it.effect("bots.suggestions.accept routes the ask through the active remote coor
   );
 });
 
-it.effect("home-authority wakes survive a move while stale coordinator wakes are cancelled", () =>
-  withBotRuntimeHarness(
+it.effect("home-authority wakes survive a move while stale coordinator wakes are cancelled", () => {
+  let peerHomeChatId = "";
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (pathname === "/bot-switch/ensure-chat") {
+      return new Response(
+        JSON.stringify({
+          chatId: payload["chatId"],
+          environmentId: payload["targetMachineId"],
+          threadId: "thread:b-home-authority",
+          generation: payload["generation"],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (pathname === "/bot-switch/execute-turn") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          machineId: "machine-b",
+          botId: payload["botId"],
+          botEpoch: payload["expectedEpoch"],
+          chatId: peerHomeChatId,
+          threadId: "thread:b-home-authority",
+          generation: 1,
+          runId: "run:b-home-authority",
+          replyText: "Done on B",
+          settlement: "success",
+          events: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const peerLinks = {
+    resolve: () =>
+      Effect.succeed({
+        link: {} as never,
+        url: "http://peer-b.test",
+        token: "peer-token",
+        capabilities: {} as never,
+        fetchImpl,
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withBotRuntimeHarness(
     () =>
       Effect.gen(function* () {
         const bots = yield* BotService.BotService;
         const database = yield* BotDatabase.BotDatabase;
         const outbox = yield* BotActionOutbox.BotActionOutbox;
         const { bot, homeChat } = yield* bots.createBotBlank({ name: "Home Authority Wake Bot" });
+        peerHomeChatId = homeChat.chatId;
         yield* database.transaction(
           Effect.flatMap(
             SqlClient.SqlClient,
@@ -9103,17 +9155,21 @@ it.effect("home-authority wakes survive a move while stale coordinator wakes are
         );
 
         const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
-        assert.isAtLeast(tick.actionsCompleted + tick.actionsRejected, 0);
         const coordinatorWake = Option.getOrThrow(yield* outbox.get("stale-coordinator-wake"));
         assert.equal(coordinatorWake.status, "cancelled");
         const homeWake = Option.getOrThrow(yield* outbox.get("home-authority-wake"));
-        assert.notEqual(homeWake.status, "cancelled");
-        assert.isAtLeast(homeWake.attemptNumber, 1);
+        // The Home wake was delivered to the remote coordinator and accepted by its receipt,
+        // not left pending after a failed ensure/dispatch attempt.
+        assert.equal(homeWake.status, "accepted");
+        assert.equal(homeWake.targetThreadId, "thread:b-home-authority");
+        assert.equal(homeWake.runId, "run:b-home-authority");
+        assert.isAtLeast(tick.actionsCompleted, 1);
+        assert.equal(tick.actionsRejected, 0);
         assert.isNotNull(homeChat.chatId);
       }),
-    { wiredAutomation: false },
-  ),
-);
+    { wiredAutomation: false, peerLinks },
+  );
+});
 
 it.effect("bots.suggestions.accept re-raises fiber interrupts instead of swallowing them", () => {
   const fetchStarted = Deferred.makeUnsafe<void>();

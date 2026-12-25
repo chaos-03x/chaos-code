@@ -2645,7 +2645,17 @@ export const layerBotTurnContextHook: Layer.Layer<
                 (candidate) => String(candidate.id) === String(input.runId),
               );
               const greetingMessageId = `outbox-message:${BotService.firstGreetingActionId(String(role.botId))}`;
-              if (run !== undefined && String(run.userMessageId ?? "") === greetingMessageId) {
+              const forwardedGreetingCommandId = BotExecutionService.commandIdForAction({
+                actionId: BotService.firstGreetingActionId(String(role.botId)),
+                commandId: null,
+              });
+              const forwardedGreetingMessageId = `bot-switch-user-message:${forwardedGreetingCommandId}`;
+              const userMessageId = String(run?.userMessageId ?? "");
+              if (
+                run !== undefined &&
+                (userMessageId === greetingMessageId ||
+                  userMessageId === forwardedGreetingMessageId)
+              ) {
                 yield* conversation.markKickoffDeliveredForHomeThread(
                   input.environmentId,
                   input.threadId,
@@ -4570,10 +4580,49 @@ const layerEnabledRuntime = (
           ...(localMachineIdentifier === undefined
             ? {}
             : { localMachineId: localMachineIdentifier }),
-        }),
+          ensureLocalTargetChatReady: Effect.fn("BotRuntimeLayer.ensureLocalTargetChatReady")(
+            function* (input) {
+              const conversation = Option.getOrUndefined(
+                yield* Effect.serviceOption(BotConversationService.BotConversationService),
+              );
+              if (conversation === undefined) {
+                return yield* new BotCoordinatorSwitch.BotSwitchPeerError({
+                  machineId: input.localMachineId,
+                  operation: "activateLocalCoordinator",
+                  reason: "no conversation service is available to open the Home chat",
+                  code: "target_not_ready",
+                });
+              }
+              const ready = yield* conversation
+                .ensureActivationChatReady(input.botId, input.homeChatId)
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new BotCoordinatorSwitch.BotSwitchPeerError({
+                        machineId: input.localMachineId,
+                        operation: "activateLocalCoordinator",
+                        reason: `the Home chat could not be made ready: ${cause.message}`,
+                        code: "target_not_ready",
+                      }),
+                  ),
+                );
+              const threadId = ready.threadId === null ? "" : String(ready.threadId).trim();
+              if (threadId.length === 0) {
+                return yield* new BotCoordinatorSwitch.BotSwitchPeerError({
+                  machineId: input.localMachineId,
+                  operation: "activateLocalCoordinator",
+                  reason: "the Home chat has no bound thread",
+                  code: "target_not_ready",
+                });
+              }
+              return { homeChatId: ready.chat.chatId, homeThreadId: threadId };
+            },
+          ),
+        }).pipe(Layer.provide(BotCoordinatorSwitch.layerBotSwitchAuthorityLock)),
         BotActionOutbox.layer,
         BotHomeSnapshot.layer(`${stateDir}/${BOT_HOME_BLOBS_DIRNAME}`),
         BotChatHistoryMirror.layer(`${stateDir}/${BOT_CHAT_HISTORY_DIRNAME}`),
+        BotCoordinatorSwitch.layerBotSwitchAuthorityLock,
       ).pipe(Layer.provide(layerDatabase));
 
       // Bot MCP memory writes mirror into the snapshot store, so the snapshot service must be

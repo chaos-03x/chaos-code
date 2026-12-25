@@ -2630,6 +2630,7 @@ describe("desktop Machine controls unified switch flow", () => {
   it("surfaces revokedSource false as a plain-language Machine panel notice", async () => {
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
+        workspaceGet: async () => ({ ok: true, value: workspaceSnapshotFixture() }),
         switchMove: async () => ({
           ok: true,
           value: switchMoveResultFixture({ revokedSource: false }),
@@ -4523,12 +4524,171 @@ describe("cross-machine Bot navigation bindings", () => {
     });
   });
 
-  it("recognizes a moved Bot's remote coordinator binding in BotHomePanel", () => {
-    const source = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
-    expect(source).toContain("botThreadBindingBelongsToHome(entry, controller.environmentId)");
-    expect(source).not.toContain(
-      "String(entry.environmentId) === String(controller.environmentId)",
+  it("leaves a newly selected Bot's state and notice untouched when moveBot settles after a switch", async () => {
+    let releaseMove: (() => void) | null = null;
+    const workspaceCalls: BotId[] = [];
+    const emptyNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+    const betaThread = ThreadId.make("thread-beta");
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              { bot: botRecord(), now: emptyNow },
+              { bot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }), now: emptyNow },
+            ],
+          },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async ({ botId }) => {
+          workspaceCalls.push(botId);
+          if (botId === OTHER_BOT_ID) {
+            const homeChat = chatFixture({
+              chatId: "chat-beta",
+              botId: OTHER_BOT_ID,
+              environmentId: ENVIRONMENT_ID,
+              threadId: betaThread,
+              generation: 1,
+              locationState: "ready",
+            });
+            return {
+              ok: true,
+              value: workspaceSnapshotFixture({
+                bot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }),
+                homeChat,
+                chats: [homeChat],
+              }),
+            };
+          }
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+        switchMove: async () => {
+          await new Promise<void>((resolve) => {
+            releaseMove = resolve;
+          });
+          return { ok: true, value: switchMoveResultFixture({ revokedSource: false }) };
+        },
+      }),
     );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(useBotsStore.getState().controller.selectedHomeChat?.chatId).toBe("chat-home");
+
+    const moving = useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+    });
+    await drain();
+    await useBotsStore.getState().selectBot(OTHER_BOT_ID);
+    useBotsStore.getState().setNotice("Keep Beta's notice");
+    const betaState = useBotsStore.getState().controller;
+    expect(betaState.selectedHomeChat?.chatId).toBe("chat-beta");
+    expect(workspaceCalls.filter((botId) => botId === BOT_ID)).toHaveLength(1);
+
+    releaseMove!();
+    const moved = await moving;
+    expect(moved.ok).toBe(true);
+    const after = useBotsStore.getState().controller;
+    expect(after.selectedBotId).toBe(OTHER_BOT_ID);
+    expect(after.selectedHomeChat).toEqual(betaState.selectedHomeChat);
+    expect(after.sideChats).toEqual(betaState.sideChats);
+    expect(after.threadBindings).toEqual(betaState.threadBindings);
+    expect(after.coordinatorState).toEqual(betaState.coordinatorState);
+    expect(after.notice).toBe("Keep Beta's notice");
+    expect(workspaceCalls.filter((botId) => botId === BOT_ID)).toHaveLength(1);
+  });
+
+  it("leaves a newly selected environment untouched when moveBot settles after a switch", async () => {
+    let releaseMove: (() => void) | null = null;
+    let workspaceCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: botRecord(), now: emptyNow }] },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+        switchMove: async () => {
+          await new Promise<void>((resolve) => {
+            releaseMove = resolve;
+          });
+          return { ok: true, value: switchMoveResultFixture({ revokedSource: false }) };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(workspaceCalls).toBe(1);
+
+    const moving = useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+    });
+    await drain();
+    useBotsStore.getState().setEnvironment(TARGET_ENVIRONMENT_ID);
+    await drain();
+    useBotsStore.getState().setNotice("Keep the new environment's notice");
+    const switched = useBotsStore.getState().controller;
+    expect(switched.environmentId).toBe(TARGET_ENVIRONMENT_ID);
+    expect(switched.selectedBotId).toBeNull();
+
+    releaseMove!();
+    const moved = await moving;
+    expect(moved.ok).toBe(true);
+    const after = useBotsStore.getState().controller;
+    expect(after.environmentId).toBe(TARGET_ENVIRONMENT_ID);
+    expect(after.selectedBotId).toBeNull();
+    expect(after.selectedHomeChat).toBeNull();
+    expect(after.sideChats).toEqual([]);
+    expect(after.coordinatorState).toBeNull();
+    expect(after.threadBindings).toEqual(switched.threadBindings);
+    expect(after.notice).toBe("Keep the new environment's notice");
+    expect(workspaceCalls).toBe(1);
+  });
+
+  it("preserves a workspaceGet failure after moveBot instead of overwriting it with the move notice", async () => {
+    let workspaceCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          if (workspaceCalls > 1) {
+            return {
+              ok: false,
+              error: { kind: "unavailable", message: "workspace refresh failed" },
+            };
+          }
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+        switchMove: async () => ({
+          ok: true,
+          value: switchMoveResultFixture({ revokedSource: false }),
+        }),
+      }),
+    );
+    seedBotsTestEnvironment();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(workspaceCalls).toBe(1);
+
+    const moved = await useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+      expectedEpoch: 1,
+    });
+    expect(moved.ok).toBe(true);
+    expect(workspaceCalls).toBe(2);
+    const controller = useBotsStore.getState().controller;
+    expect(controller.notice).toBe("workspace refresh failed");
+    expect(controller.notice).not.toContain("old machine did not confirm");
+    expect(controller.coordinatorState?.activeMachineId).toBe(String(TARGET_ENVIRONMENT_ID));
   });
 });
 

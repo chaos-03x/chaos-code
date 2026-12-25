@@ -1644,7 +1644,7 @@ it.effect(
 );
 
 it.effect(
-  "markTargetReady failure aborts the activated target and rolls the source back at a new epoch",
+  "markTargetReady failure leaves a remote source recovering with the active switch cleared",
   () =>
     withSwitchEnv((env, { peers, transport }) =>
       Effect.gen(function* () {
@@ -1687,16 +1687,34 @@ it.effect(
         assert.equal(failed._tag, "BotPreflightFailedError");
         assert.equal(modeB.commitCalls, 1);
         assert.equal(modeB.abortCalls, 1);
-        const rolledBack = yield* activeMachine(BOT_ID);
-        assert.equal(rolledBack.status, "active");
-        assert.equal(rolledBack.activeMachineId, "machine-A");
-        assert.equal(rolledBack.activeEpoch, 3);
-        assert.isNull(rolledBack.pendingSwitchId);
+        // machine-A is a remote source: rolling H back as active at a new epoch would claim
+        // authority the source never revoked, so H stays recovering with no stale active switch.
+        const recovering = yield* activeMachine(BOT_ID);
+        assert.equal(recovering.status, "recovering");
+        assert.equal(recovering.activeMachineId, "machine-A");
+        assert.equal(recovering.activeEpoch, 2);
+        assert.isNull(recovering.pendingSwitchId);
+        const sql = yield* SqlClient.SqlClient;
+        const rawRows = yield* sql<{
+          readonly status: string;
+          readonly active_machine_id: string;
+          readonly active_epoch: number;
+          readonly active_switch_id: string | null;
+        }>`
+          SELECT status, active_machine_id, active_epoch, active_switch_id
+          FROM bot_coordinator_state
+          WHERE bot_id = ${BOT_ID}
+        `;
+        const raw = rawRows[0];
+        assert.equal(raw?.status, "recovering");
+        assert.equal(raw?.active_machine_id, "machine-A");
+        assert.equal(Number(raw?.active_epoch), 2);
+        assert.isNull(raw?.active_switch_id ?? null);
         const switchRecord = Option.getOrThrow(
           yield* coordinator.getSwitch("switch-mark-ready-fails"),
         );
         assert.equal(switchRecord.status, "failed");
-        assert.equal(switchRecord.newEpoch, 3);
+        assert.equal(switchRecord.newEpoch, 2);
       }),
     ),
 );

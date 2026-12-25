@@ -1967,38 +1967,30 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
         controlVersion: 1,
       });
       const beforeScope = threadScope(threadId, beforeSession);
-      const first = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-1", title: "Before takeover" },
-        beforeScope,
-      );
+      const first = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
       expect(first.isError).toBe(false);
       expect(first.structuredContent).toMatchObject({
         botId: "bot-1",
-        item: { title: "Before takeover", status: "needs_you" },
+        path: memoryPath,
+        content: null,
       });
 
       const taken = yield* store.takeOverByUser(environmentId, threadId);
       expect(taken.state).toBe("user_taken_over");
       expect(taken.controlVersion).toBe(2);
-      const afterTakeover = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-2", title: "After takeover" },
-        beforeScope,
-      );
+      const afterTakeover = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
       expect(afterTakeover.isError).toBe(true);
       expect(declaredFailure(afterTakeover)).toMatchObject({
         _tag: "OrchestratorMcpFailure",
         code: "capability_denied",
       });
-      expect(yield* countItems("bot-1")).toBe(1);
 
       const handedBack = yield* store.handBackToBot(environmentId, threadId, "bot-1", "b1", 2);
       expect(handedBack.state).toBe("bot_managed");
       expect(handedBack.controlVersion).toBe(3);
       const afterHandbackOld = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-3", title: "Old after handback" },
+        "bot_memory_read",
+        { path: memoryPath },
         beforeScope,
       );
       expect(afterHandbackOld.isError).toBe(true);
@@ -2011,11 +2003,7 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
       expect(transferred.state).toBe("bot_managed");
       expect(transferred.bindingId).toBe("b2");
       expect(transferred.controlVersion).toBe(4);
-      const oldStillRefused = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-3b", title: "Old after transfer" },
-        beforeScope,
-      );
+      const oldStillRefused = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
       expect(oldStillRefused.isError).toBe(true);
       expect(declaredFailure(oldStillRefused)).toMatchObject({
         _tag: "OrchestratorMcpFailure",
@@ -2033,27 +2021,19 @@ it.effect("refuses old sessions after takeover and handback until a fresh bindin
         controlVersion: 4,
       });
       const afterScope = threadScope(threadId, afterSession);
-      const freshAsk = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-4", title: "Fresh binding" },
-        afterScope,
-      );
-      expect(freshAsk.isError).toBe(false);
-      expect(freshAsk.structuredContent).toMatchObject({
+      const freshRead = yield* callTool("bot_memory_read", { path: memoryPath }, afterScope);
+      expect(freshRead.isError).toBe(false);
+      expect(freshRead.structuredContent).toMatchObject({
         botId: "bot-1",
-        item: { title: "Fresh binding", status: "needs_you" },
+        path: memoryPath,
+        content: null,
       });
-      const oldAfterFresh = yield* callTool(
-        "bot_ask_owner",
-        { clientRequestId: "takeover-5", title: "Old after fresh" },
-        beforeScope,
-      );
+      const oldAfterFresh = yield* callTool("bot_memory_read", { path: memoryPath }, beforeScope);
       expect(oldAfterFresh.isError).toBe(true);
       expect(declaredFailure(oldAfterFresh)).toMatchObject({
         _tag: "OrchestratorMcpFailure",
         code: "capability_denied",
       });
-      expect(yield* countItems("bot-1")).toBe(2);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
@@ -2292,7 +2272,8 @@ it.effect(
         expect(bWrite.isError).toBe(false);
         expect(bWrite.structuredContent).toMatchObject({ content: "from B", epoch: 2 });
 
-        // A work binding on machine W still reports on its item and comments, but cannot write memory.
+        // A work binding on machine W reports on its item and reads memory, but coordinator-only
+        // writes such as comments and memory writes stay denied on the canonical policy.
         const workerEnvironmentId = EnvironmentId.make("machine-W");
         const workerThreadId = ThreadId.make("thread-work-on-w");
         const workerBindingId = "binding-work-w";
@@ -2358,7 +2339,11 @@ it.effect(
           { clientRequestId: "worker-comment-w", itemId, body: "Comment from W" },
           workerScope,
         );
-        expect(comment.isError).toBe(false);
+        expect(comment.isError).toBe(true);
+        expect(declaredFailure(comment)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
         const workerWrite = yield* callTool(
           "bot_memory_write",
           {
@@ -2378,7 +2363,7 @@ it.effect(
         expect(afterWorkerRead.isError).toBe(false);
         expect(afterWorkerRead.structuredContent).toMatchObject({ content: "from B" });
         expect(yield* countRevisions(botId)).toBe(2);
-        expect(yield* countItemComments(itemId)).toBe(2);
+        expect(yield* countItemComments(itemId)).toBe(1);
       }).pipe(Effect.provide(layerHarness(stateDir))),
     ),
 );
@@ -2529,14 +2514,15 @@ it.effect(
           },
           scope,
         );
-        expect(comment.isError).toBe(false);
-        expect(comment.structuredContent).toMatchObject({
-          botId,
-          comment: { itemId: "item-work-escalation", body: "Comment from work binding" },
+        expect(comment.isError).toBe(true);
+        expect(declaredFailure(comment)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
         });
         for (const [name, args] of [
           ["bot_memory_read", { path: memoryPath }],
           ["bot_chat_list", {}],
+          ["bot_item_list", {}],
           ["bot_automation_list", {}],
           ["bot_worker_list", { itemId: "item-work-escalation" }],
         ] as const) {
@@ -4231,7 +4217,7 @@ it.effect("a PR watch never re-enables a wake channel the owner paused", () =>
   ),
 );
 
-it.effect("a worker session can arm a PR watch before any write", () =>
+it.effect("a worker session cannot arm a PR watch through the coordinator-only wait tool", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
       yield* seedBot("bot-1");
@@ -4239,8 +4225,6 @@ it.effect("a worker session can arm a PR watch before any write", () =>
       const store = yield* ThreadControlStore.ThreadControlStore;
       const workerThreadId = ThreadId.make("thread-worker-watch");
       const workerSessionId = "session-worker-watch";
-      // Worker sessions use `access: "worker"`, so the pre-write binding resolution must accept
-      // exactly what the write path accepts.
       yield* store.bindToBot(environmentId, workerThreadId, "bot-1", "worker-b1", 0);
       yield* bindSession({
         botId: "bot-1",
@@ -4253,7 +4237,6 @@ it.effect("a worker session can arm a PR watch before any write", () =>
       });
       const workerScope = threadScope(workerThreadId, workerSessionId);
 
-      // bot_item_create is not a worker tool, so the item a worker watches is seeded directly.
       const repository = yield* BotRepository.BotRepository;
       const item = yield* repository.createItem({
         botId: "bot-1",
@@ -4271,14 +4254,13 @@ it.effect("a worker session can arm a PR watch before any write", () =>
         },
         workerScope,
       );
-      expect(
-        armed.isError,
-        `a worker session must be able to arm a watch: ${JSON.stringify(declaredFailure(armed))}`,
-      ).toBe(false);
-      const watches = yield* prWatchRows("owner/repo#63");
-      expect(watches).toHaveLength(1);
-      expect(watches[0]).toMatchObject({ bot_id: "bot-1", head_sha: "99998888", status: "active" });
-      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(1);
+      expect(armed.isError).toBe(true);
+      expect(declaredFailure(armed)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
+      expect(yield* prWatchRows("owner/repo#63")).toHaveLength(0);
+      expect(yield* prWatchWakeAutomations("bot-1")).toHaveLength(0);
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
 );
@@ -4973,11 +4955,10 @@ it.effect(
           { clientRequestId: "handoff-ask", title: "Confirm the handoff" },
           handoffScope,
         );
-        expect(acceptedAsk.isError).toBe(false);
-        expect(acceptedAsk.structuredContent).toMatchObject({
-          botId,
-          epoch: 1,
-          item: { botId, title: "Confirm the handoff", status: "needs_you" },
+        expect(acceptedAsk.isError).toBe(true);
+        expect(declaredFailure(acceptedAsk)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
         });
 
         const spoofedScope = threadScope(handoffThreadId, "session-someone-else");
@@ -7949,6 +7930,125 @@ it.live(
 );
 
 it.live(
+  "a stale Home MCP write cannot commit after a concurrent switch moves coordinator authority",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-stale-home-mcp";
+        const chatId = "chat-stale-home-mcp";
+        yield* seedRemoteCoordinatorSetup({ b, h, botId, chatId });
+        const mcp = yield* Effect.service(BotMcpService.BotMcpService).pipe(
+          Effect.provideContext(h.baseContext),
+        );
+        let fenceSeen = false;
+        const racingMcp = BotMcpService.BotMcpService.of({
+          ...mcp,
+          executeTrustedHomeMcp: (input) =>
+            Effect.gen(function* () {
+              fenceSeen = input.authorityFence !== undefined;
+              // Simulate a switch committing after the peer route's pre-check but before the
+              // Home MCP mutation's own transaction runs.
+              yield* h.database
+                .transaction(
+                  Effect.flatMap(
+                    SqlClient.SqlClient,
+                    (sql) =>
+                      sql`
+                        UPDATE bot_coordinator_state
+                        SET active_machine_id = ${String(REMOTE_MACHINE_H)},
+                          active_epoch = ${REMOTE_EPOCH + 1},
+                          active_switch_id = 'switch-new',
+                          updated_at = ${seededAt}
+                        WHERE bot_id = ${botId}
+                      `,
+                  ),
+                )
+                .pipe(Effect.orDie);
+              return yield* mcp.executeTrustedHomeMcp(input);
+            }),
+        });
+        const executeHomeMcp = BotSwitchPeerHttp.makeExecuteHomeMcp({
+          localMachineId: String(REMOTE_MACHINE_H),
+          database: h.database,
+          services: { mcp: racingMcp },
+        });
+        const result = yield* executeHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.create",
+            mode: "write",
+            payload: {
+              clientRequestId: "stale-home-mcp-write",
+              title: "Must not commit after the switch",
+              chatId,
+            },
+          }),
+        ).pipe(Effect.provideContext(h.baseContext));
+        expect(fenceSeen).toBe(true);
+        expect(result).toMatchObject({ ok: false, code: "capability_denied" });
+        expect(yield* countItems(botId).pipe(Effect.provideContext(h.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live("proxied bot_suggest is refused while Home holds the maintenance gate", () =>
+  withRemoteBotMachines(({ b, h }) =>
+    Effect.gen(function* () {
+      const botId = "bot-gated-remote-suggest";
+      const chatId = "chat-gated-remote-suggest";
+      const lookChatId = "chat-gated-remote-look";
+      const lookThreadId = ThreadId.make("thread-gated-remote-look");
+      const lookSessionId = "session-gated-remote-look";
+      yield* seedRemoteCoordinatorSetup({ b, h, botId, chatId });
+      yield* seedRemoteChat({ botId, chatId: lookChatId, kind: "side", title: "Look" }).pipe(
+        Effect.provideContext(b.baseContext),
+      );
+      yield* bindSession({
+        botId,
+        threadId: lookThreadId,
+        providerSessionId: lookSessionId,
+        bindingId: `chat:${lookChatId}:g1`,
+        epoch: REMOTE_EPOCH,
+        environmentId: REMOTE_MACHINE_B,
+        sessionMode: "look_around",
+      }).pipe(Effect.provideContext(b.baseContext));
+      yield* seedLookAroundRun(botId, "run-gated-remote-look").pipe(
+        Effect.provideContext(h.baseContext),
+      );
+      const lookScope: McpInvocationContext.McpInvocationScope = {
+        ...threadScope(lookThreadId, lookSessionId),
+        environmentId: REMOTE_MACHINE_B,
+      };
+      const gate = yield* Effect.service(BotRuntimeLayer.BotMaintenanceGate).pipe(
+        Effect.provideContext(h.baseContext),
+      );
+      const blocked = yield* gate.runExclusive(
+        b.callTool(
+          "bot_suggest",
+          { title: "Gated suggestion", why: "Home is restoring", ask: "Wait for restore" },
+          lookScope,
+        ),
+      );
+      expect(blocked.isError).toBe(true);
+      expect(declaredFailure(blocked)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "orchestration_error",
+        message: expect.stringContaining("maintenance_restore_in_progress"),
+      });
+      expect(yield* countSuggestions(botId).pipe(Effect.provideContext(h.baseContext))).toBe(0);
+
+      const allowed = yield* b.callTool(
+        "bot_suggest",
+        { title: "Allowed suggestion", why: "Restore finished", ask: "Run it now" },
+        lookScope,
+      );
+      expect(allowed.isError, JSON.stringify(declaredFailure(allowed))).toBe(false);
+      expect(allowed.structuredContent).toMatchObject({ status: "open", refusal: null });
+      expect(yield* countSuggestions(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+    }),
+  ),
+);
+
+it.live(
   "ensureLocalChat materializes and reuses a ready chat on the active coordinator and refuses stale authority",
   () =>
     withRemoteBotMachines(({ b, h }) =>
@@ -8016,6 +8116,52 @@ it.live(
         }).pipe(Effect.provideContext(b.baseContext));
         expect(third.generation).toBe(2);
         expect(third.threadId).not.toBe(first.threadId);
+
+        // Explicit modes travel through ensure-chat; proactive chats always force the safe modes.
+        const explicitModes = yield* ensureLocalChat({
+          ...input,
+          chatId: "chat-ensured-explicit-modes",
+          chatKind: "side",
+          title: "Explicit modes chat",
+          metadata: { customNote: "modes" },
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "plan",
+        }).pipe(Effect.provideContext(b.baseContext));
+        expect(explicitModes.threadId.length).toBeGreaterThan(0);
+        expect(b.runtimeState.threadLaunches.at(-1)).toMatchObject({
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "plan",
+        });
+
+        const proactiveLook = yield* ensureLocalChat({
+          ...input,
+          chatId: "chat-ensured-proactive-look",
+          chatKind: "side",
+          title: "Proactive look",
+          metadata: { proactiveKind: "look_around", hidden: true, sessionMode: "look_around" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideContext(b.baseContext));
+        expect(proactiveLook.threadId.length).toBeGreaterThan(0);
+        expect(b.runtimeState.threadLaunches.at(-1)).toMatchObject({
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+        });
+
+        const proactiveTidy = yield* ensureLocalChat({
+          ...input,
+          chatId: "chat-ensured-proactive-tidy",
+          chatKind: "side",
+          title: "Proactive tidy",
+          metadata: { proactiveKind: "tidy_up", hidden: true, sessionMode: "reply_only" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideContext(b.baseContext));
+        expect(proactiveTidy.threadId.length).toBeGreaterThan(0);
+        expect(b.runtimeState.threadLaunches.at(-1)).toMatchObject({
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+        });
 
         // Once this machine is no longer the active coordinator at the exact epoch/switch, it
         // refuses to materialize the chat.

@@ -175,8 +175,10 @@ import {
   acceptBotListResult,
   beginBotHomeRequest,
   beginBotListRequest,
+  beginBotMoveRequest,
   botCreateWireInput,
   botHomeSnapshotFromView,
+  completeBotMoveIfCurrent,
   createBotRpcClientPool,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
@@ -966,21 +968,104 @@ describe("cross-machine mobile bot chat bindings", () => {
     expect(threadTarget).toEqual({ botId: String(BOT_ID), environmentId: String(PEER_ENV) });
   });
 
-  it("clears stale home and side thread refs on moveBot and refreshes the workspace", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    const moveBot = hook.slice(
-      hook.indexOf("const moveBot = async"),
-      hook.indexOf("\n  };\n", hook.indexOf("const moveBot = async")),
-    );
-    expect(moveBot).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
-    expect(moveBot).toContain("setHomeChat(null)");
-    expect(moveBot).toContain("setSideChats([])");
-    expect(moveBot).toContain("refresh()");
+  it("does not clear a newly selected Bot's chats when moveBot settles after a switch", () => {
+    const otherBotId = BotId.make("bot-2");
+    const otherHome = snapshotChat({
+      chatId: "chat-other-home",
+      botId: otherBotId,
+      environmentId: OTHER_ENVIRONMENT_ID,
+      threadId: ThreadId.make("thread-other-home"),
+    });
+    const otherSide = snapshotChat({
+      chatId: "chat-other-side",
+      botId: otherBotId,
+      kind: "side",
+      title: "Other side",
+      environmentId: OTHER_ENVIRONMENT_ID,
+      threadId: ThreadId.make("thread-other-side"),
+    });
+    let homeChat: SnapshotChat | null = snapshotChat();
+    let sideChats: ReadonlyArray<SnapshotChat> = [
+      snapshotChat({ chatId: "chat-side", kind: "side", title: "Side" }),
+    ];
+    let refreshes = 0;
 
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("botChatThreadState(props.chat)");
-    expect(screen).toContain("environmentId: String(target.environmentId)");
-    expect(screen).toContain("threadId: String(target.threadId)");
+    beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    const moveToken = beginBotMoveRequest(ENVIRONMENT_ID, BOT_ID);
+    // The user selects another Bot before the slow move settles.
+    beginBotHomeRequest(ENVIRONMENT_ID, otherBotId);
+    homeChat = otherHome;
+    sideChats = [otherSide];
+
+    const applied = completeBotMoveIfCurrent(moveToken, () => {
+      homeChat = null;
+      sideChats = [];
+      refreshes += 1;
+    });
+    expect(applied).toBe(false);
+    expect(homeChat).toBe(otherHome);
+    expect(sideChats).toEqual([otherSide]);
+    expect(refreshes).toBe(0);
+
+    // Switching environments also supersedes the originating move.
+    beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    const envMoveToken = beginBotMoveRequest(ENVIRONMENT_ID, BOT_ID);
+    beginBotHomeRequest(OTHER_ENVIRONMENT_ID, BOT_ID);
+    homeChat = otherHome;
+    sideChats = [otherSide];
+    expect(
+      completeBotMoveIfCurrent(envMoveToken, () => {
+        homeChat = null;
+        sideChats = [];
+        refreshes += 1;
+      }),
+    ).toBe(false);
+    expect(homeChat).toBe(otherHome);
+    expect(sideChats).toEqual([otherSide]);
+    expect(refreshes).toBe(0);
+
+    // A move that still belongs to the selected Bot clears stale chats and reloads.
+    beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    const currentMoveToken = beginBotMoveRequest(ENVIRONMENT_ID, BOT_ID);
+    expect(
+      completeBotMoveIfCurrent(currentMoveToken, () => {
+        homeChat = null;
+        sideChats = [];
+        refreshes += 1;
+      }),
+    ).toBe(true);
+    expect(homeChat).toBeNull();
+    expect(sideChats).toEqual([]);
+    expect(refreshes).toBe(1);
+  });
+
+  it("navigates home and side chats through their real coordinator environment and thread", () => {
+    const snapshot = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        homeChat: snapshotChat({ environmentId: PEER_ENV, threadId: PEER_HOME_THREAD }),
+        chats: [
+          snapshotChat({ environmentId: PEER_ENV, threadId: PEER_HOME_THREAD }),
+          snapshotChat({
+            chatId: "chat-side",
+            kind: "side",
+            title: "Side",
+            environmentId: PEER_ENV,
+            threadId: PEER_SIDE_THREAD,
+          }),
+        ],
+      }),
+    );
+    const homeTarget = botChatThreadState(snapshot.homeChat).target;
+    const sideTarget = botChatThreadState(snapshot.sideChats[0]!).target;
+    expect(homeTarget).toEqual({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+    });
+    expect(sideTarget).toEqual({
+      environmentId: PEER_ENV,
+      threadId: PEER_SIDE_THREAD,
+    });
+    expect(String(homeTarget?.environmentId)).not.toBe(String(ENVIRONMENT_ID));
   });
 });
 

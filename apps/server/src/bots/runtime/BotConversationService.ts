@@ -74,6 +74,11 @@ export interface BotConversationCreateInput {
   readonly botId?: string | undefined;
   readonly activeEpoch?: number | undefined;
   readonly onSeedSchedule?: BotService.SeedScheduleHook | undefined;
+  /**
+   * Create the Bot and its logical Home chat without launching an H thread yet; a caller about to
+   * move the Bot to a reachable remote defaultMachine uses this so H never leaks an orphan thread.
+   */
+  readonly deferHomeThread?: boolean | undefined;
 }
 
 export interface BotChatLocationView {
@@ -153,6 +158,10 @@ export class BotConversationService extends Context.Service<
     readonly ensureChatReady: (
       botId: string,
       chatId: string,
+      options?: {
+        readonly runtimeMode?: RuntimeMode | undefined;
+        readonly interactionMode?: ProviderInteractionMode | undefined;
+      },
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
     /**
      * Activation-only chat readiness on the machine that is taking over as coordinator. The
@@ -245,6 +254,10 @@ const parseMetadata = (raw: string | null | undefined): Record<string, unknown> 
 };
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const isProactiveChatMetadata = (metadata: Readonly<Record<string, unknown>>): boolean =>
+  metadata["proactiveKind"] !== undefined ||
+  metadata["sessionMode"] === "look_around" ||
+  metadata["sessionMode"] === "tidy_up";
 const isBotRepositoryStorageError = Schema.is(BotRepository.BotRepositoryStorageError);
 const decodeBotCoreFailure = Schema.decodeUnknownOption(BotCoreFailure);
 const decodeModelSelection = Schema.decodeUnknownOption(ModelSelection);
@@ -1190,6 +1203,15 @@ const make = Effect.gen(function* () {
           reason: `bot ${input.bot.botId} coordinator is inactive (${effectiveAuthority.status} on ${effectiveAuthority.machineId || "unknown"}): ${effectiveAuthority.reason}`,
         });
       }
+      // A proactive chat (look-around or tidy-up) always launches in the safe modes, whichever
+      // machine ensures it and even when the caller omitted or supplied looser modes.
+      const proactiveChat = isProactiveChatMetadata(input.chat.metadata);
+      const effectiveRuntimeMode: RuntimeMode | undefined = proactiveChat
+        ? "approval-required"
+        : input.runtimeMode;
+      const effectiveInteractionMode: ProviderInteractionMode | undefined = proactiveChat
+        ? "plan"
+        : input.interactionMode;
       if (effectiveAuthority.kind === "remote") {
         if (
           existing !== undefined &&
@@ -1219,10 +1241,10 @@ const make = Effect.gen(function* () {
           title: input.chat.title,
           metadata: input.chat.metadata,
           generation: input.generation,
-          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
-          ...(input.interactionMode === undefined
+          ...(effectiveRuntimeMode === undefined ? {} : { runtimeMode: effectiveRuntimeMode }),
+          ...(effectiveInteractionMode === undefined
             ? {}
-            : { interactionMode: input.interactionMode }),
+            : { interactionMode: effectiveInteractionMode }),
           expectedEpoch: effectiveAuthority.epoch,
           switchId: effectiveAuthority.switchId,
         }).pipe(Effect.exit);
@@ -1273,8 +1295,8 @@ const make = Effect.gen(function* () {
         generation: input.generation,
         environmentId,
         preferredModelSelection,
-        runtimeMode: input.runtimeMode,
-        interactionMode: input.interactionMode,
+        runtimeMode: effectiveRuntimeMode,
+        interactionMode: effectiveInteractionMode,
       });
       if (outcome.ok) {
         const ready = yield* markReady({
@@ -1370,12 +1392,15 @@ const make = Effect.gen(function* () {
     const homeChatRecord =
       refreshedChats.find((chat) => chat.chatId === created.homeChat.chatId) ?? created.homeChat;
     const existingBinding = yield* readBindingRow(homeChatRecord.chatId);
-    const homeChat = yield* ensureChatThreadReady({
-      bot: created.bot,
-      chat: homeChatRecord,
-      generation: nextGenerationFor(existingBinding),
-      preferredModelSelection: input.modelSelection,
-    });
+    const homeChat =
+      input.deferHomeThread === true
+        ? viewFor(homeChatRecord, existingBinding)
+        : yield* ensureChatThreadReady({
+            bot: created.bot,
+            chat: homeChatRecord,
+            generation: nextGenerationFor(existingBinding),
+            preferredModelSelection: input.modelSelection,
+          });
     return {
       bot: created.bot,
       homeChat,
@@ -1414,7 +1439,7 @@ const make = Effect.gen(function* () {
 
   const ensureChatReady: BotConversationService["Service"]["ensureChatReady"] = Effect.fn(
     "BotConversationService.ensureChatReady",
-  )(function* (botId, chatId) {
+  )(function* (botId, chatId, options) {
     return yield* withChatReadyLock(
       chatId,
       Effect.gen(function* () {
@@ -1437,6 +1462,10 @@ const make = Effect.gen(function* () {
           chat,
           generation,
           preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
+          ...(options?.runtimeMode === undefined ? {} : { runtimeMode: options.runtimeMode }),
+          ...(options?.interactionMode === undefined
+            ? {}
+            : { interactionMode: options.interactionMode }),
         });
       }),
     );
@@ -1593,6 +1622,47 @@ const make = Effect.gen(function* () {
       (yield* resolveDefaultModelSelection());
     const title = trimOrNull(input.title) ?? HOME_CHAT_TITLE;
     if (authority.kind === "remote") {
+      const remoteEnvironmentId = EnvironmentId.make(authority.machineId);
+      const baseMetadata = {
+        ...input.metadata,
+        generation: 1,
+        ...(preferredModelSelection === undefined
+          ? {}
+          : { modelSelection: preferredModelSelection }),
+      };
+      // Make the new Home chat ready on the remote coordinator BEFORE archiving the old Home
+      // here: an offline peer must fail this reset with the old Home untouched, never leave the
+      // old chat archived next to a failed new one.
+      const ensured = yield* BotHomeAuthorityClient.ensureRemoteChatOnPeer({
+        localMachineId: String(localEnvironmentId),
+        targetMachineId: authority.machineId,
+        botId: input.botId,
+        chatId: newChatId,
+        chatKind: "home",
+        title,
+        metadata: baseMetadata,
+        generation: 1,
+        expectedEpoch: authority.epoch,
+        switchId: authority.switchId,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BotConversationError({
+              operation: "resetHomeChat",
+              message: `Home chat ${newChatId} could not be made ready on ${authority.machineId}: ${errorMessageOf(cause)}`,
+              cause,
+            }),
+        ),
+      );
+      const generation =
+        Number.isInteger(ensured.generation) && ensured.generation > 0 ? ensured.generation : 1;
+      const metadata = {
+        ...baseMetadata,
+        environmentId: String(remoteEnvironmentId),
+        threadId: ensured.threadId,
+        generation,
+        locationState: "ready" as const,
+      };
       yield* run(
         "swapHomeChat",
         Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -1618,13 +1688,6 @@ const make = Effect.gen(function* () {
                 nowIso,
               );
             }
-            const metadata = {
-              ...input.metadata,
-              generation: 1,
-              ...(preferredModelSelection === undefined
-                ? {}
-                : { modelSelection: preferredModelSelection }),
-            };
             yield* sql`
               INSERT INTO chats (
                 chat_id,
@@ -1654,7 +1717,34 @@ const make = Effect.gen(function* () {
                 NULL
               )
             `;
-            yield* appendChatChange(sql, input.botId, newChatId, 1, nowIso);
+            yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id,
+                generation,
+                bot_id,
+                environment_id,
+                thread_id,
+                status,
+                operation_id,
+                is_current,
+                failure_json,
+                created_at,
+                updated_at
+              ) VALUES (
+                ${newChatId},
+                ${generation},
+                ${input.botId},
+                ${String(remoteEnvironmentId)},
+                ${ensured.threadId},
+                'ready',
+                ${bindingOperationId(newChatId, generation)},
+                1,
+                NULL,
+                ${nowIso},
+                ${nowIso}
+              )
+            `;
+            yield* appendChatChange(sql, input.botId, newChatId, generation, nowIso);
           }),
         ),
       );
@@ -1667,17 +1757,11 @@ const make = Effect.gen(function* () {
         currentHome === undefined
           ? null
           : (updatedChats.find((chat) => chat.chatId === currentHome.chatId) ?? null);
-      const existingBinding = yield* readBindingRow(newChatId);
-      const homeChat = yield* ensureChatThreadReady({
-        bot,
-        chat: newHome,
-        generation: nextGenerationFor(existingBinding),
-        preferredModelSelection,
-      });
+      const newBinding = yield* readBindingRow(newChatId);
       const archivedRow = archived === null ? undefined : yield* readBindingRow(archived.chatId);
       return {
         archivedChat: archived === null ? null : viewFor(archived, archivedRow),
-        homeChat,
+        homeChat: viewFor(newHome, newBinding),
       } satisfies BotHomeChatResetResult;
     }
     const environmentId = localEnvironmentId;

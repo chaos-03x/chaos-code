@@ -10,7 +10,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
-import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  RunId,
+  ThreadId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
+} from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -109,6 +116,24 @@ import {
 export { BOT_SWITCH_PEER_MAX_BODY_BYTES };
 
 const NO_STORE = { "cache-control": "no-store" };
+
+const asRuntimeMode = (value: string | undefined): RuntimeMode | undefined =>
+  value === "approval-required" ||
+  value === "auto-accept-edits" ||
+  value === "auto" ||
+  value === "full-access"
+    ? value
+    : undefined;
+
+const asProviderInteractionMode = (
+  value: string | undefined,
+): ProviderInteractionMode | undefined =>
+  value === "default" || value === "plan" ? value : undefined;
+
+const isProactiveChatMetadata = (metadata: Readonly<Record<string, unknown>>): boolean =>
+  metadata["proactiveKind"] !== undefined ||
+  metadata["sessionMode"] === "look_around" ||
+  metadata["sessionMode"] === "tidy_up";
 
 const refusal = (status: number, error: string, message?: string) =>
   HttpServerResponse.jsonUnsafe(message === undefined ? { error } : { error, message }, {
@@ -728,6 +753,7 @@ export const makeRevokeLocalCoordinator =
           yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
             botId: input.botId,
             reason: `Bot coordinator was superseded at epoch ${input.supersededByEpoch}; pending local wake was cancelled on the old coordinator.`,
+            authority: "coordinator",
             nowIso: revokedAtIso,
           }).pipe(
             Effect.provideService(SqlClient.SqlClient, sql),
@@ -1932,8 +1958,12 @@ export const makeActivateLocalCoordinator =
                     : (existing?.paused_at ?? null);
               }
               if (columns.has("home_version")) values["home_version"] = input.manifest.version;
-              // The bot already had its first run on H: never replay kickoff here.
-              if (columns.has("kickoff_status")) values["kickoff_status"] = "delivered";
+              if (columns.has("kickoff_status")) {
+                // Preserve a still-pending first run from the source profile; only a source that
+                // already consumed its kickoff marks the target delivered.
+                values["kickoff_status"] =
+                  profile?.kickoffStatus === "pending" ? "pending" : "delivered";
+              }
               const writable = Object.keys(values);
               const updates = writable
                 .filter((column) => column !== "bot_id" && column !== "created_at")
@@ -1983,6 +2013,7 @@ export const makeActivateLocalCoordinator =
             yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
               botId: input.botId,
               reason: `Bot coordinator activation at epoch ${input.expectedNewEpoch} superseded a pending local wake from an older tenure.`,
+              authority: "coordinator",
               nowIso,
             }).pipe(
               Effect.provideService(SqlClient.SqlClient, sql),
@@ -3038,8 +3069,15 @@ export const makeExecuteLocalTurn =
         return yield* failure(resolved.reason, resolved.code);
       }
       const chat = resolved.chat;
+      const proactiveTarget = isProactiveChatMetadata(chat.metadata);
       const ready = yield* options.conversation
-        .ensureChatReady(input.botId, chat.chatId)
+        .ensureChatReady(
+          input.botId,
+          chat.chatId,
+          proactiveTarget
+            ? { runtimeMode: "approval-required", interactionMode: "plan" }
+            : undefined,
+        )
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_not_ready")));
       if (ready.threadId === null) {
         return yield* failure(
@@ -3469,7 +3507,17 @@ export const makeExecuteHomeMcp =
         ...(peerForwarding === undefined ? {} : { peerForwarding }),
         ...(repository === undefined ? {} : { repository }),
       });
-      let effect = service.executeTrustedHomeMcp(input);
+      let effect = service.executeTrustedHomeMcp({
+        ...input,
+        authorityFence: {
+          issuer: input.environmentId,
+          epoch: input.epoch,
+          switchId: input.switchId,
+          operation: input.operation,
+          roleKind: input.roleKind,
+          bindingId: input.bindingId ?? "",
+        },
+      });
       const handoff =
         captured?.handoff ??
         Option.getOrUndefined(yield* Effect.serviceOption(BotHandoffService.BotHandoffService));
@@ -3729,17 +3777,30 @@ export const makeEnsureLocalChat =
           "no conversation service is available to open the chat",
         );
       }
-      const ready = yield* options.conversation.ensureChatReady(input.botId, input.chatId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new BotSwitchPeerError({
-              machineId: options.localMachineId,
-              operation: "ensureLocalChat",
-              reason: `chat ${input.chatId} could not be made ready: ${cause.message}`,
-              code: "target_not_ready",
-            }),
-        ),
-      );
+      const runtimeMode = asRuntimeMode(input.runtimeMode);
+      const interactionMode = asProviderInteractionMode(input.interactionMode);
+      const ready = yield* options.conversation
+        .ensureChatReady(
+          input.botId,
+          input.chatId,
+          runtimeMode === undefined && interactionMode === undefined
+            ? undefined
+            : {
+                ...(runtimeMode === undefined ? {} : { runtimeMode }),
+                ...(interactionMode === undefined ? {} : { interactionMode }),
+              },
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: options.localMachineId,
+                operation: "ensureLocalChat",
+                reason: `chat ${input.chatId} could not be made ready: ${cause.message}`,
+                code: "target_not_ready",
+              }),
+          ),
+        );
       const threadId = ready.threadId === null ? "" : String(ready.threadId).trim();
       if (threadId.length === 0) {
         return yield* fail("target_not_ready", `chat ${input.chatId} has no bound thread`);

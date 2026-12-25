@@ -1,10 +1,13 @@
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { EnvironmentId } from "@t3tools/contracts";
@@ -25,6 +28,7 @@ import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotSwitchRequest from "./BotSwitchRequest.ts";
 
@@ -252,6 +256,19 @@ export interface BotCoordinatorSwitchOptions {
    * records none, because a NULL record means "this machine is Home".
    */
   readonly localMachineId?: string;
+  /**
+   * Ensures the local target's Home chat has a ready native thread during a same-machine move.
+   * Wired by the runtime layer so this switch module does not import the conversation service.
+   */
+  readonly ensureLocalTargetChatReady?: (input: {
+    readonly botId: string;
+    readonly homeChatId: string;
+    readonly expectedNewEpoch: number;
+    readonly localMachineId: string;
+  }) => Effect.Effect<
+    { readonly homeChatId: string; readonly homeThreadId: string },
+    BotSwitchPeerError
+  >;
 }
 
 export interface ApprovalRecord {
@@ -283,6 +300,31 @@ export interface PreflightProbe {
   readonly authValid: boolean;
   readonly snapshotDigest?: string;
 }
+
+export class BotSwitchAuthorityLock extends Context.Service<
+  BotSwitchAuthorityLock,
+  {
+    readonly withLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  }
+>()("t3/bots/sync/BotCoordinatorSwitch/BotSwitchAuthorityLock") {}
+
+const switchAuthoritySemaphore = Semaphore.makeUnsafe(1);
+
+/**
+ * Serializes Home MCP operations that launch external work (thread launches, remote dispatches)
+ * against switch commits. Pure DB Home MCP mutations re-verify the fence inside their own SQLite
+ * write transaction instead.
+ */
+export const layerBotSwitchAuthorityLock: Layer.Layer<BotSwitchAuthorityLock> = Layer.succeed(
+  BotSwitchAuthorityLock,
+  BotSwitchAuthorityLock.of({
+    withLock: Effect.fn("BotSwitchAuthorityLock.withLock")(function* <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) {
+      return yield* switchAuthoritySemaphore.withPermits(1)(effect);
+    }),
+  }),
+);
 
 export class BotSwitchPeerError extends Schema.TaggedError<BotSwitchPeerError>()(
   "BotSwitchPeerError",
@@ -335,6 +377,8 @@ export interface BotHomeSnapshotBotProfile {
   readonly mascot?: string | null;
   readonly projectBindings?: ReadonlyArray<unknown>;
   readonly status?: string;
+  readonly pausedAt?: string | null;
+  readonly kickoffStatus?: string | null;
 }
 
 /** The immutable target chat H names for a forwarded turn. */
@@ -585,6 +629,7 @@ const encodePeerJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeProjectBindingsJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.Unknown)),
 );
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 const ProbeChecksPayloadSchema = Schema.Struct({
   connected: Schema.Boolean,
@@ -2591,6 +2636,7 @@ const runCommitSwitch = (
       yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
         botId,
         reason: `Bot coordinator moved to ${targetMachineId} at epoch ${newEpoch}; pending local wake was cancelled on the old coordinator.`,
+        authority: "coordinator",
       }).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.orElseSucceed(() => []),
@@ -2923,6 +2969,64 @@ const runRollbackSwitch = Effect.fn("BotCoordinatorSwitch.runRollbackSwitch")(fu
         return yield* new BotSwitchNotFoundError({ switchId });
       }
       return rowToSwitch(updated);
+    }),
+  );
+});
+
+const runLeaveRecoveringOnRemoteSource = Effect.fn(
+  "BotCoordinatorSwitch.runLeaveRecoveringOnRemoteSource",
+)(function* (sql: SqlClient.SqlClient, botId: string, switchId: string, fromMachineId: string) {
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const switchRow = yield* requireSwitchRow(sql, switchId);
+      if (switchRow.bot_id !== botId) {
+        return yield* new BotSwitchConflictError({
+          botId,
+          switchId,
+          reason: `switch belongs to bot ${switchRow.bot_id}`,
+        });
+      }
+      const stateRow = yield* requireStateRow(sql, botId);
+      if (stateRow.status !== "recovering" || stateRow.pending_switch_id !== switchId) return;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const columns = yield* sql<{ readonly name: string }>`
+        SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+      `;
+      if (columns.some((column) => column.name === "active_switch_id")) {
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET active_machine_id = ${fromMachineId},
+            status = 'recovering',
+            active_switch_id = NULL,
+            pending_switch_id = NULL,
+            updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+        `;
+      } else {
+        yield* sql`
+          UPDATE bot_coordinator_state
+          SET active_machine_id = ${fromMachineId},
+            status = 'recovering',
+            pending_switch_id = NULL,
+            updated_at = ${nowIso}
+          WHERE bot_id = ${botId}
+        `;
+      }
+      yield* sql`
+        UPDATE bot_switch_log
+        SET status = 'failed',
+          updated_at = ${nowIso}
+        WHERE switch_id = ${switchId}
+          AND status IN ('initiated', 'committed')
+      `;
+      yield* invalidatePreflightForTuple(
+        sql,
+        botId,
+        Number(switchRow.expected_epoch),
+        switchRow.to_machine_id,
+        "switch_failed_after_commit",
+      );
     }),
   );
 });
@@ -3486,6 +3590,7 @@ const readBotSwitchTransferHomeContext = Effect.fn(
       const mascot = readRecordString(row, "mascot");
       const status = readRecordString(row, "status");
       const pausedAt = readRecordString(row, "paused_at");
+      const kickoffStatus = readRecordString(row, "kickoff_status");
       let projectBindings: ReadonlyArray<unknown> | undefined;
       const bindingsJson = readRecordString(row, "project_bindings_json");
       if (bindingsJson !== null) {
@@ -3499,6 +3604,7 @@ const readBotSwitchTransferHomeContext = Effect.fn(
         ...(projectBindings === undefined ? {} : { projectBindings }),
         ...(status === null ? {} : { status }),
         ...(pausedAt === null ? {} : { pausedAt }),
+        ...(kickoffStatus === null ? {} : { kickoffStatus }),
       };
     }
   }
@@ -3560,12 +3666,330 @@ const storeSwitchResult = Effect.fn("BotCoordinatorSwitch.storeSwitchResult")(fu
   `;
 });
 
+const probeLocalTargetForSwitch = Effect.fnUntraced(function* (
+  input: {
+    readonly targetMachineId: string;
+    readonly botId: string;
+    readonly sourceEpoch: number;
+    readonly requiredTools: ReadonlyArray<string>;
+    readonly requiredRepoPaths: ReadonlyArray<string>;
+  },
+  fallbackTransport: BotSwitchPeerTransport,
+): Effect.fn.Return<PreflightChecks, BotSwitchPeerError | SqlError.SqlError> {
+  const registry = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry),
+  );
+  if (registry === undefined) {
+    // Standalone switch tests without a provider registry can still route through the injected
+    // transport; production always has the registry in context.
+    return yield* fallbackTransport.probeTarget(input);
+  }
+  const instances = yield* registry.listInstances.pipe(Effect.orElseSucceed(() => []));
+  const snapshots = yield* Effect.forEach(
+    instances,
+    (instance) => instance.snapshot.getSnapshot.pipe(Effect.orElseSucceed(() => null)),
+    { concurrency: "unbounded" },
+  );
+  const modelAvailable = snapshots.some(
+    (snapshot) =>
+      snapshot !== null &&
+      snapshot.enabled &&
+      snapshot.installed &&
+      snapshot.status !== "error" &&
+      snapshot.status !== "disabled" &&
+      snapshot.auth.status !== "unauthenticated",
+  );
+  let repoMapped = true;
+  if (input.requiredRepoPaths.length > 0) {
+    const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+    const path = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path));
+    if (fileSystem === undefined || path === undefined) {
+      repoMapped = false;
+    } else {
+      repoMapped = yield* Effect.forEach(
+        input.requiredRepoPaths,
+        (repoPath) =>
+          fileSystem.stat(path.resolve(repoPath)).pipe(
+            Effect.map((info) => info.type === "Directory"),
+            Effect.orElseSucceed(() => false),
+          ),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.map((results) => results.every(Boolean)));
+    }
+  }
+  return {
+    connected: true,
+    modelAvailable,
+    repoMapped,
+    requiredTools: [...input.requiredTools],
+    availableTools: [],
+    authValid: true,
+    unresolvedHomeConflicts: [],
+  } satisfies PreflightChecks;
+});
+
+const recordLocalTargetReadinessBinding = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly machineId: string;
+    readonly botId: string;
+    readonly homeChatId: string;
+    readonly homeThreadId: string;
+    readonly expectedNewEpoch: number;
+    readonly nowIso: string;
+  },
+) =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      const notReady = (reason: string) =>
+        new BotSwitchPeerError({
+          machineId: input.machineId,
+          operation: "activateLocalCoordinator",
+          reason,
+          code: "target_not_ready",
+        });
+      if (!(yield* switchTableExists(sql, "chat_bindings"))) {
+        return yield* notReady("the target has no chat binding table");
+      }
+      const bindings = yield* sql<{ readonly generation: number; readonly thread_id: string }>`
+        SELECT generation, thread_id
+        FROM chat_bindings
+        WHERE chat_id = ${input.homeChatId}
+          AND bot_id = ${input.botId}
+          AND environment_id = ${input.machineId}
+          AND status = 'ready'
+          AND is_current = 1
+          AND trim(thread_id) <> ''
+        LIMIT 1
+      `;
+      const chatBinding = bindings[0];
+      if (chatBinding === undefined || chatBinding.thread_id !== input.homeThreadId) {
+        return yield* notReady("the target Home chat is not ready at the new epoch");
+      }
+      if (!(yield* switchTableExists(sql, "bot_session_bindings"))) {
+        return yield* notReady("the target has no bot session binding table");
+      }
+      const columns = yield* sql<{ readonly name: string }>`
+        SELECT name FROM pragma_table_info(${"bot_session_bindings"})
+      `;
+      const columnNames = new Set(columns.map((column) => column.name));
+      if (
+        !columnNames.has("status") ||
+        !columnNames.has("bot_epoch") ||
+        !columnNames.has("environment_id")
+      ) {
+        return yield* notReady("the target session binding schema cannot prove readiness");
+      }
+      const revokedFilter = columnNames.has("revoked_at") ? "AND revoked_at IS NULL" : "";
+      const activeQuery = `SELECT COUNT(*) AS count FROM bot_session_bindings
+        WHERE bot_id = ? AND environment_id = ? AND status = 'active'
+          AND bot_epoch = ? ${revokedFilter}`;
+      const readCount = () =>
+        sql.unsafe<{ readonly count: number }>(activeQuery, [
+          input.botId,
+          input.machineId,
+          input.expectedNewEpoch,
+        ]);
+      const before = yield* readCount();
+      if (Number(before[0]?.count ?? 0) === 0) {
+        if (!columnNames.has("session_id")) {
+          return yield* notReady("session bindings have no identity column");
+        }
+        const metadataRows = yield* sql<{ readonly metadata_json: string }>`
+          SELECT metadata_json FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
+        `;
+        let providerInstanceId = "bot-switch-readiness";
+        const decodedMetadata = decodeUnknownJson(metadataRows[0]?.metadata_json ?? "{}");
+        if (
+          Option.isSome(decodedMetadata) &&
+          typeof decodedMetadata.value === "object" &&
+          decodedMetadata.value !== null &&
+          !Array.isArray(decodedMetadata.value)
+        ) {
+          const modelSelection = (decodedMetadata.value as Record<string, unknown>)[
+            "modelSelection"
+          ];
+          if (
+            typeof modelSelection === "object" &&
+            modelSelection !== null &&
+            !Array.isArray(modelSelection)
+          ) {
+            const instanceId = (modelSelection as Record<string, unknown>)["instanceId"];
+            if (typeof instanceId === "string" && instanceId.trim().length > 0) {
+              providerInstanceId = instanceId;
+            }
+          }
+        }
+        const sessionId = `bot-switch-readiness:${input.botId}:${input.expectedNewEpoch}:${input.homeThreadId}`;
+        const writable = [
+          "bot_id",
+          "session_id",
+          "created_at",
+          "environment_id",
+          "thread_id",
+          "provider_instance_id",
+          "provider_session_id",
+          "epoch",
+          "binding_id",
+          "bot_epoch",
+          "role_kind",
+          "control_version",
+          "status",
+          "revoked_at",
+          "updated_at",
+        ].filter((column) => columnNames.has(column));
+        const values: Array<unknown> = [];
+        for (const column of writable) {
+          switch (column) {
+            case "bot_id":
+              values.push(input.botId);
+              break;
+            case "session_id":
+            case "provider_session_id":
+              values.push(sessionId);
+              break;
+            case "created_at":
+            case "updated_at":
+              values.push(input.nowIso);
+              break;
+            case "environment_id":
+              values.push(input.machineId);
+              break;
+            case "thread_id":
+              values.push(input.homeThreadId);
+              break;
+            case "provider_instance_id":
+              values.push(providerInstanceId);
+              break;
+            case "epoch":
+            case "bot_epoch":
+              values.push(input.expectedNewEpoch);
+              break;
+            case "binding_id":
+              values.push(`chat:${input.homeChatId}:g${Number(chatBinding.generation)}`);
+              break;
+            case "role_kind":
+              values.push("conversation");
+              break;
+            case "control_version":
+              values.push(0);
+              break;
+            case "status":
+              values.push("active");
+              break;
+            default:
+              values.push(null);
+          }
+        }
+        yield* sql.unsafe(
+          `INSERT OR REPLACE INTO bot_session_bindings (${writable.join(", ")}) VALUES (${writable.map(() => "?").join(", ")})`,
+          values,
+        );
+      }
+      const after = yield* readCount();
+      const count = Number(after[0]?.count ?? 0);
+      if (count < 1) {
+        return yield* notReady("the target has no active bot session binding at the new epoch");
+      }
+      return count;
+    }),
+  );
+
+const ensureLocalTargetHomeReady = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly switchId: string;
+    readonly expectedNewEpoch: number;
+    readonly localMachineId: string;
+    readonly homeChatId?: string | undefined;
+  },
+  ensureChatReady: BotCoordinatorSwitchOptions["ensureLocalTargetChatReady"] | undefined,
+): Effect.fn.Return<
+  {
+    readonly homeChatId: string;
+    readonly homeThreadId: string;
+    readonly activeSessionBindings: number;
+  },
+  BotSwitchPeerError | SqlError.SqlError
+> {
+  const notReady = (reason: string) =>
+    new BotSwitchPeerError({
+      machineId: input.localMachineId,
+      operation: "activateLocalCoordinator",
+      reason,
+      code: "target_not_ready",
+    });
+  const stateRows = yield* sql<{
+    readonly active_machine_id: string;
+    readonly active_epoch: number;
+    readonly status: string;
+    readonly pending_switch_id: string | null;
+  }>`
+    SELECT active_machine_id, active_epoch, status, pending_switch_id
+    FROM bot_coordinator_state
+    WHERE bot_id = ${input.botId}
+    LIMIT 1
+  `;
+  const state = stateRows[0];
+  if (
+    state === undefined ||
+    state.active_machine_id !== input.localMachineId ||
+    Number(state.active_epoch) !== input.expectedNewEpoch ||
+    state.status !== "recovering" ||
+    state.pending_switch_id !== input.switchId
+  ) {
+    return yield* notReady("the local target is not recovering for this switch");
+  }
+  let homeChatId = input.homeChatId;
+  if (homeChatId === undefined) {
+    const openRows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id FROM chats
+      WHERE bot_id = ${input.botId} AND kind = 'home' AND status = 'open'
+      ORDER BY updated_at DESC, chat_id ASC
+      LIMIT 1
+    `;
+    homeChatId = openRows[0]?.chat_id;
+  }
+  if (homeChatId === undefined || homeChatId.trim().length === 0) {
+    return yield* notReady(`bot ${input.botId} has no open Home chat on this machine`);
+  }
+  if (ensureChatReady === undefined) {
+    return yield* notReady("no conversation service is available to open the Home chat");
+  }
+  const ready = yield* ensureChatReady({
+    botId: input.botId,
+    homeChatId,
+    expectedNewEpoch: input.expectedNewEpoch,
+    localMachineId: input.localMachineId,
+  });
+  const threadId = ready.homeThreadId.trim();
+  if (threadId.length === 0) {
+    return yield* notReady("the Home chat has no bound thread");
+  }
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  const activeSessionBindings = yield* recordLocalTargetReadinessBinding(sql, {
+    machineId: input.localMachineId,
+    botId: input.botId,
+    homeChatId: ready.homeChatId,
+    homeThreadId: threadId,
+    expectedNewEpoch: input.expectedNewEpoch,
+    nowIso,
+  });
+  return {
+    homeChatId: ready.homeChatId,
+    homeThreadId: threadId,
+    activeSessionBindings,
+  };
+});
+
 const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
   sql: SqlClient.SqlClient,
   preflightTtlMs: number,
   defaultTransport: BotSwitchPeerTransport | undefined,
   defaultHomeSnapshot: BotHomeSnapshotShape | undefined,
   localMachineId: string | undefined,
+  defaultEnsureLocalTargetChatReady: BotCoordinatorSwitchOptions["ensureLocalTargetChatReady"],
   input: MoveBotInput,
 ) {
   const transport = input.peerTransport ?? defaultTransport;
@@ -3740,31 +4164,43 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     input.botId,
     localMachineId,
   );
+  const targetIsLocal = localMachineId !== undefined && input.targetMachineId === localMachineId;
 
   return yield* Effect.gen(function* () {
     const expectedEpoch = input.expectedEpoch ?? state.activeEpoch;
     const sourceOffline = input.sourceOffline === true;
 
-    const probe = yield* transport
-      .probeTarget({
-        targetMachineId: input.targetMachineId,
-        botId: input.botId,
-        sourceEpoch: state.activeEpoch,
-        requiredTools: [...(input.requiredTools ?? [])],
-        requiredRepoPaths: [...(input.requiredRepoPaths ?? [])],
-      })
-      .pipe(
-        Effect.catchTags({
-          BotSwitchPeerError: (error) =>
-            Effect.fail(
-              new BotPreflightFailedError({
-                botId: input.botId,
-                targetMachineId: input.targetMachineId,
-                failures: ["peer_unreachable", error.reason],
-              }),
-            ),
-        }),
-      );
+    const probe = yield* (
+      targetIsLocal
+        ? probeLocalTargetForSwitch(
+            {
+              targetMachineId: input.targetMachineId,
+              botId: input.botId,
+              sourceEpoch: state.activeEpoch,
+              requiredTools: [...(input.requiredTools ?? [])],
+              requiredRepoPaths: [...(input.requiredRepoPaths ?? [])],
+            },
+            transport,
+          )
+        : transport.probeTarget({
+            targetMachineId: input.targetMachineId,
+            botId: input.botId,
+            sourceEpoch: state.activeEpoch,
+            requiredTools: [...(input.requiredTools ?? [])],
+            requiredRepoPaths: [...(input.requiredRepoPaths ?? [])],
+          })
+    ).pipe(
+      Effect.catchTags({
+        BotSwitchPeerError: (error) =>
+          Effect.fail(
+            new BotPreflightFailedError({
+              botId: input.botId,
+              targetMachineId: input.targetMachineId,
+              failures: ["peer_unreachable", error.reason],
+            }),
+          ),
+      }),
+    );
     const preflight = yield* runPreflight(
       sql,
       input.botId,
@@ -3801,18 +4237,24 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     targetDigest = bundle.manifest.manifestDigest;
     const homeContext = yield* readBotSwitchTransferHomeContext(sql, input.botId);
     targetAttempted = true;
-    const transfer = yield* transport.transferSnapshotAndMaterialize({
-      targetMachineId: input.targetMachineId,
-      botId: input.botId,
-      switchId: input.switchId,
-      expectedNewEpoch: newEpoch,
-      manifest: bundle.manifest,
-      blobs: bundle.blobs,
-      ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
-      ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
-      ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
-      ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
-    });
+    const transfer = targetIsLocal
+      ? {
+          snapshotDigest: bundle.manifest.manifestDigest,
+          materializedDir: `${homeSnapshot.blobDir}/${input.botId}`,
+          verifiedFiles: bundle.manifest.files.length,
+        }
+      : yield* transport.transferSnapshotAndMaterialize({
+          targetMachineId: input.targetMachineId,
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedNewEpoch: newEpoch,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          ...(homeContext.botProfile === undefined ? {} : { botProfile: homeContext.botProfile }),
+          ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
+          ...(homeContext.openWaits === undefined ? {} : { openWaits: homeContext.openWaits }),
+          ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
+        });
     if (
       !SNAPSHOT_DIGEST_PATTERN.test(transfer.snapshotDigest) ||
       transfer.snapshotDigest !== bundle.manifest.manifestDigest
@@ -3823,34 +4265,81 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
         reason: `Target verified ${transfer.snapshotDigest}, but the exported manifest is ${bundle.manifest.manifestDigest}.`,
       });
     }
-    const commitResult = yield* transport.commitSnapshotActivation({
-      targetMachineId: input.targetMachineId,
-      botId: input.botId,
-      switchId: input.switchId,
-      expectedEpoch: newEpoch,
-      snapshotDigest: transfer.snapshotDigest,
-      ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
-    });
-    if (
-      !commitResult.activated ||
-      !commitResult.ready ||
-      commitResult.activeSessionBindings < 1 ||
-      commitResult.snapshotDigest !== transfer.snapshotDigest
-    ) {
-      return yield* new BotSwitchPeerError({
-        machineId: input.targetMachineId,
-        operation: "verifyTargetReadiness",
-        reason: `Target activation is not ready at epoch ${newEpoch} with active session bindings.`,
-        code: "target_not_ready",
+    let commitResult: {
+      readonly activated: true;
+      readonly homeChatId?: string | undefined;
+      readonly homeThreadId?: string | undefined;
+      readonly snapshotDigest: string;
+      readonly materializedDir: string;
+      readonly verifiedFiles: number;
+      readonly leaseExpiresAt: number;
+      readonly ready: boolean;
+      readonly activeSessionBindings: number;
+    };
+    let committedSwitch: SwitchRecord;
+    if (targetIsLocal) {
+      // The target and the switch ledger share this SQLite store, so commit first (staging the
+      // recovering target state), prove the local Home chat ready, then mark it ready below.
+      committedSwitch = yield* runCommitSwitch(
+        sql,
+        input.botId,
+        input.switchId,
+        input.targetMachineId,
+      );
+      committed = true;
+      const localEpoch = committedSwitch.newEpoch ?? newEpoch;
+      const localReady = yield* ensureLocalTargetHomeReady(
+        sql,
+        {
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedNewEpoch: localEpoch,
+          localMachineId: input.targetMachineId,
+          ...(homeContext.homeChatId === undefined ? {} : { homeChatId: homeContext.homeChatId }),
+        },
+        defaultEnsureLocalTargetChatReady,
+      );
+      commitResult = {
+        activated: true,
+        homeChatId: localReady.homeChatId,
+        homeThreadId: localReady.homeThreadId,
+        snapshotDigest: transfer.snapshotDigest,
+        materializedDir: transfer.materializedDir,
+        verifiedFiles: transfer.verifiedFiles,
+        leaseExpiresAt: DateTime.toEpochMillis(yield* DateTime.now) + 5 * 60 * 1000,
+        ready: true,
+        activeSessionBindings: localReady.activeSessionBindings,
+      };
+    } else {
+      commitResult = yield* transport.commitSnapshotActivation({
+        targetMachineId: input.targetMachineId,
+        botId: input.botId,
+        switchId: input.switchId,
+        expectedEpoch: newEpoch,
+        snapshotDigest: transfer.snapshotDigest,
+        ...(recordedHomeMachineId === undefined ? {} : { homeMachineId: recordedHomeMachineId }),
       });
+      if (
+        !commitResult.activated ||
+        !commitResult.ready ||
+        commitResult.activeSessionBindings < 1 ||
+        commitResult.snapshotDigest !== transfer.snapshotDigest
+      ) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.targetMachineId,
+          operation: "verifyTargetReadiness",
+          reason: `Target activation is not ready at epoch ${newEpoch} with active session bindings.`,
+          code: "target_not_ready",
+        });
+      }
+      committedSwitch = yield* runCommitSwitch(
+        sql,
+        input.botId,
+        input.switchId,
+        input.targetMachineId,
+      );
+      committed = true;
     }
-    const committedSwitch = yield* runCommitSwitch(
-      sql,
-      input.botId,
-      input.switchId,
-      input.targetMachineId,
-    );
-    committed = true;
     const committedEpoch = committedSwitch.newEpoch ?? newEpoch;
     const readySwitch = yield* runMarkTargetReady(
       sql,
@@ -3927,7 +4416,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     // target coordinator row), restore the source coordinator, and release an uncommitted key.
     Effect.onError(() =>
       Effect.gen(function* () {
-        if (targetAttempted && !switchReady) {
+        if (targetAttempted && !switchReady && !targetIsLocal) {
           yield* transport
             .abortSnapshotActivation({
               targetMachineId: input.targetMachineId,
@@ -3952,15 +4441,39 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
         }
         if (initiatedFlag && !switchReady) {
           if (committed) {
-            yield* runRollbackSwitch(sql, input.botId, input.switchId, fromMachineId).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Bot move compensation could not roll the source switch back", {
-                  botId: input.botId,
-                  switchId: input.switchId,
-                  cause,
-                }),
-              ),
-            );
+            if (localMachineId !== undefined && fromMachineId !== localMachineId) {
+              // A remote source never saw this local commit; rolling it back as active at a new
+              // epoch would claim authority the source does not know. Leave it recovering on the
+              // source with no stale active switch so Reconfirm surfaces cleanly instead.
+              yield* runLeaveRecoveringOnRemoteSource(
+                sql,
+                input.botId,
+                input.switchId,
+                fromMachineId,
+              ).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "Bot move compensation could not leave the remote source recovering",
+                    {
+                      botId: input.botId,
+                      switchId: input.switchId,
+                      fromMachineId,
+                      cause,
+                    },
+                  ),
+                ),
+              );
+            } else {
+              yield* runRollbackSwitch(sql, input.botId, input.switchId, fromMachineId).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Bot move compensation could not roll the source switch back", {
+                    botId: input.botId,
+                    switchId: input.switchId,
+                    cause,
+                  }),
+                ),
+              );
+            }
           } else {
             yield* runCancelSwitch(sql, input.botId, input.switchId).pipe(
               Effect.catchCause((cause) =>
@@ -4241,11 +4754,14 @@ export const layerWithOptions = (
         Effect.provideService(SqlClient.SqlClient, sql),
       );
       yield* initSchema;
+      const lockOption = yield* Effect.serviceOption(BotSwitchAuthorityLock);
+      const withLock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Option.isSome(lockOption) ? lockOption.value.withLock(effect) : effect;
       return BotCoordinatorSwitch.of({
         initSchema,
         registerCoordinator: Effect.fn("BotCoordinatorSwitch.registerCoordinator")(
           (botId: string, machineId: string, options?: RegisterCoordinatorOptions) =>
-            runRegisterCoordinator(sql, botId, machineId, options?.initialEpoch ?? 1),
+            withLock(runRegisterCoordinator(sql, botId, machineId, options?.initialEpoch ?? 1)),
         ),
         getCoordinatorState: Effect.fn("BotCoordinatorSwitch.getCoordinatorState")(
           (botId: string) =>
@@ -4280,11 +4796,11 @@ export const layerWithOptions = (
         ),
         initiateSwitch: Effect.fn("BotCoordinatorSwitch.initiateSwitch")(
           (botId: string, targetMachineId: string, options: InitiateSwitchOptions) =>
-            runInitiateSwitch(sql, botId, targetMachineId, options),
+            withLock(runInitiateSwitch(sql, botId, targetMachineId, options)),
         ),
         commitSwitch: Effect.fn("BotCoordinatorSwitch.commitSwitch")(
           (botId: string, switchId: string, targetMachineId: string) =>
-            runCommitSwitch(sql, botId, switchId, targetMachineId),
+            withLock(runCommitSwitch(sql, botId, switchId, targetMachineId)),
         ),
         markTargetReady: Effect.fn("BotCoordinatorSwitch.markTargetReady")(
           (
@@ -4293,32 +4809,35 @@ export const layerWithOptions = (
             machineId: string,
             epoch: number,
             snapshotDigest: string,
-          ) => runMarkTargetReady(sql, botId, switchId, machineId, epoch, snapshotDigest),
+          ) => withLock(runMarkTargetReady(sql, botId, switchId, machineId, epoch, snapshotDigest)),
         ),
         cancelSwitch: Effect.fn("BotCoordinatorSwitch.cancelSwitch")(
-          (botId: string, switchId: string) => runCancelSwitch(sql, botId, switchId),
+          (botId: string, switchId: string) => withLock(runCancelSwitch(sql, botId, switchId)),
         ),
         abortSwitch: Effect.fn("BotCoordinatorSwitch.abortSwitch")(
-          (botId: string, switchId: string) => runCancelSwitch(sql, botId, switchId),
+          (botId: string, switchId: string) => withLock(runCancelSwitch(sql, botId, switchId)),
         ),
         rollbackSwitch: Effect.fn("BotCoordinatorSwitch.rollbackSwitch")(
           (botId: string, switchId: string, restoreMachineId?: string) =>
-            runRollbackSwitch(sql, botId, switchId, restoreMachineId),
+            withLock(runRollbackSwitch(sql, botId, switchId, restoreMachineId)),
         ),
         reconfirmCoordinator: Effect.fn("BotCoordinatorSwitch.reconfirmCoordinator")(
-          (input: ReconfirmCoordinatorInput) => runReconfirmCoordinator(sql, input),
+          (input: ReconfirmCoordinatorInput) => withLock(runReconfirmCoordinator(sql, input)),
         ),
         probePeerTarget: Effect.fn("BotCoordinatorSwitch.probePeerTarget")(
           (input: ProbePeerTargetInput) => runProbePeerTarget(sql, options?.peerTransport, input),
         ),
         moveBot: Effect.fn("BotCoordinatorSwitch.moveBot")((input: MoveBotInput) =>
-          runMoveBot(
-            sql,
-            preflightTtlMs,
-            options?.peerTransport,
-            options?.homeSnapshot,
-            options?.localMachineId,
-            input,
+          withLock(
+            runMoveBot(
+              sql,
+              preflightTtlMs,
+              options?.peerTransport,
+              options?.homeSnapshot,
+              options?.localMachineId,
+              options?.ensureLocalTargetChatReady,
+              input,
+            ),
           ),
         ),
         assertCoordinatorAuthorized: Effect.fn("BotCoordinatorSwitch.assertCoordinatorAuthorized")(

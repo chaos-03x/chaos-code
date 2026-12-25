@@ -194,6 +194,8 @@ export interface BotSwitchTransferBotProfile {
   readonly projectBindings?: ReadonlyArray<unknown>;
   readonly status?: string;
   readonly pausedAt?: string | null;
+  /** Pending kickoff travels with the bot so a new bot keeps its first greeting on the target. */
+  readonly kickoffStatus?: string | null;
 }
 
 export interface BotSwitchPeerSnapshotTransferInput {
@@ -676,6 +678,21 @@ export interface BotSwitchPeerHomeMcpInput {
   readonly switchId: string;
   readonly callerNamespace: string;
   readonly payload: unknown;
+  /**
+   * The peer route's verified authority fence. The Home MCP service re-checks it inside the same
+   * SQLite write transaction that commits the mutation, so a concurrent switch cannot slip a
+   * stale epoch/switch write in between the route's pre-check and the write.
+   */
+  readonly authorityFence?: BotHomeMcpAuthorityFence;
+}
+
+export interface BotHomeMcpAuthorityFence {
+  readonly issuer: string;
+  readonly epoch: number;
+  readonly switchId: string;
+  readonly operation: BotHomeMcpOperation;
+  readonly roleKind: "conversation" | "work";
+  readonly bindingId?: string;
 }
 
 export type BotSwitchPeerHomeMcpResult =
@@ -2177,6 +2194,7 @@ const TransferBotProfilePayloadSchema = Schema.Struct({
   projectBindings: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   status: Schema.optionalKey(Schema.String),
   pausedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  kickoffStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 const TransferRequestPayloadSchema = Schema.Struct({
@@ -2453,6 +2471,22 @@ const peerHttpFailure = (
       if (error.code === "home_authority_mismatch") {
         return peerHttpResponse(403, {
           error: "home_authority_mismatch",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "not_home") {
+        return peerHttpResponse(403, {
+          error: "not_home",
+          code: "not_home",
+          reason: error.reason,
+          message: error.message,
+        });
+      }
+      if (error.code === "authority_rejected") {
+        return peerHttpResponse(409, {
+          error: "authority_rejected",
+          code: "authority_rejected",
           reason: error.reason,
           message: error.message,
         });

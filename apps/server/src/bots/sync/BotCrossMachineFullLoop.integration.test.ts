@@ -1163,6 +1163,62 @@ it.live(
           )[0];
           assert.equal(hMemoryRow?.content, MEMORY_V2);
           assert.equal(Number(hMemoryRow?.revision), 2);
+          const memoryReadOnB = structuredOf(
+            "bot_memory_read on B after remote write",
+            yield* tryPromise(() =>
+              mcpCallTool(procB.origin, standardTokenB.authorization, "bot_memory_read", {
+                path: MEMORY_PATH,
+              }),
+            ),
+          );
+          assert.equal(memoryReadOnB["content"], MEMORY_V2);
+          assert.equal(Number(memoryReadOnB["revision"]), 2);
+
+          const memoryUndone = structuredOf(
+            "bot_memory_undo via B proxy",
+            yield* tryPromise(() =>
+              mcpCallTool(procB.origin, standardTokenB.authorization, "bot_memory_undo", {
+                clientRequestId: "full-loop-memory-undo",
+                revision: 1,
+              }),
+            ),
+          );
+          assert.equal(memoryUndone["content"], MEMORY_V1);
+          assert.equal(Number(memoryUndone["revision"]), 3);
+          const memoryReadAfterUndo = structuredOf(
+            "bot_memory_read on B after remote undo",
+            yield* tryPromise(() =>
+              mcpCallTool(procB.origin, standardTokenB.authorization, "bot_memory_read", {
+                path: MEMORY_PATH,
+              }),
+            ),
+          );
+          assert.equal(memoryReadAfterUndo["content"], MEMORY_V1);
+          assert.equal(Number(memoryReadAfterUndo["revision"]), 3);
+          // A follow-up write from the mirrored revision must not conflict with Home.
+          const memoryRewritten = structuredOf(
+            "bot_memory_write on B after remote undo",
+            yield* tryPromise(() =>
+              mcpCallTool(procB.origin, standardTokenB.authorization, "bot_memory_write", {
+                clientRequestId: "full-loop-memory-v3",
+                path: MEMORY_PATH,
+                content: MEMORY_V2,
+                baseVersion: 3,
+              }),
+            ),
+          );
+          assert.equal(memoryRewritten["content"], MEMORY_V2);
+          assert.equal(Number(memoryRewritten["revision"]), 4);
+          const memoryReadAfterRewrite = structuredOf(
+            "bot_memory_read on B after follow-up write",
+            yield* tryPromise(() =>
+              mcpCallTool(procB.origin, standardTokenB.authorization, "bot_memory_read", {
+                path: MEMORY_PATH,
+              }),
+            ),
+          );
+          assert.equal(memoryReadAfterRewrite["content"], MEMORY_V2);
+          assert.equal(Number(memoryReadAfterRewrite["revision"]), 4);
 
           // Look-around turn runs on B, producing a real look_around MCP session for bot_suggest.
           yield* clientH[WS_METHODS.botProactiveSave]({
@@ -1224,7 +1280,7 @@ it.live(
           assert.equal(rowCount(dirH, "waits", botId), 1);
           assert.equal(rowCount(dirH, "bot_automation_suggestions", botId), 1);
           assert.equal(rowCount(dirH, "automations", botId), 1);
-          assert.equal(rowCount(dirH, "bot_memory_revisions", botId), 2);
+          assert.equal(rowCount(dirH, "bot_memory_revisions", botId), 4);
           assert.equal(rowCount(dirB, "items", botId), 0);
           assert.equal(rowCount(dirB, "waits", botId), 0);
           assert.equal(rowCount(dirB, "bot_automation_suggestions", botId), 0);
@@ -1551,8 +1607,9 @@ it.live(
           });
           yield* note(`scenario 6: group message on H routed to B and recorded the bot reply`);
 
-          // 7. Move back B -> H: Home chat rebinds cleanly to a fresh H thread and H state is intact.
-          const moveBH = yield* clientB[WS_METHODS.botSwitchMove]({
+          // 7. Move back B -> H, initiated from Home H itself: Home chat rebinds cleanly to a
+          // fresh H thread and H state is intact.
+          const moveBH = yield* clientH[WS_METHODS.botSwitchMove]({
             botId,
             targetEnvironmentId: EnvironmentId.make(envH),
             expectedEpoch: 2,
@@ -1600,7 +1657,7 @@ it.live(
           });
           assert.equal(memoryBack.content, MEMORY_V2);
           assert.equal(rowCount(dirH, "automations", botId), 1);
-          assert.equal(rowCount(dirH, "bot_memory_revisions", botId), 2);
+          assert.equal(rowCount(dirH, "bot_memory_revisions", botId), 4);
           assert.equal(rowCount(dirB, "items", botId), 0);
           assert.equal(rowCount(dirB, "waits", botId), 0);
           assert.equal(rowCount(dirB, "bot_automation_suggestions", botId), 0);
@@ -1640,8 +1697,45 @@ it.live(
           });
           assert.equal(String(reopenedRemote.chat.environmentId), envB);
           assert.equal(String(reopenedRemote.chat.threadId), remoteHomeThread);
+          // The new bot's first greeting survives the create-time move and executes on B.
+          const greetingPrompt = yield* waitForPrompt(
+            captureB,
+            "Chaos Code: you were just created",
+            remoteHomeThread,
+          );
+          assert.equal(greetingPrompt.threadId, remoteHomeThread);
+          assert.isFalse(
+            promptSeen(captureH, "Chaos Code: you were just created"),
+            "the first greeting must execute on B, not on H",
+          );
+          yield* waitForDone(captureB, "Chaos Code: you were just created", remoteHomeThread);
+          const remoteKickoff = yield* waitUntil("remote bot kickoff delivered on B", () => {
+            const rows = queryRows<{ readonly kickoff_status: string | null }>(
+              botsDbPath(dirB),
+              "SELECT kickoff_status FROM bots WHERE bot_id = ?",
+              [remoteBotId],
+            );
+            return rows[0]?.kickoff_status === "delivered" ? rows[0] : null;
+          });
+          assert.equal(remoteKickoff.kickoff_status, "delivered");
+          const firstGreeting = yield* waitUntil("remote bot first greeting accepted on H", () => {
+            const row = queryRows<{
+              readonly authority: string;
+              readonly target_environment_id: string;
+              readonly status: string;
+            }>(
+              botsDbPath(dirH),
+              "SELECT authority, target_environment_id, status FROM bot_outbox_actions WHERE bot_id = ? AND command_type = 'first.greeting'",
+              [remoteBotId],
+            )[0];
+            return row !== undefined && ["accepted", "completed"].includes(String(row.status))
+              ? row
+              : null;
+          });
+          assert.equal(firstGreeting.authority, "home");
+          assert.equal(firstGreeting.target_environment_id, envB);
           yield* note(
-            `scenario 8: created bot ${remoteBotId} on H with defaultMachine B; active on B thread ${remoteHomeThread}`,
+            `scenario 8: created bot ${remoteBotId} on H with defaultMachine B; active on B thread ${remoteHomeThread} and first greeting ran on B`,
           );
 
           assert.isTrue(procH.child.exitCode === null);

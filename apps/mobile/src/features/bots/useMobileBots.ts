@@ -731,7 +731,9 @@ export function beginBotHomeRequest(environmentId: EnvironmentId, botId: BotId):
     botHomeGuard.selectEnvironment(environmentId);
     sharedBotChangesSync?.resetCursor();
   }
-  botHomeGuard.selectBot(botId);
+  if (botHomeGuard.state().selectedBotId !== botId) {
+    botHomeGuard.selectBot(botId);
+  }
   return botHomeGuard.beginRequest({
     environmentId,
     botId,
@@ -741,6 +743,25 @@ export function beginBotHomeRequest(environmentId: EnvironmentId, botId: BotId):
 
 export function acceptBotHomeResult(token: BotRequestToken): boolean {
   return botHomeGuard.markApplied(token);
+}
+
+/** Starts a move completion guard for the bot and environment that initiated the move. */
+export function beginBotMoveRequest(environmentId: EnvironmentId, botId: BotId): BotRequestToken {
+  return botHomeGuard.beginRequest({
+    environmentId,
+    botId,
+    resourceKey: `bot-move:${String(botId)}`,
+  });
+}
+
+/** Applies a settled move only while its originating selection is still current. */
+export function completeBotMoveIfCurrent(
+  token: BotRequestToken | null,
+  complete: () => void,
+): boolean {
+  if (token === null || !acceptBotHomeResult(token)) return false;
+  complete();
+  return true;
 }
 
 function noEnvironmentFailure(): BotRpcFailure {
@@ -2377,18 +2398,21 @@ export function useBotHome(
       sourceOffline,
     });
     if (!payload.ok) return validationFailure(payload.message);
+    const moveToken = environmentId === null ? null : beginBotMoveRequest(environmentId, botId);
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.switchMove](payload.value),
     );
     if (result.ok) {
       // The target took the bot; a later identical move is a new intent, not a replay.
       botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
-      setCoordinatorStatus(result.value.state);
-      setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
-      // A move rebinds the Home and side chats to the new coordinator; drop stale thread refs before reloading.
-      setHomeChat(null);
-      setSideChats([]);
-      refresh();
+      completeBotMoveIfCurrent(moveToken, () => {
+        setCoordinatorStatus(result.value.state);
+        setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
+        // A move rebinds the Home and side chats to the new coordinator; drop stale thread refs before reloading.
+        setHomeChat(null);
+        setSideChats([]);
+        refresh();
+      });
     }
     return result;
   };

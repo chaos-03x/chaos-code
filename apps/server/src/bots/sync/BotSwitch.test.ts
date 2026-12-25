@@ -2234,6 +2234,127 @@ it.effect("moveBot sends the bot profile, Home chat and open waits but never a s
   ),
 );
 
+it.effect("moveBot leaves a remote source recovering when post-commit readiness fails", () =>
+  withSwitch(
+    (env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-1", "machine-remote");
+        yield* home.syncFile("bot-1", "SOUL.md", "# Soul\n");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+                CREATE TABLE IF NOT EXISTS bot_home_conflicts (
+                  conflict_id TEXT PRIMARY KEY,
+                  bot_id TEXT NOT NULL,
+                  path TEXT NOT NULL,
+                  resolved INTEGER NOT NULL DEFAULT 0
+                )
+              `;
+            yield* sql`
+                CREATE TRIGGER fail_after_commit
+                AFTER UPDATE OF status ON bot_coordinator_state
+                WHEN NEW.status = 'recovering' AND NEW.pending_switch_id IS NOT NULL
+                BEGIN
+                  INSERT INTO bot_home_conflicts (conflict_id, bot_id, path, resolved)
+                  VALUES ('conflict-after-commit', NEW.bot_id, 'SOUL.md', 0);
+                END
+              `;
+          }),
+        );
+        let aborts = 0;
+        let restores = 0;
+        const transport: Coordinator.BotSwitchPeerTransport = {
+          probeTarget: () =>
+            Effect.succeed({
+              connected: true,
+              modelAvailable: true,
+              repoMapped: true,
+              requiredTools: [],
+              availableTools: [],
+              authValid: true,
+              unresolvedHomeConflicts: [],
+            } satisfies Coordinator.PreflightChecks),
+          transferSnapshotAndMaterialize: (input) =>
+            Effect.succeed({
+              snapshotDigest: input.manifest.manifestDigest,
+              materializedDir: `${env.root}/materialized`,
+              verifiedFiles: input.manifest.files.length,
+            }),
+          commitSnapshotActivation: (input) =>
+            Effect.succeed({
+              activated: true as const,
+              snapshotDigest: input.snapshotDigest,
+              materializedDir: `${env.root}/materialized`,
+              verifiedFiles: 1,
+              leaseExpiresAt: 4_102_444_800_000,
+              ready: true,
+              activeSessionBindings: 1,
+            }),
+          abortSnapshotActivation: () =>
+            Effect.sync(() => {
+              aborts += 1;
+            }).pipe(Effect.as({ aborted: true as const, clearedCoordinator: false })),
+          demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+          restoreSourceSchedules: () =>
+            Effect.sync(() => {
+              restores += 1;
+            }),
+        };
+        const failure = tagged(
+          yield* coordinator
+            .moveBot({
+              botId: "bot-1",
+              targetMachineId: "machine-target",
+              switchId: "switch-post-commit",
+              expectedEpoch: 1,
+              peerTransport: transport,
+              homeSnapshot: home,
+            })
+            .pipe(Effect.flip),
+          "BotPreflightFailedError",
+        );
+        assert.isTrue(
+          failure.failures.some((reason) => reason.includes("unresolved_home_conflict")),
+        );
+        assert.equal(aborts, 1);
+        assert.equal(restores, 1);
+        const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+        assert.equal(state.status, "recovering");
+        assert.equal(state.activeMachineId, "machine-remote");
+        assert.equal(state.activeEpoch, 2);
+        assert.isNull(state.pendingSwitchId);
+        const raw = yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{
+              readonly active_switch_id: string | null;
+              readonly status: string;
+              readonly active_machine_id: string;
+              readonly active_epoch: number;
+            }>`
+                SELECT active_switch_id, status, active_machine_id, active_epoch
+                FROM bot_coordinator_state
+                WHERE bot_id = 'bot-1'
+              `;
+            return rows[0];
+          }),
+        );
+        assert.equal(raw?.status, "recovering");
+        assert.equal(raw?.active_machine_id, "machine-remote");
+        assert.equal(Number(raw?.active_epoch), 2);
+        assert.isNull(raw?.active_switch_id ?? null);
+        const switchRow = Option.getOrThrow(yield* coordinator.getSwitch("switch-post-commit"));
+        assert.equal(switchRow.status, "failed");
+      }),
+    { localMachineId: "machine-local" },
+  ),
+);
+
 it.effect("MoveBotResult exposes homeChatId and homeThreadId on move and idempotent replay", () =>
   withSwitch((env) =>
     Effect.gen(function* () {
