@@ -1102,8 +1102,9 @@ const connectorPlatformFor = (source: string): string =>
 
 /**
  * The one rule that decides whether an event automation receives PR watch deliveries. The
- * deliverer and anyone arming a watch read it here so the two can never disagree: an automation
- * with no source (or a GitHub source) matches any event kind, and a named one matches that kind.
+ * deliverer and anyone arming a watch read it here so the two can never disagree:
+ * `recordExternalEvent` is called with source `github`, so only an automation with no source or
+ * exactly `github` can receive a PR watch event.
  */
 export const automationReceivesPrWatchEvent = (
   automation: Pick<
@@ -1114,7 +1115,7 @@ export const automationReceivesPrWatchEvent = (
 ): boolean => {
   if (automation.kind !== "event" || !isAutomationActive(automation)) return false;
   const source = automation.eventSource?.trim();
-  if (source !== undefined && source.length > 0 && connectorPlatformFor(source) !== "github") {
+  if (source !== undefined && source.length > 0 && source !== "github") {
     return false;
   }
   const name = automation.eventName?.trim();
@@ -6110,10 +6111,11 @@ export const layerWithOptions = (
                 config.eventKind ||
                 automation.eventName ||
                 source;
+              const automationEventSource = automation.eventSource?.trim();
               if (
-                automation.eventSource !== null &&
-                automation.eventSource.length > 0 &&
-                automation.eventSource !== source
+                automationEventSource !== undefined &&
+                automationEventSource.length > 0 &&
+                automationEventSource !== source
               ) {
                 return yield* new BotRepository.BotValidationError({
                   field: "source",

@@ -3325,6 +3325,81 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
   ),
 );
 
+it.effect(
+  "a PR watch armed while a custom github.* automation is active still gets a channel that really wakes",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        yield* pairGithubConnector("bot-1");
+        const custom = yield* callTool(
+          "bot_automation_upsert",
+          {
+            automationId: "issues-only",
+            name: "Issues only",
+            kind: "event",
+            eventSource: "github.issues",
+            timeZone: "UTC",
+            enabled: true,
+            config: { prompt: "Triage issues" },
+          },
+          boundScope,
+        );
+        expect(custom.isError).toBe(false);
+
+        const created = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "item-custom-source", title: "Watch a pull request" },
+          boundScope,
+        );
+        const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+        const armed = yield* callTool(
+          "bot_wait_upsert",
+          {
+            itemId,
+            kind: "external_ci",
+            reason: "Watching pull request owner/repo#44 at abc12345",
+            prKey: "owner/repo#44",
+            headSha: "abc12345",
+          },
+          boundScope,
+        );
+        expect(armed.isError).toBe(false);
+        expect(yield* prWatchRows("owner/repo#44")).toHaveLength(1);
+
+        const bridge = yield* BotPrWatchBridge.BotPrWatchBridge;
+        yield* Effect.gen(function* () {
+          const eventHook = yield* BotUpstreamHooks.BotPrWatchEventHook;
+          yield* eventHook.onPullRequestEvent({
+            threadId: boundThreadId,
+            projectId: ProjectId.make("project:custom-source"),
+            prKey: "owner/repo#44",
+            headSha: "abc12345",
+            eventKind: "ci_failed",
+          });
+        }).pipe(Effect.provide(BotUpstreamHooks.makeBotPrWatchEventHookLayer(bridge)));
+
+        expect(yield* prWatchDeliveries("owner/repo#44")).toHaveLength(1);
+        const wakes = yield* prWatchWakeRuns("bot-1", "owner/repo#44");
+        expect(wakes).toHaveLength(1);
+        expect(wakes[0]).toMatchObject({ event_kind: "ci_failed", head_sha: "abc12345" });
+        // The custom-source automation stays active and untouched.
+        const automations = yield* prWatchWakeAutomations("bot-1");
+        expect(
+          automations.some(
+            (automation) =>
+              automation.automation_id === "issues-only" && automation.status === "active",
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
 it.effect("a watched pull request keeps waking the bot after a server restart", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
