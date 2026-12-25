@@ -1315,7 +1315,7 @@ it.effect(
           dbPath,
           migrations: BotSchema.BOT_FULL_MIGRATIONS,
         }).pipe(Layer.provideMerge(sqlClient));
-        const repository = BotRepository.layer.pipe(Layer.provide(database));
+        const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
         const snapshot = BotHomeSnapshot.layer(`${stateDir}/home`).pipe(Layer.provide(database));
         const withSnapshot = BotService.layer.pipe(
           Layer.provideMerge(repository),

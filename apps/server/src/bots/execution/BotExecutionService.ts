@@ -66,7 +66,9 @@ export type BotExecutionTarget =
     }
   /** The action already reached a terminal state in the resolver; no command may be sent. */
   | { readonly kind: "settled"; readonly reason: string }
-  | { readonly kind: "rejected"; readonly reason: string };
+  | { readonly kind: "rejected"; readonly reason: string }
+  /** A transient precondition is absent; release the claim back to pending after the backoff. */
+  | { readonly kind: "retry"; readonly reason: string };
 
 export interface BotExecutionActiveBot {
   readonly botId: string;
@@ -449,6 +451,17 @@ export const makeBotExecutionService = (
       yield* options.outbox
         .reject(action.actionId, target.reason, { leaseId })
         .pipe(Effect.orElseSucceed(() => undefined));
+      return yield* options.outbox.get(action.actionId);
+    }
+    if (target.kind === "retry") {
+      const released = yield* options.outbox
+        .releaseClaimForRetry({
+          actionId: action.actionId,
+          leaseId,
+          errorMessage: target.reason,
+        })
+        .pipe(Effect.exit);
+      if (released._tag === "Success") return Option.some(released.value);
       return yield* options.outbox.get(action.actionId);
     }
     const conversationThread =

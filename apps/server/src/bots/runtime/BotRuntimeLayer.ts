@@ -5047,6 +5047,63 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       );
   }
 
+  // A first greeting must never wake a paused or archived bot. The drain only visits active bots,
+  // so settle these pending rows here instead of leaving them to wake on a later resume.
+  const inactiveFirstGreetings = yield* database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly action_id: string;
+            readonly bot_id: string;
+            readonly status: string | null;
+          }>`
+            SELECT a.action_id, a.bot_id, b.status
+            FROM bot_outbox_actions AS a
+            LEFT JOIN bots AS b ON b.bot_id = a.bot_id
+            WHERE a.command_type = ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
+              AND a.status = 'pending'
+              AND (b.bot_id IS NULL OR b.status <> 'active')
+            ORDER BY a.created_at ASC, a.action_id ASC
+          `,
+      ),
+    )
+    .pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Bot background driver could not read inactive first greetings", {
+          cause,
+        }).pipe(
+          Effect.as(
+            [] as ReadonlyArray<{
+              readonly action_id: string;
+              readonly bot_id: string;
+              readonly status: string | null;
+            }>,
+          ),
+        ),
+      ),
+    );
+  let inactiveFirstGreetingsRejected = 0;
+  for (const row of inactiveFirstGreetings) {
+    const rejected = yield* outbox
+      .reject(
+        row.action_id,
+        `Bot ${row.bot_id} is ${row.status ?? "missing"}; the first greeting does not wake it.`,
+      )
+      .pipe(
+        Effect.as(true),
+        Effect.catch((cause) =>
+          Effect.logWarning("Bot background driver could not reject an inactive first greeting", {
+            actionId: row.action_id,
+            botId: row.bot_id,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+    if (rejected) inactiveFirstGreetingsRejected += 1;
+  }
+
   const committedRows = yield* database
     .transaction(
       Effect.flatMap(
@@ -5381,6 +5438,125 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         .join("\n\n");
       return { kind: "target", threadId: bound.value.threadId, text };
     }
+    if (action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
+      const bot = yield* repository.getBot(action.botId).pipe(Effect.orElseSucceed(() => null));
+      if (bot === null || bot.status !== "active") {
+        return {
+          kind: "rejected",
+          reason: `Bot ${action.botId} is ${bot?.status ?? "missing"}; the first greeting does not wake it.`,
+        };
+      }
+      const currentChats = yield* chats();
+      let home = currentChats.find(
+        (candidate) => candidate.kind === "home" && candidate.status === "open",
+      );
+      if (home === undefined) {
+        return {
+          kind: "rejected",
+          reason: `Bot ${action.botId} has no open Home chat for its first greeting.`,
+        };
+      }
+      const openingHome = home;
+      let bound = yield* resolveBoundBotThread(database, action.botId, openingHome);
+      if (Option.isNone(bound)) {
+        yield* botConversation.ensureChatReady(action.botId, openingHome.chatId).pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot outbox could not make the first greeting Home ready", {
+                  botId: action.botId,
+                  chatId: openingHome.chatId,
+                  cause,
+                }),
+          ),
+        );
+        const refreshed = yield* repository
+          .listChats(action.botId)
+          .pipe(Effect.orElseSucceed(() => currentChats));
+        const currentHome = refreshed.find((candidate) => candidate.chatId === openingHome.chatId);
+        if (currentHome !== undefined) home = currentHome;
+        if (home.status !== "open") {
+          return {
+            kind: "rejected",
+            reason: `Bot ${action.botId} has no open Home chat for its first greeting.`,
+          };
+        }
+        bound = yield* resolveBoundBotThread(database, action.botId, home);
+      }
+      if (Option.isNone(bound)) {
+        return {
+          kind: "retry",
+          reason: `Home chat ${home.chatId} has no bound T3 thread yet.`,
+        };
+      }
+      if (
+        bound.value.environmentId !== undefined &&
+        bound.value.environmentId !== String(currentEnvironmentId)
+      ) {
+        return {
+          kind: "rejected",
+          reason: `Home chat ${home.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+        };
+      }
+      const turn = yield* turnContext
+        .prepareTurnContext(action.botId, chatSessionIdOf(home), { firstRun: true })
+        .pipe(
+          Effect.provideService(BotRepository.BotRepository, repository),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot outbox could not build the first greeting turn context", {
+                  botId: action.botId,
+                  chatId: home.chatId,
+                  cause,
+                }).pipe(Effect.as(null)),
+          ),
+        );
+      if (turn === null) {
+        return {
+          kind: "retry",
+          reason: `Home chat ${home.chatId} could not build a turn context yet.`,
+        };
+      }
+      const kickoffRows = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly kickoff_source: string | null;
+                readonly template_id: string | null;
+              }>`
+                SELECT kickoff_source, template_id
+                FROM bots
+                WHERE bot_id = ${action.botId}
+                LIMIT 1
+              `,
+          ),
+        )
+        .pipe(
+          Effect.orElseSucceed(
+            () =>
+              [] as ReadonlyArray<{
+                readonly kickoff_source: string | null;
+                readonly template_id: string | null;
+              }>,
+          ),
+        );
+      const kickoffRow = kickoffRows[0];
+      const goal = typeof home.metadata.goal === "string" ? home.metadata.goal : null;
+      const instruction = BotTurnContextService.buildBotKickoffText({
+        pending: true,
+        source: kickoffRow?.kickoff_source ?? null,
+        templateId: kickoffRow?.template_id ?? bot.templateId,
+        goal,
+      });
+      const text = [turn.preamble, turn.changeNote, instruction]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join("\n\n");
+      return { kind: "target", threadId: bound.value.threadId, text };
+    }
     if (action.commandType === "native.decision") {
       const answers = yield* Effect.serviceOption(BotAnswerService.BotAnswerService);
       if (Option.isNone(answers)) {
@@ -5645,9 +5821,10 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 disposition,
                 ...(retryable === undefined ? {} : { retryable }),
               });
-            if (
-              input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
-            ) {
+            const queuedTurn =
+              input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE ||
+              input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE;
+            if (queuedTurn) {
               const sent = yield* sendBotThreadTurn(
                 { threadManagement, threadControl, conversation: botConversation, database },
                 {
@@ -5734,7 +5911,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         }).drainLocalOutbox(nowIso);
 
   const actionsCompleted = drained.completed;
-  const actionsRejected = drained.rejected;
+  const actionsRejected = drained.rejected + inactiveFirstGreetingsRejected;
 
   let connectorsPolled = 0;
   let connectorsFailed = 0;

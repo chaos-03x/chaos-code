@@ -133,7 +133,7 @@ const changedHomeContent = (
     .filter((part): part is string => part !== null)
     .join("\n\n");
 
-const buildKickoffText = (kickoff: BotTurnKickoff): string => {
+export const buildBotKickoffText = (kickoff: BotTurnKickoff): string => {
   const goal = kickoff.goal?.trim() ?? "";
   switch (kickoff.source) {
     case "template": {
@@ -255,7 +255,7 @@ const make = Effect.gen(function* () {
     }
 
     const kickoffPending = input.kickoff?.pending === true;
-    const kickoffText = kickoffPending && input.kickoff ? buildKickoffText(input.kickoff) : null;
+    const kickoffText = kickoffPending && input.kickoff ? buildBotKickoffText(input.kickoff) : null;
     const preamble = buildBotPreamble(
       {
         name: bot.name,

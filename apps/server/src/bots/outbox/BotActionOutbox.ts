@@ -1470,6 +1470,77 @@ export interface ReleasePreSendFailureInput {
   readonly errorMessage?: string | null | undefined;
 }
 
+export interface ReleaseClaimForRetryInput {
+  readonly actionId: string;
+  readonly leaseId?: string | null | undefined;
+  readonly errorMessage?: string | null | undefined;
+}
+
+/** A resolver-deferred action keeps retrying with the same backoff as a retryable pre-send failure. */
+export const releaseClaimForRetry = (
+  input: ReleaseClaimForRetryInput,
+): Effect.Effect<BotOutboxAction, BotOutboxError, SqlClient.SqlClient> =>
+  catchStorageErrors(
+    "releaseClaimForRetry",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const row = yield* requireRow(sql, input.actionId);
+          const status = asStatus(row.status);
+          if (status !== "claimed") {
+            return yield* illegalTransition(row.action_id, status, "releaseClaimForRetry");
+          }
+          const leaseId = input.leaseId ?? null;
+          if (row.lease_id !== null && leaseId !== row.lease_id) {
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: `lease ${leaseId ?? "<none>"} does not hold the claimed action (current lease ${row.lease_id})`,
+            });
+          }
+          if (row.lease_expires_at === null || row.lease_expires_at <= nowIso) {
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: row.idempotency_key ?? "",
+              reason: "Outbox claim lease has expired",
+            });
+          }
+          const nextAttemptAt = DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(Date.parse(nowIso)), {
+              milliseconds: botOutboxBackoffMs(Number(row.attempt_number)),
+            }),
+          );
+          const updatedRows = yield* sql<OutboxRow>`
+            UPDATE bot_outbox_actions
+            SET
+              status = 'pending',
+              lease_id = NULL,
+              lease_expires_at = NULL,
+              next_attempt_at = ${nextAttemptAt},
+              last_error = ${input.errorMessage ?? null},
+              updated_at = ${nowIso}
+            WHERE action_id = ${input.actionId}
+              AND status = 'claimed'
+              ${leaseId === null ? sql`` : sql`AND lease_id = ${leaseId}`}
+            RETURNING *
+          `;
+          const updated = updatedRows[0];
+          if (updated === undefined) {
+            const current = rowToAction(yield* requireRow(sql, input.actionId));
+            return yield* new BotOutboxConflictError({
+              actionId: input.actionId,
+              idempotencyKey: current.idempotencyKey,
+              reason: `status changed concurrently from claimed to ${current.status}`,
+            });
+          }
+          return rowToAction(updated);
+        }),
+      );
+    }),
+  );
+
 /** A pre-send retry loop stops here instead of requeueing an action forever. */
 export const BOT_OUTBOX_MAX_PRE_SEND_ATTEMPTS = 5;
 
@@ -1617,6 +1688,9 @@ export interface BotActionOutboxShape {
   readonly releasePreSendFailure: (
     input: ReleasePreSendFailureInput,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
+  readonly releaseClaimForRetry: (
+    input: ReleaseClaimForRetryInput,
+  ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
 }
 
 export class BotActionOutbox extends Context.Service<BotActionOutbox, BotActionOutboxShape>()(
@@ -1695,6 +1769,9 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
       }),
       releasePreSendFailure: Effect.fnUntraced(function* (input: ReleasePreSendFailureInput) {
         return yield* run(releasePreSendFailure(input));
+      }),
+      releaseClaimForRetry: Effect.fnUntraced(function* (input: ReleaseClaimForRetryInput) {
+        return yield* run(releaseClaimForRetry(input));
       }),
     });
   }),
