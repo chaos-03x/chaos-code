@@ -1363,7 +1363,8 @@ export const makeBotRunOutcomeDeliverers = (
     // reply after a crash, so the apply checks the base version it was built from and reuses the
     // tidy-up's idempotency key instead of writing the same change twice.
     if (outcome.consumerRef.kind === "tidy-up") {
-      if (outcome.resultState !== "success" && outcome.resultState !== "quiet") {
+      // A quiet tidy-up produced no ops; only a real reply has memory to apply.
+      if (outcome.resultState !== "success") {
         return { status: "delivered" as const };
       }
       const automations = services.automations;
