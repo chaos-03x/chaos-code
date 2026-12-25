@@ -2,6 +2,7 @@ import {
   BOT_GROUP_MESSAGE_SEND_OPERATION,
   BOT_WS_METHODS,
   applyBotSnapshotUpdate,
+  botChangesSyncRpcError,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
   botQueryKeys,
@@ -338,6 +339,7 @@ export interface BotFailureInfo {
   readonly code?: string;
   readonly expectedVersion?: number;
   readonly actualVersion?: number;
+  readonly cause?: unknown;
 }
 
 type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.RpcClientError>;
@@ -868,30 +870,31 @@ export function classifyBotRpcFailure(error: unknown): BotFailureInfo {
       return {
         kind: "conflict",
         message,
+        cause: error,
         ...(code === undefined ? {} : { code }),
         ...(expectedVersion === undefined ? {} : { expectedVersion }),
         ...(actualVersion === undefined ? {} : { actualVersion }),
       };
     }
     case "BotNotFoundError":
-      return { kind: "not_found", message };
+      return { kind: "not_found", message, cause: error };
     case "BotValidationError":
-      return { kind: "validation", message };
+      return { kind: "validation", message, cause: error };
     case "BotRuntimeError":
-      return { kind: "disabled", message };
+      return { kind: "disabled", message, cause: error };
     case "EnvironmentAuthorizationError":
-      return { kind: "unauthorized", message };
+      return { kind: "unauthorized", message, cause: error };
     case "EnvironmentRpcUnavailableError":
     case "EnvironmentNotRegisteredError":
     case "ConnectionBlockedError":
     case "ConnectionTransientError":
     case "RpcClientError":
-      return { kind: "unavailable", message };
+      return { kind: "unavailable", message, cause: error };
     default:
       if (/disabled|not connected|unavailable/i.test(message)) {
-        return { kind: "disabled", message };
+        return { kind: "disabled", message, cause: error };
       }
-      return { kind: "unknown", message };
+      return { kind: "unknown", message, cause: error };
   }
 }
 
@@ -4319,7 +4322,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       const result = await defaultInvokerFor(environmentId).changesList(
         payload as BotChangesListInput,
       );
-      if (!result.ok) throw new Error(result.error.message);
+      if (!result.ok) throw botChangesSyncRpcError(result.error);
       return result.value;
     },
     guard: environmentGuard,

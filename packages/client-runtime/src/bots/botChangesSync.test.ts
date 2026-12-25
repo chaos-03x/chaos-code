@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   BOT_CHANGES_SYNC_MAX_BACKOFF_MS,
   botActionStatusLabel,
+  botChangesSyncRpcError,
   botConnectorStatusLabel,
   botIsApprovalWaitKind,
   botItemStatusLabel,
@@ -459,6 +460,57 @@ describe("createBotChangesSync", () => {
     expect(calls).toBe(4);
     await vi.advanceTimersByTimeAsync(1);
     expect(calls).toBe(5);
+    stop();
+  });
+
+  it("resumes incremental sync after a dropped socket without a manual refresh", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    const guard = createBotEnvironmentController();
+    guard.selectEnvironment(environmentId);
+    let calls = 0;
+    let connected = false;
+    const relevant: Array<ReadonlyArray<BotResourceChangeView>> = [];
+    const sync = createBotChangesSync({
+      invoke: async () => {
+        calls += 1;
+        if (!connected) {
+          // The mobile pool classifies a dropped socket this way; it must stay transient.
+          throw botChangesSyncRpcError({
+            message: "Socket closed",
+            disabled: false,
+            cause: { _tag: "RpcClientError", reason: { _tag: "SocketError" } },
+          });
+        }
+        return page({
+          latestSeq: 3,
+          changes: [change({ seq: 3, resourceKind: "item", resourceId: "item-3" })],
+        });
+      },
+      guard,
+      getScope: () => ({ environmentId, selectedBotId: botOne }),
+      onRelevantChanges: (changes) => {
+        relevant.push(changes);
+      },
+      onResetRequired: () => undefined,
+      pollIntervalMs: 1000,
+    });
+    sync.observeSnapshotSeq(2);
+    const stop = sync.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(1);
+    expect(relevant).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(2);
+    connected = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(3);
+    expect(sync.getCursor()).toBe(3);
+    expect(guard.latestSeq()).toBe(3);
+    expect(relevant).toHaveLength(1);
+    expect(relevant[0]?.map((entry) => entry.seq)).toEqual([3]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(4);
     stop();
   });
 

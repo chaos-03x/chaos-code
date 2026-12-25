@@ -35,6 +35,7 @@ import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   BOT_WS_METHODS,
   BOT_WORKSPACE_WS_METHODS,
+  botChangesSyncRpcError,
   botGroupMessageIntentKey,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
@@ -644,17 +645,17 @@ const botChangesCall = (client: BotRpcClient) =>
 
 async function invokeBotChanges(method: string, payload: unknown): Promise<unknown> {
   if (method !== BOT_WS_METHODS.changesList) {
-    throw new BotRuntimeError({ message: `Unsupported bot read: ${method}` });
+    throw new Error(`Unsupported bot read: ${method}`);
   }
   const environmentId = botHomeGuard.state().environmentId;
   if (environmentId === null) {
-    throw new BotRuntimeError({ message: "No environment is connected." });
+    throw new Error("No environment is connected.");
   }
   const input = payload as { readonly sinceSeq: number; readonly limit?: number | undefined };
   const result = await withBotClient(environmentId, (client) =>
     runBotEffect(client, () => botChangesCall(client)(input)),
   );
-  if (!result.ok) throw new BotRuntimeError({ message: result.error.message });
+  if (!result.ok) throw botChangesSyncRpcError(result.error);
   return result.value;
 }
 
@@ -773,7 +774,7 @@ function botWorkspaceInvoke(client: BotRpcClient): BotWorkspaceRpcInvoke {
   const call = client[BOT_WORKSPACE_WS_METHODS.workspaceGet] as unknown as BotRpcMethodCall;
   return async (method, payload) => {
     if (method !== BOT_WORKSPACE_WS_METHODS.workspaceGet) {
-      throw new BotRuntimeError({ message: `Unsupported bot read: ${method}` });
+      throw new Error(`Unsupported bot read: ${method}`);
     }
     return runBotEffect(client, () => call(payload));
   };

@@ -1197,7 +1197,12 @@ describe("pooled mobile bot RPC transport", () => {
     });
     expect(failed).toEqual({
       ok: false,
-      error: { message: "socket closed", disabled: false, conflict: null },
+      error: {
+        message: "socket closed",
+        disabled: false,
+        conflict: null,
+        cause: expect.any(Error),
+      },
     });
     expect(closed).toEqual([1]);
 
@@ -1259,7 +1264,12 @@ describe("pooled mobile bot RPC transport", () => {
 
     expect(await callerA).toEqual({
       ok: false,
-      error: { message: "socket closed", disabled: false, conflict: null },
+      error: {
+        message: "socket closed",
+        disabled: false,
+        conflict: null,
+        cause: expect.any(Error),
+      },
     });
     expect(opened).toBe(1);
     expect(closed).toEqual([]);
