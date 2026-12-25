@@ -104,6 +104,50 @@ export interface BotRpcFailure {
   readonly cause?: unknown;
 }
 
+/** `BotHome` navigation params shared by the bots strip and in-thread entries. */
+export interface BotHomeRouteTarget {
+  readonly botId: string;
+  readonly environmentId?: string;
+}
+
+/** Builds the existing `BotHome` params from a bot id and its environment, failing closed on blanks. */
+export function botHomeRouteTarget(
+  botId: BotId | string | null | undefined,
+  environmentId: EnvironmentId | string | null | undefined,
+): BotHomeRouteTarget | null {
+  const bot = trimmedOrNull(botId == null ? null : String(botId));
+  if (bot === null) return null;
+  const environment = trimmedOrNull(environmentId == null ? null : String(environmentId));
+  return {
+    botId: bot,
+    ...(environment === null ? {} : { environmentId: environment }),
+  };
+}
+
+export interface BotThreadBindingLike {
+  readonly botId: string;
+  readonly chatId?: string | null | undefined;
+  readonly kind?: string | null | undefined;
+}
+
+/**
+ * Turns a `bots.thread.resolve` match into the existing `BotHome` target. Ordinary threads
+ * (`match === null`), missing permissions, and mismatched environments all fail closed so the
+ * chat never offers or opens another environment's bot workspace.
+ */
+export function botThreadHomeRouteTarget(input: {
+  readonly threadEnvironmentId: EnvironmentId | string | null | undefined;
+  readonly resolvedEnvironmentId: EnvironmentId | string | null | undefined;
+  readonly match: BotThreadBindingLike | null | undefined;
+  readonly canOperate: boolean;
+}): BotHomeRouteTarget | null {
+  if (!input.canOperate) return null;
+  if (input.threadEnvironmentId == null || input.resolvedEnvironmentId == null) return null;
+  if (String(input.threadEnvironmentId) !== String(input.resolvedEnvironmentId)) return null;
+  if (input.match == null) return null;
+  return botHomeRouteTarget(input.match.botId, input.resolvedEnvironmentId);
+}
+
 export interface BotHomeRouteParams {
   readonly botId: BotId | null;
   readonly environmentId: EnvironmentId | null;

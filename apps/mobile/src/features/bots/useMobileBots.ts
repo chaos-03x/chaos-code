@@ -89,6 +89,7 @@ import {
   botSideChatsFromViews,
   botSummaryFromRecord,
   botSuggestionAcceptOutcome,
+  botThreadHomeRouteTarget,
   botWaitAnswerIntentKey,
   botWorkerBindingsFromViews,
   botWorkerBindingId,
@@ -153,7 +154,9 @@ import {
   type BotGroupActiveScope,
   type BotGroupCreateDraftInput,
   type BotGroupScopeToken,
+  type BotHomeRouteTarget,
   type BotProfileUpdateDraftInput,
+  type BotThreadBindingLike,
   type BotProactiveLookAroundDraft,
   type BotProactiveTidyUpDraft,
   type BotRpcFailure,
@@ -860,6 +863,78 @@ export async function resolveBotHomeThreadTarget(
   if (!result.ok) return result;
   const home = botChatThreadState(result.value.homeChat);
   return { ok: true, value: home.locationState === "ready" ? home.target : null };
+}
+
+export type BotThreadResolveInvoke = (input: {
+  readonly threadId: ThreadId;
+}) => Promise<BotCallResult<{ readonly match: BotThreadBindingLike | null }>>;
+
+/**
+ * Resolves which bot owns a native thread through the existing read-only `bots.thread.resolve`
+ * lookup (the current ready chat binding). Ordinary threads, failed reads, missing permission,
+ * and environment mismatches all yield `null` so the chat never offers a wrong bot workspace.
+ */
+export async function resolveBotThreadHomeTarget(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+  options: {
+    readonly canOperate?: boolean;
+    readonly resolvedEnvironmentId?: EnvironmentId | null;
+    readonly invoke?: BotThreadResolveInvoke;
+  } = {},
+): Promise<BotHomeRouteTarget | null> {
+  const canOperate = options.canOperate ?? true;
+  if (environmentId === null || threadId === null || !canOperate) return null;
+  const targetEnvironmentId = environmentId;
+  const invoke =
+    options.invoke ??
+    ((input) =>
+      runBotAction(targetEnvironmentId, (client) =>
+        client[BOT_WS_METHODS.threadResolve]({ threadId: input.threadId }),
+      ));
+  const result = await invoke({ threadId });
+  if (!result.ok) return null;
+  return botThreadHomeRouteTarget({
+    threadEnvironmentId: targetEnvironmentId,
+    resolvedEnvironmentId: options.resolvedEnvironmentId ?? targetEnvironmentId,
+    match: result.value.match,
+    canOperate,
+  });
+}
+
+/**
+ * Resolves the active thread's owning bot for the chat header entry. State is keyed by the
+ * request, so a delayed answer for an earlier thread never shows another thread's bot entry.
+ */
+export function useThreadBotHomeTarget(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+  canOperate: boolean,
+  active = true,
+): BotHomeRouteTarget | null {
+  const requestKey =
+    environmentId === null || threadId === null || !canOperate || !active
+      ? null
+      : `${String(environmentId)}:${String(threadId)}`;
+  const [resolved, setResolved] = useState<{
+    readonly key: string;
+    readonly target: BotHomeRouteTarget | null;
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves the mounted thread's bot binding from the bot RPC and drops stale answers on thread or permission change
+  useEffect(() => {
+    if (requestKey === null || environmentId === null || threadId === null) return;
+    let cancelled = false;
+    void resolveBotThreadHomeTarget(environmentId, threadId, { canOperate }).then((target) => {
+      if (cancelled) return;
+      setResolved({ key: requestKey, target });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [requestKey, environmentId, threadId, canOperate]);
+
+  return requestKey !== null && resolved?.key === requestKey ? resolved.target : null;
 }
 
 /** The single `bots.create` payload: purpose, model, machine, device time zone and SOUL seed ride along. */

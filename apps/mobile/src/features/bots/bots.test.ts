@@ -66,6 +66,7 @@ import {
   botGroupScopeMatches,
   botGroupThreadsForGroup,
   botHomeChatFromViews,
+  botHomeRouteTarget,
   botImportApplyReady,
   botImportApplySummary,
   botItemSummaryFromView,
@@ -84,6 +85,7 @@ import {
   botSoulSeed,
   botSuggestionAcceptOutcome,
   botSummaryFromRecord,
+  botThreadHomeRouteTarget,
   botSwitchCommitReady,
   botSwitchGateAfterPreflight,
   botSwitchGateAfterSwitch,
@@ -178,6 +180,7 @@ import {
   createBotRpcClientPool,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
+  resolveBotThreadHomeTarget,
 } from "./useMobileBots";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
@@ -902,6 +905,119 @@ describe("bot native chat thread binding", () => {
     expect(
       botChatThreadState({ environmentId: ENVIRONMENT_ID, threadId: THREAD_ID }).locationState,
     ).toBe("ready");
+  });
+});
+
+describe("bot thread ownership resolution", () => {
+  const match = (botId: string) => ({
+    botId,
+    chatId: "chat-home",
+    kind: "home",
+  });
+
+  it("resolves a bot-owned thread to its owning bot's existing BotHome target", async () => {
+    const calls: Array<{ readonly threadId: ThreadId }> = [];
+    const target = await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+      invoke: async (input) => {
+        calls.push(input);
+        return { ok: true, value: { match: match(String(BOT_ID)) } };
+      },
+    });
+    expect(calls).toEqual([{ threadId: THREAD_ID }]);
+    expect(target).toEqual({ botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) });
+    // Same params shape BotStrip builds for the same bot on the same environment.
+    expect(target).toEqual(botHomeRouteTarget(BOT_ID, ENVIRONMENT_ID));
+
+    const otherBot = await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+      invoke: async () => ({ ok: true, value: { match: match("bot-2") } }),
+    });
+    expect(otherBot).toEqual({ botId: "bot-2", environmentId: String(ENVIRONMENT_ID) });
+    expect(otherBot).not.toEqual(target);
+  });
+
+  it("offers no entry for ordinary threads and fails closed on failed reads or blank bots", async () => {
+    expect(
+      await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+        invoke: async () => ({ ok: true, value: { match: null } }),
+      }),
+    ).toBeNull();
+    expect(
+      await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+        invoke: async () => ({
+          ok: false,
+          error: { message: "offline", disabled: false, conflict: null },
+        }),
+      }),
+    ).toBeNull();
+    expect(
+      await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+        invoke: async () => ({ ok: true, value: { match: match("  ") } }),
+      }),
+    ).toBeNull();
+  });
+
+  it("does not call or jump without permission, a thread, or a matching environment", async () => {
+    let called = false;
+    const invoke = async () => {
+      called = true;
+      return { ok: true as const, value: { match: match(String(BOT_ID)) } };
+    };
+    expect(
+      await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
+        canOperate: false,
+        invoke,
+      }),
+    ).toBeNull();
+    expect(await resolveBotThreadHomeTarget(null, THREAD_ID, { invoke })).toBeNull();
+    expect(await resolveBotThreadHomeTarget(ENVIRONMENT_ID, null, { invoke })).toBeNull();
+    expect(called).toBe(false);
+
+    expect(
+      botThreadHomeRouteTarget({
+        threadEnvironmentId: ENVIRONMENT_ID,
+        resolvedEnvironmentId: OTHER_ENVIRONMENT_ID,
+        match: match(String(BOT_ID)),
+        canOperate: true,
+      }),
+    ).toBeNull();
+    expect(
+      botThreadHomeRouteTarget({
+        threadEnvironmentId: ENVIRONMENT_ID,
+        resolvedEnvironmentId: ENVIRONMENT_ID,
+        match: match(String(BOT_ID)),
+        canOperate: false,
+      }),
+    ).toBeNull();
+    expect(
+      botThreadHomeRouteTarget({
+        threadEnvironmentId: null,
+        resolvedEnvironmentId: ENVIRONMENT_ID,
+        match: match(String(BOT_ID)),
+        canOperate: true,
+      }),
+    ).toBeNull();
+    expect(
+      botThreadHomeRouteTarget({
+        threadEnvironmentId: ENVIRONMENT_ID,
+        resolvedEnvironmentId: ENVIRONMENT_ID,
+        match: null,
+        canOperate: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("reads the current ready binding through the existing thread.resolve RPC and ignores stale answers", () => {
+    const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hookSource).toContain(
+      "client[BOT_WS_METHODS.threadResolve]({ threadId: input.threadId })",
+    );
+    expect(hookSource).toContain("botThreadHomeRouteTarget({");
+    expect(hookSource).toContain("let cancelled = false;");
+    expect(hookSource).toContain("if (cancelled) return;");
+    expect(hookSource).toContain("setResolved({ key: requestKey, target });");
+    expect(hookSource).toContain(
+      "return requestKey !== null && resolved?.key === requestKey ? resolved.target : null;",
+    );
   });
 });
 
