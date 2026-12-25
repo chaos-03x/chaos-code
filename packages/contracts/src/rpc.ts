@@ -748,6 +748,9 @@ export const WS_METHODS = {
   botHomeFileWrite: "bots.homeFile.write",
   botMemoryRevisionsList: "bots.memoryRevisions.list",
   botMemoryRevisionUndo: "bots.memoryRevision.undo",
+  botHomeWriteIntentsList: "bots.homeWriteIntents.list",
+  botHomeWriteIntentRetry: "bots.homeWriteIntent.retry",
+  botHomeWriteIntentAbandon: "bots.homeWriteIntent.abandon",
   botItemList: "bots.items.list",
   botItemCreate: "bots.items.create",
   botItemUpdate: "bots.items.update",
@@ -2934,6 +2937,50 @@ const BotHomeFileWriteView = Schema.Struct({
   replayed: Schema.Boolean,
 });
 
+/**
+ * One Home write this machine still owes: the content it proposed, the version it read, and why
+ * Home has not accepted it. `pending` can be retried with the same request identity; `conflict`
+ * needs a fresh read and a new write, because resending a stale base would overwrite.
+ */
+const BotHomeWriteIntentView = Schema.Struct({
+  intentId: TrimmedNonEmptyString,
+  botId: BotId,
+  path: BotMemoryPath,
+  baseVersion: NonNegativeInt,
+  content: Schema.String,
+  clientRequestId: TrimmedNonEmptyString,
+  status: Schema.Literals(["pending", "committed", "conflict", "rejected"]),
+  source: Schema.Literals(["mcp", "switch", "local"]),
+  attemptCount: NonNegativeInt,
+  conflictReason: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+  committedRevision: Schema.NullOr(PositiveInt),
+  executionEnvironmentId: TrimmedNonEmptyString,
+  executionEpoch: PositiveInt,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  committedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotHomeWriteIntentView = typeof BotHomeWriteIntentView.Type;
+
+const BotHomeWriteIntentsListInput = Schema.Struct({
+  botId: BotId,
+  /** Bounded read; the server defaults to 50 and caps at 200. */
+  limit: Schema.optionalKey(PositiveInt),
+});
+
+const BotHomeWriteIntentRetryInput = Schema.Struct({
+  botId: BotId,
+  intentId: TrimmedNonEmptyString,
+});
+
+const BotHomeWriteIntentAbandonInput = Schema.Struct({
+  botId: BotId,
+  intentId: TrimmedNonEmptyString,
+  /** Why the owner stopped retrying; kept as evidence beside the abandoned intent. */
+  note: Schema.optionalKey(Schema.String),
+});
+
 const BotMemoryRevisionView = Schema.Struct({
   botId: BotId,
   path: BotMemoryPath,
@@ -3253,6 +3300,24 @@ const WsBotMemoryRevisionsListRpc = Rpc.make(WS_METHODS.botMemoryRevisionsList, 
 const WsBotMemoryRevisionUndoRpc = Rpc.make(WS_METHODS.botMemoryRevisionUndo, {
   payload: BotMemoryRevisionUndoInput,
   success: BotMemoryRevisionUndoResult,
+  error: BotRpcFailure,
+});
+
+const WsBotHomeWriteIntentsListRpc = Rpc.make(WS_METHODS.botHomeWriteIntentsList, {
+  payload: BotHomeWriteIntentsListInput,
+  success: Schema.Struct({ intents: Schema.Array(BotHomeWriteIntentView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotHomeWriteIntentRetryRpc = Rpc.make(WS_METHODS.botHomeWriteIntentRetry, {
+  payload: BotHomeWriteIntentRetryInput,
+  success: Schema.Struct({ intent: BotHomeWriteIntentView }),
+  error: BotRpcFailure,
+});
+
+const WsBotHomeWriteIntentAbandonRpc = Rpc.make(WS_METHODS.botHomeWriteIntentAbandon, {
+  payload: BotHomeWriteIntentAbandonInput,
+  success: Schema.Struct({ intent: BotHomeWriteIntentView }),
   error: BotRpcFailure,
 });
 
@@ -4603,6 +4668,9 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotHomeFileWriteRpc,
   WsBotMemoryRevisionsListRpc,
   WsBotMemoryRevisionUndoRpc,
+  WsBotHomeWriteIntentsListRpc,
+  WsBotHomeWriteIntentRetryRpc,
+  WsBotHomeWriteIntentAbandonRpc,
   WsBotItemListRpc,
   WsBotItemCreateRpc,
   WsBotItemUpdateRpc,

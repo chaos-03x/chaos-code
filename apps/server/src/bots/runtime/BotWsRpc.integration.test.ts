@@ -55,6 +55,7 @@ import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -257,6 +258,560 @@ it.effect("writes, reads and undoes bot memory revisions", () =>
   ),
 );
 
+it.effect(
+  "lists open Home write intents, retries with the original request identity and abandons without touching Home",
+  () =>
+    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
+      Effect.gen(function* () {
+        const database = yield* BotDatabase.BotDatabase;
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Intent Bot" });
+        const botId = created.bot.botId;
+        const initial = yield* client[WS_METHODS.botHomeFileWrite]({
+          botId,
+          path: "MEMORY.md",
+          content: "Home v1\n",
+          clientRequestId: "home-write-1",
+        });
+        assert.equal(initial.revision, 1);
+
+        const recordIntent = (input: {
+          readonly baseVersion: number;
+          readonly content: string;
+          readonly clientRequestId: string;
+          readonly executionEnvironmentId?: string;
+          readonly executionEpoch?: number;
+        }) =>
+          database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                botId,
+                path: "MEMORY.md",
+                executionEnvironmentId: String(environmentId),
+                executionEpoch: 1,
+                source: "mcp",
+                ...input,
+              }),
+            ),
+          );
+        const commitDirectly = (input: {
+          readonly clientRequestId: string;
+          readonly baseVersion: number;
+          readonly content: string;
+        }) =>
+          database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.commitHomeWrite(sql, {
+                botId,
+                path: "MEMORY.md",
+                ...input,
+              }),
+            ),
+          );
+        const revisions = () =>
+          database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly revision: number }>`
+                  SELECT revision
+                  FROM bot_memory_revisions
+                  WHERE bot_id = ${botId}
+                  ORDER BY revision ASC
+                `,
+            ),
+          );
+        const readIntentRow = (intentId: string) =>
+          database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.readBotHomeWriteIntentById(sql, { botId, intentId }),
+            ),
+          );
+
+        // Home already committed this clientRequestId, but the executor crashed before recording
+        // the answer and still holds the intent as pending.
+        const replayIntent = yield* recordIntent({
+          baseVersion: 1,
+          content: "Replay proposal\n",
+          clientRequestId: "intent-replay",
+        });
+        const replayCommit = yield* commitDirectly({
+          clientRequestId: "intent-replay",
+          baseVersion: 1,
+          content: "Replay proposal\n",
+        });
+        assert.equal(replayCommit.status, "committed");
+        if (replayCommit.status === "committed") assert.isFalse(replayCommit.replayed);
+
+        const replayRetried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+          botId,
+          intentId: replayIntent.intentId,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentRetry, replayRetried);
+        assert.equal(replayRetried.intent.status, "committed");
+        assert.equal(replayRetried.intent.committedRevision, 2);
+        assert.equal(replayRetried.intent.clientRequestId, "intent-replay");
+        assert.equal(replayRetried.intent.content, "Replay proposal\n");
+        assert.equal(replayRetried.intent.attemptCount, 1);
+        assert.deepStrictEqual(
+          (yield* revisions()).map((row) => Number(row.revision)),
+          [1, 2],
+        );
+
+        // A committed intent is returned as-is and never resends.
+        const committedAgain = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+          botId,
+          intentId: replayIntent.intentId,
+        });
+        assert.equal(committedAgain.intent.status, "committed");
+        assert.equal(committedAgain.intent.committedRevision, 2);
+        assert.equal(committedAgain.intent.attemptCount, 1);
+        assert.deepStrictEqual(
+          (yield* revisions()).map((row) => Number(row.revision)),
+          [1, 2],
+        );
+
+        // A still-pending intent commits once and records the revision Home assigned. Its
+        // execution identity is provenance, not a gate: baseVersion is the authority check, so a
+        // proposal from a superseded executor remains recoverable by the owner.
+        const freshIntent = yield* recordIntent({
+          baseVersion: 2,
+          content: "Fresh proposal\n",
+          clientRequestId: "intent-fresh",
+          executionEnvironmentId: "environment:superseded-executor",
+          executionEpoch: 7,
+        });
+        const freshRetried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+          botId,
+          intentId: freshIntent.intentId,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentRetry, freshRetried);
+        assert.equal(freshRetried.intent.status, "committed");
+        assert.equal(freshRetried.intent.committedRevision, 3);
+        assert.equal(freshRetried.intent.executionEnvironmentId, "environment:superseded-executor");
+        assert.equal(freshRetried.intent.executionEpoch, 7);
+        assert.equal(
+          (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          "Fresh proposal\n",
+        );
+
+        // A stale base conflicts without overwriting Home; the row keeps the proposal and the
+        // reason names the current version so the owner can write a new intent.
+        const conflictIntent = yield* recordIntent({
+          baseVersion: 2,
+          content: "Stale proposal\n",
+          clientRequestId: "intent-conflict",
+        });
+        const conflictRetried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+          botId,
+          intentId: conflictIntent.intentId,
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentRetry, conflictRetried);
+        assert.equal(conflictRetried.intent.status, "conflict");
+        assert.equal(conflictRetried.intent.content, "Stale proposal\n");
+        assert.equal(conflictRetried.intent.baseVersion, 2);
+        assert.equal(conflictRetried.intent.committedRevision, null);
+        assert.include(conflictRetried.intent.conflictReason ?? "", "latest revision is 3");
+        assert.equal(conflictRetried.intent.attemptCount, 1);
+        const homeAfterConflict = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(homeAfterConflict.content, "Fresh proposal\n");
+        assert.equal(homeAfterConflict.revision, 3);
+        assert.deepStrictEqual(
+          (yield* revisions()).map((row) => Number(row.revision)),
+          [1, 2, 3],
+        );
+
+        const abandonIntent = yield* recordIntent({
+          baseVersion: 3,
+          content: "Abandon proposal\n",
+          clientRequestId: "intent-abandon",
+        });
+        const openBefore = yield* client[WS_METHODS.botHomeWriteIntentsList]({ botId });
+        decodeWire(WS_METHODS.botHomeWriteIntentsList, openBefore);
+        assert.deepStrictEqual(
+          openBefore.intents.map((intent) => intent.intentId).toSorted(),
+          [conflictIntent.intentId, abandonIntent.intentId].toSorted(),
+        );
+        assert.isTrue(
+          openBefore.intents.every(
+            (intent) => intent.status === "pending" || intent.status === "conflict",
+          ),
+        );
+        const limited = yield* client[WS_METHODS.botHomeWriteIntentsList]({ botId, limit: 1 });
+        assert.lengthOf(limited.intents, 1);
+
+        const revisionsBeforeAbandon = yield* revisions();
+        const homeBeforeAbandon = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        const abandoned = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+          botId,
+          intentId: abandonIntent.intentId,
+          note: "no longer needed",
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandoned);
+        assert.equal(abandoned.intent.status, "rejected");
+        assert.equal(abandoned.intent.content, "Abandon proposal\n");
+        assert.include(abandoned.intent.lastError ?? "", "abandoned_by_owner:");
+        assert.include(abandoned.intent.lastError ?? "", "no longer needed");
+        assert.equal(abandoned.intent.attemptCount, 0);
+        assert.deepStrictEqual(yield* revisions(), revisionsBeforeAbandon);
+        const homeAfterAbandon = yield* client[WS_METHODS.botHomeFileRead]({
+          botId,
+          path: "MEMORY.md",
+        });
+        assert.equal(homeAfterAbandon.content, homeBeforeAbandon.content);
+        assert.equal(homeAfterAbandon.revision, homeBeforeAbandon.revision);
+
+        // Rejected rows are not resent either.
+        const rejectedRetried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+          botId,
+          intentId: abandonIntent.intentId,
+        });
+        assert.equal(rejectedRetried.intent.status, "rejected");
+        assert.equal(rejectedRetried.intent.attemptCount, 0);
+
+        const openAfterAbandon = yield* client[WS_METHODS.botHomeWriteIntentsList]({ botId });
+        assert.deepStrictEqual(
+          openAfterAbandon.intents.map((intent) => intent.intentId),
+          [conflictIntent.intentId],
+        );
+        assert.equal(openAfterAbandon.intents[0]?.status, "conflict");
+
+        // A committed row cannot be abandoned, and the refusal changes nothing.
+        const abandonCommitted = yield* Effect.exit(
+          client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: freshIntent.intentId,
+            note: "should fail",
+          }),
+        );
+        expectFailureTag(abandonCommitted, "BotConflictError");
+        const committedRow = yield* readIntentRow(freshIntent.intentId);
+        assert.equal(committedRow?.status, "committed");
+        assert.equal(committedRow?.committedRevision, 3);
+        assert.equal(committedRow?.lastError, null);
+        assert.deepStrictEqual(yield* revisions(), revisionsBeforeAbandon);
+        assert.equal(
+          (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          "Fresh proposal\n",
+        );
+
+        // A conflicted row can be abandoned; both the proposal and the conflict reason stay.
+        const abandonedConflict = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+          botId,
+          intentId: conflictIntent.intentId,
+          note: "wrote a fresh intent instead",
+        });
+        decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandonedConflict);
+        assert.equal(abandonedConflict.intent.status, "rejected");
+        assert.equal(abandonedConflict.intent.content, "Stale proposal\n");
+        assert.include(abandonedConflict.intent.lastError ?? "", "abandoned_by_owner:");
+        assert.include(abandonedConflict.intent.conflictReason ?? "", "latest revision is 3");
+        assert.deepStrictEqual(yield* revisions(), revisionsBeforeAbandon);
+        assert.equal(
+          (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          "Fresh proposal\n",
+        );
+
+        // A pending row whose clientRequestId Home already committed cannot be abandoned either.
+        const committedMeanwhile = yield* recordIntent({
+          baseVersion: 3,
+          content: "Committed meanwhile\n",
+          clientRequestId: "intent-committed-meanwhile",
+        });
+        const commitMeanwhile = yield* commitDirectly({
+          clientRequestId: "intent-committed-meanwhile",
+          baseVersion: 3,
+          content: "Committed meanwhile\n",
+        });
+        assert.equal(commitMeanwhile.status, "committed");
+        const abandonVerifiedCommitted = yield* Effect.exit(
+          client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: committedMeanwhile.intentId,
+            note: "nope",
+          }),
+        );
+        expectFailureTag(abandonVerifiedCommitted, "BotConflictError");
+        const verifiedRow = yield* readIntentRow(committedMeanwhile.intentId);
+        assert.equal(verifiedRow?.status, "committed");
+        assert.equal(verifiedRow?.committedRevision, 4);
+        assert.equal(verifiedRow?.lastError, null);
+        assert.equal(
+          (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          "Committed meanwhile\n",
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "retries a pending Home write intent from the executor machine through the current Home over the bot RPC",
+  () => {
+    const requests: Array<Readonly<Record<string, unknown>>> = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Readonly<Record<string, unknown>>;
+      requests.push(payload);
+      return new Response(
+        JSON.stringify({ committed: true, revision: 2, replayed: requests.length > 1 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    return withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const database = yield* BotDatabase.BotDatabase;
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Intent Bot" });
+          const botId = created.bot.botId;
+          const initial = yield* client[WS_METHODS.botHomeFileWrite]({
+            botId,
+            path: "MEMORY.md",
+            content: "Home v1\n",
+            clientRequestId: "remote-home-1",
+          });
+          assert.equal(initial.revision, 1);
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                  'switch-current', 'machine-h'
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id
+              `,
+            ),
+          );
+          const intent = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                botId,
+                path: "MEMORY.md",
+                baseVersion: 1,
+                content: "From B\n",
+                clientRequestId: "remote-intent-1",
+                executionEnvironmentId: "machine-b",
+                executionEpoch: 1,
+                source: "mcp",
+              }),
+            ),
+          );
+          const retried = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+            botId,
+            intentId: intent.intentId,
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentRetry, retried);
+          assert.equal(retried.intent.status, "committed");
+          assert.equal(retried.intent.committedRevision, 2);
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.["executionEpoch"], 2);
+          assert.equal(requests[0]?.["switchId"], "switch-current");
+          assert.equal(requests[0]?.["clientRequestId"], "remote-intent-1");
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "From B\n",
+          );
+          const again = yield* client[WS_METHODS.botHomeWriteIntentRetry]({
+            botId,
+            intentId: intent.intentId,
+          });
+          assert.equal(again.intent.status, "committed");
+          assert.lengthOf(requests, 1);
+        }),
+      {
+        environmentId: EnvironmentId.make("machine-b"),
+        peerLinks: {
+          resolve: () =>
+            Effect.succeed({
+              link: {},
+              url: "http://home.test",
+              token: "peer-token",
+              capabilities: {},
+              fetchImpl,
+            }),
+        } as unknown as PeerLinks.PeerLinks["Service"],
+      },
+    );
+  },
+);
+
+it.effect(
+  "verifies commit status before abandoning a cross-machine Home write intent over the bot RPC",
+  () => {
+    const requests: Array<Readonly<Record<string, unknown>>> = [];
+    let reachable = false;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Readonly<Record<string, unknown>>;
+      requests.push(payload);
+      if (payload["clientRequestId"] === "intent-rpc-committed") {
+        return new Response(JSON.stringify({ committed: true, revision: 2, replayed: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ committed: false, reason: "version_conflict", currentVersion: 1 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    return withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const database = yield* BotDatabase.BotDatabase;
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Abandon Bot" });
+          const botId = created.bot.botId;
+          yield* client[WS_METHODS.botHomeFileWrite]({
+            botId,
+            path: "MEMORY.md",
+            content: "Home v1\n",
+            clientRequestId: "remote-abandon-home-1",
+          });
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                  'switch-current', 'machine-h'
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id
+              `,
+            ),
+          );
+          const recordIntent = (clientRequestId: string, content: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                  botId,
+                  path: "MEMORY.md",
+                  baseVersion: 1,
+                  content,
+                  clientRequestId,
+                  executionEnvironmentId: "machine-b",
+                  executionEpoch: 1,
+                  source: "mcp",
+                }),
+              ),
+            );
+          const readIntentRow = (intentId: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.readBotHomeWriteIntentById(sql, { botId, intentId }),
+              ),
+            );
+
+          // Home unreachable: abandon is allowed with an explicit unverified note and no write.
+          const unreachable = yield* recordIntent("intent-rpc-unreachable", "never delivered\n");
+          const abandonedUnverified = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: unreachable.intentId,
+            note: "drop",
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandonedUnverified);
+          assert.equal(abandonedUnverified.intent.status, "rejected");
+          assert.include(abandonedUnverified.intent.lastError ?? "", "abandoned_by_owner: drop");
+          assert.include(
+            abandonedUnverified.intent.lastError ?? "",
+            "commit status could not be verified",
+          );
+          assert.include(abandonedUnverified.intent.lastError ?? "", "提交状态未能核实");
+          assert.lengthOf(requests, 0);
+
+          reachable = true;
+
+          // Home already committed this intent: abandon is refused and the row says committed.
+          const committed = yield* recordIntent("intent-rpc-committed", "already on home\n");
+          const refused = yield* Effect.exit(
+            client[WS_METHODS.botHomeWriteIntentAbandon]({
+              botId,
+              intentId: committed.intentId,
+              note: "no",
+            }),
+          );
+          expectFailureTag(refused, "BotConflictError");
+          const committedRow = yield* readIntentRow(committed.intentId);
+          assert.equal(committedRow?.status, "committed");
+          assert.equal(committedRow?.committedRevision, 2);
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "Home v1\n",
+          );
+
+          // Home reachable but uncommitted: the status probe never commits, so abandon succeeds.
+          const uncommitted = yield* recordIntent("intent-rpc-uncommitted", "never committed\n");
+          const abandonedReachable = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: uncommitted.intentId,
+            note: "not needed",
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandonedReachable);
+          assert.equal(abandonedReachable.intent.status, "rejected");
+          assert.include(
+            abandonedReachable.intent.lastError ?? "",
+            "abandoned_by_owner: not needed",
+          );
+          assert.notInclude(abandonedReachable.intent.lastError ?? "", "could not be verified");
+          assert.lengthOf(requests, 2);
+          assert.equal(requests[1]?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "Home v1\n",
+          );
+        }),
+      {
+        environmentId: EnvironmentId.make("machine-b"),
+        peerLinks: {
+          resolve: () =>
+            reachable
+              ? Effect.succeed({
+                  link: {},
+                  url: "http://home.test",
+                  token: "peer-token",
+                  capabilities: {},
+                  fetchImpl,
+                })
+              : Effect.fail(
+                  new PeerLinkError({
+                    reason: "unknown_link",
+                    message: "No peer link is stored for machine-h.",
+                  }),
+                ),
+        } as unknown as PeerLinks.PeerLinks["Service"],
+      },
+    );
+  },
+);
+
 it.effect("tracks items, comments, waits and the bot's needs-you summary", () =>
   withRuntime(() =>
     Effect.gen(function* () {
@@ -452,7 +1007,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 76);
+    assert.equal(tags.length, 79);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -778,6 +1333,28 @@ it.effect(
           resultState: "success",
           finalText: "The answer that never reached the chat",
         });
+        // A forwarded tidy-up's reply is its memory ops, applied on H by its own deliverer: it is
+        // never a chat reply the owner missed, even in the window before the reconciler runs.
+        const tidy = yield* runOutcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId,
+          commandId: "cmd-undelivered-tidy",
+          runId: "run-undelivered-tidy",
+          consumerKind: "automation",
+          consumerRef: {
+            kind: "tidy-up",
+            botId,
+            chatId: `proactive:tidy-up:${botId}`,
+            baseVersion: 0,
+            clientRequestId: "proactive-tidy:undelivered",
+          },
+        });
+        yield* runOutcomes.settleOutcome({
+          outcomeId: tidy.outcomeId,
+          resultState: "success",
+          finalText: '[{"op":"retire","line":"L1#abcd","reason":"stale"}]',
+        });
 
         const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
         decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
@@ -790,6 +1367,12 @@ it.effect(
         assert.equal(byId.get(reviewed.outcomeId)?.deliveryState, "waiting_for_review");
         assert.equal(byId.get(reviewed.outcomeId)?.finalText, "Already sent, cannot be proven");
         assert.equal(byId.get(reviewed.outcomeId)?.resultState, "success");
+        // A forwarded tidy-up's reply is memory ops applied on Home, not a chat message the owner
+        // missed: it must never be listed as an owed delivery carrying raw ops JSON.
+        assert.isUndefined(
+          byId.get(tidy.outcomeId),
+          "a forwarded tidy-up outcome is not an undelivered chat reply",
+        );
 
         // A delivered result leaves the list: its receipt is no longer missing.
         yield* runOutcomes.reconcileOutcomes({
@@ -1814,6 +2397,7 @@ interface BotTestHarnessOptions {
   readonly timelinePosition?: number | undefined;
   readonly wiredAutomation?: boolean | undefined;
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
+  readonly peerLinks?: PeerLinks.PeerLinks["Service"] | undefined;
   readonly nativeConversation?: boolean | undefined;
   /**
    * Scripted native projection state per thread, so a worker can prove its `runStatus` comes
@@ -2125,7 +2709,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
     threadManagementLayer,
     Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, providerInstances),
     Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
-    Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+    Layer.succeed(PeerLinks.PeerLinks, options.peerLinks ?? peerLinks),
     NodeCrypto.layerSecureRandom,
     ThreadCommandExecutor.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-bots-ws-rpc-harness-" }),

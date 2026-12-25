@@ -252,6 +252,62 @@ export const readBotHomeWriteIntent = Effect.fn("readBotHomeWriteIntent")(functi
   return rows[0] === undefined ? null : rowToIntent(rows[0]);
 });
 
+export const readBotHomeWriteIntentById = Effect.fn("readBotHomeWriteIntentById")(function* (
+  sql: SqlClient.SqlClient,
+  input: { readonly botId: string; readonly intentId: string },
+): Effect.fn.Return<BotHomeWriteIntent | null, SqlError.SqlError> {
+  const rows = yield* sql<BotHomeWriteIntentRow>`
+    SELECT * FROM bot_home_file_write_intents
+    WHERE bot_id = ${input.botId} AND intent_id = ${input.intentId}
+    LIMIT 1
+  `;
+  return rows[0] === undefined ? null : rowToIntent(rows[0]);
+});
+
+/**
+ * The intents an owner still has to act on: `pending` can be retried, and `conflict` holds the
+ * proposal Home refused until someone reads the current file and writes a new intent.
+ */
+export const listOpenBotHomeWriteIntents = Effect.fn("listOpenBotHomeWriteIntents")(function* (
+  sql: SqlClient.SqlClient,
+  input: { readonly botId: string; readonly limit?: number | undefined },
+): Effect.fn.Return<ReadonlyArray<BotHomeWriteIntent>, SqlError.SqlError> {
+  const limit = Math.max(1, Math.min(input.limit ?? 50, 200));
+  const rows = yield* sql<BotHomeWriteIntentRow>`
+    SELECT * FROM bot_home_file_write_intents
+    WHERE bot_id = ${input.botId} AND status IN ('pending', 'conflict')
+    ORDER BY updated_at DESC, intent_id DESC
+    LIMIT ${limit}
+  `;
+  return rows.map(rowToIntent);
+});
+
+/** The note prefix an abandonment writes, so a row is never read as a Home refusal. */
+export const BOT_HOME_WRITE_ABANDON_PREFIX = "abandoned_by_owner:";
+
+/**
+ * Records the owner's decision to stop retrying one intent. The row stays as evidence and keeps the
+ * proposed content; nothing Home already committed is touched, so the note must never read as undo.
+ */
+export const abandonBotHomeWriteIntent = Effect.fn("abandonBotHomeWriteIntent")(function* (
+  sql: SqlClient.SqlClient,
+  input: { readonly botId: string; readonly intentId: string; readonly note: string },
+): Effect.fn.Return<BotHomeWriteIntent | null, SqlError.SqlError> {
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  const rows = yield* sql<BotHomeWriteIntentRow>`
+    UPDATE bot_home_file_write_intents
+    SET status = 'rejected',
+      last_error = ${`${BOT_HOME_WRITE_ABANDON_PREFIX} ${input.note}`},
+      updated_at = ${nowIso}
+    WHERE bot_id = ${input.botId}
+      AND intent_id = ${input.intentId}
+      AND status IN ('pending', 'conflict')
+    RETURNING *
+  `;
+  const row = rows[0];
+  return row === undefined ? null : rowToIntent(row);
+});
+
 export interface CommitHomeWriteInput {
   readonly botId: string;
   readonly path: string;

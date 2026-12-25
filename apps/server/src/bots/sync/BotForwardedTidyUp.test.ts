@@ -32,9 +32,10 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 
 /**
- * A tidy-up turn H forwards to the active machine must leave H its own outcome row, like the
- * connector, automation and look-around branches: without one a lost reply has nothing to
- * reconcile. The executor's real settlement travels through the same 2E′-3A channel.
+ * A forwarded tidy-up keeps its own outcome row so a lost reply has something to reconcile. The
+ * `automation` kind carries five constraints: no ops JSON in a chat, no ordinary automation
+ * failure or duplicate wake, never listed as owed, unrelated runs untouched, and no memory
+ * applied twice.
  */
 
 const HOME = "machine-H";
@@ -45,7 +46,8 @@ const EPOCH = 4;
 const REMOTE_THREAD = "thread-executor-tidy";
 const COMPLETED_AT_MILLIS = Date.UTC(2026, 1, 4, 5, 6, 7, 890);
 const SEEDED_AT = "2026-02-04T00:00:00.000Z";
-const TIDY_REPLY = "MEMORY.md unchanged";
+/** The tidy-up turn answers with nothing but its ops array: the JSON that must never reach a chat. */
+const TIDY_REPLY = '[{"op":"retire","line":"L1#abcd","reason":"superseded"}]';
 
 interface Files {
   readonly root: string;
@@ -447,7 +449,22 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
         readonly baseVersion?: number | undefined;
         readonly clientRequestId?: string | undefined;
       }> = [];
+      // Every method the deliverer could reach is recorded, so a tidy-up delivery that wandered
+      // into the ordinary automation branches would show up instead of passing silently.
+      const delivererCalls: string[] = [];
       const tidyAutomations = {
+        completeRun: (runId: string) =>
+          Effect.sync(() => {
+            delivererCalls.push(`completeRun:${runId}`);
+          }),
+        failDispatchedRun: (runId: string) =>
+          Effect.sync(() => {
+            delivererCalls.push(`failDispatchedRun:${runId}`);
+          }),
+        recordLookAroundOutcome: (botId: string) =>
+          Effect.sync(() => {
+            delivererCalls.push(`recordLookAroundOutcome:${botId}`);
+          }),
         runTidyUp: (
           botId: string,
           input: {
@@ -474,6 +491,33 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
         automations: tidyAutomations,
         database: homeDatabase,
       });
+      // Constraint 4 needs an unrelated automation with an in-flight run: a tidy-up delivery must
+      // not settle, reschedule or re-notify anyone else's work.
+      yield* homeDatabase.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO automations (
+                automation_id, bot_id, kind, name, time_zone, enabled, status,
+                config_json, created_at, updated_at
+              ) VALUES (
+                ${"auto-unrelated"}, ${BOT}, 'schedule', 'Daily digest', 'UTC', 1, 'active',
+                '{}', ${SEEDED_AT}, ${SEEDED_AT}
+              )
+            `;
+            yield* sql`
+              INSERT INTO bot_automation_runs (
+                run_id, automation_id, bot_id, trigger, dedupe_key, status, wake_bot,
+                model_woken, delivery_status, context_json, epoch, created_at, updated_at
+              ) VALUES (
+                ${"run-unrelated"}, ${"auto-unrelated"}, ${BOT}, 'schedule',
+                ${"unrelated-1"}, 'dispatched', 1, 0, 'pending', '{}', ${EPOCH},
+                ${SEEDED_AT}, ${SEEDED_AT}
+              )
+            `;
+          }),
+        ),
+      );
       const reconciled = yield* homeOutcomes.reconcileOutcomes({
         environmentId: HOME,
         readProjection: () => Effect.succeed(null),
@@ -489,6 +533,43 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
           clientRequestId: `proactive-tidy:${BOT}:due-1`,
         },
       ]);
+      // Constraint 1: the reply is the tidy-up's ops JSON, and the only surface it reached was the
+      // memory apply. Nothing completed an automation run, whose result note is what a chat would
+      // show: a JSON ops array can never surface as a message to the owner.
+      assert.deepEqual(
+        delivererCalls,
+        [],
+        "a tidy-up delivery never completes, fails or re-notifies an automation run",
+      );
+      // Constraints 2 and 4: the bot holds exactly the unrelated run seeded above, still in flight
+      // and still owing its own delivery. A tidy-up delivery adds no run and wakes nobody else.
+      const runsAfterDelivery = yield* homeDatabase.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{
+              readonly run_id: string;
+              readonly status: string;
+              readonly delivery_status: string;
+              readonly model_woken: number;
+            }>`
+              SELECT run_id, status, delivery_status, model_woken
+              FROM bot_automation_runs
+              WHERE bot_id = ${BOT}
+              ORDER BY run_id ASC
+            `,
+        ),
+      );
+      assert.deepEqual(
+        runsAfterDelivery.map((run) => [
+          run.run_id,
+          run.status,
+          run.delivery_status,
+          run.model_woken,
+        ]),
+        [["run-unrelated", "dispatched", "pending", 0]],
+        "a tidy-up delivery leaves unrelated automation runs exactly as it found them",
+      );
       const deliveredRow = yield* homeOutcomes.getByCommand(row?.command_id ?? "", "automation");
       assert.isNotNull(deliveredRow?.deliveredAt);
       assert.equal(deliveredRow?.resultRevision, 1, "delivery never re-settles the result");

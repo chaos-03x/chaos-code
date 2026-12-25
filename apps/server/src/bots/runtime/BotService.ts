@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { canonicalJsonDigest, EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -38,7 +38,9 @@ import {
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotHomeWriteIntentDelivery from "../sync/BotHomeWriteIntentDelivery.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -1733,6 +1735,388 @@ const make = Effect.gen(function* () {
   const undoMemoryRevision: BotService["Service"]["undoMemoryRevision"] = (input) =>
     undoMemoryRevisionWithSnapshot(input);
 
+  const listHomeWriteIntents: BotService["Service"]["listHomeWriteIntents"] = Effect.fn(
+    "BotService.listHomeWriteIntents",
+  )(function* (input) {
+    yield* repository.getBot(input.botId);
+    return yield* runInBotDatabase(
+      "listHomeWriteIntents",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        BotHomeWriteIntent.listOpenBotHomeWriteIntents(sql, {
+          botId: input.botId,
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        }),
+      ),
+    );
+  });
+
+  const verifyHomeWriteCommit = Effect.fn("BotService.verifyHomeWriteCommit")(function* (input: {
+    readonly botId: string;
+    readonly fallbackEpoch: number;
+    readonly intent: BotHomeWriteIntent.BotHomeWriteIntent;
+    readonly localMachineId: string | null;
+  }) {
+    const authority = yield* runInBotDatabase(
+      "verifyHomeWriteCommit",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
+          botId: input.botId,
+          localMachineId: input.localMachineId,
+        }),
+      ),
+    );
+    if (authority === null) {
+      const digest = canonicalJsonDigest({
+        path: input.intent.path,
+        content: input.intent.content,
+      });
+      const committedRevision = yield* runInBotDatabase(
+        "verifyHomeWriteCommit",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const rows = yield* sql<{
+              readonly revision: number;
+              readonly path: string;
+              readonly digest: string;
+            }>`
+              SELECT revision, path, digest
+              FROM bot_memory_revisions
+              WHERE bot_id = ${input.botId} AND client_request_id = ${input.intent.clientRequestId}
+              LIMIT 1
+            `;
+            const row = rows[0];
+            if (row === undefined) return null;
+            return row.path === input.intent.path && row.digest === digest
+              ? Number(row.revision)
+              : null;
+          }),
+        ),
+      );
+      return committedRevision === null
+        ? ({ kind: "not_committed" } as const)
+        : { kind: "committed" as const, revision: committedRevision };
+    }
+    if (authority.unmigrated) {
+      return {
+        kind: "unverified" as const,
+        detail: "this bot store cannot prove which machine owns Home",
+      };
+    }
+    const homeMachineId = authority.homeMachineId;
+    if (homeMachineId === null) {
+      return { kind: "unverified" as const, detail: "no Home machine is recorded" };
+    }
+    const switchId = authority.activeSwitchId;
+    if (switchId === null) {
+      return {
+        kind: "unverified" as const,
+        detail: `bot ${input.botId} has no active switch authorizing a Home write`,
+      };
+    }
+    if (input.localMachineId === null) {
+      return { kind: "unverified" as const, detail: "this server has no environment id" };
+    }
+    const outcome = yield* BotHomeWriteIntentDelivery.pushHomeWriteIntentToHome({
+      intent: input.intent,
+      homeMachineId,
+      executionEpoch: authority.activeEpoch > 0 ? authority.activeEpoch : input.fallbackEpoch,
+      switchId,
+      localMachineId: input.localMachineId,
+      // H checks the clientRequestId replay before baseVersion, so an impossible version probes
+      // commit status without ever writing an uncommitted intent.
+      baseVersion: Number.MAX_SAFE_INTEGER,
+    });
+    if (outcome.committed) {
+      return { kind: "committed" as const, revision: outcome.revision };
+    }
+    if (outcome.reason === "version_conflict") {
+      return { kind: "not_committed" as const };
+    }
+    if (outcome.reason === "authority_rejected" || outcome.reason === "unknown") {
+      return { kind: "unverified" as const, detail: outcome.detail };
+    }
+    return { kind: "unverified" as const, detail: outcome.detail };
+  });
+
+  const retryHomeWriteIntent: BotService["Service"]["retryHomeWriteIntent"] = Effect.fn(
+    "BotService.retryHomeWriteIntent",
+  )(function* (input) {
+    const bot = yield* repository.getBot(input.botId);
+    const localMachineId = yield* resolveLocalEnvironmentId();
+    const snapshot = yield* runInBotDatabase(
+      "retryHomeWriteIntent",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const intent = yield* BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+            botId: input.botId,
+            intentId: input.intentId,
+          });
+          if (intent === null) {
+            return yield* new BotRepository.BotNotFoundError({
+              entity: "intent",
+              id: input.intentId,
+            });
+          }
+          // Only a pending row may be sent again. Committed, rejected and conflicted rows keep
+          // their recorded outcome; a conflict needs a fresh read and a new intent.
+          if (intent.status !== "pending") {
+            return { kind: "done" as const, intent };
+          }
+          const authority = yield* BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
+            botId: input.botId,
+            localMachineId,
+          });
+          return { kind: "open" as const, intent, authority };
+        }),
+      ),
+    );
+    if (snapshot.kind === "done") return snapshot.intent;
+    if (snapshot.authority === null) {
+      // This machine is Home: keep the local commit fast path.
+      const result = yield* runInBotDatabase(
+        "retryHomeWriteIntent",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const intent = yield* BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+              botId: input.botId,
+              intentId: input.intentId,
+            });
+            if (intent === null) {
+              return yield* new BotRepository.BotNotFoundError({
+                entity: "intent",
+                id: input.intentId,
+              });
+            }
+            if (intent.status !== "pending") {
+              return { intent, committedNow: false, replayed: false } as const;
+            }
+            yield* BotHomeWriterGuard.assertLocalHomeWriter(sql, {
+              botId: input.botId,
+              localMachineId,
+              operation: "retryHomeWriteIntent",
+            });
+            const outcome = yield* BotHomeWriteIntent.commitHomeWrite(sql, {
+              botId: intent.botId,
+              path: intent.path,
+              clientRequestId: intent.clientRequestId,
+              baseVersion: intent.baseVersion,
+              content: intent.content,
+            });
+            if (outcome.status === "committed") {
+              const noted = yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+                intentId: intent.intentId,
+                status: "committed",
+                committedRevision: outcome.revision,
+                conflictReason: null,
+                lastError: null,
+              });
+              return {
+                intent: noted ?? intent,
+                committedNow: true,
+                replayed: outcome.replayed,
+              } as const;
+            }
+            const conflictReason = `Version conflict for "${intent.path}": baseVersion ${intent.baseVersion} is stale; the latest revision is ${outcome.currentVersion}. Read it again and retry with a new clientRequestId.`;
+            const noted = yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+              intentId: intent.intentId,
+              status: "conflict",
+              conflictReason,
+              lastError: null,
+            });
+            return { intent: noted ?? intent, committedNow: false, replayed: false } as const;
+          }),
+        ),
+      );
+      if (result.committedNow && !result.replayed) {
+        yield* syncHomeFile(result.intent.botId, result.intent.path, result.intent.content);
+      }
+      return result.intent;
+    }
+    if (snapshot.authority.unmigrated) {
+      yield* runInBotDatabase(
+        "retryHomeWriteIntent",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          BotHomeWriterGuard.assertLocalHomeWriter(sql, {
+            botId: input.botId,
+            localMachineId,
+            operation: "retryHomeWriteIntent",
+          }),
+        ),
+      );
+      return snapshot.intent;
+    }
+    const homeMachineId = snapshot.authority.homeMachineId;
+    if (homeMachineId === null) {
+      return yield* new BotRepository.BotConflictError({
+        entity: "bot",
+        id: input.botId,
+        reason: "has no recorded Home machine for the write intent",
+      });
+    }
+    const switchId = snapshot.authority.activeSwitchId;
+    if (switchId === null) {
+      return yield* new BotRepository.BotConflictError({
+        entity: "bot",
+        id: input.botId,
+        reason: `has no switch authorizing its coordinator lease, so Home ${homeMachineId} would refuse the write`,
+      });
+    }
+    if (localMachineId === null) {
+      return yield* new BotRepository.BotValidationError({
+        field: "environment",
+        reason: "cannot determine this server's environment id to retry the Home write",
+      });
+    }
+    if (Option.isNone(database)) {
+      return yield* new BotRepository.BotRepositoryStorageError({
+        operation: "retryHomeWriteIntent",
+        cause: new Error("The bot database is unavailable for this Bot service."),
+      });
+    }
+    const delivered = yield* BotHomeWriteIntentDelivery.deliverHomeWriteIntentAttempt({
+      database: database.value,
+      intent: snapshot.intent,
+      homeMachineId,
+      executionEpoch:
+        snapshot.authority.activeEpoch > 0 ? snapshot.authority.activeEpoch : bot.activeEpoch,
+      switchId,
+      localMachineId,
+    }).pipe(Effect.mapError((cause) => storageError("retryHomeWriteIntent", cause)));
+    const updated = yield* runInBotDatabase(
+      "retryHomeWriteIntent",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+          botId: input.botId,
+          intentId: input.intentId,
+        }),
+      ),
+    );
+    if (delivered.status === "committed") {
+      yield* syncHomeFile(snapshot.intent.botId, snapshot.intent.path, snapshot.intent.content);
+    }
+    return updated ?? snapshot.intent;
+  });
+
+  const abandonHomeWriteIntent: BotService["Service"]["abandonHomeWriteIntent"] = Effect.fn(
+    "BotService.abandonHomeWriteIntent",
+  )(function* (input) {
+    const bot = yield* repository.getBot(input.botId);
+    const localMachineId = yield* resolveLocalEnvironmentId();
+    const initial = yield* runInBotDatabase(
+      "abandonHomeWriteIntent",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+          botId: input.botId,
+          intentId: input.intentId,
+        }),
+      ),
+    );
+    if (initial === null) {
+      return yield* new BotRepository.BotNotFoundError({
+        entity: "intent",
+        id: input.intentId,
+      });
+    }
+    if (initial.status !== "pending" && initial.status !== "conflict") {
+      return yield* new BotRepository.BotConflictError({
+        entity: "intent",
+        id: input.intentId,
+        reason:
+          initial.status === "committed"
+            ? `is already committed at revision ${String(initial.committedRevision ?? "unknown")}; abandoning only stops local retries and cannot change a committed Home revision`
+            : `is already ${initial.status}; only pending or conflicted intents can be abandoned`,
+      });
+    }
+    const verification = yield* verifyHomeWriteCommit({
+      botId: input.botId,
+      fallbackEpoch: bot.activeEpoch,
+      intent: initial,
+      localMachineId,
+    });
+    if (verification.kind === "committed") {
+      yield* runInBotDatabase(
+        "abandonHomeWriteIntent",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const current = yield* BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+              botId: input.botId,
+              intentId: input.intentId,
+            });
+            if (current === null) {
+              return yield* new BotRepository.BotNotFoundError({
+                entity: "intent",
+                id: input.intentId,
+              });
+            }
+            if (current.status === "pending" || current.status === "conflict") {
+              yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+                intentId: current.intentId,
+                status: "committed",
+                committedRevision: verification.revision,
+                conflictReason: null,
+                lastError: null,
+              });
+            }
+          }),
+        ),
+      );
+      return yield* new BotRepository.BotConflictError({
+        entity: "intent",
+        id: input.intentId,
+        reason: `is already committed at revision ${verification.revision}; abandoning only stops local retries and cannot change a committed Home revision`,
+      });
+    }
+    const trimmedNote = input.note?.trim();
+    const baseNote =
+      trimmedNote === undefined || trimmedNote.length === 0
+        ? "the owner stopped retrying this write"
+        : trimmedNote;
+    const note =
+      verification.kind === "unverified"
+        ? `${baseNote}; commit status could not be verified (提交状态未能核实): ${verification.detail}`
+        : baseNote;
+    return yield* runInBotDatabase(
+      "abandonHomeWriteIntent",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const intent = yield* BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+            botId: input.botId,
+            intentId: input.intentId,
+          });
+          if (intent === null) {
+            return yield* new BotRepository.BotNotFoundError({
+              entity: "intent",
+              id: input.intentId,
+            });
+          }
+          if (intent.status !== "pending" && intent.status !== "conflict") {
+            return yield* new BotRepository.BotConflictError({
+              entity: "intent",
+              id: input.intentId,
+              reason:
+                intent.status === "committed"
+                  ? `is already committed at revision ${String(intent.committedRevision ?? "unknown")}; abandoning only stops local retries and cannot change a committed Home revision`
+                  : `is already ${intent.status}; only pending or conflicted intents can be abandoned`,
+            });
+          }
+          const abandoned = yield* BotHomeWriteIntent.abandonBotHomeWriteIntent(sql, {
+            botId: input.botId,
+            intentId: input.intentId,
+            note,
+          });
+          if (abandoned === null) {
+            return yield* new BotRepository.BotConflictError({
+              entity: "intent",
+              id: input.intentId,
+              reason: "is no longer pending or conflicted",
+            });
+          }
+          return abandoned;
+        }),
+      ),
+    );
+  });
+
   const createItem: BotService["Service"]["createItem"] = (input) => repository.createItem(input);
 
   const listItems: BotService["Service"]["listItems"] = (botId, options) =>
@@ -1842,6 +2226,9 @@ const make = Effect.gen(function* () {
     writeHomeFile,
     listMemoryRevisions,
     undoMemoryRevision,
+    listHomeWriteIntents,
+    retryHomeWriteIntent,
+    abandonHomeWriteIntent,
     createItem,
     listItems,
     updateItem,
@@ -1904,6 +2291,22 @@ export class BotService extends Context.Service<
     readonly undoMemoryRevision: (
       input: BotRepository.UndoMemoryRevisionInput,
     ) => Effect.Effect<BotRepository.UndoMemoryRevisionResult, BotRepository.BotRepositoryError>;
+    readonly listHomeWriteIntents: (input: {
+      readonly botId: string;
+      readonly limit?: number | undefined;
+    }) => Effect.Effect<
+      ReadonlyArray<BotHomeWriteIntent.BotHomeWriteIntent>,
+      BotRepository.BotRepositoryError
+    >;
+    readonly retryHomeWriteIntent: (input: {
+      readonly botId: string;
+      readonly intentId: string;
+    }) => Effect.Effect<BotHomeWriteIntent.BotHomeWriteIntent, BotRepository.BotRepositoryError>;
+    readonly abandonHomeWriteIntent: (input: {
+      readonly botId: string;
+      readonly intentId: string;
+      readonly note?: string | undefined;
+    }) => Effect.Effect<BotHomeWriteIntent.BotHomeWriteIntent, BotRepository.BotRepositoryError>;
     readonly createItem: (
       input: BotRepository.CreateItemInput,
     ) => Effect.Effect<BotRepository.ItemRecord, BotRepository.BotRepositoryError>;
