@@ -705,6 +705,212 @@ describe("BotPrWatchBridge", () => {
         ),
       ),
   );
+  it.effect(
+    "two items watching one PR recover independently after a machine switch without flipping",
+    () =>
+      withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const repository = yield* BotRepository.BotRepository;
+            const database = yield* BotPersistence.BotDatabase;
+            const bot = yield* repository.createBot({ name: "Two Item Watch Bot" });
+            const itemA = yield* repository.createItem({ botId: bot.botId, title: "Item A" });
+            const itemB = yield* repository.createItem({ botId: bot.botId, title: "Item B" });
+            const registrationA = yield* bridge.registerPrWatch({
+              botId: bot.botId,
+              itemId: itemA.itemId,
+              prKey: "owner/repo#31",
+              headSha: "sha-item-a",
+              deadlineAt: "2027-01-01T12:00:00.000Z",
+              source: "t3_watch",
+            });
+            const registrationB = yield* bridge.registerPrWatch({
+              botId: bot.botId,
+              itemId: itemB.itemId,
+              prKey: "owner/repo#31",
+              headSha: "sha-item-b",
+              deadlineAt: "2027-01-01T14:00:00.000Z",
+              source: "webhook",
+            });
+
+            // A machine switch keeps the waits and items but not the machine-local watch table.
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`DELETE FROM bot_pr_watches WHERE bot_id = ${bot.botId}`,
+              ),
+            );
+            yield* TestClock.adjust("5 minutes");
+
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 2);
+            const active = yield* bridge.listWatches({ botId: bot.botId, status: "active" });
+            assert.lengthOf(active, 2);
+            const byItem = new Map(active.map((watch) => [watch.itemId, watch]));
+            const watchA = byItem.get(itemA.itemId);
+            const watchB = byItem.get(itemB.itemId);
+            assert.equal(watchA?.watchId, registrationA.watchId);
+            assert.equal(watchA?.waitId, registrationA.waitId);
+            assert.equal(watchA?.headSha, "sha-item-a");
+            assert.equal(watchA?.deadlineAt, "2027-01-01T12:00:00.000Z");
+            assert.equal(watchB?.watchId, registrationB.watchId);
+            assert.equal(watchB?.waitId, registrationB.waitId);
+            assert.equal(watchB?.headSha, "sha-item-b");
+            assert.equal(watchB?.deadlineAt, "2027-01-01T14:00:00.000Z");
+            assert.equal(watchB?.source, "webhook");
+
+            const activityA = (yield* repository.getItem(itemA.itemId)).lastActivityAt;
+            const activityB = (yield* repository.getItem(itemB.itemId)).lastActivityAt;
+            yield* TestClock.adjust("5 minutes");
+
+            assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
+            const activeAgain = yield* bridge.listWatches({ botId: bot.botId, status: "active" });
+            assert.deepEqual(activeAgain, active);
+            assert.equal((yield* repository.getItem(itemA.itemId)).lastActivityAt, activityA);
+            assert.equal((yield* repository.getItem(itemB.itemId)).lastActivityAt, activityB);
+          }),
+        ),
+      ),
+  );
+  it.effect(
+    "two active waits for one item recover only the newest and resolve the superseded wait",
+    () =>
+      withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const repository = yield* BotRepository.BotRepository;
+            const { bot, item } = yield* setupItem("Superseded Wait Bot");
+            const prKey = "owner/repo#32";
+            yield* repository.upsertWait({
+              waitId: "wait-old",
+              botId: bot.botId,
+              itemId: item.itemId,
+              kind: "external_ci",
+              reason: "old wait",
+              status: "active",
+              dueAt: "2027-01-01T12:00:00.000Z",
+              metadata: {
+                watchId: "watch-old",
+                prKey,
+                headSha: "sha-old",
+                source: "t3_watch",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+            yield* TestClock.adjust("1 minute");
+            yield* repository.upsertWait({
+              waitId: "wait-new",
+              botId: bot.botId,
+              itemId: item.itemId,
+              kind: "external_ci",
+              reason: "new wait",
+              status: "active",
+              dueAt: "2027-01-01T14:00:00.000Z",
+              metadata: {
+                watchId: "watch-new",
+                prKey,
+                headSha: "sha-new",
+                source: "poll",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+            yield* TestClock.adjust("1 minute");
+
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 1);
+            const active = yield* bridge.listWatches({ botId: bot.botId, status: "active" });
+            assert.lengthOf(active, 1);
+            assert.equal(active[0]?.watchId, "watch-new");
+            assert.equal(active[0]?.waitId, "wait-new");
+            assert.equal(active[0]?.headSha, "sha-new");
+            assert.equal(active[0]?.deadlineAt, "2027-01-01T14:00:00.000Z");
+            assert.equal(active[0]?.source, "poll");
+            assert.equal((yield* repository.getWait("wait-new")).status, "active");
+            const superseded = yield* repository.getWait("wait-old");
+            assert.equal(superseded.status, "resolved");
+            assert.equal(superseded.resolution, "superseded by recovered wait");
+
+            const activity = (yield* repository.getItem(item.itemId)).lastActivityAt;
+            yield* TestClock.adjust("5 minutes");
+            assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
+            assert.deepEqual(
+              yield* bridge.listWatches({ botId: bot.botId, status: "active" }),
+              active,
+            );
+            assert.equal((yield* repository.getItem(item.itemId)).lastActivityAt, activity);
+          }),
+        ),
+      ),
+  );
+  it.effect(
+    "recovering a wait whose deadline changed syncs the existing watch deadline in place",
+    () =>
+      withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const repository = yield* BotRepository.BotRepository;
+            const { bot, item } = yield* setupItem("Deadline Sync Bot");
+            const registration = yield* bridge.registerPrWatch({
+              botId: bot.botId,
+              itemId: item.itemId,
+              prKey: "owner/repo#33",
+              headSha: "sha-deadline",
+              deadlineAt: "2027-01-01T12:00:00.000Z",
+              source: "t3_watch",
+            });
+            yield* repository.upsertWait({
+              waitId: registration.waitId,
+              botId: bot.botId,
+              itemId: item.itemId,
+              kind: "external_ci",
+              reason: "Watching pull request owner/repo#33 at sha-deadline",
+              status: "active",
+              dueAt: "2027-01-01T18:00:00.000Z",
+              metadata: {
+                watchId: registration.watchId,
+                prKey: "owner/repo#33",
+                headSha: "sha-deadline",
+                source: "t3_watch",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+            yield* TestClock.adjust("5 minutes");
+
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 1);
+            const active = yield* bridge.listWatches({ botId: bot.botId, status: "active" });
+            assert.lengthOf(active, 1);
+            assert.equal(active[0]?.watchId, registration.watchId);
+            assert.equal(active[0]?.headSha, "sha-deadline");
+            assert.equal(active[0]?.deadlineAt, "2027-01-01T18:00:00.000Z");
+
+            const activity = (yield* repository.getItem(item.itemId)).lastActivityAt;
+            yield* TestClock.adjust("5 minutes");
+            assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
+            assert.deepEqual(
+              yield* bridge.listWatches({ botId: bot.botId, status: "active" }),
+              active,
+            );
+            assert.equal((yield* repository.getItem(item.itemId)).lastActivityAt, activity);
+          }),
+        ),
+      ),
+  );
   it.effect("cancelling a bot's wait ends its watch so later events wake nobody", () =>
     withTempDir((stateDir) =>
       withBridge(
