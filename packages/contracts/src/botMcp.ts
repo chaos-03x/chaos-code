@@ -679,8 +679,22 @@ export const BotWorkerListResult = Schema.Struct({
 });
 export type BotWorkerListResult = typeof BotWorkerListResult.Type;
 
+export const BotWorkerReportKind = Schema.Literals([
+  "progress",
+  "completed",
+  "failed",
+  "needs_input",
+]);
+export type BotWorkerReportKind = typeof BotWorkerReportKind.Type;
+
 export const BotWorkerReportInput = Schema.Struct({
   workerId: TrimmedNonEmptyString.annotate({ description: "Worker that produced the report." }),
+  kind: Schema.optionalKey(
+    BotWorkerReportKind.annotate({
+      description:
+        "Report kind; defaults to `completed`. `progress` is recorded on the item only. `completed`, `failed` and `needs_input` wake a live bot on the delivery chat; `needs_input` still needs `bot_ask_owner` to put a question in Needs you.",
+    }),
+  ),
   body: Schema.String.annotate({ description: "Worker report text recorded on the item." }),
   clientRequestId: Schema.optionalKey(
     OrchestratorMcpClientRequestId.annotate({

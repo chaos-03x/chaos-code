@@ -3831,6 +3831,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         botId: binding.botId,
         workerId: input.workerId,
         body: input.body,
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
         ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
         ...(input.deliveryChatId === undefined
           ? {}

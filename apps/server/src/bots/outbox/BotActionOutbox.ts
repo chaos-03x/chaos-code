@@ -656,12 +656,18 @@ export const listByStatus = (
     }),
   );
 
-export const enqueueWithBusinessEffect = <A, E, R>(
+export interface BotOutboxEnqueueResult<A> {
+  readonly action: BotOutboxAction;
+  readonly businessResult: A | null;
+  readonly replayed: boolean;
+}
+
+export const enqueueWithBusinessEffectResult = <A, E, R>(
   action: BotOutboxActionInput,
   businessEffect: Effect.Effect<A, E, R>,
-): Effect.Effect<BotOutboxAction, BotOutboxError | E, SqlClient.SqlClient | R> =>
+): Effect.Effect<BotOutboxEnqueueResult<A>, BotOutboxError | E, SqlClient.SqlClient | R> =>
   catchStorageErrors(
-    "enqueueWithBusinessEffect",
+    "enqueueWithBusinessEffectResult",
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const normalized = normalizeAction(action);
@@ -725,10 +731,14 @@ export const enqueueWithBusinessEffect = <A, E, R>(
                 reason: "action metadata differs from the recorded action",
               });
             }
-            return existing;
+            return {
+              action: existing,
+              businessResult: null,
+              replayed: true,
+            } satisfies BotOutboxEnqueueResult<A>;
           }
 
-          yield* businessEffect;
+          const businessResult = yield* businessEffect;
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const inserted = yield* sql<OutboxRow>`
             INSERT INTO bot_outbox_actions (
@@ -793,10 +803,22 @@ export const enqueueWithBusinessEffect = <A, E, R>(
               new Error("insert returned no row"),
             );
           }
-          return rowToAction(row);
+          return {
+            action: rowToAction(row),
+            businessResult,
+            replayed: false,
+          } satisfies BotOutboxEnqueueResult<A>;
         }),
       );
     }),
+  );
+
+export const enqueueWithBusinessEffect = <A, E, R>(
+  action: BotOutboxActionInput,
+  businessEffect: Effect.Effect<A, E, R>,
+): Effect.Effect<BotOutboxAction, BotOutboxError | E, SqlClient.SqlClient | R> =>
+  enqueueWithBusinessEffectResult(action, businessEffect).pipe(
+    Effect.map((result) => result.action),
   );
 
 export const claimPending = (
@@ -1554,6 +1576,10 @@ export interface BotActionOutboxShape {
     action: BotOutboxActionInput,
     businessEffect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError | E, R>;
+  readonly enqueueWithBusinessEffectResult: <A, E, R>(
+    action: BotOutboxActionInput,
+    businessEffect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<BotOutboxEnqueueResult<A>, BotOutboxError | E, R>;
   readonly claimPending: (
     selector: string | ClaimPendingSelector,
     activeEpochForBot: number,
@@ -1618,6 +1644,12 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
         businessEffect: Effect.Effect<A, E, R>,
       ) {
         return yield* run(enqueueWithBusinessEffect(action, businessEffect));
+      }),
+      enqueueWithBusinessEffectResult: Effect.fnUntraced(function* <A, E, R>(
+        action: BotOutboxActionInput,
+        businessEffect: Effect.Effect<A, E, R>,
+      ) {
+        return yield* run(enqueueWithBusinessEffectResult(action, businessEffect));
       }),
       claimPending: Effect.fnUntraced(function* (
         selector: string | ClaimPendingSelector,
