@@ -12,6 +12,7 @@ export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
+export * from "./botHomeWriteIntents.ts";
 export * from "./botGroups.ts";
 export * from "./botGroupDrafts.ts";
 export * from "./botSchedulePresets.ts";
@@ -105,6 +106,9 @@ export const BOT_WS_METHODS = {
   switchCancel: "bots.switch.cancel",
   switchReconfirm: "bots.switch.reconfirm",
   homeAuthorityRebind: "bots.homeAuthority.rebind",
+  homeWriteIntentsList: "bots.homeWriteIntents.list",
+  homeWriteIntentRetry: "bots.homeWriteIntent.retry",
+  homeWriteIntentAbandon: "bots.homeWriteIntent.abandon",
   backupCreate: "bots.backup.create",
   backupVerify: "bots.backup.verify",
   backupRestore: "bots.backup.restore",
@@ -160,6 +164,8 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.switchCancel,
   BOT_WS_METHODS.switchReconfirm,
   BOT_WS_METHODS.homeAuthorityRebind,
+  BOT_WS_METHODS.homeWriteIntentRetry,
+  BOT_WS_METHODS.homeWriteIntentAbandon,
   BOT_WS_METHODS.backupCreate,
   BOT_WS_METHODS.backupRestore,
   BOT_WS_METHODS.importApply,
@@ -178,6 +184,7 @@ export const botQueryKeys = {
     [...botQueryKeys.all, "homeFile", botId, path] as const,
   memoryRevisions: (botId: string, path?: string) =>
     [...botQueryKeys.all, "memoryRevisions", botId, path ?? null] as const,
+  homeWriteIntents: (botId: string) => [...botQueryKeys.all, "homeWriteIntents", botId] as const,
   items: (botId: string) => [...botQueryKeys.all, "items", botId] as const,
   now: (botId: string) => [...botQueryKeys.all, "now", botId] as const,
   templates: () => [...botQueryKeys.all, "templates"] as const,
