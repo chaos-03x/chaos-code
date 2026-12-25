@@ -803,10 +803,11 @@ it.effect(
           threadBelongsToBot: (input) =>
             Effect.succeed(input.botId === "bot-pull" && ownedThreads.has(input.threadId)),
           readRunStatus: (input) => {
-            reads.push({ botId: input.botId, threadId: input.threadId });
+            const threadId = input.threadId ?? "thread-pull";
+            reads.push({ botId: input.botId, threadId });
             return Effect.succeed({
               state: "readable" as const,
-              threadId: input.threadId,
+              threadId,
               runs: [{ id: "run-pull", status: "completed", completedAt: null }],
               messages: [
                 {
@@ -1067,6 +1068,19 @@ it.effect(
             ('bot-revoke-state', 'session-work', ${now}, 'machine-old', 'thread-work',
               'codex', 'provider-work', 1, 'work', 'active', ${now})
         `;
+        yield* sql`
+          INSERT INTO bot_outbox_actions (
+            action_id, idempotency_key, target_environment_id, command_type, payload_json,
+            payload_digest, bot_id, bot_epoch, status, created_at, updated_at
+          )
+          VALUES
+            ('first-greeting:bot-revoke-state', 'first-greeting:bot-revoke-state',
+              'machine-old', 'first.greeting', '{}', 'digest-greeting',
+              'bot-revoke-state', 1, 'pending', ${now}, ${now}),
+            ('worker-report:bot-revoke-state', 'worker-report:bot-revoke-state',
+              'machine-old', 'worker.report', '{}', 'digest-report',
+              'bot-revoke-state', 1, 'pending', ${now}, ${now})
+        `;
 
         const revoke = BotSwitchPeerHttp.makeRevokeLocalCoordinator(database);
         yield* revoke({
@@ -1126,6 +1140,29 @@ it.effect(
           SELECT active_epoch FROM bots WHERE bot_id = 'bot-revoke-state'
         `;
         assert.equal(Number(bots[0]?.active_epoch), 2);
+
+        const wakeRows = yield* sql<{
+          readonly action_id: string;
+          readonly status: string;
+          readonly last_error: string | null;
+        }>`
+          SELECT action_id, status, last_error
+          FROM bot_outbox_actions
+          WHERE bot_id = 'bot-revoke-state'
+          ORDER BY action_id ASC
+        `;
+        assert.equal(wakeRows.length, 2);
+        for (const row of wakeRows) {
+          assert.equal(row.status, "cancelled");
+          assert.include(row.last_error ?? "", "epoch 2");
+        }
+        const stuckRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count
+          FROM bot_outbox_actions
+          WHERE bot_id = 'bot-revoke-state'
+            AND status IN ('pending', 'frozen_unknown')
+        `;
+        assert.equal(Number(stuckRows[0]?.count ?? 0), 0);
 
         const chatBindings = yield* sql<{
           readonly chat_id: string;

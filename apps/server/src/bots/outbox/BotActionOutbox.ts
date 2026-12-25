@@ -83,6 +83,18 @@ CREATE TABLE IF NOT EXISTS bot_outbox_actions (
 export const BOT_OUTBOX_AUTHORITIES = ["coordinator", "home"] as const;
 export type BotOutboxAuthority = (typeof BOT_OUTBOX_AUTHORITIES)[number];
 
+/**
+ * Machine-local wake actions a coordinator owns. They are not portable delivery rows: when the
+ * coordinator moves they must be terminated on the old machine instead of waiting forever or
+ * freezing under a new epoch.
+ */
+export const BOT_FIRST_GREETING_COMMAND_TYPE = "first.greeting";
+export const BOT_WORKER_REPORT_WAKE_COMMAND_TYPE = "worker.report";
+export const BOT_COORDINATOR_LOCAL_WAKE_COMMAND_TYPES = [
+  BOT_FIRST_GREETING_COMMAND_TYPE,
+  BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
+] as const;
+
 /** Retry backoff for a transient delivery failure: base · 3ⁿ. */
 export const BOT_OUTBOX_RETRY_BASE_MS = 10_000;
 
@@ -1372,6 +1384,62 @@ export const complete = (
     }),
   );
 
+export interface CancelPendingCoordinatorWakeActionsInput {
+  readonly botId?: string | undefined;
+  readonly reason: string;
+  readonly commandTypes?: ReadonlyArray<string> | undefined;
+  readonly targetEnvironmentId?: string | undefined;
+  readonly mismatchedTargetEnvironmentId?: string | undefined;
+  readonly mismatchedEpoch?: number | undefined;
+  readonly nowIso?: string | undefined;
+}
+
+/**
+ * Terminates pending/claimed coordinator-local wake actions with a visible reason. Used when the
+ * coordinator moves away (switch commit/revoke/activation) or when a machine is no longer the
+ * bot's active coordinator, so those rows can never sit pending forever or freeze on return.
+ */
+export const cancelPendingCoordinatorWakeActions = (
+  input: CancelPendingCoordinatorWakeActionsInput,
+): Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError, SqlClient.SqlClient> =>
+  catchStorageErrors(
+    "cancelPendingCoordinatorWakeActions",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (!(yield* tableExists(sql, "bot_outbox_actions"))) return [];
+      const types = input.commandTypes ?? BOT_COORDINATOR_LOCAL_WAKE_COMMAND_TYPES;
+      if (types.length === 0) return [];
+      const nowIso = input.nowIso ?? DateTime.formatIso(yield* DateTime.now);
+      const botId = input.botId ?? null;
+      const targetEnvironmentId = input.targetEnvironmentId ?? null;
+      const mismatchedTargetEnvironmentId = input.mismatchedTargetEnvironmentId ?? null;
+      const mismatchedEpoch = input.mismatchedEpoch ?? null;
+      const typeFragments = types.map((type) => sql`${type}`);
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<OutboxRow>`
+            UPDATE bot_outbox_actions
+            SET
+              status = 'cancelled',
+              lease_id = NULL,
+              lease_expires_at = NULL,
+              next_attempt_at = NULL,
+              last_error = ${input.reason},
+              updated_at = ${nowIso}
+            WHERE status IN ('pending', 'claimed')
+              AND command_type IN (${sql.join(", ", false)(typeFragments)})
+              AND (${botId} IS NULL OR bot_id = ${botId})
+              AND (${targetEnvironmentId} IS NULL OR target_environment_id = ${targetEnvironmentId})
+              AND (${mismatchedTargetEnvironmentId} IS NULL OR target_environment_id <> ${mismatchedTargetEnvironmentId})
+              AND (${mismatchedEpoch} IS NULL OR bot_epoch <> ${mismatchedEpoch})
+            RETURNING *
+          `;
+          return rows.map(rowToAction);
+        }),
+      );
+    }),
+  );
+
 export const cancel = (
   actionId: string,
   reason?: string | null,
@@ -1476,6 +1544,9 @@ export interface ReleaseClaimForRetryInput {
   readonly errorMessage?: string | null | undefined;
 }
 
+/** A resolver-deferred retry loop stops here instead of requeueing an action forever. */
+export const BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS = 5;
+
 /** A resolver-deferred action keeps retrying with the same backoff as a retryable pre-send failure. */
 export const releaseClaimForRetry = (
   input: ReleaseClaimForRetryInput,
@@ -1506,6 +1577,37 @@ export const releaseClaimForRetry = (
               idempotencyKey: row.idempotency_key ?? "",
               reason: "Outbox claim lease has expired",
             });
+          }
+          if (Number(row.attempt_number) >= BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS) {
+            const base = input.errorMessage?.trim();
+            const reason =
+              base === undefined || base.length === 0
+                ? `Resolver retry limit reached after ${BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS} attempts.`
+                : `${base} (gave up after ${BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS} attempts)`;
+            const rejectedRows = yield* sql<OutboxRow>`
+              UPDATE bot_outbox_actions
+              SET
+                status = 'rejected',
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = NULL,
+                last_error = ${reason},
+                updated_at = ${nowIso}
+              WHERE action_id = ${input.actionId}
+                AND status = 'claimed'
+                ${leaseId === null ? sql`` : sql`AND lease_id = ${leaseId}`}
+              RETURNING *
+            `;
+            const rejected = rejectedRows[0];
+            if (rejected === undefined) {
+              const current = rowToAction(yield* requireRow(sql, input.actionId));
+              return yield* new BotOutboxConflictError({
+                actionId: input.actionId,
+                idempotencyKey: current.idempotencyKey,
+                reason: `status changed concurrently from claimed to ${current.status}`,
+              });
+            }
+            return rowToAction(rejected);
           }
           const nextAttemptAt = DateTime.formatIso(
             DateTime.add(DateTime.makeUnsafe(Date.parse(nowIso)), {
@@ -1680,6 +1782,9 @@ export interface BotActionOutboxShape {
     actionId: string,
     reason?: string | null,
   ) => Effect.Effect<BotOutboxAction, BotOutboxError>;
+  readonly cancelPendingCoordinatorWakeActions: (
+    input: CancelPendingCoordinatorWakeActionsInput,
+  ) => Effect.Effect<ReadonlyArray<BotOutboxAction>, BotOutboxError>;
   readonly reject: (
     actionId: string,
     reason?: string | null,
@@ -1759,6 +1864,11 @@ export const layer: Layer.Layer<BotActionOutbox, never, SqlClient.SqlClient> = L
       }),
       cancel: Effect.fnUntraced(function* (actionId: string, reason?: string | null) {
         return yield* run(cancel(actionId, reason));
+      }),
+      cancelPendingCoordinatorWakeActions: Effect.fnUntraced(function* (
+        input: CancelPendingCoordinatorWakeActionsInput,
+      ) {
+        return yield* run(cancelPendingCoordinatorWakeActions(input));
       }),
       reject: Effect.fnUntraced(function* (
         actionId: string,

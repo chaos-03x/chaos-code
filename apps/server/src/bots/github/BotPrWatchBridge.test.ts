@@ -640,6 +640,71 @@ describe("BotPrWatchBridge", () => {
         ),
       ),
   );
+  it.effect(
+    "a watch that returns from a switch reconciles an old active row when the surviving wait moved to a new head",
+    () =>
+      withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const repository = yield* BotRepository.BotRepository;
+            const { bot, item } = yield* setupItem("Round Trip Watch Bot");
+            const registration = yield* bridge.registerPrWatch({
+              botId: bot.botId,
+              itemId: item.itemId,
+              prKey: "owner/repo#11",
+              headSha: "sha-old",
+              deadlineAt: "2027-01-01T12:00:00.000Z",
+              source: "t3_watch",
+            });
+
+            // A→B: B recovered the watch from the transferred wait and re-armed it on a new head.
+            // B→A: the transferred wait now carries the new head while A still holds its old
+            // active watch row for the same PR.
+            yield* repository.upsertWait({
+              waitId: registration.waitId,
+              botId: bot.botId,
+              itemId: item.itemId,
+              kind: "external_ci",
+              reason: "Watching pull request owner/repo#11 at sha-new",
+              status: "active",
+              dueAt: "2027-01-01T14:00:00.000Z",
+              metadata: {
+                watchId: registration.watchId,
+                prKey: "owner/repo#11",
+                headSha: "sha-new",
+                source: "t3_watch",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 1);
+            const active = yield* bridge.listWatches({ botId: bot.botId, status: "active" });
+            assert.lengthOf(active, 1);
+            assert.equal(active[0]?.watchId, registration.watchId);
+            assert.equal(active[0]?.headSha, "sha-new");
+            assert.equal(active[0]?.waitId, registration.waitId);
+            assert.equal(active[0]?.deadlineAt, "2027-01-01T14:00:00.000Z");
+
+            const delivered = yield* bridge.ingestPrEvent({
+              botId: bot.botId,
+              prKey: "owner/repo#11",
+              headSha: "sha-new",
+              eventKind: "ci_failed",
+              source: "t3_watch",
+            });
+            assert.isTrue(delivered.delivered);
+            assert.equal(delivered.reason, null);
+            assert.equal(delivered.watchId, registration.watchId);
+          }),
+        ),
+      ),
+  );
   it.effect("cancelling a bot's wait ends its watch so later events wake nobody", () =>
     withTempDir((stateDir) =>
       withBridge(

@@ -840,6 +840,65 @@ it.effect(
     ),
 );
 
+it.effect("a resolver retry stops at the cap and rejects the action with the visible reason", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      let dispatches = 0;
+      const service = BotExecutionService.makeBotExecutionService({
+        environmentId,
+        outbox,
+        listActiveBots: () => Effect.succeed([{ botId: "bot-1", activeEpoch: 1 }]),
+        resolveTarget: () =>
+          Effect.succeed({
+            kind: "retry" as const,
+            reason: "Home chat has no bound thread yet.",
+          }),
+        dispatch: () =>
+          Effect.sync(() => {
+            dispatches += 1;
+            return { runId: "run:should-not-dispatch" };
+          }),
+      });
+      const action = makeAction({
+        actionId: "action-resolver-retry-cap",
+        idempotencyKey: "idem-resolver-retry-cap",
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      const maxAttempts = BotActionOutbox.BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS;
+      const database = yield* BotPersistence.BotDatabase;
+      const clearBackoff = () =>
+        database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${action.actionId}`,
+          ),
+        );
+      let last: BotActionOutbox.BotOutboxAction | null = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        yield* clearBackoff();
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: `lease-resolver-cap-${attempt}`,
+        });
+        assert.equal(claimed[0]?.attemptNumber, attempt);
+        last = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+        if (attempt < maxAttempts) {
+          assert.equal(last.status, "pending");
+          assert.equal(last.attemptNumber, attempt);
+        }
+      }
+      assert.equal(dispatches, 0);
+      assert.equal(last?.status, "rejected");
+      assert.equal(last?.attemptNumber, maxAttempts);
+      assert.include(last?.lastError ?? "", "no bound thread yet");
+      assert.include(last?.lastError ?? "", `after ${maxAttempts} attempts`);
+      assert.lengthOf(yield* outbox.listByStatus("pending"), 0);
+      assert.lengthOf(yield* outbox.listByStatus("frozen_unknown"), 0);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);
+
 it.effect("a target rejection rejects the action and never freezes or resends it", () =>
   withDispatchFailure(
     new BotExecutionService.BotExecutionDispatchError({

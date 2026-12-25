@@ -4056,6 +4056,161 @@ it.effect(
   },
 );
 
+it.effect(
+  "a first greeting whose resolver keeps retrying is rejected after the retry cap with a visible reason",
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
+      stage0Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Stuck Greeting Bot",
+            clientRequestId: "first-greeting-stuck",
+          });
+          const botId = created.bot.botId;
+          const actionId = BotService.firstGreetingActionId(botId);
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`DELETE FROM chat_bindings WHERE chat_id = ${created.homeChat.chatId}`;
+                yield* sql`UPDATE chats SET metadata_json = '{}' WHERE chat_id = ${created.homeChat.chatId}`;
+              }),
+            ),
+          );
+
+          const maxAttempts = BotActionOutbox.BOT_OUTBOX_MAX_RESOLVER_RETRY_ATTEMPTS;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            threadLaunchControl.failNext = true;
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${actionId}`,
+              ),
+            );
+            yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+            const current = Option.getOrThrow(yield* outbox.get(actionId));
+            if (attempt < maxAttempts) {
+              assert.equal(current.status, "pending");
+              assert.equal(current.attemptNumber, attempt);
+              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+            } else {
+              assert.equal(current.status, "rejected");
+              assert.equal(current.attemptNumber, maxAttempts);
+              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+              assert.include(current.lastError ?? "", `after ${maxAttempts} attempts`);
+            }
+          }
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+          const again = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(again.actionsRejected, 0);
+        }),
+      { nativeConversation: true, threadLaunchControl },
+    );
+  },
+);
+
+it.effect(
+  "pending first greeting and worker report wakes are terminated when the coordinator moves, never left pending or frozen",
+  () =>
+    withBotWsClient(
+      stage0Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Switch Pending Wake Bot",
+            clientRequestId: "switch-pending-wake",
+          });
+          const botId = created.bot.botId;
+          const database = yield* BotDatabase.BotDatabase;
+          const now = "2026-01-01T00:00:00.000Z";
+          const workerActionId = "worker-report:switch-pending-wake";
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  INSERT INTO bot_outbox_actions (
+                    action_id, idempotency_key, target_environment_id, target_thread_id,
+                    command_type, payload_json, payload_digest, bot_id, bot_epoch, status,
+                    created_at, updated_at
+                  ) VALUES (
+                    ${workerActionId}, ${workerActionId}, ${String(environmentId)}, NULL,
+                    'worker.report',
+                    '{"workerId":"worker-switch","itemId":"item-switch","kind":"completed","body":"done"}',
+                    'digest-switch', ${botId}, 1, 'pending', ${now}, ${now}
+                  )
+                `;
+                // The switch target activated at epoch 2 and, as target activation does, consumed
+                // the bot's first run so the old greeting is never replayed there.
+                yield* sql`
+                  UPDATE bots
+                  SET active_epoch = 2, kickoff_status = 'delivered'
+                  WHERE bot_id = ${botId}
+                `;
+                yield* sql`
+                  INSERT INTO bot_coordinator_state (
+                    bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+                  ) VALUES (${botId}, 'machine-B', 2, 'active', NULL, ${now})
+                  ON CONFLICT(bot_id) DO UPDATE SET
+                    active_machine_id = excluded.active_machine_id,
+                    active_epoch = excluded.active_epoch,
+                    status = excluded.status,
+                    pending_switch_id = excluded.pending_switch_id,
+                    updated_at = excluded.updated_at
+                `;
+              }),
+            ),
+          );
+          const wakeRows = () =>
+            database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly action_id: string;
+                    readonly command_type: string;
+                    readonly status: string;
+                    readonly last_error: string | null;
+                  }>`
+                    SELECT action_id, command_type, status, last_error
+                    FROM bot_outbox_actions
+                    WHERE bot_id = ${botId}
+                      AND command_type IN ('first.greeting', 'worker.report')
+                    ORDER BY action_id ASC
+                  `,
+              ),
+            );
+          assert.lengthOf(yield* wakeRows(), 2);
+
+          // The old machine's tick terminalizes what it can no longer claim instead of freezing it
+          // when the bot returns, and the new coordinator starts with no stuck local rows.
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const afterOld = yield* wakeRows();
+          for (const row of afterOld) {
+            assert.equal(
+              row.status,
+              "cancelled",
+              `${row.command_type} must be terminal on the old coordinator, got ${row.status}`,
+            );
+            assert.include(row.last_error ?? "", "machine-B");
+          }
+          yield* BotRuntimeLayer.runBotBackgroundTick(EnvironmentId.make("machine-B"));
+          const afterNew = yield* wakeRows();
+          assert.isTrue(
+            afterNew.every((row) => row.status !== "pending" && row.status !== "frozen_unknown"),
+          );
+          assert.lengthOf(
+            afterNew.filter((row) => row.status === "frozen_unknown"),
+            0,
+          );
+        }),
+      { nativeConversation: true },
+    ),
+);
+
 it.effect("rejects a queued first greeting after its first run was already consumed", () =>
   withBotWsClient(
     stage0Scopes,

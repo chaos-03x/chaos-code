@@ -1291,12 +1291,62 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               : "t3_watch";
           const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
           if (prKey.length === 0 || headSha.length === 0) continue;
-          const already = yield* sql<{ readonly watch_id: string }>`
-            SELECT watch_id FROM bot_pr_watches
+          const activeRows = yield* sql<{
+            readonly watch_id: string;
+            readonly head_sha: string;
+            readonly wait_id: string;
+          }>`
+            SELECT watch_id, head_sha, wait_id FROM bot_pr_watches
             WHERE bot_id = ${botId} AND pr_key = ${prKey} AND status = 'active'
-            LIMIT 1
+            ORDER BY created_at ASC, watch_id ASC
           `;
-          if (already.length > 0) continue;
+          if (
+            activeRows.some(
+              (active) => active.head_sha === headSha && active.wait_id === row.wait_id,
+            )
+          ) {
+            continue;
+          }
+          if (activeRows.length > 0) {
+            const existing = activeRows[0]!;
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              UPDATE bot_pr_watches
+              SET
+                item_id = ${row.item_id},
+                head_sha = ${headSha},
+                source = ${source},
+                wait_id = ${row.wait_id},
+                deadline_at = ${row.due_at},
+                status = 'active',
+                end_reason = NULL,
+                ended_at = NULL,
+                updated_at = ${nowIso}
+              WHERE watch_id = ${existing.watch_id}
+            `;
+            for (const extra of activeRows.slice(1)) {
+              yield* sql`
+                UPDATE bot_pr_watches
+                SET
+                  status = 'cancelled',
+                  end_reason = 'superseded by recovered wait',
+                  ended_at = ${nowIso},
+                  updated_at = ${nowIso}
+                WHERE watch_id = ${extra.watch_id} AND status = 'active'
+              `;
+            }
+            yield* repository.linkItemResource({
+              itemId: row.item_id,
+              kind: "pr",
+              ref: prKey,
+              label: headSha,
+            });
+            yield* setItemStatus(repository, row.item_id, "waiting");
+            const updated = toWatchRecord(yield* requireWatchRow(sql, existing.watch_id));
+            const wait = yield* repository.getWait(row.wait_id);
+            recovered.push({ ...updated, wait, watch: updated });
+            continue;
+          }
           const registration = yield* registerPrWatch({
             botId,
             itemId: row.item_id,

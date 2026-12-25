@@ -46,7 +46,7 @@ import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE = "chat.close.summary";
-export const BOT_FIRST_GREETING_COMMAND_TYPE = "first.greeting";
+export const BOT_FIRST_GREETING_COMMAND_TYPE = BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE;
 /** Identity derived from the Bot row, so a created Bot can only ever have one first greeting. */
 export const firstGreetingActionId = (botId: string): string => `first-greeting:${botId}`;
 

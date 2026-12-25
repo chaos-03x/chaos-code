@@ -884,6 +884,91 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "a worker report wake uses the active coordinator epoch instead of the worker's old epoch",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const database = yield* BotPersistence.BotDatabase;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Epoch Wake Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Report after a re-coordination",
+            });
+            const workerThread = ThreadId.make("thread-report-epoch-1");
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-report-epoch-1",
+              payload: { prompt: "Collect evidence" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-report-epoch-1",
+            });
+            const now = "2026-01-01T00:00:00.000Z";
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${bot.botId}`;
+                  yield* sql`
+                    INSERT INTO bot_coordinator_state (
+                      bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                      updated_at
+                    ) VALUES (
+                      ${bot.botId}, ${String(sourceEnvironment)}, 2, 'active', NULL, ${now}
+                    )
+                  `;
+                }),
+              ),
+            );
+
+            const report = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              kind: "completed",
+              clientRequestId: "epoch-report",
+              body: "Finished after the coordinator stayed here at a new epoch",
+            });
+            assert.equal(report.ok, true);
+            if (!report.ok) throw new Error("expected a routed report");
+            assert.equal(report.wakeDelivered, false);
+
+            const rows = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly bot_epoch: number;
+                    readonly target_environment_id: string;
+                    readonly status: string;
+                  }>`
+                    SELECT bot_epoch, target_environment_id, status
+                    FROM bot_outbox_actions
+                    WHERE bot_id = ${bot.botId} AND command_type = 'worker.report'
+                  `,
+              ),
+            );
+            assert.lengthOf(rows, 1);
+            assert.equal(Number(rows[0]?.bot_epoch), 2);
+            assert.equal(rows[0]?.target_environment_id, String(sourceEnvironment));
+            assert.equal(rows[0]?.status, "pending");
+          }),
+          { conversation: true },
+        ),
+      ),
+  );
+
+  it.effect(
     "keeps a taken-over worker's late report as history without claiming the new ownership",
     () =>
       withTempDir((stateDir) =>
