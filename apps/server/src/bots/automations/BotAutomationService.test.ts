@@ -3688,6 +3688,29 @@ describe("BotAutomationService", () => {
               [1, 4],
             );
 
+            // A recovered tidy-up replays the same request identity after its write committed. The
+            // revision it already produced proves that write was its own, so it applies no ops a
+            // second time and writes no second revision.
+            const recovered = yield* service.runTidyUp(bot.botId, {
+              opsReplyJson: JSON.stringify(ops),
+              baseVersion: 1,
+              clientRequestId: "tidy-ops-1",
+              nowMillis: BASE + 500,
+            });
+            assert.isTrue(recovered.replayed);
+            assert.equal(recovered.unchanged, true);
+            assert.equal(recovered.revision, 4);
+            assert.deepStrictEqual(
+              (yield* repository.listMemoryRevisions(bot.botId, { path: "MEMORY.md" })).map(
+                (entry) => entry.revision,
+              ),
+              [1, 4],
+            );
+            assert.include(
+              (yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content ?? "",
+              "Fact beta",
+            );
+
             // An unchanged reply writes no revision at all.
             const unchanged = yield* service.runTidyUp(bot.botId, {
               opsReplyJson: "MEMORY.md unchanged",

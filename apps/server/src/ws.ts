@@ -4174,6 +4174,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 -- A settlement that suppressed delivery delivered itself through its own business
                 -- write (a forwarded tidy-up applies its memory ops on H), so nothing is owed.
                 AND COALESCE(json_extract(evidence_json, '$.deliverySuppressed'), 0) != 1
+                -- A forwarded tidy-up's finalText is its memory ops, applied to Home memory by
+                -- its own deliverer; it is never a chat reply the owner is missing.
+                AND COALESCE(json_extract(consumer_ref_json, '$.kind'), '') != 'tidy-up'
               ORDER BY updated_at DESC, outcome_id DESC
               LIMIT ${BOT_WORKSPACE_UNDELIVERED_RESULT_LIMIT}
             `;

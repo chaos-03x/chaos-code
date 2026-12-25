@@ -778,6 +778,28 @@ it.effect(
           resultState: "success",
           finalText: "The answer that never reached the chat",
         });
+        // A forwarded tidy-up's reply is its memory ops, applied on H by its own deliverer: it is
+        // never a chat reply the owner missed, even in the window before the reconciler runs.
+        const tidy = yield* runOutcomes.registerPending({
+          botId,
+          environmentId: String(environmentId),
+          threadId,
+          commandId: "cmd-undelivered-tidy",
+          runId: "run-undelivered-tidy",
+          consumerKind: "automation",
+          consumerRef: {
+            kind: "tidy-up",
+            botId,
+            chatId: `proactive:tidy-up:${botId}`,
+            baseVersion: 0,
+            clientRequestId: "proactive-tidy:undelivered",
+          },
+        });
+        yield* runOutcomes.settleOutcome({
+          outcomeId: tidy.outcomeId,
+          resultState: "success",
+          finalText: '[{"op":"retire","line":"L1#abcd","reason":"stale"}]',
+        });
 
         const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
         decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
@@ -790,6 +812,12 @@ it.effect(
         assert.equal(byId.get(reviewed.outcomeId)?.deliveryState, "waiting_for_review");
         assert.equal(byId.get(reviewed.outcomeId)?.finalText, "Already sent, cannot be proven");
         assert.equal(byId.get(reviewed.outcomeId)?.resultState, "success");
+        // A forwarded tidy-up's reply is memory ops applied on Home, not a chat message the owner
+        // missed: it must never be listed as an owed delivery carrying raw ops JSON.
+        assert.isUndefined(
+          byId.get(tidy.outcomeId),
+          "a forwarded tidy-up outcome is not an undelivered chat reply",
+        );
 
         // A delivered result leaves the list: its receipt is no longer missing.
         yield* runOutcomes.reconcileOutcomes({
