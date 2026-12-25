@@ -166,6 +166,8 @@ interface Harness {
     mode: "pass" | "reject-before-send" | "drop-after-execute" | "fire-and-forget",
   ) => void;
   readonly setExecutorHandler: (handler: WebHandler | undefined) => void;
+  /** B's own unmodified routes, so a test can wrap one without losing the others. */
+  readonly executorHandler: WebHandler;
   readonly waitForSend: Effect.Effect<void>;
   readonly reconcile: (
     extra?: Partial<BotRunOutcomeService.ReconcileBotRunOutcomesInput>,
@@ -492,6 +494,7 @@ const buildHarness = (files: Files) =>
       homeContext,
       homeChatId: homeChat.chatId,
       sends,
+      executorHandler: executorWeb.handler as unknown as WebHandler,
       waitForSend: Deferred.await(firstSend),
       setProjection: (state) => {
         projectionState = {
@@ -781,4 +784,55 @@ it.live(
         assert.equal(after[0]?.result_revision, 1, "the switch did not settle a result");
       }),
     ),
+);
+
+it.live("breakpoint 6: a repeated not_executed answer never sends the intent a second time", () =>
+  runBreakpoint((harness) =>
+    Effect.gen(function* () {
+      const real = harness.executorHandler;
+      harness.setExecutorHandler(async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/bot-switch/run-status")) {
+          return Response.json({
+            state: "not_executed",
+            reason: "B never accepted this command",
+          });
+        }
+        const answer = await real(request);
+        if (path.endsWith("/bot-switch/execute-turn")) {
+          throw new Error("H died before B's answer reached it");
+        }
+        return answer;
+      });
+
+      yield* Effect.exit(harness.dispatch());
+      assert.lengthOf(harness.sends, 1, "B executed the first attempt");
+      const before = yield* outcomeRows(harness);
+      assert.equal(before[0]?.thread_id, "", "H died before recording the native identity");
+
+      // First recovery asks B, hears "not executed", and re-sends exactly once.
+      const first = yield* harness.reconcile({ nowMillis: FUTURE_MILLIS });
+      assert.equal(first.settled, 0, "an unprovable resend settles nothing");
+      assert.lengthOf(harness.sends, 2, "the one permitted resend really reached B");
+      const attempted = yield* outcomeRows(harness);
+      const evidence = JSON.parse(attempted[0]?.evidence_json ?? "{}") as {
+        readonly forwardIntent?: {
+          readonly resendAttempts?: number;
+          readonly resentAt?: string;
+        };
+      };
+      assert.equal(evidence.forwardIntent?.resendAttempts, 1);
+      assert.isString(evidence.forwardIntent?.resentAt);
+      assert.equal(attempted[0]?.result_state, "unknown");
+      assert.equal(attempted[0]?.error_code, "forward_intent_unverified");
+
+      // The next recovery hears the same answer: the cap holds and nothing is sent again.
+      const second = yield* harness.reconcile({ nowMillis: FUTURE_MILLIS + 60_000 });
+      assert.equal(second.settled, 0);
+      assert.lengthOf(harness.sends, 2, "a repeated not_executed never sends a second resend");
+      const after = yield* outcomeRows(harness);
+      assert.equal(after[0]?.result_state, "unknown", "the intent waits for evidence");
+      assert.equal(after[0]?.result_revision, 1);
+    }),
+  ),
 );

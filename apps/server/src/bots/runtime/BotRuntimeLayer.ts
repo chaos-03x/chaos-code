@@ -1852,6 +1852,9 @@ interface BotForwardIntent {
   readonly source?: BotCoordinatorSwitch.BotSwitchTurnSource | null | undefined;
   readonly targetGeneration?: number | null | undefined;
   readonly createdAt: string;
+  /** How many times H re-sent this intent. Capped at one; see the recovery reader. */
+  readonly resendAttempts?: number | undefined;
+  readonly resentAt?: string | undefined;
 }
 
 const readForwardIntent = (
@@ -1886,6 +1889,10 @@ const readForwardIntent = (
       ? { targetGeneration: record.targetGeneration }
       : {}),
     ...(typeof record.createdAt === "string" ? { createdAt: record.createdAt } : {}),
+    ...(typeof record.resendAttempts === "number" && Number.isFinite(record.resendAttempts)
+      ? { resendAttempts: Math.max(0, Math.floor(record.resendAttempts)) }
+      : {}),
+    ...(typeof record.resentAt === "string" ? { resentAt: record.resentAt } : {}),
   } as BotForwardIntent;
 };
 
@@ -1930,8 +1937,8 @@ const forwardedIntentSyntheticProjection = (input: {
 
 /**
  * Reads one outcome's native projection. A forwarded row without a thread id is verified by its
- * command id against the executor: executed recovers, running waits, clearly unaccepted may be
- * re-sent only while eligible, and anything ambiguous becomes `unknown` without a blind resend.
+ * command id against the executor: executed recovers, running waits, a clearly unaccepted command
+ * is re-sent at most once while still eligible, and anything ambiguous becomes `unknown`.
  */
 export const makeBotRunOutcomeProjectionReader = (options: {
   readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
@@ -2169,10 +2176,53 @@ export const makeBotRunOutcomeProjectionReader = (options: {
       // A resend needs this machine's own turn services; without them the intent stays open
       // instead of becoming a verdict nothing verified.
       if (turnServices === undefined) return null;
+      if ((intent.resendAttempts ?? 0) >= 1) {
+        // The one permitted resend already went to the wire (or an earlier crash cut it short).
+        // Sending a second time is how a refusal becomes duplicate work, so the intent waits for
+        // real evidence instead; only losing eligibility turns it into a settled verdict.
+        const eligibility = yield* resendEligibility(outcome, intent);
+        if (!eligibility.eligible) {
+          yield* settleNotExecuted(
+            outcome,
+            `this intent was already re-sent once and ${eligibility.reason}`,
+          );
+          return null;
+        }
+        yield* markUnknown(
+          outcome,
+          "this intent was already re-sent once and the executor still reports the command as never executed",
+        );
+        return null;
+      }
       const eligibility = yield* resendEligibility(outcome, intent);
       if (!eligibility.eligible) {
         yield* settleNotExecuted(outcome, eligibility.reason);
         return null;
+      }
+      // Durable before the wire: a crash inside the resend must still leave the cap behind, or
+      // the next scan would resend the same command again.
+      if (options.runOutcomes !== undefined) {
+        yield* options.runOutcomes
+          .registerPending({
+            botId: outcome.botId,
+            environmentId: outcome.environmentId,
+            threadId: outcome.threadId,
+            commandId: outcome.commandId,
+            userMessageId: outcome.userMessageId,
+            consumerKind: outcome.consumerKind,
+            consumerRef: outcome.consumerRef,
+            executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
+            executionEpoch: outcome.executionEpoch,
+            executionGeneration: outcome.executionGeneration,
+            evidence: {
+              forwardIntent: {
+                ...intent,
+                resendAttempts: 1,
+                resentAt: DateTime.formatIso(yield* DateTime.now),
+              },
+            },
+          })
+          .pipe(Effect.ignore);
       }
       const resent = yield* Effect.result(
         executeBotTurnWithServices(turnServices, {
