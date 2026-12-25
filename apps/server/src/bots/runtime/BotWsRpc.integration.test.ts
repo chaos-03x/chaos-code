@@ -4056,6 +4056,41 @@ it.effect(
   },
 );
 
+it.effect("rejects a queued first greeting after its first run was already consumed", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Consumed Greeting Bot",
+          clientRequestId: "first-greeting-consumed",
+        });
+        const botId = created.bot.botId;
+        const actionId = BotService.firstGreetingActionId(botId);
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`UPDATE bots SET kickoff_status = 'delivered' WHERE bot_id = ${botId}`,
+          ),
+        );
+
+        const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(tick.actionsRejected, 1);
+        assert.lengthOf(greetingSends(sendCalls, botId), 0);
+        const rejected = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(rejected.status, "rejected");
+        assert.include(rejected.lastError ?? "", "kickoff_status");
+
+        const again = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.equal(again.actionsRejected, 0);
+        assert.lengthOf(greetingSends(sendCalls, botId), 0);
+      }),
+    { nativeConversation: true },
+  ),
+);
+
 it.effect("never wakes a paused or archived bot with its first greeting", () =>
   withBotWsClient(
     stage0Scopes,

@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as PlatformError from "effect/PlatformError";
@@ -166,8 +167,14 @@ interface Harness {
     mode: "pass" | "reject-before-send" | "drop-after-execute" | "fire-and-forget",
   ) => void;
   readonly setExecutorHandler: (handler: WebHandler | undefined) => void;
+  readonly setMachineHandler: (machineId: string, handler: WebHandler | undefined) => void;
   /** B's own unmodified routes, so a test can wrap one without losing the others. */
   readonly executorHandler: WebHandler;
+  readonly makeOutcomeReader: (
+    runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"],
+  ) => (
+    outcome: BotRunOutcomeService.BotRunOutcomeRecord,
+  ) => Effect.Effect<BotRunOutcomeService.BotNativeThreadProjection | null>;
   readonly waitForSend: Effect.Effect<void>;
   readonly reconcile: (
     extra?: Partial<BotRunOutcomeService.ReconcileBotRunOutcomesInput>,
@@ -441,13 +448,15 @@ const buildHarness = (files: Files) =>
       peerLinks: homePeerLinks,
       mirror: undefined,
     };
-    const outcomeReader = BotRuntimeLayer.makeBotRunOutcomeProjectionReader({
-      peerLinks: homePeerLinks,
-      database: homeDatabase,
-      localMachineId: HOME,
-      turnServices,
-      runOutcomes: homeOutcomes,
-    });
+    const makeOutcomeReader: Harness["makeOutcomeReader"] = (runOutcomes) =>
+      BotRuntimeLayer.makeBotRunOutcomeProjectionReader({
+        peerLinks: homePeerLinks,
+        database: homeDatabase,
+        localMachineId: HOME,
+        turnServices,
+        runOutcomes,
+      });
+    const outcomeReader = makeOutcomeReader(homeOutcomes);
     const reconcile: Harness["reconcile"] = (extra) =>
       homeOutcomes.reconcileOutcomes({
         environmentId: HOME,
@@ -512,6 +521,15 @@ const buildHarness = (files: Files) =>
           handlers[`${EXECUTOR.toLowerCase()}.test`] = handler;
         }
       },
+      setMachineHandler: (machineId, handler) => {
+        const host = `${machineId.toLowerCase()}.test`;
+        if (handler === undefined) {
+          delete handlers[host];
+        } else {
+          handlers[host] = handler;
+        }
+      },
+      makeOutcomeReader,
       reconcile,
       dispatch,
       dispose,
@@ -544,6 +562,8 @@ const outcomeRows = (harness: Harness) =>
           readonly delivered_at: string | null;
           readonly archived_at: string | null;
           readonly error_code: string | null;
+          readonly error_message: string | null;
+          readonly environment_id: string;
           readonly execution_environment_id: string | null;
           readonly answering_run_id: string | null;
           readonly evidence_json: string | null;
@@ -784,6 +804,317 @@ it.live(
         assert.equal(after[0]?.result_revision, 1, "the switch did not settle a result");
       }),
     ),
+);
+
+const switchCoordinatorToC = (harness: Harness) =>
+  harness.homeDatabase.transaction(
+    Effect.flatMap(
+      SqlClient.SqlClient,
+      (sql) => sql`
+        UPDATE bot_coordinator_state
+        SET active_machine_id = 'machine-C',
+            active_epoch = ${EPOCH + 1},
+            active_switch_id = 'switch-forwarded-crash-c'
+        WHERE bot_id = ${BOT}
+      `,
+    ),
+  );
+
+const interceptResendMarkerWrite = (
+  service: BotRunOutcomeService.BotRunOutcomeService["Service"],
+  hooks: {
+    readonly before?: () => Effect.Effect<void>;
+    readonly after?: () => Effect.Effect<void>;
+  },
+) =>
+  new Proxy(service, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      const name = String(property);
+      if (name !== "registerPending" && name !== "markForwardResendAttempt") {
+        return value.bind(target);
+      }
+      return (...args: ReadonlyArray<unknown>) =>
+        Effect.gen(function* () {
+          if (hooks.before !== undefined) yield* hooks.before();
+          const result = yield* (
+            value as (...callArgs: ReadonlyArray<unknown>) => Effect.Effect<unknown>
+          ).apply(target, [...args]);
+          if (hooks.after !== undefined) yield* hooks.after();
+          return result;
+        });
+    },
+  }) as BotRunOutcomeService.BotRunOutcomeService["Service"];
+
+const installNewMachineHandler = (harness: Harness) => {
+  const sends: Array<Readonly<Record<string, unknown>>> = [];
+  harness.setMachineHandler("machine-C", async (request) => {
+    const path = new URL(request.url).pathname;
+    if (!path.endsWith("/bot-switch/execute-turn")) {
+      return new Response("not found", { status: 404 });
+    }
+    const body = (await request.json()) as Readonly<Record<string, unknown>>;
+    sends.push(body);
+    return Response.json({
+      ok: true,
+      machineId: "machine-C",
+      botId: BOT,
+      botEpoch: EPOCH + 1,
+      chatId: harness.homeChatId,
+      threadId: "thread-from-c",
+      runId: "run-from-c",
+      replyText: "Reply from the new machine",
+      settlement: "success",
+      settlementCompletedAt: DateTime.formatIso(DateTime.makeUnsafe(COMPLETED_AT_MILLIS)),
+      events: [],
+    });
+  });
+  return sends;
+};
+
+const installNotExecutedStatus = (harness: Harness) => {
+  const real = harness.executorHandler;
+  harness.setMachineHandler(EXECUTOR, async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/bot-switch/run-status")) {
+      return Response.json({
+        state: "not_executed",
+        reason: "B never accepted this command",
+      });
+    }
+    return real(request);
+  });
+};
+
+it.live("a switch after not_executed is read and before the resend marker stops the resend", () =>
+  runBreakpoint((harness) =>
+    Effect.gen(function* () {
+      const newMachineSends = installNewMachineHandler(harness);
+      installNotExecutedStatus(harness);
+      harness.setMode("reject-before-send");
+      yield* Effect.exit(harness.dispatch());
+      assert.lengthOf(harness.sends, 0);
+      const before = yield* outcomeRows(harness);
+      assert.equal(before[0]?.result_state, "pending");
+      assert.equal(before[0]?.thread_id, "");
+      harness.setMode("pass");
+
+      let switched = false;
+      const switchOnce = Effect.fn("switchOnce")(function* () {
+        if (switched) return;
+        switched = true;
+        yield* switchCoordinatorToC(harness).pipe(Effect.orDie);
+      });
+      const wrapped = interceptResendMarkerWrite(harness.homeOutcomes, {
+        before: () => switchOnce(),
+      });
+      yield* harness.reconcile({
+        nowMillis: FUTURE_MILLIS,
+        readOutcomeProjection: harness.makeOutcomeReader(wrapped),
+      });
+      assert.isTrue(switched, "the coordinator changed before the marker was written");
+      assert.lengthOf(
+        newMachineSends,
+        0,
+        "a switch before the marker must stop the resend from reaching the new machine",
+      );
+      const after = yield* outcomeRows(harness);
+      assert.equal(after[0]?.result_state, "unknown");
+      assert.equal(after[0]?.error_code, "forward_intent_unverified");
+      assert.include(after[0]?.error_message ?? "", "coordinator");
+      const evidence = JSON.parse(after[0]?.evidence_json ?? "{}") as {
+        readonly forwardIntent?: { readonly resendAttempts?: number };
+      };
+      assert.equal(evidence.forwardIntent?.resendAttempts, 1);
+      assert.equal(after[0]?.execution_environment_id, EXECUTOR);
+    }),
+  ),
+);
+
+it.live(
+  "a switch after the resend marker and before execute stops the resend on the new machine",
+  () =>
+    runBreakpoint((harness) =>
+      Effect.gen(function* () {
+        const newMachineSends = installNewMachineHandler(harness);
+        installNotExecutedStatus(harness);
+        harness.setMode("reject-before-send");
+        yield* Effect.exit(harness.dispatch());
+        assert.lengthOf(harness.sends, 0);
+        harness.setMode("pass");
+
+        let switched = false;
+        const switchOnce = Effect.fn("switchOnce")(function* () {
+          if (switched) return;
+          switched = true;
+          yield* switchCoordinatorToC(harness).pipe(Effect.orDie);
+        });
+        const wrapped = interceptResendMarkerWrite(harness.homeOutcomes, {
+          after: () => switchOnce(),
+        });
+        yield* harness.reconcile({
+          nowMillis: FUTURE_MILLIS,
+          readOutcomeProjection: harness.makeOutcomeReader(wrapped),
+        });
+        assert.isTrue(switched, "the coordinator changed after the marker was written");
+        assert.lengthOf(
+          newMachineSends,
+          0,
+          "a switch after the marker must stop the resend before execute",
+        );
+        const after = yield* outcomeRows(harness);
+        assert.equal(after[0]?.result_state, "unknown");
+        assert.equal(after[0]?.error_code, "forward_intent_unverified");
+        assert.include(after[0]?.error_message ?? "", "coordinator");
+        const evidence = JSON.parse(after[0]?.evidence_json ?? "{}") as {
+          readonly forwardIntent?: { readonly resendAttempts?: number };
+        };
+        assert.equal(evidence.forwardIntent?.resendAttempts, 1);
+        assert.equal(after[0]?.execution_environment_id, EXECUTOR);
+      }),
+    ),
+);
+
+it.live("two concurrent resend markers allow only one of them to send", () =>
+  runBreakpoint((harness) =>
+    Effect.gen(function* () {
+      let arrived = 0;
+      let releaseBoth!: () => void;
+      const bothArrived = new Promise<void>((resolve) => {
+        releaseBoth = resolve;
+      });
+      const real = harness.executorHandler;
+      harness.setMachineHandler(EXECUTOR, async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/bot-switch/run-status")) {
+          arrived += 1;
+          if (arrived === 2) releaseBoth();
+          await bothArrived;
+          return Response.json({
+            state: "not_executed",
+            reason: "B never accepted this command",
+          });
+        }
+        return real(request);
+      });
+      harness.setMode("reject-before-send");
+      yield* Effect.exit(harness.dispatch());
+      assert.lengthOf(harness.sends, 0);
+      harness.setMode("pass");
+      harness.setProjection({ status: "completed" });
+      const outcome = yield* harness.homeOutcomes.getByCommand(COMMAND, "connector");
+      assert.isNotNull(outcome);
+      if (outcome === null) return;
+      const reader = harness.makeOutcomeReader(harness.homeOutcomes);
+      const first = yield* reader(outcome).pipe(Effect.forkChild({ startImmediately: true }));
+      const second = yield* reader(outcome).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.promise(() => bothArrived);
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+      assert.lengthOf(harness.sends, 1, "the resend marker is a CAS, so only one send wins");
+      const after = yield* outcomeRows(harness);
+      const evidence = JSON.parse(after[0]?.evidence_json ?? "{}") as {
+        readonly forwardIntent?: { readonly resendAttempts?: number };
+      };
+      assert.equal(evidence.forwardIntent?.resendAttempts, 1);
+      assert.equal(after[0]?.execution_environment_id, EXECUTOR);
+    }),
+  ),
+);
+
+it.live("resend registration corrects a pending row and records evidence when the row closed", () =>
+  runBreakpoint((harness) =>
+    Effect.gen(function* () {
+      const real = harness.executorHandler;
+      harness.setMachineHandler(EXECUTOR, async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/bot-switch/run-status")) {
+          return Response.json({
+            state: "not_executed",
+            reason: "B never accepted this command",
+          });
+        }
+        const answer = await real(request);
+        const payload = (await answer.json()) as Readonly<Record<string, unknown>>;
+        return Response.json({ ...payload, machineId: "machine-C" });
+      });
+      harness.setMode("reject-before-send");
+      yield* Effect.exit(harness.dispatch("cmd-resend-corrected"));
+      yield* Effect.exit(harness.dispatch("cmd-resend-closed"));
+      assert.lengthOf(harness.sends, 0);
+      harness.setMode("pass");
+      harness.setProjection({ status: "completed" });
+      const correctedOutcome = yield* harness.homeOutcomes.getByCommand(
+        "cmd-resend-corrected",
+        "connector",
+      );
+      const closedOutcome = yield* harness.homeOutcomes.getByCommand(
+        "cmd-resend-closed",
+        "connector",
+      );
+      assert.isNotNull(correctedOutcome);
+      assert.isNotNull(closedOutcome);
+      if (correctedOutcome === null || closedOutcome === null) return;
+      let closedOnce = false;
+      const outcomes = new Proxy(harness.homeOutcomes, {
+        get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          if (typeof value !== "function") return value;
+          if (String(property) !== "recordForwardResendResult") return value.bind(target);
+          return (...args: ReadonlyArray<unknown>) =>
+            Effect.gen(function* () {
+              const input = args[0] as { readonly outcomeId?: string } | undefined;
+              if (input?.outcomeId === closedOutcome.outcomeId && !closedOnce) {
+                closedOnce = true;
+                yield* target.markEnvironmentOutcomesUnknown({
+                  botId: BOT,
+                  fromEnvironmentId: EXECUTOR,
+                  toEnvironmentId: "machine-C",
+                  newEpoch: EPOCH + 1,
+                  nowMillis: COMPLETED_AT_MILLIS,
+                });
+              }
+              return yield* (
+                value as (...callArgs: ReadonlyArray<unknown>) => Effect.Effect<unknown>
+              ).apply(target, [...args]);
+            });
+        },
+      }) as BotRunOutcomeService.BotRunOutcomeService["Service"];
+      const reader = harness.makeOutcomeReader(outcomes);
+      yield* reader(correctedOutcome);
+      yield* reader(closedOutcome);
+      assert.isTrue(closedOnce);
+
+      const rows = yield* outcomeRows(harness);
+      const corrected = rows.find((row) => row.command_id === "cmd-resend-corrected");
+      assert.equal(corrected?.result_state, "pending");
+      assert.equal(corrected?.environment_id, "machine-C");
+      assert.equal(corrected?.execution_environment_id, "machine-C");
+      assert.equal(corrected?.thread_id, REMOTE_THREAD);
+      assert.equal(corrected?.answering_run_id, RUN_ID);
+
+      const closed = rows.find((row) => row.command_id === "cmd-resend-closed");
+      assert.equal(closed?.result_state, "unknown");
+      assert.isNotNull(closed?.archived_at);
+      assert.equal(closed?.environment_id, EXECUTOR);
+      assert.equal(closed?.execution_environment_id, EXECUTOR);
+      const closedEvidence = JSON.parse(closed?.evidence_json ?? "{}") as {
+        readonly forwardIntent?: { readonly resendAttempts?: number };
+        readonly forwardResendResult?: {
+          readonly executedOnMachineId?: string;
+          readonly previousEnvironmentId?: string;
+          readonly threadId?: string;
+          readonly runId?: string;
+        };
+      };
+      assert.equal(closedEvidence.forwardIntent?.resendAttempts, 1);
+      assert.equal(closedEvidence.forwardResendResult?.executedOnMachineId, "machine-C");
+      assert.equal(closedEvidence.forwardResendResult?.previousEnvironmentId, EXECUTOR);
+      assert.equal(closedEvidence.forwardResendResult?.threadId, REMOTE_THREAD);
+      assert.equal(closedEvidence.forwardResendResult?.runId, RUN_ID);
+    }),
+  ),
 );
 
 it.live("breakpoint 6: a repeated not_executed answer never sends the intent a second time", () =>

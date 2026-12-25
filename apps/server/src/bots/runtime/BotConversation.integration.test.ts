@@ -7,7 +7,9 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   ProjectId,
+  TurnItemId,
   RunId,
   ServerProvider,
   ThreadId,
@@ -976,6 +978,227 @@ it.live(
       }),
     );
   },
+);
+
+const finishScriptedTurn = (started: McpToolkitSupport.ScriptedStartedTurn, threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const runId = started.turn.runId;
+    const driver = ProviderDriverKind.make("codex");
+    const eventTime = yield* DateTime.now;
+    const providerTurnId = ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`);
+    const providerThreadId = started.turn.providerThread.id;
+    const settled = yield* orchestrator.streamDomainEvents.pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "run.updated" &&
+          String(event.payload.id) === String(runId) &&
+          event.payload.status !== "running",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Effect.forEach(
+      [
+        {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId: started.turn.rootNodeId,
+            runAttemptId: started.turn.attemptId,
+            nativeTurnRef: null,
+            ordinal: started.turn.providerTurnOrdinal,
+            status: "completed",
+            startedAt: eventTime,
+            completedAt: eventTime,
+          },
+        },
+        {
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`turn-item:${started.turn.attemptId}:assistant`),
+            threadId,
+            runId,
+            nodeId: started.turn.rootNodeId,
+            providerThreadId,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: started.turn.runOrdinal * 100 + 1,
+            status: "completed",
+            title: null,
+            startedAt: eventTime,
+            completedAt: eventTime,
+            updatedAt: eventTime,
+            type: "assistant_message",
+            messageId: MessageId.make(`assistant:${started.turn.attemptId}`),
+            text: "Done.",
+            streaming: false,
+          },
+        },
+        {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: started.turn.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      ] as ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+      (event) => Queue.offer(started.events, event),
+      { discard: true },
+    );
+    yield* Fiber.join(settled);
+    yield* worker.drain();
+  });
+
+it.live("owner's completed first turn prevents a still-queued first greeting from sending", () => {
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  return withScriptedModelRuntime(
+    turns,
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const created = yield* conversation.createBot({ name: "Owner First Bot" });
+      const botId = created.bot.botId;
+      const homeThreadId = created.homeChat.threadId;
+      assert.isNotNull(homeThreadId);
+      if (homeThreadId === null) return;
+      const actionId = BotService.firstGreetingActionId(botId);
+
+      // No tick runs before the owner writes: the greeting action is still pending.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`owner-first-${botId}`),
+        threadId: homeThreadId,
+        messageId: MessageId.make(`owner-first-message-${botId}`),
+        text: "Let's start without the greeting.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      assert.lengthOf(turns, 1, "the owner's first turn must start");
+      yield* finishScriptedTurn(turns[0]!, homeThreadId);
+      yield* hook.onTurnCompleted!({
+        environmentId,
+        threadId: homeThreadId,
+        runId: turns[0]!.turn.runId,
+        status: "completed",
+        ownerTurn: true,
+        hasAssistantReply: true,
+      });
+      assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+
+      yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+      yield* worker.drain();
+      assert.lengthOf(turns, 1, "the consumed first greeting must never reach the provider");
+      const greeting = Option.getOrThrow(yield* outbox.get(actionId));
+      assert.isTrue(
+        greeting.status === "cancelled" || greeting.status === "rejected",
+        `expected the stale greeting to be closed, got ${greeting.status}`,
+      );
+    }),
+  );
+});
+
+it.live("an owner run in flight keeps a queued first greeting from running afterwards", () => {
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  return withScriptedModelRuntime(
+    turns,
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const created = yield* conversation.createBot({ name: "Owner In Flight Bot" });
+      const botId = created.bot.botId;
+      const homeThreadId = created.homeChat.threadId;
+      assert.isNotNull(homeThreadId);
+      if (homeThreadId === null) return;
+      const actionId = BotService.firstGreetingActionId(botId);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`owner-inflight-${botId}`),
+        threadId: homeThreadId,
+        messageId: MessageId.make(`owner-inflight-message-${botId}`),
+        text: "I am already here.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      assert.lengthOf(turns, 1, "the owner's run is in flight");
+      assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+
+      // The tick runs while the owner's run is still active: it must not queue a greeting behind it.
+      yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+      yield* worker.drain();
+      const afterTick = Option.getOrThrow(yield* outbox.get(actionId));
+      assert.isTrue(
+        afterTick.status === "cancelled" || afterTick.status === "rejected",
+        `expected the in-flight greeting to be closed, got ${afterTick.status}`,
+      );
+
+      yield* finishScriptedTurn(turns[0]!, homeThreadId);
+      yield* hook.onTurnCompleted!({
+        environmentId,
+        threadId: homeThreadId,
+        runId: turns[0]!.turn.runId,
+        status: "completed",
+        ownerTurn: true,
+        hasAssistantReply: true,
+      });
+      assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+      assert.lengthOf(turns, 1, "no stale greeting may run after the owner's run");
+    }),
+  );
+});
+
+it.live("an owner Home turn starting cancels a first greeting still waiting in the outbox", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const created = yield* conversation.createBot({ name: "Owner Start Bot" });
+      const botId = created.bot.botId;
+      const homeThreadId = created.homeChat.threadId;
+      assert.isNotNull(homeThreadId);
+      if (homeThreadId === null) return;
+      const actionId = BotService.firstGreetingActionId(botId);
+      const pending = Option.getOrThrow(yield* outbox.get(actionId));
+      assert.equal(pending.status, "pending");
+
+      yield* hook.resolveTurnContext({
+        threadId: homeThreadId,
+        runId: RunId.make(`owner-start-${botId}`),
+        providerInstanceId,
+        providerSessionId: ProviderSessionId.make(`owner-start-session-${botId}`),
+        providerThreadId: ProviderThreadId.make(`owner-start-provider-thread-${botId}`),
+        isFreshSession: true,
+        firstRunEligible: true,
+      });
+
+      const closed = Option.getOrThrow(yield* outbox.get(actionId));
+      assert.equal(closed.status, "cancelled");
+      assert.include(closed.lastError ?? "", "owner started a Home turn");
+    }),
+  ),
 );
 
 it.live("a user message on the Home conversation thread never takes over the thread", () =>
