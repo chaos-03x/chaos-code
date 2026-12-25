@@ -44,6 +44,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
 import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
@@ -2456,8 +2457,39 @@ export const layerBotTurnContextHook: Layer.Layer<
     const onTurnCompleted = Effect.fn("BotRuntimeLayer.onBotTurnCompleted")(function* (
       input: BotUpstreamHooks.BotTurnCompletedInput,
     ) {
-      if (input.status === "completed" && input.ownerTurn && input.hasAssistantReply) {
-        yield* conversation.markKickoffDeliveredForHomeThread(input.environmentId, input.threadId);
+      if (input.status === "completed" && input.hasAssistantReply) {
+        if (input.ownerTurn) {
+          yield* conversation.markKickoffDeliveredForHomeThread(
+            input.environmentId,
+            input.threadId,
+          );
+        } else {
+          // The bot's own first greeting also ends first run. Only the exact greeting run may
+          // consume it: another non-owner Home turn (group, automation, worker report) must not.
+          const threadManagement = Option.getOrUndefined(
+            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+          );
+          if (threadManagement !== undefined) {
+            const role = yield* conversation
+              .resolveThreadRole(input.environmentId, input.threadId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (role !== null && role.kind === "conversation") {
+              const projection = yield* threadManagement
+                .getThreadProjection(input.threadId)
+                .pipe(Effect.orElseSucceed(() => null));
+              const run = projection?.runs.find(
+                (candidate) => String(candidate.id) === String(input.runId),
+              );
+              const greetingMessageId = `outbox-message:${BotService.firstGreetingActionId(String(role.botId))}`;
+              if (run !== undefined && String(run.userMessageId ?? "") === greetingMessageId) {
+                yield* conversation.markKickoffDeliveredForHomeThread(
+                  input.environmentId,
+                  input.threadId,
+                );
+              }
+            }
+          }
+        }
       }
       // The mirror is H's authoritative history for tidy-up; a local owner chat turn is recorded
       // here too, not only turns forwarded from another machine.
@@ -5433,9 +5465,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           reason: `Worker report chat ${selectedChat.chatId} could not build a turn context.`,
         };
       }
-      const text = [turn.preamble, turn.changeNote, workerReportWakeText(report)]
-        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-        .join("\n\n");
+      const text = workerReportWakeText(report);
       return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
@@ -5552,8 +5582,10 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         templateId: kickoffRow?.template_id ?? bot.templateId,
         goal,
       });
-      const text = [turn.preamble, turn.changeNote, instruction]
-        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      // The provider hook supplies this turn's preamble (identity, Soul, memory, core rules).
+      // Keep only what the hook does not: the first-run rules and the kickoff instruction.
+      const text = [BOT_FIRST_RUN_RULES, instruction]
+        .filter((part) => part.trim().length > 0)
         .join("\n\n");
       return { kind: "target", threadId: bound.value.threadId, text };
     }

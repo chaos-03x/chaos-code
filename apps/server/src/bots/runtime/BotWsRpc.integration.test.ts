@@ -3902,6 +3902,8 @@ const firstGreetingRows = (botId: string) =>
     );
   });
 
+const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
 const isGreetingSend = (call: Record<string, unknown>, botId: string) =>
   call["commandId"] === `command:bot:outbox:${BotService.firstGreetingActionId(botId)}`;
 
@@ -3973,10 +3975,15 @@ it.effect("delivers the first greeting once as a queued turn in the bot's open H
         assert.equal(sent?.["mode"], "queue");
         assert.equal(sent?.["createdBy"], "agent");
         const text = String(sent?.["text"] ?? "");
-        assert.include(text, "You are First Greeting Bot");
-        assert.include(text, BOT_FIRST_RUN_RULES);
-        assert.include(text, BOT_CREATED_KICKOFF);
-        assert.include(text, "## SOUL.md");
+        // The provider hook supplies the preamble; the ingress turn carries only first-run rules
+        // and the kickoff instruction, each exactly once.
+        assert.equal(
+          occurrences(text, "You are First Greeting Bot, a bot that runs in Chaos Code"),
+          0,
+        );
+        assert.equal(occurrences(text, "## SOUL.md"), 0);
+        assert.equal(occurrences(text, BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(text, BOT_CREATED_KICKOFF), 1);
         const delivered = Option.getOrThrow(yield* outbox.get(actionId));
         assert.equal(delivered.status, "accepted");
         assert.equal(delivered.targetThreadId, String(created.homeChat.threadId));
