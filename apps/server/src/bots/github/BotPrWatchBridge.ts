@@ -1340,7 +1340,19 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               : "t3_watch";
           const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
           if (prKey.length === 0 || headSha.length === 0) continue;
-          const dueAt = yield* normalizeDeadlineAt(row.due_at);
+          const dueAtExit = yield* Effect.exit(normalizeDeadlineAt(row.due_at));
+          if (Exit.isFailure(dueAtExit)) {
+            yield* Effect.logWarning(
+              "Skipping PR watch recovery for wait with an invalid deadline",
+              {
+                botId,
+                waitId: row.wait_id,
+                reason: Cause.pretty(dueAtExit.cause),
+              },
+            );
+            continue;
+          }
+          const dueAt = dueAtExit.value;
           const waitKey = `${row.item_id}\u0000${prKey}`;
           if (claimedWaitKeys.has(waitKey)) {
             yield* repository.resolveWait({
