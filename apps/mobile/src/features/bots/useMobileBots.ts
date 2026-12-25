@@ -8,6 +8,7 @@ import {
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   type BotActionTraceView,
   type BotCreateInput,
+  type BotHomeWriteIntentView,
   type BotId,
   type BotNeedSummary,
   type BotResourceChangeView,
@@ -39,6 +40,9 @@ import {
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
   botHomeAuthorityRebindFailureMessage,
+  botHomeWriteIntentAbandon,
+  botHomeWriteIntentRetry,
+  botHomeWriteIntentsList,
   buildBotCreateDraft,
   buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
@@ -50,6 +54,7 @@ import {
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
+  openBotHomeWriteIntents,
   type BotChangesSync,
   type BotCreateDraftInput,
   type BotRequestToken,
@@ -1093,6 +1098,9 @@ export function useBotHome(
   const [undeliveredResults, setUndeliveredResults] = useState<
     ReadonlyArray<BotUndeliveredResultView>
   >([]);
+  const [homeWriteIntents, setHomeWriteIntents] = useState<ReadonlyArray<BotHomeWriteIntentView>>(
+    [],
+  );
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
@@ -1174,6 +1182,7 @@ export function useBotHome(
     setWorkerBindings({});
     setActions([]);
     setUndeliveredResults([]);
+    setHomeWriteIntents([]);
     setAutomations([]);
     setConnectorAccounts([]);
     setSuggestions([]);
@@ -1218,7 +1227,8 @@ export function useBotHome(
         client[BOT_WS_METHODS.suggestionsList]({ botId, status: "open" }),
       ),
       runBotAction(environmentId, (client) => client[BOT_WS_METHODS.proactiveGet]({ botId })),
-    ]).then(([result, suggestionsResult, proactiveResult]) => {
+      runBotAction(environmentId, (client) => botHomeWriteIntentsList(client, { botId })),
+    ]).then(([result, suggestionsResult, proactiveResult, intentsResult]) => {
       if (cancelled) return;
       if (!acceptBotHomeResult(token)) return;
       setLoading(false);
@@ -1250,6 +1260,9 @@ export function useBotHome(
         setProactive(proactiveResult.value);
         setLastTidyRevisionId(proactiveResult.value.lastTidyRevisionId ?? null);
       }
+      setHomeWriteIntents(
+        intentsResult.ok ? openBotHomeWriteIntents(intentsResult.value.intents) : [],
+      );
       setGroups(snapshot.groups);
       setCoordinatorStatus(snapshot.coordinator);
       setSelectedGroupId((current) =>
@@ -2362,6 +2375,41 @@ export function useBotHome(
     return result;
   };
 
+  const retryHomeWriteIntent = async (
+    intentId: string,
+  ): Promise<BotCallResult<{ readonly intent: BotHomeWriteIntentView }> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      botHomeWriteIntentRetry(client, { botId, intentId }),
+    );
+    if (result.ok) {
+      const next = result.value.intent;
+      setHomeWriteIntents((current) => {
+        const rest = current.filter((intent) => intent.intentId !== next.intentId);
+        return next.status === "pending" || next.status === "conflict"
+          ? openBotHomeWriteIntents([next, ...rest])
+          : rest;
+      });
+    }
+    return result;
+  };
+
+  const abandonHomeWriteIntent = async (
+    intentId: string,
+  ): Promise<BotCallResult<{ readonly intent: BotHomeWriteIntentView }> | null> => {
+    if (botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      botHomeWriteIntentAbandon(client, { botId, intentId }),
+    );
+    if (result.ok) {
+      const next = result.value.intent;
+      setHomeWriteIntents((current) =>
+        current.filter((intent) => intent.intentId !== next.intentId),
+      );
+    }
+    return result;
+  };
+
   const setBotStatus = async (
     status: "active" | "paused",
   ): Promise<BotCallResult<BotUpdateResult> | null> => {
@@ -2632,6 +2680,7 @@ export function useBotHome(
     workers,
     actions,
     undeliveredResults,
+    homeWriteIntents,
     automations,
     connectorAccounts,
     suggestions,
@@ -2695,6 +2744,8 @@ export function useBotHome(
     cancelSwitch,
     reconfirmCoordinator,
     rebindHomeAuthority,
+    retryHomeWriteIntent,
+    abandonHomeWriteIntent,
     setBotStatus,
     updateBotProfile,
     acceptSuggestion,

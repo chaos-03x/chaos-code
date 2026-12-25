@@ -23,6 +23,8 @@ import {
   applyBotSnapshotUpdate,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentConflictReasonBody,
   botIsApprovalWaitKind,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
@@ -2618,6 +2620,48 @@ describe("bot summaries and change sync", () => {
     );
     expect(screen).toContain("home.rebindHomeAuthority");
     expect(screen).toContain("isBotHomeAuthorityMismatchText");
+  });
+
+  it("shows pending Home writes in the Bot memory UI with retry, conflict and abandon exits", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("botHomeWriteIntentsList(client, { botId })");
+    expect(hook).toContain("botHomeWriteIntentRetry(client, { botId, intentId })");
+    expect(hook).toContain("botHomeWriteIntentAbandon(client, { botId, intentId })");
+    expect(hook).toContain("openBotHomeWriteIntents(");
+    expect(hook).toContain("setHomeWriteIntents(");
+    expect(hook).toContain("homeWriteIntents,");
+    expect(hook).toContain("retryHomeWriteIntent,");
+    expect(hook).toContain("abandonHomeWriteIntent,");
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toMatch(/<MemoryCard[\s\S]*?<HomeWriteIntentsCard/);
+    expect(screen).toContain("intents={home.homeWriteIntents}");
+    expect(screen).toContain("onRetry={home.retryHomeWriteIntent}");
+    expect(screen).toContain("onAbandon={home.abandonHomeWriteIntent}");
+    expect(screen).toContain("Home was not overwritten");
+    expect(screen).toContain("botHomeWriteIntentConflictReasonBody");
+    expect(screen).toContain("botHomeWriteIntentAbandonCopy");
+    expect(screen).toContain("botHomeWriteIntentUnverifiedCommitNotice");
+    expect(screen).toContain("clientRequestId");
+    expect(screen).toContain("setActionError(result.error.message)");
+    expect(screen).not.toContain("Overwrite Home");
+
+    const card = screen.slice(
+      screen.indexOf("function HomeWriteIntentsCard"),
+      screen.indexOf("function UndeliveredResultsCard"),
+    );
+    expect(card).toContain(
+      "useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope)",
+    );
+    expect(card).not.toContain('size="compact"');
+    expect(card).toContain("Dialog.confirm({");
+
+    expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("both versions are kept");
+    expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("not overwritten");
+    const abandonCopy = botHomeWriteIntentAbandonCopy();
+    expect(abandonCopy).toContain("only stops retries");
+    expect(abandonCopy).toContain("cannot change or undo");
+    expect(abandonCopy).not.toMatch(/\b(restore|revert|roll back)\b/i);
   });
 
   it("paginates persisted group threads and messages across earlier and after pages", () => {
