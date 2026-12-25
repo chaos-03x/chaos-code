@@ -986,6 +986,20 @@ it.effect(
         const home = yield* Home.BotHomeSnapshot;
         yield* seedHome;
         yield* coordinator.registerCoordinator(BOT_ID, "machine-A");
+        const pendingAt = "2026-01-01T00:00:00.000Z";
+        yield* sql`
+          INSERT INTO bot_outbox_actions (
+            action_id, idempotency_key, target_environment_id, command_type, payload_json,
+            payload_digest, bot_id, bot_epoch, status, created_at, updated_at
+          )
+          VALUES
+            ('first-greeting:round-trip', 'first-greeting:round-trip',
+              'machine-A', 'first.greeting', '{}', 'digest-round-greeting',
+              ${BOT_ID}, 1, 'pending', ${pendingAt}, ${pendingAt}),
+            ('worker-report:round-trip', 'worker-report:round-trip',
+              'machine-A', 'worker.report', '{}', 'digest-round-report',
+              ${BOT_ID}, 1, 'pending', ${pendingAt}, ${pendingAt})
+        `;
         const modeA = freshMode();
         const modeB = freshMode();
         const modeC = freshMode();
@@ -1021,6 +1035,29 @@ it.effect(
         assert.equal(toB.state.activeMachineId, "machine-B");
         assert.deepStrictEqual(modeB.homeMachineIds, ["machine-H", "machine-H"]);
         assert.deepStrictEqual(modeA.revokeHomeMachineIds, ["machine-H"]);
+        const wakeRows = yield* sql<{
+          readonly action_id: string;
+          readonly status: string;
+          readonly last_error: string | null;
+        }>`
+          SELECT action_id, status, last_error
+          FROM bot_outbox_actions
+          WHERE bot_id = ${BOT_ID}
+            AND command_type IN ('first.greeting', 'worker.report')
+          ORDER BY action_id ASC
+        `;
+        assert.equal(wakeRows.length, 2);
+        for (const row of wakeRows) {
+          assert.equal(row.status, "cancelled");
+          assert.include(row.last_error ?? "", "machine-B");
+        }
+        const stuckRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count
+          FROM bot_outbox_actions
+          WHERE bot_id = ${BOT_ID}
+            AND status IN ('pending', 'frozen_unknown')
+        `;
+        assert.equal(Number(stuckRows[0]?.count ?? 0), 0);
 
         // B→A: the source is now B, but the Home authority recorded for this bot is still the
         // original Home; a relayed switch must never record the relay as Home.

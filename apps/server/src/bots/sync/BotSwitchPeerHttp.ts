@@ -22,6 +22,7 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { materializeBotTurnTarget } from "../domain/botTurnTarget.ts";
 import * as BotRuntimeLayer from "../runtime/BotRuntimeLayer.ts";
@@ -628,6 +629,14 @@ export const makeRevokeLocalCoordinator =
               `;
             }
           }
+          yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
+            botId: input.botId,
+            reason: `Bot coordinator was superseded at epoch ${input.supersededByEpoch}; pending local wake was cancelled on the old coordinator.`,
+            nowIso: revokedAtIso,
+          }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.orElseSucceed(() => []),
+          );
         }),
       )
       .pipe(
@@ -1873,6 +1882,16 @@ export const makeActivateLocalCoordinator =
                   updated_at = excluded.updated_at
               `;
             }
+            // Any local wake row still pending here predates this activation; it belongs to an
+            // older tenure and must not be replayed or frozen under the new epoch.
+            yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
+              botId: input.botId,
+              reason: `Bot coordinator activation at epoch ${input.expectedNewEpoch} superseded a pending local wake from an older tenure.`,
+              nowIso,
+            }).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.orElseSucceed(() => []),
+            );
 
             // Anything bound to an older epoch here is dead: revoke it before it can act again.
             if (yield* tableExists(sql, "bot_session_bindings")) {

@@ -5309,6 +5309,57 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
     if (rejected) inactiveFirstGreetingsRejected += 1;
   }
 
+  // A bot that moved to another coordinator must not leave its old machine-local wake actions
+  // pending forever (or frozen if this machine coordinates it again later). Terminate them with
+  // a visible reason on the machine that can no longer claim them.
+  const movedWakeBots = yield* database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly bot_id: string;
+            readonly active_machine_id: string;
+            readonly active_epoch: number | null;
+          }>`
+            SELECT DISTINCT a.bot_id, c.active_machine_id, c.active_epoch
+            FROM bot_outbox_actions AS a
+            JOIN bot_coordinator_state AS c ON c.bot_id = a.bot_id
+            WHERE a.status IN ('pending', 'claimed')
+              AND a.command_type IN (${BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE}, ${BotActionOutbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE})
+              AND c.active_machine_id <> ${currentEnvironmentId}
+            ORDER BY a.bot_id ASC
+          `,
+      ),
+    )
+    .pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Bot background driver could not read moved wake actions", {
+          cause,
+        }).pipe(
+          Effect.as(
+            [] as ReadonlyArray<{
+              readonly bot_id: string;
+              readonly active_machine_id: string;
+              readonly active_epoch: number | null;
+            }>,
+          ),
+        ),
+      ),
+    );
+  for (const row of movedWakeBots) {
+    const reason = `Bot coordinator moved to ${row.active_machine_id} at epoch ${row.active_epoch ?? "unknown"}; pending local wake on ${currentEnvironmentId} was cancelled instead of freezing.`;
+    yield* outbox.cancelPendingCoordinatorWakeActions({ botId: row.bot_id, reason }).pipe(
+      Effect.asVoid,
+      Effect.catch((cause) =>
+        Effect.logWarning("Bot background driver could not cancel a moved local wake", {
+          botId: row.bot_id,
+          cause,
+        }),
+      ),
+    );
+  }
+
   const committedRows = yield* database
     .transaction(
       Effect.flatMap(

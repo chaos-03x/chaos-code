@@ -4806,6 +4806,126 @@ it.effect(
 );
 
 it.effect(
+  "an inactive coordinator records a worker report as history without leaving an unclaimable local wake",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-inactive-coordinator-report";
+        const session = "session-bot-inactive-coordinator-report";
+        const scope = threadScope(boundThreadId, session);
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: session,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, scope);
+        expect(opened.isError).toBe(false);
+        const chat = (
+          opened.structuredContent as {
+            chat: { chatId: string; metadata: { threadId: string } };
+          }
+        ).chat;
+        const chatId = chat.chatId;
+        const itemResult = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "inactive-coordinator-item", title: "Report after move", chatId },
+          scope,
+        );
+        expect(itemResult.isError).toBe(false);
+        const itemId = (itemResult.structuredContent as { item: { itemId: string } }).item.itemId;
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "inactive-coordinator-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Run on the old coordinator" },
+          },
+          scope,
+        );
+        expect(dispatched.isError).toBe(false);
+        const dispatchContent = dispatched.structuredContent as Record<string, unknown>;
+        const workerId = String(dispatchContent["workerId"]);
+        const workerThreadId = ThreadId.make(String(dispatchContent["workerThreadId"]));
+        const workerSession = "session-inactive-coordinator-worker";
+        yield* bindSession({
+          botId,
+          threadId: workerThreadId,
+          providerSessionId: workerSession,
+          roleKind: "work",
+          bindingId: String(dispatchContent["bindingId"]),
+          controlVersion: Number(dispatchContent["controlVersion"]),
+        });
+
+        const database = yield* BotDatabase.BotDatabase;
+        // The coordinator moved to machine-B at epoch 2; this machine keeps the old worker binding.
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${botId}`;
+              yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
+                ) VALUES (${botId}, 'machine-B', 2, 'active', NULL, ${seededAt})
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at
+              `;
+            }),
+          ),
+        );
+
+        const report = yield* callTool(
+          "bot_worker_report",
+          {
+            workerId,
+            clientRequestId: "inactive-coordinator-report",
+            kind: "completed",
+            body: "Finished on the old coordinator",
+          },
+          threadScope(workerThreadId, workerSession),
+        );
+        expect(report.isError).toBe(false);
+        expect(report.structuredContent).toMatchObject({ delivered: false });
+
+        const outboxRows = () =>
+          database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly action_id: string;
+                  readonly status: string;
+                  readonly last_error: string | null;
+                  readonly target_environment_id: string;
+                }>`
+                  SELECT action_id, status, last_error, target_environment_id
+                  FROM bot_outbox_actions
+                  WHERE bot_id = ${botId} AND command_type = 'worker.report'
+                  ORDER BY action_id ASC
+                `,
+            ),
+          );
+        // No unclaimable local wake may be left behind for the old coordinator.
+        expect(yield* outboxRows()).toHaveLength(0);
+        // Running ticks on both the old and new coordinators never wakes from a local pending row.
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        yield* BotRuntimeLayer.runBotBackgroundTick(EnvironmentId.make("machine-B"));
+        expect(yield* outboxRows()).toHaveLength(0);
+        expect(
+          runtime.threadMessages.filter((message) =>
+            message.text.includes("Finished on the old coordinator"),
+          ),
+        ).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
   "worker reports wake a live bot once for completion, failure and needs_input and stay quiet for progress or history",
   () =>
     withRuntimeDir((_stateDir, runtime) =>

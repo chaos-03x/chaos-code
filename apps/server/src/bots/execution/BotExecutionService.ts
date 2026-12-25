@@ -611,6 +611,16 @@ export const makeBotExecutionService = (
     let rejected = 0;
     const bots = yield* options.listActiveBots();
     for (const bot of bots) {
+      // A wake row from another epoch or targeted at another machine can never be claimed here;
+      // cancel it with a visible reason instead of letting claimPending freeze it as unknown.
+      yield* options.outbox
+        .cancelPendingCoordinatorWakeActions({
+          botId: bot.botId,
+          mismatchedEpoch: bot.activeEpoch,
+          mismatchedTargetEnvironmentId: environmentId,
+          reason: `Bot ${bot.botId} is coordinated here at epoch ${bot.activeEpoch} on ${environmentId}; a pending local wake from another epoch or machine was cancelled instead of freezing.`,
+        })
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotActionOutbox.BotOutboxAction>));
       const claimed = yield* options.outbox
         .claimPending({ botId: bot.botId, targetEnvironmentId: environmentId }, bot.activeEpoch)
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotActionOutbox.BotOutboxAction>));

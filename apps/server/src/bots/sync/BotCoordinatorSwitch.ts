@@ -22,6 +22,7 @@ import type {
   BotSwitchPeerRunStatusOutput,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
+import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import type * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -2583,6 +2584,15 @@ const runCommitSwitch = (
         WHERE bot_id = ${botId}
       `;
       yield* syncBotActiveEpoch(sql, botId, newEpoch, nowIso);
+      // Local wake rows belong to the machine that was coordinating; they cannot follow the bot
+      // and must not stay pending on the old coordinator.
+      yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
+        botId,
+        reason: `Bot coordinator moved to ${targetMachineId} at epoch ${newEpoch}; pending local wake was cancelled on the old coordinator.`,
+      }).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orElseSucceed(() => []),
+      );
       // U11: the old machine's unfinished results become explicitly unknown in the same
       // transaction that moves authority, so nothing from there can settle as a success later.
       yield* markOldEnvironmentOutcomesUnknownInSwitch(sql, {

@@ -36,7 +36,8 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_WORKER_DISPATCH_COMMAND_TYPE = "bot.worker.dispatch";
-export const BOT_WORKER_REPORT_WAKE_COMMAND_TYPE = "worker.report";
+export const BOT_WORKER_REPORT_WAKE_COMMAND_TYPE =
+  BotActionOutbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE;
 export const BOT_HANDOFF_WORKER_LINK_KIND = "worker";
 
 export class BotHandoffValidationError extends Schema.TaggedError<BotHandoffValidationError>()(
@@ -2755,6 +2756,60 @@ const make = Effect.gen(function* () {
     }
 
     const bot = yield* repository.getBot(input.botId).pipe(Effect.orElseSucceed(() => null));
+    // Only the bot's active coordinator can drain a local wake action. On any other machine the
+    // report is durable history, never an unclaimable pending row in the local outbox.
+    const coordinatorRoute = yield* database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{
+            readonly active_machine_id: string;
+            readonly active_epoch: number;
+            readonly status: string;
+          }>`
+            SELECT active_machine_id, active_epoch, status
+            FROM bot_coordinator_state
+            WHERE bot_id = ${input.botId}
+            LIMIT 1
+          `;
+          const row = rows[0];
+          const local = optionalTrimmed(localMachineId);
+          if (row === undefined) {
+            // No coordinator row is the single-machine default: this machine is the coordinator.
+            return {
+              localCoordinator: true,
+              targetEnvironmentId: local as string | null,
+              epoch: bot?.activeEpoch ?? 1,
+            };
+          }
+          const activeMachine = optionalTrimmed(row.active_machine_id);
+          const localCoordinator =
+            row.status === "active" &&
+            activeMachine !== null &&
+            local !== null &&
+            activeMachine === local;
+          const parsedEpoch = Number(row.active_epoch);
+          return {
+            localCoordinator,
+            targetEnvironmentId: localCoordinator ? local : null,
+            epoch:
+              Number.isFinite(parsedEpoch) && parsedEpoch > 0
+                ? parsedEpoch
+                : (bot?.activeEpoch ?? 1),
+          };
+        }),
+      )
+      .pipe(
+        Effect.orElseSucceed(() => {
+          const local = optionalTrimmed(localMachineId);
+          return {
+            localCoordinator: true,
+            targetEnvironmentId: local as string | null,
+            epoch: bot?.activeEpoch ?? 1,
+          };
+        }),
+      );
+    const historyOnly = retainedOnly || !coordinatorRoute.localCoordinator;
     const effectiveCommentRequestId =
       reportClientRequestId ??
       `worker-report:${NodeCrypto.createHash("sha256")
@@ -2766,80 +2821,57 @@ const make = Effect.gen(function* () {
       authorKind: "worker",
       authorId: worker.worker_id,
       body,
-      ...(retainedOnly ? { touchActivity: false } : {}),
+      ...(historyOnly ? { touchActivity: false } : {}),
       clientRequestId: effectiveCommentRequestId,
     });
-    const wakeEligible = reportKind !== "progress" && !retainedOnly;
+    const wakeEligible = reportKind !== "progress" && !historyOnly;
     let comment: BotRepository.ItemCommentRecord | null = null;
     let wakeAction: BotActionOutbox.BotOutboxAction | null = null;
-    if (wakeEligible && bot?.status === "active") {
-      const wakeEnvironmentId = yield* database
-        .transaction(
-          Effect.gen(function* () {
-            if (localMachineId !== null && localMachineId.trim().length > 0) {
-              return localMachineId.trim();
-            }
-            const sql = yield* SqlClient.SqlClient;
-            const coordinators = yield* sql<{ readonly active_machine_id: string }>`
-              SELECT active_machine_id
-              FROM bot_coordinator_state
-              WHERE bot_id = ${input.botId} AND status = 'active'
-              LIMIT 1
-            `;
-            const coordinator = optionalTrimmed(coordinators[0]?.active_machine_id);
-            if (coordinator !== null) return coordinator;
-            const bindings = yield* sql<{ readonly environment_id: string }>`
-              SELECT environment_id
-              FROM chat_bindings
-              WHERE chat_id = ${target.chatId}
-                AND is_current = 1
-                AND status = 'ready'
-              LIMIT 1
-            `;
-            return optionalTrimmed(bindings[0]?.environment_id);
-          }),
-        )
-        .pipe(Effect.orElseSucceed(() => null));
-      if (wakeEnvironmentId !== null) {
-        const wakeKey = NodeCrypto.createHash("sha256")
-          .update(`${worker.worker_id}\u0000${effectiveCommentRequestId}`)
-          .digest("hex")
-          .slice(0, 32);
-        const actionId = `worker-report:${wakeKey}`;
-        const enqueued = yield* database.transaction(
-          Effect.gen(function* () {
-            const existing = yield* BotActionOutbox.get(actionId);
-            if (Option.isSome(existing)) {
-              return {
-                action: existing.value,
-                businessResult: yield* addComment,
-              } as const;
-            }
-            return yield* BotActionOutbox.enqueueWithBusinessEffectResult(
-              {
-                actionId,
-                idempotencyKey: actionId,
-                targetEnvironmentId: wakeEnvironmentId,
-                targetThreadId: null,
-                commandType: BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
-                payload: {
-                  workerId: worker.worker_id,
-                  itemId: worker.item_id,
-                  kind: reportKind,
-                  body,
-                  explicitDeliveryChatId: explicitChatId,
-                },
+    if (
+      wakeEligible &&
+      bot?.status === "active" &&
+      coordinatorRoute.localCoordinator &&
+      coordinatorRoute.targetEnvironmentId !== null
+    ) {
+      const wakeEnvironmentId = coordinatorRoute.targetEnvironmentId;
+      const wakeKey = NodeCrypto.createHash("sha256")
+        .update(`${worker.worker_id}\u0000${effectiveCommentRequestId}`)
+        .digest("hex")
+        .slice(0, 32);
+      const actionId = `worker-report:${wakeKey}`;
+      const enqueued = yield* database.transaction(
+        Effect.gen(function* () {
+          const existing = yield* BotActionOutbox.get(actionId);
+          if (Option.isSome(existing)) {
+            return {
+              action: existing.value,
+              businessResult: yield* addComment,
+            } as const;
+          }
+          return yield* BotActionOutbox.enqueueWithBusinessEffectResult(
+            {
+              actionId,
+              idempotencyKey: actionId,
+              targetEnvironmentId: wakeEnvironmentId,
+              targetThreadId: null,
+              commandType: BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
+              payload: {
+                workerId: worker.worker_id,
                 itemId: worker.item_id,
-                botId: worker.bot_id,
-                botEpoch: worker.bot_epoch,
+                kind: reportKind,
+                body,
+                explicitDeliveryChatId: explicitChatId,
               },
-              addComment,
-            );
-          }),
-        );
-        wakeAction = enqueued.action;
-        comment = enqueued.businessResult ?? (yield* addComment);
-      }
+              itemId: worker.item_id,
+              botId: worker.bot_id,
+              botEpoch: coordinatorRoute.epoch,
+            },
+            addComment,
+          );
+        }),
+      );
+      wakeAction = enqueued.action;
+      comment = enqueued.businessResult ?? (yield* addComment);
     }
     if (comment === null) {
       comment = yield* addComment;
@@ -2858,7 +2890,7 @@ const make = Effect.gen(function* () {
       destination: target.destination,
       handedOver: target.handedOver,
       wakeDelivered,
-      retainedOnly,
+      retainedOnly: historyOnly,
     } satisfies WorkerReportRouteResult;
   });
 
