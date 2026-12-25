@@ -588,7 +588,8 @@ export const BotWorkerDispatchInput = Schema.Struct({
   ),
   itemId: BotItemId.annotate({ description: "Work item the worker is dispatched for." }),
   chatId: BotChatId.annotate({
-    description: "Business chat that receives the worker's reports.",
+    description:
+      "Business chat that receives the worker's reports and completion, failure or needs_input wake-ups; a closed side chat hands them to the open Home chat.",
   }),
   targetEnvironmentId: Schema.optionalKey(
     EnvironmentId.annotate({
