@@ -203,6 +203,19 @@ it.effect("deletes a half-created bot when schedule seeding fails", () =>
           .pipe(Effect.exit);
         assert.isTrue(Exit.isFailure(failed));
         assert.equal((yield* repository.listBots()).length, 0);
+        const database = yield* BotPersistence.BotDatabase;
+        const outbox = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+                SELECT COUNT(*) AS count
+                FROM bot_outbox_actions
+                WHERE command_type = ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
+              `,
+          ),
+        );
+        assert.equal(Number(outbox[0]?.count ?? 0), 0);
 
         const retried = yield* bots.createBotFromTemplate({
           templateId: "dependency-updates",
@@ -1302,7 +1315,7 @@ it.effect(
           dbPath,
           migrations: BotSchema.BOT_FULL_MIGRATIONS,
         }).pipe(Layer.provideMerge(sqlClient));
-        const repository = BotRepository.layer.pipe(Layer.provide(database));
+        const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
         const snapshot = BotHomeSnapshot.layer(`${stateDir}/home`).pipe(Layer.provide(database));
         const withSnapshot = BotService.layer.pipe(
           Layer.provideMerge(repository),

@@ -4925,6 +4925,12 @@ it.effect(
         expect(yield* wakeRows()).toHaveLength(1);
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         expect(wakesWith(completedBody)).toHaveLength(1);
+        const completedWake = wakesWith(completedBody)[0];
+        expect(completedWake).toBeDefined();
+        // The wake turn only carries the report; the provider hook supplies the preamble.
+        expect(completedWake?.text).not.toContain("You are bot-worker-wake");
+        expect(completedWake?.text).not.toContain("## Core rules");
+        expect(completedWake?.text).not.toContain("## SOUL.md");
         const deliveredReplay = yield* report(completed, "completed", "completed", completedBody);
         expect(deliveredReplay.structuredContent).toMatchObject({ delivered: true });
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);

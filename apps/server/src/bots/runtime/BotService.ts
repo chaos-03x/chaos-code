@@ -46,6 +46,9 @@ import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_CHAT_CLOSE_SUMMARY_COMMAND_TYPE = "chat.close.summary";
+export const BOT_FIRST_GREETING_COMMAND_TYPE = "first.greeting";
+/** Identity derived from the Bot row, so a created Bot can only ever have one first greeting. */
+export const firstGreetingActionId = (botId: string): string => `first-greeting:${botId}`;
 
 export interface ClosedSideChatMigrationSummary {
   readonly fromChatId: string;
@@ -745,6 +748,34 @@ const make = Effect.gen(function* () {
       deferRequestCompletion: identity.clientRequestId !== undefined,
     });
 
+  const enqueueFirstGreeting = Effect.fn("BotService.enqueueFirstGreeting")(function* (input: {
+    readonly botId: string;
+    readonly botEpoch: number;
+    readonly environmentId: string | undefined;
+  }) {
+    const targetEnvironmentId = trimOrNull(input.environmentId) ?? capturedEnvironmentId ?? "local";
+    const actionId = firstGreetingActionId(input.botId);
+    yield* runInBotDatabase(
+      "enqueueFirstGreeting",
+      BotActionOutbox.enqueueWithBusinessEffect(
+        {
+          actionId,
+          idempotencyKey: actionId,
+          targetEnvironmentId: EnvironmentId.make(targetEnvironmentId),
+          targetThreadId: null,
+          commandType: BOT_FIRST_GREETING_COMMAND_TYPE,
+          payload: { kind: "first_greeting", botId: input.botId },
+          itemId: null,
+          botId: input.botId,
+          botEpoch: input.botEpoch,
+          controlVersion: null,
+          bindingId: null,
+        },
+        Effect.void,
+      ),
+    ).pipe(Effect.asVoid);
+  });
+
   const writeHomeFileWithSnapshot = Effect.fn("BotService.writeHomeFileWithSnapshot")(function* (
     input: BotRepository.WriteHomeFileInput,
   ) {
@@ -938,6 +969,11 @@ const make = Effect.gen(function* () {
           activeEpoch: input.activeEpoch,
         });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
+        yield* enqueueFirstGreeting({
+          botId: bot.botId,
+          botEpoch: bot.activeEpoch,
+          environmentId: input.conversation?.environmentId,
+        });
         if (input.conversation !== undefined) {
           yield* seedConversation({
             botId: bot.botId,
@@ -1029,6 +1065,11 @@ const make = Effect.gen(function* () {
           mascot: input.mascot ?? template.mascot,
         });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
+        yield* enqueueFirstGreeting({
+          botId: bot.botId,
+          botEpoch: bot.activeEpoch,
+          environmentId: input.conversation?.environmentId,
+        });
         const skills: string[] = [];
         for (const skill of template.skills) {
           yield* writeHomeFileWithSnapshot({
@@ -1136,6 +1177,11 @@ const make = Effect.gen(function* () {
             mascot: input.mascot ?? record.mascot ?? undefined,
           });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
+          yield* enqueueFirstGreeting({
+            botId: bot.botId,
+            botEpoch: bot.activeEpoch,
+            environmentId: input.conversation?.environmentId,
+          });
           const skills: string[] = [];
           for (const skill of definition.skills) {
             yield* writeHomeFileWithSnapshot({
@@ -1265,6 +1311,11 @@ const make = Effect.gen(function* () {
             mascot: input.mascot === undefined ? source.mascot : input.mascot,
           });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
+          yield* enqueueFirstGreeting({
+            botId: bot.botId,
+            botEpoch: bot.activeEpoch,
+            environmentId: undefined,
+          });
           const filesToCopy = portableSourceFiles.filter(
             (file) => input.includeMemory || isAlwaysCopiedHomePath(file.path),
           );

@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
   EnvironmentId,
   MessageId,
   ProviderDriverKind,
@@ -11,6 +12,7 @@ import {
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -21,8 +23,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -50,6 +54,10 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
@@ -241,6 +249,65 @@ const cleanupStateDir = (stateDir: string) =>
     yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
     yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
   }).pipe(Effect.ignore);
+
+const makeScriptedModelLayer = (
+  stateDir: string,
+  turns: Array<McpToolkitSupport.ScriptedStartedTurn>,
+) => {
+  const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+    instanceId: providerInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    model: providerModel,
+    cwd: process.cwd(),
+    capabilities: CodexProviderCapabilities,
+    turns,
+  });
+  const base = McpToolkitSupport.makeMcpTestBaseLayer({
+    prefix: "t3-bot-scripted-model-",
+    name: "bot-scripted-model",
+    environmentDescriptor: {
+      environmentId,
+      label: "Bot scripted model",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: false },
+    },
+    providerRegistry: ProviderRegistryMock.layer([provider]),
+    adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+    settings: {
+      providerInstances: {
+        [providerInstanceId]: { driver: "codex", enabled: true, config: {} },
+      },
+    },
+  });
+  const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+    Layer.orDie,
+    Layer.provideMerge(base),
+  );
+  const hooks = BotRuntimeLayer.layerBotUpstreamHooks.pipe(
+    Layer.provide(runtime),
+    Layer.provide(base),
+  );
+  return Layer.mergeAll(runtime, hooks).pipe(Layer.orDie);
+};
+
+type ScriptedModelServices = Layer.Success<ReturnType<typeof makeScriptedModelLayer>>;
+
+const withScriptedModelRuntime = <A, E>(
+  turns: Array<McpToolkitSupport.ScriptedStartedTurn>,
+  use: Effect.Effect<A, E, ScriptedModelServices>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-scripted-model-" });
+    const layer = makeScriptedModelLayer(stateDir, turns);
+    return yield* use.pipe(
+      Effect.provide(layer),
+      Effect.ensuring(cleanupStateDir(stateDir)),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
 
 const withConversationRuntime = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, ConversationServices>,
@@ -784,6 +851,131 @@ it.live("first run rides Home turns and ends only after a completed Home reply",
       }
     }),
   ),
+);
+
+const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+it.live(
+  "first greeting reaches the model with one preamble and one kickoff, and consumes it once",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return withScriptedModelRuntime(
+      turns,
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const created = yield* conversation.createBot({
+          name: "Single Context Bot",
+          soulContent: "# Soul\nOne identity.",
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        yield* worker.drain();
+        assert.lengthOf(turns, 1, "the greeting turn must reach the provider once");
+        const greetingTurn = turns[0]!;
+        const greetingPrompt = greetingTurn.turn.message.text;
+        const preambleMarker = "You are Single Context Bot, a bot that runs in Chaos Code";
+        const projection = yield* threads.getThreadProjection(homeThreadId);
+        const rawGreeting = projection.messages.find(
+          (message) => String(message.id) === String(greetingTurn.turn.message.messageId),
+        );
+        assert.isDefined(rawGreeting);
+        // The stored ingress turn carries only what the hook does not; the hook adds the preamble.
+        assert.equal(occurrences(rawGreeting?.text ?? "", preambleMarker), 0);
+        assert.equal(occurrences(rawGreeting?.text ?? "", BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(rawGreeting?.text ?? "", BOT_CREATED_KICKOFF), 1);
+        assert.equal(occurrences(greetingPrompt, preambleMarker), 1);
+        assert.equal(occurrences(greetingPrompt, BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(greetingPrompt, BOT_CREATED_KICKOFF), 1);
+
+        const greetingRunId = greetingTurn.turn.runId;
+        const providerSessionId = ProviderSessionId.make(
+          String(greetingTurn.turn.providerThread.providerSessionId),
+        );
+        const providerThreadId = ProviderThreadId.make(String(greetingTurn.turn.providerThread.id));
+        yield* hook.onTurnContextDelivered({
+          threadId: homeThreadId,
+          runId: greetingRunId,
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+        });
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: greetingRunId,
+          status: "completed",
+          ownerTurn: false,
+          hasAssistantReply: true,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+
+        // Finish the greeting run and start the owner's next turn on the same provider session.
+        const freshProjection = yield* orchestrator.getThreadProjection(homeThreadId);
+        const providerTurn = freshProjection.providerTurns[0];
+        assert.isDefined(providerTurn);
+        if (providerTurn === undefined) return;
+        const settled = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              String(event.payload.id) === String(greetingRunId) &&
+              event.payload.status !== "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const completedAt = yield* DateTime.now;
+        yield* Effect.forEach(
+          [
+            {
+              type: "provider_turn.updated",
+              driver: ProviderDriverKind.make("codex"),
+              providerTurn: { ...providerTurn, status: "completed", completedAt },
+            },
+            {
+              type: "turn.terminal",
+              driver: ProviderDriverKind.make("codex"),
+              providerThreadId: providerTurn.providerThreadId,
+              providerTurnId: providerTurn.id,
+              runOrdinal: greetingTurn.turn.runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            },
+          ] as ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+          (event) => Queue.offer(greetingTurn.events, event),
+          { discard: true },
+        );
+        yield* Fiber.join(settled);
+        yield* worker.drain();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`owner-after-greeting-${botId}`),
+          threadId: homeThreadId,
+          messageId: MessageId.make(`owner-message-after-greeting-${botId}`),
+          text: "What should we work on?",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.lengthOf(turns, 2, "the owner's next turn must reach the provider");
+        const ownerPrompt = turns[1]!.turn.message.text;
+        assert.equal(occurrences(ownerPrompt, BOT_CREATED_KICKOFF), 0);
+        assert.equal(occurrences(ownerPrompt, BOT_FIRST_RUN_RULES), 0);
+      }),
+    );
+  },
 );
 
 it.live("a user message on the Home conversation thread never takes over the thread", () =>

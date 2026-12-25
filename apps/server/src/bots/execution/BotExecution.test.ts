@@ -796,6 +796,50 @@ it.effect("a retryable pre-send failure returns the action to pending with no le
   ),
 );
 
+it.effect(
+  "a transient resolver retry returns the claimed action to pending with backoff and no command id",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        let dispatches = 0;
+        const service = BotExecutionService.makeBotExecutionService({
+          environmentId,
+          outbox,
+          listActiveBots: () => Effect.succeed([{ botId: "bot-1", activeEpoch: 1 }]),
+          resolveTarget: () =>
+            Effect.succeed({
+              kind: "retry" as const,
+              reason: "Home chat has no bound thread yet.",
+            }),
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatches += 1;
+              return { runId: "run:should-not-dispatch" };
+            }),
+        });
+        const action = makeAction({
+          actionId: "action-resolver-retry",
+          idempotencyKey: "idem-resolver-retry",
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const claimed = yield* outbox.claimPending(action.actionId, 1, {
+          leaseId: "lease-resolver-retry",
+        });
+        assert.lengthOf(claimed, 1);
+        const outcome = Option.getOrThrow(yield* service.dispatchAction(claimed[0]!));
+        assert.equal(dispatches, 0);
+        assert.equal(outcome.status, "pending");
+        assert.isNull(outcome.leaseId);
+        assert.isNull(outcome.commandId);
+        assert.isNotNull(outcome.nextAttemptAt);
+        assert.equal(outcome.attemptNumber, 1);
+        assert.include(outcome.lastError ?? "", "no bound thread yet");
+        assert.lengthOf(yield* outbox.claimPending(action.actionId, 1), 0);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
 it.effect("a target rejection rejects the action and never freezes or resends it", () =>
   withDispatchFailure(
     new BotExecutionService.BotExecutionDispatchError({

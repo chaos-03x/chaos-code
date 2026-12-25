@@ -43,6 +43,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
+import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -2561,6 +2563,8 @@ interface BotTestHarnessOptions {
   readonly sendToThreadError?: string | undefined;
   /** Live-mutated list of thread ids whose projection read fails. */
   readonly failingProjectionThreads?: Array<string> | undefined;
+  /** Live switch to fail the next native conversation thread launch in the harness. */
+  readonly threadLaunchControl?: { failNext: boolean } | undefined;
 }
 
 const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
@@ -2585,7 +2589,7 @@ const nativeConversationProvider = Schema.decodeSync(ServerProvider)({
   skills: [],
 });
 
-const makeLayerNativeConversation = () => {
+const makeLayerNativeConversation = (options?: BotTestHarnessOptions) => {
   const launchedByCommand = new Map<string, ThreadId>();
   let launchCount = 0;
   return Layer.mergeAll(
@@ -2594,6 +2598,17 @@ const makeLayerNativeConversation = () => {
       ThreadLaunchService.ThreadLaunchService,
       ThreadLaunchService.ThreadLaunchService.of({
         launch: (input) => {
+          if (options?.threadLaunchControl?.failNext === true) {
+            options.threadLaunchControl.failNext = false;
+            return Effect.fail(
+              new ThreadLaunchService.ThreadLaunchError({
+                operation: "create-thread",
+                commandId: input.commandId,
+                projectId: input.projectId,
+                cause: new Error("simulated greeting thread launch failure"),
+              }),
+            );
+          }
           const key = String(input.commandId);
           const existing = launchedByCommand.get(key);
           if (existing !== undefined) {
@@ -2808,7 +2823,7 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
     Layer.orDie,
   );
-  const nativeConversationLayer = makeLayerNativeConversation();
+  const nativeConversationLayer = makeLayerNativeConversation(options);
   const automationLayer =
     options.wiredAutomation === false
       ? BotAutomationService.layerWithOptions().pipe(
@@ -3855,6 +3870,272 @@ it.effect("stage 0 regression C01: same create request replays the same bot and 
   ),
 );
 
+const firstGreetingRows = (botId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    return yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{
+            readonly action_id: string;
+            readonly idempotency_key: string;
+            readonly command_type: string;
+            readonly status: string;
+            readonly target_environment_id: string;
+            readonly target_thread_id: string | null;
+            readonly bot_epoch: number;
+          }>`
+            SELECT
+              action_id,
+              idempotency_key,
+              command_type,
+              status,
+              target_environment_id,
+              target_thread_id,
+              bot_epoch
+            FROM bot_outbox_actions
+            WHERE bot_id = ${botId} AND command_type = ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
+            ORDER BY action_id ASC
+          `,
+      ),
+    );
+  });
+
+const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+const isGreetingSend = (call: Record<string, unknown>, botId: string) =>
+  call["commandId"] === `command:bot:outbox:${BotService.firstGreetingActionId(botId)}`;
+
+const greetingSends = (sendCalls: ReadonlyArray<Record<string, unknown>>, botId: string) =>
+  sendCalls.filter((call) => isGreetingSend(call, botId));
+
+it.effect("queues exactly one first-greeting action per created bot and stays one on replay", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const request = { name: "Greeting Bot", clientRequestId: "greeting-create" };
+        const created = yield* client[WS_METHODS.botCreate](request);
+        const replay = yield* client[WS_METHODS.botCreate](request);
+        assert.equal(replay.bot.botId, created.bot.botId);
+
+        const greeting = yield* firstGreetingRows(created.bot.botId);
+        assert.lengthOf(greeting, 1);
+        assert.equal(greeting[0]?.action_id, BotService.firstGreetingActionId(created.bot.botId));
+        assert.equal(greeting[0]?.idempotency_key, greeting[0]?.action_id);
+        assert.equal(greeting[0]?.status, "pending");
+        assert.equal(greeting[0]?.target_environment_id, String(environmentId));
+        assert.isNull(greeting[0]?.target_thread_id ?? null);
+        assert.equal(Number(greeting[0]?.bot_epoch), created.bot.activeEpoch);
+
+        const other = yield* client[WS_METHODS.botCreate]({
+          name: "Second Greeting Bot",
+          clientRequestId: "greeting-create-2",
+        });
+        const otherGreeting = yield* firstGreetingRows(other.bot.botId);
+        assert.lengthOf(otherGreeting, 1);
+        assert.notEqual(otherGreeting[0]?.action_id, greeting[0]?.action_id);
+
+        // A pre-existing bot row created outside the service is never backfilled.
+        const repository = yield* BotRepository.BotRepository;
+        const legacy = yield* repository.createBot({
+          botId: "bot-legacy-no-greeting",
+          name: "Legacy",
+        });
+        assert.lengthOf(yield* firstGreetingRows(legacy.botId), 0);
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect("delivers the first greeting once as a queued turn in the bot's open Home chat", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "First Greeting Bot",
+          clientRequestId: "first-greeting-delivery",
+        });
+        const botId = created.bot.botId;
+        const actionId = BotService.firstGreetingActionId(botId);
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+
+        // Creation committed the greeting but sent nothing yet: a later scan still delivers it.
+        const persisted = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(persisted.status, "pending");
+        assert.lengthOf(greetingSends(sendCalls, botId), 0);
+
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        const sends = greetingSends(sendCalls, botId);
+        assert.lengthOf(sends, 1);
+        const sent = sends[0];
+        assert.equal(sent?.["threadId"], String(created.homeChat.threadId));
+        assert.equal(sent?.["mode"], "queue");
+        assert.equal(sent?.["createdBy"], "agent");
+        const text = String(sent?.["text"] ?? "");
+        // The provider hook supplies the preamble; the ingress turn carries only first-run rules
+        // and the kickoff instruction, each exactly once.
+        assert.equal(
+          occurrences(text, "You are First Greeting Bot, a bot that runs in Chaos Code"),
+          0,
+        );
+        assert.equal(occurrences(text, "## SOUL.md"), 0);
+        assert.equal(occurrences(text, BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(text, BOT_CREATED_KICKOFF), 1);
+        const delivered = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(delivered.status, "accepted");
+        assert.equal(delivered.targetThreadId, String(created.homeChat.threadId));
+
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.lengthOf(greetingSends(sendCalls, botId), 1);
+        assert.lengthOf(yield* firstGreetingRows(botId), 1);
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect(
+  "retries a first greeting while the Home chat has no bound thread and delivers once bound",
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
+      stage0Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Retry Greeting Bot",
+            clientRequestId: "first-greeting-retry",
+          });
+          const botId = created.bot.botId;
+          const actionId = BotService.firstGreetingActionId(botId);
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`DELETE FROM chat_bindings WHERE chat_id = ${created.homeChat.chatId}`;
+                yield* sql`UPDATE chats SET metadata_json = '{}' WHERE chat_id = ${created.homeChat.chatId}`;
+              }),
+            ),
+          );
+
+          threadLaunchControl.failNext = true;
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+          const waiting = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(waiting.status, "pending");
+          assert.isNull(waiting.leaseId);
+          assert.isNotNull(waiting.nextAttemptAt);
+          assert.equal(waiting.attemptNumber, 1);
+          assert.include(waiting.lastError ?? "", "no bound T3 thread yet");
+
+          // The backoff delays the retry instead of hot-looping the next tick.
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`UPDATE bot_outbox_actions SET next_attempt_at = NULL WHERE action_id = ${actionId}`,
+            ),
+          );
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const sends = greetingSends(sendCalls, botId);
+          assert.lengthOf(sends, 1);
+          assert.equal(sends[0]?.["threadId"], String(created.homeChat.threadId));
+          assert.include(String(sends[0]?.["text"] ?? ""), BOT_CREATED_KICKOFF);
+          const delivered = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(delivered.status, "accepted");
+          assert.equal(delivered.attemptNumber, 2);
+        }),
+      { nativeConversation: true, threadLaunchControl },
+    );
+  },
+);
+
+it.effect("never wakes a paused or archived bot with its first greeting", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const database = yield* BotDatabase.BotDatabase;
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        for (const status of ["paused", "archived"] as const) {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: `${status} Greeting Bot`,
+            clientRequestId: `first-greeting-${status}`,
+          });
+          const botId = created.bot.botId;
+          const actionId = BotService.firstGreetingActionId(botId);
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`UPDATE bots SET status = ${status} WHERE bot_id = ${botId}`,
+            ),
+          );
+          const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.isAtLeast(tick.actionsRejected, 1);
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+          const rejected = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(rejected.status, "rejected");
+          assert.include(rejected.lastError ?? "", status);
+          assert.isNull(rejected.leaseId);
+
+          const again = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          assert.equal(again.actionsRejected, 0);
+          assert.lengthOf(greetingSends(sendCalls, botId), 0);
+          const stillRejected = Option.getOrThrow(yield* outbox.get(actionId));
+          assert.equal(stillRejected.status, "rejected");
+          assert.equal(stillRejected.attemptNumber, rejected.attemptNumber);
+        }
+      }),
+    { nativeConversation: true },
+  ),
+);
+
+it.effect("rejects a first greeting with no open Home chat once without retrying", () =>
+  withBotWsClient(
+    stage0Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "No Home Greeting Bot",
+          clientRequestId: "first-greeting-no-home",
+        });
+        const botId = created.bot.botId;
+        const actionId = BotService.firstGreetingActionId(botId);
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE chats SET status = 'archived' WHERE chat_id = ${created.homeChat.chatId}`,
+          ),
+        );
+
+        const first = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(first.actionsRejected, 1);
+        assert.lengthOf(greetingSends(sendCalls, botId), 0);
+        const rejected = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(rejected.status, "rejected");
+        assert.include(rejected.lastError ?? "", "no open Home chat");
+        assert.equal(rejected.attemptNumber, 1);
+
+        const second = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.equal(second.actionsRejected, 0);
+        assert.lengthOf(greetingSends(sendCalls, botId), 0);
+        const stored = Option.getOrThrow(yield* outbox.get(actionId));
+        assert.equal(stored.status, "rejected");
+        assert.equal(stored.attemptNumber, 1);
+      }),
+    { nativeConversation: true },
+  ),
+);
+
 it.effect("bots.create binds the Home chat to its launched native thread over WS", () =>
   withBotWsClient(
     stage0Scopes,
@@ -4275,7 +4556,10 @@ it.effect("bots.waits.answer applies once, replays, and refuses a passive event 
                 SqlClient.SqlClient,
                 (sql) =>
                   sql<{ readonly count: number }>`
-                  SELECT COUNT(*) AS count FROM bot_outbox_actions WHERE bot_id = ${botId}
+                  SELECT COUNT(*) AS count
+                  FROM bot_outbox_actions
+                  WHERE bot_id = ${botId}
+                    AND command_type <> ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
                 `,
               ),
             )
@@ -5253,7 +5537,9 @@ it.effect(
           assert.equal(nativeCall?.["requestId"], requestId);
           assert.equal(nativeCall?.["decision"], "accept");
           assert.isUndefined(
-            sendCalls.find((call) => typeof call["text"] === "string"),
+            sendCalls.find(
+              (call) => typeof call["text"] === "string" && !isGreetingSend(call, botId),
+            ),
             "the decision must be a native respond, never a chat turn",
           );
 
@@ -5678,7 +5964,9 @@ it.effect(
           assert.isDefined(groupSend);
           assert.equal(groupSend?.["commandId"], `bot-group-turn:${dispatched?.turnId ?? ""}`);
           assert.isUndefined(
-            sendCalls.find((call) => call["threadId"] === homeThreadId),
+            sendCalls.find(
+              (call) => call["threadId"] === homeThreadId && !isGreetingSend(call, botId),
+            ),
             "a group turn must not dispatch into the private Home thread",
           );
           assert.deepEqual(yield* botThreadControlRows(groupThreadId), []);
@@ -6955,7 +7243,9 @@ it.effect(
             assert.isTrue(poll.events[0]?.botWorkCreated);
             // Dispatch starts the run without fabricating a replyText.
             assert.lengthOf(mock.sends(), 0);
-            const sent = sendCalls.find((call) => call["threadId"] === threadId);
+            const sent = sendCalls.find(
+              (call) => call["commandId"] === "bot-connector:telegram:tg-r2-account:1001",
+            );
             assert.equal(sent?.["commandId"], "bot-connector:telegram:tg-r2-account:1001");
             assert.equal(sent?.["messageId"], "bot-connector-message:telegram:tg-r2-account:1001");
             assert.equal(sent?.["mode"], "queue");
