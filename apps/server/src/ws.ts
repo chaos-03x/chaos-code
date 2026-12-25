@@ -4035,14 +4035,31 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     .pipe(Effect.orElseSucceed(() => null))
                 : Effect.succeed(null);
             return shell.pipe(
-              Effect.map((shell) => ({
-                ...worker,
-                workerThreadId,
-                outboxActionId,
-                control,
-                workerEnvironmentId: worker.targetEnvironmentId,
-                ...botWorkerRunFields(shell),
-              })),
+              Effect.map((shell) => {
+                const remoteRunId = String(worker.remoteRunId ?? "").trim();
+                const remoteWorker =
+                  shell === null &&
+                  String(worker.targetEnvironmentId) !== String(currentEnvironmentId);
+                // A remote run cannot be read here, but a dispatched bot-managed worker with a
+                // recorded run stays stoppable instead of hiding forever under `unknown`.
+                const runFields =
+                  remoteWorker &&
+                  control.state === "bot_managed" &&
+                  (remoteRunId.length > 0 || worker.dispatchStatus === "launched")
+                    ? {
+                        runStatus: "running" as const,
+                        latestRunId: remoteRunId.length > 0 ? remoteRunId : null,
+                      }
+                    : botWorkerRunFields(shell);
+                return {
+                  ...worker,
+                  workerThreadId,
+                  outboxActionId,
+                  control,
+                  workerEnvironmentId: worker.targetEnvironmentId,
+                  ...runFields,
+                };
+              }),
             );
           },
           { concurrency: "unbounded" },
@@ -4095,10 +4112,30 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             ),
           );
           if (shell === null || shell.activeRunId === null) return alreadyIdle;
+          const control = yield* threadControl.getState(input.environmentId, input.threadId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new BotConflictError({
+                  message: `Could not read thread control for worker ${input.workerId}: ${botErrorMessage(cause)}`,
+                  botId: input.botId,
+                  code: "worker_stop_failed",
+                }),
+            ),
+          );
+          if (control.state !== "bot_managed" || control.botId !== String(input.botId)) {
+            return yield* new BotConflictError({
+              message:
+                control.state === "user_taken_over"
+                  ? `Thread ${input.threadId} was taken over by the user, so worker ${input.workerId} is no longer bot-managed and cannot be stopped as a bot worker.`
+                  : `Thread ${input.threadId} is ${control.state}${control.botId === null ? "" : ` for ${control.botId}`}, not bot-managed for ${input.botId}; refusing to stop worker ${input.workerId}.`,
+              botId: input.botId,
+              code: "worker_stop_not_managed",
+            });
+          }
           const interrupted = yield* threadManagement
             .interruptThread({
               projectId: shell.projectId,
-              commandId: CommandId.make(`bot-worker-stop:${input.workerId}`),
+              commandId: CommandId.make(`bot-worker-stop:${input.workerId}:${shell.activeRunId}`),
               threadId: input.threadId,
               runId: shell.activeRunId,
               reason: "Stopped by owner",
@@ -4136,25 +4173,37 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               }),
           ),
         );
-        if (
+        const coordinatorSwitchId = coordinator?.activeSwitchId?.trim() ?? "";
+        const issuer = String(currentEnvironmentId);
+        // A fresh bot homed on this machine or a thread this machine still manages as bot_managed
+        // authorizes the worker stop without an active coordinator switch; every other stop keeps
+        // the coordinator-switch requirement.
+        const homedOnIssuer =
           coordinator === null ||
-          coordinator.activeSwitchId === null ||
-          coordinator.activeSwitchId.trim().length === 0
-        ) {
+          coordinator.homeMachineId === null ||
+          coordinator.homeMachineId === issuer;
+        const control = yield* threadControl
+          .getState(input.environmentId, input.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        const threadBotManaged =
+          control !== null &&
+          control.state === "bot_managed" &&
+          control.botId === String(input.botId);
+        if (coordinatorSwitchId.length === 0 && !homedOnIssuer && !threadBotManaged) {
           return yield* new BotConflictError({
-            message: `Bot ${input.botId} has no active coordinator switch to authorize stopping worker ${input.workerId} on ${input.environmentId}.`,
+            message: `Bot ${input.botId} has no active coordinator switch and is neither homed on ${issuer} nor managing thread ${input.threadId} here, so worker ${input.workerId} cannot be stopped.`,
             botId: input.botId,
             code: "worker_stop_unavailable",
           });
         }
-        const remoteRunId = worker.remoteRunId?.trim() ?? "";
-        if (remoteRunId.length === 0) {
-          return yield* new BotConflictError({
-            message: `Worker ${input.workerId} on ${input.environmentId} has no recorded remote run id to stop.`,
-            botId: input.botId,
-            code: "worker_stop_unavailable",
-          });
-        }
+        const switchId =
+          coordinatorSwitchId.length > 0
+            ? coordinatorSwitchId
+            : BotSwitchRequest.BOT_WORKER_STOP_SWITCH_ID;
+        const epoch =
+          coordinator !== null && Number.isInteger(coordinator.activeEpoch)
+            ? coordinator.activeEpoch
+            : worker.botEpoch;
         const peer = yield* peerLinks.resolve(input.environmentId).pipe(
           Effect.mapError(
             (cause) =>
@@ -4165,15 +4214,16 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               }),
           ),
         );
-        const issuer = String(currentEnvironmentId);
         const targetMachineId = String(input.environmentId);
         const botId = String(input.botId);
         const threadId = String(input.threadId);
-        const epoch = coordinator.activeEpoch;
-        const switchId = coordinator.activeSwitchId;
-        const commandId = `bot-worker-stop:${input.workerId}`;
         const expiresAt = DateTime.toEpochMillis(yield* DateTime.now) + 60_000;
-        const requestFor = (purpose: "run-status" | "interrupt-run") =>
+        const commandIdForRun = (runId: string) =>
+          `${BotSwitchRequest.BOT_WORKER_STOP_COMMAND_PREFIX}${input.workerId}:${runId}`;
+        const requestFor = (
+          purpose: "run-status" | "interrupt-run",
+          request: { readonly commandId: string; readonly runId: string | null },
+        ) =>
           BotSwitchRequest.makeBotSwitchRequest({
             purpose,
             issuer,
@@ -4182,58 +4232,99 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             epoch,
             switchId,
             expiresAt,
-            commandId,
+            commandId: request.commandId,
             threadId,
-            runId: remoteRunId,
+            ...(request.runId === null ? {} : { runId: request.runId }),
           });
-        const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
-          {
-            url: peer.url,
-            ...(peer.token === undefined ? {} : { token: peer.token }),
-            ...(peer.fetchImpl === undefined ? {} : { fetchImpl: peer.fetchImpl }),
-            request: requestFor("run-status"),
-          },
-          {
-            botId,
-            commandId,
-            threadId,
-            runId: remoteRunId,
-            issuer,
-            expectedEpoch: epoch,
-            switchId,
-          },
-        ).pipe(
-          Effect.mapError(
-            (cause) =>
-              new BotConflictError({
-                message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${botErrorMessage(cause)}`,
-                botId: input.botId,
-                code: "peer_transport",
-              }),
-          ),
-        );
-        if (status.state !== "readable") {
-          return yield* new BotConflictError({
-            message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${status.reason}`,
-            botId: input.botId,
-            code: "worker_stop_unavailable",
-          });
-        }
-        const remoteRun = status.runs.find((candidate) => candidate.id === remoteRunId);
+        const readStatus = (runId: string | null, commandId: string) =>
+          BotCoordinatorSwitch.readRemoteRunStatus(
+            {
+              url: peer.url,
+              ...(peer.token === undefined ? {} : { token: peer.token }),
+              ...(peer.fetchImpl === undefined ? {} : { fetchImpl: peer.fetchImpl }),
+              request: requestFor("run-status", { commandId, runId }),
+            },
+            {
+              botId,
+              commandId,
+              threadId,
+              runId,
+              issuer,
+              expectedEpoch: epoch,
+              switchId,
+            },
+          ).pipe(
+            Effect.mapError(
+              (cause) =>
+                new BotConflictError({
+                  message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${botErrorMessage(cause)}`,
+                  botId: input.botId,
+                  code: "peer_transport",
+                }),
+            ),
+          );
         const activeStatuses = new Set(["preparing", "queued", "starting", "running", "waiting"]);
-        if (remoteRun === undefined || !activeStatuses.has(remoteRun.status)) return alreadyIdle;
+        const latestActiveRun = (
+          runs: ReadonlyArray<{ readonly id: string; readonly status: string }>,
+        ) => {
+          for (let index = runs.length - 1; index >= 0; index -= 1) {
+            const run = runs[index];
+            if (run !== undefined && activeStatuses.has(run.status)) return run;
+          }
+          return undefined;
+        };
+        const storedRunId = worker.remoteRunId?.trim() ?? "";
+        let activeRunId: string | null = null;
+        let scanThread = storedRunId.length === 0;
+        if (storedRunId.length > 0) {
+          const status = yield* readStatus(storedRunId, commandIdForRun(storedRunId));
+          if (status.state !== "readable") {
+            return yield* new BotConflictError({
+              message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${status.reason}`,
+              botId: input.botId,
+              code: "worker_stop_unavailable",
+            });
+          }
+          const active = latestActiveRun(status.runs);
+          if (active !== undefined) {
+            activeRunId = active.id;
+          } else {
+            // The recorded run is terminal or gone; the thread may still have a live run.
+            scanThread = true;
+          }
+        }
+        if (activeRunId === null && scanThread) {
+          const scanCommandId =
+            storedRunId.length > 0
+              ? `${commandIdForRun(storedRunId)}:thread`
+              : `${BotSwitchRequest.BOT_WORKER_STOP_COMMAND_PREFIX}${input.workerId}:thread`;
+          const scan = yield* readStatus(null, scanCommandId);
+          if (scan.state !== "readable") {
+            return yield* new BotConflictError({
+              message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${scan.reason}`,
+              botId: input.botId,
+              code: "worker_stop_unavailable",
+            });
+          }
+          activeRunId = latestActiveRun(scan.runs)?.id ?? null;
+        }
+        if (activeRunId === null) return alreadyIdle;
+        const interruptCommandId = commandIdForRun(activeRunId);
         const interrupted = yield* BotCoordinatorSwitch.interruptRemoteRun(
           {
             url: peer.url,
             ...(peer.token === undefined ? {} : { token: peer.token }),
             ...(peer.fetchImpl === undefined ? {} : { fetchImpl: peer.fetchImpl }),
-            request: requestFor("interrupt-run"),
+            request: requestFor("interrupt-run", {
+              commandId: interruptCommandId,
+              runId: activeRunId,
+            }),
           },
           {
             botId,
-            commandId,
+            commandId: interruptCommandId,
             threadId,
-            runId: remoteRunId,
+            runId: activeRunId,
             reason: "Stopped by owner",
             issuer,
             expectedEpoch: epoch,
@@ -4254,7 +4345,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             stopped: true,
             workerId: input.workerId,
             threadId: input.threadId,
-            runId: RunId.make(remoteRunId),
+            runId: RunId.make(activeRunId),
             status: "interrupted" as const,
           };
         }

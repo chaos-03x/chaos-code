@@ -180,6 +180,7 @@ import {
   botHomeSnapshotFromView,
   completeBotMoveIfCurrent,
   createBotRpcClientPool,
+  createThreadBotProbeCache,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
   preferredRecordedHomeMachineId,
@@ -1233,18 +1234,46 @@ describe("bot chat header entry", () => {
     expect(threadTarget).toEqual(botHomeRouteTarget(BOT_ID, ENVIRONMENT_ID));
   });
 
-  it("offers Hand to Bot on native threads when the environment has active bots", () => {
-    const headerSource = read("../threads/ThreadHeader.tsx");
-    const hookSource = read("./useMobileBots.ts");
-    expect(headerSource).toContain("useThreadBotHandoff(");
-    expect(headerSource).toContain("accessibilityLabel: gt`Hand to Bot`");
-    expect(headerSource).toContain("BotHandoffSheet");
-    expect(headerSource).toContain("threadHandoff.handOffThread");
-    expect(headerSource).toContain('navigation.navigate("BotHome", target)');
-    expect(hookSource).toContain("client[BOT_WS_METHODS.summariesList]({})");
-    expect(hookSource).toContain("buildBotHandoffThreadPayload({");
-    expect(hookSource).toContain("client[BOT_WS_METHODS.handoffThread]");
-    expect(hookSource).toContain("threadBotProbeCache");
+  it("probes active bots for Hand to Bot without caching failed or empty answers", async () => {
+    let calls = 0;
+    let mode: "fail" | "empty" | "ready" = "fail";
+    const probe = createThreadBotProbeCache(async () => {
+      calls += 1;
+      if (mode === "fail") throw new Error("offline");
+      if (mode === "empty") return [];
+      return [botSummary()];
+    });
+    expect(await probe.probe(ENVIRONMENT_ID)).toEqual([]);
+    expect(await probe.probe(ENVIRONMENT_ID)).toEqual([]);
+    expect(calls).toBe(2);
+    mode = "empty";
+    expect(await probe.probe(ENVIRONMENT_ID)).toEqual([]);
+    expect(calls).toBe(3);
+    mode = "ready";
+    expect((await probe.probe(ENVIRONMENT_ID)).map((bot) => String(bot.id))).toEqual([
+      String(BOT_ID),
+    ]);
+    expect(calls).toBe(4);
+    // A successful non-empty answer is cached for the next mount.
+    expect(await probe.probe(ENVIRONMENT_ID)).toHaveLength(1);
+    expect(calls).toBe(4);
+    // Listing bots (or creating/updating one) invalidates the cache.
+    probe.cacheActiveBots(ENVIRONMENT_ID, []);
+    expect(await probe.probe(ENVIRONMENT_ID)).toHaveLength(1);
+    expect(calls).toBe(5);
+    probe.cacheActiveBots(ENVIRONMENT_ID, [botSummary()]);
+    expect(await probe.probe(ENVIRONMENT_ID)).toHaveLength(1);
+    expect(calls).toBe(5);
+    const payload = buildBotHandoffThreadPayload({
+      botId: String(BOT_ID),
+      environmentId: String(ENVIRONMENT_ID),
+      threadId: String(THREAD_ID),
+      goal: "Continue",
+    });
+    expect(payload.botId).toBe(BOT_ID);
+    expect(payload.environmentId).toBe(ENVIRONMENT_ID);
+    expect(payload.threadId).toBe(THREAD_ID);
+    expect(payload.goal).toBe("Continue");
   });
 
   it("puts the bot entry in the 44pt native toolbar action slot on both platforms", () => {
@@ -2994,16 +3023,44 @@ describe("bot summaries and change sync", () => {
     expect(screen).toContain("recordedHomeMachineId={");
   });
 
-  it("stops an active worker through bots.workers.stop and refreshes the workspace", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("client[BOT_WS_METHODS.workersStop]");
-    expect(hook).toContain("if (result.ok) refresh();");
-    expect(hook).toContain("workerIds: botWorkerIdsFromViews(view.workers)");
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("onStop={home.stopWorker}");
-    expect(screen).toContain("workerIds={home.workerIds}");
-    expect(screen).toContain("isBotWorkerActiveRunStatus(props.worker.status)");
-    expect(screen).toContain("label={gt`Stop`}");
+  it("maps active workers to their stop targets and keeps dispatched remote workers stoppable", () => {
+    const localView: BotWorkerViewLike = {
+      botId: String(BOT_ID),
+      workerEnvironmentId: String(ENVIRONMENT_ID),
+      workerThreadId: String(THREAD_ID),
+      bindingId: "binding-local",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      control: { state: "bot_managed", controlVersion: 1 },
+      runStatus: "running",
+      latestRunId: "run-local",
+    };
+    const remoteThreadId = ThreadId.make("thread-remote");
+    const remoteView: BotWorkerViewLike = {
+      botId: String(BOT_ID),
+      workerEnvironmentId: String(OTHER_ENVIRONMENT_ID),
+      workerThreadId: String(remoteThreadId),
+      bindingId: "binding-remote",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      control: { state: "bot_managed", controlVersion: 1 },
+      runStatus: "running",
+      latestRunId: "run-remote",
+    };
+    const finishedView: BotWorkerViewLike = {
+      ...localView,
+      runStatus: "completed",
+      latestRunId: "run-done",
+    };
+    const summaries = botWorkerSummariesFromViews([localView, remoteView, finishedView]);
+    expect(activeBotWorkers(summaries).map((worker) => String(worker.threadId))).toEqual([
+      String(THREAD_ID),
+      String(remoteThreadId),
+    ]);
+    expect(botWorkerLatestRunId(remoteView)).toBe("run-remote");
+    expect(botWorkerRunStatusFromView(finishedView)).toBe("completed");
+    expect(botWorkerBindingsFromViews([localView, remoteView])).toEqual({
+      [`${String(ENVIRONMENT_ID)}:${String(THREAD_ID)}`]: "binding-local",
+      [`${String(OTHER_ENVIRONMENT_ID)}:${String(remoteThreadId)}`]: "binding-remote",
+    });
   });
 
   it("shows pending Home writes in the Bot memory UI with retry, conflict and abandon exits", () => {

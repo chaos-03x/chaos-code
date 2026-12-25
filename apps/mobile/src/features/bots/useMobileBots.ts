@@ -1025,43 +1025,66 @@ async function handOffThreadForEnvironment(
 }
 
 const EMPTY_BOT_SUMMARIES: ReadonlyArray<BotSummary> = [];
-const threadBotProbeCache = new Map<string, ReadonlyArray<BotSummary>>();
-const threadBotProbeRequests = new Map<string, Promise<ReadonlyArray<BotSummary>>>();
 
-function cacheActiveBots(environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>): void {
-  threadBotProbeCache.set(
-    String(environmentId),
-    bots.filter((bot) => bot.status === "active"),
-  );
+export interface ThreadBotProbeCache {
+  readonly probe: (environmentId: EnvironmentId) => Promise<ReadonlyArray<BotSummary>>;
+  readonly cacheActiveBots: (environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>) => void;
 }
 
-function probeActiveEnvironmentBots(
-  environmentId: EnvironmentId,
-): Promise<ReadonlyArray<BotSummary>> {
-  const key = String(environmentId);
-  const cached = threadBotProbeCache.get(key);
-  if (cached !== undefined) return Promise.resolve(cached);
-  const pending = threadBotProbeRequests.get(key);
-  if (pending !== undefined) return pending;
-  const request = runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({}))
-    .then((result) => {
-      const bots = result.ok
-        ? result.value.summaries
-            .filter((summary) => summary.bot.status === "active")
-            .map((summary) => botSummaryFromRecord(summary.bot, summary.now))
-        : EMPTY_BOT_SUMMARIES;
-      threadBotProbeCache.set(key, bots);
-      return bots;
-    })
-    .catch(() => {
-      threadBotProbeCache.set(key, EMPTY_BOT_SUMMARIES);
-      return EMPTY_BOT_SUMMARIES;
-    })
-    .finally(() => {
-      threadBotProbeRequests.delete(key);
-    });
-  threadBotProbeRequests.set(key, request);
-  return request;
+/**
+ * Active-bot probe for the thread header's Hand to Bot entry. Only a successful, non-empty answer
+ * is cached per environment; failures and empty answers are never cached so a later probe retries.
+ * Listing bots (or creating/updating one, which reloads the list) bumps the generation and replaces
+ * the cache so a stale empty probe cannot outlive a new bot.
+ */
+export function createThreadBotProbeCache(
+  loadActiveBots: (environmentId: EnvironmentId) => Promise<ReadonlyArray<BotSummary>>,
+): ThreadBotProbeCache {
+  const cache = new Map<string, ReadonlyArray<BotSummary>>();
+  const requests = new Map<string, Promise<ReadonlyArray<BotSummary>>>();
+  let generation = 0;
+  const cacheActiveBots = (environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>): void => {
+    generation += 1;
+    const key = String(environmentId);
+    const active = bots.filter((bot) => bot.status === "active");
+    if (active.length > 0) cache.set(key, active);
+    else cache.delete(key);
+  };
+  const probe = (environmentId: EnvironmentId): Promise<ReadonlyArray<BotSummary>> => {
+    const key = String(environmentId);
+    const cached = cache.get(key);
+    if (cached !== undefined) return Promise.resolve(cached);
+    const pending = requests.get(key);
+    if (pending !== undefined) return pending;
+    const requestGeneration = generation;
+    const request = loadActiveBots(environmentId)
+      .then((bots) => {
+        if (bots.length > 0 && requestGeneration === generation) cache.set(key, bots);
+        return bots;
+      })
+      .catch(() => EMPTY_BOT_SUMMARIES)
+      .finally(() => {
+        requests.delete(key);
+      });
+    requests.set(key, request);
+    return request;
+  };
+  return { probe, cacheActiveBots };
+}
+
+const threadBotProbe = createThreadBotProbeCache((environmentId) =>
+  runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({})).then(
+    (result) => {
+      if (!result.ok) return EMPTY_BOT_SUMMARIES;
+      return result.value.summaries
+        .filter((summary) => summary.bot.status === "active")
+        .map((summary) => botSummaryFromRecord(summary.bot, summary.now));
+    },
+  ),
+);
+
+function cacheActiveBots(environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>): void {
+  threadBotProbe.cacheActiveBots(environmentId, bots);
 }
 
 /**
@@ -1079,7 +1102,7 @@ export function useThreadBotHandoff(environmentId: EnvironmentId | null, active:
   useEffect(() => {
     if (key === null || environmentId === null) return;
     let cancelled = false;
-    void probeActiveEnvironmentBots(environmentId).then((bots) => {
+    void threadBotProbe.probe(environmentId).then((bots) => {
       if (cancelled) return;
       setResolved({ key, bots });
     });

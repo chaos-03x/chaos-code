@@ -8,6 +8,15 @@ import * as Schema from "effect/Schema";
  */
 export const BOT_SWITCH_REQUEST_VERSION = 2;
 
+/**
+ * The synthetic switch a worker stop carries when the bot has no active coordinator switch. A
+ * receiver authorizes it only for the worker thread it names, never as a general switch.
+ */
+export const BOT_WORKER_STOP_SWITCH_ID = "worker-stop";
+
+/** Command ids of owner-initiated worker stops; a thread-scoped run-status scan carries it too. */
+export const BOT_WORKER_STOP_COMMAND_PREFIX = "bot-worker-stop:";
+
 export const BotSwitchRequestPurpose = Schema.Literals([
   "transfer-snapshot",
   "execute-turn",

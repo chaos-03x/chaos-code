@@ -1,5 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; sha256 mirrors PeerForwarding's scoped request key.
+// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; sha256 mirrors PeerForwarding's scoped request key; realpathSync validates worktree paths.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 
 import {
   BotAskOwnerInput,
@@ -1495,6 +1496,8 @@ const validateWorkerModelSelection = Effect.fn("BotMcpService.validateWorkerMode
         `Provider ${selection.instanceId} is unavailable: ${problems.join(" ")}`,
       );
     }
+    // A provider that advertises no models yet accepts any slug, as OrchestrationMcp does.
+    if (provider.models.length === 0) return selection;
     const model =
       provider.models.find((candidate) => candidate.slug === selection.model) ??
       provider.models.find((candidate) =>
@@ -1760,6 +1763,40 @@ const localWorkerLaunchAdapter =
             }
           }
           workspaceStrategy = { ...requestedWorkspaceStrategy, baseRef };
+        } else if (requestedWorkspaceStrategy.type === "existing_worktree") {
+          // Same fence as t3_thread_launch: an existing worktree must be a worktree Git registered
+          // for this project, never an arbitrary host directory the model names.
+          const git = services.gitVcsDriver;
+          if (git === undefined || workspaceRoot === null) {
+            return yield* invalidRequest(
+              "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
+            );
+          }
+          const real = (candidate: string) =>
+            Effect.sync((): string | null => {
+              try {
+                return NodeFS.realpathSync(candidate);
+              } catch {
+                return null;
+              }
+            });
+          const registered = yield* git
+            .listWorktreePaths(workspaceRoot)
+            .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+          const requested = yield* real(requestedWorkspaceStrategy.worktreePath);
+          let matched: string | null = null;
+          for (const candidate of registered) {
+            if (requested !== null && (yield* real(candidate)) === requested) {
+              matched = candidate;
+              break;
+            }
+          }
+          if (matched === null) {
+            return yield* invalidRequest(
+              "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
+            );
+          }
+          workspaceStrategy = { ...requestedWorkspaceStrategy, worktreePath: matched };
         } else {
           workspaceStrategy = requestedWorkspaceStrategy;
         }

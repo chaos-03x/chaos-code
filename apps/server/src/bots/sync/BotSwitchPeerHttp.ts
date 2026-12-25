@@ -1,4 +1,5 @@
 import * as ByteSize from "effect/ByteSize";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -30,7 +31,12 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
-import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
+import {
+  BOT_WORKER_STOP_COMMAND_PREFIX,
+  BOT_WORKER_STOP_SWITCH_ID,
+  verifyBotSwitchRequest,
+  type BotSwitchRequestPurpose,
+} from "./BotSwitchRequest.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
@@ -245,6 +251,12 @@ const route = (
     readonly allowReadOnly?: boolean;
     readonly requireIdentity?: boolean;
     readonly requestPurpose?: BotSwitchRequestPurpose;
+    /** Authorizes a worker-stop request against this machine's bot state. */
+    readonly authorizeWorkerStop?: (input: {
+      readonly botId: string;
+      readonly threadId: string;
+      readonly issuer: string;
+    }) => Effect.Effect<boolean>;
   } = {},
 ) =>
   HttpRouter.add(
@@ -271,7 +283,34 @@ const route = (
         if (HttpServerResponse.isHttpServerResponse(requestCheck)) return requestCheck;
         verifiedRequest = requestCheck;
       }
-      const answer = yield* handler({
+      let workerStopScope: BotWorkerStopScope | undefined;
+      if (
+        verifiedRequest !== undefined &&
+        (verifiedRequest.purpose === "run-status" || verifiedRequest.purpose === "interrupt-run") &&
+        isWorkerStopRequest(verifiedRequest) &&
+        verifiedRequest.threadId !== undefined
+      ) {
+        if (policy.authorizeWorkerStop === undefined) {
+          return refusal(403, "worker_stop_unauthorized");
+        }
+        const authorized = yield* policy.authorizeWorkerStop({
+          botId: verifiedRequest.botId,
+          threadId: verifiedRequest.threadId,
+          issuer: verifiedRequest.issuer,
+        });
+        if (!authorized) {
+          return refusal(
+            403,
+            "worker_stop_unauthorized",
+            "The bot is not homed on this issuer and this thread is not bot-managed here.",
+          );
+        }
+        workerStopScope = {
+          botId: verifiedRequest.botId,
+          threadId: verifiedRequest.threadId,
+        };
+      }
+      const handled = handler({
         method: request.method,
         path: request.url,
         headers: request.headers,
@@ -279,6 +318,9 @@ const route = (
         authenticatedPeer: admitted,
         ...(verifiedRequest === undefined ? {} : { verifiedRequest }),
       });
+      const answer = yield* workerStopScope === undefined
+        ? handled
+        : handled.pipe(Effect.provideService(BotWorkerStopAuthorization, workerStopScope));
       return HttpServerResponse.jsonUnsafe(answer.body, {
         status: answer.status,
         headers: NO_STORE,
@@ -293,7 +335,33 @@ type BotSwitchPeerHttpRequestVerification = {
   readonly expiresAt: number;
   /** The verified request's epoch, carried so a run-scoped route is bound to one generation. */
   readonly epoch: number;
+  /** The verified request's bot and, for run-scoped routes, the thread and command it names. */
+  readonly botId: string;
+  readonly threadId?: string | undefined;
+  readonly commandId?: string | undefined;
 };
+
+/** The worker-stop authorization carried into the handler for the one request it covers. */
+interface BotWorkerStopScope {
+  readonly botId: string;
+  readonly threadId: string;
+}
+
+/**
+ * Only a worker stop may authorize its own request without a coordinator switch; the receiving
+ * route checks the named thread or the bot's recorded home before accepting it.
+ */
+class BotWorkerStopAuthorization extends Context.Service<
+  BotWorkerStopAuthorization,
+  BotWorkerStopScope
+>()("t3/bots/sync/BotSwitchPeerHttp/BotWorkerStopAuthorization") {}
+
+const isWorkerStopRequest = (request: {
+  readonly switchId: string;
+  readonly commandId?: string | undefined;
+}): boolean =>
+  request.switchId === BOT_WORKER_STOP_SWITCH_ID ||
+  (request.commandId?.startsWith(BOT_WORKER_STOP_COMMAND_PREFIX) ?? false);
 
 const parseBodyRecord = (body: string): Readonly<Record<string, unknown>> | null => {
   try {
@@ -383,6 +451,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return verified.ok
         ? {
             purpose: input.purpose,
+            botId,
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
@@ -421,6 +490,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return verified.ok
         ? {
             purpose: input.purpose,
+            botId,
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
@@ -462,6 +532,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return verified.ok
         ? {
             purpose: input.purpose,
+            botId,
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
@@ -506,6 +577,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       }
       return {
         purpose: input.purpose,
+        botId,
         switchId: verified.request.switchId,
         issuer: verified.request.issuer,
         expiresAt: verified.request.expiresAt,
@@ -540,6 +612,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return verified.ok
         ? {
             purpose: input.purpose,
+            botId,
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
@@ -587,10 +660,13 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return verified.ok
         ? {
             purpose: input.purpose,
+            botId,
             switchId: verified.request.switchId,
             issuer: verified.request.issuer,
             expiresAt: verified.request.expiresAt,
             epoch: verified.request.epoch,
+            ...(threadId === null ? {} : { threadId }),
+            commandId,
           }
         : reject(verified);
     }
@@ -616,6 +692,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
     return verified.ok
       ? {
           purpose: input.purpose,
+          botId,
           switchId: verified.request.switchId,
           issuer: verified.request.issuer,
           expiresAt: verified.request.expiresAt,
@@ -3955,35 +4032,47 @@ export const makeExecuteLocalTurnGate =
 const makeThreadBelongsToBot =
   (database: BotSwitchDatabase, localMachineId: string) =>
   (input: { readonly botId: string; readonly threadId: string }): Effect.Effect<boolean> =>
-    database
-      .transaction(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          // Only a binding on this machine counts: the same thread id elsewhere is another copy.
-          const boundConversation = yield* sql<{ readonly one: number }>`
-            SELECT 1 AS one
-            FROM chat_bindings
-            WHERE bot_id = ${input.botId}
-              AND thread_id = ${input.threadId}
-              AND environment_id = ${localMachineId}
-              AND is_current = 1
-              AND status = 'ready'
-            LIMIT 1
-          `;
-          if (boundConversation.length > 0) return true;
-          const managedThread = yield* sql<{ readonly one: number }>`
-            SELECT 1 AS one
-            FROM bot_thread_control
-            WHERE bot_id = ${input.botId}
-              AND thread_id = ${input.threadId}
-              AND environment_id = ${localMachineId}
-              AND state IN ('bot_managed', 'user_taken_over')
-            LIMIT 1
-          `;
-          return managedThread.length > 0;
-        }),
-      )
-      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+    Effect.gen(function* () {
+      // A verified worker stop that already passed this machine's worker-stop authorization names
+      // the one thread it may act on; every other request still proves ownership from the DB.
+      const workerStop = yield* Effect.serviceOption(BotWorkerStopAuthorization);
+      if (
+        Option.isSome(workerStop) &&
+        workerStop.value.botId === input.botId &&
+        workerStop.value.threadId === input.threadId
+      ) {
+        return true;
+      }
+      return yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            // Only a binding on this machine counts: the same thread id elsewhere is another copy.
+            const boundConversation = yield* sql<{ readonly one: number }>`
+              SELECT 1 AS one
+              FROM chat_bindings
+              WHERE bot_id = ${input.botId}
+                AND thread_id = ${input.threadId}
+                AND environment_id = ${localMachineId}
+                AND is_current = 1
+                AND status = 'ready'
+              LIMIT 1
+            `;
+            if (boundConversation.length > 0) return true;
+            const managedThread = yield* sql<{ readonly one: number }>`
+              SELECT 1 AS one
+              FROM bot_thread_control
+              WHERE bot_id = ${input.botId}
+                AND thread_id = ${input.threadId}
+                AND environment_id = ${localMachineId}
+                AND state IN ('bot_managed', 'user_taken_over')
+              LIMIT 1
+            `;
+            return managedThread.length > 0;
+          }),
+        )
+        .pipe(Effect.catchCause(() => Effect.succeed(false)));
+    });
 
 /**
  * A native instant as the wire carries it: an ISO string, never `String(DateTime.Utc)`. The
@@ -4051,9 +4140,44 @@ export const makeReadRunStatus =
       if ("readable" in projection) {
         return { state: "unreadable" as const, reason: projection.reason };
       }
+      const wireRun = (run: (typeof projection.runs)[number]) => ({
+        id: String(run.id),
+        status: String(run.status),
+        userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
+        completedAt: isoInstantOrNull(run.completedAt),
+        requestedAt: isoInstantOrNull(run.requestedAt),
+        startedAt: isoInstantOrNull(run.startedAt),
+        restartContinuationOfRunId:
+          run.restartContinuationOfRunId === undefined
+            ? null
+            : String(run.restartContinuationOfRunId),
+        usageLimitContinuationOfRunId:
+          run.usageLimitContinuationOfRunId === undefined
+            ? null
+            : String(run.usageLimitContinuationOfRunId),
+        manualContinuationOfRunId:
+          run.manualContinuationOfRunId === undefined
+            ? null
+            : String(run.manualContinuationOfRunId),
+      });
+      const requestedRunId = input.runId ?? null;
+      // A worker stop with no recorded run id (or a stale one) names only the thread and asks which
+      // runs are live there now; it gets the run statuses and never the thread's transcript.
+      const workerStopThreadScan =
+        requestedRunId === null &&
+        (input.switchId === BOT_WORKER_STOP_SWITCH_ID ||
+          (input.commandId?.startsWith(BOT_WORKER_STOP_COMMAND_PREFIX) ?? false));
+      if (workerStopThreadScan) {
+        return {
+          state: "readable" as const,
+          threadId,
+          runs: projection.runs.map(wireRun),
+          messages: [],
+        };
+      }
       // The answer is one business execution's own runs and their messages, never the whole
       // thread: another turn in the same thread is not this caller's result to read.
-      const anchorRunId = input.runId ?? null;
+      const anchorRunId = requestedRunId;
       const anchorUserMessageId =
         input.userMessageId === undefined || input.userMessageId === null
           ? null
@@ -4142,26 +4266,7 @@ export const makeReadRunStatus =
       return {
         state: "readable" as const,
         threadId,
-        runs: scopedRuns.map((run) => ({
-          id: String(run.id),
-          status: String(run.status),
-          userMessageId: run.userMessageId === undefined ? null : String(run.userMessageId),
-          completedAt: isoInstantOrNull(run.completedAt),
-          requestedAt: isoInstantOrNull(run.requestedAt),
-          startedAt: isoInstantOrNull(run.startedAt),
-          restartContinuationOfRunId:
-            run.restartContinuationOfRunId === undefined
-              ? null
-              : String(run.restartContinuationOfRunId),
-          usageLimitContinuationOfRunId:
-            run.usageLimitContinuationOfRunId === undefined
-              ? null
-              : String(run.usageLimitContinuationOfRunId),
-          manualContinuationOfRunId:
-            run.manualContinuationOfRunId === undefined
-              ? null
-              : String(run.manualContinuationOfRunId),
-        })),
+        runs: scopedRuns.map(wireRun),
         messages: messages.map((message) => ({
           id: String(message.id),
           role: String(message.role),
@@ -4172,6 +4277,14 @@ export const makeReadRunStatus =
         })),
       };
     });
+
+const INTERRUPTIBLE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
 
 /**
  * Delivers H's one interrupt request for a run it no longer waits for (spec §18.1). The command id
@@ -4218,7 +4331,7 @@ export const makeInterruptRun =
           reason: `thread ${input.threadId} has no run ${input.runId}`,
         };
       }
-      if (run !== undefined && run.status !== "running" && run.status !== "queued") {
+      if (run !== undefined && !INTERRUPTIBLE_RUN_STATUSES.has(String(run.status))) {
         return {
           state: "already_terminal" as const,
           threadId: input.threadId,
@@ -4481,6 +4594,40 @@ export const layer = Layer.unwrap(
             database: usableDatabase,
             conversation: Option.getOrUndefined(conversation),
           });
+    const authorizeWorkerStop =
+      usableDatabase === undefined
+        ? undefined
+        : (input: { readonly botId: string; readonly threadId: string; readonly issuer: string }) =>
+            usableDatabase
+              .transaction(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  if (yield* tableExists(sql, "bot_coordinator_state")) {
+                    const columns = yield* tableColumns(sql, "bot_coordinator_state");
+                    if (columns.has("home_machine_id")) {
+                      const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
+                        SELECT home_machine_id
+                        FROM bot_coordinator_state
+                        WHERE bot_id = ${input.botId}
+                        LIMIT 1
+                      `;
+                      if (homeRows[0]?.home_machine_id === input.issuer) return true;
+                    }
+                  }
+                  if (!(yield* tableExists(sql, "bot_thread_control"))) return false;
+                  const managed = yield* sql<{ readonly one: number }>`
+                    SELECT 1 AS one
+                    FROM bot_thread_control
+                    WHERE environment_id = ${localMachineId}
+                      AND thread_id = ${input.threadId}
+                      AND bot_id = ${input.botId}
+                      AND state = 'bot_managed'
+                    LIMIT 1
+                  `;
+                  return managed.length > 0;
+                }),
+              )
+              .pipe(Effect.catchCause(() => Effect.succeed(false)));
     const handler = createBotSwitchPeerHttpHandler({
       machineId: localMachineId,
       snapshotTarget: { stateDir: BotRuntimeLayer.resolveBotsStateDir(config) },
@@ -4519,8 +4666,14 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
       route(BOT_SWITCH_HOME_MCP_PATH, handler, { requestPurpose: "home-mcp" }),
       route(BOT_SWITCH_ENSURE_CHAT_PATH, handler, { requestPurpose: "ensure-chat" }),
-      route(BOT_SWITCH_RUN_STATUS_PATH, handler, { requestPurpose: "run-status" }),
-      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, { requestPurpose: "interrupt-run" }),
+      route(BOT_SWITCH_RUN_STATUS_PATH, handler, {
+        requestPurpose: "run-status",
+        ...(authorizeWorkerStop === undefined ? {} : { authorizeWorkerStop }),
+      }),
+      route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, {
+        requestPurpose: "interrupt-run",
+        ...(authorizeWorkerStop === undefined ? {} : { authorizeWorkerStop }),
+      }),
     );
   }),
 );

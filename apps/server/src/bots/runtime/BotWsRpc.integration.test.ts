@@ -5667,7 +5667,13 @@ it.effect("M6b: bots.workers.stop interrupts a remote worker through the peer li
         assert.equal(idle.stopped, false);
         assert.equal(idle.status, "already_idle");
         assert.isNull(idle.runId);
-        assert.lengthOf(requests, 3);
+        // One run-scoped read for the recorded run, then a thread-scoped scan for a live one.
+        assert.lengthOf(requests, 4);
+        const scanRequest = requests[3]?.payload["request"] as
+          | { readonly purpose?: string; readonly runId?: string }
+          | undefined;
+        assert.equal(scanRequest?.purpose, "run-status");
+        assert.isUndefined(scanRequest?.runId);
 
         resolveFails = true;
         const unreachable = yield* Effect.exit(
@@ -5683,6 +5689,418 @@ it.effect("M6b: bots.workers.stop interrupts a remote worker through the peer li
     { peerLinks },
   );
 });
+
+it.effect("bots.workers.stop uses a distinct command id for each active run", () => {
+  const scriptedRuns: Record<string, { status: string; latestRunId: string | null }> = {
+    "thread:worker-stop-runs": { status: "running", latestRunId: "run:worker-stop-a" },
+  };
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Worker Stop Runs Bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Stop each run",
+        });
+        const threadId = ThreadId.make("thread:worker-stop-runs");
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const dispatched = yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId: item.item.itemId,
+          chatId,
+          workerEnvironmentId: environmentId,
+          workerThreadId: threadId,
+          commandId: "command:worker-stop-runs",
+          payload: { prompt: "Run A then B" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-stop-runs",
+        });
+        const first = yield* client[WS_METHODS.botWorkersStop]({
+          botId,
+          workerId: dispatched.workerId,
+          environmentId,
+          threadId,
+        });
+        decodeWire(WS_METHODS.botWorkersStop, first);
+        assert.equal(first.status, "interrupted");
+        assert.equal(first.runId, "run:worker-stop-a");
+        scriptedRuns["thread:worker-stop-runs"] = {
+          status: "running",
+          latestRunId: "run:worker-stop-b",
+        };
+        const second = yield* client[WS_METHODS.botWorkersStop]({
+          botId,
+          workerId: dispatched.workerId,
+          environmentId,
+          threadId,
+        });
+        decodeWire(WS_METHODS.botWorkersStop, second);
+        assert.equal(second.status, "interrupted");
+        assert.equal(second.runId, "run:worker-stop-b");
+        const interrupts = sendCalls.filter((call) => call["type"] === "run.interrupt");
+        assert.lengthOf(interrupts, 2);
+        assert.equal(
+          interrupts[0]?.["commandId"],
+          `bot-worker-stop:${dispatched.workerId}:run:worker-stop-a`,
+        );
+        assert.equal(
+          interrupts[1]?.["commandId"],
+          `bot-worker-stop:${dispatched.workerId}:run:worker-stop-b`,
+        );
+        assert.notEqual(interrupts[0]?.["commandId"], interrupts[1]?.["commandId"]);
+      }),
+    { nativeRuns: scriptedRuns },
+  );
+});
+
+it.effect("bots.workers.stop stops a remote worker for a fresh bot with no active switch", () => {
+  const remoteEnvironmentId = EnvironmentId.make("env-worker-stop-fresh");
+  const remoteThreadId = ThreadId.make("thread:worker-stop-fresh");
+  const requests: Array<{ readonly url: string; readonly payload: Record<string, unknown> }> = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    requests.push({ url: String(url), payload });
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === "/bot-switch/run-status") {
+      return new Response(
+        JSON.stringify({
+          state: "readable",
+          threadId: String(remoteThreadId),
+          runs: [{ id: "run-fresh-remote", status: "running" }],
+          messages: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (pathname === "/bot-switch/interrupt-run") {
+      return new Response(
+        JSON.stringify({ state: "interrupted", threadId: String(remoteThreadId) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const peerLinks = {
+    resolve: () =>
+      Effect.succeed({
+        link: {} as never,
+        url: "http://peer-fresh.test",
+        token: "peer-token",
+        capabilities: {} as never,
+        fetchImpl,
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Fresh Remote Stop Bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Stop the fresh worker",
+        });
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const dispatched = yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId: item.item.itemId,
+          chatId,
+          workerEnvironmentId: environmentId,
+          targetEnvironmentId: remoteEnvironmentId,
+          originEnvironmentId: environmentId,
+          workerThreadId: remoteThreadId,
+          commandId: "command:worker-stop-fresh",
+          payload: { prompt: "Run on the fresh peer" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-stop-fresh",
+        });
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                  UPDATE bot_workers
+                  SET remote_run_id = 'run-fresh-remote'
+                  WHERE worker_id = ${dispatched.workerId}
+                `;
+              yield* sql`
+                  UPDATE bot_coordinator_state
+                  SET active_machine_id = ${String(environmentId)},
+                    active_epoch = 1,
+                    status = 'active',
+                    pending_switch_id = NULL,
+                    active_switch_id = NULL,
+                    home_machine_id = ${String(environmentId)}
+                  WHERE bot_id = ${botId}
+                `;
+            }),
+          ),
+        );
+        const listed = yield* client[WS_METHODS.botWorkersList]({ botId });
+        decodeWire(WS_METHODS.botWorkersList, listed);
+        const remoteView = listed.workers.find(
+          (worker) => String(worker.workerThreadId) === String(remoteThreadId),
+        );
+        // A dispatched remote bot-managed worker stays stoppable instead of hiding under unknown.
+        assert.equal(remoteView?.runStatus, "running");
+        assert.equal(remoteView?.latestRunId, "run-fresh-remote");
+
+        const stopped = yield* client[WS_METHODS.botWorkersStop]({
+          botId,
+          workerId: dispatched.workerId,
+          environmentId: remoteEnvironmentId,
+          threadId: remoteThreadId,
+        });
+        decodeWire(WS_METHODS.botWorkersStop, stopped);
+        assert.equal(stopped.stopped, true);
+        assert.equal(stopped.status, "interrupted");
+        assert.equal(stopped.runId, "run-fresh-remote");
+        assert.lengthOf(requests, 2);
+        const runStatusRequest = requests[0]?.payload["request"] as
+          | {
+              readonly purpose?: string;
+              readonly switchId?: string;
+              readonly epoch?: number;
+              readonly threadId?: string;
+              readonly runId?: string;
+              readonly commandId?: string;
+            }
+          | undefined;
+        assert.equal(runStatusRequest?.purpose, "run-status");
+        assert.equal(runStatusRequest?.switchId, "worker-stop");
+        assert.equal(runStatusRequest?.epoch, 1);
+        assert.equal(runStatusRequest?.threadId, String(remoteThreadId));
+        assert.equal(runStatusRequest?.runId, "run-fresh-remote");
+        assert.equal(
+          runStatusRequest?.commandId,
+          `bot-worker-stop:${dispatched.workerId}:run-fresh-remote`,
+        );
+        const interruptRequest = requests[1]?.payload["request"] as
+          | {
+              readonly purpose?: string;
+              readonly switchId?: string;
+              readonly runId?: string;
+              readonly commandId?: string;
+            }
+          | undefined;
+        assert.equal(interruptRequest?.purpose, "interrupt-run");
+        assert.equal(interruptRequest?.switchId, "worker-stop");
+        assert.equal(interruptRequest?.runId, "run-fresh-remote");
+        assert.equal(
+          interruptRequest?.commandId,
+          `bot-worker-stop:${dispatched.workerId}:run-fresh-remote`,
+        );
+      }),
+    { peerLinks },
+  );
+});
+
+it.effect(
+  "bots.workers.stop falls back to the live remote run when the recorded remote run is terminal",
+  () => {
+    const remoteEnvironmentId = EnvironmentId.make("env-worker-stop-stale");
+    const remoteThreadId = ThreadId.make("thread:worker-stop-stale");
+    const requests: Array<{ readonly url: string; readonly payload: Record<string, unknown> }> = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url: String(url), payload });
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === "/bot-switch/run-status") {
+        const runId = typeof payload["runId"] === "string" ? payload["runId"] : null;
+        return new Response(
+          JSON.stringify({
+            state: "readable",
+            threadId: String(remoteThreadId),
+            runs:
+              runId === null
+                ? [
+                    { id: "run-stale-r1", status: "completed" },
+                    { id: "run-live-r2", status: "running" },
+                  ]
+                : [{ id: runId, status: "completed" }],
+            messages: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (pathname === "/bot-switch/interrupt-run") {
+        return new Response(
+          JSON.stringify({ state: "interrupted", threadId: String(remoteThreadId) }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const peerLinks = {
+      resolve: () =>
+        Effect.succeed({
+          link: {} as never,
+          url: "http://peer-stale.test",
+          token: "peer-token",
+          capabilities: {} as never,
+          fetchImpl,
+        }),
+    } as unknown as PeerLinks.PeerLinks["Service"];
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Stale Remote Run Bot" });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId,
+            title: "Stop the live remote run",
+          });
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const dispatched = yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId: item.item.itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            targetEnvironmentId: remoteEnvironmentId,
+            originEnvironmentId: environmentId,
+            workerThreadId: remoteThreadId,
+            commandId: "command:worker-stop-stale",
+            payload: { prompt: "Run r1 then r2 on the peer" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-stop-stale",
+          });
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                UPDATE bot_workers
+                SET remote_run_id = 'run-stale-r1'
+                WHERE worker_id = ${dispatched.workerId}
+              `,
+            ),
+          );
+          const stopped = yield* client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: dispatched.workerId,
+            environmentId: remoteEnvironmentId,
+            threadId: remoteThreadId,
+          });
+          decodeWire(WS_METHODS.botWorkersStop, stopped);
+          assert.equal(stopped.stopped, true);
+          assert.equal(stopped.status, "interrupted");
+          assert.equal(stopped.runId, "run-live-r2");
+          assert.lengthOf(requests, 3);
+          const firstRequest = requests[0]?.payload["request"] as
+            | { readonly purpose?: string; readonly runId?: string; readonly switchId?: string }
+            | undefined;
+          assert.equal(firstRequest?.purpose, "run-status");
+          assert.equal(firstRequest?.runId, "run-stale-r1");
+          assert.equal(firstRequest?.switchId, "worker-stop");
+          const scanRequest = requests[1]?.payload["request"] as
+            | { readonly purpose?: string; readonly runId?: string; readonly commandId?: string }
+            | undefined;
+          assert.equal(scanRequest?.purpose, "run-status");
+          assert.isUndefined(scanRequest?.runId);
+          assert.isNull(requests[1]?.payload["runId"]);
+          assert.equal(
+            scanRequest?.commandId,
+            `bot-worker-stop:${dispatched.workerId}:run-stale-r1:thread`,
+          );
+          const interruptRequest = requests[2]?.payload["request"] as
+            | {
+                readonly purpose?: string;
+                readonly runId?: string;
+                readonly commandId?: string;
+                readonly switchId?: string;
+              }
+            | undefined;
+          assert.equal(interruptRequest?.purpose, "interrupt-run");
+          assert.equal(interruptRequest?.runId, "run-live-r2");
+          assert.equal(interruptRequest?.switchId, "worker-stop");
+          assert.equal(
+            interruptRequest?.commandId,
+            `bot-worker-stop:${dispatched.workerId}:run-live-r2`,
+          );
+        }),
+      { peerLinks },
+    );
+  },
+);
+
+it.effect("bots.workers.stop refuses a local worker whose thread the user took over", () =>
+  withBotWsClient(
+    stage2Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Taken Over Worker Bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Taken over worker",
+        });
+        const threadId = ThreadId.make("thread:worker-stop-taken-over");
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const dispatched = yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId: item.item.itemId,
+          chatId,
+          workerEnvironmentId: environmentId,
+          workerThreadId: threadId,
+          commandId: "command:worker-stop-taken-over",
+          payload: { prompt: "Stop me if still managed" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-stop-taken-over",
+        });
+        const control = yield* ThreadControlStore.ThreadControlStore;
+        const taken = yield* control.takeOverByUser(environmentId, threadId);
+        assert.equal(taken.state, "user_taken_over");
+        const refused = yield* Effect.exit(
+          client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: dispatched.workerId,
+            environmentId,
+            threadId,
+          }),
+        );
+        expectFailureTag(refused, "BotConflictError");
+        const error = Exit.isFailure(refused)
+          ? Cause.findErrorOption(refused.cause)
+          : Option.none();
+        assert.include(
+          Option.isSome(error)
+            ? String((error.value as { readonly message?: string }).message)
+            : "",
+          "taken over by the user",
+        );
+        assert.lengthOf(
+          sendCalls.filter((call) => call["type"] === "run.interrupt"),
+          0,
+        );
+      }),
+    {
+      nativeRuns: {
+        "thread:worker-stop-taken-over": {
+          status: "running",
+          latestRunId: "run:taken-over",
+        },
+      },
+    },
+  ),
+);
 
 it.effect(
   "bots.thread.resolve finds a ready current chat binding in one lookup and misses ordinary threads",

@@ -130,6 +130,16 @@ vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 
 vi.mock("../../components/ui/Button", async () => {
   const React = await import("react");
+  const actual = await vi.importActual<typeof import("../../components/ui/Button")>(
+    "../../components/ui/Button",
+  );
+  const minHeightOf = (className: string | undefined): number | undefined => {
+    if (className === undefined) return undefined;
+    const bracket = /(?:^|\s)min-h-\[(\d+)px\]/.exec(className);
+    if (bracket !== null) return Number(bracket[1]);
+    if (/(?:^|\s)min-h-10(?:\s|$)/.test(className)) return 40;
+    return undefined;
+  };
   return {
     Button: (props: {
       readonly label?: string;
@@ -137,17 +147,24 @@ vi.mock("../../components/ui/Button", async () => {
       readonly disabled?: boolean;
       readonly loading?: boolean;
       readonly onPress?: () => void;
-    }) =>
-      React.createElement(
+      readonly size?: "default" | "compact";
+    }) => {
+      const rendered = actual.Button(
+        props as unknown as Parameters<typeof actual.Button>[0],
+      ) as React.ReactElement<{ readonly className?: string }>;
+      const minHeight = minHeightOf(rendered.props.className);
+      return React.createElement(
         "button",
         {
           type: "button",
           disabled: Boolean(props.disabled || props.loading),
           "aria-label": props.accessibilityLabel ?? props.label,
+          ...(minHeight === undefined ? {} : { style: { minHeight: `${minHeight}px` } }),
           onClick: props.onPress,
         },
         props.label,
-      ),
+      );
+    },
   };
 });
 
@@ -864,6 +881,8 @@ describe("mobile worker stop and Home authority render", () => {
       const stopButton = mounted.host.querySelector('button[aria-label="Stop"]');
       expect(stopButton).not.toBeNull();
       expect(stopButton!.textContent).toBe("Stop");
+      const minHeight = Number.parseFloat((stopButton as HTMLButtonElement).style.minHeight);
+      expect(minHeight).toBeGreaterThanOrEqual(44);
       await act(async () => {
         (stopButton as HTMLButtonElement).click();
       });

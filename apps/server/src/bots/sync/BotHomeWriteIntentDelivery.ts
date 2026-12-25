@@ -216,6 +216,9 @@ const PERMANENT_HOME_WRITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "bot_archived",
 ]);
 
+/** A transient authority refusal stops retrying an intent once this many attempts have failed. */
+export const MAX_TRANSIENT_AUTHORITY_REFUSAL_ATTEMPTS = 5;
+
 /** H prefixes authority refusals with a machine-readable code (`not_home: ...`). */
 const homeWriteRefusalCode = (detail: string): string | null => {
   const match = /^([a-z][a-z0-9_]*):/.exec(detail);
@@ -226,6 +229,30 @@ export const isPermanentHomeWriteRefusal = (detail: string): boolean => {
   const code = homeWriteRefusalCode(detail);
   return code !== null && PERMANENT_HOME_WRITE_REFUSAL_CODES.has(code);
 };
+
+/** The local coordinator epoch, or null when this store has no recorded coordinator state. */
+const readLocalCoordinatorActiveEpoch = (
+  database: BotPersistence.BotDatabase["Service"],
+  botId: string,
+): Effect.Effect<number | null> =>
+  database
+    .transaction(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const table = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'table' AND name = 'bot_coordinator_state'
+          LIMIT 1
+        `;
+        if (table.length === 0) return null;
+        const rows = yield* sql<{ readonly active_epoch: number | null }>`
+          SELECT active_epoch FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+        `;
+        const epoch = rows[0]?.active_epoch;
+        return typeof epoch === "number" && Number.isFinite(epoch) ? epoch : null;
+      }),
+    )
+    .pipe(Effect.orElseSucceed(() => null));
 
 export interface DeliverHomeWriteIntentInput {
   readonly database: BotPersistence.BotDatabase["Service"];
@@ -333,6 +360,20 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
     if (isPermanentHomeWriteRefusal(pushed.detail)) {
       yield* recordAttempt({ status: "rejected", lastError: pushed.detail });
       return { status: "rejected", lastError: pushed.detail } satisfies BotHomeWriteAttemptResult;
+    }
+    const code = homeWriteRefusalCode(pushed.detail);
+    if (code === "epoch_mismatch" || code === "switch_mismatch") {
+      const localEpoch = yield* readLocalCoordinatorActiveEpoch(input.database, intent.botId);
+      if (localEpoch !== null && localEpoch > input.executionEpoch) {
+        const lastError = `superseded by switch: ${pushed.detail}`;
+        yield* recordAttempt({ status: "rejected", lastError });
+        return { status: "rejected", lastError } satisfies BotHomeWriteAttemptResult;
+      }
+    }
+    if (intent.attemptCount + 1 >= MAX_TRANSIENT_AUTHORITY_REFUSAL_ATTEMPTS) {
+      const lastError = `transient authority refusals exhausted (${MAX_TRANSIENT_AUTHORITY_REFUSAL_ATTEMPTS}): ${pushed.detail}`;
+      yield* recordAttempt({ status: "rejected", lastError });
+      return { status: "rejected", lastError } satisfies BotHomeWriteAttemptResult;
     }
     yield* recordAttempt({ status: "pending", lastError: pushed.detail });
     return {

@@ -1372,6 +1372,8 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               yield* Effect.logWarning("Failed to cancel PR watch wait with an invalid deadline", {
                 botId,
                 waitId: row.wait_id,
+                status: "cancel_failed",
+                rawDueAt: row.due_at,
                 reason: Cause.pretty(cancelled.cause),
               });
             }

@@ -162,11 +162,18 @@ const mcpUnauthenticatedProvider = Schema.decodeSync(ServerProvider)({
   auth: { status: "unauthenticated" },
 });
 
+const mcpEmptyCatalogProvider = Schema.decodeSync(ServerProvider)({
+  ...mcpTestProvider,
+  instanceId: ProviderInstanceId.make("empty-catalog-provider"),
+  models: [],
+});
+
 const mcpTestProviders = [
   mcpTestProvider,
   mcpDisabledProvider,
   mcpErroredProvider,
   mcpUnauthenticatedProvider,
+  mcpEmptyCatalogProvider,
 ] as const;
 
 const projectServiceStub = {
@@ -6207,6 +6214,108 @@ it.effect(
         }
         expect(runtime.threadLaunches).toHaveLength(0);
         expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch accepts an explicit modelSelection from a provider that advertises no models",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-empty-catalog-selection";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(
+          botId,
+          "empty-catalog-selection",
+        );
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const selection = {
+          instanceId: ProviderInstanceId.make("empty-catalog-provider"),
+          model: "unlisted-model",
+        };
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "empty-catalog-selection",
+            itemId,
+            chatId,
+            modelSelection: selection,
+            payload: { prompt: "Use the provider that lists no models yet" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadLaunches[0]?.modelSelection).toEqual(selection);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.modelSelection).toEqual(selection);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch validates existing_worktree.worktreePath against the project's git worktrees",
+  () =>
+    withRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const repoDir = NodePath.join(stateDir, "repo");
+        createTestGitRepo(repoDir);
+        runtime.projectWorkspaceRoots.set("project:git-repo", repoDir);
+        const botId = "bot-local-existing-worktree";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "existing-worktree");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const outsideDir = NodePath.join(stateDir, "outside-worktree");
+        NodeFS.mkdirSync(outsideDir, { recursive: true });
+        const rejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "existing-worktree-outside",
+            itemId,
+            chatId,
+            projectId: "project:git-repo",
+            workspaceRoot: repoDir,
+            workspaceStrategy: { type: "existing_worktree", worktreePath: outsideDir },
+            payload: { prompt: "Launch into an arbitrary host directory" },
+          },
+          boundScope,
+        );
+        expect(rejected.isError).toBe(true);
+        expect(declaredFailure(rejected)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(declaredFailure(rejected)?.["message"])).toContain(
+          "worktreePath must be one of the project's git worktrees",
+        );
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+
+        const worktreePath = NodePath.join(stateDir, "linked-worktree");
+        runGit(repoDir, ["worktree", "add", "-b", "feature-existing", worktreePath, "main"]);
+        const accepted = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "existing-worktree-linked",
+            itemId,
+            chatId,
+            projectId: "project:git-repo",
+            workspaceRoot: repoDir,
+            workspaceStrategy: { type: "existing_worktree", worktreePath },
+            payload: { prompt: "Launch into the registered worktree" },
+          },
+          boundScope,
+        );
+        expect(accepted.isError, JSON.stringify(declaredFailure(accepted))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        const launch = runtime.threadLaunches[0];
+        expect(launch?.workspaceStrategy.type).toBe("existing_worktree");
+        if (launch?.workspaceStrategy.type === "existing_worktree") {
+          expect(NodeFS.realpathSync(launch.workspaceStrategy.worktreePath)).toBe(
+            NodeFS.realpathSync(worktreePath),
+          );
+        }
       }),
     ),
 );

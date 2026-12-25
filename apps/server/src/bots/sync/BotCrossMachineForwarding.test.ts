@@ -33,6 +33,7 @@ import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotService from "../runtime/BotService.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
+import * as BotHomeWriteIntentDelivery from "./BotHomeWriteIntentDelivery.ts";
 import { rebindHomeAuthority } from "./BotHomeAuthority.ts";
 
 const BOT_ID = "bot-forwarding";
@@ -2721,4 +2722,104 @@ it.effect(
         assert.equal(noop._tag, "BotValidationError");
       }),
     ),
+);
+
+it.effect(
+  "a transient authority refusal is capped at five attempts and a newer local epoch supersedes the intent",
+  () =>
+    Effect.gen(function* () {
+      let refusal: "transient" | "epoch_mismatch" = "transient";
+      const peer = yield* startPeerServer((_body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        return refusal === "epoch_mismatch"
+          ? {
+              committed: false,
+              reason: "authority_rejected",
+              detail: "epoch_mismatch: bot bot-forwarding is at epoch 3, not 2",
+            }
+          : {
+              committed: false,
+              reason: "authority_rejected",
+              detail: "coordinator_unavailable: not the coordinator right now",
+            };
+      });
+      yield* withForwardingEnv(peer.url, (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          yield* repository.createBot({ botId: BOT_ID, name: "Capped Writer" });
+          yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+          const recordIntent = (clientRequestId: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                  botId: BOT_ID,
+                  path: "MEMORY.md",
+                  baseVersion: 1,
+                  content: `write ${clientRequestId}`,
+                  clientRequestId,
+                  executionEnvironmentId: LOCAL_MACHINE,
+                  executionEpoch: 2,
+                  source: "mcp",
+                }),
+              ),
+            );
+          const deliver = (intent: BotHomeWriteIntent.BotHomeWriteIntent) =>
+            BotHomeWriteIntentDelivery.deliverHomeWriteIntentAttempt({
+              database,
+              intent,
+              homeMachineId: REMOTE_MACHINE,
+              executionEpoch: 2,
+              switchId: "switch-b",
+              localMachineId: LOCAL_MACHINE,
+            });
+          const readIntent = (intentId: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.readBotHomeWriteIntentById(sql, { botId: BOT_ID, intentId }),
+              ),
+            );
+
+          let intent = yield* recordIntent("intent-transient-cap");
+          for (let attempt = 1; attempt <= 5; attempt += 1) {
+            const result = yield* deliver(intent);
+            if (attempt < 5) {
+              assert.equal(result.status, "pending");
+            } else {
+              assert.equal(result.status, "rejected");
+              if (result.status === "rejected") {
+                assert.include(result.lastError, "transient authority refusals exhausted (5)");
+              }
+            }
+            intent = (yield* readIntent(intent.intentId)) ?? intent;
+          }
+          const capped = yield* readIntent(intent.intentId);
+          assert.equal(capped?.status, "rejected");
+          assert.include(capped?.lastError ?? "", "transient authority refusals exhausted (5)");
+          assert.equal(Number(capped?.attemptCount), 5);
+
+          refusal = "epoch_mismatch";
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, ${LOCAL_MACHINE}, 3, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-c', ${LOCAL_MACHINE}
+            )
+          `;
+          const supersededIntent = yield* recordIntent("intent-superseded");
+          const superseded = yield* deliver(supersededIntent);
+          assert.equal(superseded.status, "rejected");
+          if (superseded.status === "rejected") {
+            assert.include(superseded.lastError, "superseded by switch");
+          }
+          const supersededRow = yield* readIntent(supersededIntent.intentId);
+          assert.equal(supersededRow?.status, "rejected");
+          assert.include(supersededRow?.lastError ?? "", "superseded by switch");
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
 );
