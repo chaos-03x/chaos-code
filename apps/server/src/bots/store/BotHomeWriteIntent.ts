@@ -222,15 +222,42 @@ export const noteBotHomeWriteIntentAttempt = Effect.fn("noteBotHomeWriteIntentAt
   },
 ): Effect.fn.Return<BotHomeWriteIntent | null, SqlError.SqlError> {
   const nowIso = DateTime.formatIso(yield* DateTime.now);
+  // The status move is a CAS: non-terminal answers only move a still-pending row, a commit
+  // proof may advance pending/conflict, and terminal rows keep their verdict and evidence.
+  // attempt_count still records every attempt separately from the status transition.
   const rows = yield* sql<BotHomeWriteIntentRow>`
       UPDATE bot_home_file_write_intents
-      SET status = ${input.status},
+      SET
+        status = CASE
+          WHEN ${input.status} = 'committed' AND status IN ('pending', 'conflict')
+            THEN 'committed'
+          WHEN ${input.status} <> 'committed' AND status = 'pending' THEN ${input.status}
+          ELSE status
+        END,
         attempt_count = attempt_count + 1,
-        committed_revision = COALESCE(${input.committedRevision ?? null}, committed_revision),
-        conflict_reason = ${input.conflictReason ?? null},
-        last_error = ${input.lastError ?? null},
+        committed_revision = CASE
+          WHEN ${input.status} = 'committed' AND status IN ('pending', 'conflict')
+            THEN COALESCE(${input.committedRevision ?? null}, committed_revision)
+          ELSE committed_revision
+        END,
+        conflict_reason = CASE
+          WHEN ${input.status} = 'committed' AND status IN ('pending', 'conflict')
+            THEN ${input.conflictReason ?? null}
+          WHEN ${input.status} <> 'committed' AND status = 'pending'
+            THEN ${input.conflictReason ?? null}
+          ELSE conflict_reason
+        END,
+        last_error = CASE
+          WHEN ${input.status} = 'committed' AND status IN ('pending', 'conflict')
+            THEN ${input.lastError ?? null}
+          WHEN ${input.status} <> 'committed' AND status = 'pending'
+            THEN ${input.lastError ?? null}
+          WHEN status IN ('committed', 'rejected') THEN last_error
+          ELSE COALESCE(${input.lastError ?? null}, last_error)
+        END,
         committed_at = CASE
-          WHEN ${input.status} = 'committed' THEN ${nowIso}
+          WHEN ${input.status} = 'committed' AND status IN ('pending', 'conflict')
+            THEN ${nowIso}
           ELSE committed_at
         END,
         updated_at = ${nowIso}

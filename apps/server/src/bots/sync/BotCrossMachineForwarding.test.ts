@@ -7,6 +7,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import { EnvironmentId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -142,7 +143,7 @@ const startPeerServer = (
   handler: (
     body: Readonly<Record<string, unknown>>,
     path: string,
-  ) => Readonly<Record<string, unknown>>,
+  ) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>,
 ): Effect.Effect<PeerServerHandle, ForwardingServerError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.gen(function* () {
@@ -164,9 +165,24 @@ const startPeerServer = (
                   NodeBuffer.Buffer.concat(chunks).toString("utf8"),
                 ) as Readonly<Record<string, unknown>>;
                 requests.push(body);
-                response.statusCode = 200;
-                response.setHeader("content-type", "application/json");
-                response.end(JSON.stringify(handler(body, path)));
+                void Promise.resolve()
+                  .then(() => handler(body, path))
+                  .then(
+                    (answer) => {
+                      response.statusCode = 200;
+                      response.setHeader("content-type", "application/json");
+                      response.end(JSON.stringify(answer));
+                    },
+                    (cause) => {
+                      response.statusCode = 500;
+                      response.setHeader("content-type", "application/json");
+                      response.end(
+                        JSON.stringify({
+                          error: cause instanceof Error ? cause.message : String(cause),
+                        }),
+                      );
+                    },
+                  );
               });
             });
             server.once("error", reject);
@@ -1247,6 +1263,255 @@ it.effect(
         REMOTE_MACHINE,
       );
     }),
+);
+
+it.effect("an interleaved retry that times out cannot revert a committed write intent", () =>
+  Effect.gen(function* () {
+    let arrivals = 0;
+    let resolveFirstArrived!: () => void;
+    const firstArrived = new Promise<void>((resolve) => {
+      resolveFirstArrived = resolve;
+    });
+    let resolveBothArrived!: () => void;
+    const bothArrived = new Promise<void>((resolve) => {
+      resolveBothArrived = resolve;
+    });
+    let releaseFirstResponse!: () => void;
+    const firstResponseGate = new Promise<void>((resolve) => {
+      releaseFirstResponse = resolve;
+    });
+    let releaseSecondResponse!: () => void;
+    const secondResponseGate = new Promise<void>((resolve) => {
+      releaseSecondResponse = resolve;
+    });
+    const peer = yield* startPeerServer(async (body, path) => {
+      if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+      const arrival = ++arrivals;
+      if (arrival === 1) {
+        resolveFirstArrived();
+        await firstResponseGate;
+        return { committed: true, revision: 2, replayed: false };
+      }
+      if (arrival === 2) {
+        resolveBothArrived();
+        await secondResponseGate;
+        return { committed: false, reason: "unknown", detail: "timed out" };
+      }
+      throw new Error("unexpected extra attempt");
+    });
+    yield* withForwardingEnv(
+      "http://127.0.0.1:9",
+      (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const bots = yield* BotService.BotService;
+          const workingPeerLinks = {
+            resolve: () =>
+              Effect.succeed({
+                link: {},
+                url: peer.url,
+                token: PEER_TOKEN,
+                capabilities: {},
+              }),
+          } as unknown as PeerLinks.PeerLinks["Service"];
+          yield* repository.createBot({ botId: BOT_ID, name: "Concurrent Retry" });
+          yield* repository.writeHomeFile({
+            botId: BOT_ID,
+            path: "MEMORY.md",
+            content: "before",
+          });
+          yield* sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                'switch-current', ${LOCAL_MACHINE}
+              )
+            `;
+          const intent = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                botId: BOT_ID,
+                path: "MEMORY.md",
+                content: "committed by one retry",
+                baseVersion: 1,
+                clientRequestId: "intent-interleaved-commit-timeout",
+                executionEnvironmentId: REMOTE_MACHINE,
+                executionEpoch: 2,
+                source: "mcp",
+              }),
+            ),
+          );
+          const retry = () =>
+            bots
+              .retryHomeWriteIntent({ botId: BOT_ID, intentId: intent.intentId })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+          const first = yield* retry().pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.promise(() => firstArrived);
+          const second = yield* retry().pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.promise(() => bothArrived);
+          releaseFirstResponse();
+          const firstResult = yield* Fiber.join(first);
+          assert.equal(firstResult.status, "committed");
+          assert.equal(firstResult.committedRevision, 2);
+          releaseSecondResponse();
+          const secondResult = yield* Fiber.join(second);
+          const row = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+                botId: BOT_ID,
+                intentId: intent.intentId,
+              }),
+            ),
+          );
+          assert.equal(row?.status, "committed");
+          assert.equal(row?.committedRevision, 2);
+          assert.equal(row?.attemptCount, 2);
+          assert.isNull(row?.conflictReason);
+          assert.isNull(row?.lastError);
+          assert.equal(secondResult.status, "committed");
+          assert.equal(secondResult.committedRevision, 2);
+          assert.equal(secondResult.attemptCount, 2);
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      REMOTE_MACHINE,
+    );
+  }),
+);
+
+it.effect("late retry answers after abandon keep the rejected row and the owner's evidence", () =>
+  Effect.gen(function* () {
+    interface RetryGate {
+      readonly late: "pending" | "conflict";
+      readonly arrived: Promise<void>;
+      readonly resolveArrived: () => void;
+      readonly gate: Promise<void>;
+      readonly release: () => void;
+    }
+    const gates = new Map<string, RetryGate>();
+    const peer = yield* startPeerServer(async (body, path) => {
+      if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+      if (Number(body["baseVersion"]) === Number.MAX_SAFE_INTEGER) {
+        return { committed: false, reason: "version_conflict", currentVersion: 1 };
+      }
+      const gate = gates.get(String(body["clientRequestId"]));
+      if (gate === undefined) throw new Error("unexpected write intent retry");
+      gate.resolveArrived();
+      await gate.gate;
+      return gate.late === "conflict"
+        ? { committed: false, reason: "version_conflict", currentVersion: 1 }
+        : { committed: false, reason: "unknown", detail: "timed out" };
+    });
+    yield* withForwardingEnv(
+      "http://127.0.0.1:9",
+      (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const bots = yield* BotService.BotService;
+          const workingPeerLinks = {
+            resolve: () =>
+              Effect.succeed({
+                link: {},
+                url: peer.url,
+                token: PEER_TOKEN,
+                capabilities: {},
+              }),
+          } as unknown as PeerLinks.PeerLinks["Service"];
+          yield* repository.createBot({ botId: BOT_ID, name: "Abandon In Flight" });
+          yield* repository.writeHomeFile({
+            botId: BOT_ID,
+            path: "MEMORY.md",
+            content: "before",
+          });
+          yield* sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                'switch-current', ${LOCAL_MACHINE}
+              )
+            `;
+          const runScenario = (input: {
+            readonly id: string;
+            readonly late: "pending" | "conflict";
+          }) =>
+            Effect.gen(function* () {
+              let resolveArrived!: () => void;
+              const arrived = new Promise<void>((resolve) => {
+                resolveArrived = resolve;
+              });
+              let release!: () => void;
+              const gate = new Promise<void>((resolve) => {
+                release = resolve;
+              });
+              gates.set(input.id, {
+                late: input.late,
+                arrived,
+                resolveArrived,
+                gate,
+                release,
+              });
+              const intent = yield* database.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                    botId: BOT_ID,
+                    path: "MEMORY.md",
+                    content: `proposal ${input.id}`,
+                    baseVersion: 1,
+                    clientRequestId: input.id,
+                    executionEnvironmentId: REMOTE_MACHINE,
+                    executionEpoch: 2,
+                    source: "mcp",
+                  }),
+                ),
+              );
+              const retryFiber = yield* bots
+                .retryHomeWriteIntent({ botId: BOT_ID, intentId: intent.intentId })
+                .pipe(
+                  Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks),
+                  Effect.forkChild({ startImmediately: true }),
+                );
+              yield* Effect.promise(() => arrived);
+              const abandoned = yield* bots
+                .abandonHomeWriteIntent({
+                  botId: BOT_ID,
+                  intentId: intent.intentId,
+                  note: "owner changed their mind",
+                })
+                .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+              assert.equal(abandoned.status, "rejected");
+              assert.include(abandoned.lastError ?? "", "abandoned_by_owner:");
+              assert.include(abandoned.lastError ?? "", "owner changed their mind");
+              release();
+              yield* Fiber.join(retryFiber);
+              const row = yield* database.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+                    botId: BOT_ID,
+                    intentId: intent.intentId,
+                  }),
+                ),
+              );
+              assert.equal(row?.status, "rejected");
+              assert.include(row?.lastError ?? "", "abandoned_by_owner:");
+              assert.include(row?.lastError ?? "", "owner changed their mind");
+              assert.isNull(row?.conflictReason);
+              assert.equal(row?.attemptCount, 1);
+              assert.isNull(row?.committedRevision);
+            });
+          yield* runScenario({ id: "intent-abandon-late-pending", late: "pending" });
+          yield* runScenario({ id: "intent-abandon-late-conflict", late: "conflict" });
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      REMOTE_MACHINE,
+    );
+  }),
 );
 
 it.effect(
