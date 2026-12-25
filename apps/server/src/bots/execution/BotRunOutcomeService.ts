@@ -1563,7 +1563,12 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
     const readProjection = Effect.fn("BotRunOutcomeService.readProjection")(function* (
       outcome: BotRunOutcomeRecord,
     ) {
-      const key = `${outcome.environmentId}\u0000${outcome.threadId}`;
+      // A forwarded intent row has no thread id yet; its projection is about one command, never the
+      // empty thread every other open intent shares.
+      const key =
+        outcome.threadId.length === 0
+          ? `${outcome.environmentId}\u0000command:${outcome.commandId}`
+          : `${outcome.environmentId}\u0000${outcome.threadId}`;
       const cached = projectionCache.get(key);
       if (cached !== undefined) return cached;
       const readOnce: Effect.Effect<BotNativeThreadProjection | null, unknown> = Effect.suspend(

@@ -1963,9 +1963,11 @@ export const makeBotRunOutcomeProjectionReader = (options: {
     const runOutcomes = options.runOutcomes;
     if (runOutcomes === undefined) return Effect.void;
     if (outcome.resultState !== "pending" && outcome.resultState !== "unknown") return Effect.void;
+    // Never sent and no longer eligible is not a provider failure: "the task stopped qualifying"
+    // is the ruled `interrupted` category (architecture.md §结算语义).
     const write = {
       outcomeId: outcome.outcomeId,
-      resultState: "failed" as const,
+      resultState: "interrupted" as const,
       errorCode: "forward_not_executed",
       errorMessage: reason,
       expectedRevision: outcome.resultRevision,
@@ -2103,7 +2105,9 @@ export const makeBotRunOutcomeProjectionReader = (options: {
           botId: outcome.botId,
           commandId: outcome.commandId,
           runId: outcome.answeringRunId ?? outcome.rootRunId,
-          userMessageId: outcome.userMessageId ?? `bot-switch-user-message:${outcome.commandId}`,
+          // The executor names the turn it ran by the switch convention; the row may carry a
+          // consumer's own message id (a connector keeps its platform id), so ask with B's.
+          userMessageId: `bot-switch-user-message:${outcome.commandId}`,
           issuer: options.localMachineId,
           expectedEpoch: epoch,
           switchId,
@@ -2120,19 +2124,26 @@ export const makeBotRunOutcomeProjectionReader = (options: {
       ),
     );
     if (status.state === "readable") {
+      // The scoped set is exactly this command's chain: its root carries the switch message id,
+      // a continuation has none, and the tail is what actually answered.
+      const continued = new Set(
+        status.runs.flatMap((run) => [
+          run.restartContinuationOfRunId ?? "",
+          run.usageLimitContinuationOfRunId ?? "",
+          run.manualContinuationOfRunId ?? "",
+        ]),
+      );
       const matchedRun =
         status.runs.find(
           (run) =>
-            outcome.userMessageId !== null &&
-            run.userMessageId !== null &&
-            run.userMessageId !== undefined &&
-            String(run.userMessageId) === outcome.userMessageId,
+            String(run.userMessageId ?? "") === `bot-switch-user-message:${outcome.commandId}`,
         ) ??
         status.runs.find(
           (run) =>
             (outcome.answeringRunId ?? outcome.rootRunId) !== null &&
             String(run.id) === (outcome.answeringRunId ?? outcome.rootRunId),
         ) ??
+        status.runs.findLast((run) => !continued.has(String(run.id))) ??
         (status.runs.length === 1 ? status.runs[0] : undefined);
       if (options.runOutcomes !== undefined) {
         yield* options.runOutcomes
@@ -2154,14 +2165,13 @@ export const makeBotRunOutcomeProjectionReader = (options: {
       return { runs: status.runs, messages: status.messages };
     }
     if (status.state === "not_executed") {
+      const turnServices = options.turnServices;
+      // A resend needs this machine's own turn services; without them the intent stays open
+      // instead of becoming a verdict nothing verified.
+      if (turnServices === undefined) return null;
       const eligibility = yield* resendEligibility(outcome, intent);
       if (!eligibility.eligible) {
         yield* settleNotExecuted(outcome, eligibility.reason);
-        return null;
-      }
-      const turnServices = options.turnServices;
-      if (turnServices === undefined) {
-        yield* settleNotExecuted(outcome, "no turn services are available to resend");
         return null;
       }
       const resent = yield* Effect.result(
@@ -2207,6 +2217,9 @@ export const makeBotRunOutcomeProjectionReader = (options: {
         completedAt: resent.success.settlementCompletedAt ?? null,
       });
     }
+    // An unreachable executor says nothing about the run: keep the intent open and ask again,
+    // exactly as the normal pull path keeps an unreadable projection pending.
+    if (status.state === "unreadable") return null;
     yield* markUnknown(outcome, status.reason);
     return null;
   });
