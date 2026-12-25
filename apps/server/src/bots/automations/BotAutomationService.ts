@@ -736,6 +736,10 @@ export interface BotTidyUpModelTurnInput {
   readonly prompt: string;
   /** The model run's own limit; the executor interrupts first, then settles (spec §18.8). */
   readonly timeoutMs?: number | undefined;
+  /** The MEMORY.md revision the prompt was built from; recovery checks it before applying. */
+  readonly baseVersion?: number | undefined;
+  /** The tidy-up's idempotency key, carried so a recovered apply never writes twice. */
+  readonly clientRequestId?: string | undefined;
 }
 
 /**
@@ -3338,6 +3342,10 @@ export const layerWithOptions = (
             botId,
             prompt,
             timeoutMs: BotMemoryTidyUpOps.TIDY_UP_RUN_LIMIT_MS,
+            baseVersion: input.baseVersion ?? before.revision,
+            ...(input.clientRequestId === undefined
+              ? {}
+              : { clientRequestId: input.clientRequestId }),
           });
           ops = BotMemoryTidyUpOps.parseTidyUpOpsReply(reply);
           if (ops === null) {
@@ -3359,6 +3367,64 @@ export const layerWithOptions = (
         const freshArchive = yield* repository.readHomeFile(botId, "memory/archive.md");
         const expectedVersion = input.baseVersion ?? before.revision;
         if (freshMemory.revision !== expectedVersion) {
+          // A crash between writing memory and settling the outcome can replay the exact same
+          // tidy-up. The idempotency key proves that revision was this tidy-up's own write, so
+          // return the applied result instead of applying the ops a second time; a different
+          // writer's revision still conflicts.
+          const replayRows =
+            input.clientRequestId === undefined
+              ? []
+              : yield* withSql(
+                  Effect.flatMap(
+                    SqlClient.SqlClient,
+                    (sql) =>
+                      sql<{
+                        readonly revision: number;
+                        readonly content: string;
+                      }>`
+                        SELECT revision, content FROM bot_memory_revisions
+                        WHERE bot_id = ${botId}
+                          AND client_request_id = ${input.clientRequestId}
+                          AND path = ${path}
+                        LIMIT 1
+                      `,
+                  ),
+                );
+          const replay = replayRows[0];
+          if (replay !== undefined && input.clientRequestId !== undefined) {
+            const replayRun = yield* recordTidyUpRun({
+              botId,
+              epoch: bot.activeEpoch,
+              dedupeKey: `tidy-up:${path}:${Number(replay.revision)}:${input.clientRequestId}`,
+              resultNote: "Tidy-up memory ops were already applied.",
+              slotIso: nowIso,
+              nowIso,
+              context: {
+                kind: "tidy-up",
+                path,
+                revision: Number(replay.revision),
+                previousRevision: expectedVersion,
+                content: replay.content,
+                diff: "",
+                appliedCount: 0,
+                skippedReasons: ["already applied"],
+                unchanged: true,
+                replayed: true,
+              },
+            });
+            return {
+              run: replayRun,
+              path,
+              revision: Number(replay.revision),
+              content: replay.content,
+              previousContent: before.content,
+              diff: "",
+              replayed: true,
+              unchanged: true,
+              appliedCount: 0,
+              skippedReasons: ["already applied"],
+            };
+          }
           return yield* new BotRepository.BotMemoryVersionConflictError({
             botId,
             path: "MEMORY.md",

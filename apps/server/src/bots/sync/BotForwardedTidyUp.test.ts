@@ -21,6 +21,7 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
@@ -379,6 +380,8 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
       const reply = yield* runTidyUpModelTurn({
         botId: BOT,
         prompt: "Tidy-up: tidy your memory",
+        baseVersion: 0,
+        clientRequestId: `proactive-tidy:${BOT}:due-1`,
       }).pipe(
         Effect.provideContext(
           Context.add(homeContext, PeerLinks.PeerLinks, homePeerLinks as never) as never,
@@ -413,18 +416,91 @@ it.live("a forwarded tidy-up leaves H an outcome row with the executor's settlem
       assert.equal(row?.result_state, "success");
       assert.equal(row?.final_text, TIDY_REPLY);
       assert.equal(row?.execution_environment_id, EXECUTOR);
-      const tidyRef = JSON.parse(row?.consumer_ref_json ?? "{}") as { readonly chatId?: string };
+      const tidyRef = JSON.parse(row?.consumer_ref_json ?? "{}") as {
+        readonly chatId?: string;
+        readonly baseVersion?: number;
+        readonly clientRequestId?: string;
+      };
       assert.equal(tidyRef.chatId, tidyChatId);
       const evidence = JSON.parse(row?.evidence_json ?? "{}") as {
         readonly deliveryOwed?: boolean;
         readonly lastSettlement?: { readonly completedAt?: string | null };
       };
-      assert.isUndefined(evidence.deliveryOwed, "H's own memory apply is the delivery");
+      assert.equal(
+        evidence.deliveryOwed,
+        true,
+        "the tidy-up reply still owes H's memory apply after the outcome settles",
+      );
       assert.equal(
         Date.parse(evidence.lastSettlement?.completedAt ?? ""),
         COMPLETED_AT_MILLIS,
         "the executor's end instant is part of H's settlement evidence",
       );
+      assert.equal(tidyRef.baseVersion, 0);
+      assert.equal(tidyRef.clientRequestId, `proactive-tidy:${BOT}:due-1`);
+
+      // The recovery deliverer applies the recovered reply against the recorded base version,
+      // using the tidy-up's idempotency key, and marks the delivery once.
+      const tidyApplies: Array<{
+        readonly botId: string;
+        readonly opsReplyJson?: string | undefined;
+        readonly baseVersion?: number | undefined;
+        readonly clientRequestId?: string | undefined;
+      }> = [];
+      const tidyAutomations = {
+        runTidyUp: (
+          botId: string,
+          input: {
+            readonly opsReplyJson?: string | undefined;
+            readonly baseVersion?: number | undefined;
+            readonly clientRequestId?: string | undefined;
+          },
+        ) =>
+          Effect.sync(() => {
+            tidyApplies.push({ botId, ...input });
+          }).pipe(
+            Effect.as({
+              run: { runId: "run-recovered-tidy" },
+              path: "MEMORY.md",
+              revision: 1,
+              content: "memory",
+              previousContent: "memory",
+              diff: "",
+              replayed: false,
+            } as never),
+          ),
+      } as unknown as BotAutomationService.BotAutomationService["Service"];
+      const deliverers = BotRuntimeLayer.makeBotRunOutcomeDeliverers({
+        automations: tidyAutomations,
+        database: homeDatabase,
+      });
+      const reconciled = yield* homeOutcomes.reconcileOutcomes({
+        environmentId: HOME,
+        readProjection: () => Effect.succeed(null),
+        readOutcomeProjection: () => Effect.succeed(null),
+        deliverers,
+      });
+      assert.equal(reconciled.delivered, 1);
+      assert.deepEqual(tidyApplies, [
+        {
+          botId: BOT,
+          opsReplyJson: TIDY_REPLY,
+          baseVersion: 0,
+          clientRequestId: `proactive-tidy:${BOT}:due-1`,
+        },
+      ]);
+      const deliveredRow = yield* homeOutcomes.getByCommand(row?.command_id ?? "", "automation");
+      assert.isNotNull(deliveredRow?.deliveredAt);
+      assert.equal(deliveredRow?.resultRevision, 1, "delivery never re-settles the result");
+      const again = yield* homeOutcomes.reconcileOutcomes({
+        environmentId: HOME,
+        readProjection: () => Effect.succeed(null),
+        readOutcomeProjection: () => Effect.succeed(null),
+        deliverers,
+        nowMillis: Date.UTC(2026, 11, 25),
+      });
+      assert.equal(again.delivered, 0);
+      assert.lengthOf(tidyApplies, 1, "the recovered memory apply is delivered exactly once");
 
       const homeTurnContext = yield* Effect.orDie(
         Effect.service(BotTurnContextService.BotTurnContextService).pipe(

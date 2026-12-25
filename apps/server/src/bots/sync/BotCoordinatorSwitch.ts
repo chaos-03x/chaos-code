@@ -970,7 +970,7 @@ export const readRemoteRunStatus = (
       targetMachineId: target.request.targetMachineId,
       botId: input.botId,
       commandId: input.commandId,
-      threadId: input.threadId,
+      threadId: input.threadId ?? null,
       expectedEpoch: target.request.epoch,
       switchId: target.request.switchId,
       runId: input.runId ?? null,
@@ -984,7 +984,7 @@ export const readRemoteRunStatus = (
       if (value.state === "readable") {
         return Option.some({
           state: "readable" as const,
-          threadId: value.threadId ?? input.threadId,
+          threadId: value.threadId ?? input.threadId ?? "",
           runs: (value.runs ?? []).map((run) => ({
             id: run.id,
             status: run.status,
@@ -1009,6 +1009,12 @@ export const readRemoteRunStatus = (
         return Option.some({
           state: "not_here" as const,
           reason: value.reason ?? "The run is not on this machine.",
+        });
+      }
+      if (value.state === "not_executed") {
+        return Option.some({
+          state: "not_executed" as const,
+          reason: value.reason ?? "The executor never accepted this command.",
         });
       }
       return Option.some({

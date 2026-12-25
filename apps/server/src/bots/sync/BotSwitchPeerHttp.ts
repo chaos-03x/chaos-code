@@ -15,6 +15,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
@@ -437,15 +438,16 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
         botId === null ||
         targetMachineId === null ||
         commandId === null ||
-        threadId === null ||
         expectedEpoch === null ||
         switchId === null ||
-        (input.purpose === "interrupt-run" && runId === null)
+        (input.purpose === "interrupt-run" && (threadId === null || runId === null))
       ) {
         return refusal(400, "invalid_request");
       }
       // The request must name this bot's execution on this exact thread (and, for an interrupt,
-      // this run), so a routed request can never reach an unrelated thread or run.
+      // this run), so a routed request can never reach an unrelated thread or run. A command-id
+      // run-status lookup after a crash may omit the thread; the executor resolves it from its own
+      // command receipt and checks ownership before answering.
       const verified = verifyBotSwitchRequest({
         raw: rawRequest,
         sessionIssuer: input.peer.peerEnvironmentId,
@@ -456,7 +458,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
           epoch: expectedEpoch,
           switchId,
           commandId,
-          threadId,
+          ...(threadId === null ? {} : { threadId }),
           ...(runId === null ? {} : { runId }),
         },
         nowMs,
@@ -3299,18 +3301,25 @@ export const makeReadRunStatus =
           operation: "readRunStatus",
           reason,
         });
+      const threadId = input.threadId;
+      if (threadId === undefined || threadId.trim().length === 0) {
+        return {
+          state: "unreadable" as const,
+          reason: "a run-status read needs a thread id or a resolvable command id",
+        };
+      }
       const shell = yield* options.threadManagement
-        .getThreadShell(ThreadId.make(input.threadId))
+        .getThreadShell(ThreadId.make(threadId))
         .pipe(
           Effect.mapError((cause) =>
             failure(cause instanceof Error ? cause.message : String(cause)),
           ),
         );
       if (shell === null) {
-        return { state: "not_here" as const, reason: `thread ${input.threadId} is not here` };
+        return { state: "not_here" as const, reason: `thread ${threadId} is not here` };
       }
       const projection = yield* options.threadManagement
-        .getThreadProjection(ThreadId.make(input.threadId))
+        .getThreadProjection(ThreadId.make(threadId))
         .pipe(
           Effect.mapError((cause) =>
             failure(cause instanceof Error ? cause.message : String(cause)),
@@ -3349,7 +3358,7 @@ export const makeReadRunStatus =
         // The caller named a run this thread does not have: answer about nothing, not everything.
         return {
           state: "not_here" as const,
-          reason: `thread ${input.threadId} has no run ${anchorRunId}`,
+          reason: `thread ${threadId} has no run ${anchorRunId}`,
         };
       }
       if (anchorRun === undefined) {
@@ -3357,7 +3366,7 @@ export const makeReadRunStatus =
         // caller another turn's result, so answer about nothing.
         return {
           state: "not_here" as const,
-          reason: `thread ${input.threadId} has no run for user message ${anchorUserMessageId ?? "(none)"}`,
+          reason: `thread ${threadId} has no run for user message ${anchorUserMessageId ?? "(none)"}`,
         };
       }
       const chainIds = new Set<string>([String(anchorRun.id)]);
@@ -3415,7 +3424,7 @@ export const makeReadRunStatus =
       });
       return {
         state: "readable" as const,
-        threadId: input.threadId,
+        threadId,
         runs: scopedRuns.map((run) => ({
           id: String(run.id),
           status: String(run.status),
@@ -3540,6 +3549,7 @@ export const layer = Layer.unwrap(
       ThreadManagementService.ThreadManagementService,
     );
     const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+    const commandReceipts = yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2);
     const usableDatabase =
       Option.isSome(database) && database.value.enabled ? database.value : undefined;
     const revokeLocalCoordinator =
@@ -3660,6 +3670,35 @@ export const layer = Layer.unwrap(
     const readRunStatus = Option.isNone(threadManagement)
       ? undefined
       : makeReadRunStatus({ localMachineId, threadManagement: threadManagement.value });
+    const resolveRunThread = Option.isNone(commandReceipts)
+      ? undefined
+      : (input: { readonly botId: string; readonly commandId: string }) =>
+          commandReceipts.value.getByCommandId(CommandId.make(input.commandId)).pipe(
+            Effect.map((receipt) =>
+              Option.match(receipt, {
+                onNone: () => ({
+                  state: "not_executed" as const,
+                  reason: `this machine has no accepted command receipt for ${input.commandId}`,
+                }),
+                onSome: (found) =>
+                  found.status === "rejected"
+                    ? {
+                        state: "not_executed" as const,
+                        reason: `command ${input.commandId} was rejected and never executed`,
+                      }
+                    : {
+                        state: "found" as const,
+                        threadId: String(found.threadId),
+                      },
+              }),
+            ),
+            Effect.catch((cause) =>
+              Effect.succeed({
+                state: "unreadable" as const,
+                reason: `command receipt lookup failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              }),
+            ),
+          );
     const interruptRun = Option.isNone(threadManagement)
       ? undefined
       : makeInterruptRun({ localMachineId, threadManagement: threadManagement.value });
@@ -3690,6 +3729,7 @@ export const layer = Layer.unwrap(
       ...(usableDatabase === undefined
         ? {}
         : { threadBelongsToBot: makeThreadBelongsToBot(usableDatabase, localMachineId) }),
+      ...(resolveRunThread === undefined ? {} : { resolveRunThread }),
     });
     return Layer.mergeAll(
       route(BOT_SWITCH_PROBE_PATH, handler, { allowReadOnly: true, requireIdentity: false }),

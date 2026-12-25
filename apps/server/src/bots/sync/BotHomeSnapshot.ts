@@ -405,6 +405,18 @@ export interface BotSwitchPeerHttpHandlerOptions {
     readonly botId: string;
     readonly threadId: string;
   }) => Effect.Effect<boolean>;
+  /**
+   * Resolves the native thread a command id was accepted on (from the command receipt store), for
+   * a restricted command-id-only run-status query after H lost the thread id in a crash.
+   */
+  readonly resolveRunThread?: (input: {
+    readonly botId: string;
+    readonly commandId: string;
+  }) => Effect.Effect<
+    | { readonly state: "found"; readonly threadId: string }
+    | { readonly state: "not_executed"; readonly reason: string }
+    | { readonly state: "unreadable"; readonly reason: string }
+  >;
   /** Commits one structured Home write intent from the machine that executed the turn. */
   readonly commitHomeWriteIntent?: (
     input: BotSwitchPeerHomeWriteIntentInput,
@@ -536,7 +548,8 @@ export interface BotSwitchPeerExecuteTurnResult extends BotSwitchPeerExecuteLoca
 export interface BotSwitchPeerRunStatusInput {
   readonly botId: string;
   readonly commandId: string;
-  readonly threadId: string;
+  /** Known native thread, or absent for a restricted command-id-only lookup after a crash. */
+  readonly threadId?: string | undefined;
   readonly runId?: string | null | undefined;
   readonly userMessageId?: string | null | undefined;
   /** The verified request's switch, when this call was authorized for one. */
@@ -574,7 +587,9 @@ export type BotSwitchPeerRunStatusOutput =
       }>;
     }
   | { readonly state: "unreadable"; readonly reason: string }
-  | { readonly state: "not_here"; readonly reason: string };
+  | { readonly state: "not_here"; readonly reason: string }
+  /** The executor's own command store has no accepted command for this id: never executed. */
+  | { readonly state: "not_executed"; readonly reason: string };
 
 export interface BotSwitchPeerInterruptRunInput {
   readonly botId: string;
@@ -2134,7 +2149,7 @@ const RunStatusRequestPayloadSchema = Schema.Struct({
   targetMachineId: Schema.String,
   botId: Schema.String,
   commandId: Schema.String,
-  threadId: Schema.String,
+  threadId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   expectedEpoch: Schema.Int,
   switchId: Schema.String,
   runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -2841,7 +2856,11 @@ export const createBotSwitchPeerHttpHandler = (
       }
       const unsafeBotId = rejectUnsafeBotId(payload.botId);
       if (unsafeBotId !== null) return unsafeBotId;
-      if (!isBotSwitchPeerIdSafe(payload.threadId)) {
+      const requestedThreadId =
+        payload.threadId === null || payload.threadId === undefined || payload.threadId === ""
+          ? null
+          : payload.threadId;
+      if (requestedThreadId !== null && !isBotSwitchPeerIdSafe(requestedThreadId)) {
         return peerHttpResponse(400, { error: "invalid_thread_id" });
       }
       // A verified envelope is required: without it the only thing standing between a linked
@@ -2851,14 +2870,36 @@ export const createBotSwitchPeerHttpHandler = (
       if (options.readRunStatus === undefined) {
         return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
       }
-      const owned = yield* requiresBotOwnedThread(options, payload.botId, payload.threadId);
+      let threadId = requestedThreadId;
+      if (threadId === null) {
+        // H lost the native thread id in a crash. The verified command id can only resolve the
+        // thread the executor itself accepted that command on, never a caller-named thread.
+        if (options.resolveRunThread === undefined) {
+          return peerHttpResponse(200, {
+            state: "unreadable",
+            reason: "this machine cannot resolve a command id to a thread",
+          } satisfies BotSwitchPeerRunStatusOutput);
+        }
+        const resolved = yield* options.resolveRunThread({
+          botId: payload.botId,
+          commandId: payload.commandId,
+        });
+        if (resolved.state !== "found") {
+          return peerHttpResponse(200, resolved satisfies BotSwitchPeerRunStatusOutput);
+        }
+        threadId = resolved.threadId;
+        if (!isBotSwitchPeerIdSafe(threadId)) {
+          return peerHttpResponse(400, { error: "invalid_thread_id" });
+        }
+      }
+      const owned = yield* requiresBotOwnedThread(options, payload.botId, threadId);
       if (isPeerResponse(owned)) return owned;
       const output = yield* options.readRunStatus({
         botId: payload.botId,
         commandId: payload.commandId,
-        threadId: payload.threadId,
+        threadId,
         runId: payload.runId ?? null,
-        userMessageId: payload.userMessageId ?? null,
+        userMessageId: payload.userMessageId ?? `bot-switch-user-message:${payload.commandId}`,
         expectedEpoch: verifiedRequest.epoch,
         switchId: verifiedRequest.switchId,
         issuer: verifiedRequest.issuer,
