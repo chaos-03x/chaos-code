@@ -2920,6 +2920,72 @@ it.effect("undoes bot memory revisions idempotently with clientRequestId", () =>
   ),
 );
 
+it.effect(
+  "replaying an old memory undo after a newer write keeps the newer revision and snapshot on Home",
+  () =>
+    withRuntimeDir((_stateDir) =>
+      Effect.gen(function* () {
+        const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+        const botId = "bot-undo-replay";
+        yield* seedBot(botId, 1);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          epoch: 1,
+        });
+        const first = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "replay-write-1", path: memoryPath, content: "# v1", baseVersion: 0 },
+          boundScope,
+        );
+        expect(first.isError).toBe(false);
+        const second = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "replay-write-2", path: memoryPath, content: "# v2", baseVersion: 1 },
+          boundScope,
+        );
+        expect(second.isError).toBe(false);
+        const undo = yield* callTool(
+          "bot_memory_undo",
+          { clientRequestId: "replay-undo-1", revision: 1 },
+          boundScope,
+        );
+        expect(undo.isError, JSON.stringify(declaredFailure(undo))).toBe(false);
+        expect(undo.structuredContent).toMatchObject({
+          revision: 3,
+          content: "# v1",
+          replayed: false,
+        });
+        const newest = yield* callTool(
+          "bot_memory_write",
+          { clientRequestId: "replay-write-3", path: memoryPath, content: "# v4", baseVersion: 3 },
+          boundScope,
+        );
+        expect(newest.isError, JSON.stringify(declaredFailure(newest))).toBe(false);
+        expect(newest.structuredContent).toMatchObject({ revision: 4, content: "# v4" });
+
+        const replay = yield* callTool(
+          "bot_memory_undo",
+          { clientRequestId: "replay-undo-1", revision: 1 },
+          boundScope,
+        );
+        expect(replay.isError, JSON.stringify(declaredFailure(replay))).toBe(false);
+        expect(replay.structuredContent).toMatchObject({
+          revision: 3,
+          content: "# v1",
+          replayed: true,
+        });
+
+        const read = yield* callTool("bot_memory_read", { path: memoryPath }, boundScope);
+        expect(read.structuredContent).toMatchObject({ revision: 4, content: "# v4" });
+        const snapshotFile = Option.getOrThrow(yield* snapshot.readFile(botId, memoryPath));
+        expect(snapshotFile.content).toBe("# v4");
+        expect((yield* snapshot.exportSnapshotManifest(botId)).version).toBe(4);
+      }),
+    ),
+);
+
 it.effect("opens, lists and resets chats on the bound bot", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
@@ -7389,6 +7455,113 @@ it.live(
         expect(yield* countWorkers(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
         expect(yield* countSuggestions(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
         expect(yield* countItemComments(itemId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live(
+  "replaying an old remote memory undo after a newer write keeps the newer revision and snapshot on B",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-undo-replay";
+        const chatId = "chat-remote-undo-replay";
+        const remoteMemoryPath = "MEMORY.md";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const first = yield* b.callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "remote-replay-write-1",
+            path: remoteMemoryPath,
+            content: "# v1",
+            baseVersion: 0,
+          },
+          bScope,
+        );
+        expect(first.isError, JSON.stringify(declaredFailure(first))).toBe(false);
+        expect(first.structuredContent).toMatchObject({ revision: 1, content: "# v1" });
+        const second = yield* b.callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "remote-replay-write-2",
+            path: remoteMemoryPath,
+            content: "# v2",
+            baseVersion: 1,
+          },
+          bScope,
+        );
+        expect(second.isError, JSON.stringify(declaredFailure(second))).toBe(false);
+        expect(second.structuredContent).toMatchObject({ revision: 2, content: "# v2" });
+        const undo = yield* b.callTool(
+          "bot_memory_undo",
+          { clientRequestId: "remote-replay-undo-1", revision: 1 },
+          bScope,
+        );
+        expect(undo.isError, JSON.stringify(declaredFailure(undo))).toBe(false);
+        expect(undo.structuredContent).toMatchObject({
+          revision: 3,
+          content: "# v1",
+          replayed: false,
+        });
+        const newest = yield* b.callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "remote-replay-write-3",
+            path: remoteMemoryPath,
+            content: "# v4",
+            baseVersion: 3,
+          },
+          bScope,
+        );
+        expect(newest.isError, JSON.stringify(declaredFailure(newest))).toBe(false);
+        expect(newest.structuredContent).toMatchObject({ revision: 4, content: "# v4" });
+
+        const replay = yield* b.callTool(
+          "bot_memory_undo",
+          { clientRequestId: "remote-replay-undo-1", revision: 1 },
+          bScope,
+        );
+        expect(replay.isError, JSON.stringify(declaredFailure(replay))).toBe(false);
+        expect(replay.structuredContent).toMatchObject({
+          revision: 3,
+          content: "# v1",
+          replayed: true,
+        });
+
+        const read = yield* b.callTool("bot_memory_read", { path: remoteMemoryPath }, bScope);
+        expect(read.isError).toBe(false);
+        expect(read.structuredContent).toMatchObject({ revision: 4, content: "# v4" });
+        const bSnapshot = yield* Effect.service(BotHomeSnapshot.BotHomeSnapshot).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        expect(Option.getOrThrow(yield* bSnapshot.readFile(botId, remoteMemoryPath)).content).toBe(
+          "# v4",
+        );
+        expect((yield* bSnapshot.exportSnapshotManifest(botId)).version).toBe(4);
+        const hRow = yield* h.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly content: string; readonly revision: number }>`
+              SELECT content, revision FROM bot_home_files
+              WHERE bot_id = ${botId} AND path = ${remoteMemoryPath} LIMIT 1
+            `,
+          ),
+        );
+        expect(hRow[0]).toMatchObject({ content: "# v4", revision: 4 });
       }),
     ),
 );

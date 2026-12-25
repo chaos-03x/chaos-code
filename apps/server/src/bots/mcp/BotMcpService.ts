@@ -2294,7 +2294,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     return result.result as A;
   });
 
-  const withHomeRoutedBot = Effect.fn("BotMcpService.withHomeRoutedBot")(function* <
+  const withHomeRoutedBotDetailed = Effect.fn("BotMcpService.withHomeRoutedBotDetailed")(function* <
     A,
     E extends OrchestratorMcpFailure | SqlError,
   >(
@@ -2304,7 +2304,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     runLocal: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
     options?: { readonly access?: BotMcpBindingAccess | undefined },
-  ): Effect.fn.Return<A, OrchestratorMcpFailure> {
+  ): Effect.fn.Return<
+    { readonly kind: "local"; readonly value: A } | { readonly kind: "remote"; readonly value: A },
+    OrchestratorMcpFailure
+  > {
     const outcome = yield* database
       .transaction(
         Effect.gen(function* () {
@@ -2327,8 +2330,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         }),
       )
       .pipe(Effect.mapError(mapStorageFailure));
-    if (outcome.kind === "local") return outcome.value;
-    return yield* forwardHomeMcp<A>({
+    if (outcome.kind === "local") return { kind: "local" as const, value: outcome.value };
+    const value = yield* forwardHomeMcp<A>({
       operation,
       mode,
       scope,
@@ -2336,6 +2339,29 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       authority: outcome.authority,
       payload: input,
     });
+    return { kind: "remote" as const, value };
+  });
+
+  const withHomeRoutedBot = Effect.fn("BotMcpService.withHomeRoutedBot")(function* <
+    A,
+    E extends OrchestratorMcpFailure | SqlError,
+  >(
+    operation: BotHomeSnapshot.BotHomeMcpOperation,
+    mode: "read" | "write",
+    scope: McpInvocationContext.McpInvocationScope,
+    input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
+    runLocal: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
+    options?: { readonly access?: BotMcpBindingAccess | undefined },
+  ): Effect.fn.Return<A, OrchestratorMcpFailure> {
+    const routed = yield* withHomeRoutedBotDetailed(
+      operation,
+      mode,
+      scope,
+      input,
+      runLocal,
+      options,
+    );
+    return routed.value;
   });
 
   const authorizeHomeRouted = (
@@ -2883,16 +2909,55 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     };
   });
 
+  const syncUndoSnapshotIfCurrent = Effect.fnUntraced(function* (undone: BotMemoryUndoResult) {
+    const rows = yield* database
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly revision: number; readonly content: string }>`
+            SELECT revision, content
+            FROM bot_home_files
+            WHERE bot_id = ${undone.botId} AND path = ${undone.path}
+            LIMIT 1
+          `,
+        ),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+    const current = rows[0];
+    if (
+      current === undefined ||
+      Number(current.revision) !== Number(undone.revision) ||
+      current.content !== undone.content
+    ) {
+      return;
+    }
+    yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
+  });
+
   const undoMemory = Effect.fn("BotMcpService.undoMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotMemoryUndoInput,
   ) {
-    const undone = yield* withHomeRoutedBot("memory.undo", "write", scope, input, (sql, binding) =>
-      undoMemoryWithSql(sql, binding, input),
+    const routed = yield* withHomeRoutedBotDetailed(
+      "memory.undo",
+      "write",
+      scope,
+      input,
+      (sql, binding) => undoMemoryWithSql(sql, binding, input),
     );
+    const undone = routed.value;
+    if (routed.kind === "local") {
+      // Local undo already wrote bot_home_files atomically inside undoMemoryWithSql. Only sync
+      // the snapshot when this undo is still the file's current revision, so replaying an old
+      // undo after a newer write never rolls the snapshot back.
+      yield* syncUndoSnapshotIfCurrent(undone);
+      return undone;
+    }
     // A remote undo runs on Home; mirror its returned content and revision into this machine's
     // read-only bot_home_files copy so bot_memory_read here immediately sees the reverted file
-    // and the next write's baseVersion matches Home. Local undo already wrote the same row.
+    // and the next write's baseVersion matches Home. Guard the upsert so replaying an old undo
+    // after a newer write never rolls the mirror back.
     yield* database
       .transaction(
         Effect.flatMap(
@@ -2907,12 +2972,12 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               content = excluded.content,
               updated_at = excluded.updated_at,
               revision = excluded.revision
+            WHERE excluded.revision > bot_home_files.revision
           `,
         ),
       )
       .pipe(Effect.mapError(mapStorageFailure));
-    // Same as writeMemory: a replay re-syncs, which is a no-op unless an earlier sync failed.
-    yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
+    yield* syncUndoSnapshotIfCurrent(undone);
     return undone;
   });
 
@@ -4613,7 +4678,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             Schema.decodeUnknownOption(BotMemoryUndoInput),
           );
           const undone = yield* runSql((sql) => undoMemoryWithSql(sql, binding, payload));
-          yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
+          yield* syncUndoSnapshotIfCurrent(undone);
           return undone;
         }
         case "chat.list": {
