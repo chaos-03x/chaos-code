@@ -516,6 +516,35 @@ it.effect(
           (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
           "Fresh proposal\n",
         );
+
+        // A pending row whose clientRequestId Home already committed cannot be abandoned either.
+        const committedMeanwhile = yield* recordIntent({
+          baseVersion: 3,
+          content: "Committed meanwhile\n",
+          clientRequestId: "intent-committed-meanwhile",
+        });
+        const commitMeanwhile = yield* commitDirectly({
+          clientRequestId: "intent-committed-meanwhile",
+          baseVersion: 3,
+          content: "Committed meanwhile\n",
+        });
+        assert.equal(commitMeanwhile.status, "committed");
+        const abandonVerifiedCommitted = yield* Effect.exit(
+          client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: committedMeanwhile.intentId,
+            note: "nope",
+          }),
+        );
+        expectFailureTag(abandonVerifiedCommitted, "BotConflictError");
+        const verifiedRow = yield* readIntentRow(committedMeanwhile.intentId);
+        assert.equal(verifiedRow?.status, "committed");
+        assert.equal(verifiedRow?.committedRevision, 4);
+        assert.equal(verifiedRow?.lastError, null);
+        assert.equal(
+          (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          "Committed meanwhile\n",
+        );
       }),
     ),
 );
@@ -616,6 +645,167 @@ it.effect(
               capabilities: {},
               fetchImpl,
             }),
+        } as unknown as PeerLinks.PeerLinks["Service"],
+      },
+    );
+  },
+);
+
+it.effect(
+  "verifies commit status before abandoning a cross-machine Home write intent over the bot RPC",
+  () => {
+    const requests: Array<Readonly<Record<string, unknown>>> = [];
+    let reachable = false;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Readonly<Record<string, unknown>>;
+      requests.push(payload);
+      if (payload["clientRequestId"] === "intent-rpc-committed") {
+        return new Response(JSON.stringify({ committed: true, revision: 2, replayed: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ committed: false, reason: "version_conflict", currentVersion: 1 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    return withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const database = yield* BotDatabase.BotDatabase;
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Abandon Bot" });
+          const botId = created.bot.botId;
+          yield* client[WS_METHODS.botHomeFileWrite]({
+            botId,
+            path: "MEMORY.md",
+            content: "Home v1\n",
+            clientRequestId: "remote-abandon-home-1",
+          });
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                  'switch-current', 'machine-h'
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id
+              `,
+            ),
+          );
+          const recordIntent = (clientRequestId: string, content: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                  botId,
+                  path: "MEMORY.md",
+                  baseVersion: 1,
+                  content,
+                  clientRequestId,
+                  executionEnvironmentId: "machine-b",
+                  executionEpoch: 1,
+                  source: "mcp",
+                }),
+              ),
+            );
+          const readIntentRow = (intentId: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.readBotHomeWriteIntentById(sql, { botId, intentId }),
+              ),
+            );
+
+          // Home unreachable: abandon is allowed with an explicit unverified note and no write.
+          const unreachable = yield* recordIntent("intent-rpc-unreachable", "never delivered\n");
+          const abandonedUnverified = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: unreachable.intentId,
+            note: "drop",
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandonedUnverified);
+          assert.equal(abandonedUnverified.intent.status, "rejected");
+          assert.include(abandonedUnverified.intent.lastError ?? "", "abandoned_by_owner: drop");
+          assert.include(
+            abandonedUnverified.intent.lastError ?? "",
+            "commit status could not be verified",
+          );
+          assert.include(abandonedUnverified.intent.lastError ?? "", "提交状态未能核实");
+          assert.lengthOf(requests, 0);
+
+          reachable = true;
+
+          // Home already committed this intent: abandon is refused and the row says committed.
+          const committed = yield* recordIntent("intent-rpc-committed", "already on home\n");
+          const refused = yield* Effect.exit(
+            client[WS_METHODS.botHomeWriteIntentAbandon]({
+              botId,
+              intentId: committed.intentId,
+              note: "no",
+            }),
+          );
+          expectFailureTag(refused, "BotConflictError");
+          const committedRow = yield* readIntentRow(committed.intentId);
+          assert.equal(committedRow?.status, "committed");
+          assert.equal(committedRow?.committedRevision, 2);
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "Home v1\n",
+          );
+
+          // Home reachable but uncommitted: the status probe never commits, so abandon succeeds.
+          const uncommitted = yield* recordIntent("intent-rpc-uncommitted", "never committed\n");
+          const abandonedReachable = yield* client[WS_METHODS.botHomeWriteIntentAbandon]({
+            botId,
+            intentId: uncommitted.intentId,
+            note: "not needed",
+          });
+          decodeWire(WS_METHODS.botHomeWriteIntentAbandon, abandonedReachable);
+          assert.equal(abandonedReachable.intent.status, "rejected");
+          assert.include(
+            abandonedReachable.intent.lastError ?? "",
+            "abandoned_by_owner: not needed",
+          );
+          assert.notInclude(abandonedReachable.intent.lastError ?? "", "could not be verified");
+          assert.lengthOf(requests, 2);
+          assert.equal(requests[1]?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+            "Home v1\n",
+          );
+        }),
+      {
+        environmentId: EnvironmentId.make("machine-b"),
+        peerLinks: {
+          resolve: () =>
+            reachable
+              ? Effect.succeed({
+                  link: {},
+                  url: "http://home.test",
+                  token: "peer-token",
+                  capabilities: {},
+                  fetchImpl,
+                })
+              : Effect.fail(
+                  new PeerLinkError({
+                    reason: "unknown_link",
+                    message: "No peer link is stored for machine-h.",
+                  }),
+                ),
         } as unknown as PeerLinks.PeerLinks["Service"],
       },
     );

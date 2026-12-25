@@ -1250,6 +1250,192 @@ it.effect(
 );
 
 it.effect(
+  "abandon verifies the commit result first: refuses committed writes and marks unreachable checks",
+  () =>
+    Effect.gen(function* () {
+      const homeRevisions: Array<{
+        readonly clientRequestId: string;
+        readonly path: string;
+        readonly content: string;
+        readonly revision: number;
+      }> = [];
+      let homeVersion = 1;
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        const clientRequestId = String(body["clientRequestId"]);
+        const content = String(body["content"]);
+        const existing = homeRevisions.find(
+          (revision) => revision.clientRequestId === clientRequestId,
+        );
+        if (existing !== undefined) {
+          if (existing.path === String(body["path"]) && existing.content === content) {
+            return { committed: true, revision: existing.revision, replayed: true };
+          }
+          return { committed: false, reason: "version_conflict", currentVersion: homeVersion };
+        }
+        if (Number(body["baseVersion"]) !== homeVersion) {
+          return { committed: false, reason: "version_conflict", currentVersion: homeVersion };
+        }
+        homeVersion += 1;
+        homeRevisions.push({
+          clientRequestId,
+          path: String(body["path"]),
+          content,
+          revision: homeVersion,
+        });
+        return { committed: true, revision: homeVersion, replayed: false };
+      });
+      yield* withForwardingEnv(
+        "http://127.0.0.1:9",
+        (env) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const database = yield* BotPersistence.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const workingPeerLinks = {
+              resolve: () =>
+                Effect.succeed({
+                  link: {},
+                  url: peer.url,
+                  token: PEER_TOKEN,
+                  capabilities: {},
+                }),
+            } as unknown as PeerLinks.PeerLinks["Service"];
+            yield* repository.createBot({ botId: BOT_ID, name: "Abandon On Executor" });
+            yield* repository.writeHomeFile({
+              botId: BOT_ID,
+              path: "MEMORY.md",
+              content: "before",
+            });
+            yield* sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                'switch-current', ${LOCAL_MACHINE}
+              )
+            `;
+            const recordIntent = (input: {
+              readonly clientRequestId: string;
+              readonly content: string;
+              readonly baseVersion: number;
+            }) =>
+              database.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                    botId: BOT_ID,
+                    path: "MEMORY.md",
+                    content: input.content,
+                    baseVersion: input.baseVersion,
+                    clientRequestId: input.clientRequestId,
+                    executionEnvironmentId: REMOTE_MACHINE,
+                    executionEpoch: 1,
+                    source: "mcp",
+                  }),
+                ),
+              );
+
+            // Home unreachable: abandon is allowed, but the note records that commit status could
+            // not be verified and Home is still untouched.
+            const unreachableIntent = yield* recordIntent({
+              clientRequestId: "intent-abandon-unreachable",
+              content: "never sent",
+              baseVersion: 1,
+            });
+            const abandonedUnreachable = yield* bots.abandonHomeWriteIntent({
+              botId: BOT_ID,
+              intentId: unreachableIntent.intentId,
+              note: "drop it",
+            });
+            assert.equal(abandonedUnreachable.status, "rejected");
+            assert.include(abandonedUnreachable.lastError ?? "", "abandoned_by_owner: drop it");
+            assert.include(
+              abandonedUnreachable.lastError ?? "",
+              "commit status could not be verified",
+            );
+            assert.include(abandonedUnreachable.lastError ?? "", "提交状态未能核实");
+            assert.lengthOf(homeRevisions, 0);
+            const beforeReachable = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(beforeReachable.content, "before");
+            assert.equal(beforeReachable.revision, 1);
+
+            // Home reachable and the write was never committed: the probe does not commit it, so
+            // abandon succeeds without touching Home.
+            const uncommittedIntent = yield* recordIntent({
+              clientRequestId: "intent-abandon-reachable",
+              content: "also never sent",
+              baseVersion: 1,
+            });
+            const abandonedReachable = yield* bots
+              .abandonHomeWriteIntent({
+                botId: BOT_ID,
+                intentId: uncommittedIntent.intentId,
+                note: "not wanted",
+              })
+              .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks));
+            assert.equal(abandonedReachable.status, "rejected");
+            assert.include(abandonedReachable.lastError ?? "", "abandoned_by_owner: not wanted");
+            assert.notInclude(abandonedReachable.lastError ?? "", "could not be verified");
+            assert.lengthOf(peer.requests, 1);
+            assert.equal(peer.requests[0]?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+            assert.lengthOf(homeRevisions, 0);
+            const afterProbe = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(afterProbe.content, "before");
+            assert.equal(afterProbe.revision, 1);
+
+            // Home already committed this clientRequestId: abandon is refused, the row is marked
+            // committed, and no second revision is created.
+            homeRevisions.push({
+              clientRequestId: "intent-abandon-committed",
+              path: "MEMORY.md",
+              content: "already committed",
+              revision: 2,
+            });
+            homeVersion = 2;
+            const committedIntent = yield* recordIntent({
+              clientRequestId: "intent-abandon-committed",
+              content: "already committed",
+              baseVersion: 1,
+            });
+            const refused = yield* Effect.flip(
+              bots
+                .abandonHomeWriteIntent({
+                  botId: BOT_ID,
+                  intentId: committedIntent.intentId,
+                  note: "try to abandon",
+                })
+                .pipe(Effect.provideService(PeerLinks.PeerLinks, workingPeerLinks)),
+            );
+            assert.equal(refused._tag, "BotConflictError");
+            if (refused._tag === "BotConflictError") {
+              assert.include(refused.message, "already committed");
+              assert.notInclude(refused.message.toLowerCase(), "undo");
+            }
+            const committedRow = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.readBotHomeWriteIntentById(sql, {
+                  botId: BOT_ID,
+                  intentId: committedIntent.intentId,
+                }),
+              ),
+            );
+            assert.equal(committedRow?.status, "committed");
+            assert.equal(committedRow?.committedRevision, 2);
+            assert.lengthOf(homeRevisions, 1);
+            assert.equal(peer.requests.at(-1)?.["baseVersion"], Number.MAX_SAFE_INTEGER);
+            const afterRefusal = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(afterRefusal.content, "before");
+            assert.equal(afterRefusal.revision, 1);
+            assert.isTrue(env.stateDir.length > 0);
+          }),
+        REMOTE_MACHINE,
+      );
+    }),
+);
+
+it.effect(
   "a write intent whose Home is unreachable is not reported as success and stays recoverable",
   () =>
     Effect.gen(function* () {
