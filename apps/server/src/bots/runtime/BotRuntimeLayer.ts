@@ -2194,36 +2194,39 @@ export const makeBotRunOutcomeProjectionReader = (options: {
         );
         return null;
       }
+      // Only a pending row can durably record an attempt. An `unknown` row has nowhere to put the
+      // marker, so sending from it could never be capped; it waits for real evidence instead.
+      if (outcome.resultState !== "pending") return null;
       const eligibility = yield* resendEligibility(outcome, intent);
       if (!eligibility.eligible) {
         yield* settleNotExecuted(outcome, eligibility.reason);
         return null;
       }
-      // Durable before the wire: a crash inside the resend must still leave the cap behind, or
-      // the next scan would resend the same command again.
-      if (options.runOutcomes !== undefined) {
-        yield* options.runOutcomes
-          .registerPending({
-            botId: outcome.botId,
-            environmentId: outcome.environmentId,
-            threadId: outcome.threadId,
-            commandId: outcome.commandId,
-            userMessageId: outcome.userMessageId,
-            consumerKind: outcome.consumerKind,
-            consumerRef: outcome.consumerRef,
-            executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
-            executionEpoch: outcome.executionEpoch,
-            executionGeneration: outcome.executionGeneration,
-            evidence: {
-              forwardIntent: {
-                ...intent,
-                resendAttempts: 1,
-                resentAt: DateTime.formatIso(yield* DateTime.now),
-              },
+      // The cap must be durable before the wire: without the outcome store there is nowhere to
+      // record it, and a failed write leaves the same hole, so neither may send.
+      if (options.runOutcomes === undefined) return null;
+      const marked = yield* Effect.result(
+        options.runOutcomes.registerPending({
+          botId: outcome.botId,
+          environmentId: outcome.environmentId,
+          threadId: outcome.threadId,
+          commandId: outcome.commandId,
+          userMessageId: outcome.userMessageId,
+          consumerKind: outcome.consumerKind,
+          consumerRef: outcome.consumerRef,
+          executionEnvironmentId: outcome.executionEnvironmentId ?? outcome.environmentId,
+          executionEpoch: outcome.executionEpoch,
+          executionGeneration: outcome.executionGeneration,
+          evidence: {
+            forwardIntent: {
+              ...intent,
+              resendAttempts: 1,
+              resentAt: DateTime.formatIso(yield* DateTime.now),
             },
-          })
-          .pipe(Effect.ignore);
-      }
+          },
+        }),
+      );
+      if (marked._tag === "Failure") return null;
       const resent = yield* Effect.result(
         executeBotTurnWithServices(turnServices, {
           botId: outcome.botId,
