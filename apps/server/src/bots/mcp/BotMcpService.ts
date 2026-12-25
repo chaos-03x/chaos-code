@@ -3831,6 +3831,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         botId: binding.botId,
         workerId: input.workerId,
         body: input.body,
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
         ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
         ...(input.deliveryChatId === undefined
           ? {}
@@ -3851,7 +3852,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       chatId: result.chatId,
       destination: result.destination,
       handedOver: result.handedOver,
-      delivered: true,
+      delivered: result.wakeDelivered,
       retainedOnly: result.retainedOnly,
     } satisfies BotWorkerReportResult;
   });

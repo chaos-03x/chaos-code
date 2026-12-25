@@ -4598,6 +4598,53 @@ const handoffNotificationText = (payload: Record<string, unknown>): string | nul
     .join("\n");
 };
 
+interface WorkerReportWakePayload {
+  readonly workerId: string;
+  readonly itemId: string;
+  readonly kind: "completed" | "failed" | "needs_input";
+  readonly body: string;
+  readonly explicitDeliveryChatId: string | null;
+}
+
+const parseWorkerReportWakePayload = (
+  payload: Record<string, unknown>,
+): WorkerReportWakePayload | null => {
+  const workerId = typeof payload.workerId === "string" ? payload.workerId.trim() : "";
+  const itemId = typeof payload.itemId === "string" ? payload.itemId.trim() : "";
+  const kind = payload.kind;
+  const body = typeof payload.body === "string" ? payload.body.trim() : "";
+  const explicitDeliveryChatId =
+    typeof payload.explicitDeliveryChatId === "string" &&
+    payload.explicitDeliveryChatId.trim().length > 0
+      ? payload.explicitDeliveryChatId.trim()
+      : null;
+  if (
+    workerId.length === 0 ||
+    itemId.length === 0 ||
+    body.length === 0 ||
+    (kind !== "completed" && kind !== "failed" && kind !== "needs_input")
+  ) {
+    return null;
+  }
+  return { workerId, itemId, kind, body, explicitDeliveryChatId };
+};
+
+const workerReportWakeText = (payload: WorkerReportWakePayload): string =>
+  [
+    payload.kind === "completed"
+      ? "A tracked worker completed its work."
+      : payload.kind === "failed"
+        ? "A tracked worker failed to complete its work."
+        : "A tracked worker needs input before it can continue.",
+    "Read the item for the full context; the report is recorded there.",
+    payload.kind === "needs_input"
+      ? "If the owner must answer, ask them with bot_ask_owner."
+      : "Decide the next step and reply in this chat when the owner should hear the result.",
+    `Worker: ${payload.workerId}`,
+    `Item: ${payload.itemId}`,
+    `Worker report:\n${payload.body}`,
+  ].join("\n");
+
 const CHAT_CLOSE_SUMMARY_REASONS: Readonly<Record<string, string>> = {
   closed: "the user closed it",
   archived: "the user archived it",
@@ -4947,6 +4994,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   const threadManagement = Option.getOrUndefined(threadManagementOpt);
   const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
   const botGroups = yield* BotGroupService.BotGroupService;
+  const botConversation = yield* BotConversationService.BotConversationService;
+  const turnContext = yield* BotTurnContextService.BotTurnContextService;
   const connectorHost = Option.getOrUndefined(
     yield* Effect.serviceOption(LocalConnectorHostService.LocalConnectorHostService),
   );
@@ -5154,6 +5203,183 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
       }
       return { kind: "target", threadId: bound.value.threadId, text: notification };
+    }
+    if (action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE) {
+      const report = parseWorkerReportWakePayload(payload);
+      if (report === null) {
+        return {
+          kind: "rejected",
+          reason: "Worker report wake payload is incomplete.",
+        };
+      }
+      const bot = yield* repository.getBot(action.botId).pipe(Effect.orElseSucceed(() => null));
+      if (bot === null || bot.status !== "active") {
+        return {
+          kind: "rejected",
+          reason: `Bot ${action.botId} is ${bot?.status ?? "missing"}; the worker report does not wake it.`,
+        };
+      }
+      const workerRows = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly worker_id: string;
+                readonly bot_id: string;
+                readonly item_id: string;
+                readonly chat_id: string;
+                readonly origin_chat_id: string | null;
+                readonly worker_environment_id: string;
+                readonly target_environment_id: string;
+                readonly worker_thread_id: string;
+                readonly binding_id: string;
+              }>`
+                SELECT
+                  worker_id,
+                  bot_id,
+                  item_id,
+                  chat_id,
+                  origin_chat_id,
+                  worker_environment_id,
+                  target_environment_id,
+                  worker_thread_id,
+                  binding_id
+                FROM bot_workers
+                WHERE worker_id = ${report.workerId}
+                LIMIT 1
+              `,
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => []));
+      const worker = workerRows[0];
+      if (
+        worker === undefined ||
+        worker.bot_id !== action.botId ||
+        worker.item_id !== report.itemId
+      ) {
+        return {
+          kind: "rejected",
+          reason: `Worker ${report.workerId} no longer belongs to this report.`,
+        };
+      }
+      const item = yield* repository.getItem(worker.item_id).pipe(Effect.orElseSucceed(() => null));
+      if (item === null || item.status === "done" || item.status === "canceled") {
+        return {
+          kind: "rejected",
+          reason: `Item ${worker.item_id} is closed; the worker report remains history only.`,
+        };
+      }
+      const workerThreadId = worker.worker_thread_id.trim();
+      if (workerThreadId.length > 0) {
+        const workerEnvironment = (
+          worker.target_environment_id || worker.worker_environment_id
+        ).trim();
+        const control = yield* threadControl
+          .getState(EnvironmentId.make(workerEnvironment), ThreadId.make(workerThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        const stillOwned =
+          control !== null &&
+          control.state === "bot_managed" &&
+          control.botId === worker.bot_id &&
+          control.bindingId === worker.binding_id;
+        if (!stillOwned) {
+          return {
+            kind: "rejected",
+            reason: `Worker ${worker.worker_id} is no longer bot-managed; the report remains history only.`,
+          };
+        }
+      }
+      const currentChats = yield* chats();
+      let chat =
+        report.explicitDeliveryChatId === null
+          ? undefined
+          : currentChats.find(
+              (candidate) =>
+                candidate.chatId === report.explicitDeliveryChatId &&
+                candidate.botId === action.botId &&
+                candidate.status === "open",
+            );
+      if (report.explicitDeliveryChatId !== null && chat === undefined) {
+        return {
+          kind: "rejected",
+          reason: `Worker report delivery chat ${report.explicitDeliveryChatId} is closed or missing.`,
+        };
+      }
+      if (chat === undefined) {
+        chat =
+          currentChats.find(
+            (candidate) =>
+              candidate.chatId === worker.chat_id &&
+              candidate.botId === action.botId &&
+              candidate.status === "open",
+          ) ??
+          currentChats.find(
+            (candidate) =>
+              candidate.kind === "home" &&
+              candidate.botId === action.botId &&
+              candidate.status === "open",
+          );
+      }
+      if (chat === undefined) {
+        return {
+          kind: "rejected",
+          reason: `Worker ${worker.worker_id} has no open delivery chat.`,
+        };
+      }
+      let selectedChat = chat;
+      let bound = yield* resolveBoundBotThread(database, action.botId, selectedChat);
+      if (Option.isNone(bound)) {
+        yield* botConversation.ensureChatReady(action.botId, selectedChat.chatId).pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot outbox could not make the worker report chat ready", {
+                  botId: action.botId,
+                  chatId: selectedChat.chatId,
+                  cause,
+                }),
+          ),
+        );
+        const refreshed = yield* repository
+          .listChats(action.botId)
+          .pipe(Effect.orElseSucceed(() => currentChats));
+        selectedChat =
+          refreshed.find((candidate) => candidate.chatId === selectedChat.chatId) ?? selectedChat;
+        bound = yield* resolveBoundBotThread(database, action.botId, selectedChat);
+      }
+      if (Option.isNone(bound)) {
+        return {
+          kind: "rejected",
+          reason: `Worker report chat ${selectedChat.chatId} has no bound T3 thread yet.`,
+        };
+      }
+      if (
+        bound.value.environmentId !== undefined &&
+        bound.value.environmentId !== String(currentEnvironmentId)
+      ) {
+        return {
+          kind: "rejected",
+          reason: `Worker report chat ${selectedChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+        };
+      }
+      const turn = yield* turnContext
+        .prepareTurnContext(action.botId, chatSessionIdOf(selectedChat), { firstRun: false })
+        .pipe(
+          Effect.provideService(BotRepository.BotRepository, repository),
+          Effect.orElseSucceed(() => null),
+        );
+      if (turn === null) {
+        return {
+          kind: "rejected",
+          reason: `Worker report chat ${selectedChat.chatId} could not build a turn context.`,
+        };
+      }
+      const text = [turn.preamble, turn.changeNote, workerReportWakeText(report)]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join("\n\n");
+      return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === "native.decision") {
       const answers = yield* Effect.serviceOption(BotAnswerService.BotAnswerService);
@@ -5419,6 +5645,46 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 disposition,
                 ...(retryable === undefined ? {} : { retryable }),
               });
+            if (
+              input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
+            ) {
+              const sent = yield* sendBotThreadTurn(
+                { threadManagement, threadControl, conversation: botConversation, database },
+                {
+                  environmentId: currentEnvironmentId,
+                  botId: input.action.botId,
+                  threadId: input.targetThreadId,
+                  text: input.text,
+                  commandId: input.commandId,
+                  messageId: `outbox-message:${input.action.actionId}`,
+                  mode: "queue",
+                  createdBy: "agent",
+                  allowInitialBind: true,
+                },
+              ).pipe(
+                Effect.mapError((cause) => {
+                  const reason = errorMessageOf(cause);
+                  const unavailable =
+                    cause.code === "coordinator_unavailable" ||
+                    cause.code === "coordinator_unconfirmed";
+                  const deterministic =
+                    cause.code === "coordinator_not_active" ||
+                    /was not found|taken over|not bot_managed|user_owned|controlled by another bot|has no control binding|is the conversation of bot/.test(
+                      reason,
+                    );
+                  return dispatchError(
+                    reason,
+                    unavailable
+                      ? "pre_send_failed"
+                      : deterministic
+                        ? "target_rejected"
+                        : "ambiguous_transport",
+                    unavailable,
+                  );
+                }),
+              );
+              return sent.run?.id === undefined ? {} : { runId: String(sent.run.id) };
+            }
             const shell = yield* threadManagement
               .getThreadShell(threadId)
               .pipe(
@@ -5441,7 +5707,10 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 messageId: MessageId.make(`outbox-message:${input.action.actionId}`),
                 text: input.text,
                 attachments: [],
-                mode: "auto",
+                mode:
+                  input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
+                    ? "queue"
+                    : "auto",
                 createdBy: input.conversationThread ? "agent" : "system",
                 creationSource: "server",
                 // A chat conversation thread has no bot_thread_control row to verify, and a

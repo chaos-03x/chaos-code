@@ -258,7 +258,7 @@ const BotWorkerListTool = Tool.make("bot_worker_list", {
 const BotWorkerReportTool = Tool.make("bot_worker_report", {
   ...shared,
   description:
-    "Route a worker report through the bot bound to this thread session. Reports land on the worker's current delivery chat (the open Home chat after its side chat closed); an explicit `deliveryChatId` that is closed or missing fails instead of being rerouted.",
+    "Record a worker report through the bot bound to this thread session. Reports land on the worker's item and current delivery chat (the open Home chat after its side chat closes): `progress` is recorded on the item only, while `completed`, `failed` and `needs_input` wake a live active bot in that delivery chat. `needs_input` still uses `bot_ask_owner` for Needs you; retained history, closed items and paused or archived bots wake no one. An explicit `deliveryChatId` that is closed or missing fails instead of being rerouted.",
   parameters: BotWorkerReportInput,
   success: BotWorkerReportResult,
 })

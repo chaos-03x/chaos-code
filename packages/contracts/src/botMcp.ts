@@ -588,7 +588,8 @@ export const BotWorkerDispatchInput = Schema.Struct({
   ),
   itemId: BotItemId.annotate({ description: "Work item the worker is dispatched for." }),
   chatId: BotChatId.annotate({
-    description: "Business chat that receives the worker's reports.",
+    description:
+      "Business chat that receives the worker's reports and completion, failure or needs_input wake-ups; a closed side chat hands them to the open Home chat.",
   }),
   targetEnvironmentId: Schema.optionalKey(
     EnvironmentId.annotate({
@@ -679,8 +680,22 @@ export const BotWorkerListResult = Schema.Struct({
 });
 export type BotWorkerListResult = typeof BotWorkerListResult.Type;
 
+export const BotWorkerReportKind = Schema.Literals([
+  "progress",
+  "completed",
+  "failed",
+  "needs_input",
+]);
+export type BotWorkerReportKind = typeof BotWorkerReportKind.Type;
+
 export const BotWorkerReportInput = Schema.Struct({
   workerId: TrimmedNonEmptyString.annotate({ description: "Worker that produced the report." }),
+  kind: Schema.optionalKey(
+    BotWorkerReportKind.annotate({
+      description:
+        "Report kind; defaults to `completed`. `progress` is recorded on the item only. `completed`, `failed` and `needs_input` wake a live bot on the delivery chat; `needs_input` still needs `bot_ask_owner` to put a question in Needs you.",
+    }),
+  ),
   body: Schema.String.annotate({ description: "Worker report text recorded on the item." }),
   clientRequestId: Schema.optionalKey(
     OrchestratorMcpClientRequestId.annotate({
@@ -706,7 +721,10 @@ export const BotWorkerReportResult = Schema.Struct({
   chatId: BotChatId,
   destination: Schema.Literals(["chat", "home"]),
   handedOver: Schema.Boolean,
-  delivered: Schema.Boolean,
+  delivered: Schema.Boolean.annotate({
+    description:
+      "True only when a wake was owned by this report and its durable outbox action has a real target receipt (accepted or completed). A just-queued wake, progress, retained history, or a paused/archived bot reports false.",
+  }),
   retainedOnly: Schema.Boolean.annotate({
     description:
       "True when the worker no longer owns its thread or its item is closed: the report was kept as history and did not count as new activity.",

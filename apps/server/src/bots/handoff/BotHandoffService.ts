@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local handoff and worker ids; ids are not replay seeds or credentials.
 import * as NodeCrypto from "node:crypto";
 
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { BotWorkerReportKind, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -36,6 +36,7 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_WORKER_DISPATCH_COMMAND_TYPE = "bot.worker.dispatch";
+export const BOT_WORKER_REPORT_WAKE_COMMAND_TYPE = "worker.report";
 export const BOT_HANDOFF_WORKER_LINK_KIND = "worker";
 
 export class BotHandoffValidationError extends Schema.TaggedError<BotHandoffValidationError>()(
@@ -411,6 +412,7 @@ export interface RouteWorkerReportInput {
   /** Explicit delivery chat. A closed, missing or wrong-bot chat fails instead of being rerouted. */
   readonly explicitDeliveryChatId?: string | null | undefined;
   readonly clientRequestId?: string | undefined;
+  readonly kind?: BotWorkerReportKind | undefined;
   readonly body: string;
 }
 
@@ -425,6 +427,8 @@ export type WorkerReportRouteResult =
       readonly sessionId: string;
       readonly destination: "chat" | "home";
       readonly handedOver: boolean;
+      /** True only once the durable wake action has a real target receipt. */
+      readonly wakeDelivered: boolean;
       /** The worker no longer owns its thread; the report is history, not a live result. */
       readonly retainedOnly: boolean;
     }
@@ -2651,6 +2655,7 @@ const make = Effect.gen(function* () {
     );
 
     const reportClientRequestId = optionalTrimmed(input.clientRequestId);
+    const reportKind = input.kind ?? "completed";
     const homeChat = yield* bots.openOrGetHomeChat(input.botId);
     const chats = yield* repository.listChats(input.botId);
     // Re-read who owns the worker and whether its work is still open before writing anything. A
@@ -2680,6 +2685,15 @@ const make = Effect.gen(function* () {
         reason: "must not be empty",
       });
     }
+
+    let target:
+      | {
+          readonly chatId: string;
+          readonly sessionId: string;
+          readonly destination: "chat" | "home";
+          readonly handedOver: boolean;
+        }
+      | undefined;
     if (explicitChatId !== null) {
       // An explicitly named delivery target follows the Orca rule: closed, missing or wrong-bot
       // targets fail honestly instead of being silently rerouted to Home Chat.
@@ -2698,73 +2712,152 @@ const make = Effect.gen(function* () {
           error: "target_chat_missing",
         } satisfies WorkerReportRouteResult;
       }
-      const comment = yield* repository.addItemComment({
-        itemId: worker.item_id,
-        authorKind: "worker",
-        authorId: worker.worker_id,
-        body,
-        ...(retainedOnly ? { touchActivity: false } : {}),
-        ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
-      });
-      return {
-        ok: true,
-        workerId: worker.worker_id,
-        botId: worker.bot_id,
-        itemId: worker.item_id,
-        commentId: comment.commentId,
+      target = {
         chatId: explicitChatId,
         sessionId: explicitChatId,
         destination: explicitChat.kind === "home" ? "home" : "chat",
         handedOver: false,
-        retainedOnly,
-      } satisfies WorkerReportRouteResult;
+      };
+    } else {
+      // The worker's active chat id is its delivery route. closeSideChat moves it to the bot's open
+      // Home chat while keeping origin_chat_id as provenance, so a late report still lands there.
+      const deliveryChatId = optionalTrimmed(worker.chat_id) ?? optionalTrimmed(input.originChatId);
+      const deliveryChat = chats.find((chat) => chat.chatId === deliveryChatId);
+      const migrated =
+        worker.origin_chat_id !== null &&
+        worker.origin_chat_id !== undefined &&
+        worker.chat_id !== worker.origin_chat_id;
+      const route: MailRouteResult = routeWorkerMail({
+        ownerChat: deliveryChat === undefined ? null : chatToTarget(deliveryChat),
+        home: chatToTarget(homeChat),
+      });
+      if (!route.ok) {
+        return {
+          ok: false,
+          workerId: worker.worker_id,
+          botId: worker.bot_id,
+          itemId: worker.item_id,
+          commentId: null,
+          error: route.error,
+        } satisfies WorkerReportRouteResult;
+      }
+      const handedOver = route.handedOver || migrated;
+      const destination =
+        migrated && route.destination === "chat" && deliveryChat?.kind === "home"
+          ? ("home" as const)
+          : route.destination;
+      target = {
+        chatId: route.chatId,
+        sessionId: route.sessionId,
+        destination,
+        handedOver,
+      };
     }
 
-    // The worker's active chat id is its delivery route. closeSideChat moves it to the bot's open
-    // Home chat while keeping origin_chat_id as provenance, so a late report still lands there.
-    const deliveryChatId = optionalTrimmed(worker.chat_id) ?? optionalTrimmed(input.originChatId);
-    const deliveryChat = chats.find((chat) => chat.chatId === deliveryChatId);
-    const migrated =
-      worker.origin_chat_id !== null &&
-      worker.origin_chat_id !== undefined &&
-      worker.chat_id !== worker.origin_chat_id;
-    const route: MailRouteResult = routeWorkerMail({
-      ownerChat: deliveryChat === undefined ? null : chatToTarget(deliveryChat),
-      home: chatToTarget(homeChat),
-    });
-    if (!route.ok) {
-      return {
-        ok: false,
-        workerId: worker.worker_id,
-        botId: worker.bot_id,
-        itemId: worker.item_id,
-        commentId: null,
-        error: route.error,
-      } satisfies WorkerReportRouteResult;
-    }
-    const handedOver = route.handedOver || migrated;
-    const destination =
-      migrated && route.destination === "chat" && deliveryChat?.kind === "home"
-        ? ("home" as const)
-        : route.destination;
-    const comment = yield* repository.addItemComment({
+    const bot = yield* repository.getBot(input.botId).pipe(Effect.orElseSucceed(() => null));
+    const effectiveCommentRequestId =
+      reportClientRequestId ??
+      `worker-report:${NodeCrypto.createHash("sha256")
+        .update(`${worker.worker_id}\u0000${reportKind}\u0000${body}`)
+        .digest("hex")
+        .slice(0, 32)}`;
+    const addComment = repository.addItemComment({
       itemId: worker.item_id,
       authorKind: "worker",
       authorId: worker.worker_id,
       body,
       ...(retainedOnly ? { touchActivity: false } : {}),
-      ...(reportClientRequestId === null ? {} : { clientRequestId: reportClientRequestId }),
+      clientRequestId: effectiveCommentRequestId,
     });
+    const wakeEligible = reportKind !== "progress" && !retainedOnly;
+    let comment: BotRepository.ItemCommentRecord | null = null;
+    let wakeAction: BotActionOutbox.BotOutboxAction | null = null;
+    if (wakeEligible && bot?.status === "active") {
+      const wakeEnvironmentId = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            if (localMachineId !== null && localMachineId.trim().length > 0) {
+              return localMachineId.trim();
+            }
+            const sql = yield* SqlClient.SqlClient;
+            const coordinators = yield* sql<{ readonly active_machine_id: string }>`
+              SELECT active_machine_id
+              FROM bot_coordinator_state
+              WHERE bot_id = ${input.botId} AND status = 'active'
+              LIMIT 1
+            `;
+            const coordinator = optionalTrimmed(coordinators[0]?.active_machine_id);
+            if (coordinator !== null) return coordinator;
+            const bindings = yield* sql<{ readonly environment_id: string }>`
+              SELECT environment_id
+              FROM chat_bindings
+              WHERE chat_id = ${target.chatId}
+                AND is_current = 1
+                AND status = 'ready'
+              LIMIT 1
+            `;
+            return optionalTrimmed(bindings[0]?.environment_id);
+          }),
+        )
+        .pipe(Effect.orElseSucceed(() => null));
+      if (wakeEnvironmentId !== null) {
+        const wakeKey = NodeCrypto.createHash("sha256")
+          .update(`${worker.worker_id}\u0000${effectiveCommentRequestId}`)
+          .digest("hex")
+          .slice(0, 32);
+        const actionId = `worker-report:${wakeKey}`;
+        const enqueued = yield* database.transaction(
+          Effect.gen(function* () {
+            const existing = yield* BotActionOutbox.get(actionId);
+            if (Option.isSome(existing)) {
+              return {
+                action: existing.value,
+                businessResult: yield* addComment,
+              } as const;
+            }
+            return yield* BotActionOutbox.enqueueWithBusinessEffectResult(
+              {
+                actionId,
+                idempotencyKey: actionId,
+                targetEnvironmentId: wakeEnvironmentId,
+                targetThreadId: null,
+                commandType: BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
+                payload: {
+                  workerId: worker.worker_id,
+                  itemId: worker.item_id,
+                  kind: reportKind,
+                  body,
+                  explicitDeliveryChatId: explicitChatId,
+                },
+                itemId: worker.item_id,
+                botId: worker.bot_id,
+                botEpoch: worker.bot_epoch,
+              },
+              addComment,
+            );
+          }),
+        );
+        wakeAction = enqueued.action;
+        comment = enqueued.businessResult ?? (yield* addComment);
+      }
+    }
+    if (comment === null) {
+      comment = yield* addComment;
+    }
+    const wakeDelivered =
+      wakeAction !== null &&
+      (wakeAction.status === "accepted" || wakeAction.status === "completed");
     return {
       ok: true,
       workerId: worker.worker_id,
       botId: worker.bot_id,
       itemId: worker.item_id,
       commentId: comment.commentId,
-      chatId: route.chatId,
-      sessionId: route.sessionId,
-      destination,
-      handedOver,
+      chatId: target.chatId,
+      sessionId: target.sessionId,
+      destination: target.destination,
+      handedOver: target.handedOver,
+      wakeDelivered,
       retainedOnly,
     } satisfies WorkerReportRouteResult;
   });

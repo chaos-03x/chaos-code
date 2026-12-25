@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -49,6 +50,8 @@ import * as BotSchema from "../bots/store/BotSchema.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -305,8 +308,12 @@ const layerHarness = (
 const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
   Layer.effect(
     ThreadManagementService.ThreadManagementService,
-    Effect.map(ThreadManagementService.ThreadManagementService, (base) =>
-      ThreadManagementService.ThreadManagementService.of({
+    Effect.gen(function* () {
+      const base = yield* ThreadManagementService.ThreadManagementService;
+      const receipts = Option.getOrUndefined(
+        yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+      );
+      return ThreadManagementService.ThreadManagementService.of({
         ...base,
         getThreadShell: (threadId) =>
           base.getThreadShell(threadId).pipe(
@@ -328,6 +335,19 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
             const runId = RunId.make(
               `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
             );
+            if (receipts !== undefined) {
+              yield* receipts
+                .upsert({
+                  commandId: input.commandId,
+                  threadId: input.threadId,
+                  commandType: "message.dispatch",
+                  acceptedAt: yield* DateTime.now,
+                  resultSequence: 1,
+                  status: "accepted",
+                  error: null,
+                })
+                .pipe(Effect.ignore);
+            }
             return {
               dispatch: { replayed: false, sequence: 0, storedEvents: [] } as never,
               message: { id: input.messageId, threadId: input.threadId, runId } as never,
@@ -336,8 +356,8 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
               delivery: "queued" as const,
             } satisfies ThreadManagementService.ThreadManagementSendResult;
           }),
-      }),
-    ),
+      });
+    }),
   ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
 
 const REMOTE_PEER_ENVIRONMENT_ID = EnvironmentId.make("env-remote-peer");
@@ -437,6 +457,9 @@ const layerRuntimeHarness = (
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
+    Layer.provideMerge(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
@@ -2065,7 +2088,7 @@ it.effect(
           botId,
           workerId: "worker-work-escalation",
           itemId: "item-work-escalation",
-          delivered: true,
+          delivered: false,
         });
         const comment = yield* callTool(
           "bot_item_comment",
@@ -4685,7 +4708,7 @@ it.effect(
           chatId,
           destination: "chat",
           handedOver: false,
-          delivered: true,
+          delivered: false,
         });
         expect(yield* countItemComments(itemId)).toBe(1);
 
@@ -4779,6 +4802,231 @@ it.effect(
           code: "capability_denied",
         });
       }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect(
+  "worker reports wake a live bot once for completion, failure and needs_input and stay quiet for progress or history",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-worker-wake";
+        const session = "session-bot-worker-wake";
+        const scope = threadScope(boundThreadId, session);
+        yield* seedBot(botId);
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: session,
+        });
+        const opened = yield* callTool("bot_chat_open", { kind: "home" }, scope);
+        expect(opened.isError).toBe(false);
+        const chat = (
+          opened.structuredContent as {
+            chat: { chatId: string; metadata: { threadId: string } };
+          }
+        ).chat;
+        const chatId = chat.chatId;
+        const homeThreadId = chat.metadata.threadId;
+        const itemResult = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "wake-item", title: "Worker wake item", chatId },
+          scope,
+        );
+        expect(itemResult.isError).toBe(false);
+        const itemId = (itemResult.structuredContent as { item: { itemId: string } }).item.itemId;
+
+        const dispatchWorker = (key: string, targetItemId = itemId) =>
+          Effect.gen(function* () {
+            const dispatched = yield* callTool(
+              "bot_worker_dispatch",
+              {
+                clientRequestId: `wake-dispatch-${key}`,
+                itemId: targetItemId,
+                chatId,
+                payload: { prompt: `Run worker ${key}` },
+              },
+              scope,
+            );
+            expect(dispatched.isError).toBe(false);
+            const content = dispatched.structuredContent as Record<string, unknown>;
+            const workerId = String(content["workerId"]);
+            const workerThreadId = ThreadId.make(String(content["workerThreadId"]));
+            const workerSession = `session-worker-${key}`;
+            yield* bindSession({
+              botId,
+              threadId: workerThreadId,
+              providerSessionId: workerSession,
+              roleKind: "work",
+              bindingId: String(content["bindingId"]),
+              controlVersion: Number(content["controlVersion"]),
+            });
+            return {
+              workerId,
+              workerThreadId,
+              workerScope: threadScope(workerThreadId, workerSession),
+            };
+          });
+
+        const report = (
+          worker: {
+            readonly workerId: string;
+            readonly workerScope: McpInvocationContext.McpInvocationScope;
+          },
+          key: string,
+          kind: string,
+          body: string,
+        ) =>
+          callTool(
+            "bot_worker_report",
+            {
+              workerId: worker.workerId,
+              clientRequestId: `wake-report-${key}`,
+              kind,
+              body,
+            },
+            worker.workerScope,
+          );
+
+        const wakesWith = (body: string) =>
+          runtime.threadMessages.filter(
+            (message) => String(message.threadId) === homeThreadId && message.text.includes(body),
+          );
+
+        const completed = yield* dispatchWorker("completed");
+        const completedBody = "The checks passed";
+        const completedReport = yield* report(completed, "completed", "completed", completedBody);
+        expect(completedReport.isError).toBe(false);
+        expect(completedReport.structuredContent).toMatchObject({ delivered: false });
+        expect(wakesWith(completedBody)).toHaveLength(0);
+        const db = yield* BotDatabase.BotDatabase;
+        const wakeRows = () =>
+          db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly action_id: string; readonly status: string }>`
+                  SELECT action_id, status
+                  FROM bot_outbox_actions
+                  WHERE bot_id = ${botId} AND command_type = 'worker.report'
+                  ORDER BY action_id ASC
+                `,
+            ),
+          );
+        // The report and its pending wake commit together; the next scan is what sends it.
+        expect(yield* wakeRows()).toHaveLength(1);
+        expect((yield* wakeRows())[0]?.status).toBe("pending");
+        // Replaying the same report before its queued wake is scanned is still one comment and one wake.
+        const completedReplay = yield* report(completed, "completed", "completed", completedBody);
+        expect(completedReplay.isError).toBe(false);
+        expect(completedReplay.structuredContent).toMatchObject({
+          commentId: (completedReport.structuredContent as { commentId: string }).commentId,
+        });
+        expect(yield* wakeRows()).toHaveLength(1);
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(completedBody)).toHaveLength(1);
+        const deliveredReplay = yield* report(completed, "completed", "completed", completedBody);
+        expect(deliveredReplay.structuredContent).toMatchObject({ delivered: true });
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(completedBody)).toHaveLength(1);
+        expect(yield* countItemComments(itemId)).toBe(1);
+
+        const failed = yield* dispatchWorker("failed");
+        const failedBody = "The build failed";
+        expect((yield* report(failed, "failed", "failed", failedBody)).isError).toBe(false);
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(failedBody)).toHaveLength(1);
+        expect(wakesWith(failedBody)[0]?.text).toContain("failed");
+
+        const needsInput = yield* dispatchWorker("needs-input");
+        const needsInputBody = "Which database should I migrate?";
+        expect(
+          (yield* report(needsInput, "needs_input", "needs_input", needsInputBody)).isError,
+        ).toBe(false);
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(needsInputBody)).toHaveLength(1);
+        expect(wakesWith(needsInputBody)[0]?.text).toContain("bot_ask_owner");
+
+        const progress = yield* dispatchWorker("progress");
+        const progressBody = "Halfway through the tests";
+        const progressReport = yield* report(progress, "progress", "progress", progressBody);
+        expect(progressReport.isError).toBe(false);
+        expect(progressReport.structuredContent).toMatchObject({ delivered: false });
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(progressBody)).toHaveLength(0);
+        expect(yield* countItemComments(itemId)).toBe(4);
+
+        // A report queued before the owner took the worker over must not wake after takeover.
+        const taken = yield* dispatchWorker("taken");
+        const takenBody = "Result queued before takeover";
+        const takenReport = yield* report(taken, "taken", "completed", takenBody);
+        expect(takenReport.isError).toBe(false);
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        yield* handoff.takeOverWorker({
+          workerEnvironmentId: environmentId,
+          workerThreadId: taken.workerThreadId,
+        });
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(takenBody)).toHaveLength(0);
+        expect(yield* countItemComments(itemId)).toBe(5);
+
+        // An archived/cancelled item keeps the report as history only.
+        const archivedItem = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "wake-item-cancelled", title: "Cancelled item", chatId },
+          scope,
+        );
+        expect(archivedItem.isError).toBe(false);
+        const archivedItemId = (archivedItem.structuredContent as { item: { itemId: string } }).item
+          .itemId;
+        const cancelledWorker = yield* dispatchWorker("cancelled", archivedItemId);
+        const cancelled = yield* callTool(
+          "bot_item_update",
+          { itemId: archivedItemId, status: "canceled" },
+          scope,
+        );
+        expect(cancelled.isError).toBe(false);
+        const cancelledBody = "Finished after the item was cancelled";
+        const cancelledReport = yield* report(
+          cancelledWorker,
+          "cancelled",
+          "completed",
+          cancelledBody,
+        );
+        expect(cancelledReport.isError).toBe(false);
+        expect(cancelledReport.structuredContent).toMatchObject({
+          retainedOnly: true,
+          delivered: false,
+        });
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(cancelledBody)).toHaveLength(0);
+        expect(yield* countItemComments(archivedItemId)).toBe(1);
+
+        // A paused bot records the report but does not wake until it is active again.
+        const pausedWorker = yield* dispatchWorker("paused");
+        const pausedBody = "Finished while the bot was paused";
+        expect((yield* report(pausedWorker, "paused", "completed", pausedBody)).isError).toBe(
+          false,
+        );
+        yield* setBotStatus(botId, "paused");
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(pausedBody)).toHaveLength(0);
+        expect(yield* countItemComments(itemId)).toBe(6);
+        yield* setBotStatus(botId, "active");
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(pausedBody)).toHaveLength(1);
+
+        // An archived bot records the report but does not wake.
+        const archivedBotWorker = yield* dispatchWorker("archived-bot");
+        const archivedBotBody = "Finished while the bot was archived";
+        expect(
+          (yield* report(archivedBotWorker, "archived-bot", "completed", archivedBotBody)).isError,
+        ).toBe(false);
+        yield* setBotStatus(botId, "archived");
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        expect(wakesWith(archivedBotBody)).toHaveLength(0);
+        expect(yield* countItemComments(itemId)).toBe(7);
+      }),
     ),
 );
 
