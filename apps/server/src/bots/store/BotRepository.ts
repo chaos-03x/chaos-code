@@ -60,7 +60,16 @@ export class BotRepositoryStorageError extends Schema.TaggedError<BotRepositoryS
 }
 
 export class BotNotFoundError extends Schema.TaggedError<BotNotFoundError>()("BotNotFoundError", {
-  entity: Schema.Literals(["bot", "chat", "item", "wait", "revision", "template", "automation"]),
+  entity: Schema.Literals([
+    "bot",
+    "chat",
+    "item",
+    "wait",
+    "revision",
+    "template",
+    "automation",
+    "intent",
+  ]),
   id: Schema.String,
 }) {
   override get message(): string {
@@ -69,7 +78,7 @@ export class BotNotFoundError extends Schema.TaggedError<BotNotFoundError>()("Bo
 }
 
 export class BotConflictError extends Schema.TaggedError<BotConflictError>()("BotConflictError", {
-  entity: Schema.Literals(["bot", "chat", "item", "wait", "template", "automation"]),
+  entity: Schema.Literals(["bot", "chat", "item", "wait", "template", "automation", "intent"]),
   id: Schema.String,
   reason: Schema.String,
 }) {

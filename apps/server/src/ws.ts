@@ -196,6 +196,7 @@ import * as BotHandoffService from "./bots/handoff/BotHandoffService.ts";
 import * as BotActionOutbox from "./bots/outbox/BotActionOutbox.ts";
 import * as BotPersistence from "./bots/persistence/BotDatabase.ts";
 import * as BotRepository from "./bots/store/BotRepository.ts";
+import * as BotHomeWriteIntent from "./bots/store/BotHomeWriteIntent.ts";
 import * as BotService from "./bots/runtime/BotService.ts";
 import * as ThreadControlStore from "./bots/control/ThreadControlStore.ts";
 import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
@@ -3475,6 +3476,26 @@ const toBotRecordView = (bot: BotRepository.BotRecord) => ({
   updatedAt: bot.updatedAt,
 });
 
+const toBotHomeWriteIntentView = (intent: BotHomeWriteIntent.BotHomeWriteIntent) => ({
+  intentId: intent.intentId,
+  botId: BotId.make(intent.botId),
+  path: intent.path,
+  baseVersion: intent.baseVersion,
+  content: intent.content,
+  clientRequestId: intent.clientRequestId,
+  status: intent.status,
+  source: intent.source,
+  attemptCount: intent.attemptCount,
+  conflictReason: intent.conflictReason,
+  lastError: intent.lastError,
+  committedRevision: intent.committedRevision,
+  executionEnvironmentId: intent.executionEnvironmentId,
+  executionEpoch: intent.executionEpoch,
+  createdAt: intent.createdAt,
+  updatedAt: intent.updatedAt,
+  committedAt: intent.committedAt,
+});
+
 const lookAroundScheduleFromSetting = (
   setting: BotAutomationService.BotLookAroundSetting | null,
 ): string => {
@@ -4486,6 +4507,25 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 : { clientRequestId: input.clientRequestId }),
             }),
           ),
+        [WS_METHODS.botHomeWriteIntentsList]: (input) =>
+          botRead(
+            bots.listHomeWriteIntents({
+              botId: input.botId,
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+            }),
+          ).pipe(Effect.map((intents) => ({ intents: intents.map(toBotHomeWriteIntentView) }))),
+        [WS_METHODS.botHomeWriteIntentRetry]: (input) =>
+          botWrite(
+            bots.retryHomeWriteIntent({ botId: input.botId, intentId: input.intentId }),
+          ).pipe(Effect.map((intent) => ({ intent: toBotHomeWriteIntentView(intent) }))),
+        [WS_METHODS.botHomeWriteIntentAbandon]: (input) =>
+          botWrite(
+            bots.abandonHomeWriteIntent({
+              botId: input.botId,
+              intentId: input.intentId,
+              ...(input.note === undefined ? {} : { note: input.note }),
+            }),
+          ).pipe(Effect.map((intent) => ({ intent: toBotHomeWriteIntentView(intent) }))),
         [WS_METHODS.botItemList]: (input) =>
           botRead(
             bots.listItems(input.botId, input.status === undefined ? {} : { status: input.status }),
