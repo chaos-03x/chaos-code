@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -49,6 +50,8 @@ import * as BotSchema from "../bots/store/BotSchema.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -305,8 +308,12 @@ const layerHarness = (
 const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
   Layer.effect(
     ThreadManagementService.ThreadManagementService,
-    Effect.map(ThreadManagementService.ThreadManagementService, (base) =>
-      ThreadManagementService.ThreadManagementService.of({
+    Effect.gen(function* () {
+      const base = yield* ThreadManagementService.ThreadManagementService;
+      const receipts = Option.getOrUndefined(
+        yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+      );
+      return ThreadManagementService.ThreadManagementService.of({
         ...base,
         getThreadShell: (threadId) =>
           base.getThreadShell(threadId).pipe(
@@ -328,6 +335,19 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
             const runId = RunId.make(
               `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
             );
+            if (receipts !== undefined) {
+              yield* receipts
+                .upsert({
+                  commandId: input.commandId,
+                  threadId: input.threadId,
+                  commandType: "message.dispatch",
+                  acceptedAt: yield* DateTime.now,
+                  resultSequence: 1,
+                  status: "accepted",
+                  error: null,
+                })
+                .pipe(Effect.ignore);
+            }
             return {
               dispatch: { replayed: false, sequence: 0, storedEvents: [] } as never,
               message: { id: input.messageId, threadId: input.threadId, runId } as never,
@@ -336,8 +356,8 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
               delivery: "queued" as const,
             } satisfies ThreadManagementService.ThreadManagementSendResult;
           }),
-      }),
-    ),
+      });
+    }),
   ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
 
 const REMOTE_PEER_ENVIRONMENT_ID = EnvironmentId.make("env-remote-peer");
@@ -437,6 +457,9 @@ const layerRuntimeHarness = (
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
+    Layer.provideMerge(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
@@ -2065,7 +2088,7 @@ it.effect(
           botId,
           workerId: "worker-work-escalation",
           itemId: "item-work-escalation",
-          delivered: true,
+          delivered: false,
         });
         const comment = yield* callTool(
           "bot_item_comment",
@@ -4685,7 +4708,7 @@ it.effect(
           chatId,
           destination: "chat",
           handedOver: false,
-          delivered: true,
+          delivered: false,
         });
         expect(yield* countItemComments(itemId)).toBe(1);
 
@@ -4874,6 +4897,7 @@ it.effect(
         const completedBody = "The checks passed";
         const completedReport = yield* report(completed, "completed", "completed", completedBody);
         expect(completedReport.isError).toBe(false);
+        expect(completedReport.structuredContent).toMatchObject({ delivered: false });
         expect(wakesWith(completedBody)).toHaveLength(0);
         const db = yield* BotDatabase.BotDatabase;
         const wakeRows = () =>
@@ -4901,7 +4925,8 @@ it.effect(
         expect(yield* wakeRows()).toHaveLength(1);
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         expect(wakesWith(completedBody)).toHaveLength(1);
-        yield* report(completed, "completed", "completed", completedBody);
+        const deliveredReplay = yield* report(completed, "completed", "completed", completedBody);
+        expect(deliveredReplay.structuredContent).toMatchObject({ delivered: true });
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         expect(wakesWith(completedBody)).toHaveLength(1);
         expect(yield* countItemComments(itemId)).toBe(1);
@@ -4924,7 +4949,9 @@ it.effect(
 
         const progress = yield* dispatchWorker("progress");
         const progressBody = "Halfway through the tests";
-        expect((yield* report(progress, "progress", "progress", progressBody)).isError).toBe(false);
+        const progressReport = yield* report(progress, "progress", "progress", progressBody);
+        expect(progressReport.isError).toBe(false);
+        expect(progressReport.structuredContent).toMatchObject({ delivered: false });
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         expect(wakesWith(progressBody)).toHaveLength(0);
         expect(yield* countItemComments(itemId)).toBe(4);
@@ -4967,7 +4994,10 @@ it.effect(
           cancelledBody,
         );
         expect(cancelledReport.isError).toBe(false);
-        expect(cancelledReport.structuredContent).toMatchObject({ retainedOnly: true });
+        expect(cancelledReport.structuredContent).toMatchObject({
+          retainedOnly: true,
+          delivered: false,
+        });
         yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
         expect(wakesWith(cancelledBody)).toHaveLength(0);
         expect(yield* countItemComments(archivedItemId)).toBe(1);

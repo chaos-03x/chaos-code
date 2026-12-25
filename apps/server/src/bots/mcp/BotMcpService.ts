@@ -3852,7 +3852,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       chatId: result.chatId,
       destination: result.destination,
       handedOver: result.handedOver,
-      delivered: true,
+      delivered: result.wakeDelivered,
       retainedOnly: result.retainedOnly,
     } satisfies BotWorkerReportResult;
   });

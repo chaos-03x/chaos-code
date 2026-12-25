@@ -720,7 +720,10 @@ export const BotWorkerReportResult = Schema.Struct({
   chatId: BotChatId,
   destination: Schema.Literals(["chat", "home"]),
   handedOver: Schema.Boolean,
-  delivered: Schema.Boolean,
+  delivered: Schema.Boolean.annotate({
+    description:
+      "True only when a wake was owned by this report and its durable outbox action has a real target receipt (accepted or completed). A just-queued wake, progress, retained history, or a paused/archived bot reports false.",
+  }),
   retainedOnly: Schema.Boolean.annotate({
     description:
       "True when the worker no longer owns its thread or its item is closed: the report was kept as history and did not count as new activity.",
