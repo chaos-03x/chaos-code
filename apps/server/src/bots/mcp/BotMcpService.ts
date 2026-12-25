@@ -22,11 +22,13 @@ import {
   BotWorkerReportInput,
   CommandId,
   EnvironmentId,
+  GitRefName,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   canonicalJsonDigest,
+  isProviderAvailable,
   type BotAskOwnerResult,
   type BotAutomationListResult,
   type BotAutomationUpsertResult,
@@ -77,6 +79,7 @@ import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as OrchestrationMcp from "../../mcp/OrchestratorMcpService.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "../../mcp/delegatedTaskModes.ts";
 import { readCaller } from "../../mcp/threadAccess.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
@@ -85,8 +88,10 @@ import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
@@ -1463,6 +1468,95 @@ const defaultWorkerModelSelection = (
     : { instanceId: provider.instanceId, model: model.slug };
 };
 
+const validateWorkerModelSelection = Effect.fn("BotMcpService.validateWorkerModelSelection")(
+  function* (
+    providers: ReadonlyArray<ServerProvider>,
+    selection: ModelSelection,
+  ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
+    const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+    if (provider === undefined) {
+      return yield* invalidRequest(`Provider instance ${selection.instanceId} is not registered.`);
+    }
+    const problems: Array<string> = [];
+    if (!isProviderAvailable(provider)) {
+      problems.push(provider.unavailableReason ?? "Provider driver is unavailable.");
+    }
+    if (!provider.enabled) problems.push("Provider instance is disabled.");
+    if (!provider.installed) problems.push("Provider executable is not installed.");
+    if (provider.status === "disabled") problems.push("Provider status is disabled.");
+    if (provider.status === "error") {
+      problems.push(provider.message ?? "Provider status is error.");
+    }
+    if (provider.auth.status === "unauthenticated") {
+      problems.push("Provider is not authenticated.");
+    }
+    if (problems.length > 0) {
+      return yield* invalidRequest(
+        `Provider ${selection.instanceId} is unavailable: ${problems.join(" ")}`,
+      );
+    }
+    const model =
+      provider.models.find((candidate) => candidate.slug === selection.model) ??
+      provider.models.find((candidate) =>
+        candidate.aliases?.some((alias) => alias.toLowerCase() === selection.model.toLowerCase()),
+      );
+    if (model === undefined) {
+      return yield* invalidRequest(
+        `Model ${selection.model} is not advertised by provider ${selection.instanceId}.`,
+      );
+    }
+    if (selection.options === undefined) return selection;
+    const validatedOptions = yield* OrchestrationMcp.validateModelOptions(
+      provider,
+      selection.model,
+      selection.options,
+      model,
+    ).pipe(Effect.mapError((error) => invalidRequest(error.message)));
+    return validatedOptions === undefined || validatedOptions === selection.options
+      ? selection
+      : { ...selection, options: validatedOptions };
+  },
+);
+
+const NON_REPOSITORY_FATAL =
+  /^fatal: (?:not a git repository|gitfile does not point to a valid repository)/im;
+
+const defaultWorkerWorktreeStrategy = Effect.fnUntraced(function* (
+  git: GitVcsDriver.GitVcsDriver["Service"],
+  workspaceRoot: string,
+) {
+  const unreadable = new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message:
+      "Could not read the project's current branch for the new worktree. Retry, or pass workspaceStrategy.baseRef.",
+  });
+  const commit = yield* git
+    .execute({
+      operation: "BotMcpService.defaultWorkerWorktreeStrategy",
+      cwd: workspaceRoot,
+      args: ["rev-parse", "--verify", "--quiet", "HEAD"],
+      allowNonZeroExit: true,
+      timeoutMs: 5_000,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (commit?.exitCode === 1 || (commit !== null && NON_REPOSITORY_FATAL.test(commit.stderr)))
+    return undefined;
+  if (commit?.exitCode !== 0) return yield* unreadable;
+  const head = yield* git
+    .execute({
+      operation: "BotMcpService.defaultWorkerWorktreeStrategy",
+      cwd: workspaceRoot,
+      args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      allowNonZeroExit: true,
+      timeoutMs: 5_000,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (head?.exitCode === 1) return undefined;
+  const branch = head?.exitCode === 0 ? head.stdout.trim() : "";
+  if (branch.length === 0) return yield* unreadable;
+  return { type: "worktree" as const, baseRef: branch };
+});
+
 const uncertainRemoteOutcomePattern =
   /may still have run|dropped before its reply|outcome is unknown|took too long|timed out|timeout/i;
 const unavailableRemoteTargetPattern =
@@ -1523,6 +1617,8 @@ interface LocalWorkerLaunchServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"] | undefined;
   readonly providerRegistry: ProviderRegistry.ProviderRegistry["Service"] | undefined;
   readonly repository: BotRepository.BotRepository["Service"] | undefined;
+  readonly projectService?: ProjectService.ProjectService["Service"] | undefined;
+  readonly gitVcsDriver?: GitVcsDriver.GitVcsDriver["Service"] | undefined;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
 }
@@ -1594,42 +1690,120 @@ const localWorkerLaunchAdapter =
       const explicitProjectId = optionalTrimmed(target.projectId);
       let projectId: ProjectId | null =
         explicitProjectId === null ? null : ProjectId.make(explicitProjectId);
+      let boundWorkspaceRoot: string | null = null;
       if (projectId === null && repository !== undefined) {
         const bot = yield* repository.getBot(target.botId);
-        const boundProjectId = optionalTrimmed(bot.projectBindings[0]?.projectId);
-        if (boundProjectId !== null) projectId = ProjectId.make(boundProjectId);
+        const firstBinding = bot.projectBindings[0];
+        const boundProjectId = optionalTrimmed(firstBinding?.projectId);
+        if (boundProjectId !== null) {
+          projectId = ProjectId.make(boundProjectId);
+          boundWorkspaceRoot = optionalTrimmed(firstBinding?.workspaceRoot);
+        }
       }
+      const scratchFallback = projectId === null;
       if (projectId === null) {
         const scratch = yield* managedProjectFolders.ensureScratchProject;
         projectId = scratch.projectId;
       }
+      const resolvedProjectId = projectId;
+      let workspaceRoot: string | null =
+        optionalTrimmed(target.workspaceRoot) ?? (scratchFallback ? null : boundWorkspaceRoot);
+      if (workspaceRoot === null && !scratchFallback && services.projectService !== undefined) {
+        const project = yield* services.projectService
+          .getById(resolvedProjectId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(project)) workspaceRoot = project.value.workspaceRoot;
+      }
+      const requestedWorkspaceStrategy = target.workspaceStrategy;
+      if (
+        requestedWorkspaceStrategy !== undefined &&
+        (requestedWorkspaceStrategy.type === "worktree" ||
+          requestedWorkspaceStrategy.type === "existing_worktree") &&
+        scratchFallback
+      ) {
+        return yield* invalidRequest(
+          "worktree isolation requires a bound or specified git project.",
+        );
+      }
+      let workspaceStrategy: ThreadLaunchService.ThreadLaunchWorkspaceStrategy = {
+        type: "root",
+      };
+      if (requestedWorkspaceStrategy !== undefined) {
+        if (requestedWorkspaceStrategy.type === "worktree") {
+          let baseRef = requestedWorkspaceStrategy.baseRef;
+          if (baseRef === undefined) {
+            const git = services.gitVcsDriver;
+            if (workspaceRoot !== null && git !== undefined) {
+              const remoteDefault = yield* git.resolvePrimaryRemoteName(workspaceRoot).pipe(
+                Effect.flatMap((remoteName) =>
+                  git
+                    .resolveDefaultBranchName(workspaceRoot, remoteName)
+                    .pipe(
+                      Effect.map((branch) =>
+                        branch === null ? null : GitRefName.make(`${remoteName}/${branch}`),
+                      ),
+                    ),
+                ),
+                Effect.orElseSucceed(() => null),
+              );
+              if (remoteDefault !== null) {
+                baseRef = remoteDefault;
+              } else {
+                const fallback = yield* defaultWorkerWorktreeStrategy(git, workspaceRoot);
+                baseRef =
+                  fallback?.type === "worktree"
+                    ? GitRefName.make(fallback.baseRef)
+                    : GitRefName.make("HEAD");
+              }
+            } else {
+              baseRef = GitRefName.make("HEAD");
+            }
+          }
+          workspaceStrategy = { ...requestedWorkspaceStrategy, baseRef };
+        } else {
+          workspaceStrategy = requestedWorkspaceStrategy;
+        }
+      }
       const providers = yield* providerRegistry.getProviders;
-      const modelSelection = defaultWorkerModelSelection(providers);
-      if (modelSelection === undefined) {
-        return {
-          ok: false as const,
-          code: "capability_unavailable" as const,
-          message: "No enabled provider is available to launch a worker thread here.",
-          retryable: true,
-        };
+      let modelSelection: ModelSelection;
+      if (target.modelSelection !== undefined) {
+        const cwd =
+          workspaceStrategy.type === "existing_worktree"
+            ? workspaceStrategy.worktreePath
+            : (workspaceRoot ?? undefined);
+        modelSelection = yield* validateWorkerModelSelection(
+          OrchestrationMcp.withWorkspaceModels(providers, cwd),
+          target.modelSelection,
+        );
+      } else {
+        const defaultSelection = defaultWorkerModelSelection(providers);
+        if (defaultSelection === undefined) {
+          return {
+            ok: false as const,
+            code: "capability_unavailable" as const,
+            message: "No enabled provider is available to launch a worker thread here.",
+            retryable: true,
+          };
+        }
+        modelSelection = defaultSelection;
       }
       if (target.workerThreadId !== null) {
         const existingThreadId = target.workerThreadId;
         return {
           ok: true as const,
           threadId: existingThreadId,
-          deferredPrompt: () => sendPrompt(existingThreadId, projectId, modelSelection),
+          deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId, modelSelection),
         };
       }
       const launched = yield* threadLaunch
         .launch({
           commandId: CommandId.make(launchCommandId),
-          projectId,
+          projectId: resolvedProjectId,
           title,
           modelSelection,
           runtimeMode,
           interactionMode,
-          workspaceStrategy: { type: "root" },
+          workspaceStrategy,
           createdBy: "agent",
           creationSource: "mcp",
         })
@@ -1637,7 +1811,7 @@ const localWorkerLaunchAdapter =
       return {
         ok: true as const,
         threadId: launched.threadId,
-        deferredPrompt: () => sendPrompt(launched.threadId, projectId, modelSelection),
+        deferredPrompt: () => sendPrompt(launched.threadId, resolvedProjectId, modelSelection),
       };
     }).pipe(
       Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
@@ -1683,11 +1857,26 @@ const remoteWorkerDispatchAdapter =
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
     const projectId = optionalTrimmed(target.projectId);
+    const requestedWorkspaceStrategy = target.workspaceStrategy;
+    const worktreeRequested =
+      requestedWorkspaceStrategy?.type === "worktree" ||
+      requestedWorkspaceStrategy?.type === "existing_worktree";
+    if (projectId === null && worktreeRequested) {
+      return Effect.succeed({
+        ok: false,
+        code: "target_rejected",
+        message: "worktree isolation requires a bound or specified git project.",
+      });
+    }
     const acceptedCommandKey = forwardedWorkerCommandKey(scope, launchRequestId);
     const params = {
       ...(projectId === null
         ? { scratch: true }
-        : { projectId: ProjectId.make(projectId), workspaceStrategy: { type: "root" as const } }),
+        : {
+            projectId: ProjectId.make(projectId),
+            workspaceStrategy: requestedWorkspaceStrategy ?? { type: "root" as const },
+          }),
+      ...(target.modelSelection === undefined ? {} : { modelSelection: target.modelSelection }),
       title,
       message: promptText.slice(0, 120_000),
       clientRequestId: launchRequestId,
@@ -2173,6 +2362,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const resolveProviderRegistry = Effect.fnUntraced(function* () {
     if (Option.isSome(providerRegistryAtMake)) return providerRegistryAtMake.value;
     return Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry));
+  });
+  const gitVcsDriverAtMake = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  const resolveGitVcsDriver = Effect.fnUntraced(function* () {
+    if (Option.isSome(gitVcsDriverAtMake)) return gitVcsDriverAtMake.value;
+    return Option.getOrUndefined(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
+  });
+  const projectServiceAtMake = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const resolveProjectService = Effect.fnUntraced(function* () {
+    if (Option.isSome(projectServiceAtMake)) return projectServiceAtMake.value;
+    return Option.getOrUndefined(yield* Effect.serviceOption(ProjectService.ProjectService));
   });
   const peerForwardingAtMake = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
   const resolvePeerForwarding = Effect.fnUntraced(function* () {
@@ -4163,6 +4362,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               threadManagement,
               providerRegistry: yield* resolveProviderRegistry(),
               repository: yield* resolveRepository(),
+              projectService: yield* resolveProjectService(),
+              gitVcsDriver: yield* resolveGitVcsDriver(),
               runtimeMode,
               interactionMode,
             });
@@ -4197,6 +4398,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         dispatchId,
         projectId: input.projectId ?? null,
         workspaceRoot: input.workspaceRoot ?? null,
+        ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+        ...(input.workspaceStrategy === undefined
+          ? {}
+          : { workspaceStrategy: input.workspaceStrategy }),
         attachments: input.attachments ?? [],
         payload: input.payload,
         botEpoch: binding.epoch,
@@ -4920,6 +5125,8 @@ export interface BotWorkerDispatchServices {
   readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"] | undefined;
   readonly peerForwarding?: PeerForwarding.PeerForwarding["Service"] | undefined;
   readonly repository?: BotRepository.BotRepository["Service"] | undefined;
+  readonly projectService?: ProjectService.ProjectService["Service"] | undefined;
+  readonly gitVcsDriver?: GitVcsDriver.GitVcsDriver["Service"] | undefined;
 }
 
 /**
@@ -4967,6 +5174,16 @@ export const withWorkerDispatchServices = (
     if (services.repository !== undefined) {
       provided = provided.pipe(
         Effect.provideService(BotRepository.BotRepository, services.repository),
+      );
+    }
+    if (services.projectService !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(ProjectService.ProjectService, services.projectService),
+      );
+    }
+    if (services.gitVcsDriver !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, services.gitVcsDriver),
       );
     }
     return provided;

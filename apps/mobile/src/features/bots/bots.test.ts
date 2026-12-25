@@ -182,6 +182,7 @@ import {
   createBotRpcClientPool,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
+  preferredRecordedHomeMachineId,
   resolveBotHomeThreadTarget,
   resolveBotThreadHomeTarget,
 } from "./useMobileBots";
@@ -1232,6 +1233,20 @@ describe("bot chat header entry", () => {
     expect(threadTarget).toEqual(botHomeRouteTarget(BOT_ID, ENVIRONMENT_ID));
   });
 
+  it("offers Hand to Bot on native threads when the environment has active bots", () => {
+    const headerSource = read("../threads/ThreadHeader.tsx");
+    const hookSource = read("./useMobileBots.ts");
+    expect(headerSource).toContain("useThreadBotHandoff(");
+    expect(headerSource).toContain("accessibilityLabel: gt`Hand to Bot`");
+    expect(headerSource).toContain("BotHandoffSheet");
+    expect(headerSource).toContain("threadHandoff.handOffThread");
+    expect(headerSource).toContain('navigation.navigate("BotHome", target)');
+    expect(hookSource).toContain("client[BOT_WS_METHODS.summariesList]({})");
+    expect(hookSource).toContain("buildBotHandoffThreadPayload({");
+    expect(hookSource).toContain("client[BOT_WS_METHODS.handoffThread]");
+    expect(hookSource).toContain("threadBotProbeCache");
+  });
+
   it("puts the bot entry in the 44pt native toolbar action slot on both platforms", () => {
     const headerSource = read("../threads/ThreadHeader.tsx");
     const appBarSource = read("../../components/ui/AppBar.tsx");
@@ -1770,6 +1785,7 @@ describe("bot action trace & frozen recovery", () => {
       status: "running",
       latestRunId: "run-7",
     });
+    expect(mapped.workerIds[`${ENVIRONMENT_ID}:${THREAD_ID}`]).toBe("worker-1");
 
     const withoutTrace = botHomeSnapshotFromView(workspaceSnapshot());
     expect(withoutTrace.actions).toEqual([]);
@@ -2963,6 +2979,31 @@ describe("bot summaries and change sync", () => {
     );
     expect(screen).toContain("home.rebindHomeAuthority");
     expect(screen).toContain("isBotHomeAuthorityMismatchText");
+  });
+
+  it("prefers the structured recordedHomeMachineId over regex fallback", () => {
+    const mismatch =
+      "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.";
+    expect(preferredRecordedHomeMachineId("machine-recorded", mismatch)).toBe("machine-recorded");
+    expect(preferredRecordedHomeMachineId(null, mismatch)).toBe("machine-old");
+    expect(preferredRecordedHomeMachineId("  ", mismatch)).toBe("machine-old");
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain(
+      "preferredRecordedHomeMachineId(props.recordedHomeMachineId, props.mismatchText)",
+    );
+    expect(screen).toContain("recordedHomeMachineId={");
+  });
+
+  it("stops an active worker through bots.workers.stop and refreshes the workspace", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    expect(hook).toContain("client[BOT_WS_METHODS.workersStop]");
+    expect(hook).toContain("if (result.ok) refresh();");
+    expect(hook).toContain("workerIds: botWorkerIdsFromViews(view.workers)");
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("onStop={home.stopWorker}");
+    expect(screen).toContain("workerIds={home.workerIds}");
+    expect(screen).toContain("isBotWorkerActiveRunStatus(props.worker.status)");
+    expect(screen).toContain("label={gt`Stop`}");
   });
 
   it("shows pending Home writes in the Bot memory UI with retry, conflict and abandon exits", () => {

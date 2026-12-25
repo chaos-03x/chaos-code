@@ -21594,6 +21594,8 @@
   "74c34840ce4f6278": "Could not prepare this Bot's chat.",
   "da506900bf328852": "Already answered. This wait no longer accepts a decision.",
   "034865abb326f1bf": "This thread has no bot binding to hand back.",
+  "39c706f3787a80bf": "This worker is already idle.",
+  "b7e6425988db329c": "Stopped the worker run.",
   "ccd3acbfcf2b2fed": "Select a target machine before moving the Bot.",
   "8a7bbd95ddf93aac": "Moved to the new machine, but the old machine did not confirm it stopped this Bot.",
   "4d40934f5e4355f2": "Choose a pending switch to cancel.",

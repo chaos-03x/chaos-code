@@ -2,18 +2,29 @@ import { useGT, useMessages } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   threadTitleSnoozes,
   threadTitleActions,
   threadTitleDeadline,
 } from "@t3tools/client-runtime/state/thread-list";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  ThreadId,
+  type BotSummary,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
 import * as Dialog from "../../components/ui/Dialog";
+import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import { Notice } from "../../components/ui/Notice";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { cn } from "../../lib/cn";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
 import {
@@ -41,6 +52,8 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 import type { BotHomeRouteTarget } from "../bots/botLogic";
+import { botHomeRouteTarget } from "../bots/botLogic";
+import { useThreadBotHandoff } from "../bots/useMobileBots";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -77,7 +90,14 @@ export function ThreadHeader(props: {
   const now = new Date(Math.max(Date.parse(listNow), gateNow)).toISOString();
   const menu = thread && threadTitleActions(thread, now);
   const snoozeKey = thread && menu?.snooze ? `${environmentId}:${thread.id}` : null;
+  const handoffThreadIdText = String(props.gitControls.threadId ?? "").trim();
+  const handoffThreadKey =
+    props.draft !== true && handoffThreadIdText.length > 0
+      ? `${String(environmentId)}:${handoffThreadIdText}`
+      : null;
+  const [handoffFor, setHandoffFor] = useState<string | null>(null);
   if (customFor !== null && customFor !== snoozeKey) setCustomFor(null);
+  if (handoffFor !== null && handoffFor !== handoffThreadKey) setHandoffFor(null);
   const titleMenu: AppBarMenuItem[] = [];
   if (thread && menu && serverConfig) {
     const pin = menu.pin;
@@ -129,6 +149,10 @@ export function ThreadHeader(props: {
     titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
   }
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canHandToBot = canOperate && props.botHomeTarget == null && handoffThreadKey !== null;
+  const threadHandoff = useThreadBotHandoff(environmentId, canHandToBot);
+  const handoffThreadId =
+    handoffThreadIdText.length > 0 ? ThreadId.make(handoffThreadIdText) : null;
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
@@ -142,6 +166,13 @@ export function ThreadHeader(props: {
       accessibilityLabel: gt`Open bot workspace`,
       icon: "robot",
       onPress: () => navigation.navigate("BotHome", botHomeTarget),
+    });
+  }
+  if (canHandToBot && handoffThreadKey !== null && threadHandoff.bots.length > 0) {
+    actions.push({
+      accessibilityLabel: gt`Hand to Bot`,
+      icon: "robot",
+      onPress: () => setHandoffFor(handoffThreadKey),
     });
   }
   if (props.hasThreadCwd) {
@@ -201,16 +232,140 @@ export function ThreadHeader(props: {
       hideBottomBorder
     />
   );
-  if (!thread || !customFor || customFor !== snoozeKey) return bar;
+  const showCustomSnooze = customFor !== null && customFor === snoozeKey;
+  const handoffSheet =
+    handoffThreadKey !== null &&
+    handoffFor === handoffThreadKey &&
+    handoffThreadId !== null &&
+    threadHandoff.bots.length > 0 ? (
+      <BotHandoffSheet
+        environmentId={environmentId}
+        threadId={handoffThreadId}
+        bots={threadHandoff.bots}
+        onHandOff={threadHandoff.handOffThread}
+        onClose={() => setHandoffFor(null)}
+        onHandedOff={(bot) => {
+          setHandoffFor(null);
+          const target = botHomeRouteTarget(bot.id, environmentId);
+          if (target !== null) navigation.navigate("BotHome", target);
+        }}
+      />
+    ) : null;
+
+  if (handoffSheet === null && (!thread || !showCustomSnooze)) return bar;
   return (
     <>
       {bar}
-      <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: 1 }}>
-        <CustomSnoozeSheet
-          onClose={() => setCustomFor(null)}
-          onSnooze={(until) => void triage.snoozeThread(thread, until)}
-        />
-      </View>
+      {thread && showCustomSnooze ? (
+        <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: 1 }}>
+          <CustomSnoozeSheet
+            onClose={() => setCustomFor(null)}
+            onSnooze={(until) => void triage.snoozeThread(thread, until)}
+          />
+        </View>
+      ) : null}
+      {handoffSheet}
     </>
+  );
+}
+
+function BotHandoffSheet(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly bots: ReadonlyArray<BotSummary>;
+  readonly onHandOff: ReturnType<typeof useThreadBotHandoff>["handOffThread"];
+  readonly onClose: () => void;
+  readonly onHandedOff: (bot: BotSummary) => void;
+}) {
+  const gt = useGT();
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(() =>
+    props.bots[0] === undefined ? null : String(props.bots[0].id),
+  );
+  const [goal, setGoal] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const selectedBot = props.bots.find((bot) => String(bot.id) === selectedBotId) ?? null;
+
+  const submit = async () => {
+    if (submitting || selectedBot === null) return;
+    setSubmitting(true);
+    setError(null);
+    const trimmedGoal = goal.trim();
+    const result = await props.onHandOff({
+      threadId: props.threadId,
+      botId: selectedBot.id,
+      ...(trimmedGoal.length === 0 ? {} : { goal: trimmedGoal }),
+    });
+    setSubmitting(false);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    props.onHandedOff(selectedBot);
+  };
+
+  return (
+    <Sheet title={gt`Hand to Bot`} onClose={props.onClose} dismissDisabled={submitting}>
+      <SheetScrollView
+        keyboardShouldPersistTaps="always"
+        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 12, gap: 16 }}
+      >
+        <Text className="text-sm text-foreground-muted">
+          {gt`Choose a Bot to take over this thread.`}
+        </Text>
+        <View className="gap-2">
+          {props.bots.map((bot) => {
+            const selected = String(bot.id) === selectedBotId;
+            return (
+              <Pressable
+                key={String(bot.id)}
+                accessibilityRole="button"
+                accessibilityLabel={bot.name}
+                accessibilityState={{ selected, disabled: submitting }}
+                disabled={submitting}
+                onPress={() => {
+                  setSelectedBotId(String(bot.id));
+                  setError(null);
+                }}
+                className={cn(
+                  "min-h-11 flex-row items-center gap-2 rounded-xl border px-3 py-2 active:opacity-75",
+                  selected ? "border-primary bg-subtle" : "border-border bg-card",
+                )}
+              >
+                <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
+                  {bot.name}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <View className="gap-1.5">
+          <Text className="text-sm font-t3-medium text-foreground-muted">
+            {gt`Goal (optional)`}
+          </Text>
+          <TextInput
+            accessibilityLabel={gt`Goal (optional)`}
+            placeholder={gt`What should the Bot do?`}
+            value={goal}
+            onChangeText={(next) => {
+              setGoal(next);
+              setError(null);
+            }}
+            editable={!submitting}
+            multiline
+          />
+        </View>
+        {error !== null ? <Notice tone="danger" message={error} /> : null}
+        <Button
+          label={submitting ? gt`Handing off…` : gt`Hand to Bot`}
+          tone="primary"
+          fullWidth
+          loading={submitting}
+          disabled={submitting || selectedBot === null}
+          onPress={() => void submit()}
+        />
+      </SheetScrollView>
+    </Sheet>
   );
 }

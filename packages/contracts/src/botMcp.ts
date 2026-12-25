@@ -2,13 +2,18 @@ import * as Schema from "effect/Schema";
 
 import {
   EnvironmentId,
+  GitRefName,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";
+import {
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpModelSelection,
+} from "./orchestratorMcp.ts";
+import { PROJECT_TRACKED_FOLDERS_MAX } from "./project.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const BotId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
@@ -576,6 +581,32 @@ export const BotWorkerDispatchStatus = Schema.Literals([
 ]);
 export type BotWorkerDispatchStatus = typeof BotWorkerDispatchStatus.Type;
 
+export const BotWorkerWorkspaceStrategy = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("root"),
+    branch: Schema.optional(GitRefName),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("existing_worktree"),
+    worktreePath: TrimmedNonEmptyString,
+    branch: Schema.optional(GitRefName),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("worktree"),
+    baseRef: Schema.optional(GitRefName),
+    branch: Schema.optional(GitRefName),
+    startFromOrigin: Schema.optional(Schema.Boolean),
+    repositories: Schema.optional(
+      Schema.Array(Schema.Struct({ path: TrimmedNonEmptyString }))
+        .check(Schema.isMaxLength(PROJECT_TRACKED_FOLDERS_MAX))
+        .annotate({
+          description: "Tracked Git folders to give a worktree. Default: all, or none above 8.",
+        }),
+    ),
+  }),
+]);
+export type BotWorkerWorkspaceStrategy = typeof BotWorkerWorkspaceStrategy.Type;
+
 export const BotWorkerDispatchInput = Schema.Struct({
   clientRequestId: OrchestratorMcpClientRequestId.annotate({
     description:
@@ -610,6 +641,18 @@ export const BotWorkerDispatchInput = Schema.Struct({
   ),
   projectId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   workspaceRoot: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  modelSelection: Schema.optionalKey(
+    OrchestratorMcpModelSelection.annotate({
+      description:
+        "Provider instance and model for the worker. Must name an enabled, available provider and an advertised model; unknown, disabled, errored, or unauthenticated choices fail closed with invalid_request. Omit to use the first enabled provider default.",
+    }),
+  ),
+  workspaceStrategy: Schema.optionalKey(
+    BotWorkerWorkspaceStrategy.annotate({
+      description:
+        "Where the worker thread runs: `worktree` (separate checkout; requires a bound or specified git project; use for parallel or code-editing workers), `existing_worktree` (bind worktreePath), or `root` (default).",
+    }),
+  ),
   payload: JsonObject.annotate({ description: "Dispatch payload recorded with the worker." }),
   attachments: Schema.optionalKey(Schema.Array(BotWorkerAttachment)),
   ...botClaimFields,

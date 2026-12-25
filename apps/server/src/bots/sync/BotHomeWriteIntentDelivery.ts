@@ -201,10 +201,31 @@ export type BotHomeWriteAttemptResult =
   | { readonly status: "rejected"; readonly lastError: string }
   | {
       readonly status: "pending";
-      readonly cause: "no_peer_links" | "no_peer_link" | "transport" | "unknown";
+      readonly cause:
+        | "no_peer_links"
+        | "no_peer_link"
+        | "transport"
+        | "unknown"
+        | "authority_rejected";
       readonly detail: string;
       readonly lastError: string;
     };
+
+const PERMANENT_HOME_WRITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  "not_home",
+  "bot_archived",
+]);
+
+/** H prefixes authority refusals with a machine-readable code (`not_home: ...`). */
+const homeWriteRefusalCode = (detail: string): string | null => {
+  const match = /^([a-z][a-z0-9_]*):/.exec(detail);
+  return match?.[1] ?? null;
+};
+
+export const isPermanentHomeWriteRefusal = (detail: string): boolean => {
+  const code = homeWriteRefusalCode(detail);
+  return code !== null && PERMANENT_HOME_WRITE_REFUSAL_CODES.has(code);
+};
 
 export interface DeliverHomeWriteIntentInput {
   readonly database: BotPersistence.BotDatabase["Service"];
@@ -272,6 +293,22 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
               updated_at = excluded.updated_at,
               revision = excluded.revision
           `;
+          const changeTable = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+          `;
+          if (changeTable.length > 0) {
+            yield* sql`
+              INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+              VALUES (
+                'home_file',
+                ${`${intent.botId}:${intent.path}`},
+                ${intent.botId},
+                ${pushed.revision},
+                0,
+                ${nowIso}
+              )
+            `;
+          }
         }),
       ),
     );
@@ -293,8 +330,17 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
   }
 
   if (pushed.reason === "authority_rejected") {
-    yield* recordAttempt({ status: "rejected", lastError: pushed.detail });
-    return { status: "rejected", lastError: pushed.detail } satisfies BotHomeWriteAttemptResult;
+    if (isPermanentHomeWriteRefusal(pushed.detail)) {
+      yield* recordAttempt({ status: "rejected", lastError: pushed.detail });
+      return { status: "rejected", lastError: pushed.detail } satisfies BotHomeWriteAttemptResult;
+    }
+    yield* recordAttempt({ status: "pending", lastError: pushed.detail });
+    return {
+      status: "pending",
+      cause: "authority_rejected",
+      detail: pushed.detail,
+      lastError: pushed.detail,
+    } satisfies BotHomeWriteAttemptResult;
   }
 
   if (pushed.reason === "unknown") {

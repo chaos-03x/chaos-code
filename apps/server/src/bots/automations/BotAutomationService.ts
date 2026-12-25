@@ -1122,6 +1122,12 @@ export const automationReceivesPrWatchEvent = (
   return name === undefined || name.length === 0 || name === eventKind;
 };
 
+/** The PR watch wake channel is internal plumbing, never a user-visible automation. */
+export const isInternalBotAutomation = (automation: {
+  readonly automationId: string;
+  readonly botId: string;
+}): boolean => automation.automationId === `auto-pr-watch:${automation.botId}`;
+
 const newId = (prefix: string): string => `${prefix}-${NodeCrypto.randomUUID()}`;
 
 const SUGGESTION_STOPWORDS = new Set([

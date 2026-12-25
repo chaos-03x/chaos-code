@@ -1,7 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local handoff and worker ids; ids are not replay seeds or credentials.
 import * as NodeCrypto from "node:crypto";
 
-import type { BotWorkerReportKind, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type {
+  BotWorkerReportKind,
+  BotWorkerWorkspaceStrategy,
+  EnvironmentId,
+  ModelSelection,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -239,6 +245,8 @@ export interface WorkerDispatchTarget {
   readonly workerThreadId: ThreadId | null;
   readonly payload: unknown;
   readonly attachments: ReadonlyArray<WorkerDispatchAttachment>;
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly workspaceStrategy?: BotWorkerWorkspaceStrategy | undefined;
 }
 
 export type WorkerDispatchCapabilityCode =
@@ -317,6 +325,8 @@ export interface DispatchWorkerForItemInput {
   readonly dispatchId?: string | undefined;
   readonly projectId?: string | null | undefined;
   readonly workspaceRoot?: string | null | undefined;
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly workspaceStrategy?: BotWorkerWorkspaceStrategy | undefined;
   readonly targetEnvironmentId?: EnvironmentId | undefined;
   readonly attachments?: ReadonlyArray<WorkerDispatchAttachment> | undefined;
   /** The remote transport can forward the dispatch's attachments. Off by default, as PeerForwarding is. */
@@ -2280,6 +2290,12 @@ const make = Effect.gen(function* () {
       payload: persisted.kind === "retrying" ? persisted.storedPayload : normalized.payload,
       attachments:
         persisted.kind === "retrying" ? persisted.storedAttachments : dispatch.attachments,
+      ...(normalized.modelSelection === undefined
+        ? {}
+        : { modelSelection: normalized.modelSelection }),
+      ...(normalized.workspaceStrategy === undefined
+        ? {}
+        : { workspaceStrategy: normalized.workspaceStrategy }),
     };
     const outcome = yield* resolveWorkerDispatchOutcome(adapter, target);
     if (!outcome.ok) {

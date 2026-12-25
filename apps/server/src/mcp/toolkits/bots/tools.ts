@@ -40,6 +40,8 @@ import {
 import { Tool, Toolkit } from "effect/ai";
 import * as BotMcpService from "../../../bots/mcp/BotMcpService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const shared = {
@@ -234,9 +236,10 @@ const BotAskOwnerTool = Tool.make("bot_ask_owner", {
 const BotWorkerDispatchTool = Tool.make("bot_worker_dispatch", {
   ...shared,
   description:
-    "Dispatch a worker for a bot item on the bound bot: persists the item, dispatch id, target environment, project mapping and stable command id before launching. Retry with the same `clientRequestId` and identical fields to replay the same dispatch without creating a second worker thread. Attachments are refused honestly when a linked environment cannot forward them.",
+    "Dispatch a worker for a bot item on the bound bot: persists the item, dispatch id, target environment, project mapping and stable command id before launching. Retry with the same `clientRequestId` and identical fields to replay the same dispatch without creating a second worker thread. `modelSelection` picks an enabled provider and advertised model (omitted uses the first available provider default; unknown, disabled, errored or unauthenticated choices fail closed with invalid_request). `workspaceStrategy` chooses `root` (default), `worktree` (requires a bound or specified git project; use for parallel or code-editing workers), or `existing_worktree`. Attachments are refused honestly when a linked environment cannot forward them.",
   parameters: BotWorkerDispatchInput,
   success: BotWorkerDispatchResult,
+  dependencies: [...shared.dependencies, GitVcsDriver.GitVcsDriver, ProjectService.ProjectService],
 })
   .annotate(Tool.Title, "Dispatch bot worker")
   .annotate(Tool.Readonly, false)

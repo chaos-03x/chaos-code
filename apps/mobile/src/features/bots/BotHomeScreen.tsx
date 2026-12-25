@@ -37,7 +37,7 @@ import {
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
   isBotHomeAuthorityMismatchText,
-  recordedHomeMachineIdFromText,
+  isBotWorkerActiveRunStatus,
   safeSuggestionLink,
   suggestionLinkLabel,
 } from "@t3tools/client-runtime/bots";
@@ -86,6 +86,7 @@ import {
   botTimeZoneOptions,
   botWaitAnswerNotice,
   botWaitVersion,
+  botWorkerKey,
   defaultAutomationTimeZone,
   defaultBotScheduleDraft,
   formatBotScheduleTimeField,
@@ -104,6 +105,7 @@ import {
   type MobileBotWorkerSummary,
 } from "./botLogic";
 import {
+  preferredRecordedHomeMachineId,
   useBotHome,
   useBotMemory,
   useMobileBots,
@@ -4066,16 +4068,19 @@ function controlWorkerBucketLabel(
 
 function ControlWorkerRow(props: {
   readonly worker: MobileBotWorkerSummary;
+  readonly workerId: string | null;
   readonly bindingId: string | null;
   readonly busy: boolean;
   readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
   readonly onHandBack: MobileBotHomeReturn["handBackThread"];
+  readonly onStop: MobileBotHomeReturn["stopWorker"];
   readonly onError: (message: string) => void;
 }) {
   const gt = useGT();
-  const [pending, setPending] = useState<"takeover" | "handback" | null>(null);
+  const [pending, setPending] = useState<"takeover" | "handback" | "stop" | null>(null);
   const botManaged = props.worker.controlState === "bot_managed";
   const takenOver = props.worker.controlState === "user_taken_over";
+  const activeRun = isBotWorkerActiveRunStatus(props.worker.status);
   const title =
     props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
 
@@ -4095,6 +4100,19 @@ function ControlWorkerRow(props: {
       bindingId: props.bindingId,
       expectedVersion: props.worker.controlVersion,
       environmentId: props.worker.environmentId,
+    });
+    if (result !== null && !result.ok) props.onError(errorMessage(result));
+    setPending(null);
+  };
+
+  const stop = async () => {
+    if (props.workerId === null) return;
+    setPending("stop");
+    const result = await props.onStop({
+      botId: props.worker.botId,
+      workerId: props.workerId,
+      environmentId: props.worker.environmentId,
+      threadId: props.worker.threadId,
     });
     if (result !== null && !result.ok) props.onError(errorMessage(result));
     setPending(null);
@@ -4138,6 +4156,15 @@ function ControlWorkerRow(props: {
             {gt`User-owned thread; no takeover needed.`}
           </Text>
         )}
+        {activeRun ? (
+          <Button
+            label={gt`Stop`}
+            tone="danger"
+            loading={pending === "stop"}
+            disabled={props.busy || pending !== null || props.workerId === null}
+            onPress={() => void stop()}
+          />
+        ) : null}
       </View>
     </View>
   );
@@ -4145,12 +4172,14 @@ function ControlWorkerRow(props: {
 
 function ThreadControlCard(props: {
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
+  readonly workerIds: Readonly<Record<string, string>>;
   readonly control: BotThreadControlView | null;
   readonly initialThreadId: ThreadId | null;
   readonly botId: string | null;
   readonly onInspect: MobileBotHomeReturn["inspectThreadControl"];
   readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
   readonly onHandBack: MobileBotHomeReturn["handBackThread"];
+  readonly onStop: MobileBotHomeReturn["stopWorker"];
   readonly onHandOff: MobileBotHomeReturn["handOffThread"];
   readonly workerBindingId: MobileBotHomeReturn["workerBindingId"];
 }) {
@@ -4220,6 +4249,11 @@ function ThreadControlCard(props: {
                   <ControlWorkerRow
                     key={`${String(worker.botId)}:${String(worker.environmentId)}:${String(worker.threadId)}`}
                     worker={worker}
+                    workerId={
+                      props.workerIds[
+                        botWorkerKey(String(worker.environmentId), String(worker.threadId))
+                      ] ?? null
+                    }
                     bindingId={props.workerBindingId(
                       String(worker.environmentId),
                       String(worker.threadId),
@@ -4227,6 +4261,7 @@ function ThreadControlCard(props: {
                     busy={busy !== null}
                     onTakeOver={props.onTakeOver}
                     onHandBack={props.onHandBack}
+                    onStop={props.onStop}
                     onError={setError}
                   />
                 ))}
@@ -4284,6 +4319,7 @@ function ThreadControlCard(props: {
  */
 function HomeAuthorityCard(props: {
   readonly mismatchText: string | null;
+  readonly recordedHomeMachineId: string | null | undefined;
   readonly environments: ReadonlyArray<WorkspaceEnvironment>;
   readonly localEnvironmentId: EnvironmentId | null;
   readonly lastRebind: MobileBotHomeReturn["homeAuthorityRebind"];
@@ -4291,7 +4327,7 @@ function HomeAuthorityCard(props: {
 }) {
   const gt = useGT();
   const canRebind = useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope);
-  const suggested = recordedHomeMachineIdFromText(props.mismatchText) ?? "";
+  const suggested = preferredRecordedHomeMachineId(props.recordedHomeMachineId, props.mismatchText);
   const [draftExpected, setDraftExpected] = useState("");
   const [targetId, setTargetId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -4698,12 +4734,14 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                       <ActionsCard actions={home.actions} onRecheck={home.recheckAction} />
                       <ThreadControlCard
                         workers={home.workers}
+                        workerIds={home.workerIds}
                         control={home.threadControl}
                         initialThreadId={params.threadId}
                         botId={botId === null ? null : String(botId)}
                         onInspect={home.inspectThreadControl}
                         onTakeOver={home.takeOverThread}
                         onHandBack={home.handBackThread}
+                        onStop={home.stopWorker}
                         onHandOff={home.handOffThread}
                         workerBindingId={home.workerBindingId}
                       />
@@ -4712,6 +4750,9 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                           home.error !== null && isBotHomeAuthorityMismatchText(home.error)
                             ? home.error
                             : null
+                        }
+                        recordedHomeMachineId={
+                          home.coordinatorStatus?.recordedHomeMachineId ?? null
                         }
                         environments={environments}
                         localEnvironmentId={environmentId}

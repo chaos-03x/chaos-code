@@ -3154,7 +3154,14 @@ export const createBotSwitchPeerHttpHandler = (
       }
       const unsafeBotId = rejectUnsafeBotId(payload.botId);
       if (unsafeBotId !== null) return unsafeBotId;
-      if (!isBotSwitchPeerIdSafe(payload.path) || !isBotSwitchPeerIdSafe(payload.clientRequestId)) {
+      // Home paths carry nested `memory/<topic>.md` files, so they use the same relative-path
+      // validator as the MCP memory tools instead of the single-token peer-id pattern.
+      const homePathIsValid = yield* validateBotHomePath(payload.path).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!homePathIsValid) return peerHttpResponse(400, { error: "invalid_path" });
+      if (!isBotSwitchPeerIdSafe(payload.clientRequestId)) {
         return peerHttpResponse(400, { error: "invalid_request" });
       }
       if (payload.baseVersion < 0 || payload.executionEpoch < 1) {

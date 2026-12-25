@@ -17,6 +17,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  RunId,
   ServerProvider,
   ThreadId,
   WS_METHODS,
@@ -1131,7 +1132,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 79);
+    assert.equal(tags.length, 80);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -1514,6 +1515,83 @@ it.effect(
     ),
 );
 
+it.effect(
+  "M1: undeliveredResults hides clean tidy-ups but surfaces failed and permanently failed ones",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Tidy Visibility Bot" });
+        const botId = created.bot.botId;
+        const threadId = String(created.homeChat.threadId);
+        const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const registerTidy = (suffix: string) =>
+          runOutcomes.registerPending({
+            botId,
+            environmentId: String(environmentId),
+            threadId,
+            commandId: `cmd-tidy-${suffix}`,
+            runId: `run-tidy-${suffix}`,
+            consumerKind: "automation",
+            consumerRef: {
+              kind: "tidy-up",
+              botId,
+              chatId: `proactive:tidy-up:${botId}`,
+              baseVersion: 0,
+              clientRequestId: `proactive-tidy-${suffix}`,
+            },
+          });
+        const clean = yield* registerTidy("clean");
+        yield* runOutcomes.settleOutcome({
+          outcomeId: clean.outcomeId,
+          resultState: "success",
+          finalText: "[]",
+        });
+        const failed = yield* registerTidy("failed");
+        yield* runOutcomes.settleOutcome({
+          outcomeId: failed.outcomeId,
+          resultState: "failed",
+          errorCode: "tidy_up_apply_failed",
+          errorMessage: "Could not apply tidy-up ops.",
+          finalText: "Tidy-up failed",
+        });
+        const permanent = yield* registerTidy("permanent");
+        yield* runOutcomes.settleOutcome({
+          outcomeId: permanent.outcomeId,
+          resultState: "success",
+          finalText: '[{"op":"retire","line":"L1#abcd","reason":"stale"}]',
+        });
+        yield* runOutcomes.reconcileOutcomes({
+          environmentId: String(environmentId),
+          readProjection: () => Effect.succeed(null),
+          deliverers: {
+            automation: (outcome) =>
+              outcome.outcomeId === permanent.outcomeId
+                ? Effect.succeed({
+                    status: "permanent_failure" as const,
+                    errorCode: "tidy_up_base_version_conflict",
+                    errorMessage: "The memory base version moved.",
+                  })
+                : Effect.succeed({
+                    status: "retry" as const,
+                    errorCode: "deferred_for_test",
+                    errorMessage: "Left owed for this test.",
+                  }),
+          },
+        });
+        const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+        const rows = snapshot.undeliveredResults ?? [];
+        const byId = new Map(rows.map((row) => [row.outcomeId, row]));
+        assert.isUndefined(byId.get(clean.outcomeId));
+        assert.equal(byId.get(failed.outcomeId)?.resultState, "failed");
+        assert.equal(byId.get(failed.outcomeId)?.deliveryState, "owed");
+        assert.equal(byId.get(permanent.outcomeId)?.resultState, "success");
+        assert.equal(byId.get(permanent.outcomeId)?.deliveryState, "waiting_for_review");
+        assert.equal(byId.get(permanent.outcomeId)?.errorCode, "tidy_up_base_version_conflict");
+      }),
+    ),
+);
+
 it.effect("streams bot_changes from a cursor after create, home writes and delete", () =>
   withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
     Effect.gen(function* () {
@@ -1702,6 +1780,53 @@ it.effect(
         }
       }),
     ),
+);
+
+it.effect("M2: hides the internal PR watch wake channel from user automation lists", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({ name: "Automation Visibility Bot" });
+      const botId = created.bot.botId;
+      const repository = yield* BotRepository.BotRepository;
+      const automations = yield* BotAutomationService.BotAutomationService;
+      const internalId = `auto-pr-watch:${botId}`;
+      yield* repository.upsertAutomation({
+        automationId: internalId,
+        botId,
+        kind: "event",
+        name: "Pull request watch",
+        timeZone: "UTC",
+        enabled: true,
+        eventSource: "github",
+        config: { prompt: "Watch pull requests." },
+      });
+      yield* repository.upsertAutomation({
+        automationId: "auto-user-visible",
+        botId,
+        name: "Daily triage",
+        schedule: "FREQ=DAILY;BYHOUR=9",
+        timeZone: "UTC",
+        config: { prompt: "Triage new issues." },
+      });
+      const listed = yield* client[WS_METHODS.botAutomationsList]({ botId });
+      decodeWire(WS_METHODS.botAutomationsList, listed);
+      assert.deepEqual(
+        listed.automations.map((automation) => automation.automationId),
+        ["auto-user-visible"],
+      );
+      const workspace = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+      decodeWire(WS_METHODS.botWorkspaceGet, workspace);
+      assert.deepEqual(
+        workspace.automations.map((automation) => automation.automationId),
+        ["auto-user-visible"],
+      );
+      const internalList = yield* automations.listAutomations(botId);
+      assert.deepEqual(
+        internalList.map((automation) => automation.automationId).toSorted(),
+        ["auto-user-visible", internalId].toSorted(),
+      );
+    }),
+  ),
 );
 
 it.effect("connects, lists and disconnects connector accounts", () =>
@@ -2729,6 +2854,42 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
             run: { id: input.runId ?? "run:bots-ws-test", status: "completed" },
             timedOut: false,
           }),
+        interruptThread: (input: {
+          readonly projectId: ProjectId;
+          readonly commandId: CommandId;
+          readonly threadId: ThreadId;
+          readonly runId?: string;
+        }) =>
+          Effect.gen(function* () {
+            const scripted = options.nativeRuns?.[String(input.threadId)];
+            const busy =
+              scripted !== undefined &&
+              (scripted.status === "preparing" ||
+                scripted.status === "starting" ||
+                scripted.status === "running" ||
+                scripted.status === "waiting");
+            if (!busy || scripted === undefined || scripted.latestRunId === null) {
+              return { type: "no_active_run" as const };
+            }
+            if (input.runId !== undefined && input.runId !== scripted.latestRunId) {
+              return yield* Effect.fail({
+                _tag: "TestInterruptRunMismatchError" as const,
+                message: `Run ${input.runId} is not the active run ${scripted.latestRunId}.`,
+              });
+            }
+            sendCalls.push({
+              type: "run.interrupt",
+              projectId: input.projectId,
+              commandId: input.commandId,
+              threadId: input.threadId,
+              runId: scripted.latestRunId,
+            } as unknown as Record<string, unknown>);
+            return {
+              type: "interrupt_requested" as const,
+              run: { id: scripted.latestRunId, status: "running" },
+              dispatch: {},
+            };
+          }),
         dispatch: (command: {
           readonly type: string;
           readonly commandId: string;
@@ -3333,6 +3494,12 @@ it.effect(
             `,
           ),
         );
+        const statusBefore = yield* client[WS_METHODS.botSwitchStatus]({ botId });
+        decodeWire(WS_METHODS.botSwitchStatus, statusBefore);
+        assert.equal(statusBefore?.recordedHomeMachineId, "old-home-machine");
+        const workspaceBefore = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, workspaceBefore);
+        assert.equal(workspaceBefore.switchStatus?.recordedHomeMachineId, "old-home-machine");
         const rebound = yield* client[WS_METHODS.botHomeAuthorityRebind]({
           botId,
           expectedHomeMachineId: "old-home-machine",
@@ -3362,6 +3529,12 @@ it.effect(
         assert.equal(Number(after[0]?.active_epoch), 2);
         assert.equal(after[0]?.status, "active");
         assert.equal(after[0]?.active_switch_id, "switch-rebind");
+        const statusAfter = yield* client[WS_METHODS.botSwitchStatus]({ botId });
+        decodeWire(WS_METHODS.botSwitchStatus, statusAfter);
+        assert.equal(statusAfter?.recordedHomeMachineId, String(environmentId));
+        const workspaceAfter = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, workspaceAfter);
+        assert.equal(workspaceAfter.switchStatus?.recordedHomeMachineId, String(environmentId));
 
         const mismatch = yield* Effect.exit(
           client[WS_METHODS.botHomeAuthorityRebind]({
@@ -5230,6 +5403,286 @@ it.effect("bots.workers.list reports the native run state instead of the control
     },
   ),
 );
+
+it.effect(
+  "M6b: bots.workers.stop interrupts an active local worker and reports an idle worker",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Worker Stop Bot" });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId,
+            title: "Stop the worker",
+          });
+          const itemId = item.item.itemId;
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const activeThreadId = ThreadId.make("thread:worker-stop-active");
+          const activeDispatch = yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            workerThreadId: activeThreadId,
+            commandId: "command:worker-stop-active",
+            payload: { prompt: "Run the active worker" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-stop-active",
+          });
+          const idleThreadId = ThreadId.make("thread:worker-stop-idle");
+          const idleDispatch = yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            workerThreadId: idleThreadId,
+            commandId: "command:worker-stop-idle",
+            payload: { prompt: "Run the idle worker" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-stop-idle",
+          });
+          const stopped = yield* client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: activeDispatch.workerId,
+            environmentId,
+            threadId: activeThreadId,
+          });
+          decodeWire(WS_METHODS.botWorkersStop, stopped);
+          assert.deepEqual(stopped, {
+            stopped: true,
+            workerId: activeDispatch.workerId,
+            threadId: activeThreadId,
+            runId: RunId.make("run:worker-stop-active"),
+            status: "interrupted",
+          });
+          const interrupts = sendCalls.filter((call) => call["type"] === "run.interrupt");
+          assert.lengthOf(interrupts, 1);
+          assert.equal(interrupts[0]?.["threadId"], String(activeThreadId));
+          assert.equal(interrupts[0]?.["runId"], "run:worker-stop-active");
+
+          const idle = yield* client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: idleDispatch.workerId,
+            environmentId,
+            threadId: idleThreadId,
+          });
+          decodeWire(WS_METHODS.botWorkersStop, idle);
+          assert.deepEqual(idle, {
+            stopped: false,
+            workerId: idleDispatch.workerId,
+            threadId: idleThreadId,
+            runId: null,
+            status: "already_idle",
+          });
+
+          const otherBot = yield* client[WS_METHODS.botCreate]({ name: "Other Worker Bot" });
+          const wrongBot = yield* Effect.exit(
+            client[WS_METHODS.botWorkersStop]({
+              botId: otherBot.bot.botId,
+              workerId: activeDispatch.workerId,
+              environmentId,
+              threadId: activeThreadId,
+            }),
+          );
+          expectFailureTag(wrongBot, "BotNotFoundError");
+          const wrongWorker = yield* Effect.exit(
+            client[WS_METHODS.botWorkersStop]({
+              botId,
+              workerId: "worker-missing",
+              environmentId,
+              threadId: activeThreadId,
+            }),
+          );
+          expectFailureTag(wrongWorker, "BotNotFoundError");
+          const wrongThread = yield* Effect.exit(
+            client[WS_METHODS.botWorkersStop]({
+              botId,
+              workerId: activeDispatch.workerId,
+              environmentId,
+              threadId: ThreadId.make("thread:worker-stop-wrong"),
+            }),
+          );
+          expectFailureTag(wrongThread, "BotNotFoundError");
+        }),
+      {
+        nativeRuns: {
+          "thread:worker-stop-active": {
+            status: "running",
+            latestRunId: "run:worker-stop-active",
+          },
+        },
+      },
+    ),
+);
+
+it.effect("M6b: bots.workers.stop interrupts a remote worker through the peer link", () => {
+  const remoteEnvironmentId = EnvironmentId.make("env-worker-stop-remote");
+  const remoteThreadId = ThreadId.make("thread:worker-stop-remote");
+  const requests: Array<{ readonly url: string; readonly payload: Record<string, unknown> }> = [];
+  let remoteRunStatus = "running";
+  let resolveFails = false;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    requests.push({ url: String(url), payload });
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === "/bot-switch/run-status") {
+      return new Response(
+        JSON.stringify({
+          state: "readable",
+          threadId: String(remoteThreadId),
+          runs: [{ id: "run-remote-stop", status: remoteRunStatus }],
+          messages: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (pathname === "/bot-switch/interrupt-run") {
+      return new Response(
+        JSON.stringify({ state: "interrupted", threadId: String(remoteThreadId) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const peerLinks = {
+    resolve: () =>
+      resolveFails
+        ? Effect.fail(
+            new PeerLinkError({
+              reason: "unknown_link",
+              message: `No peer link is stored for ${remoteEnvironmentId}.`,
+            }),
+          )
+        : Effect.succeed({
+            link: {} as never,
+            url: "http://peer-stop.test",
+            token: "peer-token",
+            capabilities: {} as never,
+            fetchImpl,
+          }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({ name: "Remote Worker Stop Bot" });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const item = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Stop the remote worker",
+        });
+        const itemId = item.item.itemId;
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        const dispatched = yield* handoff.dispatchWorkerForItem({
+          botId,
+          itemId,
+          chatId,
+          workerEnvironmentId: environmentId,
+          targetEnvironmentId: remoteEnvironmentId,
+          originEnvironmentId: environmentId,
+          workerThreadId: remoteThreadId,
+          commandId: "command:worker-stop-remote",
+          payload: { prompt: "Run on the peer" },
+          botEpoch: created.bot.activeEpoch,
+          idempotencyKey: "worker-stop-remote",
+        });
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                UPDATE bot_workers
+                SET remote_run_id = 'run-remote-stop'
+                WHERE worker_id = ${dispatched.workerId}
+              `;
+              yield* sql`
+                UPDATE bot_coordinator_state
+                SET active_machine_id = ${String(remoteEnvironmentId)},
+                  active_epoch = 2,
+                  status = 'active',
+                  pending_switch_id = NULL,
+                  active_switch_id = 'switch-remote-stop',
+                  home_machine_id = ${String(environmentId)},
+                  updated_at = '2026-12-23T00:00:00.000Z'
+                WHERE bot_id = ${botId}
+              `;
+            }),
+          ),
+        );
+        const stopped = yield* client[WS_METHODS.botWorkersStop]({
+          botId,
+          workerId: dispatched.workerId,
+          environmentId: remoteEnvironmentId,
+          threadId: remoteThreadId,
+        });
+        decodeWire(WS_METHODS.botWorkersStop, stopped);
+        assert.equal(stopped.stopped, true);
+        assert.equal(stopped.status, "interrupted");
+        assert.equal(stopped.runId, "run-remote-stop");
+        assert.lengthOf(requests, 2);
+        const runStatusRequest = requests[0]?.payload["request"] as
+          | {
+              readonly purpose?: string;
+              readonly switchId?: string;
+              readonly epoch?: number;
+              readonly threadId?: string;
+              readonly runId?: string;
+            }
+          | undefined;
+        assert.equal(runStatusRequest?.purpose, "run-status");
+        assert.equal(runStatusRequest?.switchId, "switch-remote-stop");
+        assert.equal(runStatusRequest?.epoch, 2);
+        assert.equal(runStatusRequest?.threadId, String(remoteThreadId));
+        assert.equal(runStatusRequest?.runId, "run-remote-stop");
+        const interruptRequest = requests[1]?.payload["request"] as
+          | {
+              readonly purpose?: string;
+              readonly switchId?: string;
+              readonly threadId?: string;
+              readonly runId?: string;
+            }
+          | undefined;
+        assert.equal(interruptRequest?.purpose, "interrupt-run");
+        assert.equal(interruptRequest?.switchId, "switch-remote-stop");
+        assert.equal(interruptRequest?.threadId, String(remoteThreadId));
+        assert.equal(interruptRequest?.runId, "run-remote-stop");
+
+        remoteRunStatus = "completed";
+        const idle = yield* client[WS_METHODS.botWorkersStop]({
+          botId,
+          workerId: dispatched.workerId,
+          environmentId: remoteEnvironmentId,
+          threadId: remoteThreadId,
+        });
+        decodeWire(WS_METHODS.botWorkersStop, idle);
+        assert.equal(idle.stopped, false);
+        assert.equal(idle.status, "already_idle");
+        assert.isNull(idle.runId);
+        assert.lengthOf(requests, 3);
+
+        resolveFails = true;
+        const unreachable = yield* Effect.exit(
+          client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: dispatched.workerId,
+            environmentId: remoteEnvironmentId,
+            threadId: remoteThreadId,
+          }),
+        );
+        expectFailureTag(unreachable, "BotConflictError");
+      }),
+    { peerLinks },
+  );
+});
 
 it.effect(
   "bots.thread.resolve finds a ready current chat binding in one lookup and misses ordinary threads",

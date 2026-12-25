@@ -14,6 +14,7 @@ import {
   type BotSuggestionView,
   type BotSummary,
   type BotTemplateSummary,
+  type BotWorkerStopResult,
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
@@ -58,6 +59,7 @@ import {
   clearBotConnectorSecretFields,
   larkWebhookPath,
   larkWebhookUrl,
+  preferredRecordedHomeMachineId,
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
@@ -2452,6 +2454,157 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(controller.shell.workers[0]?.botId).toBe(BOT_ID);
     expect(controller.shell.workers[0]?.threadId).toBe(THREAD_ID);
     expect(controller.threadControls[0]?.bindingId).toBe("binding-1");
+    expect(controller.workerIds[`${ENVIRONMENT_ID}:${THREAD_ID}`]).toBe("worker-1");
+  });
+
+  it("stops a worker through bots.workers.stop, refreshes, and reports idle and error outcomes", async () => {
+    const stopInputs: Array<Parameters<BotRpcInvoker["workersStop"]>[0]> = [];
+    let workersReads = 0;
+    let workspaceReads = 0;
+    let stopResult: BotRpcResult<BotWorkerStopResult> = {
+      ok: true,
+      value: {
+        stopped: true,
+        workerId: "worker-1",
+        threadId: THREAD_ID,
+        runId: RunId.make("run-1"),
+        status: "interrupted",
+      },
+    };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workersStop: async (input) => {
+          stopInputs.push(input);
+          return stopResult;
+        },
+        workersList: async () => {
+          workersReads += 1;
+          return { ok: true, value: { workers: [workerViewFixture()] } };
+        },
+        workspaceGet: async () => {
+          workspaceReads += 1;
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+      }),
+    );
+    seedSelectedBot();
+    setWorkerScanThreadsForTest([]);
+
+    const stopped = await useBotsStore.getState().stopWorker({
+      botId: BOT_ID,
+      workerId: "worker-1",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    expect(stopped.ok).toBe(true);
+    expect(stopInputs[0]).toEqual({
+      botId: BOT_ID,
+      workerId: "worker-1",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    expect(useBotsStore.getState().controller.notice).toBe("Stopped the worker run.");
+    expect(workersReads).toBe(1);
+    expect(workspaceReads).toBe(1);
+
+    stopResult = {
+      ok: true,
+      value: {
+        stopped: false,
+        workerId: "worker-1",
+        threadId: THREAD_ID,
+        runId: null,
+        status: "already_idle",
+      },
+    };
+    const alreadyIdle = await useBotsStore.getState().stopWorker({
+      botId: BOT_ID,
+      workerId: "worker-1",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    expect(alreadyIdle.ok).toBe(true);
+    expect(useBotsStore.getState().controller.notice).toBe("This worker is already idle.");
+
+    stopResult = {
+      ok: false,
+      error: { kind: "validation", message: "Worker cannot be stopped" },
+    };
+    const failed = await useBotsStore.getState().stopWorker({
+      botId: BOT_ID,
+      workerId: "worker-1",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    expect(failed.ok).toBe(false);
+    expect(useBotsStore.getState().controller.notice).toBe("Worker cannot be stopped");
+  });
+
+  it("prefers the structured recordedHomeMachineId over mismatch text", () => {
+    expect(
+      preferredRecordedHomeMachineId({
+        recordedHomeMachineId: "machine-recorded",
+        mismatchText:
+          "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.",
+        reboundHomeMachineId: "machine-rebound",
+        activeMachineId: "machine-active",
+      }),
+    ).toBe("machine-recorded");
+    expect(
+      preferredRecordedHomeMachineId({
+        recordedHomeMachineId: null,
+        mismatchText:
+          "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.",
+        activeMachineId: "machine-active",
+      }),
+    ).toBe("machine-old");
+    expect(
+      preferredRecordedHomeMachineId({
+        recordedHomeMachineId: null,
+        mismatchText: null,
+        activeMachineId: "machine-active",
+      }),
+    ).toBe("machine-active");
+  });
+
+  it("renders a Stop button only for active worker runs", () => {
+    const noop = () => {};
+    const activeThreadId = ThreadId.make("thread-active");
+    const doneThreadId = ThreadId.make("thread-done");
+    const html = renderToStaticMarkup(
+      createElement(BotWorkerList, {
+        workers: [
+          worker({ threadId: activeThreadId, title: "Active worker" }),
+          worker({ threadId: doneThreadId, title: "Done worker", status: "completed" }),
+        ],
+        controls: [],
+        runs: {
+          [`${ENVIRONMENT_ID}:${activeThreadId}`]: { runStatus: "running", latestRunId: "run-1" },
+          [`${ENVIRONMENT_ID}:${doneThreadId}`]: { runStatus: "completed", latestRunId: null },
+        },
+        workerIds: {
+          [`${ENVIRONMENT_ID}:${activeThreadId}`]: "worker-active",
+          [`${ENVIRONMENT_ID}:${doneThreadId}`]: "worker-done",
+        },
+        bots: [botSummary()],
+        query: "",
+        status: "ready",
+        disabled: false,
+        error: null,
+        scanning: false,
+        workerError: null,
+        busy: false,
+        onQueryChange: noop,
+        onRetry: noop,
+        onScan: noop,
+        onTakeOver: noop,
+        onHandBack: noop,
+        onStopWorker: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="worker-stop-thread-active"');
+    expect(html).not.toContain('data-testid="worker-stop-thread-done"');
+    expect(html).toContain("Stop");
   });
 
   it("wires the handoff dialog without a not-wired warning", () => {

@@ -772,6 +772,7 @@ export const WS_METHODS = {
   botItemCommentsList: "bots.items.comments.list",
   botWaitsList: "bots.waits.list",
   botWorkersList: "bots.workers.list",
+  botWorkersStop: "bots.workers.stop",
   botHandoffThread: "bots.handoff.thread",
   botAutomationsList: "bots.automations.list",
   botAutomationsUpsert: "bots.automations.upsert",
@@ -3645,6 +3646,7 @@ const BotCoordinatorStateView = Schema.Struct({
   activeEpoch: PositiveInt,
   status: Schema.Literals(["active", "paused_switching", "recovering"]),
   pendingSwitchId: Schema.NullOr(Schema.String),
+  recordedHomeMachineId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   updatedAt: IsoDateTime,
 });
 
@@ -3902,6 +3904,23 @@ const BotWorkersListInput = Schema.Struct({
   controlState: Schema.optionalKey(BotWorkersControlStateView),
   targetEnvironmentId: Schema.optionalKey(EnvironmentId),
 });
+
+export const BotWorkerStopInput = Schema.Struct({
+  botId: BotId,
+  workerId: TrimmedNonEmptyString,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+});
+export type BotWorkerStopInput = typeof BotWorkerStopInput.Type;
+
+export const BotWorkerStopResult = Schema.Struct({
+  stopped: Schema.Boolean,
+  workerId: TrimmedNonEmptyString,
+  threadId: ThreadId,
+  runId: Schema.NullOr(RunId),
+  status: Schema.Literals(["interrupted", "already_idle"]),
+});
+export type BotWorkerStopResult = typeof BotWorkerStopResult.Type;
 
 export const BotSummariesListInput = Schema.Struct({
   botIds: Schema.optionalKey(Schema.Array(BotId)),
@@ -4351,6 +4370,12 @@ const WsBotWorkersListRpc = Rpc.make(WS_METHODS.botWorkersList, {
   error: BotRpcFailure,
 });
 
+const WsBotWorkersStopRpc = Rpc.make(WS_METHODS.botWorkersStop, {
+  payload: BotWorkerStopInput,
+  success: BotWorkerStopResult,
+  error: BotRpcFailure,
+});
+
 export const BotThreadResolveInput = Schema.Struct({
   threadId: ThreadId,
 });
@@ -4687,6 +4712,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotItemCommentsListRpc,
   WsBotWaitsListRpc,
   WsBotWorkersListRpc,
+  WsBotWorkersStopRpc,
   WsBotThreadResolveRpc,
   WsBotSummariesListRpc,
   WsBotWorkspaceGetRpc,

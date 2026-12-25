@@ -195,6 +195,7 @@ export interface CoordinatorState {
   readonly status: CoordinatorStatus;
   readonly pendingSwitchId: string | null;
   readonly updatedAt: string;
+  readonly recordedHomeMachineId?: string | null | undefined;
 }
 
 export interface InflightActionRecord {
@@ -1837,6 +1838,7 @@ interface CoordinatorStateRow {
   readonly status: string;
   readonly pending_switch_id: string | null;
   readonly updated_at: string;
+  readonly home_machine_id?: string | null | undefined;
 }
 
 interface SwitchRow {
@@ -1918,14 +1920,21 @@ const asApprovalStatus = (value: string): ApprovalStatus => {
   throw new Error(`Unknown approval status: ${value}`);
 };
 
-const rowToCoordinatorState = (row: CoordinatorStateRow): CoordinatorState => ({
-  botId: row.bot_id,
-  activeMachineId: row.active_machine_id,
-  activeEpoch: Number(row.active_epoch),
-  status: asCoordinatorStatus(row.status),
-  pendingSwitchId: row.pending_switch_id,
-  updatedAt: row.updated_at,
-});
+const rowToCoordinatorState = (row: CoordinatorStateRow): CoordinatorState => {
+  const recordedHomeMachineId =
+    typeof row.home_machine_id === "string" && row.home_machine_id.trim().length > 0
+      ? row.home_machine_id.trim()
+      : undefined;
+  return {
+    botId: row.bot_id,
+    activeMachineId: row.active_machine_id,
+    activeEpoch: Number(row.active_epoch),
+    status: asCoordinatorStatus(row.status),
+    pendingSwitchId: row.pending_switch_id,
+    updatedAt: row.updated_at,
+    ...(recordedHomeMachineId === undefined ? {} : { recordedHomeMachineId }),
+  };
+};
 
 const rowToInflightAction = (row: InflightActionRow): InflightActionRecord => ({
   actionId: row.action_id,
@@ -2027,13 +2036,28 @@ const rowToDispatch = (row: DispatchRow): DispatchRecord => ({
 
 const canonicalJson = (value: unknown): string => JSON.stringify(value) ?? "null";
 
-const getStateRow = (sql: SqlClient.SqlClient, botId: string) =>
-  sql<CoordinatorStateRow>`
+const getStateRow = Effect.fn("BotCoordinatorSwitch.getStateRow")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const columns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+  `;
+  if (columns.some((column) => column.name === "home_machine_id")) {
+    const rows = yield* sql.unsafe<CoordinatorStateRow>(
+      "SELECT bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at, home_machine_id FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+      [botId],
+    );
+    return rows[0];
+  }
+  const rows = yield* sql<CoordinatorStateRow>`
     SELECT bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
     FROM bot_coordinator_state
     WHERE bot_id = ${botId}
     LIMIT 1
-  `.pipe(Effect.map((rows) => rows[0]));
+  `;
+  return rows[0];
+});
 
 const requireStateRow = (
   sql: SqlClient.SqlClient,
@@ -3476,6 +3500,9 @@ const runReconfirmCoordinator = Effect.fn("BotCoordinatorSwitch.runReconfirmCoor
           status: "active",
           pendingSwitchId: null,
           updatedAt: nowIso,
+          ...(state.recordedHomeMachineId === undefined
+            ? {}
+            : { recordedHomeMachineId: state.recordedHomeMachineId }),
         } satisfies CoordinatorState;
       }),
     );

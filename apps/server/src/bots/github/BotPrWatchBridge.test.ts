@@ -13,6 +13,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -1241,91 +1242,115 @@ describe("BotPrWatchBridge", () => {
       ),
     ),
   );
-  it.effect("an invalid wait deadline skips only that wait during recovery", () =>
-    withTempDir((stateDir) =>
-      withBridge(
-        stateDir,
-        Effect.gen(function* () {
-          const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
-          const repository = yield* BotRepository.BotRepository;
-          const { bot, item: validItem } = yield* setupItem("Dirty Deadline Bot");
-          const invalidItem = yield* repository.createItem({
-            botId: bot.botId,
-            title: "Invalid Deadline Item",
-          });
-          const validWait = yield* repository.upsertWait({
-            waitId: "wait-valid-deadline",
-            botId: bot.botId,
-            itemId: validItem.itemId,
-            kind: "external_ci",
-            reason: "Watching pull request owner/repo#40 at sha-valid",
-            status: "active",
-            dueAt: "2027-01-01T12:00:00.000Z",
-            metadata: {
-              watchId: "watch-valid-deadline",
-              prKey: "owner/repo#40",
-              headSha: "sha-valid",
-              source: "t3_watch",
-              passive: true,
-              needsOwnerAction: false,
-              eventKind: "ci_pending",
-              outcome: "passive_wait",
-            },
-          });
-          yield* TestClock.adjust("1 minute");
-          const invalidWait = yield* repository.upsertWait({
-            waitId: "wait-invalid-deadline",
-            botId: bot.botId,
-            itemId: invalidItem.itemId,
-            kind: "external_ci",
-            reason: "Watching pull request owner/repo#41 at sha-invalid",
-            status: "active",
-            dueAt: "not-a-date",
-            metadata: {
-              watchId: "watch-invalid-deadline",
-              prKey: "owner/repo#41",
-              headSha: "sha-invalid",
-              source: "t3_watch",
-              passive: true,
-              needsOwnerAction: false,
-              eventKind: "ci_pending",
-              outcome: "passive_wait",
-            },
-          });
-          const invalidItemBefore = yield* repository.getItem(invalidItem.itemId);
-          const invalidWaitBefore = yield* repository.getWait(invalidWait.waitId);
-          yield* TestClock.adjust("1 minute");
+  it.effect(
+    "an invalid wait deadline cancels only that wait and stops re-warning on later ticks",
+    () => {
+      const warnings: Array<string> = [];
+      const warningLogger = Logger.layer(
+        [
+          Logger.make(({ logLevel, message }) => {
+            if (logLevel === "Warn") warnings.push(String(message));
+          }),
+        ],
+        { mergeWithExisting: false },
+      );
+      return withTempDir((stateDir) =>
+        withBridge(
+          stateDir,
+          Effect.gen(function* () {
+            const bridge = yield* BotPrWatchBridgeModule.BotPrWatchBridge;
+            const repository = yield* BotRepository.BotRepository;
+            const { bot, item: validItem } = yield* setupItem("Dirty Deadline Bot");
+            const invalidItem = yield* repository.createItem({
+              botId: bot.botId,
+              title: "Invalid Deadline Item",
+            });
+            const validWait = yield* repository.upsertWait({
+              waitId: "wait-valid-deadline",
+              botId: bot.botId,
+              itemId: validItem.itemId,
+              kind: "external_ci",
+              reason: "Watching pull request owner/repo#40 at sha-valid",
+              status: "active",
+              dueAt: "2027-01-01T12:00:00.000Z",
+              metadata: {
+                watchId: "watch-valid-deadline",
+                prKey: "owner/repo#40",
+                headSha: "sha-valid",
+                source: "t3_watch",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+            yield* TestClock.adjust("1 minute");
+            const invalidWait = yield* repository.upsertWait({
+              waitId: "wait-invalid-deadline",
+              botId: bot.botId,
+              itemId: invalidItem.itemId,
+              kind: "external_ci",
+              reason: "Watching pull request owner/repo#41 at sha-invalid",
+              status: "active",
+              dueAt: "not-a-date",
+              metadata: {
+                watchId: "watch-invalid-deadline",
+                prKey: "owner/repo#41",
+                headSha: "sha-invalid",
+                source: "t3_watch",
+                passive: true,
+                needsOwnerAction: false,
+                eventKind: "ci_pending",
+                outcome: "passive_wait",
+              },
+            });
+            const invalidItemBefore = yield* repository.getItem(invalidItem.itemId);
+            const invalidWaitBefore = yield* repository.getWait(invalidWait.waitId);
+            yield* TestClock.adjust("1 minute");
 
-          const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
-          assert.lengthOf(recovered, 1);
-          assert.equal(recovered[0]?.waitId, validWait.waitId);
-          assert.equal(recovered[0]?.itemId, validItem.itemId);
-          assert.equal(recovered[0]?.headSha, "sha-valid");
-          assert.equal(recovered[0]?.deadlineAt, "2027-01-01T12:00:00.000Z");
-          assert.lengthOf(
-            yield* bridge.listWatches({ botId: bot.botId, itemId: invalidItem.itemId }),
-            0,
-          );
-          assert.lengthOf(yield* repository.listItemLinks(invalidItem.itemId), 0);
-          const invalidItemAfter = yield* repository.getItem(invalidItem.itemId);
-          assert.equal(invalidItemAfter.status, invalidItemBefore.status);
-          assert.equal(invalidItemAfter.version, invalidItemBefore.version);
-          assert.equal(invalidItemAfter.lastActivityAt, invalidItemBefore.lastActivityAt);
-          const invalidWaitAfter = yield* repository.getWait(invalidWait.waitId);
-          assert.equal(invalidWaitAfter.status, "active");
-          assert.equal(invalidWaitAfter.dueAt, "not-a-date");
-          assert.equal(invalidWaitAfter.updatedAt, invalidWaitBefore.updatedAt);
+            const recovered = yield* bridge.recoverWatchesFromWaits(bot.botId);
+            assert.lengthOf(recovered, 1);
+            assert.equal(recovered[0]?.waitId, validWait.waitId);
+            assert.equal(recovered[0]?.itemId, validItem.itemId);
+            assert.equal(recovered[0]?.headSha, "sha-valid");
+            assert.equal(recovered[0]?.deadlineAt, "2027-01-01T12:00:00.000Z");
+            assert.lengthOf(
+              yield* bridge.listWatches({ botId: bot.botId, itemId: invalidItem.itemId }),
+              0,
+            );
+            assert.lengthOf(yield* repository.listItemLinks(invalidItem.itemId), 0);
+            const invalidItemAfter = yield* repository.getItem(invalidItem.itemId);
+            assert.equal(invalidItemAfter.status, invalidItemBefore.status);
+            assert.equal(invalidItemAfter.version, invalidItemBefore.version);
+            assert.equal(invalidItemAfter.lastActivityAt, invalidItemBefore.lastActivityAt);
+            const invalidWaitAfter = yield* repository.getWait(invalidWait.waitId);
+            assert.equal(invalidWaitAfter.status, "cancelled");
+            assert.equal(invalidWaitAfter.dueAt, "not-a-date");
+            assert.isNotNull(invalidWaitAfter.resolvedAt);
+            assert.deepStrictEqual(JSON.parse(invalidWaitAfter.resolution ?? "null"), {
+              reason: "invalid_deadline",
+              rawDueAt: "not-a-date",
+            });
+            assert.notEqual(invalidWaitAfter.updatedAt, invalidWaitBefore.updatedAt);
+            assert.lengthOf(warnings, 1);
 
-          yield* TestClock.adjust("1 minute");
-          assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
-          assert.lengthOf(yield* bridge.listWatches({ botId: bot.botId, status: "active" }), 1);
-          assert.equal((yield* repository.getWait(invalidWait.waitId)).status, "active");
-          const invalidItemAfterSecondTick = yield* repository.getItem(invalidItem.itemId);
-          assert.equal(invalidItemAfterSecondTick.status, invalidItemBefore.status);
-          assert.equal(invalidItemAfterSecondTick.lastActivityAt, invalidItemBefore.lastActivityAt);
-        }),
-      ),
-    ),
+            yield* TestClock.adjust("1 minute");
+            assert.lengthOf(yield* bridge.recoverWatchesFromWaits(bot.botId), 0);
+            assert.lengthOf(yield* bridge.listWatches({ botId: bot.botId, status: "active" }), 1);
+            const invalidWaitAfterSecondTick = yield* repository.getWait(invalidWait.waitId);
+            assert.equal(invalidWaitAfterSecondTick.status, "cancelled");
+            assert.equal(invalidWaitAfterSecondTick.updatedAt, invalidWaitAfter.updatedAt);
+            assert.lengthOf(warnings, 1);
+            const invalidItemAfterSecondTick = yield* repository.getItem(invalidItem.itemId);
+            assert.equal(invalidItemAfterSecondTick.status, invalidItemBefore.status);
+            assert.equal(
+              invalidItemAfterSecondTick.lastActivityAt,
+              invalidItemBefore.lastActivityAt,
+            );
+          }).pipe(Effect.provide(warningLogger)),
+        ),
+      );
+    },
   );
   it.effect("cancelling a bot's wait ends its watch so later events wake nobody", () =>
     withTempDir((stateDir) =>

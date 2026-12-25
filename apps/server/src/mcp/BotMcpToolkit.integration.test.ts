@@ -1,5 +1,8 @@
-// oxlint-disable effecttsgo/node-builtin-import -- the fake linked peer hashes request keys exactly as PeerForwarding does.
+// oxlint-disable effecttsgo/node-builtin-import -- node builtins hash fake peer keys, build real git fixtures and provision test worktrees.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -38,11 +41,14 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
@@ -134,9 +140,64 @@ const mcpTestProvider = Schema.decodeSync(ServerProvider)({
   skills: [],
 });
 
+const mcpDisabledProvider = Schema.decodeSync(ServerProvider)({
+  ...mcpTestProvider,
+  instanceId: ProviderInstanceId.make("disabled-provider"),
+  enabled: false,
+  installed: false,
+  status: "disabled",
+  auth: { status: "unauthenticated" },
+});
+
+const mcpErroredProvider = Schema.decodeSync(ServerProvider)({
+  ...mcpTestProvider,
+  instanceId: ProviderInstanceId.make("error-provider"),
+  status: "error",
+  message: "Provider is broken",
+});
+
+const mcpUnauthenticatedProvider = Schema.decodeSync(ServerProvider)({
+  ...mcpTestProvider,
+  instanceId: ProviderInstanceId.make("unauthenticated-provider"),
+  auth: { status: "unauthenticated" },
+});
+
+const mcpTestProviders = [
+  mcpTestProvider,
+  mcpDisabledProvider,
+  mcpErroredProvider,
+  mcpUnauthenticatedProvider,
+] as const;
+
+const projectServiceStub = {
+  getById: () => Effect.succeedNone,
+  getByWorkspaceRoot: () => Effect.succeedNone,
+  workspaceScanDirectory: Effect.succeed,
+} as unknown as ProjectService.ProjectService["Service"];
+
+const layerServerConfigForGit = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3-bot-mcp-git-",
+}).pipe(Layer.provide(NodeServices.layer));
+
+const layerGitAndProjectSupport = Layer.merge(
+  GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer)),
+  Layer.succeed(ProjectService.ProjectService, projectServiceStub),
+).pipe(
+  Layer.provide(layerServerConfigForGit),
+  Layer.provide(NodeServices.layer),
+  Layer.provide(PlatformNodeCrypto.layer),
+);
+
 interface RuntimeHarnessState {
   readonly threadLaunches: Array<ThreadLaunchService.ThreadLaunchInput>;
   readonly threadMessages: Array<ThreadManagementService.ThreadManagementSendInput>;
+  readonly projectWorkspaceRoots: Map<string, string>;
+  readonly worktrees: Array<{
+    readonly threadId: ThreadId;
+    readonly branch: string;
+    readonly path: string;
+    readonly baseRef: string;
+  }>;
   callerRuntimeMode?: RuntimeMode | undefined;
   callerInteractionMode?: ProviderInteractionMode | undefined;
   beforeSendToThread?:
@@ -158,6 +219,8 @@ interface RuntimeHarnessState {
 const makeRuntimeHarnessState = (): RuntimeHarnessState => ({
   threadLaunches: [],
   threadMessages: [],
+  projectWorkspaceRoots: new Map(),
+  worktrees: [],
   remotePeer: {
     threads: new Map(),
     launches: [],
@@ -194,10 +257,44 @@ const layerConversationTestSupport = (
             );
           }
           launchCount += 1;
-          return Effect.succeed({
-            threadId: ThreadId.make(`thread:bot-mcp-native-${launchCount}`),
-            projection: {} as never,
-            resumed: false,
+          const threadId = ThreadId.make(`thread:bot-mcp-native-${launchCount}`);
+          return Effect.sync(() => {
+            if (input.workspaceStrategy.type === "worktree" && runtimeState !== undefined) {
+              const repoRoot = runtimeState.projectWorkspaceRoots.get(String(input.projectId));
+              if (repoRoot !== undefined) {
+                const branch =
+                  input.workspaceStrategy.branch ?? `bot-worker-worktree-${launchCount}`;
+                const worktreePath = NodePath.join(
+                  NodePath.dirname(repoRoot),
+                  `bot-worker-worktree-${launchCount}`,
+                );
+                NodeChildProcess.execFileSync(
+                  "git",
+                  [
+                    "-C",
+                    repoRoot,
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    worktreePath,
+                    input.workspaceStrategy.baseRef,
+                  ],
+                  { stdio: "pipe" },
+                );
+                runtimeState.worktrees.push({
+                  threadId,
+                  branch,
+                  path: worktreePath,
+                  baseRef: input.workspaceStrategy.baseRef,
+                });
+              }
+            }
+            return {
+              threadId,
+              projection: {} as never,
+              resumed: false,
+            };
           });
         },
         checkWorktreeBase: () => Effect.void,
@@ -229,7 +326,7 @@ const layerConversationTestSupport = (
         getDescriptor: Effect.succeed({ environmentId: machineEnvironmentId } as never),
       }),
     ),
-    ProviderRegistryMock.layer([mcpTestProvider]),
+    ProviderRegistryMock.layer(mcpTestProviders),
   );
 
 const layerHarness = (
@@ -302,6 +399,7 @@ const layerHarness = (
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
+    Layer.provideMerge(layerGitAndProjectSupport),
   );
   const base =
     layerConversation === undefined
@@ -474,6 +572,7 @@ const layerRuntimeHarness = (
     ),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
+    Layer.provideMerge(layerGitAndProjectSupport),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
     Layer.provideMerge(
       layerConversationTestSupport({ launchControl: options?.launchControl }, runtimeState),
@@ -543,6 +642,51 @@ const withRuntimeDir = <A, E>(
       Effect.provideService(Path.Path, path),
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const runGit = (cwd: string, args: ReadonlyArray<string>): string =>
+  NodeChildProcess.execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+const createTestGitRepo = (repoDir: string): void => {
+  NodeFS.mkdirSync(repoDir, { recursive: true });
+  runGit(repoDir, ["init"]);
+  runGit(repoDir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "# Worker repo\n");
+  runGit(repoDir, ["add", "README.md"]);
+  runGit(repoDir, [
+    "-c",
+    "user.name=Bot Worker Test",
+    "-c",
+    "user.email=bot-worker@example.com",
+    "commit",
+    "-m",
+    "Initial commit",
+  ]);
+};
+
+const seedWorkerDispatchContext = (botId: string, key = "worker") =>
+  Effect.gen(function* () {
+    yield* seedBot(botId);
+    yield* bindSession({
+      botId,
+      threadId: boundThreadId,
+      providerSessionId: boundProviderSessionId,
+    });
+    const opened = yield* callTool("bot_chat_open", { kind: "home" }, boundScope);
+    expect(opened.isError).toBe(false);
+    const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+    const createdItem = yield* callTool(
+      "bot_item_create",
+      { clientRequestId: `${key}-item`, title: "Worker item", chatId },
+      boundScope,
+    );
+    expect(createdItem.isError).toBe(false);
+    const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+    return { chatId, itemId };
+  });
 
 const seededAt = "2026-01-01T00:00:00.000Z";
 
@@ -1039,6 +1183,7 @@ const remoteBaseLayer = (
     Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
     Layer.provideMerge(Layer.succeed(EnvironmentAuth.EnvironmentAuth, remotePeerAuth)),
     Layer.provideMerge(layerFakePeerForwarding(runtimeState, allowedPeerEnvironments)),
+    Layer.provideMerge(layerGitAndProjectSupport),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
   );
@@ -5913,6 +6058,233 @@ it.effect(
 );
 
 it.effect(
+  "bot_worker_dispatch honors explicit modelSelection and resolves worktree baseRef locally",
+  () =>
+    withRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const repoDir = NodePath.join(stateDir, "repo");
+        createTestGitRepo(repoDir);
+        runtime.projectWorkspaceRoots.set("project:git-repo", repoDir);
+        const botId = "bot-local-selection-worktree";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "selection-worktree");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.worktrees.splice(0);
+        const selection = { instanceId: providerInstanceId, model: "mock-model" };
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-selection-worktree",
+            itemId,
+            chatId,
+            projectId: "project:git-repo",
+            workspaceRoot: repoDir,
+            modelSelection: selection,
+            workspaceStrategy: { type: "worktree" },
+            payload: { prompt: "Edit the repo in an isolated worktree" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadLaunches[0]).toMatchObject({
+          projectId: ProjectId.make("project:git-repo"),
+          modelSelection: selection,
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        });
+        expect(runtime.threadLaunches[0]?.workspaceStrategy.type).toBe("worktree");
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.modelSelection).toEqual(selection);
+        expect(runtime.worktrees).toHaveLength(1);
+        expect(runtime.worktrees[0]?.baseRef).toBe("main");
+        expect(runtime.worktrees[0]?.path).not.toBe(repoDir);
+        expect(NodeFS.existsSync(runtime.worktrees[0]!.path)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch fails closed for unknown, disabled, errored, or unauthenticated modelSelection",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-invalid-selection";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "invalid-selection");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const selections = [
+          {
+            label: "unknown-model",
+            selection: { instanceId: providerInstanceId, model: "missing-model" },
+          },
+          {
+            label: "unknown-provider",
+            selection: {
+              instanceId: ProviderInstanceId.make("missing-provider"),
+              model: "mock-model",
+            },
+          },
+          {
+            label: "disabled-provider",
+            selection: {
+              instanceId: ProviderInstanceId.make("disabled-provider"),
+              model: "mock-model",
+            },
+          },
+          {
+            label: "errored-provider",
+            selection: {
+              instanceId: ProviderInstanceId.make("error-provider"),
+              model: "mock-model",
+            },
+          },
+          {
+            label: "unauthenticated-provider",
+            selection: {
+              instanceId: ProviderInstanceId.make("unauthenticated-provider"),
+              model: "mock-model",
+            },
+          },
+        ] as const;
+        for (const { label, selection } of selections) {
+          const rejected = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `invalid-selection-${label}`,
+              itemId,
+              chatId,
+              modelSelection: selection,
+              payload: { prompt: "This selection must not launch" },
+            },
+            boundScope,
+          );
+          expect(rejected.isError, label).toBe(true);
+          expect(declaredFailure(rejected), label).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+        }
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch fails closed for worktree isolation on scratch without a project",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-scratch-worktree";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "scratch-worktree");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        for (const [label, workspaceStrategy] of [
+          ["worktree", { type: "worktree" as const }],
+          ["existing", { type: "existing_worktree" as const, worktreePath: "/tmp/not-a-project" }],
+        ] as const) {
+          const rejected = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `scratch-worktree-${label}`,
+              itemId,
+              chatId,
+              workspaceStrategy,
+              payload: { prompt: "Scratch cannot host a worktree" },
+            },
+            boundScope,
+          );
+          expect(rejected.isError, label).toBe(true);
+          const failure = declaredFailure(rejected);
+          expect(failure, label).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(failure?.["message"]), label).toContain(
+            "worktree isolation requires a bound or specified git project",
+          );
+        }
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch isolates two parallel worktree workers in distinct git worktrees and branches",
+  () =>
+    withRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const repoDir = NodePath.join(stateDir, "repo");
+        createTestGitRepo(repoDir);
+        runtime.projectWorkspaceRoots.set("project:git-repo", repoDir);
+        const botId = "bot-local-parallel-worktrees";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "parallel-worktree");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.worktrees.splice(0);
+
+        const dispatch = (worker: number) =>
+          callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `parallel-worktree-${worker}`,
+              itemId,
+              chatId,
+              projectId: "project:git-repo",
+              workspaceRoot: repoDir,
+              workspaceStrategy: { type: "worktree" },
+              payload: { prompt: `Parallel worker ${worker}` },
+            },
+            boundScope,
+          );
+        const [first, second] = yield* Effect.all([dispatch(1), dispatch(2)], {
+          concurrency: 2,
+        });
+        expect(first.isError, JSON.stringify(declaredFailure(first))).toBe(false);
+        expect(second.isError, JSON.stringify(declaredFailure(second))).toBe(false);
+        const firstThreadId = String(
+          (first.structuredContent as Record<string, unknown>)["workerThreadId"] ?? "",
+        );
+        const secondThreadId = String(
+          (second.structuredContent as Record<string, unknown>)["workerThreadId"] ?? "",
+        );
+        expect(firstThreadId.length).toBeGreaterThan(0);
+        expect(secondThreadId.length).toBeGreaterThan(0);
+        expect(firstThreadId).not.toBe(secondThreadId);
+
+        expect(runtime.threadLaunches).toHaveLength(2);
+        for (const launch of runtime.threadLaunches) {
+          expect(launch.projectId).toBe(ProjectId.make("project:git-repo"));
+          expect(launch.workspaceStrategy).toMatchObject({ type: "worktree", baseRef: "main" });
+        }
+        expect(runtime.worktrees).toHaveLength(2);
+        const [worktreeOne, worktreeTwo] = runtime.worktrees;
+        if (worktreeOne === undefined || worktreeTwo === undefined) {
+          throw new Error("expected two worktrees");
+        }
+        expect(worktreeOne.path).not.toBe(repoDir);
+        expect(worktreeTwo.path).not.toBe(repoDir);
+        expect(worktreeOne.path).not.toBe(worktreeTwo.path);
+        expect(worktreeOne.branch).not.toBe(worktreeTwo.branch);
+        expect(NodeFS.existsSync(worktreeOne.path)).toBe(true);
+        expect(NodeFS.existsSync(worktreeTwo.path)).toBe(true);
+        expect(runGit(repoDir, ["worktree", "list", "--porcelain"])).toContain(worktreeOne.path);
+        expect(runGit(repoDir, ["worktree", "list", "--porcelain"])).toContain(worktreeTwo.path);
+        expect(runGit(repoDir, ["status", "--porcelain"])).toBe("");
+
+        NodeFS.writeFileSync(NodePath.join(worktreeOne.path, "worker-one.txt"), "one\n");
+        NodeFS.writeFileSync(NodePath.join(worktreeTwo.path, "worker-two.txt"), "two\n");
+        expect(NodeFS.existsSync(NodePath.join(worktreeTwo.path, "worker-one.txt"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(worktreeOne.path, "worker-two.txt"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(repoDir, "worker-one.txt"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(repoDir, "worker-two.txt"))).toBe(false);
+      }),
+    ),
+);
+
+it.effect(
   "bot_worker_dispatch binds worker control and session before sending the local worker prompt",
   () =>
     withRuntimeDir((_stateDir, runtime) =>
@@ -6324,6 +6696,129 @@ it.effect(
           dispatch_status: "launched",
         });
         expect(String(rows[0]?.remote_run_id ?? "")).toMatch(/^run:remote-peer-/);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch forwards explicit modelSelection and workspaceStrategy to a linked peer and rejects remote scratch worktrees",
+  () =>
+    withRuntimeDir((_stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-selection-worktree";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "remote-selection");
+        const peerEnvironmentId = EnvironmentId.make("env-remote-peer");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.remotePeer.launches.splice(0);
+        runtime.remotePeer.attempts.splice(0);
+        const selection = { instanceId: providerInstanceId, model: "mock-model" };
+
+        const forwarded = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-selection-worktree",
+            itemId,
+            chatId,
+            targetEnvironmentId: peerEnvironmentId,
+            projectId: "project:remote-worktree",
+            modelSelection: selection,
+            workspaceStrategy: { type: "worktree", branch: "feature/remote-worker" },
+            payload: { prompt: "Run in a remote worktree" },
+          },
+          boundScope,
+        );
+        expect(forwarded.isError, JSON.stringify(declaredFailure(forwarded))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        const launch = runtime.remotePeer.launches[0];
+        if (launch === undefined) throw new Error("expected one remote launch");
+        expect(launch.params).toMatchObject({
+          projectId: "project:remote-worktree",
+          modelSelection: selection,
+          workspaceStrategy: { type: "worktree", branch: "feature/remote-worker" },
+          message: "Run in a remote worktree",
+        });
+        expect(launch.params["scratch"]).toBeUndefined();
+
+        const scratchRejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-scratch-worktree",
+            itemId,
+            chatId,
+            targetEnvironmentId: peerEnvironmentId,
+            workspaceStrategy: { type: "worktree" },
+            payload: { prompt: "Remote scratch cannot host a worktree" },
+          },
+          boundScope,
+        );
+        expect(scratchRejected.isError).toBe(true);
+        const failure = declaredFailure(scratchRejected);
+        expect(failure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(failure?.["message"])).toContain(
+          "worktree isolation requires a bound or specified git project",
+        );
+        expect(runtime.remotePeer.launches).toHaveLength(1);
+        expect(runtime.remotePeer.attempts).toHaveLength(1);
+      }),
+    ),
+);
+
+it.live(
+  "remote worker.dispatch through executeTrustedHomeMcp preserves modelSelection and workspaceStrategy",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-trusted-dispatch";
+        const chatId = "chat-remote-trusted-dispatch";
+        yield* seedRemoteCoordinatorSetup({ b, h, botId, chatId });
+        const item = yield* h.repository
+          .createItem({ botId, chatId, title: "Trusted remote worker" })
+          .pipe(Effect.provideContext(h.baseContext));
+        h.runtimeState.remotePeer.launches.splice(0);
+        h.runtimeState.remotePeer.attempts.splice(0);
+        const selection = { instanceId: providerInstanceId, model: "mock-model" };
+        const result = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "worker.dispatch",
+            mode: "write",
+            environmentId: String(REMOTE_MACHINE_B),
+            threadId: String(boundThreadId),
+            roleKind: "conversation",
+            payload: {
+              clientRequestId: "trusted-remote-dispatch",
+              itemId: item.itemId,
+              chatId,
+              projectId: "project:trusted-remote",
+              modelSelection: selection,
+              workspaceStrategy: { type: "worktree", branch: "feature/trusted-remote" },
+              payload: { prompt: "Dispatch through trusted Home MCP" },
+            },
+          }),
+        );
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.result).toMatchObject({
+          targetEnvironmentId: String(REMOTE_MACHINE_B),
+          dispatchStatus: "launched",
+        });
+        expect(h.runtimeState.remotePeer.launches).toHaveLength(1);
+        const launch = h.runtimeState.remotePeer.launches[0];
+        if (launch === undefined) throw new Error("expected one remote launch");
+        expect(launch.params).toMatchObject({
+          projectId: "project:trusted-remote",
+          modelSelection: selection,
+          workspaceStrategy: { type: "worktree", branch: "feature/trusted-remote" },
+          message: "Dispatch through trusted Home MCP",
+        });
+        expect(String(launch.params["clientRequestId"] ?? "")).toMatch(
+          /^bot-worker-launch:[0-9a-f]{64}$/,
+        );
+        expect(yield* countWorkers(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
       }),
     ),
 );

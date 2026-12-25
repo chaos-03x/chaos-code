@@ -1892,6 +1892,96 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "forwards modelSelection and workspaceStrategy to local and remote worker dispatch adapters",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Worker Options Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Forward worker options",
+            });
+            const modelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+            };
+            const workspaceStrategy = {
+              type: "worktree" as const,
+              baseRef: "main",
+              branch: "feature/worker-options",
+            };
+
+            const localTargets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const local = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-options-local",
+              projectId: "project-options-local",
+              workspaceRoot: "/workspace/options-local",
+              modelSelection,
+              workspaceStrategy,
+              payload: { prompt: "Run locally with worker options" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-options-local-key",
+              localLaunchAdapter: async (target) => {
+                localTargets.push(target);
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-local-options"),
+                  acceptedCommandKey: "local-accepted-options",
+                };
+              },
+            });
+            assert.equal(local.dispatchStatus, "launched");
+            assert.equal(localTargets.length, 1);
+            assert.deepStrictEqual(localTargets[0]?.modelSelection, modelSelection);
+            assert.deepStrictEqual(localTargets[0]?.workspaceStrategy, workspaceStrategy);
+
+            const remoteTargets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const remote = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              originEnvironmentId: sourceEnvironment,
+              targetEnvironmentId: workerEnvironment,
+              dispatchId: "dispatch-options-remote",
+              projectId: "project-options-remote",
+              workspaceRoot: "/workspace/options-remote",
+              modelSelection,
+              workspaceStrategy,
+              payload: { prompt: "Run remotely with worker options" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-options-remote-key",
+              remoteDispatchAdapter: async (target) => {
+                remoteTargets.push(target);
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-remote-options"),
+                  acceptedCommandKey: "fwd:accepted-options",
+                };
+              },
+            });
+            assert.equal(remote.dispatchStatus, "launched");
+            assert.equal(remoteTargets.length, 1);
+            assert.deepStrictEqual(remoteTargets[0]?.modelSelection, modelSelection);
+            assert.deepStrictEqual(remoteTargets[0]?.workspaceStrategy, workspaceStrategy);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "a cross-machine dispatch persists the stable command id and accepted remote keys, never launches twice, and reports the attachment forwarding limit honestly",
     () =>
       withTempDir((stateDir) =>

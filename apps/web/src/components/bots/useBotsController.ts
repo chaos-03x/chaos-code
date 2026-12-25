@@ -64,6 +64,8 @@ import {
   type BotUndeliveredResultView,
   type BotWorkerControlState,
   type BotWorkerStatus,
+  type BotWorkerStopInput,
+  type BotWorkerStopResult,
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
   type BotWorkspaceGetInput,
@@ -709,6 +711,7 @@ export interface BotRpcInvoker {
     readonly controlState?: BotWorkerControlState;
     readonly targetEnvironmentId?: EnvironmentId;
   }) => Promise<BotRpcResult<{ readonly workers: ReadonlyArray<BotWorkerView> }>>;
+  readonly workersStop: (input: BotWorkerStopInput) => Promise<BotRpcResult<BotWorkerStopResult>>;
   readonly handoffThread: (
     input: BotHandoffRpcInput,
   ) => Promise<BotRpcResult<BotHandoffResultView>>;
@@ -1303,6 +1306,8 @@ export interface BotsControllerState {
   readonly closedHomeWriteIntents: ReadonlyArray<BotHomeWriteIntentView>;
   /** Real native run state per `environmentId:threadId`, kept apart from thread control. */
   readonly workerRuns: Readonly<Record<string, BotWorkerRunView>>;
+  /** Wire worker ids per `environmentId:threadId`, needed by `bots.workers.stop`. */
+  readonly workerIds: Readonly<Record<string, string>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly automationRuns: ReadonlyArray<BotAutomationRunView>;
   readonly connectors: ReadonlyArray<BotConnectorAccountView>;
@@ -1376,6 +1381,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     homeWriteIntents: [],
     closedHomeWriteIntents: [],
     workerRuns: {},
+    workerIds: {},
     automations: [],
     automationRuns: [],
     connectors: [],
@@ -1517,6 +1523,7 @@ export type BotsControllerAction =
       readonly workers: ReadonlyArray<BotWorkerSummary>;
       readonly controls: ReadonlyArray<BotThreadControlView>;
       readonly runs: Readonly<Record<string, BotWorkerRunView>>;
+      readonly workerIds?: Readonly<Record<string, string>>;
       readonly scanKey: string;
       readonly workerError?: string | null;
     }
@@ -2052,11 +2059,13 @@ export function reduceBotsControllerState(
         snapshot.homeChat;
       const snapshotWorkers = snapshot.workers;
       const snapshotRuns: Record<string, BotWorkerRunView> = {};
+      const snapshotWorkerIds: Record<string, string> = {};
       const snapshotControls: BotThreadControlView[] = [];
       for (const view of snapshotWorkers) {
         if (!hasBotThreadId(view.workerThreadId)) continue;
         const key = `${view.workerEnvironmentId}:${view.workerThreadId}`;
         snapshotRuns[key] = workerRunFromView(view);
+        snapshotWorkerIds[key] = view.workerId;
         snapshotControls.push({
           environmentId: view.workerEnvironmentId,
           threadId: view.workerThreadId,
@@ -2112,6 +2121,10 @@ export function reduceBotsControllerState(
           snapshotWorkers.length === 0
             ? state.workerRuns
             : { ...state.workerRuns, ...snapshotRuns },
+        workerIds:
+          snapshotWorkers.length === 0
+            ? state.workerIds
+            : { ...state.workerIds, ...snapshotWorkerIds },
         automations: [...snapshot.automations],
         connectors: [...snapshot.connectors],
         coordinatorState: snapshot.switchStatus,
@@ -2233,6 +2246,7 @@ export function reduceBotsControllerState(
         shell,
         threadControls: action.controls.filter((control) => hasBotThreadId(control.threadId)),
         workerRuns: { ...action.runs },
+        ...(action.workerIds === undefined ? {} : { workerIds: { ...action.workerIds } }),
         workerScanning: false,
         workerError: action.workerError ?? null,
       };
@@ -3170,6 +3184,15 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
             : { targetEnvironmentId: input.targetEnvironmentId }),
         }),
       ),
+    workersStop: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.workersStop]({
+          botId: input.botId,
+          workerId: input.workerId,
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+        }),
+      ),
     summariesList: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.summariesList](
@@ -3614,6 +3637,7 @@ export interface BotsStore {
     worker: BotWorkerSummary,
     control: BotThreadControlView,
   ) => Promise<void>;
+  readonly stopWorker: (input: BotWorkerStopInput) => Promise<BotRpcResult<BotWorkerStopResult>>;
   readonly submitHandoff: (input: HandoffFormInput) => Promise<BotRpcResult<BotHandoffResultView>>;
   readonly loadAutomations: (botId?: BotId) => Promise<void>;
   readonly upsertAutomation: (
@@ -4227,12 +4251,18 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         };
       }
       const merged = mergeWorkersWithThreadScan(directWorkers, controls, scanThreads);
+      const workerIds: Record<string, string> = {};
+      for (const view of directWorkers) {
+        if (!hasBotThreadId(view.workerThreadId)) continue;
+        workerIds[`${view.workerEnvironmentId}:${view.workerThreadId}`] = view.workerId;
+      }
       return {
         controller: reduceBotsControllerState(state.controller, {
           type: "workers-loaded",
           workers: merged.workers,
           controls: merged.controls,
           runs: merged.runs,
+          workerIds,
           scanKey,
           ...(workerError === null ? {} : { workerError }),
         }),
@@ -5026,6 +5056,39 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           control: result.value,
         }),
       }));
+    },
+    stopWorker: async (input) => {
+      const current = get();
+      const environmentId = current.controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const selectedBotId = current.controller.selectedBotId;
+      const token = beginRequest(environmentId, "bots.workers.stop");
+      const result = await defaultInvokerFor(environmentId).workersStop(input);
+      const stillCurrent =
+        canApply(token) &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedBotId === selectedBotId;
+      if (!stillCurrent) return result;
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return result;
+      }
+      const notice =
+        result.value.status === "already_idle"
+          ? mSource(msg`This worker is already idle.`)
+          : mSource(msg`Stopped the worker run.`);
+      set((state) => ({ controller: { ...state.controller, notice } }));
+      await scanWorkersWithTransport(
+        `stop:${String(input.environmentId)}:${String(input.threadId)}`,
+      );
+      if (
+        selectedBotId !== null &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedBotId === selectedBotId
+      ) {
+        await loadWorkspaceFor(selectedBotId, { fresh: true });
+      }
+      return result;
     },
     submitHandoff: async (input) => submitHandoffWithTransport(get(), input),
     loadAutomations: async (botId) => {

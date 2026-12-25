@@ -11596,6 +11596,7 @@
   "eb75c50a91f3b2ae": ["Run status: ", ["status"]],
   "428100cd24d30827": [" · run ", ["runId"]],
   "62021394a30bfe48": "User-owned thread; no takeover needed.",
+  "d7d74ac6a9f96f6a": "停止",
   "f4c7f56fb78c2857": "Enter a thread reference to inspect.",
   "77c1ad5189a89efc": "Enter a thread reference to hand off.",
   "37172a2159626fc1": "Open a saved bot before handing off a thread.",
@@ -12341,6 +12342,10 @@
   "a87c05459518cd4a": "此设备上还有一条消息等待发送。请先发送或丢弃它。",
   "7fa8a4d836b4d075": "这台机器没有已关联的机器。请在桌面端或网页端的设置中关联一台。",
   "195408eb265c7db4": "关闭文件",
+  "8ff4f4459bb73943": "选择一个 Bot 接管此会话。",
+  "69000dea1dbf05a2": "目标（可选）",
+  "9df17e6a33d4c973": "希望 Bot 做什么？",
+  "ef87d57ef09b710d": "正在移交…",
   "895fa5806e9d7771": ["音频 · ", ["size"]],
   "b25c8e5689b78802": "音频",
   "86fd51626c947328": "暂停音频",
@@ -14080,5 +14085,6 @@
   "eb1790e015a8b351": ["+", ["percent"], "% 即将重置"],
   "8e371011c030c973": [["duration"], " 后 +", ["percent"], "%"],
   "69b9a667f6add019": [["source"], "中的引用"],
-  "546ea461d72e2f1e": "Open bot workspace"
+  "546ea461d72e2f1e": "Open bot workspace",
+  "9844e55232bf9e81": "交给 Bot"
 }

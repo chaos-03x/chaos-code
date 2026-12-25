@@ -202,6 +202,8 @@ import * as BotService from "./bots/runtime/BotService.ts";
 import * as ThreadControlStore from "./bots/control/ThreadControlStore.ts";
 import * as BotCoordinatorSwitch from "./bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "./bots/sync/BotHomeSnapshot.ts";
+import * as BotSwitchRequest from "./bots/sync/BotSwitchRequest.ts";
+import * as BotTurnRouter from "./bots/runtime/BotTurnRouter.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
@@ -4046,6 +4048,224 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           { concurrency: "unbounded" },
         );
 
+      const stopBotWorker = Effect.fn("ws.botWorkers.stop")(function* (input: {
+        readonly botId: BotId;
+        readonly workerId: string;
+        readonly environmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+      }) {
+        const workers = yield* botHandoff.listWorkers({ botId: input.botId });
+        const worker = workers.find((candidate) => candidate.workerId === input.workerId);
+        const workerThreadId =
+          worker === undefined ? "" : String(worker.workerThreadId ?? "").trim();
+        if (
+          worker === undefined ||
+          worker.botId !== String(input.botId) ||
+          workerThreadId !== String(input.threadId)
+        ) {
+          return yield* new BotNotFoundError({
+            message: `Worker ${input.workerId} for bot ${input.botId} on thread ${input.threadId} was not found.`,
+            botId: input.botId,
+            resourceId: input.workerId,
+          });
+        }
+        if (String(worker.targetEnvironmentId) !== String(input.environmentId)) {
+          return yield* new BotValidationError({
+            field: "environmentId",
+            message: `Worker ${input.workerId} runs in ${worker.targetEnvironmentId}, not ${input.environmentId}.`,
+            botId: input.botId,
+          });
+        }
+        const alreadyIdle = {
+          stopped: false,
+          workerId: input.workerId,
+          threadId: input.threadId,
+          runId: null,
+          status: "already_idle" as const,
+        };
+        if (String(input.environmentId) === String(currentEnvironmentId)) {
+          const shell = yield* threadManagement.getThreadShell(input.threadId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new BotConflictError({
+                  message: `Could not read worker thread ${input.threadId}: ${botErrorMessage(cause)}`,
+                  botId: input.botId,
+                  code: "worker_stop_failed",
+                }),
+            ),
+          );
+          if (shell === null || shell.activeRunId === null) return alreadyIdle;
+          const interrupted = yield* threadManagement
+            .interruptThread({
+              projectId: shell.projectId,
+              commandId: CommandId.make(`bot-worker-stop:${input.workerId}`),
+              threadId: input.threadId,
+              runId: shell.activeRunId,
+              reason: "Stopped by owner",
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new BotConflictError({
+                    message: `Could not stop worker ${input.workerId}: ${botErrorMessage(cause)}`,
+                    botId: input.botId,
+                    code: "worker_stop_failed",
+                  }),
+              ),
+            );
+          return interrupted.type === "interrupt_requested"
+            ? {
+                stopped: true,
+                workerId: input.workerId,
+                threadId: input.threadId,
+                runId: interrupted.run.id,
+                status: "interrupted" as const,
+              }
+            : alreadyIdle;
+        }
+        const coordinator = yield* BotTurnRouter.readBotCoordinatorStateFailClosed(
+          botDatabase,
+          input.botId,
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotConflictError({
+                message: `Could not read coordinator state for bot ${input.botId}: ${botErrorMessage(cause)}`,
+                botId: input.botId,
+                code: "worker_stop_unavailable",
+              }),
+          ),
+        );
+        if (
+          coordinator === null ||
+          coordinator.activeSwitchId === null ||
+          coordinator.activeSwitchId.trim().length === 0
+        ) {
+          return yield* new BotConflictError({
+            message: `Bot ${input.botId} has no active coordinator switch to authorize stopping worker ${input.workerId} on ${input.environmentId}.`,
+            botId: input.botId,
+            code: "worker_stop_unavailable",
+          });
+        }
+        const remoteRunId = worker.remoteRunId?.trim() ?? "";
+        if (remoteRunId.length === 0) {
+          return yield* new BotConflictError({
+            message: `Worker ${input.workerId} on ${input.environmentId} has no recorded remote run id to stop.`,
+            botId: input.botId,
+            code: "worker_stop_unavailable",
+          });
+        }
+        const peer = yield* peerLinks.resolve(input.environmentId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotConflictError({
+                message: `No usable peer link to ${input.environmentId} to stop worker ${input.workerId}: ${botErrorMessage(cause)}`,
+                botId: input.botId,
+                code: "peer_transport",
+              }),
+          ),
+        );
+        const issuer = String(currentEnvironmentId);
+        const targetMachineId = String(input.environmentId);
+        const botId = String(input.botId);
+        const threadId = String(input.threadId);
+        const epoch = coordinator.activeEpoch;
+        const switchId = coordinator.activeSwitchId;
+        const commandId = `bot-worker-stop:${input.workerId}`;
+        const expiresAt = DateTime.toEpochMillis(yield* DateTime.now) + 60_000;
+        const requestFor = (purpose: "run-status" | "interrupt-run") =>
+          BotSwitchRequest.makeBotSwitchRequest({
+            purpose,
+            issuer,
+            targetMachineId,
+            botId,
+            epoch,
+            switchId,
+            expiresAt,
+            commandId,
+            threadId,
+            runId: remoteRunId,
+          });
+        const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+          {
+            url: peer.url,
+            ...(peer.token === undefined ? {} : { token: peer.token }),
+            ...(peer.fetchImpl === undefined ? {} : { fetchImpl: peer.fetchImpl }),
+            request: requestFor("run-status"),
+          },
+          {
+            botId,
+            commandId,
+            threadId,
+            runId: remoteRunId,
+            issuer,
+            expectedEpoch: epoch,
+            switchId,
+          },
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotConflictError({
+                message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${botErrorMessage(cause)}`,
+                botId: input.botId,
+                code: "peer_transport",
+              }),
+          ),
+        );
+        if (status.state !== "readable") {
+          return yield* new BotConflictError({
+            message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${status.reason}`,
+            botId: input.botId,
+            code: "worker_stop_unavailable",
+          });
+        }
+        const remoteRun = status.runs.find((candidate) => candidate.id === remoteRunId);
+        const activeStatuses = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+        if (remoteRun === undefined || !activeStatuses.has(remoteRun.status)) return alreadyIdle;
+        const interrupted = yield* BotCoordinatorSwitch.interruptRemoteRun(
+          {
+            url: peer.url,
+            ...(peer.token === undefined ? {} : { token: peer.token }),
+            ...(peer.fetchImpl === undefined ? {} : { fetchImpl: peer.fetchImpl }),
+            request: requestFor("interrupt-run"),
+          },
+          {
+            botId,
+            commandId,
+            threadId,
+            runId: remoteRunId,
+            reason: "Stopped by owner",
+            issuer,
+            expectedEpoch: epoch,
+            switchId,
+          },
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotConflictError({
+                message: `Could not stop worker ${input.workerId} on ${input.environmentId}: ${botErrorMessage(cause)}`,
+                botId: input.botId,
+                code: "peer_transport",
+              }),
+          ),
+        );
+        if (interrupted.state === "interrupted") {
+          return {
+            stopped: true,
+            workerId: input.workerId,
+            threadId: input.threadId,
+            runId: RunId.make(remoteRunId),
+            status: "interrupted" as const,
+          };
+        }
+        if (interrupted.state === "already_terminal") return alreadyIdle;
+        return yield* new BotConflictError({
+          message: `Could not stop worker ${input.workerId} on ${input.environmentId}: ${interrupted.reason}`,
+          botId: input.botId,
+          code: "worker_stop_unavailable",
+        });
+      });
+
       /** Change-index watermark of the ambient read view. */
       const readBotChangeSeq = (sql: SqlClient.SqlClient) =>
         Effect.map(
@@ -4164,9 +4384,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const workers = yield* botWorkerViews(
               yield* botHandoff.listWorkers({ botId: input.botId }),
             );
-            const automations = (yield* botRepository.listAutomations(input.botId)).map(
-              toBotAutomationView,
-            );
+            const automations = (yield* botRepository.listAutomations(input.botId))
+              .filter((automation) => !BotAutomationService.isInternalBotAutomation(automation))
+              .map(toBotAutomationView);
             const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
             const groups = yield* listBotGroupViews(yield* botGroups.listGroups());
             const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
@@ -4197,8 +4417,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 -- write (a forwarded tidy-up applies its memory ops on H), so nothing is owed.
                 AND COALESCE(json_extract(evidence_json, '$.deliverySuppressed'), 0) != 1
                 -- A forwarded tidy-up's finalText is its memory ops, applied to Home memory by
-                -- its own deliverer; it is never a chat reply the owner is missing.
-                AND COALESCE(json_extract(consumer_ref_json, '$.kind'), '') != 'tidy-up'
+                -- its own deliverer; it is never a chat reply the owner is missing. A failed or
+                -- permanently failed tidy-up is still worth review, so only clean outcomes hide.
+                AND NOT (
+                  COALESCE(json_extract(consumer_ref_json, '$.kind'), '') = 'tidy-up'
+                  AND result_state IN ('success', 'quiet')
+                  AND json_extract(evidence_json, '$.deliveryPermanent') IS NULL
+                )
               ORDER BY updated_at DESC, outcome_id DESC
               LIMIT ${BOT_WORKSPACE_UNDELIVERED_RESULT_LIMIT}
             `;
@@ -4864,6 +5089,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               return { workers };
             }),
           ),
+        [WS_METHODS.botWorkersStop]: (input) => botWrite(stopBotWorker(input)),
         [WS_METHODS.botThreadResolve]: (input) =>
           botRead(
             botDatabase.transaction(
@@ -5123,10 +5349,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botAutomationsList]: (input) =>
           botRead(botRepository.listAutomations(input.botId)).pipe(
             Effect.map((automations) => ({
-              automations: (input.status === undefined
-                ? automations
-                : automations.filter((automation) => automation.status === input.status)
-              ).map(toBotAutomationView),
+              automations: automations
+                .filter((automation) => !BotAutomationService.isInternalBotAutomation(automation))
+                .filter(
+                  (automation) => input.status === undefined || automation.status === input.status,
+                )
+                .map(toBotAutomationView),
             })),
           ),
         [WS_METHODS.botAutomationsUpsert]: (input) =>

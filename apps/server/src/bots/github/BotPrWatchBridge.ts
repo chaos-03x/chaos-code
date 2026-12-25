@@ -426,6 +426,14 @@ const normalizeIso = Effect.fnUntraced(function* (field: string, value: string) 
   return DateTime.formatIso(parsed.value);
 });
 
+const InvalidDeadlineResolutionSchema = Schema.Struct({
+  reason: Schema.Literal("invalid_deadline"),
+  rawDueAt: Schema.NullOr(Schema.String),
+});
+const encodeInvalidDeadlineResolution = Schema.encodeSync(
+  Schema.fromJsonString(InvalidDeadlineResolutionSchema),
+);
+
 const normalizeDeadlineAt = Effect.fnUntraced(function* (
   value: string | null | undefined,
 ): Effect.fn.Return<string | null, BotRepository.BotValidationError> {
@@ -1343,13 +1351,30 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           const dueAtExit = yield* Effect.exit(normalizeDeadlineAt(row.due_at));
           if (Exit.isFailure(dueAtExit)) {
             yield* Effect.logWarning(
-              "Skipping PR watch recovery for wait with an invalid deadline",
+              "Cancelling PR watch recovery for a wait with an invalid deadline",
               {
                 botId,
                 waitId: row.wait_id,
                 reason: Cause.pretty(dueAtExit.cause),
               },
             );
+            const cancelled = yield* Effect.exit(
+              repository.resolveWait({
+                waitId: row.wait_id,
+                status: "cancelled",
+                resolution: encodeInvalidDeadlineResolution({
+                  reason: "invalid_deadline",
+                  rawDueAt: row.due_at,
+                }),
+              }),
+            );
+            if (Exit.isFailure(cancelled)) {
+              yield* Effect.logWarning("Failed to cancel PR watch wait with an invalid deadline", {
+                botId,
+                waitId: row.wait_id,
+                reason: Cause.pretty(cancelled.cause),
+              });
+            }
             continue;
           }
           const dueAt = dueAtExit.value;

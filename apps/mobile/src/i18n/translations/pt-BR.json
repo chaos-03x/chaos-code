@@ -12628,6 +12628,7 @@
   "eb75c50a91f3b2ae": ["Run status: ", ["status"]],
   "428100cd24d30827": [" · run ", ["runId"]],
   "62021394a30bfe48": "User-owned thread; no takeover needed.",
+  "d7d74ac6a9f96f6a": "Stop",
   "f4c7f56fb78c2857": "Enter a thread reference to inspect.",
   "77c1ad5189a89efc": "Enter a thread reference to hand off.",
   "37172a2159626fc1": "Open a saved bot before handing off a thread.",
@@ -13403,6 +13404,10 @@
   "a87c05459518cd4a": "Ainda há uma mensagem aguardando envio neste dispositivo. Envie ou descarte-a primeiro.",
   "7fa8a4d836b4d075": "Esta máquina não tem máquinas vinculadas. Vincule uma em Configurações no desktop ou na web.",
   "195408eb265c7db4": "Fechar arquivos",
+  "8ff4f4459bb73943": "Choose a Bot to take over this thread.",
+  "69000dea1dbf05a2": "Goal (optional)",
+  "9df17e6a33d4c973": "What should the Bot do?",
+  "ef87d57ef09b710d": "Handing off…",
   "895fa5806e9d7771": ["Áudio · ", ["size"]],
   "b25c8e5689b78802": "Áudio",
   "86fd51626c947328": "Pausar áudio",
@@ -15246,5 +15251,6 @@
   "eb1790e015a8b351": ["+", ["percent"], "% Renova em instantes"],
   "8e371011c030c973": ["+", ["percent"], "% em ", ["duration"]],
   "69b9a667f6add019": ["Referência em ", ["source"]],
-  "546ea461d72e2f1e": "Open bot workspace"
+  "546ea461d72e2f1e": "Open bot workspace",
+  "9844e55232bf9e81": "Hand to Bot"
 }

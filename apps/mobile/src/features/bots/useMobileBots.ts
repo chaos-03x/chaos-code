@@ -17,6 +17,7 @@ import {
   type BotTemplateSummary,
   type BotUndeliveredResultView,
   type BotWorkspaceSnapshotView,
+  type BotWorkerStopInput,
   type EnvironmentId,
   type ModelSelection,
   type RunId,
@@ -56,6 +57,7 @@ import {
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
   openBotHomeWriteIntents,
+  recordedHomeMachineIdFromText,
   type BotChangesSync,
   type BotCreateDraftInput,
   type BotRequestToken,
@@ -276,6 +278,9 @@ type BotThreadControlResult = Effect.Success<
 type BotHandoffThreadResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.handoffThread]>
 >;
+type BotWorkerStopResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.workersStop]>
+>;
 type BotAutomationsListResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.automationsList]>
 >;
@@ -409,6 +414,7 @@ export type BotHomeFileView = BotHomeFileReadResult;
 export type BotMemoryRevisionView = BotMemoryRevisionsResult["revisions"][number];
 export type BotThreadControlView = BotThreadControlResult;
 export type BotHandoffResultView = BotHandoffThreadResult;
+export type BotWorkerStopResultView = BotWorkerStopResult;
 export type BotAutomationView = BotAutomationsListResult["automations"][number];
 export type BotConnectorAccountView = BotConnectorsListResult["accounts"][number];
 export type BotFolderView = BotFoldersListResult["folders"][number];
@@ -816,6 +822,28 @@ function botWorkspaceInvoke(client: BotRpcClient): BotWorkspaceRpcInvoke {
   };
 }
 
+/** Structured Home id wins over parsing a mismatch sentence, which may name a different machine. */
+export function preferredRecordedHomeMachineId(
+  recordedHomeMachineId: string | null | undefined,
+  mismatchText: string | null | undefined,
+): string {
+  const recorded = recordedHomeMachineId?.trim();
+  if (recorded !== undefined && recorded.length > 0) return recorded;
+  return recordedHomeMachineIdFromText(mismatchText ?? null) ?? "";
+}
+
+function botWorkerIdsFromViews(
+  views: BotWorkspaceSnapshotView["workers"],
+): Readonly<Record<string, string>> {
+  const ids: Record<string, string> = {};
+  for (const view of views) {
+    const threadId = typeof view.workerThreadId === "string" ? view.workerThreadId.trim() : "";
+    if (threadId.length === 0) continue;
+    ids[botWorkerKey(view.workerEnvironmentId, threadId)] = view.workerId;
+  }
+  return ids;
+}
+
 export interface BotHomeSnapshotState {
   readonly bot: BotRecordView;
   readonly homeChat: BotChatView;
@@ -826,6 +854,7 @@ export interface BotHomeSnapshotState {
   readonly now: BotNowView;
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly workerBindings: Readonly<Record<string, string>>;
+  readonly workerIds: Readonly<Record<string, string>>;
   readonly actions: ReadonlyArray<BotActionTraceView>;
   /** Results that finished but never reached their chat, newest first. */
   readonly undeliveredResults: ReadonlyArray<BotUndeliveredResultView>;
@@ -847,6 +876,7 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
     now: view.now,
     workers: botWorkerSummariesFromViews(view.workers),
     workerBindings: botWorkerBindingsFromViews(view.workers),
+    workerIds: botWorkerIdsFromViews(view.workers),
     // The trace ships inside the same snapshot, so `frozen_unknown` needs no second round trip.
     actions: view.actions ?? [],
     undeliveredResults: view.undeliveredResults ?? [],
@@ -963,6 +993,109 @@ export function useThreadBotHomeTarget(
   return requestKey !== null && resolved?.key === requestKey ? resolved.target : null;
 }
 
+export interface MobileBotHandoffInput {
+  readonly threadId: ThreadId;
+  readonly botId: BotId | string;
+  readonly goal?: string | null;
+  readonly targetChatId?: string | null;
+}
+
+async function handOffThreadForEnvironment(
+  environmentId: EnvironmentId | null,
+  input: MobileBotHandoffInput,
+): Promise<BotCallResult<BotHandoffResultView> | null> {
+  if (environmentId === null) return null;
+  const payload = buildBotHandoffThreadPayload({
+    botId: String(input.botId),
+    environmentId: String(environmentId),
+    threadId: String(input.threadId),
+    goal: input.goal ?? null,
+    targetChatId: input.targetChatId ?? null,
+  });
+  return runBotAction(environmentId, (client) =>
+    client[BOT_WS_METHODS.handoffThread]({
+      clientRequestId: payload.clientRequestId,
+      botId: payload.botId,
+      environmentId: payload.environmentId,
+      threadId: payload.threadId,
+      ...(payload.goal === undefined ? {} : { goal: payload.goal }),
+      ...(payload.targetChatId === undefined ? {} : { targetChatId: payload.targetChatId }),
+    }),
+  );
+}
+
+const EMPTY_BOT_SUMMARIES: ReadonlyArray<BotSummary> = [];
+const threadBotProbeCache = new Map<string, ReadonlyArray<BotSummary>>();
+const threadBotProbeRequests = new Map<string, Promise<ReadonlyArray<BotSummary>>>();
+
+function cacheActiveBots(environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>): void {
+  threadBotProbeCache.set(
+    String(environmentId),
+    bots.filter((bot) => bot.status === "active"),
+  );
+}
+
+function probeActiveEnvironmentBots(
+  environmentId: EnvironmentId,
+): Promise<ReadonlyArray<BotSummary>> {
+  const key = String(environmentId);
+  const cached = threadBotProbeCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = threadBotProbeRequests.get(key);
+  if (pending !== undefined) return pending;
+  const request = runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({}))
+    .then((result) => {
+      const bots = result.ok
+        ? result.value.summaries
+            .filter((summary) => summary.bot.status === "active")
+            .map((summary) => botSummaryFromRecord(summary.bot, summary.now))
+        : EMPTY_BOT_SUMMARIES;
+      threadBotProbeCache.set(key, bots);
+      return bots;
+    })
+    .catch(() => {
+      threadBotProbeCache.set(key, EMPTY_BOT_SUMMARIES);
+      return EMPTY_BOT_SUMMARIES;
+    })
+    .finally(() => {
+      threadBotProbeRequests.delete(key);
+    });
+  threadBotProbeRequests.set(key, request);
+  return request;
+}
+
+/**
+ * Active Bots for the thread header's Hand to Bot entry. One cached probe per environment;
+ * disabled or older servers quietly yield an empty list and never show the entry.
+ */
+export function useThreadBotHandoff(environmentId: EnvironmentId | null, active: boolean) {
+  const key = environmentId === null || !active ? null : String(environmentId);
+  const [resolved, setResolved] = useState<{
+    readonly key: string;
+    readonly bots: ReadonlyArray<BotSummary>;
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resolves the environment's active bots once for the header entry
+  useEffect(() => {
+    if (key === null || environmentId === null) return;
+    let cancelled = false;
+    void probeActiveEnvironmentBots(environmentId).then((bots) => {
+      if (cancelled) return;
+      setResolved({ key, bots });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [key, environmentId]);
+
+  const bots = key !== null && resolved?.key === key ? resolved.bots : EMPTY_BOT_SUMMARIES;
+  return {
+    bots,
+    handOffThread: (input: MobileBotHandoffInput) =>
+      handOffThreadForEnvironment(environmentId, input),
+  };
+}
+
 /** The single `bots.create` payload: purpose, model, machine, device time zone and SOUL seed ride along. */
 export interface MobileBotCreateInput extends BotCreateDraftInput {
   readonly goal?: string | null | undefined;
@@ -1033,6 +1166,7 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       if (!acceptBotListResult(token)) return;
       setLoading(false);
       if (!summariesResult.ok) {
+        cacheActiveBots(environmentId, EMPTY_BOT_SUMMARIES);
         setDisabled(summariesResult.error.disabled);
         setError(summariesResult.error.message);
         if (summariesResult.error.disabled) {
@@ -1043,13 +1177,13 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       }
       setDisabled(false);
       setError(null);
-      setBots(
-        sortMobileBots(
-          summariesResult.value.summaries.map((summary) =>
-            botSummaryFromRecord(summary.bot, summary.now),
-          ),
+      const sortedBots = sortMobileBots(
+        summariesResult.value.summaries.map((summary) =>
+          botSummaryFromRecord(summary.bot, summary.now),
         ),
       );
+      cacheActiveBots(environmentId, sortedBots);
+      setBots(sortedBots);
       // An older server may not know folders; the strip still works without them.
       setFolders(foldersResult.ok ? sortBotFolders(foldersResult.value.folders) : []);
     });
@@ -1108,6 +1242,14 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     return result;
   };
 
+  const handOffThread = async (
+    input: MobileBotHandoffInput,
+  ): Promise<BotCallResult<BotHandoffResultView> | null> => {
+    const result = await handOffThreadForEnvironment(environmentId, input);
+    if (result !== null && result.ok) refresh();
+    return result;
+  };
+
   return {
     bots: environmentId === null ? [] : bots,
     folders: environmentId === null ? [] : folders,
@@ -1118,6 +1260,7 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     createBot,
     upsertFolder,
     deleteFolder,
+    handOffThread,
   };
 }
 
@@ -1196,6 +1339,7 @@ export function useBotHome(
   const [threadControl, setThreadControl] = useState<BotThreadControlView | null>(null);
   const [workers, setWorkers] = useState<ReadonlyArray<MobileBotWorkerSummary>>([]);
   const [workerBindings, setWorkerBindings] = useState<Readonly<Record<string, string>>>({});
+  const [workerIds, setWorkerIds] = useState<Readonly<Record<string, string>>>({});
   const [actions, setActions] = useState<ReadonlyArray<BotActionTraceView>>([]);
   const [undeliveredResults, setUndeliveredResults] = useState<
     ReadonlyArray<BotUndeliveredResultView>
@@ -1285,6 +1429,7 @@ export function useBotHome(
     setThreadControl(null);
     setWorkers([]);
     setWorkerBindings({});
+    setWorkerIds({});
     setActions([]);
     setUndeliveredResults([]);
     setHomeWriteIntents([]);
@@ -1355,6 +1500,7 @@ export function useBotHome(
       setComments(snapshot.comments);
       setWorkers(snapshot.workers);
       setWorkerBindings(snapshot.workerBindings);
+      setWorkerIds(snapshot.workerIds);
       setActions(snapshot.actions);
       setUndeliveredResults(snapshot.undeliveredResults);
       setAutomations(snapshot.automations);
@@ -1972,31 +2118,30 @@ export function useBotHome(
     return result;
   };
 
+  const stopWorker = async (
+    input: BotWorkerStopInput,
+  ): Promise<BotCallResult<BotWorkerStopResult> | null> => {
+    if (environmentId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.workersStop]({
+        botId: input.botId,
+        workerId: input.workerId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+      }),
+    );
+    if (result.ok) refresh();
+    return result;
+  };
+
   const handOffThread = async (input: {
     readonly threadId: ThreadId;
     readonly botId: string;
     readonly goal?: string | null;
     readonly targetChatId?: string | null;
   }): Promise<BotCallResult<BotHandoffResultView> | null> => {
-    if (environmentId === null) return null;
-    const payload = buildBotHandoffThreadPayload({
-      botId: input.botId,
-      environmentId: String(environmentId),
-      threadId: String(input.threadId),
-      goal: input.goal ?? null,
-      targetChatId: input.targetChatId ?? null,
-    });
-    const result = await runBotAction(environmentId, (client) =>
-      client[BOT_WS_METHODS.handoffThread]({
-        clientRequestId: payload.clientRequestId,
-        botId: payload.botId,
-        environmentId: payload.environmentId,
-        threadId: payload.threadId,
-        ...(payload.goal === undefined ? {} : { goal: payload.goal }),
-        ...(payload.targetChatId === undefined ? {} : { targetChatId: payload.targetChatId }),
-      }),
-    );
-    if (result.ok) refresh();
+    const result = await handOffThreadForEnvironment(environmentId, input);
+    if (result !== null && result.ok) refresh();
     return result;
   };
 
@@ -2803,6 +2948,7 @@ export function useBotHome(
     waits,
     threadControl,
     workers,
+    workerIds,
     actions,
     undeliveredResults,
     homeWriteIntents,
@@ -2855,6 +3001,7 @@ export function useBotHome(
     inspectThreadControl,
     takeOverThread,
     handBackThread,
+    stopWorker,
     handOffThread,
     upsertAutomation,
     setAutomationEnabled,

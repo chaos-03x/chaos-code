@@ -101,8 +101,10 @@ import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -1700,6 +1702,8 @@ export const layerBotToolkit = Layer.unwrap(
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const peerForwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
     const repository = yield* Effect.serviceOption(BotRepository.BotRepository);
+    const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+    const gitVcsDriver = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
     const workerDispatchServices: BotMcpService.BotWorkerDispatchServices = {
       ...(Option.isSome(threadLaunch) ? { threadLaunch: threadLaunch.value } : {}),
       ...(Option.isSome(managedProjectFolders)
@@ -1709,6 +1713,8 @@ export const layerBotToolkit = Layer.unwrap(
       ...(Option.isSome(providerRegistry) ? { providerRegistry: providerRegistry.value } : {}),
       ...(Option.isSome(peerForwarding) ? { peerForwarding: peerForwarding.value } : {}),
       ...(Option.isSome(repository) ? { repository: repository.value } : {}),
+      ...(Option.isSome(projectService) ? { projectService: projectService.value } : {}),
+      ...(Option.isSome(gitVcsDriver) ? { gitVcsDriver: gitVcsDriver.value } : {}),
     };
     const mcpServiceWithWorkerDispatch = Layer.effect(
       BotMcpService.BotMcpService,

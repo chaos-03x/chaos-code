@@ -27,7 +27,9 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
@@ -854,6 +856,19 @@ const upsertBotHomeFile = Effect.fn("BotSwitchPeerHttp.upsertBotHomeFile")(funct
       `ON CONFLICT(bot_id, path) DO UPDATE SET ${updates.join(", ")}`,
     values,
   );
+  if (yield* tableExists(sql, "bot_changes")) {
+    yield* sql`
+      INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+      VALUES (
+        'home_file',
+        ${`${input.botId}:${input.path}`},
+        ${input.botId},
+        ${revision},
+        0,
+        ${input.nowIso}
+      )
+    `;
+  }
   return revision;
 });
 
@@ -3223,14 +3238,17 @@ export const makeCommitHomeWriteIntent =
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          const reject = (detail: string) =>
+          const reject = (code: string, detail: string) =>
             Effect.succeed({
               committed: false as const,
               reason: "authority_rejected" as const,
-              detail,
+              detail: `${code}: ${detail}`,
             });
           if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
-            return yield* reject("this machine has no coordinator state for any bot");
+            return yield* reject(
+              "coordinator_unavailable",
+              "this machine has no coordinator state for any bot",
+            );
           }
           const columns = yield* tableColumns(sql, "bot_coordinator_state");
           const rows = yield* sql.unsafe<Record<string, unknown>>(
@@ -3238,20 +3256,33 @@ export const makeCommitHomeWriteIntent =
             [input.botId],
           );
           const row = rows[0];
-          if (row === undefined) return yield* reject(`bot ${input.botId} is not registered here`);
+          if (row === undefined) {
+            return yield* reject(
+              "coordinator_unavailable",
+              `bot ${input.botId} is not registered here`,
+            );
+          }
           const activeMachineId = String(row["active_machine_id"] ?? "");
           const activeEpoch = Number(row["active_epoch"] ?? 0);
           const status = String(row["status"] ?? "");
           if (status !== "active") {
-            return yield* reject(`bot ${input.botId} coordinator is ${status}, not active`);
+            const code =
+              status === "paused_switching"
+                ? "coordinator_switching"
+                : status === "recovering"
+                  ? "coordinator_recovering"
+                  : "coordinator_unavailable";
+            return yield* reject(code, `bot ${input.botId} coordinator is ${status}, not active`);
           }
           if (activeMachineId !== input.sourceMachineId) {
             return yield* reject(
+              "coordinator_unavailable",
               `bot ${input.botId} is coordinated by ${activeMachineId}, not ${input.sourceMachineId}`,
             );
           }
           if (activeEpoch !== input.executionEpoch) {
             return yield* reject(
+              "epoch_mismatch",
               `bot ${input.botId} is at epoch ${activeEpoch}, not ${input.executionEpoch}`,
             );
           }
@@ -3260,6 +3291,7 @@ export const makeCommitHomeWriteIntent =
               typeof row["active_switch_id"] === "string" ? row["active_switch_id"] : null;
             if (activeSwitch !== input.switchId) {
               return yield* reject(
+                "switch_mismatch",
                 `bot ${input.botId} active switch is ${activeSwitch ?? "none"}, not ${input.switchId}`,
               );
             }
@@ -3268,6 +3300,7 @@ export const makeCommitHomeWriteIntent =
             const home = typeof row["home_machine_id"] === "string" ? row["home_machine_id"] : null;
             if (home !== null && home !== options.localMachineId) {
               return yield* reject(
+                "not_home",
                 `bot ${input.botId} is homed on ${home}, not ${options.localMachineId}`,
               );
             }
@@ -3278,8 +3311,17 @@ export const makeCommitHomeWriteIntent =
               SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
             `;
             const botStatus = botRows[0]?.status;
-            if (botStatus === "paused" || botStatus === "archived") {
-              return yield* reject(`bot ${input.botId} is ${botStatus}; refusing a Home write`);
+            if (botStatus === "paused") {
+              return yield* reject(
+                "bot_paused",
+                `bot ${input.botId} is paused; refusing a Home write`,
+              );
+            }
+            if (botStatus === "archived") {
+              return yield* reject(
+                "bot_archived",
+                `bot ${input.botId} is archived; refusing a Home write`,
+              );
             }
           }
           const outcome = yield* BotHomeWriteIntent.commitHomeWrite(sql, {
@@ -3326,6 +3368,8 @@ export interface BotHomeMcpServices {
   readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"] | undefined;
   readonly peerForwarding?: PeerForwarding.PeerForwarding["Service"] | undefined;
   readonly repository?: BotRepository.BotRepository["Service"] | undefined;
+  readonly projectService?: ProjectService.ProjectService["Service"] | undefined;
+  readonly gitVcsDriver?: GitVcsDriver.GitVcsDriver["Service"] | undefined;
   readonly handoff?: BotHandoffService.BotHandoffService["Service"] | undefined;
   readonly automation?: BotAutomationService.BotAutomationService["Service"] | undefined;
   readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
@@ -3499,6 +3543,12 @@ export const makeExecuteHomeMcp =
       const repository =
         captured?.repository ??
         Option.getOrUndefined(yield* Effect.serviceOption(BotRepository.BotRepository));
+      const projectService =
+        captured?.projectService ??
+        Option.getOrUndefined(yield* Effect.serviceOption(ProjectService.ProjectService));
+      const gitVcsDriver =
+        captured?.gitVcsDriver ??
+        Option.getOrUndefined(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
       const service = BotMcpService.withWorkerDispatchServices(mcp, {
         ...(threadLaunch === undefined ? {} : { threadLaunch }),
         ...(managedProjectFolders === undefined ? {} : { managedProjectFolders }),
@@ -3506,6 +3556,8 @@ export const makeExecuteHomeMcp =
         ...(providerRegistry === undefined ? {} : { providerRegistry }),
         ...(peerForwarding === undefined ? {} : { peerForwarding }),
         ...(repository === undefined ? {} : { repository }),
+        ...(projectService === undefined ? {} : { projectService }),
+        ...(gitVcsDriver === undefined ? {} : { gitVcsDriver }),
       });
       let effect = service.executeTrustedHomeMcp({
         ...input,
@@ -4224,6 +4276,8 @@ export const layer = Layer.unwrap(
     );
     const homeMcpProviderRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const homeMcpPeerForwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+    const homeMcpProjectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+    const homeMcpGitVcsDriver = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
     const homeMcpHandoff = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
     const homeMcpAutomation = yield* Effect.serviceOption(
       BotAutomationService.BotAutomationService,
@@ -4243,6 +4297,10 @@ export const layer = Layer.unwrap(
         ? { peerForwarding: homeMcpPeerForwarding.value }
         : {}),
       ...(Option.isSome(repository) ? { repository: repository.value } : {}),
+      ...(Option.isSome(homeMcpProjectService)
+        ? { projectService: homeMcpProjectService.value }
+        : {}),
+      ...(Option.isSome(homeMcpGitVcsDriver) ? { gitVcsDriver: homeMcpGitVcsDriver.value } : {}),
       ...(Option.isSome(homeMcpHandoff) ? { handoff: homeMcpHandoff.value } : {}),
       ...(Option.isSome(homeMcpAutomation) ? { automation: homeMcpAutomation.value } : {}),
       ...(Option.isSome(conversation) ? { conversation: conversation.value } : {}),

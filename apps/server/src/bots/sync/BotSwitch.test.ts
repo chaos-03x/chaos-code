@@ -2428,3 +2428,42 @@ it.effect("MoveBotResult exposes homeChatId and homeThreadId on move and idempot
     }),
   ),
 );
+
+it.effect("coordinator state exposes recordedHomeMachineId only when it is recorded", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      const initial = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.isUndefined(initial.recordedHomeMachineId);
+
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE bot_coordinator_state
+            SET home_machine_id = 'machine-home'
+            WHERE bot_id = 'bot-1'
+          `;
+        }),
+      );
+      const recorded = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.equal(recorded.recordedHomeMachineId, "machine-home");
+
+      yield* runSql(
+        env.dbPath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE bot_coordinator_state
+            SET home_machine_id = '   '
+            WHERE bot_id = 'bot-1'
+          `;
+        }),
+      );
+      const blank = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+      assert.isUndefined(blank.recordedHomeMachineId);
+    }),
+  ),
+);

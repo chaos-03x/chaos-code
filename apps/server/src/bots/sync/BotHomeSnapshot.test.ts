@@ -639,6 +639,67 @@ it.effect("peer handler bounds bundle sizes without a token gate of its own", ()
 );
 
 it.effect(
+  "home-write accepts nested memory paths and refuses traversal, absolute and malformed paths",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-home-write-path-state");
+        const committed: Array<{ readonly path: string }> = [];
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          commitHomeWriteIntent: (input) => {
+            committed.push({ path: input.path });
+            return Effect.succeed({ committed: true as const, revision: 1, replayed: false });
+          },
+        });
+        const peer = { sessionId: "peer", label: "peer", peerEnvironmentId: "machine-A" };
+        const post = (filePath: string) =>
+          handler({
+            method: "POST",
+            path: Home.BOT_SWITCH_HOME_WRITE_PATH,
+            headers: {},
+            body: JSON.stringify({
+              targetMachineId: "machine-B",
+              botId: "bot-path",
+              path: filePath,
+              baseVersion: 0,
+              content: "note\n",
+              clientRequestId: "creq-1",
+              executionEpoch: 1,
+              switchId: "switch-1",
+            }),
+            authenticatedPeer: peer,
+          });
+
+        const accepted = yield* post("memory/notes.md");
+        assert.equal(accepted.status, 200);
+        assert.deepStrictEqual(accepted.body, { committed: true, revision: 1, replayed: false });
+        assert.deepStrictEqual(committed, [{ path: "memory/notes.md" }]);
+
+        for (const invalid of ["../SOUL.md", "/etc/passwd", "memory\\bad.md", "memory/bad\0.md"]) {
+          const rejected = yield* post(invalid);
+          assert.equal(rejected.status, 400, invalid);
+          assert.equal(
+            (rejected.body as { readonly error: string }).error,
+            "invalid_path",
+            invalid,
+          );
+        }
+        assert.equal(committed.length, 1, "no rejected path reached the commit handler");
+      }),
+    ),
+);
+
+it.effect(
   "revoke endpoint refuses to acknowledge without a local callback and confirms when installed",
   () =>
     withTestEnv((env) =>

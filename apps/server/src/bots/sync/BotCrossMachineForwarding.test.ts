@@ -28,6 +28,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
+import * as BotHomeSnapshot from "./BotHomeSnapshot.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotService from "../runtime/BotService.ts";
@@ -1033,7 +1034,75 @@ it.effect("Home refuses a stale write intent, never overwrites, and commits one 
         switchId: "switch-write",
       });
       assert.equal(foreign.committed, false);
-      if (!foreign.committed) assert.equal(foreign.reason, "authority_rejected");
+      if (!foreign.committed && foreign.reason === "authority_rejected") {
+        assert.isTrue(foreign.detail.startsWith("coordinator_unavailable:"));
+      } else {
+        assert.fail("foreign coordinator must be rejected as authority_rejected");
+      }
+
+      const classify = (input: {
+        readonly sourceMachineId?: string;
+        readonly executionEpoch?: number;
+        readonly switchId?: string;
+        readonly clientRequestId: string;
+      }) =>
+        commit({
+          botId: BOT_ID,
+          sourceMachineId: input.sourceMachineId ?? REMOTE_MACHINE,
+          path: "MEMORY.md",
+          baseVersion: 1,
+          content: "classification probe",
+          clientRequestId: input.clientRequestId,
+          executionEpoch: input.executionEpoch ?? 2,
+          switchId: input.switchId ?? "switch-write",
+        });
+      const refusalCode = (input: Parameters<typeof classify>[0]) =>
+        classify(input).pipe(
+          Effect.map((result) => {
+            assert.equal(result.committed, false);
+            if (result.committed) return "";
+            if (result.reason !== "authority_rejected") return "";
+            return result.detail.slice(0, result.detail.indexOf(":"));
+          }),
+        );
+
+      yield* sql`
+        UPDATE bot_coordinator_state SET status = 'paused_switching' WHERE bot_id = ${BOT_ID}
+      `;
+      assert.equal(
+        yield* refusalCode({ clientRequestId: "classify-switching" }),
+        "coordinator_switching",
+      );
+      yield* sql`
+        UPDATE bot_coordinator_state SET status = 'recovering' WHERE bot_id = ${BOT_ID}
+      `;
+      assert.equal(
+        yield* refusalCode({ clientRequestId: "classify-recovering" }),
+        "coordinator_recovering",
+      );
+      yield* sql`
+        UPDATE bot_coordinator_state SET status = 'active' WHERE bot_id = ${BOT_ID}
+      `;
+      assert.equal(
+        yield* refusalCode({ clientRequestId: "classify-epoch", executionEpoch: 3 }),
+        "epoch_mismatch",
+      );
+      assert.equal(
+        yield* refusalCode({ clientRequestId: "classify-switch", switchId: "switch-other" }),
+        "switch_mismatch",
+      );
+      yield* sql`
+        UPDATE bot_coordinator_state SET home_machine_id = 'machine-other' WHERE bot_id = ${BOT_ID}
+      `;
+      assert.equal(yield* refusalCode({ clientRequestId: "classify-not-home" }), "not_home");
+      yield* sql`
+        UPDATE bot_coordinator_state SET home_machine_id = ${LOCAL_MACHINE} WHERE bot_id = ${BOT_ID}
+      `;
+      yield* sql`UPDATE bots SET status = 'paused' WHERE bot_id = ${BOT_ID}`;
+      assert.equal(yield* refusalCode({ clientRequestId: "classify-paused" }), "bot_paused");
+      yield* sql`UPDATE bots SET status = 'archived' WHERE bot_id = ${BOT_ID}`;
+      assert.equal(yield* refusalCode({ clientRequestId: "classify-archived" }), "bot_archived");
+      yield* sql`UPDATE bots SET status = 'active' WHERE bot_id = ${BOT_ID}`;
 
       const committed = yield* commit({
         botId: BOT_ID,
@@ -1881,7 +1950,11 @@ it.effect(
           return {};
         }
         if (key === "intent-rejected") {
-          return { committed: false, reason: "authority_rejected", detail: "not the coordinator" };
+          return {
+            committed: false,
+            reason: "authority_rejected",
+            detail: "coordinator_unavailable: not the coordinator",
+          };
         }
         // First answer is an unknown reason; the retry with the same clientRequestId commits.
         if (attempt === 1) {
@@ -1946,9 +2019,10 @@ it.effect(
             sql<{
               readonly status: string;
               readonly committed_revision: number | null;
+              readonly attempt_count: number;
               readonly last_error: string | null;
             }>`
-              SELECT status, committed_revision, last_error
+              SELECT status, committed_revision, attempt_count, last_error
               FROM bot_home_file_write_intents
               WHERE bot_id = ${BOT_ID} AND client_request_id = ${clientRequestId}
             `;
@@ -2012,7 +2086,8 @@ it.effect(
           assert.equal(retriedRows[0]?.status, "committed");
           assert.equal(Number(retriedRows[0]?.committed_revision), 2);
 
-          // authority_rejected is the only terminal refusal, and a repeat does not ask H again.
+          // A transient authority refusal (the coordinator is unavailable) stays pending and
+          // retryable; a repeat asks H again instead of locking the intent as rejected.
           const rejected = yield* Effect.flip(
             mcp.writeMemory(scope, {
               clientRequestId: "intent-rejected",
@@ -2022,7 +2097,10 @@ it.effect(
             }),
           );
           assert.equal(rejected._tag, "OrchestratorMcpFailure");
-          assert.equal((yield* intentRow("intent-rejected"))[0]?.status, "rejected");
+          const rejectedRows = yield* intentRow("intent-rejected");
+          assert.equal(rejectedRows[0]?.status, "pending");
+          assert.equal(Number(rejectedRows[0]?.attempt_count), 1);
+          assert.include(rejectedRows[0]?.last_error ?? "", "coordinator_unavailable");
           const rejectedAgain = yield* Effect.flip(
             mcp.writeMemory(scope, {
               clientRequestId: "intent-rejected",
@@ -2032,7 +2110,10 @@ it.effect(
             }),
           );
           assert.equal(rejectedAgain._tag, "OrchestratorMcpFailure");
-          assert.equal(attempts.get("intent-rejected"), 1);
+          assert.equal(attempts.get("intent-rejected"), 2);
+          const rejectedAgainRows = yield* intentRow("intent-rejected");
+          assert.equal(rejectedAgainRows[0]?.status, "pending");
+          assert.equal(Number(rejectedAgainRows[0]?.attempt_count), 2);
           assert.equal(
             (yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content,
             "written on B",
@@ -2047,6 +2128,286 @@ it.effect(
         }),
       );
     }),
+);
+
+it.effect(
+  "a transient paused refusal stays pending and retries after resume, while permanent refusals are rejected",
+  () =>
+    Effect.gen(function* () {
+      const attempts = new Map<string, number>();
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error("unexpected path");
+        const key = String(body["clientRequestId"]);
+        const attempt = (attempts.get(key) ?? 0) + 1;
+        attempts.set(key, attempt);
+        if (key === "intent-paused-resume") {
+          if (attempt === 1) {
+            return {
+              committed: false,
+              reason: "authority_rejected",
+              detail: "bot_paused: bot bot-forwarding is paused; refusing a Home write",
+            };
+          }
+          return { committed: true, revision: 2, replayed: false };
+        }
+        if (key === "intent-not-home") {
+          return {
+            committed: false,
+            reason: "authority_rejected",
+            detail: "not_home: bot bot-forwarding is homed on machine-other, not machine-h",
+          };
+        }
+        if (key === "intent-archived") {
+          return {
+            committed: false,
+            reason: "authority_rejected",
+            detail: "bot_archived: bot bot-forwarding is archived; refusing a Home write",
+          };
+        }
+        throw new Error(`unexpected write intent ${key}`);
+      });
+      yield* withForwardingEnv(peer.url, (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const mcp = yield* BotMcpService.BotMcpService;
+          yield* repository.createBot({ botId: BOT_ID, name: "Paused Writer" });
+          const home = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "before" });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, 'machine-b', 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-b', 'machine-h'
+            )
+          `;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                  botId: BOT_ID,
+                  environmentId: "machine-b",
+                  threadId: "thread-b",
+                  providerInstanceId: "codex",
+                  providerSessionId: "session-b",
+                  bindingId: `chat:${home.chatId}:g1`,
+                  botEpoch: 2,
+                  roleKind: "conversation",
+                  controlVersion: 0,
+                });
+                const nowIso = "2026-12-23T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                    is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${home.chatId}, 1, ${BOT_ID}, 'machine-b', 'thread-b', 'ready', NULL, 1, NULL,
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const scope = {
+            environmentId: EnvironmentId.make("machine-b"),
+            thread: {
+              threadId: ThreadId.make("thread-b"),
+              providerInstanceId: "codex",
+              providerSessionId: "session-b",
+            },
+          } as never;
+          const intentRow = (clientRequestId: string) =>
+            sql<{
+              readonly status: string;
+              readonly committed_revision: number | null;
+              readonly attempt_count: number;
+              readonly last_error: string | null;
+            }>`
+              SELECT status, committed_revision, attempt_count, last_error
+              FROM bot_home_file_write_intents
+              WHERE bot_id = ${BOT_ID} AND client_request_id = ${clientRequestId}
+            `;
+
+          // A paused Home is a transient authority refusal: the intent stays pending with the
+          // error recorded, and the same clientRequestId succeeds after the bot resumes.
+          const paused = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-paused-resume",
+              path: "MEMORY.md",
+              content: "written after resume",
+              baseVersion: 1,
+            }),
+          );
+          assert.equal(paused._tag, "OrchestratorMcpFailure");
+          const pausedRow = (yield* intentRow("intent-paused-resume"))[0];
+          assert.equal(pausedRow?.status, "pending");
+          assert.equal(Number(pausedRow?.attempt_count), 1);
+          assert.include(pausedRow?.last_error ?? "", "bot_paused");
+          assert.equal((yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content, "before");
+
+          const resumed = yield* mcp.writeMemory(scope, {
+            clientRequestId: "intent-paused-resume",
+            path: "MEMORY.md",
+            content: "written after resume",
+            baseVersion: 1,
+          });
+          assert.equal(resumed.revision, 2);
+          assert.equal(resumed.content, "written after resume");
+          const resumedRow = (yield* intentRow("intent-paused-resume"))[0];
+          assert.equal(resumedRow?.status, "committed");
+          assert.equal(Number(resumedRow?.attempt_count), 2);
+          assert.equal(Number(resumedRow?.committed_revision), 2);
+          assert.equal(attempts.get("intent-paused-resume"), 2);
+
+          // B's mirrored bot_home_files write emits a bot_changes row so clients see the file.
+          const changes = yield* sql<{
+            readonly resource_kind: string;
+            readonly resource_id: string;
+            readonly bot_id: string;
+            readonly version: number;
+            readonly deleted: number;
+          }>`
+            SELECT resource_kind, resource_id, bot_id, version, deleted
+            FROM bot_changes
+            WHERE resource_kind = 'home_file' AND resource_id = ${`${BOT_ID}:MEMORY.md`}
+            ORDER BY seq DESC
+            LIMIT 1
+          `;
+          assert.equal(changes[0]?.resource_kind, "home_file");
+          assert.equal(changes[0]?.resource_id, `${BOT_ID}:MEMORY.md`);
+          assert.equal(changes[0]?.bot_id, BOT_ID);
+          assert.equal(Number(changes[0]?.version), 2);
+          assert.equal(Number(changes[0]?.deleted), 0);
+
+          // not_home is permanent: the intent is terminal rejected and a repeat never asks H again.
+          const notHome = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-not-home",
+              path: "MEMORY.md",
+              content: "refused by not_home",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(notHome._tag, "OrchestratorMcpFailure");
+          const notHomeRow = (yield* intentRow("intent-not-home"))[0];
+          assert.equal(notHomeRow?.status, "rejected");
+          assert.equal(Number(notHomeRow?.attempt_count), 1);
+          assert.include(notHomeRow?.last_error ?? "", "not_home");
+          const notHomeAgain = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-not-home",
+              path: "MEMORY.md",
+              content: "refused by not_home",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(notHomeAgain._tag, "OrchestratorMcpFailure");
+          assert.equal(attempts.get("intent-not-home"), 1);
+          assert.equal(Number((yield* intentRow("intent-not-home"))[0]?.attempt_count), 1);
+
+          // bot_archived is permanent too.
+          const archived = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-archived",
+              path: "MEMORY.md",
+              content: "refused by bot_archived",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(archived._tag, "OrchestratorMcpFailure");
+          const archivedRow = (yield* intentRow("intent-archived"))[0];
+          assert.equal(archivedRow?.status, "rejected");
+          assert.equal(Number(archivedRow?.attempt_count), 1);
+          assert.include(archivedRow?.last_error ?? "", "bot_archived");
+          const archivedAgain = yield* Effect.flip(
+            mcp.writeMemory(scope, {
+              clientRequestId: "intent-archived",
+              path: "MEMORY.md",
+              content: "refused by bot_archived",
+              baseVersion: 2,
+            }),
+          );
+          assert.equal(archivedAgain._tag, "OrchestratorMcpFailure");
+          assert.equal(attempts.get("intent-archived"), 1);
+          assert.equal(
+            (yield* repository.readHomeFile(BOT_ID, "MEMORY.md")).content,
+            "written after resume",
+          );
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
+);
+
+it.effect("B-side snapshot activation emits bot_changes for every bot_home_files write", () =>
+  withForwardingEnv("http://127.0.0.1:9", (env) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const database = yield* BotPersistence.BotDatabase;
+      const repository = yield* BotRepository.BotRepository;
+      const botId = "bot-activation-changes";
+      yield* repository.createBot({ botId, name: "Activated Changes" });
+      const content = "# Activated memory\n";
+      const bytes = new TextEncoder().encode(content);
+      const sha256 = BotHomeSnapshot.sha256Hex(bytes);
+      const files = [{ path: "MEMORY.md", sha256, bytes: bytes.byteLength, revision: 1 }];
+      const manifest = {
+        botId,
+        version: 1,
+        files,
+        manifestDigest: BotHomeSnapshot.computeManifestDigest({ botId, version: 1, files }),
+      };
+      const blobs = { [sha256]: BotHomeSnapshot.encodeSnapshotBlobPayload(bytes) };
+      const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
+      const commit = BotSwitchPeerHttp.makeCommitLocalCoordinator(database);
+      const transfer = {
+        snapshotDigest: manifest.manifestDigest,
+        materializedDir: `${env.root}/snapshots/${botId}`,
+        verifiedFiles: 1,
+      };
+      yield* prepare({
+        machineId: REMOTE_MACHINE,
+        botId,
+        switchId: "switch-activation-changes",
+        expectedNewEpoch: 2,
+        transfer,
+        manifest,
+        blobs,
+        homeMachineId: LOCAL_MACHINE,
+        leaseExpiresAt: 4_102_444_800_000,
+      });
+      const activated = yield* commit({
+        machineId: REMOTE_MACHINE,
+        botId,
+        switchId: "switch-activation-changes",
+        expectedNewEpoch: 2,
+        snapshotDigest: manifest.manifestDigest,
+        homeMachineId: LOCAL_MACHINE,
+      });
+      assert.isTrue(activated.activated);
+      const changes = yield* sql<{
+        readonly resource_kind: string;
+        readonly resource_id: string;
+        readonly bot_id: string;
+        readonly version: number;
+        readonly deleted: number;
+      }>`
+          SELECT resource_kind, resource_id, bot_id, version, deleted
+          FROM bot_changes
+          WHERE resource_kind = 'home_file' AND resource_id = ${`${botId}:MEMORY.md`}
+        `;
+      assert.lengthOf(changes, 1);
+      assert.equal(changes[0]?.bot_id, botId);
+      assert.equal(Number(changes[0]?.version), 1);
+      assert.equal(Number(changes[0]?.deleted), 0);
+      const homeFile = yield* repository.readHomeFile(botId, "MEMORY.md");
+      assert.equal(homeFile.content, content);
+      assert.equal(homeFile.revision, 1);
+    }),
+  ),
 );
 
 it.effect(

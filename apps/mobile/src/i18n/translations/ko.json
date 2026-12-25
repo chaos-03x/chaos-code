@@ -11893,6 +11893,7 @@
   "eb75c50a91f3b2ae": ["Run status: ", ["status"]],
   "428100cd24d30827": [" · run ", ["runId"]],
   "62021394a30bfe48": "User-owned thread; no takeover needed.",
+  "d7d74ac6a9f96f6a": "Stop",
   "f4c7f56fb78c2857": "Enter a thread reference to inspect.",
   "77c1ad5189a89efc": "Enter a thread reference to hand off.",
   "37172a2159626fc1": "Open a saved bot before handing off a thread.",
@@ -12644,6 +12645,10 @@
   "a87c05459518cd4a": "이 기기에 전송 대기 중인 메시지가 있습니다. 먼저 보내거나 삭제하세요.",
   "7fa8a4d836b4d075": "이 머신에는 연결된 머신이 없습니다. 데스크톱 또는 웹의 설정에서 연결하세요.",
   "195408eb265c7db4": "파일 닫기",
+  "8ff4f4459bb73943": "Choose a Bot to take over this thread.",
+  "69000dea1dbf05a2": "Goal (optional)",
+  "9df17e6a33d4c973": "What should the Bot do?",
+  "ef87d57ef09b710d": "Handing off…",
   "895fa5806e9d7771": ["오디오 · ", ["size"]],
   "b25c8e5689b78802": "오디오",
   "86fd51626c947328": "오디오 일시 중지",
@@ -14399,5 +14404,6 @@
   "eb1790e015a8b351": ["+", ["percent"], "% 곧 초기화됨"],
   "8e371011c030c973": [["duration"], " 후 +", ["percent"], "%"],
   "69b9a667f6add019": [["source"], "의 참조"],
-  "546ea461d72e2f1e": "Open bot workspace"
+  "546ea461d72e2f1e": "Open bot workspace",
+  "9844e55232bf9e81": "Hand to Bot"
 }

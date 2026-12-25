@@ -18,6 +18,10 @@ const mocks = vi.hoisted(() => ({
   home: null as unknown,
   botList: null as unknown,
   memory: null as unknown,
+  threadBotHandoff: {
+    bots: [] as ReadonlyArray<unknown>,
+    handOffThread: async () => null,
+  },
   confirmRequests: [] as Array<{
     readonly title: string;
     readonly message: string;
@@ -194,6 +198,22 @@ vi.mock("../../components/ui/Notice", async () => {
   };
 });
 
+vi.mock("../../components/ui/Sheet", async () => {
+  const React = await import("react");
+  return {
+    Sheet: (props: { readonly title: string; readonly children?: ReactNode }) =>
+      React.createElement("div", { "aria-label": props.title }, props.children),
+  };
+});
+
+vi.mock("../../components/ui/SheetScrollView", async () => {
+  const React = await import("react");
+  return {
+    SheetScrollView: ({ children }: { readonly children?: ReactNode }) =>
+      React.createElement("div", null, children),
+  };
+});
+
 vi.mock("../../components/ui/ThemedSwitch", () => ({ ThemedSwitch: () => null }));
 
 vi.mock("../../components/ui/AppBar", async () => {
@@ -203,6 +223,7 @@ vi.mock("../../components/ui/AppBar", async () => {
       readonly actions?: ReadonlyArray<{
         readonly accessibilityLabel: string;
         readonly disabled?: boolean;
+        readonly onPress?: () => void;
       }>;
     }) =>
       React.createElement(
@@ -216,6 +237,7 @@ vi.mock("../../components/ui/AppBar", async () => {
               type: "button",
               "aria-label": action.accessibilityLabel,
               disabled: action.disabled,
+              onClick: action.onPress,
             },
             action.accessibilityLabel,
           ),
@@ -299,6 +321,7 @@ vi.mock("./useMobileBots", async (importOriginal) => {
     useMobileBots: () => mocks.botList,
     useBotMemory: () => mocks.memory,
     useThreadBotHomeTarget: () => null,
+    useThreadBotHandoff: () => mocks.threadBotHandoff,
   };
 });
 
@@ -420,6 +443,7 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     setBotStatus: asyncNoop,
     sideChats: [],
     stopGroupRun: asyncNoop,
+    stopWorker: asyncNoop,
     suggestions: [],
     takeOverThread: asyncNoop,
     threadControl: null,
@@ -431,6 +455,7 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     verifyBackup: asyncNoop,
     waits: [],
     workerBindingId: () => null,
+    workerIds: {},
     workers: [],
     ...overrides,
   };
@@ -468,6 +493,10 @@ function configureBotHomeMocks(input: {
     refresh: () => {},
     save: async () => null,
     undo: async () => null,
+  };
+  mocks.threadBotHandoff = {
+    bots: [],
+    handOffThread: async () => null,
   };
 }
 
@@ -750,5 +779,129 @@ describe("mobile chat header bot entry render", () => {
         },
       }),
     ).not.toContain("Open bot workspace");
+  });
+
+  it("shows Hand to Bot on an unbound native thread when active bots exist", () => {
+    mocks.canOperate = true;
+    mocks.threadBotHandoff = {
+      bots: [
+        {
+          id: BOT_ID,
+          name: "Alpha",
+          status: "active",
+          needsYou: 0,
+          working: 0,
+          createdAt: "2026-12-22T00:00:00.000Z",
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ],
+      handOffThread: async () => null,
+    };
+    const html = renderToStaticMarkup(
+      createElement(ThreadHeader, {
+        title: "Thread",
+        subtitle: "",
+        gitControls: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          currentBranch: null,
+          gitStatus: null,
+          gitOperationLabel: null,
+          onPull: async () => {},
+          onRunAction: async () => null,
+          canOpenTerminal: false,
+          canOperateTerminal: false,
+          canOpenFiles: false,
+          projectScripts: [],
+          terminalSessions: [],
+          onOpenTerminal: () => {},
+          onOpenNewTerminal: () => {},
+          onRunProjectScript: async () => {},
+        },
+        hasThreadCwd: false,
+        cwd: null,
+        inspectorMode: null,
+        onOpenFilesInspector: () => {},
+        botHomeTarget: null,
+      }),
+    );
+    expect(html).toContain('aria-label="Hand to Bot"');
+    expect(html).not.toContain('aria-label="Open bot workspace"');
+  });
+});
+
+describe("mobile worker stop and Home authority render", () => {
+  it("renders a 44pt Stop button on an active worker row and invokes stopWorker", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const stopWorker = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        stopped: true,
+        workerId: "worker-1",
+        threadId: THREAD_ID,
+        runId: "run-1",
+        status: "interrupted" as const,
+      },
+    }));
+    mocks.home = botHomeFixture({
+      stopWorker,
+      workerIds: { [`${ENVIRONMENT_ID}:${THREAD_ID}`]: "worker-1" },
+      workers: [
+        {
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          title: "Active worker",
+          controlState: "bot_managed",
+          controlVersion: 1,
+          status: "running",
+          latestRunId: "run-1",
+        },
+      ],
+    });
+    const mounted = await mountBotHome();
+    try {
+      const stopButton = mounted.host.querySelector('button[aria-label="Stop"]');
+      expect(stopButton).not.toBeNull();
+      expect(stopButton!.textContent).toBe("Stop");
+      await act(async () => {
+        (stopButton as HTMLButtonElement).click();
+      });
+      expect(stopWorker).toHaveBeenCalledWith({
+        botId: BOT_ID,
+        workerId: "worker-1",
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("prefills the recorded Home field from structured recordedHomeMachineId", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      coordinatorStatus: {
+        botId: BOT_ID,
+        activeMachineId: "machine-active",
+        activeEpoch: 1,
+        status: "active",
+        pendingSwitchId: null,
+        recordedHomeMachineId: "machine-recorded",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      },
+      error:
+        "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.",
+    });
+    const mounted = await mountBotHome();
+    try {
+      const input = mounted.host.querySelector(
+        'input[aria-label="Recorded Home machine id"]',
+      ) as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(input!.value).toBe("machine-recorded");
+    } finally {
+      await mounted.cleanup();
+    }
   });
 });

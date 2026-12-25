@@ -1359,6 +1359,23 @@ export function ActionsPanel({
   );
 }
 
+/** Structured Home id wins over parsing a mismatch sentence, which may name a different machine. */
+export function preferredRecordedHomeMachineId(input: {
+  readonly recordedHomeMachineId?: string | null | undefined;
+  readonly mismatchText?: string | null | undefined;
+  readonly reboundHomeMachineId?: string | null | undefined;
+  readonly activeMachineId?: string | null | undefined;
+}): string {
+  const recorded = input.recordedHomeMachineId?.trim();
+  if (recorded !== undefined && recorded.length > 0) return recorded;
+  return (
+    recordedHomeMachineIdFromText(input.mismatchText ?? null) ??
+    input.reboundHomeMachineId ??
+    input.activeMachineId ??
+    ""
+  );
+}
+
 /**
  * The one place the owner repairs a bot whose recorded Home changed: the refusal that brought the
  * user here is shown first, and both machine ids are required so a re-bind never guesses.
@@ -1379,11 +1396,12 @@ function HomeAuthorityPanel({
   const mismatchText = [controller.error, controller.notice].find(
     (text): text is string => text !== null && isBotHomeAuthorityMismatchText(text),
   );
-  const recorded =
-    recordedHomeMachineIdFromText(mismatchText ?? null) ??
-    controller.homeAuthorityRebind?.homeMachineId ??
-    controller.coordinatorState?.activeMachineId ??
-    "";
+  const recorded = preferredRecordedHomeMachineId({
+    recordedHomeMachineId: controller.coordinatorState?.recordedHomeMachineId,
+    mismatchText,
+    reboundHomeMachineId: controller.homeAuthorityRebind?.homeMachineId,
+    activeMachineId: controller.coordinatorState?.activeMachineId,
+  });
   const [draftExpected, setDraftExpected] = useState("");
   // A refusal that arrives after mount still prefills the field, which stays editable.
   const expectedHomeMachineId = draftExpected.length === 0 ? recorded : draftExpected;

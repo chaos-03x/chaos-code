@@ -4,7 +4,11 @@ import type {
   BotWorkerSummary,
   EnvironmentId,
 } from "@t3tools/contracts";
-import { botWorkerRunStatusLabel, partitionWorkersByState } from "@t3tools/client-runtime/bots";
+import {
+  botWorkerRunStatusLabel,
+  isBotWorkerActiveRunStatus,
+  partitionWorkersByState,
+} from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
   BotIcon,
@@ -14,6 +18,7 @@ import {
   InboxIcon,
   RefreshCwIcon,
   SearchIcon,
+  SquareIcon,
   XIcon,
 } from "lucide-react";
 
@@ -46,11 +51,14 @@ export interface BotWorkerListProps {
   readonly workerError: string | null;
   readonly busy: boolean;
   readonly environmentLabels?: ReadonlyMap<EnvironmentId, string> | undefined;
+  /** Wire worker ids per `environmentId:threadId`; defaults to the store's latest scan. */
+  readonly workerIds?: Readonly<Record<string, string>> | undefined;
   readonly onQueryChange: (query: string) => void;
   readonly onRetry: () => void;
   readonly onScan: () => void;
   readonly onTakeOver: (worker: BotWorkerSummary) => void;
   readonly onHandBack: (worker: BotWorkerSummary, control: BotThreadControlView) => void;
+  readonly onStopWorker?: ((worker: BotWorkerSummary) => void) | undefined;
   readonly onOpenThread?: ((worker: BotWorkerSummary) => void) | undefined;
 }
 
@@ -123,16 +131,20 @@ export function BotWorkerList({
   workerError,
   busy,
   environmentLabels,
+  workerIds,
   onQueryChange,
   onRetry,
   onScan,
   onTakeOver,
   onHandBack,
+  onStopWorker,
   onOpenThread,
 }: BotWorkerListProps) {
   const gt = useGT();
   const storeRuns = useBotsStore((state) => state.controller.workerRuns);
+  const storeWorkerIds = useBotsStore((state) => state.controller.workerIds);
   const runsByKey = runs ?? storeRuns;
+  const workerIdsByKey = workerIds ?? storeWorkerIds;
   const botById = new Map(bots.map((bot) => [bot.id, bot] as const));
   const controlByKey = new Map(
     controls.flatMap((control) => {
@@ -284,6 +296,9 @@ export function BotWorkerList({
                   const takenOver = worker.controlState === "user_taken_over";
                   const run = runsByKey[controlKey(worker.environmentId, threadId)];
                   const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
+                  const workerId =
+                    workerIdsByKey[controlKey(worker.environmentId, threadId)] ?? null;
+                  const activeRun = isBotWorkerActiveRunStatus(runStatus);
                   return (
                     <li
                       key={`${worker.botId}:${worker.environmentId}:${threadId}`}
@@ -359,6 +374,31 @@ export function BotWorkerList({
                           >
                             <ExternalLinkIcon />
                             {gt`Open thread`}
+                          </Button>
+                        ) : null}
+                        {activeRun ? (
+                          <Button
+                            type="button"
+                            size="micro"
+                            variant="ghost-muted"
+                            data-testid={`worker-stop-${threadId}`}
+                            disabled={busy || (onStopWorker === undefined && workerId === null)}
+                            onClick={() => {
+                              if (onStopWorker !== undefined) {
+                                onStopWorker(worker);
+                                return;
+                              }
+                              if (workerId === null) return;
+                              void useBotsStore.getState().stopWorker({
+                                botId: worker.botId,
+                                workerId,
+                                environmentId: worker.environmentId,
+                                threadId,
+                              });
+                            }}
+                          >
+                            <SquareIcon />
+                            {gt`Stop`}
                           </Button>
                         ) : null}
                       </div>
