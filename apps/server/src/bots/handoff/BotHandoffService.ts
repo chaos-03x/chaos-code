@@ -31,6 +31,7 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotService from "../runtime/BotService.ts";
+import * as BotTurnRouter from "../runtime/BotTurnRouter.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
@@ -2755,61 +2756,67 @@ const make = Effect.gen(function* () {
       };
     }
 
-    const bot = yield* repository.getBot(input.botId).pipe(Effect.orElseSucceed(() => null));
-    // Only the bot's active coordinator can drain a local wake action. On any other machine the
-    // report is durable history, never an unclaimable pending row in the local outbox.
-    const coordinatorRoute = yield* database
-      .transaction(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<{
-            readonly active_machine_id: string;
-            readonly active_epoch: number;
-            readonly status: string;
-          }>`
-            SELECT active_machine_id, active_epoch, status
-            FROM bot_coordinator_state
-            WHERE bot_id = ${input.botId}
-            LIMIT 1
-          `;
-          const row = rows[0];
-          const local = optionalTrimmed(localMachineId);
-          if (row === undefined) {
-            // No coordinator row is the single-machine default: this machine is the coordinator.
-            return {
-              localCoordinator: true,
-              targetEnvironmentId: local as string | null,
-              epoch: bot?.activeEpoch ?? 1,
-            };
-          }
-          const activeMachine = optionalTrimmed(row.active_machine_id);
-          const localCoordinator =
-            row.status === "active" &&
-            activeMachine !== null &&
-            local !== null &&
-            activeMachine === local;
-          const parsedEpoch = Number(row.active_epoch);
-          return {
-            localCoordinator,
-            targetEnvironmentId: localCoordinator ? local : null,
-            epoch:
-              Number.isFinite(parsedEpoch) && parsedEpoch > 0
-                ? parsedEpoch
-                : (bot?.activeEpoch ?? 1),
-          };
-        }),
-      )
-      .pipe(
-        Effect.orElseSucceed(() => {
-          const local = optionalTrimmed(localMachineId);
+    const bot = yield* repository
+      .getBot(input.botId)
+      .pipe(Effect.catchTags({ BotNotFoundError: () => Effect.succeed(null) }));
+    // Only the active coordinator drains a local wake. On Home, a bot coordinated by another
+    // machine still enqueues an authority=home wake so H's outbox can forward it to the active
+    // coordinator. Any other machine records the report as history and leaves no local wake.
+    const coordinatorRoute = yield* database.transaction(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const local = optionalTrimmed(localMachineId);
+        const homeVerdict = yield* BotHomeWriterGuard.classifyLocalHomeWriter(sql, {
+          botId: input.botId,
+          localMachineId: local,
+        });
+        const authority =
+          homeVerdict.kind === "local" ? ("home" as const) : ("coordinator" as const);
+        const rows = yield* sql<{
+          readonly active_machine_id: string;
+          readonly active_epoch: number;
+          readonly status: string;
+        }>`
+          SELECT active_machine_id, active_epoch, status
+          FROM bot_coordinator_state
+          WHERE bot_id = ${input.botId}
+          LIMIT 1
+        `;
+        const row = rows[0];
+        const fallbackEpoch = bot?.activeEpoch ?? 1;
+        if (row === undefined) {
+          // No coordinator row is the single-machine default: this machine is the coordinator.
           return {
             localCoordinator: true,
-            targetEnvironmentId: local as string | null,
-            epoch: bot?.activeEpoch ?? 1,
+            homeForwarding: false,
+            targetEnvironmentId: local,
+            epoch: fallbackEpoch,
+            authority,
           };
-        }),
-      );
-    const historyOnly = retainedOnly || !coordinatorRoute.localCoordinator;
+        }
+        const activeMachine = optionalTrimmed(row.active_machine_id);
+        const activeCoordinator =
+          row.status === "active" &&
+          activeMachine !== null &&
+          !BotTurnRouter.isBotCoordinatorSentinelMachineId(activeMachine);
+        const localCoordinator = activeCoordinator && local !== null && activeMachine === local;
+        const homeForwarding =
+          activeCoordinator &&
+          homeVerdict.kind === "local" &&
+          local !== null &&
+          activeMachine !== local;
+        const parsedEpoch = Number(row.active_epoch);
+        return {
+          localCoordinator,
+          homeForwarding,
+          targetEnvironmentId: localCoordinator ? local : homeForwarding ? activeMachine : null,
+          epoch: Number.isFinite(parsedEpoch) && parsedEpoch > 0 ? parsedEpoch : fallbackEpoch,
+          authority,
+        };
+      }),
+    );
+    const historyOnly =
+      retainedOnly || !(coordinatorRoute.localCoordinator || coordinatorRoute.homeForwarding);
     const effectiveCommentRequestId =
       reportClientRequestId ??
       `worker-report:${NodeCrypto.createHash("sha256")
@@ -2830,7 +2837,7 @@ const make = Effect.gen(function* () {
     if (
       wakeEligible &&
       bot?.status === "active" &&
-      coordinatorRoute.localCoordinator &&
+      (coordinatorRoute.localCoordinator || coordinatorRoute.homeForwarding) &&
       coordinatorRoute.targetEnvironmentId !== null
     ) {
       const wakeEnvironmentId = coordinatorRoute.targetEnvironmentId;
@@ -2865,6 +2872,7 @@ const make = Effect.gen(function* () {
               itemId: worker.item_id,
               botId: worker.bot_id,
               botEpoch: coordinatorRoute.epoch,
+              authority: coordinatorRoute.authority,
             },
             addComment,
           );

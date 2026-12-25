@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
+  PeerLinkError,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -27,15 +28,21 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as HttpRouter from "effect/http/HttpRouter";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
@@ -50,6 +57,7 @@ import * as BotSchema from "../bots/store/BotSchema.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
+import * as BotSwitchPeerHttp from "../bots/sync/BotSwitchPeerHttp.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -166,6 +174,7 @@ const layerConversationTestSupport = (
     readonly launchControl?: { failNext: boolean } | undefined;
   },
   runtimeState?: RuntimeHarnessState,
+  machineEnvironmentId: EnvironmentId = environmentId,
 ) =>
   Layer.mergeAll(
     Layer.succeed(
@@ -216,8 +225,8 @@ const layerConversationTestSupport = (
     Layer.succeed(
       ServerEnvironment.ServerEnvironment,
       ServerEnvironment.ServerEnvironment.of({
-        getEnvironmentId: Effect.succeed(environmentId),
-        getDescriptor: Effect.succeed({ environmentId } as never),
+        getEnvironmentId: Effect.succeed(machineEnvironmentId),
+        getDescriptor: Effect.succeed({ environmentId: machineEnvironmentId } as never),
       }),
     ),
     ProviderRegistryMock.layer([mcpTestProvider]),
@@ -362,14 +371,17 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
 
 const REMOTE_PEER_ENVIRONMENT_ID = EnvironmentId.make("env-remote-peer");
 
-const layerFakePeerForwarding = (runtimeState: RuntimeHarnessState) =>
+const layerFakePeerForwarding = (
+  runtimeState: RuntimeHarnessState,
+  allowedEnvironmentIds: ReadonlySet<string> = new Set([String(REMOTE_PEER_ENVIRONMENT_ID)]),
+) =>
   Layer.succeed(
     PeerForwarding.PeerForwarding,
     PeerForwarding.PeerForwarding.of({
       call: ((scope, tool, environmentId, params) => {
         const record =
           typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
-        if (environmentId !== REMOTE_PEER_ENVIRONMENT_ID) {
+        if (!allowedEnvironmentIds.has(String(environmentId))) {
           return Effect.fail(
             new OrchestratorMcpFailure({
               code: "invalid_request",
@@ -682,12 +694,14 @@ const bindSession = (options: {
   readonly roleKind?: "conversation" | "work";
   readonly controlVersion?: number | null;
   readonly sessionMode?: BotMcpService.BotSessionMode;
+  readonly environmentId?: EnvironmentId;
 }) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
     const instanceId = options.instanceId ?? providerInstanceId;
     const epoch = options.epoch ?? 1;
     const roleKind = options.roleKind ?? "conversation";
+    const bindingEnvironmentId = options.environmentId ?? environmentId;
     const bindingId =
       options.bindingId ??
       (roleKind === "conversation"
@@ -698,7 +712,7 @@ const bindSession = (options: {
         Effect.gen(function* () {
           yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
             botId: options.botId,
-            environmentId,
+            environmentId: bindingEnvironmentId,
             threadId: options.threadId,
             providerInstanceId: instanceId,
             providerSessionId: options.providerSessionId,
@@ -711,7 +725,7 @@ const bindSession = (options: {
           if (roleKind === "conversation") {
             yield* seedChatBindingWithSql(sql, {
               botId: options.botId,
-              environmentId,
+              environmentId: bindingEnvironmentId,
               threadId: options.threadId,
               bindingId,
             });
@@ -978,6 +992,422 @@ const activeEpoch = (botId: string) =>
     );
     return Number(rows[0]?.active_epoch ?? 0);
   });
+
+const REMOTE_MACHINE_B = EnvironmentId.make("machine-b");
+const REMOTE_MACHINE_H = EnvironmentId.make("machine-h");
+const REMOTE_SWITCH_ID = "switch-remote-1";
+const REMOTE_EPOCH = 2;
+
+const encodeTestJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeTestJsonRecord = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+
+const remotePeerAuth: EnvironmentAuth.EnvironmentAuth["Service"] = {
+  authenticateMcpClient: (request: { readonly headers: Record<string, string | undefined> }) => {
+    const header = request.headers["authorization"] ?? "";
+    const bearer = header.replace(/^Bearer /i, "");
+    if (bearer !== String(REMOTE_MACHINE_B) && bearer !== String(REMOTE_MACHINE_H)) {
+      return Effect.fail(new Error("no such peer link") as never);
+    }
+    return Effect.succeed({
+      sessionId: `session-${bearer}`,
+      label: bearer,
+      access: "operate" as const,
+      peerLink: true,
+      peerEnvironmentId: EnvironmentId.make(bearer),
+    });
+  },
+} as unknown as EnvironmentAuth.EnvironmentAuth["Service"];
+
+const remoteBaseLayer = (
+  stateDir: string,
+  machineId: EnvironmentId,
+  runtimeState: RuntimeHarnessState,
+  peerLinks: PeerLinks.PeerLinks["Service"],
+  allowedPeerEnvironments: ReadonlySet<string>,
+) =>
+  BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+    Layer.provideMerge(layerConversationTestSupport({}, runtimeState, machineId)),
+    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
+    Layer.provideMerge(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ),
+    Layer.provideMerge(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-bot-mcp-remote-" })),
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provideMerge(ProviderInstanceRegistry.layerEmpty),
+    Layer.provideMerge(Layer.succeed(EnvironmentAuth.EnvironmentAuth, remotePeerAuth)),
+    Layer.provideMerge(layerFakePeerForwarding(runtimeState, allowedPeerEnvironments)),
+    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(PlatformNodeCrypto.layer),
+  );
+
+type RemoteBaseServices = Layer.Success<ReturnType<typeof remoteBaseLayer>>;
+
+type RemoteCallToolError =
+  | McpSchema.McpErrorBase
+  | McpSchema.InternalError
+  | McpSchema.InvalidParams;
+
+interface RemoteMachine {
+  readonly machineId: EnvironmentId;
+  readonly baseContext: Context.Context<RemoteBaseServices>;
+  readonly runtimeState: RuntimeHarnessState;
+  readonly callTool: (
+    name: string,
+    args: Record<string, unknown>,
+    scope: McpInvocationContext.McpInvocationScope,
+  ) => Effect.Effect<McpSchema.CallToolResult, RemoteCallToolError, never>;
+  readonly executeTrustedHomeMcp: (
+    input: BotHomeSnapshot.BotSwitchPeerHomeMcpInput,
+  ) => Effect.Effect<BotHomeSnapshot.BotSwitchPeerHomeMcpResult>;
+  readonly database: BotDatabase.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+}
+
+const buildRemoteMachine = (
+  stateDir: string,
+  machineId: EnvironmentId,
+  runtimeState: RuntimeHarnessState,
+  peerLinks: PeerLinks.PeerLinks["Service"],
+  allowedPeerEnvironments: ReadonlySet<string>,
+) =>
+  Effect.gen(function* () {
+    const baseContext = yield* Layer.build(
+      remoteBaseLayer(stateDir, machineId, runtimeState, peerLinks, allowedPeerEnvironments),
+    );
+    const toolkitContext = yield* Layer.build(
+      McpHttpServer.layerBotToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(Layer.succeedContext(baseContext)),
+      ),
+    );
+    const database = yield* Effect.service(BotDatabase.BotDatabase).pipe(
+      Effect.provideContext(baseContext),
+    );
+    const repository = yield* Effect.service(BotRepository.BotRepository).pipe(
+      Effect.provideContext(baseContext),
+    );
+    const mcp = yield* Effect.service(BotMcpService.BotMcpService).pipe(
+      Effect.provideContext(baseContext),
+    );
+    const callTool: RemoteMachine["callTool"] = (name, args, scope) =>
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        return yield* server.callTool({ name, arguments: args });
+      }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.provideContext(toolkitContext),
+      );
+    const executeTrustedHomeMcp: RemoteMachine["executeTrustedHomeMcp"] = (input) =>
+      mcp.executeTrustedHomeMcp(input).pipe(Effect.provideContext(baseContext));
+    return {
+      machineId,
+      baseContext,
+      runtimeState,
+      callTool,
+      executeTrustedHomeMcp,
+      database,
+      repository,
+    } satisfies RemoteMachine;
+  }).pipe(Effect.orDie);
+
+const withRemoteBotMachines = <A, E>(
+  use: (machines: {
+    readonly b: RemoteMachine;
+    readonly h: RemoteMachine;
+    readonly forwardedPaths: Array<string>;
+  }) => Effect.Effect<A, E>,
+  options?: { readonly bPeerLinks?: PeerLinks.PeerLinks["Service"] | undefined },
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectory({ prefix: "t3-bot-mcp-remote-" });
+    const bDir = path.join(root, "machine-b");
+    const hDir = path.join(root, "machine-h");
+    yield* fs.makeDirectory(bDir, { recursive: true });
+    yield* fs.makeDirectory(hDir, { recursive: true });
+    const forwardedPaths: Array<string> = [];
+    const hState = makeRuntimeHarnessState();
+    const bState = makeRuntimeHarnessState();
+    const noPeerLinks = {
+      resolve: () =>
+        Effect.fail(
+          new PeerLinkError({
+            reason: "unreachable",
+            message: "no peer link configured for this test",
+          }),
+        ),
+    } as unknown as PeerLinks.PeerLinks["Service"];
+    const h = yield* buildRemoteMachine(
+      hDir,
+      REMOTE_MACHINE_H,
+      hState,
+      noPeerLinks,
+      new Set([String(REMOTE_MACHINE_B), String(REMOTE_MACHINE_H)]),
+    );
+    const hWeb = HttpRouter.toWebHandler(
+      BotSwitchPeerHttp.layer.pipe(Layer.provideMerge(Layer.succeedContext(h.baseContext))),
+      { disableLogger: true },
+    );
+    const handlers: Record<string, (request: Request) => Promise<Response>> = {
+      [`${String(REMOTE_MACHINE_H).toLowerCase()}.test`]: hWeb.handler as unknown as (
+        request: Request,
+      ) => Promise<Response>,
+    };
+    const bPeerFetch = ((input: string | URL | Request, init?: RequestInit) => {
+      const target = String(input);
+      const url = new URL(target);
+      forwardedPaths.push(url.pathname);
+      const handler = handlers[url.hostname];
+      if (handler === undefined) {
+        return Promise.reject(new Error(`no machine answers at ${url.hostname}`));
+      }
+      return handler(
+        new Request(target, {
+          method: init?.method ?? "POST",
+          headers: new Headers(init?.headers as Record<string, string> | undefined),
+          body: init?.body ?? null,
+        }),
+      );
+    }) as typeof fetch;
+    const defaultBPeerLinks = {
+      resolve: (target: EnvironmentId) =>
+        Effect.succeed({
+          link: {},
+          url: `http://${String(target).toLowerCase()}.test`,
+          token: String(REMOTE_MACHINE_B),
+          fetchImpl: bPeerFetch,
+          capabilities: {},
+        }),
+    } as unknown as PeerLinks.PeerLinks["Service"];
+    const b = yield* buildRemoteMachine(
+      bDir,
+      REMOTE_MACHINE_B,
+      bState,
+      options?.bPeerLinks ?? defaultBPeerLinks,
+      new Set([String(REMOTE_PEER_ENVIRONMENT_ID), String(REMOTE_MACHINE_H)]),
+    );
+    return yield* use({ b, h, forwardedPaths }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* Effect.promise(() => hWeb.dispose()).pipe(Effect.ignore);
+          yield* BotRuntimeLayer.makeBotStateDirWritable(bDir).pipe(Effect.ignore);
+          yield* BotRuntimeLayer.makeBotStateDirWritable(hDir).pipe(Effect.ignore);
+          yield* fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const seedRemoteChat = (input: {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly kind: "home" | "side";
+  readonly title?: string;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+        INSERT INTO chats (
+          chat_id, bot_id, kind, title, status, parent_chat_id, metadata_json,
+          created_epoch, created_at, updated_at, archived_at, closed_at
+        ) VALUES (
+          ${input.chatId},
+          ${input.botId},
+          ${input.kind},
+          ${input.title ?? null},
+          'open',
+          NULL,
+          ${encodeTestJson({})},
+          1,
+          ${seededAt},
+          ${seededAt},
+          NULL,
+          NULL
+        )
+      `,
+      ),
+    );
+  });
+
+const seedLookAroundRun = (botId: string, runId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+        INSERT INTO bot_automation_runs (
+          run_id, automation_id, bot_id, trigger, dedupe_key, status, wake_bot,
+          model_woken, created_at, updated_at
+        ) VALUES (
+          ${runId},
+          ${`look-around:${botId}`},
+          ${botId},
+          'look-around',
+          ${`look-around:${runId}`},
+          'dispatching',
+          1,
+          1,
+          ${seededAt},
+          ${seededAt}
+        )
+      `,
+      ),
+    );
+  });
+
+const seedCoordinatorRow = (input: {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status?: string;
+  readonly activeSwitchId: string | null;
+  readonly homeMachineId: string | null;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+        INSERT INTO bot_coordinator_state (
+          bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+          active_switch_id, home_machine_id
+        ) VALUES (
+          ${input.botId},
+          ${input.activeMachineId},
+          ${input.activeEpoch},
+          ${input.status ?? "active"},
+          NULL,
+          ${seededAt},
+          ${input.activeSwitchId},
+          ${input.homeMachineId}
+        )
+        ON CONFLICT(bot_id) DO UPDATE SET
+          active_machine_id = excluded.active_machine_id,
+          active_epoch = excluded.active_epoch,
+          status = excluded.status,
+          pending_switch_id = excluded.pending_switch_id,
+          updated_at = excluded.updated_at,
+          active_switch_id = excluded.active_switch_id,
+          home_machine_id = excluded.home_machine_id
+      `,
+      ),
+    );
+  });
+
+const countAutomations = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM automations WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
+const countWorkers = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM bot_workers WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
+const countSuggestions = (botId: string) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const rows = yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM bot_automation_suggestions WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+    return rows[0]?.count ?? 0;
+  });
+
+const seedRemoteCoordinatorSetup = (input: {
+  readonly b: RemoteMachine;
+  readonly h: RemoteMachine;
+  readonly botId: string;
+  readonly chatId: string;
+  readonly bind?: {
+    readonly threadId: ThreadId;
+    readonly providerSessionId: string;
+    readonly bindingId?: string;
+    readonly sessionMode?: BotMcpService.BotSessionMode;
+  };
+}) =>
+  Effect.gen(function* () {
+    yield* seedBot(input.botId, REMOTE_EPOCH).pipe(Effect.provideContext(input.b.baseContext));
+    yield* seedBot(input.botId, REMOTE_EPOCH).pipe(Effect.provideContext(input.h.baseContext));
+    for (const machine of [input.b, input.h]) {
+      yield* seedCoordinatorRow({
+        botId: input.botId,
+        activeMachineId: String(REMOTE_MACHINE_B),
+        activeEpoch: REMOTE_EPOCH,
+        activeSwitchId: REMOTE_SWITCH_ID,
+        homeMachineId: String(REMOTE_MACHINE_H),
+      }).pipe(Effect.provideContext(machine.baseContext));
+      yield* seedRemoteChat({
+        botId: input.botId,
+        chatId: input.chatId,
+        kind: "home",
+        title: "Home",
+      }).pipe(Effect.provideContext(machine.baseContext));
+    }
+    if (input.bind !== undefined) {
+      yield* bindSession({
+        botId: input.botId,
+        threadId: input.bind.threadId,
+        providerSessionId: input.bind.providerSessionId,
+        bindingId: input.bind.bindingId ?? `chat:${input.chatId}:g1`,
+        epoch: REMOTE_EPOCH,
+        environmentId: REMOTE_MACHINE_B,
+        ...(input.bind.sessionMode === undefined ? {} : { sessionMode: input.bind.sessionMode }),
+      }).pipe(Effect.provideContext(input.b.baseContext));
+    }
+  });
+
+const remoteHomeMcpInput = (
+  botId: string,
+  overrides: Partial<BotHomeSnapshot.BotSwitchPeerHomeMcpInput> = {},
+): BotHomeSnapshot.BotSwitchPeerHomeMcpInput => ({
+  botId,
+  operation: "item.list",
+  mode: "read",
+  roleKind: "conversation",
+  environmentId: String(REMOTE_MACHINE_B),
+  threadId: "thread-b",
+  epoch: REMOTE_EPOCH,
+  switchId: REMOTE_SWITCH_ID,
+  callerNamespace: "bot:remote-test",
+  payload: {},
+  ...overrides,
+});
 
 it.effect("a bound session writes and reads bot memory with baseVersion checks", () =>
   withTempDir((stateDir) =>
@@ -4881,7 +5311,7 @@ it.effect(
 );
 
 it.effect(
-  "an inactive coordinator records a worker report as history without leaving an unclaimable local wake",
+  "a superseded non-Home machine fails closed without leaving an unclaimable local wake when Home is unreachable",
   () =>
     withRuntimeDir((_stateDir, runtime) =>
       Effect.gen(function* () {
@@ -4934,20 +5364,25 @@ it.effect(
         });
 
         const database = yield* BotDatabase.BotDatabase;
-        // The coordinator moved to machine-B at epoch 2; this machine keeps the old worker binding.
+        // The coordinator moved to machine-B at epoch 2 while this machine is not Home: it is a
+        // superseded non-Home machine and keeps only history for the old worker binding.
         yield* database.transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
             Effect.gen(function* () {
               yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${botId}`;
               yield* sql`
                 INSERT INTO bot_coordinator_state (
-                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at
-                ) VALUES (${botId}, 'machine-B', 2, 'active', NULL, ${seededAt})
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-B', 2, 'active', NULL, ${seededAt}, 'machine-H'
+                )
                 ON CONFLICT(bot_id) DO UPDATE SET
                   active_machine_id = excluded.active_machine_id,
                   active_epoch = excluded.active_epoch,
                   status = excluded.status,
                   pending_switch_id = excluded.pending_switch_id,
+                  home_machine_id = excluded.home_machine_id,
                   updated_at = excluded.updated_at
               `;
             }),
@@ -4964,8 +5399,11 @@ it.effect(
           },
           threadScope(workerThreadId, workerSession),
         );
-        expect(report.isError).toBe(false);
-        expect(report.structuredContent).toMatchObject({ delivered: false });
+        expect(report.isError).toBe(true);
+        expect(declaredFailure(report)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          message: expect.stringContaining("Home machine machine-H"),
+        });
 
         const outboxRows = () =>
           database.transaction(
@@ -6740,4 +7178,861 @@ it.effect("applies shared automation validation to MCP upserts and list", () =>
       expect(otherList.structuredContent).toMatchObject({ automations: [] });
     }).pipe(Effect.provide(layerHarness(stateDir)));
   }),
+);
+
+it.live(
+  "remote coordinator B forwards item, ask, suggest, automation and worker MCP calls to H without split-brain writes on B",
+  () =>
+    withRemoteBotMachines(({ b, h, forwardedPaths }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-full";
+        const chatId = "chat-remote-full";
+        const lookThreadId = ThreadId.make("thread-b-look");
+        const lookSessionId = "session-b-look";
+        const lookChatId = "chat-remote-look";
+        yield* seedBot(botId, REMOTE_EPOCH).pipe(Effect.provideContext(b.baseContext));
+        yield* seedBot(botId, REMOTE_EPOCH).pipe(Effect.provideContext(h.baseContext));
+        for (const machine of [b, h]) {
+          yield* seedCoordinatorRow({
+            botId,
+            activeMachineId: String(REMOTE_MACHINE_B),
+            activeEpoch: REMOTE_EPOCH,
+            activeSwitchId: REMOTE_SWITCH_ID,
+            homeMachineId: String(REMOTE_MACHINE_H),
+          }).pipe(Effect.provideContext(machine.baseContext));
+          yield* seedRemoteChat({ botId, chatId, kind: "home", title: "Home" }).pipe(
+            Effect.provideContext(machine.baseContext),
+          );
+        }
+        yield* seedRemoteChat({ botId, chatId: lookChatId, kind: "side", title: "Look" }).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        yield* bindSession({
+          botId,
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          bindingId: `chat:${chatId}:g1`,
+          epoch: REMOTE_EPOCH,
+          environmentId: REMOTE_MACHINE_B,
+        }).pipe(Effect.provideContext(b.baseContext));
+        yield* bindSession({
+          botId,
+          threadId: lookThreadId,
+          providerSessionId: lookSessionId,
+          bindingId: `chat:${lookChatId}:g1`,
+          epoch: REMOTE_EPOCH,
+          environmentId: REMOTE_MACHINE_B,
+          sessionMode: "look_around",
+        }).pipe(Effect.provideContext(b.baseContext));
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const lookScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(lookThreadId, lookSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+
+        const created = yield* b.callTool(
+          "bot_item_create",
+          { clientRequestId: "remote-item-1", title: "Created on H", chatId },
+          bScope,
+        );
+        expect(created.isError, JSON.stringify(declaredFailure(created))).toBe(false);
+        expect(created.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          item: { title: "Created on H", status: "planned" },
+          replayed: false,
+        });
+        const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+        const listed = yield* b.callTool("bot_item_list", {}, bScope);
+        expect(listed.isError).toBe(false);
+        expect(listed.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          items: [{ itemId, title: "Created on H" }],
+        });
+
+        const asked = yield* b.callTool(
+          "bot_ask_owner",
+          {
+            clientRequestId: "remote-ask-1",
+            title: "Need a decision",
+            question: "Proceed with the remote change?",
+            chatId,
+          },
+          bScope,
+        );
+        expect(asked.isError, JSON.stringify(declaredFailure(asked))).toBe(false);
+        expect(asked.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          item: { title: "Need a decision", status: "needs_you" },
+          wait: { status: "active", reason: "Proceed with the remote change?" },
+          replayed: false,
+        });
+
+        yield* seedLookAroundRun(botId, "run-remote-look-1").pipe(
+          Effect.provideContext(h.baseContext),
+        );
+        const suggested = yield* b.callTool(
+          "bot_suggest",
+          { title: "Next step", why: "The checks passed", ask: "Run the next check" },
+          lookScope,
+        );
+        expect(suggested.isError, JSON.stringify(declaredFailure(suggested))).toBe(false);
+        expect(suggested.structuredContent).toMatchObject({
+          botId,
+          status: "open",
+          refusal: null,
+        });
+        expect((suggested.structuredContent as { suggestionId: string }).suggestionId).toBeTruthy();
+
+        const automation = yield* b.callTool(
+          "bot_automation_upsert",
+          {
+            automationId: "remote-auto-1",
+            name: "Remote automation",
+            schedule: "FREQ=DAILY;BYHOUR=9",
+            timeZone: "UTC",
+            config: { prompt: "Check the remote work" },
+          },
+          bScope,
+        );
+        expect(automation.isError, JSON.stringify(declaredFailure(automation))).toBe(false);
+        expect(automation.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          automation: { automationId: "remote-auto-1", name: "Remote automation" },
+        });
+
+        const dispatched = yield* b.callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "remote-dispatch-1",
+            itemId,
+            chatId,
+            payload: { prompt: "Run the worker on B" },
+          },
+          bScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        const dispatchContent = dispatched.structuredContent as {
+          workerId: string;
+          workerThreadId: string;
+          bindingId: string;
+          controlVersion: number;
+          targetEnvironmentId: string;
+        };
+        expect(dispatchContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          itemId,
+          chatId,
+          targetEnvironmentId: String(REMOTE_MACHINE_B),
+          controlVersion: 1,
+          dispatchStatus: "launched",
+        });
+        expect(dispatchContent.workerThreadId).toBeTruthy();
+
+        const bStore = yield* Effect.service(ThreadControlStore.ThreadControlStore).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        const workerThreadId = ThreadId.make(dispatchContent.workerThreadId);
+        const workerControl = yield* bStore.bindToBot(
+          REMOTE_MACHINE_B,
+          workerThreadId,
+          botId,
+          dispatchContent.bindingId,
+          0,
+        );
+        const workerSessionId = "session-worker-remote";
+        yield* bindSession({
+          botId,
+          threadId: workerThreadId,
+          providerSessionId: workerSessionId,
+          roleKind: "work",
+          bindingId: dispatchContent.bindingId,
+          epoch: REMOTE_EPOCH,
+          environmentId: REMOTE_MACHINE_B,
+          controlVersion: workerControl.controlVersion,
+        }).pipe(Effect.provideContext(b.baseContext));
+        const workerScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(workerThreadId, workerSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const reported = yield* b.callTool(
+          "bot_worker_report",
+          {
+            workerId: dispatchContent.workerId,
+            clientRequestId: "remote-report-1",
+            kind: "completed",
+            body: "Finished on B and reported to H",
+          },
+          workerScope,
+        );
+        expect(reported.isError, JSON.stringify(declaredFailure(reported))).toBe(false);
+        expect(reported.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          workerId: dispatchContent.workerId,
+          itemId,
+          destination: "chat",
+          handedOver: false,
+          delivered: false,
+        });
+
+        expect(forwardedPaths).toEqual([
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+          "/bot-switch/home-mcp",
+        ]);
+
+        // Everything persisted on H; B's SQLite has no split-brain business rows.
+        expect(yield* countItems(botId).pipe(Effect.provideContext(h.baseContext))).toBe(2);
+        expect(yield* countWaits(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countAutomations(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countWorkers(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countSuggestions(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+
+        expect(yield* countItems(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countWaits(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countAutomations(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countWorkers(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countSuggestions(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live("work-role escalation is rejected on B and on H without writing either store", () =>
+  withRemoteBotMachines(({ b, h, forwardedPaths }) =>
+    Effect.gen(function* () {
+      const botId = "bot-remote-work-escalation";
+      const chatId = "chat-remote-work-escalation";
+      yield* seedRemoteCoordinatorSetup({ b, h, botId, chatId });
+
+      const workThreadId = ThreadId.make("thread-remote-work-escalation");
+      const workerSessionId = "session-remote-work-escalation";
+      const workBindingId = "binding-remote-work-escalation";
+      const bStore = yield* Effect.service(ThreadControlStore.ThreadControlStore).pipe(
+        Effect.provideContext(b.baseContext),
+      );
+      const control = yield* bStore.bindToBot(
+        REMOTE_MACHINE_B,
+        workThreadId,
+        botId,
+        workBindingId,
+        0,
+      );
+      yield* bindSession({
+        botId,
+        threadId: workThreadId,
+        providerSessionId: workerSessionId,
+        roleKind: "work",
+        bindingId: workBindingId,
+        epoch: REMOTE_EPOCH,
+        environmentId: REMOTE_MACHINE_B,
+        controlVersion: control.controlVersion,
+      }).pipe(Effect.provideContext(b.baseContext));
+      const workerScope: McpInvocationContext.McpInvocationScope = {
+        ...threadScope(workThreadId, workerSessionId),
+        environmentId: REMOTE_MACHINE_B,
+      };
+
+      const calls: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+        ["bot_memory_undo", { clientRequestId: "esc-undo", revision: 1 }],
+        ["bot_chat_open", { kind: "home" }],
+        ["bot_chat_reset", { chatId: "chat-esc-reset" }],
+        ["bot_item_create", { clientRequestId: "esc-create", title: "Nope", chatId }],
+        ["bot_item_update", { itemId: "item-esc", title: "Nope" }],
+        ["bot_item_comment", { itemId: "item-esc", clientRequestId: "esc-comment", body: "Nope" }],
+        ["bot_wait_upsert", { itemId: "item-esc", reason: "Nope" }],
+        ["bot_wait_resolve", { waitId: "wait-esc" }],
+        [
+          "bot_automation_upsert",
+          {
+            automationId: "esc-auto",
+            name: "Escalation",
+            schedule: "FREQ=DAILY;BYHOUR=9",
+            timeZone: "UTC",
+            config: { prompt: "Nope" },
+          },
+        ],
+        ["bot_ask_owner", { clientRequestId: "esc-ask", title: "Nope" }],
+        [
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "esc-dispatch",
+            itemId: "item-esc",
+            chatId,
+            payload: { prompt: "Nope" },
+          },
+        ],
+        ["bot_suggest", { title: "Nope", why: "Nope", ask: "Nope" }],
+      ];
+      for (const [name, args] of calls) {
+        const denied = yield* b.callTool(name, args, workerScope);
+        expect(denied.isError, name).toBe(true);
+        expect(declaredFailure(denied), name).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+      }
+      expect(forwardedPaths).toEqual([]);
+
+      // H refuses the same work-role operations even if called directly, while worker read tools
+      // and worker.report are the only work-role operations it accepts.
+      const coordinatorOnlyOps = [
+        ["memory.undo", "write"],
+        ["chat.open", "write"],
+        ["chat.reset", "write"],
+        ["item.create", "write"],
+        ["item.update", "write"],
+        ["item.comment", "write"],
+        ["wait.upsert", "write"],
+        ["wait.resolve", "write"],
+        ["automation.upsert", "write"],
+        ["owner.ask", "write"],
+        ["worker.dispatch", "write"],
+        ["suggest", "read"],
+      ] as const;
+      for (const [operation, mode] of coordinatorOnlyOps) {
+        const result = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation,
+            mode,
+            roleKind: "work",
+            threadId: String(workThreadId),
+            bindingId: workBindingId,
+            payload: {},
+          }),
+        );
+        expect(result, operation).toMatchObject({ ok: false, code: "capability_denied" });
+      }
+      for (const operation of [
+        "chat.list",
+        "item.list",
+        "automation.list",
+        "worker.list",
+      ] as const) {
+        const result = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation,
+            mode: "read",
+            roleKind: "work",
+            threadId: String(workThreadId),
+            bindingId: workBindingId,
+            payload: {},
+          }),
+        );
+        expect(result, operation).toMatchObject({ ok: true });
+      }
+
+      for (const machine of [b, h]) {
+        const ctx = Effect.provideContext(machine.baseContext);
+        expect(yield* countItems(botId).pipe(ctx)).toBe(0);
+        expect(yield* countWaits(botId).pipe(ctx)).toBe(0);
+        expect(yield* countAutomations(botId).pipe(ctx)).toBe(0);
+        expect(yield* countWorkers(botId).pipe(ctx)).toBe(0);
+        expect(yield* countSuggestions(botId).pipe(ctx)).toBe(0);
+      }
+    }),
+  ),
+);
+
+it.live(
+  "look_around and tidy_up session modes restrict writes on B and on H while allowing reads and Look Around suggestions",
+  () =>
+    withRemoteBotMachines(({ b, h, forwardedPaths }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-modes";
+        const chatId = "chat-remote-modes";
+        const lookThreadId = ThreadId.make("thread-remote-look");
+        const lookSessionId = "session-remote-look";
+        const lookChatId = "chat-remote-look";
+        const tidyThreadId = ThreadId.make("thread-remote-tidy");
+        const tidySessionId = "session-remote-tidy";
+        const tidyChatId = "chat-remote-tidy";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        yield* seedRemoteChat({ botId, chatId: lookChatId, kind: "side", title: "Look" }).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        yield* seedRemoteChat({ botId, chatId: tidyChatId, kind: "side", title: "Tidy" }).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        yield* bindSession({
+          botId,
+          threadId: lookThreadId,
+          providerSessionId: lookSessionId,
+          bindingId: `chat:${lookChatId}:g1`,
+          epoch: REMOTE_EPOCH,
+          environmentId: REMOTE_MACHINE_B,
+          sessionMode: "look_around",
+        }).pipe(Effect.provideContext(b.baseContext));
+        yield* bindSession({
+          botId,
+          threadId: tidyThreadId,
+          providerSessionId: tidySessionId,
+          bindingId: `chat:${tidyChatId}:g1`,
+          epoch: REMOTE_EPOCH,
+          environmentId: REMOTE_MACHINE_B,
+          sessionMode: "reply_only",
+        }).pipe(Effect.provideContext(b.baseContext));
+        yield* seedLookAroundRun(botId, "run-remote-look-modes").pipe(
+          Effect.provideContext(h.baseContext),
+        );
+        const lookScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(lookThreadId, lookSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const tidyScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(tidyThreadId, tidySessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+
+        const lookWrite = yield* b.callTool(
+          "bot_item_create",
+          { clientRequestId: "look-write", title: "Look write", chatId },
+          lookScope,
+        );
+        expect(lookWrite.isError).toBe(true);
+        expect(declaredFailure(lookWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+          message: expect.stringContaining("Looking around can only read"),
+        });
+        const lookRead = yield* b.callTool("bot_item_list", {}, lookScope);
+        expect(lookRead.isError).toBe(false);
+        const lookSuggest = yield* b.callTool(
+          "bot_suggest",
+          { title: "Next step", why: "Checks passed", ask: "Run the next check" },
+          lookScope,
+        );
+        expect(lookSuggest.isError, JSON.stringify(declaredFailure(lookSuggest))).toBe(false);
+        expect(lookSuggest.structuredContent).toMatchObject({ status: "open", refusal: null });
+
+        const tidyWrite = yield* b.callTool(
+          "bot_item_create",
+          { clientRequestId: "tidy-write", title: "Tidy write", chatId },
+          tidyScope,
+        );
+        expect(tidyWrite.isError).toBe(true);
+        expect(declaredFailure(tidyWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        const tidyRead = yield* b.callTool("bot_item_list", {}, tidyScope);
+        expect(tidyRead.isError).toBe(true);
+        expect(declaredFailure(tidyRead)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        const tidySuggest = yield* b.callTool(
+          "bot_suggest",
+          { title: "Tidy suggestion", why: "Nope", ask: "Nope" },
+          tidyScope,
+        );
+        expect(tidySuggest.isError).toBe(true);
+        expect(declaredFailure(tidySuggest)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        // H enforces the same session-mode rules when called directly.
+        const lookWriteOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.create",
+            mode: "write",
+            sessionMode: "look_around",
+            payload: { clientRequestId: "h-look-write", title: "No", chatId },
+          }),
+        );
+        expect(lookWriteOnH).toMatchObject({ ok: false, code: "capability_denied" });
+        const lookReadOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.list",
+            mode: "read",
+            sessionMode: "look_around",
+            payload: {},
+          }),
+        );
+        expect(lookReadOnH).toMatchObject({ ok: true });
+        const lookSuggestOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "suggest",
+            mode: "read",
+            sessionMode: "look_around",
+            payload: { title: "Next step", why: "Checks passed", ask: "Run the next check" },
+          }),
+        );
+        expect(lookSuggestOnH).toMatchObject({ ok: true });
+        const tidyWriteOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.create",
+            mode: "write",
+            sessionMode: "reply_only",
+            payload: { clientRequestId: "h-tidy-write", title: "No", chatId },
+          }),
+        );
+        expect(tidyWriteOnH).toMatchObject({ ok: false, code: "capability_denied" });
+        const tidyReadOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.list",
+            mode: "read",
+            sessionMode: "reply_only",
+            payload: {},
+          }),
+        );
+        expect(tidyReadOnH).toMatchObject({ ok: true });
+        const tidySuggestOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "suggest",
+            mode: "read",
+            sessionMode: "reply_only",
+            payload: { title: "Tidy suggestion", why: "Nope", ask: "Nope" },
+          }),
+        );
+        expect(tidySuggestOnH).toMatchObject({
+          ok: false,
+          code: "capability_denied",
+          message: "bot_suggest is only available during a Look Around turn.",
+        });
+        const tidyUpWriteOnH = yield* h.executeTrustedHomeMcp(
+          remoteHomeMcpInput(botId, {
+            operation: "item.create",
+            mode: "write",
+            sessionMode: "tidy_up",
+            payload: { clientRequestId: "h-tidy-up-write", title: "No", chatId },
+          }),
+        );
+        expect(tidyUpWriteOnH).toMatchObject({ ok: false, code: "capability_denied" });
+
+        expect(forwardedPaths).toEqual(["/bot-switch/home-mcp", "/bot-switch/home-mcp"]);
+        expect(yield* countItems(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(yield* countItems(botId).pipe(Effect.provideContext(h.baseContext))).toBe(0);
+        expect(yield* countSuggestions(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countSuggestions(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live("unreachable H fails closed with OrchestratorMcpFailure and writes zero rows to B", () => {
+  const unreachablePeerLinks = {
+    resolve: (target: EnvironmentId) =>
+      Effect.succeed({
+        link: {},
+        url: `http://${String(target).toLowerCase()}.test`,
+        token: String(REMOTE_MACHINE_B),
+        fetchImpl: (() => Promise.reject(new TypeError("fetch failed"))) as typeof fetch,
+        capabilities: {},
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withRemoteBotMachines(
+    ({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-unreachable";
+        const chatId = "chat-remote-unreachable";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const itemWrite = yield* b.callTool(
+          "bot_item_create",
+          { clientRequestId: "unreachable-item", title: "Not applied", chatId },
+          bScope,
+        );
+        expect(itemWrite.isError).toBe(true);
+        const itemFailure = declaredFailure(itemWrite);
+        expect(itemFailure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(String(itemFailure?.["message"])).toContain("machine-h");
+        expect(String(itemFailure?.["message"])).toContain("item.create");
+
+        const askWrite = yield* b.callTool(
+          "bot_ask_owner",
+          { clientRequestId: "unreachable-ask", title: "Not applied" },
+          bScope,
+        );
+        expect(askWrite.isError).toBe(true);
+        expect(declaredFailure(askWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+
+        for (const machine of [b, h]) {
+          const ctx = Effect.provideContext(machine.baseContext);
+          expect(yield* countItems(botId).pipe(ctx)).toBe(0);
+          expect(yield* countWaits(botId).pipe(ctx)).toBe(0);
+        }
+      }),
+    { bPeerLinks: unreachablePeerLinks },
+  );
+});
+
+it.live(
+  "in-flight worker.report from B succeeds on H after the bot moves back B to H, and a taken-over thread is refused",
+  () =>
+    withRemoteBotMachines(({ b, h, forwardedPaths }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-inflight-report";
+        const chatId = "chat-remote-inflight";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const created = yield* b.callTool(
+          "bot_item_create",
+          { clientRequestId: "inflight-item", title: "In-flight worker item", chatId },
+          bScope,
+        );
+        expect(created.isError, JSON.stringify(declaredFailure(created))).toBe(false);
+        const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+        const dispatched = yield* b.callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "inflight-dispatch",
+            itemId,
+            chatId,
+            payload: { prompt: "Finish and report back" },
+          },
+          bScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        const dispatchContent = dispatched.structuredContent as {
+          workerId: string;
+          workerThreadId: string;
+          bindingId: string;
+        };
+        const workerThreadId = ThreadId.make(dispatchContent.workerThreadId);
+        expect(yield* countWorkers(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countWorkers(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+
+        // The bot moves back from B to H: H is now the active coordinator at epoch 3 and B's
+        // local coordinator view has no active switch left.
+        const movedEpoch = REMOTE_EPOCH + 1;
+        yield* seedCoordinatorRow({
+          botId,
+          activeMachineId: String(REMOTE_MACHINE_H),
+          activeEpoch: movedEpoch,
+          activeSwitchId: "switch-back-home",
+          homeMachineId: String(REMOTE_MACHINE_H),
+        }).pipe(Effect.provideContext(h.baseContext));
+        yield* seedCoordinatorRow({
+          botId,
+          activeMachineId: String(REMOTE_MACHINE_H),
+          activeEpoch: movedEpoch,
+          activeSwitchId: null,
+          homeMachineId: String(REMOTE_MACHINE_H),
+        }).pipe(Effect.provideContext(b.baseContext));
+        yield* setActiveEpoch(botId, movedEpoch).pipe(Effect.provideContext(b.baseContext));
+
+        // B still owns the worker thread control and session binding until the report lands.
+        const bStore = yield* Effect.service(ThreadControlStore.ThreadControlStore).pipe(
+          Effect.provideContext(b.baseContext),
+        );
+        const workerControl = yield* bStore.bindToBot(
+          REMOTE_MACHINE_B,
+          workerThreadId,
+          botId,
+          dispatchContent.bindingId,
+          0,
+        );
+        const workerSessionId = "session-inflight-worker";
+        yield* bindSession({
+          botId,
+          threadId: workerThreadId,
+          providerSessionId: workerSessionId,
+          roleKind: "work",
+          bindingId: dispatchContent.bindingId,
+          epoch: movedEpoch,
+          environmentId: REMOTE_MACHINE_B,
+          controlVersion: workerControl.controlVersion,
+        }).pipe(Effect.provideContext(b.baseContext));
+        const workerScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(workerThreadId, workerSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+
+        const reported = yield* b.callTool(
+          "bot_worker_report",
+          {
+            workerId: dispatchContent.workerId,
+            clientRequestId: "inflight-report-1",
+            kind: "completed",
+            body: "Finished after the bot moved back to H",
+          },
+          workerScope,
+        );
+        expect(reported.isError, JSON.stringify(declaredFailure(reported))).toBe(false);
+        expect(reported.structuredContent).toMatchObject({
+          botId,
+          epoch: movedEpoch,
+          workerId: dispatchContent.workerId,
+          itemId,
+          destination: "chat",
+          delivered: false,
+        });
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+        expect(forwardedPaths.at(-1)).toBe("/bot-switch/home-mcp");
+
+        // Once the worker thread was taken over on H, the same late report is refused.
+        yield* h.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+            UPDATE bot_thread_control
+            SET state = 'user_owned', updated_at = ${seededAt}
+            WHERE environment_id = ${String(REMOTE_MACHINE_B)}
+              AND thread_id = ${String(workerThreadId)}
+          `,
+          ),
+        );
+        const refused = yield* b.callTool(
+          "bot_worker_report",
+          {
+            workerId: dispatchContent.workerId,
+            clientRequestId: "inflight-report-2",
+            kind: "completed",
+            body: "Late report after takeover",
+          },
+          workerScope,
+        );
+        expect(refused.isError).toBe(true);
+        expect(declaredFailure(refused)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+        });
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
+        expect(yield* countItemComments(itemId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live(
+  "ensureLocalChat materializes and reuses a ready chat on the active coordinator and refuses stale authority",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-ensure-chat";
+        const chatId = "chat-remote-ensure-chat";
+        yield* seedRemoteCoordinatorSetup({ b, h, botId, chatId });
+        const bConversation = yield* Effect.service(
+          BotConversationService.BotConversationService,
+        ).pipe(Effect.provideContext(b.baseContext));
+        const ensureLocalChat = BotSwitchPeerHttp.makeEnsureLocalChat({
+          localMachineId: String(REMOTE_MACHINE_B),
+          database: b.database,
+          conversation: bConversation,
+        });
+        const input = {
+          botId,
+          chatId: "chat-ensured-side",
+          chatKind: "side" as const,
+          title: "Ensured side chat",
+          metadata: { customNote: "kept" },
+          generation: 1,
+          expectedEpoch: REMOTE_EPOCH,
+          switchId: REMOTE_SWITCH_ID,
+        };
+        const first = yield* ensureLocalChat(input).pipe(Effect.provideContext(b.baseContext));
+        expect(first).toMatchObject({
+          chatId: "chat-ensured-side",
+          environmentId: String(REMOTE_MACHINE_B),
+          generation: 1,
+        });
+        expect(first.threadId.length).toBeGreaterThan(0);
+
+        // A second call with updated title/metadata keeps the existing ready thread.
+        const second = yield* ensureLocalChat({
+          ...input,
+          title: "Renamed side chat",
+          metadata: { customNote: "updated" },
+        }).pipe(Effect.provideContext(b.baseContext));
+        expect(second.threadId).toBe(first.threadId);
+        const chatRow = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly title: string; readonly metadata_json: string }>`
+                SELECT title, metadata_json FROM chats WHERE chat_id = 'chat-ensured-side' LIMIT 1
+              `,
+          ),
+        );
+        const metadata = decodeTestJsonRecord(chatRow[0]?.metadata_json ?? "{}");
+        expect(chatRow[0]?.title).toBe("Renamed side chat");
+        expect(metadata).toMatchObject({
+          customNote: "updated",
+          environmentId: String(REMOTE_MACHINE_B),
+          threadId: first.threadId,
+          generation: 1,
+        });
+
+        // An incremented generation supersedes the old binding and creates a fresh thread.
+        const third = yield* ensureLocalChat({
+          ...input,
+          title: "Regenerated side chat",
+          metadata: { customNote: "regenerated" },
+          generation: 2,
+        }).pipe(Effect.provideContext(b.baseContext));
+        expect(third.generation).toBe(2);
+        expect(third.threadId).not.toBe(first.threadId);
+
+        // Once this machine is no longer the active coordinator at the exact epoch/switch, it
+        // refuses to materialize the chat.
+        yield* seedCoordinatorRow({
+          botId,
+          activeMachineId: String(REMOTE_MACHINE_H),
+          activeEpoch: REMOTE_EPOCH,
+          activeSwitchId: "switch-other",
+          homeMachineId: String(REMOTE_MACHINE_H),
+        }).pipe(Effect.provideContext(b.baseContext));
+        const refused = yield* Effect.flip(
+          ensureLocalChat(input).pipe(Effect.provideContext(b.baseContext)),
+        );
+        expect(refused._tag).toBe("BotSwitchPeerError");
+        if (refused._tag === "BotSwitchPeerError") {
+          expect(refused.code).toBe("coordinator_not_active");
+        }
+      }),
+    ),
 );

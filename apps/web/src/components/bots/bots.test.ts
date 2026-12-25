@@ -4250,6 +4250,288 @@ describe("desktop Bot R3 race and calmness regressions", () => {
   });
 });
 
+describe("cross-machine Bot navigation bindings", () => {
+  const PEER_ENV = EnvironmentId.make("environment:peer-b");
+  const PEER_HOME_THREAD = ThreadId.make("thread-b-home");
+  const OTHER_HOME_ENV = EnvironmentId.make("environment:other-home");
+  const OTHER_HOME_THREAD = ThreadId.make("thread-other-home");
+  const emptyNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+
+  it("opens a moved Bot's remote home thread from fresh and cached bindings without crossing Home servers", async () => {
+    let workspaceCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: botRecord(), now: emptyNow }] },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              homeChat: chatFixture({
+                environmentId: PEER_ENV,
+                threadId: PEER_HOME_THREAD,
+                generation: 1,
+                locationState: "ready",
+              }),
+              chats: [],
+            }),
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+
+    const opened = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(opened).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: PEER_ENV, threadId: PEER_HOME_THREAD },
+    });
+    expect(workspaceCalls).toBe(1);
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${PEER_ENV}:${PEER_HOME_THREAD}`],
+    ).toMatchObject({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+      botId: BOT_ID,
+      homeEnvironmentId: ENVIRONMENT_ID,
+    });
+
+    useBotsStore.setState((state) => ({
+      controller: { ...state.controller, selectedHomeChat: null },
+    }));
+    const cached = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(cached).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: PEER_ENV, threadId: PEER_HOME_THREAD },
+    });
+    expect(workspaceCalls).toBe(1);
+
+    useBotsStore.setState((state) => ({
+      environmentId: OTHER_HOME_ENV,
+      controller: {
+        ...state.controller,
+        environmentId: OTHER_HOME_ENV,
+        selectedHomeChat: null,
+        threadBindings: {
+          ...state.controller.threadBindings,
+          [`${PEER_ENV}:${OTHER_HOME_THREAD}`]: {
+            environmentId: PEER_ENV,
+            threadId: OTHER_HOME_THREAD,
+            botId: BOT_ID,
+            chatId: "chat-other",
+            chatKind: "home",
+            title: "Other",
+            homeEnvironmentId: OTHER_HOME_ENV,
+          },
+        },
+      },
+    }));
+    const otherHome = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(otherHome).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: PEER_ENV, threadId: OTHER_HOME_THREAD },
+    });
+    expect(workspaceCalls).toBe(1);
+  });
+
+  it("clears stale Home thread bindings on moveBot and refreshes the workspace to the new coordinator thread", async () => {
+    let workspaceCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: botRecord(), now: emptyNow }] },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          const moved = workspaceCalls > 1;
+          return {
+            ok: true,
+            value: workspaceSnapshotFixture({
+              homeChat: chatFixture({
+                environmentId: moved ? PEER_ENV : ENVIRONMENT_ID,
+                threadId: moved ? PEER_HOME_THREAD : THREAD_ID,
+                generation: moved ? 2 : 1,
+                locationState: "ready",
+              }),
+              chats: [],
+            }),
+          };
+        },
+        switchMove: async () => ({
+          ok: true,
+          value: switchMoveResultFixture({
+            toMachineId: String(PEER_ENV),
+            state: coordinatorStateFixture({
+              activeMachineId: String(PEER_ENV),
+              activeEpoch: 2,
+              status: "active",
+              pendingSwitchId: null,
+              updatedAt: T1,
+            }),
+          }),
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await useBotsStore.getState().reload();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(workspaceCalls).toBe(1);
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${THREAD_ID}`],
+    ).toBeDefined();
+
+    const moved = await useBotsStore.getState().moveBot(BOT_ID, {
+      targetEnvironmentId: PEER_ENV,
+      expectedEpoch: 1,
+    });
+    expect(moved.ok).toBe(true);
+    expect(workspaceCalls).toBe(2);
+    const bindings = useBotsStore.getState().controller.threadBindings;
+    expect(bindings[`${ENVIRONMENT_ID}:${THREAD_ID}`]).toBeUndefined();
+    expect(bindings[`${PEER_ENV}:${PEER_HOME_THREAD}`]).toMatchObject({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+      botId: BOT_ID,
+      homeEnvironmentId: ENVIRONMENT_ID,
+    });
+    expect(useBotsStore.getState().controller.selectedHomeChat).toMatchObject({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+    });
+
+    const opened = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(opened).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: PEER_ENV, threadId: PEER_HOME_THREAD },
+    });
+    expect(workspaceCalls).toBe(2);
+  });
+
+  it("keeps remote coordinator environments on home and side chat bindings", async () => {
+    const sideThread = ThreadId.make("thread-b-side");
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeChatOpen: async () => ({
+          ok: true,
+          value: {
+            chat: chatFixture({
+              environmentId: PEER_ENV,
+              threadId: PEER_HOME_THREAD,
+              generation: 1,
+              locationState: "ready",
+            }),
+          },
+        }),
+        sideChatOpen: async () => ({
+          ok: true,
+          value: {
+            chat: chatFixture({
+              chatId: "chat-side",
+              kind: "side",
+              title: "Side",
+              environmentId: PEER_ENV,
+              threadId: sideThread,
+              generation: 1,
+              locationState: "ready",
+            }),
+          },
+        }),
+        chatsEnsureReady: async () => ({
+          ok: true,
+          value: {
+            chat: chatFixture({
+              chatId: "chat-side",
+              kind: "side",
+              title: "Side",
+              environmentId: PEER_ENV,
+              threadId: sideThread,
+              generation: 2,
+              locationState: "ready",
+            }),
+          },
+        }),
+      }),
+    );
+    seedSelectedBot();
+
+    const home = await useBotsStore.getState().openHomeChat(BOT_ID);
+    expect(botChatThreadRef(home)).toEqual({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+    });
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${PEER_ENV}:${PEER_HOME_THREAD}`],
+    ).toMatchObject({ environmentId: PEER_ENV, homeEnvironmentId: ENVIRONMENT_ID });
+
+    const side = await useBotsStore.getState().openSideChat(BOT_ID, "Side");
+    expect(botChatThreadRef(side)).toEqual({
+      environmentId: PEER_ENV,
+      threadId: sideThread,
+    });
+    expect(useBotsStore.getState().controller.sideChats[0]).toMatchObject({
+      environmentId: PEER_ENV,
+      threadId: sideThread,
+    });
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${PEER_ENV}:${sideThread}`],
+    ).toMatchObject({ environmentId: PEER_ENV, homeEnvironmentId: ENVIRONMENT_ID });
+
+    const ensured = await useBotsStore.getState().ensureChatReady(BOT_ID, "chat-side");
+    expect(botChatThreadRef(ensured)).toEqual({
+      environmentId: PEER_ENV,
+      threadId: sideThread,
+    });
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${PEER_ENV}:${sideThread}`],
+    ).toMatchObject({ environmentId: PEER_ENV, homeEnvironmentId: ENVIRONMENT_ID });
+  });
+
+  it("resolves a moved Bot's coordinator thread from the Home server and scopes its binding", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        botThreadResolve: async ({ threadId }) => ({
+          ok: true,
+          value: {
+            match:
+              threadId === PEER_HOME_THREAD
+                ? { botId: BOT_ID, chatId: "chat-home", kind: "home" }
+                : null,
+          },
+        }),
+      }),
+    );
+    seedBotsTestEnvironment();
+    expect(
+      await useBotsStore.getState().resolveBotThread(scopeThreadRef(PEER_ENV, PEER_HOME_THREAD)),
+    ).toBe(true);
+    expect(
+      useBotsStore.getState().controller.threadBindings[`${PEER_ENV}:${PEER_HOME_THREAD}`],
+    ).toMatchObject({
+      environmentId: PEER_ENV,
+      threadId: PEER_HOME_THREAD,
+      botId: BOT_ID,
+      homeEnvironmentId: ENVIRONMENT_ID,
+    });
+  });
+
+  it("recognizes a moved Bot's remote coordinator binding in BotHomePanel", () => {
+    const source = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
+    expect(source).toContain("botThreadBindingBelongsToHome(entry, controller.environmentId)");
+    expect(source).not.toContain(
+      "String(entry.environmentId) === String(controller.environmentId)",
+    );
+  });
+});
+
 describe("pooled bot RPC client transport", () => {
   it("shares one connection across concurrent and sequential calls for the same environment and URL", async () => {
     let opened = 0;

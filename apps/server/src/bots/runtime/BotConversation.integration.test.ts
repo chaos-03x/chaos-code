@@ -3,6 +3,7 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  PeerLinkError,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -53,6 +54,7 @@ import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -179,6 +181,10 @@ const scriptedConversationLayer = (
     readonly modes?: Array<string> | undefined;
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
+  options: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve"> | undefined;
+  } = {},
 ) => {
   const database = BotDatabase.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
     Layer.provide(NodeServices.layer),
@@ -234,6 +240,18 @@ const scriptedConversationLayer = (
         }),
     } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
   );
+  const localEnvironmentId = options.environmentId ?? EnvironmentId.make("local");
+  const peerLinks =
+    options.peerLinks ??
+    ({
+      resolve: (target: EnvironmentId) =>
+        Effect.fail(
+          new PeerLinkError({
+            reason: "unknown_link",
+            message: `No peer link is stored for ${target}.`,
+          }),
+        ),
+    } as Pick<PeerLinks.PeerLinks["Service"], "resolve">);
   return BotConversationService.layer.pipe(
     Layer.provideMerge(botService),
     Layer.provideMerge(repository),
@@ -242,6 +260,18 @@ const scriptedConversationLayer = (
     Layer.provideMerge(foldersLayer),
     Layer.provideMerge(threadManagementLayer),
     Layer.provideMerge(ProviderRegistryMock.layer([provider])),
+    Layer.provideMerge(
+      Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(localEnvironmentId),
+          getDescriptor: Effect.succeed({ environmentId: localEnvironmentId } as never),
+        }),
+      ),
+    ),
+    Layer.provideMerge(
+      Layer.succeed(PeerLinks.PeerLinks, peerLinks as unknown as PeerLinks.PeerLinks["Service"]),
+    ),
   );
 };
 
@@ -335,13 +365,17 @@ const withScriptedConversation = <A, E>(
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
   use: (stateDir: string) => Effect.Effect<A, E, ScriptedConversationServices>,
+  options: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve"> | undefined;
+  } = {},
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-conversation-scripted-" });
     return yield* use(stateDir).pipe(
-      Effect.provide(scriptedConversationLayer(stateDir, script).pipe(Layer.orDie)),
+      Effect.provide(scriptedConversationLayer(stateDir, script, options).pipe(Layer.orDie)),
       Effect.ensuring(cleanupStateDir(stateDir)),
       Effect.provideService(Path.Path, path),
     );
@@ -1325,6 +1359,17 @@ it.live("reopening the database resolves the same home chat and thread without r
           BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
             Layer.orDie,
             Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(
+              Layer.succeed(
+                ServerEnvironment.ServerEnvironment,
+                ServerEnvironment.ServerEnvironment.of({
+                  getEnvironmentId: Effect.succeed(EnvironmentId.make("env-local")),
+                  getDescriptor: Effect.succeed({
+                    environmentId: EnvironmentId.make("env-local"),
+                  } as never),
+                }),
+              ),
+            ),
           ),
         ),
       ),
@@ -3228,3 +3273,271 @@ it.live("never skips chats that missed one tidy-up's capacity", () =>
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+const setBotCoordinatorState = (input: {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status: string;
+  readonly activeSwitchId?: string | null | undefined;
+  readonly homeMachineId?: string | null | undefined;
+}) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id,
+            active_machine_id,
+            active_epoch,
+            status,
+            pending_switch_id,
+            updated_at,
+            active_switch_id,
+            home_machine_id
+          ) VALUES (
+            ${input.botId},
+            ${input.activeMachineId},
+            ${input.activeEpoch},
+            ${input.status},
+            NULL,
+            '2026-01-01T00:00:00.000Z',
+            ${input.activeSwitchId ?? null},
+            ${input.homeMachineId ?? null}
+          )
+          ON CONFLICT(bot_id) DO UPDATE SET
+            active_machine_id = excluded.active_machine_id,
+            active_epoch = excluded.active_epoch,
+            status = excluded.status,
+            pending_switch_id = excluded.pending_switch_id,
+            updated_at = excluded.updated_at,
+            active_switch_id = excluded.active_switch_id,
+            home_machine_id = excluded.home_machine_id
+        `,
+      ),
+    );
+  });
+
+it.live(
+  "syncRemoteChatBinding points Home at B and openHomeChat rebinds locally when the coordinator moves back",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    let launchCount = 0;
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        onLaunch: () =>
+          Effect.sync(() => {
+            launchCount += 1;
+            return ThreadId.make(`thread:local-${launchCount}`);
+          }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const created = yield* conversation.createBot({ name: "Remote binding bot" });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chat.chatId;
+          assert.lengthOf(launched, 1);
+          assert.equal(String(created.homeChat.environmentId), "machine-h");
+          assert.equal(String(created.homeChat.threadId), "thread:local-1");
+
+          yield* setBotCoordinatorState({
+            botId,
+            activeMachineId: "machine-b",
+            activeEpoch: 2,
+            status: "active",
+            activeSwitchId: "switch-b",
+            homeMachineId: "machine-h",
+          });
+          const synced = yield* conversation.syncRemoteChatBinding({
+            botId,
+            chatId,
+            environmentId: EnvironmentId.make("machine-b"),
+            threadId: ThreadId.make("thread:b-home"),
+            generation: 2,
+          });
+          assert.equal(String(synced.environmentId), "machine-b");
+          assert.equal(String(synced.threadId), "thread:b-home");
+          assert.equal(synced.generation, 2);
+          assert.equal(synced.locationState, "ready");
+          const rowsAfterSync = yield* bindingRows(chatId);
+          assert.equal(rowsAfterSync[0]?.environment_id, "machine-b");
+          assert.equal(rowsAfterSync[0]?.thread_id, "thread:b-home");
+          assert.equal(rowsAfterSync[0]?.status, "ready");
+          assert.equal(rowsAfterSync[0]?.is_current, 1);
+          assert.isTrue(rowsAfterSync.slice(1).every((row) => row.is_current === 0));
+
+          // The remote binding is reused without launching a local thread on H.
+          const remoteView = yield* conversation.openHomeChat(botId);
+          assert.equal(String(remoteView.environmentId), "machine-b");
+          assert.equal(String(remoteView.threadId), "thread:b-home");
+          assert.equal(remoteView.locationState, "ready");
+          assert.lengthOf(launched, 1);
+
+          // Moving back to H must not keep returning B's stale thread.
+          yield* setBotCoordinatorState({
+            botId,
+            activeMachineId: "machine-h",
+            activeEpoch: 3,
+            status: "active",
+            activeSwitchId: "switch-back",
+            homeMachineId: "machine-h",
+          });
+          const localView = yield* conversation.openHomeChat(botId);
+          assert.equal(String(localView.environmentId), "machine-h");
+          assert.notEqual(String(localView.threadId), "thread:b-home");
+          assert.equal(localView.locationState, "ready");
+          assert.lengthOf(launched, 2);
+          const localRows = yield* bindingRows(chatId);
+          assert.equal(localRows[0]?.environment_id, "machine-h");
+          assert.equal(localRows[0]?.thread_id, String(localView.threadId));
+          assert.equal(localRows[0]?.status, "ready");
+          assert.equal(localRows[0]?.is_current, 1);
+        }),
+      { environmentId: EnvironmentId.make("machine-h") },
+    );
+  },
+);
+
+it.live(
+  "openSideChat on a moved bot ensures the chat on the peer and never launches locally",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    const requests: Array<{
+      readonly url: string;
+      readonly payload: Record<string, unknown>;
+    }> = [];
+    let respondStatus = 200;
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url: String(url), payload });
+      if (respondStatus !== 200) {
+        return new Response(JSON.stringify({ error: "ensure_chat_handler_not_configured" }), {
+          status: respondStatus,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          chatId: payload["chatId"],
+          environmentId: payload["targetMachineId"],
+          threadId: `thread:b-side-${requests.length}`,
+          generation: payload["generation"],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const peerLinks = {
+      resolve: (_target: EnvironmentId) =>
+        Effect.succeed({
+          link: {} as never,
+          url: "http://peer-b.test",
+          token: "peer-token",
+          capabilities: {} as never,
+          fetchImpl,
+        }),
+    };
+    let launchCount = 0;
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        onLaunch: () =>
+          Effect.sync(() => {
+            launchCount += 1;
+            return ThreadId.make(`thread:local-${launchCount}`);
+          }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const created = yield* conversation.createBot({ name: "Remote side bot" });
+          const botId = created.bot.botId;
+          yield* setBotCoordinatorState({
+            botId,
+            activeMachineId: "machine-b",
+            activeEpoch: 2,
+            status: "active",
+            activeSwitchId: "switch-b",
+            homeMachineId: "machine-h",
+          });
+
+          const side = yield* conversation.openSideChat({ botId, title: "Remote side" });
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.url, "http://peer-b.test/bot-switch/ensure-chat");
+          assert.equal(requests[0]?.payload["chatId"], side.chat.chatId);
+          assert.equal(requests[0]?.payload["chatKind"], "side");
+          assert.equal(requests[0]?.payload["title"], "Remote side");
+          assert.equal(requests[0]?.payload["expectedEpoch"], 2);
+          assert.equal(requests[0]?.payload["switchId"], "switch-b");
+          assert.equal(String(side.environmentId), "machine-b");
+          assert.equal(String(side.threadId), "thread:b-side-1");
+          assert.equal(side.locationState, "ready");
+          assert.lengthOf(launched, 1);
+          const sideRows = yield* bindingRows(side.chat.chatId);
+          assert.equal(sideRows[0]?.environment_id, "machine-b");
+          assert.equal(sideRows[0]?.thread_id, "thread:b-side-1");
+          assert.equal(sideRows[0]?.status, "ready");
+          assert.equal(sideRows[0]?.is_current, 1);
+
+          respondStatus = 501;
+          const failedSide = yield* conversation.openSideChat({ botId, title: "Unsupported side" });
+          assert.equal(failedSide.locationState, "failed");
+          assert.isNull(failedSide.threadId);
+          assert.lengthOf(launched, 1);
+          const failedRows = yield* bindingRows(failedSide.chat.chatId);
+          assert.equal(failedRows[0]?.environment_id, "machine-b");
+          assert.equal(failedRows[0]?.status, "failed");
+          assert.equal(failedRows[0]?.is_current, 0);
+        }),
+      { environmentId: EnvironmentId.make("machine-h"), peerLinks },
+    );
+  },
+);
+
+it.live("an inactive coordinator fails closed instead of launching a local thread", () => {
+  const launched: Array<string> = [];
+  const deleted: Array<string> = [];
+  let launchCount = 0;
+  return withScriptedConversation(
+    {
+      launched,
+      deleted,
+      onLaunch: () =>
+        Effect.sync(() => {
+          launchCount += 1;
+          return ThreadId.make(`thread:local-${launchCount}`);
+        }),
+    },
+    () =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const created = yield* conversation.createBot({ name: "Recovering bot" });
+        const botId = created.bot.botId;
+        yield* setBotCoordinatorState({
+          botId,
+          activeMachineId: "machine-b",
+          activeEpoch: 2,
+          status: "recovering",
+          activeSwitchId: "switch-b",
+          homeMachineId: "machine-h",
+        });
+        const failure = yield* Effect.flip(conversation.openHomeChat(botId));
+        assert.equal(failure._tag, "BotValidationError");
+        assert.include(failure.message, "recovering");
+        assert.include(failure.message, "machine-b");
+        assert.lengthOf(launched, 1);
+        const resetFailure = yield* Effect.flip(conversation.resetHomeChat({ botId }));
+        assert.equal(resetFailure._tag, "BotValidationError");
+        assert.lengthOf(launched, 1);
+      }),
+    { environmentId: EnvironmentId.make("machine-h") },
+  );
+});

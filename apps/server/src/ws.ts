@@ -12,6 +12,7 @@ import {
   KEYBINDINGS_DEFAULTS_DIGEST,
   extractKeybindingOverrides,
 } from "@t3tools/shared/keybindings";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -4327,6 +4328,53 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           );
       });
 
+      const syncMovedHomeChatBinding = Effect.fn("ws.syncMovedHomeChatBinding")(function* (
+        botId: string,
+        result: {
+          readonly toMachineId: string;
+          readonly homeChatId?: string | undefined;
+          readonly homeThreadId?: string | undefined;
+        },
+      ) {
+        if (result.homeChatId === undefined || result.homeThreadId === undefined) return null;
+        const synced = yield* botConversation
+          .syncRemoteChatBinding({
+            botId,
+            chatId: result.homeChatId,
+            environmentId: EnvironmentId.make(result.toMachineId),
+            threadId: ThreadId.make(result.homeThreadId),
+          })
+          .pipe(
+            Effect.map((view) => ({ ok: true as const, view })),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning(
+                    "Bot move committed but remote Home chat binding could not be synced",
+                    {
+                      botId,
+                      chatId: result.homeChatId,
+                      toMachineId: result.toMachineId,
+                      cause,
+                    },
+                  ).pipe(Effect.as({ ok: false as const, view: null })),
+            ),
+          );
+        return synced.ok ? synced.view : null;
+      });
+
+      const openHomeChatBestEffort = (botId: string) =>
+        botConversation.openHomeChat(botId).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot Home chat could not be opened on its active coordinator", {
+                  botId,
+                  cause,
+                }).pipe(Effect.as(null)),
+          ),
+        );
+
       const botHandlers = BotOnlyWsRpcGroup.of({
         [WS_METHODS.botList]: () =>
           botRead(botRepository.listBots()).pipe(
@@ -4374,6 +4422,69 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   : { modelSelection: input.modelSelection }),
               });
               yield* registerLocalCoordinator(created.bot.botId);
+              const targetMachineId = (
+                input.defaultMachine ??
+                input.preferredEnvironmentId ??
+                ""
+              ).trim();
+              if (targetMachineId.length > 0 && targetMachineId !== String(currentEnvironmentId)) {
+                const linked = yield* peerLinks.resolve(EnvironmentId.make(targetMachineId)).pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                );
+                if (!linked) {
+                  yield* Effect.logWarning(
+                    "Bot created on this machine; its default machine is not reachable, keeping it local",
+                    { botId: created.bot.botId, targetMachineId },
+                  );
+                  return created;
+                }
+                const state = yield* botCoordinatorSwitch
+                  .getCoordinatorState(created.bot.botId)
+                  .pipe(
+                    Effect.orElseSucceed(() =>
+                      Option.none<BotCoordinatorSwitch.CoordinatorState>(),
+                    ),
+                  );
+                const activeMachineId = Option.isSome(state)
+                  ? state.value.activeMachineId
+                  : String(currentEnvironmentId);
+                if (activeMachineId === targetMachineId) {
+                  const homeChat = yield* openHomeChatBestEffort(created.bot.botId);
+                  return homeChat === null ? created : { ...created, homeChat };
+                }
+                if (activeMachineId === String(currentEnvironmentId)) {
+                  const switchId = yield* random.uuidV4().pipe(Effect.orDie);
+                  const peerTransport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({
+                    peerLinks,
+                    environmentId: currentEnvironmentId,
+                  });
+                  const moved = yield* botCoordinatorSwitch
+                    .moveBot({
+                      botId: created.bot.botId,
+                      targetMachineId: EnvironmentId.make(targetMachineId),
+                      switchId,
+                      homeSnapshot: botHomeSnapshot,
+                      peerTransport,
+                    })
+                    .pipe(
+                      Effect.map((result) => ({ ok: true as const, result })),
+                      Effect.catchCause((cause) =>
+                        Cause.hasInterruptsOnly(cause)
+                          ? Effect.interrupt
+                          : Effect.logWarning(
+                              "Bot created on this machine but could not move to its default machine",
+                              { botId: created.bot.botId, targetMachineId, cause },
+                            ).pipe(Effect.as({ ok: false as const, result: null })),
+                      ),
+                    );
+                  if (!moved.ok || moved.result === null) return created;
+                  const synced = yield* syncMovedHomeChatBinding(created.bot.botId, moved.result);
+                  if (synced !== null) return { ...created, homeChat: synced };
+                  const homeChat = yield* openHomeChatBestEffort(created.bot.botId);
+                  return homeChat === null ? created : { ...created, homeChat };
+                }
+              }
               return created;
             }),
           ).pipe(
@@ -5146,40 +5257,36 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   startedRunId: null,
                 };
               }
-              // Starting the accepted work on Home is best effort: accepting still succeeds.
+              // Starting the accepted work on the active coordinator is best effort: accepting still succeeds.
               const started = yield* Effect.gen(function* () {
-                const home = yield* botConversation.openHomeChat(suggestion.botId);
-                if (home.threadId === null) return null;
-                const sent = yield* BotRuntimeLayer.sendBotThreadTurn(
-                  {
-                    threadManagement,
-                    threadControl,
-                    conversation: botConversation,
-                    database: botDatabase,
-                  },
-                  {
-                    environmentId: currentEnvironmentId,
-                    botId: suggestion.botId,
-                    threadId: String(home.threadId),
-                    text: ask,
-                    commandId: `bot-suggestion-start:${suggestion.suggestionId}`,
-                    messageId: `bot-suggestion-start-message:${suggestion.suggestionId}`,
-                    mode: "queue",
-                    createdBy: "user",
-                    allowInitialBind: true,
-                  },
-                );
+                const chats = yield* botRepository.listChats(suggestion.botId);
+                const home =
+                  chats.find((chat) => chat.kind === "home" && chat.status === "open") ??
+                  chats.find((chat) => chat.kind === "home");
+                if (home === undefined) return null;
+                const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+                  botId: suggestion.botId,
+                  chatId: home.chatId,
+                  commandId: `bot-suggestion-start:${suggestion.suggestionId}`,
+                  text: ask,
+                  source: "owner",
+                });
                 return {
-                  threadId: home.threadId,
-                  runId: sent.run?.id === undefined ? null : RunId.make(String(sent.run.id)),
+                  threadId: ThreadId.make(result.threadId),
+                  runId: RunId.make(result.runId),
                 };
               }).pipe(
                 Effect.catchCause((cause) =>
-                  Effect.logWarning("Accepted suggestion could not start on the Home chat", {
-                    botId: suggestion.botId,
-                    suggestionId: suggestion.suggestionId,
-                    cause,
-                  }).pipe(Effect.as(null)),
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning(
+                        "Accepted suggestion could not start on the active coordinator",
+                        {
+                          botId: suggestion.botId,
+                          suggestionId: suggestion.suggestionId,
+                          cause,
+                        },
+                      ).pipe(Effect.as(null)),
                 ),
               );
               return {
@@ -5498,6 +5605,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   ? {}
                   : { requiredRepoPaths: input.requiredRepoPaths }),
               });
+              yield* syncMovedHomeChatBinding(input.botId, result);
               return {
                 replayed: result.replayed,
                 botId: BotId.make(result.botId),

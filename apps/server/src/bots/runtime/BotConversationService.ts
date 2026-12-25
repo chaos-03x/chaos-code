@@ -44,7 +44,9 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
 import * as BotService from "./BotService.ts";
+import * as BotTurnRouter from "./BotTurnRouter.ts";
 
 export class BotConversationError extends Schema.TaggedError<BotConversationError>()(
   "BotConversationError",
@@ -153,6 +155,26 @@ export class BotConversationService extends Context.Service<
       chatId: string,
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
     /**
+     * Activation-only chat readiness on the machine that is taking over as coordinator. The
+     * coordinator row is still `recovering` while its Home chat is materialized, so this path
+     * accepts a local recovering row and refuses every other inactive state.
+     */
+    readonly ensureActivationChatReady: (
+      botId: string,
+      chatId: string,
+    ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    /**
+     * Records a binding another machine reported ready (for example the target of a committed
+     * bot move) without launching any local thread.
+     */
+    readonly syncRemoteChatBinding: (input: {
+      readonly botId: string;
+      readonly chatId: string;
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly generation?: number | undefined;
+    }) => Effect.Effect<BotChatLocationView, BotConversationError>;
+    /**
      * A bot's own background chat, one per kind, kept apart from Home. It always launches at
      * `approval-required`/`plan`: a proactive run may not write or escalate on its own.
      */
@@ -245,6 +267,47 @@ const storageError = (operation: string, cause: unknown): BotRepository.BotRepos
   isBotRepositoryStorageError(cause) || BotRepository.isBotRepositoryDomainError(cause)
     ? cause
     : new BotRepository.BotRepositoryStorageError({ operation, cause });
+
+const peerFailureToBotCoreFailure = (cause: unknown): BotCoreFailure => {
+  const record =
+    typeof cause === "object" && cause !== null
+      ? (cause as { readonly code?: unknown; readonly reason?: unknown })
+      : undefined;
+  const code = typeof record?.code === "string" ? record.code : "";
+  const message =
+    typeof record?.reason === "string" && record.reason.length > 0
+      ? record.reason
+      : errorMessageOf(cause);
+  switch (code) {
+    case "timeout":
+    case "unreachable":
+    case "no_peer_link":
+    case "no_peer_links":
+      return { code: "target_offline", message, retryable: true };
+    case "http_501":
+    case "ensure_chat_handler_not_configured":
+    case "not_found":
+      return { code: "missing_capability", message, retryable: false };
+    case "epoch_stale":
+    case "coordinator_not_active":
+    case "coordinator_unavailable":
+    case "wrong_machine":
+    case "coordinator_changed":
+      return { code: "stale_identity", message, retryable: false };
+    case "invalid_request":
+    case "invalid_chat_id":
+    case "invalid_generation":
+    case "invalid_epoch":
+    case "invalid_title":
+    case "invalid_thread_id":
+    case "chat_id_mismatch":
+    case "environment_mismatch":
+    case "redirect_refused":
+      return { code: "invalid_request", message, retryable: false };
+    default:
+      return { code: "unknown_outcome", message, retryable: true };
+  }
+};
 
 interface ChatBindingRow {
   readonly chat_id: string;
@@ -900,6 +963,192 @@ const make = Effect.gen(function* () {
       : Number(existing.generation);
   };
 
+  const syncRemoteChatBinding: BotConversationService["Service"]["syncRemoteChatBinding"] =
+    Effect.fn("BotConversationService.syncRemoteChatBinding")(function* (input) {
+      const environmentId = String(input.environmentId).trim();
+      const threadId = String(input.threadId).trim();
+      if (threadId.length === 0) {
+        return yield* new BotConversationError({
+          operation: "syncRemoteChatBinding",
+          message: "threadId must not be empty",
+        });
+      }
+      if (environmentId.length === 0) {
+        return yield* new BotConversationError({
+          operation: "syncRemoteChatBinding",
+          message: "environmentId must not be empty",
+        });
+      }
+      if (
+        input.generation !== undefined &&
+        (!Number.isInteger(input.generation) || input.generation < 1)
+      ) {
+        return yield* new BotConversationError({
+          operation: "syncRemoteChatBinding",
+          message: "generation must be a positive integer",
+        });
+      }
+      const result = yield* run(
+        "syncRemoteChatBinding",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const chatRows = yield* sql<ChatRow>`
+              SELECT
+                chat_id,
+                bot_id,
+                kind,
+                title,
+                status,
+                parent_chat_id,
+                metadata_json,
+                created_epoch,
+                created_at,
+                updated_at,
+                archived_at,
+                closed_at
+              FROM chats
+              WHERE chat_id = ${input.chatId}
+              LIMIT 1
+            `;
+            const chatRow = chatRows[0];
+            if (chatRow === undefined || chatRow.bot_id !== input.botId) {
+              return { kind: "missing" as const };
+            }
+            const existingRows = yield* sql<ChatBindingRow>`
+              SELECT
+                chat_id,
+                generation,
+                bot_id,
+                environment_id,
+                thread_id,
+                status,
+                operation_id,
+                is_current,
+                failure_json,
+                created_at,
+                updated_at
+              FROM chat_bindings
+              WHERE chat_id = ${input.chatId}
+              ORDER BY generation DESC
+              LIMIT 1
+            `;
+            const existing = existingRows[0];
+            const sameTarget =
+              existing !== undefined &&
+              existing.environment_id === environmentId &&
+              existing.thread_id === threadId &&
+              existing.status === "ready" &&
+              existing.is_current === 1;
+            const nextGeneration =
+              input.generation ??
+              (sameTarget ? Number(existing.generation) : nextGenerationFor(existing));
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              UPDATE chat_bindings
+              SET is_current = 0, updated_at = ${nowIso}
+              WHERE chat_id = ${input.chatId} AND is_current = 1
+            `;
+            yield* sql`
+              UPDATE chat_bindings
+              SET is_current = 0, updated_at = ${nowIso}
+              WHERE environment_id = ${environmentId}
+                AND thread_id = ${threadId}
+                AND is_current = 1
+                AND chat_id <> ${input.chatId}
+            `;
+            const operationId = bindingOperationId(input.chatId, nextGeneration);
+            yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id,
+                generation,
+                bot_id,
+                environment_id,
+                thread_id,
+                status,
+                operation_id,
+                is_current,
+                failure_json,
+                created_at,
+                updated_at
+              ) VALUES (
+                ${input.chatId},
+                ${nextGeneration},
+                ${input.botId},
+                ${environmentId},
+                ${threadId},
+                'ready',
+                ${operationId},
+                1,
+                NULL,
+                ${nowIso},
+                ${nowIso}
+              )
+              ON CONFLICT (chat_id, generation) DO UPDATE SET
+                environment_id = excluded.environment_id,
+                thread_id = excluded.thread_id,
+                status = 'ready',
+                operation_id = excluded.operation_id,
+                is_current = 1,
+                failure_json = NULL,
+                updated_at = excluded.updated_at
+            `;
+            const metadata = {
+              ...parseMetadata(chatRow.metadata_json),
+              environmentId,
+              threadId,
+              generation: nextGeneration,
+              locationState: "ready" as const,
+            };
+            yield* sql`
+              UPDATE chats
+              SET metadata_json = ${encodeJson(metadata)}, updated_at = ${nowIso}
+              WHERE chat_id = ${input.chatId}
+            `;
+            yield* appendChatChange(sql, input.botId, input.chatId, nextGeneration, nowIso);
+            const updatedRows = yield* sql<ChatBindingRow>`
+              SELECT
+                chat_id,
+                generation,
+                bot_id,
+                environment_id,
+                thread_id,
+                status,
+                operation_id,
+                is_current,
+                failure_json,
+                created_at,
+                updated_at
+              FROM chat_bindings
+              WHERE chat_id = ${input.chatId}
+              ORDER BY generation DESC
+              LIMIT 1
+            `;
+            return {
+              kind: "ok" as const,
+              chat: toChatRecord(chatRow),
+              row: updatedRows[0],
+            };
+          }),
+        ),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BotConversationError({
+              operation: "syncRemoteChatBinding",
+              message: errorMessageOf(cause),
+              cause,
+            }),
+        ),
+      );
+      if (result.kind === "missing") {
+        return yield* new BotConversationError({
+          operation: "syncRemoteChatBinding",
+          message: `Chat ${input.chatId} was not found for bot ${input.botId}.`,
+        });
+      }
+      return viewFor(result.chat, result.row);
+    });
+
   const ensureChatThreadReady = Effect.fn("BotConversationService.ensureChatThreadReady")(
     function* (input: {
       readonly bot: BotRepository.BotRecord;
@@ -908,18 +1157,109 @@ const make = Effect.gen(function* () {
       readonly preferredModelSelection: ModelSelection | undefined;
       readonly runtimeMode?: RuntimeMode | undefined;
       readonly interactionMode?: ProviderInteractionMode | undefined;
+      readonly allowRecoveringLocalCoordinator?: boolean | undefined;
     }) {
       const existing = yield* readBindingRow(input.chat.chatId);
+      const localEnvironmentId = yield* resolveLocalEnvironmentId();
+      const authority = yield* BotTurnRouter.resolveAuthoritativeChatTarget({
+        database,
+        localEnvironmentId,
+        botId: input.bot.botId,
+      }).pipe(Effect.mapError((cause) => storageError("readBotCoordinatorAuthority", cause)));
+      let effectiveAuthority = authority;
+      if (authority.kind === "inactive" && input.allowRecoveringLocalCoordinator === true) {
+        const coordinator = yield* BotTurnRouter.readBotCoordinatorStateFailClosed(
+          database,
+          input.bot.botId,
+        ).pipe(Effect.mapError((cause) => storageError("readBotCoordinatorAuthority", cause)));
+        if (
+          coordinator !== null &&
+          coordinator.status === "recovering" &&
+          coordinator.activeMachineId === String(localEnvironmentId)
+        ) {
+          effectiveAuthority = {
+            kind: "local",
+            epoch: coordinator.activeEpoch,
+            switchId: coordinator.activeSwitchId,
+          };
+        }
+      }
+      if (effectiveAuthority.kind === "inactive") {
+        return yield* new BotRepository.BotValidationError({
+          field: "botId",
+          reason: `bot ${input.bot.botId} coordinator is inactive (${effectiveAuthority.status} on ${effectiveAuthority.machineId || "unknown"}): ${effectiveAuthority.reason}`,
+        });
+      }
+      if (effectiveAuthority.kind === "remote") {
+        if (
+          existing !== undefined &&
+          existing.status === "ready" &&
+          existing.is_current === 1 &&
+          existing.environment_id === effectiveAuthority.machineId &&
+          existing.thread_id.trim().length > 0 &&
+          Number(existing.generation) === input.generation
+        ) {
+          return viewFor(input.chat, existing);
+        }
+        const remoteEnvironmentId = EnvironmentId.make(effectiveAuthority.machineId);
+        yield* markPreparing({
+          chat: input.chat,
+          generation: input.generation,
+          environmentId: remoteEnvironmentId,
+        });
+        const preferredModelSelection =
+          input.preferredModelSelection ?? modelSelectionFromMetadata(input.chat.metadata);
+        const ensured = yield* BotHomeAuthorityClient.ensureRemoteChatOnPeer({
+          localMachineId: String(localEnvironmentId),
+          targetMachineId: effectiveAuthority.machineId,
+          botId: input.bot.botId,
+          chatId: input.chat.chatId,
+          chatKind:
+            input.chat.kind === "home" ? "home" : input.chat.kind === "group" ? "group" : "side",
+          title: input.chat.title,
+          metadata: input.chat.metadata,
+          generation: input.generation,
+          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+          ...(input.interactionMode === undefined
+            ? {}
+            : { interactionMode: input.interactionMode }),
+          expectedEpoch: effectiveAuthority.epoch,
+          switchId: effectiveAuthority.switchId,
+        }).pipe(Effect.exit);
+        if (Exit.isFailure(ensured)) {
+          if (Cause.hasInterruptsOnly(ensured.cause)) return yield* Effect.interrupt;
+          const cause = Cause.squash(ensured.cause);
+          yield* markFailed({
+            chat: input.chat,
+            generation: input.generation,
+            environmentId: remoteEnvironmentId,
+            failure: peerFailureToBotCoreFailure(cause),
+          });
+          const row = yield* readBindingRow(input.chat.chatId);
+          return viewFor(input.chat, row);
+        }
+        const remote = ensured.value;
+        yield* markReady({
+          chat: input.chat,
+          generation: input.generation,
+          environmentId: EnvironmentId.make(remote.environmentId),
+          threadId: ThreadId.make(remote.threadId),
+          modelSelection: preferredModelSelection,
+        });
+        const row = yield* readBindingRow(input.chat.chatId);
+        return viewFor(input.chat, row);
+      }
       if (
         existing !== undefined &&
         existing.status === "ready" &&
         existing.is_current === 1 &&
+        existing.environment_id === String(localEnvironmentId) &&
         existing.thread_id.trim().length > 0 &&
         Number(existing.generation) === input.generation
       ) {
         return viewFor(input.chat, existing);
       }
-      const environmentId = yield* resolveLocalEnvironmentId();
+      const environmentId = localEnvironmentId;
       yield* markPreparing({
         chat: input.chat,
         generation: input.generation,
@@ -1091,14 +1431,6 @@ const make = Effect.gen(function* () {
           });
         }
         const existing = yield* readBindingRow(chatId);
-        if (
-          existing !== undefined &&
-          existing.status === "ready" &&
-          existing.is_current === 1 &&
-          existing.thread_id.trim().length > 0
-        ) {
-          return viewFor(chat, existing);
-        }
         const generation = nextGenerationFor(existing);
         return yield* ensureChatThreadReady({
           bot,
@@ -1109,6 +1441,36 @@ const make = Effect.gen(function* () {
       }),
     );
   });
+
+  const ensureActivationChatReady: BotConversationService["Service"]["ensureActivationChatReady"] =
+    Effect.fn("BotConversationService.ensureActivationChatReady")(function* (botId, chatId) {
+      return yield* withChatReadyLock(
+        chatId,
+        Effect.gen(function* () {
+          const bot = yield* repository.getBot(botId);
+          const chats = yield* repository.listChats(botId);
+          const chat = chats.find((candidate) => candidate.chatId === chatId);
+          if (chat === undefined) {
+            return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
+          }
+          if (chat.status !== "open") {
+            return yield* new BotRepository.BotValidationError({
+              field: "chatId",
+              reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
+            });
+          }
+          const existing = yield* readBindingRow(chatId);
+          const generation = nextGenerationFor(existing);
+          return yield* ensureChatThreadReady({
+            bot,
+            chat,
+            generation,
+            preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
+            allowRecoveringLocalCoordinator: true,
+          });
+        }),
+      );
+    });
 
   /** Where each proactive kind's chat lives: its id, title and the session mode it runs under. */
   const PROACTIVE_CHATS = {
@@ -1151,14 +1513,6 @@ const make = Effect.gen(function* () {
           const chat = yield* ensureProactiveChat(botId, kind);
           const existing = yield* readBindingRow(chatId);
           if (chat.status !== "open") {
-            return viewFor(chat, existing);
-          }
-          if (
-            existing !== undefined &&
-            existing.status === "ready" &&
-            existing.is_current === 1 &&
-            existing.thread_id.trim().length > 0
-          ) {
             return viewFor(chat, existing);
           }
           return yield* ensureChatThreadReady({
@@ -1222,10 +1576,111 @@ const make = Effect.gen(function* () {
         reason: "chat already exists",
       });
     }
-    const environmentId = yield* resolveLocalEnvironmentId();
+    const localEnvironmentId = yield* resolveLocalEnvironmentId();
+    const authority = yield* BotTurnRouter.resolveAuthoritativeChatTarget({
+      database,
+      localEnvironmentId,
+      botId: input.botId,
+    }).pipe(Effect.mapError((cause) => storageError("readBotCoordinatorAuthority", cause)));
+    if (authority.kind === "inactive") {
+      return yield* new BotRepository.BotValidationError({
+        field: "botId",
+        reason: `bot ${input.botId} coordinator is inactive (${authority.status} on ${authority.machineId || "unknown"}): ${authority.reason}`,
+      });
+    }
     const preferredModelSelection =
       (currentHome === undefined ? undefined : modelSelectionFromMetadata(currentHome.metadata)) ??
       (yield* resolveDefaultModelSelection());
+    const title = trimOrNull(input.title) ?? HOME_CHAT_TITLE;
+    if (authority.kind === "remote") {
+      yield* run(
+        "swapHomeChat",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            if (currentHome !== undefined) {
+              yield* sql`
+                UPDATE chats
+                SET status = 'archived', archived_at = ${nowIso}, updated_at = ${nowIso}
+                WHERE chat_id = ${currentHome.chatId}
+              `;
+              yield* sql`
+                UPDATE chat_bindings
+                SET status = 'superseded', is_current = 0, updated_at = ${nowIso}
+                WHERE chat_id = ${currentHome.chatId}
+                  AND status NOT IN ('closed', 'superseded')
+              `;
+              yield* appendChatChange(
+                sql,
+                input.botId,
+                currentHome.chatId,
+                currentHome.createdEpoch,
+                nowIso,
+              );
+            }
+            const metadata = {
+              ...input.metadata,
+              generation: 1,
+              ...(preferredModelSelection === undefined
+                ? {}
+                : { modelSelection: preferredModelSelection }),
+            };
+            yield* sql`
+              INSERT INTO chats (
+                chat_id,
+                bot_id,
+                kind,
+                title,
+                status,
+                parent_chat_id,
+                metadata_json,
+                created_epoch,
+                created_at,
+                updated_at,
+                archived_at,
+                closed_at
+              ) VALUES (
+                ${newChatId},
+                ${input.botId},
+                'home',
+                ${title},
+                'open',
+                NULL,
+                ${encodeJson(metadata)},
+                ${bot.activeEpoch},
+                ${nowIso},
+                ${nowIso},
+                NULL,
+                NULL
+              )
+            `;
+            yield* appendChatChange(sql, input.botId, newChatId, 1, nowIso);
+          }),
+        ),
+      );
+      const updatedChats = yield* repository.listChats(input.botId);
+      const newHome = updatedChats.find((chat) => chat.chatId === newChatId);
+      if (newHome === undefined) {
+        return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: newChatId });
+      }
+      const archived =
+        currentHome === undefined
+          ? null
+          : (updatedChats.find((chat) => chat.chatId === currentHome.chatId) ?? null);
+      const existingBinding = yield* readBindingRow(newChatId);
+      const homeChat = yield* ensureChatThreadReady({
+        bot,
+        chat: newHome,
+        generation: nextGenerationFor(existingBinding),
+        preferredModelSelection,
+      });
+      const archivedRow = archived === null ? undefined : yield* readBindingRow(archived.chatId);
+      return {
+        archivedChat: archived === null ? null : viewFor(archived, archivedRow),
+        homeChat,
+      } satisfies BotHomeChatResetResult;
+    }
+    const environmentId = localEnvironmentId;
     const outcome = yield* launchChatThread({
       bot,
       chatId: newChatId,
@@ -1240,7 +1695,6 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const title = trimOrNull(input.title) ?? HOME_CHAT_TITLE;
     yield* run(
       "swapHomeChat",
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -1648,6 +2102,8 @@ const make = Effect.gen(function* () {
     openHomeChat,
     openSideChat,
     ensureChatReady,
+    ensureActivationChatReady,
+    syncRemoteChatBinding,
     ensureProactiveChatReady,
     ensureProactiveChat,
     ensureGroupChatReady,

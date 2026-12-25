@@ -180,6 +180,7 @@ import {
   createBotRpcClientPool,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
+  resolveBotHomeThreadTarget,
   resolveBotThreadHomeTarget,
 } from "./useMobileBots";
 
@@ -905,6 +906,81 @@ describe("bot native chat thread binding", () => {
     expect(
       botChatThreadState({ environmentId: ENVIRONMENT_ID, threadId: THREAD_ID }).locationState,
     ).toBe("ready");
+  });
+});
+
+describe("cross-machine mobile bot chat bindings", () => {
+  const PEER_ENV = EnvironmentId.make("environment:peer-b");
+  const PEER_HOME_THREAD = ThreadId.make("thread-b-home");
+  const PEER_SIDE_THREAD = ThreadId.make("thread-b-side");
+
+  it("resolves a moved Bot's Home and side chats to the coordinator environment, not the Home server", async () => {
+    const resolved = await resolveBotHomeThreadTarget(ENVIRONMENT_ID, BOT_ID, {
+      invoke: async () => ({
+        ok: true,
+        value: {
+          homeChat: snapshotChat({
+            environmentId: PEER_ENV,
+            threadId: PEER_HOME_THREAD,
+            locationState: "ready",
+          }),
+        },
+      }),
+    });
+    expect(resolved).toEqual({
+      ok: true,
+      value: { environmentId: PEER_ENV, threadId: PEER_HOME_THREAD },
+    });
+
+    const snapshot = botHomeSnapshotFromView(
+      workspaceSnapshot({
+        homeChat: snapshotChat({ environmentId: PEER_ENV, threadId: PEER_HOME_THREAD }),
+        chats: [
+          snapshotChat({ environmentId: PEER_ENV, threadId: PEER_HOME_THREAD }),
+          snapshotChat({
+            chatId: "chat-side",
+            kind: "side",
+            title: "Side",
+            environmentId: PEER_ENV,
+            threadId: PEER_SIDE_THREAD,
+          }),
+        ],
+      }),
+    );
+    expect(snapshot.homeChat.environmentId).toBe(PEER_ENV);
+    expect(botChatThreadState(snapshot.homeChat)).toEqual({
+      target: { environmentId: PEER_ENV, threadId: PEER_HOME_THREAD },
+      locationState: "ready",
+    });
+    expect(botChatThreadState(snapshot.sideChats[0]!)).toEqual({
+      target: { environmentId: PEER_ENV, threadId: PEER_SIDE_THREAD },
+      locationState: "ready",
+    });
+
+    const threadTarget = await resolveBotThreadHomeTarget(PEER_ENV, PEER_HOME_THREAD, {
+      invoke: async () => ({
+        ok: true,
+        value: { match: { botId: String(BOT_ID), chatId: "chat-home", kind: "home" } },
+      }),
+    });
+    expect(threadTarget).toEqual({ botId: String(BOT_ID), environmentId: String(PEER_ENV) });
+  });
+
+  it("clears stale home and side thread refs on moveBot and refreshes the workspace", () => {
+    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    const moveBot = hook.slice(
+      hook.indexOf("const moveBot = async"),
+      hook.indexOf("\n  };\n", hook.indexOf("const moveBot = async")),
+    );
+    expect(moveBot).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
+    expect(moveBot).toContain("setHomeChat(null)");
+    expect(moveBot).toContain("setSideChats([])");
+    expect(moveBot).toContain("refresh()");
+
+    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
+    expect(screen).toContain("botChatThreadState(props.chat)");
+    expect(screen).toContain("environmentId: String(target.environmentId)");
+    expect(screen).toContain("threadId: String(target.threadId)");
   });
 });
 

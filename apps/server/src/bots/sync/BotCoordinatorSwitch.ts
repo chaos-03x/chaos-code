@@ -1565,6 +1565,8 @@ export const MoveBotResultSchema = Schema.Struct({
   materializedDir: Schema.String,
   verifiedFiles: Schema.Int,
   revokedSource: Schema.Boolean,
+  homeChatId: Schema.optional(Schema.String),
+  homeThreadId: Schema.optional(Schema.String),
   state: Schema.Struct({
     botId: Schema.String,
     activeMachineId: Schema.String,
@@ -3879,6 +3881,14 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
             );
 
     const finalState = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
+    const homeChatId =
+      typeof commitResult.homeChatId === "string" && commitResult.homeChatId.trim().length > 0
+        ? commitResult.homeChatId
+        : undefined;
+    const homeThreadId =
+      typeof commitResult.homeThreadId === "string" && commitResult.homeThreadId.trim().length > 0
+        ? commitResult.homeThreadId
+        : undefined;
     const result = {
       replayed: false,
       botId: input.botId,
@@ -3891,6 +3901,8 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       materializedDir: commitResult.materializedDir || transfer.materializedDir,
       verifiedFiles: commitResult.verifiedFiles || transfer.verifiedFiles,
       revokedSource,
+      ...(homeChatId === undefined ? {} : { homeChatId }),
+      ...(homeThreadId === undefined ? {} : { homeThreadId }),
       state: finalState,
       preflight,
     } satisfies MoveBotResult;

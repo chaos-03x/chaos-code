@@ -1634,6 +1634,249 @@ it.effect("persists the target command id before dispatch and refuses to overwri
 );
 
 it.effect(
+  "claimPending claims Home authority rows across target environment and epoch while fencing coordinator rows",
+  () =>
+    runTest((filename) =>
+      Effect.gen(function* () {
+        yield* initDb(filename);
+        const homeRemote = makeAction({
+          actionId: "action-home-remote",
+          idempotencyKey: "key-home-remote",
+          targetEnvironmentId: "env-B",
+          targetThreadId: "thread-B",
+          botEpoch: 1,
+          authority: "home",
+        });
+        const homeRemoteById = makeAction({
+          actionId: "action-home-remote-by-id",
+          idempotencyKey: "key-home-remote-by-id",
+          targetEnvironmentId: "env-B",
+          targetThreadId: "thread-B",
+          botEpoch: 1,
+          authority: "home",
+        });
+        const coordinatorRemote = makeAction({
+          actionId: "action-coord-remote",
+          idempotencyKey: "key-coord-remote",
+          targetEnvironmentId: "env-B",
+          targetThreadId: "thread-B",
+          botEpoch: 2,
+        });
+        const coordinatorLocalStale = makeAction({
+          actionId: "action-coord-local-stale",
+          idempotencyKey: "key-coord-local-stale",
+          targetEnvironmentId: "env-A",
+          targetThreadId: "thread-A",
+          botEpoch: 1,
+        });
+        yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            for (const action of [homeRemote, coordinatorRemote, coordinatorLocalStale]) {
+              yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+            }
+          }),
+        );
+
+        const claimed = yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            return yield* outbox.claimPending({ botId: "bot-1", targetEnvironmentId: "env-A" }, 2, {
+              includeHomeAuthority: true,
+            });
+          }),
+        );
+        assert.deepEqual(
+          claimed.map((item) => [item.actionId, item.authority]),
+          [[homeRemote.actionId, "home"]],
+        );
+        assert.equal((yield* getAction(filename, homeRemote.actionId)).status, "claimed");
+        assert.equal((yield* getAction(filename, coordinatorRemote.actionId)).status, "pending");
+        const stale = yield* getAction(filename, coordinatorLocalStale.actionId);
+        assert.equal(stale.status, "frozen_unknown");
+
+        yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            yield* outbox.enqueueWithBusinessEffect(homeRemoteById, Effect.void);
+          }),
+        );
+        const claimedById = yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            return yield* outbox.claimPending(
+              { actionId: homeRemoteById.actionId, targetEnvironmentId: "env-A" },
+              2,
+              { includeHomeAuthority: true },
+            );
+          }),
+        );
+        assert.deepEqual(
+          claimedById.map((item) => item.actionId),
+          [homeRemoteById.actionId],
+        );
+
+        const coordinatorMismatch = yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            return yield* Effect.flip(
+              outbox.claimPending(
+                { actionId: coordinatorRemote.actionId, targetEnvironmentId: "env-A" },
+                2,
+                { includeHomeAuthority: true },
+              ),
+            );
+          }),
+        );
+        assert.equal(coordinatorMismatch._tag, "BotOutboxEnvironmentMismatchError");
+      }),
+    ),
+);
+
+it.effect(
+  "cancelPendingCoordinatorWakeActions spares unexpired claims and cancels pending or expired claims",
+  () =>
+    runTest((filename) =>
+      Effect.gen(function* () {
+        yield* initDb(filename);
+        const wakeType = Outbox.BOT_FIRST_GREETING_COMMAND_TYPE;
+        const pending = makeAction({
+          actionId: "action-cancel-pending",
+          idempotencyKey: "key-cancel-pending",
+          commandType: wakeType,
+        });
+        const claimedUnexpired = makeAction({
+          actionId: "action-cancel-claimed-live",
+          idempotencyKey: "key-cancel-claimed-live",
+          commandType: wakeType,
+        });
+        const claimedExpired = makeAction({
+          actionId: "action-cancel-claimed-expired",
+          idempotencyKey: "key-cancel-claimed-expired",
+          commandType: wakeType,
+        });
+        const claimedWithoutLease = makeAction({
+          actionId: "action-cancel-claimed-no-lease",
+          idempotencyKey: "key-cancel-claimed-no-lease",
+          commandType: wakeType,
+        });
+        yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            for (const action of [pending, claimedUnexpired, claimedExpired, claimedWithoutLease]) {
+              yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+            }
+            yield* outbox.claimPending(claimedUnexpired.actionId, 1, { leaseId: "lease-live" });
+            yield* outbox.claimPending(claimedExpired.actionId, 1, { leaseId: "lease-expired" });
+            yield* outbox.claimPending(claimedWithoutLease.actionId, 1, {
+              leaseId: "lease-none",
+            });
+          }),
+        );
+        yield* withSqlite(
+          filename,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET lease_expires_at = '2026-06-01T00:01:00.000Z'
+              WHERE action_id = ${claimedUnexpired.actionId}
+            `;
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET lease_expires_at = '2026-06-01T00:00:00.000Z'
+              WHERE action_id = ${claimedExpired.actionId}
+            `;
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET lease_expires_at = NULL
+              WHERE action_id = ${claimedWithoutLease.actionId}
+            `;
+          }),
+        );
+        const cancelled = yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            return yield* outbox.cancelPendingCoordinatorWakeActions({
+              botId: "bot-1",
+              commandTypes: [wakeType],
+              reason: "coordinator moved",
+              nowIso: "2026-06-01T00:00:00.000Z",
+              authority: "coordinator",
+            });
+          }),
+        );
+        assert.deepEqual(
+          cancelled.map((item) => item.actionId).sort(),
+          [claimedExpired.actionId, claimedWithoutLease.actionId, pending.actionId].sort(),
+        );
+        assert.equal((yield* getAction(filename, pending.actionId)).status, "cancelled");
+        assert.equal((yield* getAction(filename, claimedExpired.actionId)).status, "cancelled");
+        assert.equal(
+          (yield* getAction(filename, claimedWithoutLease.actionId)).status,
+          "cancelled",
+        );
+        const live = yield* getAction(filename, claimedUnexpired.actionId);
+        assert.equal(live.status, "claimed");
+        assert.equal(live.leaseId, "lease-live");
+      }),
+    ),
+);
+
+it.effect("cancelPendingCoordinatorWakeActions with coordinator authority spares Home rows", () =>
+  runTest((filename) =>
+    Effect.gen(function* () {
+      yield* initDb(filename);
+      const wakeType = Outbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE;
+      const coordinatorAction = makeAction({
+        actionId: "action-wake-coordinator",
+        idempotencyKey: "key-wake-coordinator",
+        commandType: wakeType,
+      });
+      const homeAction = makeAction({
+        actionId: "action-wake-home",
+        idempotencyKey: "key-wake-home",
+        commandType: wakeType,
+        authority: "home",
+      });
+      yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          yield* outbox.enqueueWithBusinessEffect(coordinatorAction, Effect.void);
+          yield* outbox.enqueueWithBusinessEffect(homeAction, Effect.void);
+        }),
+      );
+      const cancelled = yield* withOutbox(
+        filename,
+        Effect.gen(function* () {
+          const outbox = yield* Outbox.BotActionOutbox;
+          return yield* outbox.cancelPendingCoordinatorWakeActions({
+            botId: "bot-1",
+            reason: "coordinator moved",
+            nowIso: "2026-06-01T00:00:00.000Z",
+            authority: "coordinator",
+          });
+        }),
+      );
+      assert.deepEqual(
+        cancelled.map((item) => item.actionId),
+        [coordinatorAction.actionId],
+      );
+      assert.equal((yield* getAction(filename, coordinatorAction.actionId)).status, "cancelled");
+      assert.equal((yield* getAction(filename, homeAction.actionId)).status, "pending");
+    }),
+  ),
+);
+
+it.effect(
   "rechecks a frozen action only with real receipt evidence and never reopens it as pending",
   () =>
     runTest((filename) =>

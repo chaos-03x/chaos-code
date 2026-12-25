@@ -49,6 +49,7 @@ import { Spinner } from "../ui/spinner";
 import { BotAvatar } from "./BotTopBar";
 import {
   botChatThreadRef,
+  botThreadBindingBelongsToHome,
   type BotChatView,
   type BotGroupView,
   type BotMachineOption,
@@ -559,7 +560,7 @@ export function BotHomePanel({
       (entry) =>
         String(entry.botId) === String(botId) &&
         entry.chatId === chatId &&
-        String(entry.environmentId) === String(controller.environmentId),
+        botThreadBindingBelongsToHome(entry, controller.environmentId),
     );
     return match === undefined
       ? null

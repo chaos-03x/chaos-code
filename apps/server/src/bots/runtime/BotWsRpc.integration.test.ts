@@ -8871,3 +8871,338 @@ it.effect("R4: the live BotSessionToolPolicy gates MCP tools by proactive sessio
     }),
   ),
 );
+
+it.effect("bots.create with a synthetic offline defaultMachine still succeeds locally", () =>
+  withBotWsClient(stage0Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Offline Default Machine Bot",
+        defaultMachine: "mac-pro",
+      });
+      decodeWire(WS_METHODS.botCreate, created);
+      assert.equal(created.bot.defaultMachine, "mac-pro");
+      assert.isNotNull(created.homeChat.threadId);
+      assert.equal(String(created.homeChat.environmentId), String(environmentId));
+      assert.equal(created.homeChat.locationState, "ready");
+      const status = yield* client[WS_METHODS.botSwitchStatus]({
+        botId: created.bot.botId,
+      });
+      assert.isNotNull(status);
+      if (status === null) return;
+      assert.equal(status.activeMachineId, String(environmentId));
+      assert.equal(status.status, "active");
+    }),
+  ),
+);
+
+it.effect("bots.suggestions.accept routes the ask through the active remote coordinator", () => {
+  const requests: Array<{
+    readonly url: string;
+    readonly payload: Record<string, unknown>;
+  }> = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    requests.push({ url: String(url), payload });
+    const target = payload["target"] as { readonly chatId?: string } | undefined;
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        machineId: "machine-b",
+        botId: payload["botId"],
+        botEpoch: 2,
+        chatId: target?.chatId ?? "",
+        threadId: "thread:b-home",
+        generation: 1,
+        runId: "run:b-suggestion",
+        replyText: "Started reviewing PR #12.",
+        settlement: "success",
+        settlementCompletedAt: null,
+        events: [],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const peerLinks = {
+    resolve: (_target: EnvironmentId) =>
+      Effect.succeed({
+        link: {} as never,
+        url: "http://peer-b.test",
+        token: "peer-token",
+        capabilities: {} as never,
+        fetchImpl,
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client, sendCalls }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Remote Accept Suggestion Bot",
+          clientRequestId: "remote-accept-suggestion-bot",
+        });
+        const botId = created.bot.botId;
+        const homeChatId = created.homeChat.chatId;
+        const look = yield* client[WS_METHODS.botProactiveRunNow]({
+          botId,
+          kind: "look_around",
+        });
+        const automation = yield* BotAutomationService.BotAutomationService;
+        const recorded = yield* automation.recordSuggestionFromTool(botId, {
+          runId: look.run.runId,
+          title: "Review PR #99",
+          why: "Checks are red on the open pull request.",
+          ask: "Review pull request 99 now?",
+        });
+        assert.isTrue(recorded.ok);
+        if (!recorded.ok) return;
+
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id,
+                active_machine_id,
+                active_epoch,
+                status,
+                pending_switch_id,
+                updated_at,
+                active_switch_id,
+                home_machine_id
+              ) VALUES (
+                ${botId},
+                'machine-b',
+                2,
+                'active',
+                NULL,
+                '2026-01-01T00:00:00.000Z',
+                'switch-b',
+                ${String(environmentId)}
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET
+                active_machine_id = excluded.active_machine_id,
+                active_epoch = excluded.active_epoch,
+                status = excluded.status,
+                pending_switch_id = excluded.pending_switch_id,
+                updated_at = excluded.updated_at,
+                active_switch_id = excluded.active_switch_id,
+                home_machine_id = excluded.home_machine_id
+            `,
+          ),
+        );
+        const beforeAccept = sendCalls.filter(
+          (call) => call["text"] === "Review pull request 99 now?",
+        );
+        assert.lengthOf(beforeAccept, 0);
+
+        const accepted = yield* client[WS_METHODS.botSuggestionsAccept]({
+          suggestionId: recorded.suggestion.suggestionId,
+        });
+        decodeWire(WS_METHODS.botSuggestionsAccept, accepted);
+        assert.equal(accepted.suggestion.status, "accepted");
+        assert.equal(accepted.startedThreadId, "thread:b-home");
+        assert.equal(accepted.startedRunId, "run:b-suggestion");
+        assert.lengthOf(requests, 1);
+        assert.equal(requests[0]?.url, "http://peer-b.test/bot-switch/execute-turn");
+        assert.equal(
+          requests[0]?.payload["commandId"],
+          `bot-suggestion-start:${recorded.suggestion.suggestionId}`,
+        );
+        assert.equal(requests[0]?.payload["text"], "Review pull request 99 now?");
+        assert.equal(requests[0]?.payload["source"], "owner");
+        assert.equal(requests[0]?.payload["expectedEpoch"], 2);
+        const request = requests[0]?.payload["request"] as
+          | { readonly epoch?: number; readonly switchId?: string }
+          | undefined;
+        assert.equal(request?.epoch, 2);
+        assert.equal(request?.switchId, "switch-b");
+        const target = requests[0]?.payload["target"] as { readonly chatId?: string } | undefined;
+        assert.equal(target?.chatId, homeChatId);
+        assert.lengthOf(
+          sendCalls.filter((call) => call["text"] === "Review pull request 99 now?"),
+          0,
+        );
+      }),
+    { peerLinks },
+  );
+});
+
+it.effect("home-authority wakes survive a move while stale coordinator wakes are cancelled", () =>
+  withBotRuntimeHarness(
+    () =>
+      Effect.gen(function* () {
+        const bots = yield* BotService.BotService;
+        const database = yield* BotDatabase.BotDatabase;
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const { bot, homeChat } = yield* bots.createBotBlank({ name: "Home Authority Wake Bot" });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id,
+                  active_machine_id,
+                  active_epoch,
+                  status,
+                  pending_switch_id,
+                  updated_at,
+                  active_switch_id,
+                  home_machine_id
+                ) VALUES (
+                  ${bot.botId},
+                  'machine-b',
+                  2,
+                  'active',
+                  NULL,
+                  '2026-01-01T00:00:00.000Z',
+                  'switch-b',
+                  ${String(environmentId)}
+                )
+                ON CONFLICT(bot_id) DO UPDATE SET
+                  active_machine_id = excluded.active_machine_id,
+                  active_epoch = excluded.active_epoch,
+                  status = excluded.status,
+                  pending_switch_id = excluded.pending_switch_id,
+                  updated_at = excluded.updated_at,
+                  active_switch_id = excluded.active_switch_id,
+                  home_machine_id = excluded.home_machine_id
+              `,
+          ),
+        );
+        const payload = { kind: "first_greeting", botId: bot.botId };
+        yield* outbox.enqueueWithBusinessEffect(
+          {
+            actionId: "home-authority-wake",
+            idempotencyKey: "home-authority-wake",
+            targetEnvironmentId: environmentId,
+            targetThreadId: null,
+            commandType: BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE,
+            payload,
+            botId: bot.botId,
+            botEpoch: 1,
+            authority: "home",
+          },
+          Effect.void,
+        );
+        yield* outbox.enqueueWithBusinessEffect(
+          {
+            actionId: "stale-coordinator-wake",
+            idempotencyKey: "stale-coordinator-wake",
+            targetEnvironmentId: environmentId,
+            targetThreadId: null,
+            commandType: BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE,
+            payload,
+            botId: bot.botId,
+            botEpoch: 1,
+            authority: "coordinator",
+          },
+          Effect.void,
+        );
+
+        const tick = yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        assert.isAtLeast(tick.actionsCompleted + tick.actionsRejected, 0);
+        const coordinatorWake = Option.getOrThrow(yield* outbox.get("stale-coordinator-wake"));
+        assert.equal(coordinatorWake.status, "cancelled");
+        const homeWake = Option.getOrThrow(yield* outbox.get("home-authority-wake"));
+        assert.notEqual(homeWake.status, "cancelled");
+        assert.isAtLeast(homeWake.attemptNumber, 1);
+        assert.isNotNull(homeChat.chatId);
+      }),
+    { wiredAutomation: false },
+  ),
+);
+
+it.effect("bots.suggestions.accept re-raises fiber interrupts instead of swallowing them", () => {
+  const fetchStarted = Deferred.makeUnsafe<void>();
+  const peerLinks = {
+    resolve: (_target: EnvironmentId) =>
+      Effect.succeed({
+        link: {} as never,
+        url: "http://peer-b.test",
+        token: "peer-token",
+        capabilities: {} as never,
+        fetchImpl: (_url: string | URL | Request, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            Deferred.doneUnsafe(fetchStarted, Exit.void);
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          }),
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"];
+  return withBotWsClient(
+    stage2Scopes,
+    ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Interrupt Accept Suggestion Bot",
+          clientRequestId: "interrupt-accept-suggestion-bot",
+        });
+        const botId = created.bot.botId;
+        const look = yield* client[WS_METHODS.botProactiveRunNow]({
+          botId,
+          kind: "look_around",
+        });
+        const automation = yield* BotAutomationService.BotAutomationService;
+        const recorded = yield* automation.recordSuggestionFromTool(botId, {
+          runId: look.run.runId,
+          title: "Interruptible suggestion",
+          why: "The fetch is held open so the accept fiber can be interrupted.",
+          ask: "Start the interruptible work now?",
+        });
+        assert.isTrue(recorded.ok);
+        if (!recorded.ok) return;
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id,
+                active_machine_id,
+                active_epoch,
+                status,
+                pending_switch_id,
+                updated_at,
+                active_switch_id,
+                home_machine_id
+              ) VALUES (
+                ${botId},
+                'machine-b',
+                2,
+                'active',
+                NULL,
+                '2026-01-01T00:00:00.000Z',
+                'switch-b',
+                ${String(environmentId)}
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET
+                active_machine_id = excluded.active_machine_id,
+                active_epoch = excluded.active_epoch,
+                status = excluded.status,
+                pending_switch_id = excluded.pending_switch_id,
+                updated_at = excluded.updated_at,
+                active_switch_id = excluded.active_switch_id,
+                home_machine_id = excluded.home_machine_id
+            `,
+          ),
+        );
+        const acceptFiber = yield* client[WS_METHODS.botSuggestionsAccept]({
+          suggestionId: recorded.suggestion.suggestionId,
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(fetchStarted);
+        yield* Fiber.interrupt(acceptFiber);
+        const exit = yield* Fiber.await(acceptFiber);
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          assert.isTrue(
+            Cause.hasInterruptsOnly(exit.cause),
+            `expected only interrupts, got ${String(exit.cause)}`,
+          );
+        }
+      }),
+    { peerLinks },
+  );
+});

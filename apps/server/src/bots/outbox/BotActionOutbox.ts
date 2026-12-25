@@ -106,6 +106,12 @@ const DEFAULT_LEASE_DURATION_MS = 60_000;
 export interface ClaimPendingOptions {
   readonly leaseId?: string | undefined;
   readonly leaseDurationMs?: number | undefined;
+  /**
+   * H drains its own `authority = 'home'` rows for a bot whose coordinator is remote, so those
+   * rows are not restricted to the local target environment. Coordinator rows keep every fence.
+   */
+  readonly includeHomeAuthority?: boolean | undefined;
+  readonly targetEnvironmentId?: string | undefined;
 }
 
 export class BotOutboxConflictError extends Schema.TaggedError<BotOutboxConflictError>()(
@@ -269,12 +275,14 @@ export type ClaimPendingSelector =
       readonly actionId: string;
       readonly botId?: undefined;
       readonly targetEnvironmentId?: string | undefined;
+      readonly includeHomeAuthority?: boolean | undefined;
       readonly limit?: number | undefined;
     }
   | {
       readonly botId: string;
       readonly actionId?: undefined;
       readonly targetEnvironmentId?: string | undefined;
+      readonly includeHomeAuthority?: boolean | undefined;
       readonly limit?: number | undefined;
     };
 
@@ -845,8 +853,21 @@ export const claimPending = (
       const actionId = typeof selector === "string" ? selector : selector.actionId;
       const botId = typeof selector === "string" ? undefined : selector.botId;
       const targetEnvironmentId =
-        typeof selector === "string" ? undefined : selector.targetEnvironmentId;
+        (typeof selector === "string" ? undefined : selector.targetEnvironmentId) ??
+        options?.targetEnvironmentId;
       const limit = typeof selector === "string" ? undefined : selector.limit;
+      let includeHomeAuthority =
+        (typeof selector === "string" ? undefined : selector.includeHomeAuthority) ??
+        options?.includeHomeAuthority ??
+        false;
+      if (includeHomeAuthority) {
+        const columns = yield* sql<{ readonly name: string }>`
+          SELECT name FROM pragma_table_info(${"bot_outbox_actions"})
+        `;
+        if (!columns.some((column) => column.name === "authority")) {
+          includeHomeAuthority = false;
+        }
+      }
       const now = yield* DateTime.now;
       const nowIso = DateTime.formatIso(now);
       const leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
@@ -860,7 +881,8 @@ export const claimPending = (
             const row = yield* requireRow(sql, actionId);
             if (
               targetEnvironmentId !== undefined &&
-              row.target_environment_id !== targetEnvironmentId
+              row.target_environment_id !== targetEnvironmentId &&
+              !(includeHomeAuthority && row.authority === "home")
             ) {
               return yield* new BotOutboxEnvironmentMismatchError({
                 actionId: row.action_id,
@@ -884,13 +906,20 @@ export const claimPending = (
                 row.bot_epoch,
               );
             }
-            const eligibility = yield* checkControlEligibility(sql, {
-              botId: row.bot_id,
-              targetEnvironmentId: row.target_environment_id,
-              targetThreadId: row.target_thread_id,
-              bindingId: row.binding_id,
-              controlVersion: row.control_version,
-            });
+            const remoteHomeRow =
+              includeHomeAuthority &&
+              row.authority === "home" &&
+              targetEnvironmentId !== undefined &&
+              row.target_environment_id !== targetEnvironmentId;
+            const eligibility = remoteHomeRow
+              ? ({ ok: true } as const)
+              : yield* checkControlEligibility(sql, {
+                  botId: row.bot_id,
+                  targetEnvironmentId: row.target_environment_id,
+                  targetThreadId: row.target_thread_id,
+                  bindingId: row.binding_id,
+                  controlVersion: row.control_version,
+                });
             if (!eligibility.ok) {
               yield* writeTransition(
                 sql,
@@ -931,7 +960,13 @@ export const claimPending = (
             FROM bot_outbox_actions
             WHERE bot_id = ${botId}
               AND status = 'pending'
-              ${targetEnvironmentId === undefined ? sql`` : sql`AND target_environment_id = ${targetEnvironmentId}`}
+              ${
+                targetEnvironmentId === undefined
+                  ? sql``
+                  : includeHomeAuthority
+                    ? sql`AND (target_environment_id = ${targetEnvironmentId} OR authority = 'home')`
+                    : sql`AND target_environment_id = ${targetEnvironmentId}`
+              }
             ORDER BY created_at ASC, action_id ASC
           `;
           if (candidates.length === 0) return [];
@@ -959,13 +994,20 @@ export const claimPending = (
               continue;
             }
             if (claimed.length >= count) continue;
-            const eligibility = yield* checkControlEligibility(sql, {
-              botId: candidate.bot_id,
-              targetEnvironmentId: candidate.target_environment_id,
-              targetThreadId: candidate.target_thread_id,
-              bindingId: candidate.binding_id,
-              controlVersion: candidate.control_version,
-            });
+            const remoteHomeRow =
+              includeHomeAuthority &&
+              candidate.authority === "home" &&
+              targetEnvironmentId !== undefined &&
+              candidate.target_environment_id !== targetEnvironmentId;
+            const eligibility = remoteHomeRow
+              ? ({ ok: true } as const)
+              : yield* checkControlEligibility(sql, {
+                  botId: candidate.bot_id,
+                  targetEnvironmentId: candidate.target_environment_id,
+                  targetThreadId: candidate.target_thread_id,
+                  bindingId: candidate.binding_id,
+                  controlVersion: candidate.control_version,
+                });
             if (!eligibility.ok) {
               yield* writeTransition(
                 sql,
@@ -1391,6 +1433,7 @@ export interface CancelPendingCoordinatorWakeActionsInput {
   readonly targetEnvironmentId?: string | undefined;
   readonly mismatchedTargetEnvironmentId?: string | undefined;
   readonly mismatchedEpoch?: number | undefined;
+  readonly authority?: BotOutboxAuthority | undefined;
   readonly nowIso?: string | undefined;
 }
 
@@ -1414,6 +1457,18 @@ export const cancelPendingCoordinatorWakeActions = (
       const targetEnvironmentId = input.targetEnvironmentId ?? null;
       const mismatchedTargetEnvironmentId = input.mismatchedTargetEnvironmentId ?? null;
       const mismatchedEpoch = input.mismatchedEpoch ?? null;
+      const authority = input.authority ?? null;
+      let authorityFilter = sql``;
+      if (authority !== null) {
+        const columns = yield* sql<{ readonly name: string }>`
+          SELECT name FROM pragma_table_info(${"bot_outbox_actions"})
+        `;
+        if (columns.some((column) => column.name === "authority")) {
+          authorityFilter = sql`AND authority = ${authority}`;
+        } else if (authority === "home") {
+          return [];
+        }
+      }
       const typeFragments = types.map((type) => sql`${type}`);
       return yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -1426,12 +1481,19 @@ export const cancelPendingCoordinatorWakeActions = (
               next_attempt_at = NULL,
               last_error = ${input.reason},
               updated_at = ${nowIso}
-            WHERE status IN ('pending', 'claimed')
+            WHERE (
+                status = 'pending'
+                OR (
+                  status = 'claimed'
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= ${nowIso})
+                )
+              )
               AND command_type IN (${sql.join(", ", false)(typeFragments)})
               AND (${botId} IS NULL OR bot_id = ${botId})
               AND (${targetEnvironmentId} IS NULL OR target_environment_id = ${targetEnvironmentId})
               AND (${mismatchedTargetEnvironmentId} IS NULL OR target_environment_id <> ${mismatchedTargetEnvironmentId})
               AND (${mismatchedEpoch} IS NULL OR bot_epoch <> ${mismatchedEpoch})
+              ${authorityFilter}
             RETURNING *
           `;
           return rows.map(rowToAction);

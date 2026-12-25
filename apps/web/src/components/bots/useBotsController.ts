@@ -177,12 +177,29 @@ export function botChatThreadRef(chat: BotChatView | null): ScopedThreadRef | nu
 }
 
 export interface BotThreadBinding {
+  /** Native thread environment; a moved Bot's Home chat points at its coordinator machine. */
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly botId: BotId;
   readonly chatId: string;
   readonly chatKind: BotChatView["kind"];
   readonly title: string | null;
+  /** Home server whose workspace owns this Bot; absent on legacy persisted entries. */
+  readonly homeEnvironmentId?: EnvironmentId;
+}
+
+export function botThreadBindingHomeEnvironmentId(binding: BotThreadBinding): EnvironmentId {
+  return binding.homeEnvironmentId ?? binding.environmentId;
+}
+
+export function botThreadBindingBelongsToHome(
+  binding: BotThreadBinding,
+  homeEnvironmentId: EnvironmentId | null,
+): boolean {
+  return (
+    homeEnvironmentId !== null &&
+    String(botThreadBindingHomeEnvironmentId(binding)) === String(homeEnvironmentId)
+  );
 }
 
 export function botThreadBindingKey(ref: {
@@ -194,6 +211,7 @@ export function botThreadBindingKey(ref: {
 
 export function botThreadBindingsFromChats(
   chats: ReadonlyArray<BotChatView>,
+  homeEnvironmentId?: EnvironmentId | null,
 ): Record<string, BotThreadBinding> {
   const bindings: Record<string, BotThreadBinding> = {};
   for (const chat of chats) {
@@ -206,6 +224,9 @@ export function botThreadBindingsFromChats(
       chatId: chat.chatId,
       chatKind: chat.kind,
       title: chat.title,
+      ...(homeEnvironmentId === undefined || homeEnvironmentId === null
+        ? {}
+        : { homeEnvironmentId }),
     };
   }
   return bindings;
@@ -1634,7 +1655,7 @@ export function reduceBotsControllerState(
       if (state.environmentId === action.environmentId) return state;
       return {
         ...createInitialBotsControllerState(),
-        // Persisted bindings are environment-keyed; keep them so startup does not wipe recognition.
+        // Persisted bindings are Home-environment-keyed; keep them so startup does not wipe recognition.
         threadBindings: action.environmentId === null ? {} : state.threadBindings,
         environmentId: action.environmentId,
         status: action.environmentId === null ? "idle" : "loading",
@@ -1680,7 +1701,7 @@ export function reduceBotsControllerState(
       const threadBindings = Object.fromEntries(
         Object.entries(state.threadBindings).filter(
           ([, binding]) =>
-            String(binding.environmentId) !== String(action.environmentId) ||
+            !botThreadBindingBelongsToHome(binding, action.environmentId) ||
             knownBotIds.has(binding.botId),
         ),
       );
@@ -1760,7 +1781,7 @@ export function reduceBotsControllerState(
       });
       const threadBindings = {
         ...state.threadBindings,
-        ...botThreadBindingsFromChats([action.homeChat]),
+        ...botThreadBindingsFromChats([action.homeChat], state.environmentId),
       };
       return {
         ...state,
@@ -1813,7 +1834,9 @@ export function reduceBotsControllerState(
       const selected = state.selectedBotId === action.botId;
       const threadBindings = Object.fromEntries(
         Object.entries(state.threadBindings).filter(
-          ([, binding]) => binding.botId !== action.botId,
+          ([, binding]) =>
+            binding.botId !== action.botId ||
+            !botThreadBindingBelongsToHome(binding, state.environmentId),
         ),
       );
       return {
@@ -2001,13 +2024,11 @@ export function reduceBotsControllerState(
       if (state.selectedBotId !== botId) return state;
       const bindingEntries = Object.entries(state.threadBindings).filter(
         ([, binding]) =>
-          binding.botId !== botId ||
-          (state.environmentId !== null &&
-            String(binding.environmentId) !== String(state.environmentId)),
+          binding.botId !== botId || !botThreadBindingBelongsToHome(binding, state.environmentId),
       );
       const threadBindings = {
         ...Object.fromEntries(bindingEntries),
-        ...botThreadBindingsFromChats([snapshot.homeChat, ...snapshot.chats]),
+        ...botThreadBindingsFromChats([snapshot.homeChat, ...snapshot.chats], state.environmentId),
       };
       const serverItemStatusById = Object.fromEntries(
         snapshot.items.map((item) => [item.itemId, item.status] as const),
@@ -2118,7 +2139,7 @@ export function reduceBotsControllerState(
       const threadBindings = Object.fromEntries(
         Object.entries(state.threadBindings).filter(
           ([, binding]) =>
-            String(binding.environmentId) !== String(action.environmentId) ||
+            !botThreadBindingBelongsToHome(binding, action.environmentId) ||
             knownBotIds.has(binding.botId),
         ),
       );
@@ -2144,7 +2165,8 @@ export function reduceBotsControllerState(
           existing === undefined ||
           existing.botId !== binding.botId ||
           existing.chatId !== binding.chatId ||
-          existing.title !== binding.title
+          existing.title !== binding.title ||
+          existing.homeEnvironmentId !== binding.homeEnvironmentId
         ) {
           changed = true;
           break;
@@ -2178,7 +2200,7 @@ export function reduceBotsControllerState(
         sideChats: upsertByKey(state.sideChats, (chat) => chat.chatId, action.chat),
         threadBindings: {
           ...state.threadBindings,
-          ...botThreadBindingsFromChats([action.chat]),
+          ...botThreadBindingsFromChats([action.chat], state.environmentId),
         },
         shell: applyBotSnapshotUpdate(state.shell, {
           type: "chat.unread",
@@ -2193,7 +2215,7 @@ export function reduceBotsControllerState(
         selectedHomeChat: action.chat,
         threadBindings: {
           ...state.threadBindings,
-          ...botThreadBindingsFromChats([action.chat]),
+          ...botThreadBindingsFromChats([action.chat], state.environmentId),
         },
       };
     case "worker-scan-started":
@@ -3781,6 +3803,9 @@ function parseBotThreadBindings(raw: unknown): Record<string, BotThreadBinding> 
       chatId: entry.chatId,
       chatKind: entry.chatKind as BotChatView["kind"],
       title: typeof entry.title === "string" ? entry.title : null,
+      ...(typeof entry.homeEnvironmentId === "string"
+        ? { homeEnvironmentId: entry.homeEnvironmentId as EnvironmentId }
+        : {}),
     };
   }
   return result;
@@ -4233,7 +4258,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       current.selectedBot === null ||
       (current.selectedHomeChat === null &&
         Object.values(current.threadBindings).every(
-          (binding) => binding.botId !== botId || binding.chatKind !== "home",
+          (binding) =>
+            binding.botId !== botId ||
+            binding.chatKind !== "home" ||
+            !botThreadBindingBelongsToHome(binding, environmentId),
         ))
     ) {
       await get().selectBot(botId);
@@ -4249,7 +4277,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         (entry) =>
           entry.botId === botId &&
           entry.chatKind === "home" &&
-          String(entry.environmentId) === String(environmentId),
+          botThreadBindingBelongsToHome(entry, environmentId),
       );
       if (binding !== undefined) {
         set((state) => ({ ui: { ...state.ui, preparingBotId: null, workspaceOpen: false } }));
@@ -4306,7 +4334,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     const pending = pendingBotThreadResolutions.get(key);
     if (pending !== undefined) return pending;
     const environmentId = get().controller.environmentId;
-    if (environmentId === null || String(ref.environmentId) !== String(environmentId)) {
+    if (environmentId === null) {
       return false;
     }
     const promise = (async () => {
@@ -4322,12 +4350,13 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }
         mergeThreadBindings({
           [key]: {
-            environmentId,
+            environmentId: ref.environmentId,
             threadId: ref.threadId,
             botId: match.botId,
             chatId: match.chatId,
             chatKind: match.kind as BotChatView["kind"],
             title: null,
+            homeEnvironmentId: environmentId,
           },
         });
         return true;
@@ -4344,7 +4373,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           continue;
         }
         completedAnyRead = true;
-        const bindings = botThreadBindingsFromChats([result.value.homeChat, ...result.value.chats]);
+        const bindings = botThreadBindingsFromChats(
+          [result.value.homeChat, ...result.value.chats],
+          environmentId,
+        );
         mergeThreadBindings(bindings);
         if (get().controller.threadBindings[key] !== undefined) return true;
       }
@@ -5557,27 +5589,59 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }
       // Settled move: a later identical move is a new intent, not a replay.
       idempotency.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
+      const movedState = result.value.state;
+      const moveNotice =
+        result.value.revokedSource === false
+          ? mSource(
+              msg`Moved to the new machine, but the old machine did not confirm it stopped this Bot.`,
+            )
+          : null;
       set((state) => {
-        const controller = reduceBotsControllerState(state.controller, {
+        const homeEnvironmentId = state.controller.environmentId;
+        const threadBindings = Object.fromEntries(
+          Object.entries(state.controller.threadBindings).filter(
+            ([, binding]) =>
+              binding.botId !== botId || !botThreadBindingBelongsToHome(binding, homeEnvironmentId),
+          ),
+        );
+        const cleared: BotsControllerState = {
+          ...state.controller,
+          threadBindings,
+          ...(state.controller.selectedBotId === botId
+            ? { selectedHomeChat: null, sideChats: [] }
+            : {}),
+        };
+        const controller = reduceBotsControllerState(cleared, {
           type: "coordinator-state-loaded",
-          botId: result.value.state.botId,
-          state: result.value.state,
+          botId: movedState.botId,
+          state: movedState,
         });
         return {
-          controller:
-            result.value.revokedSource === false
-              ? {
-                  ...controller,
-                  notice: mSource(
-                    msg`Moved to the new machine, but the old machine did not confirm it stopped this Bot.`,
-                  ),
-                }
-              : {
-                  ...controller,
-                  notice: null,
-                },
+          controller: {
+            ...controller,
+            notice: moveNotice,
+          },
         };
       });
+      if (get().controller.selectedBotId === botId) {
+        await loadWorkspaceFor(botId, { fresh: true });
+        set((state) => {
+          const current = state.controller.coordinatorState;
+          const keepCurrent =
+            current !== null &&
+            current.botId === movedState.botId &&
+            (current.activeEpoch > movedState.activeEpoch ||
+              (current.activeEpoch === movedState.activeEpoch &&
+                current.updatedAt > movedState.updatedAt));
+          return {
+            controller: {
+              ...state.controller,
+              ...(keepCurrent ? {} : { coordinatorState: movedState }),
+              notice: moveNotice,
+            },
+          };
+        });
+      }
       return result;
     },
     cancelSwitch: async (botId, switchId) => {

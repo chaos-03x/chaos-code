@@ -969,6 +969,254 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "a worker report on Home enqueues an authority=home wake for a remote active coordinator",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const database = yield* BotPersistence.BotDatabase;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Home Forward Wake Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Report forwarded from Home to the active coordinator",
+            });
+            const workerThread = ThreadId.make("thread-report-home-forward");
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-report-home-forward",
+              payload: { prompt: "Collect evidence" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-report-home-forward",
+            });
+            const now = "2026-01-01T00:00:00.000Z";
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${bot.botId}`;
+                  yield* sql`
+                    INSERT INTO bot_coordinator_state (
+                      bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                      updated_at, active_switch_id, home_machine_id
+                    ) VALUES (
+                      ${bot.botId}, 'machine-B', 2, 'active', NULL, ${now}, 'switch-b',
+                      ${String(sourceEnvironment)}
+                    )
+                    ON CONFLICT(bot_id) DO UPDATE SET
+                      active_machine_id = excluded.active_machine_id,
+                      active_epoch = excluded.active_epoch,
+                      status = excluded.status,
+                      pending_switch_id = excluded.pending_switch_id,
+                      updated_at = excluded.updated_at,
+                      active_switch_id = excluded.active_switch_id,
+                      home_machine_id = excluded.home_machine_id
+                  `;
+                }),
+              ),
+            );
+
+            const report = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              kind: "completed",
+              clientRequestId: "home-forward-report",
+              body: "Finished on the moved coordinator",
+            });
+            assert.equal(report.ok, true);
+            if (!report.ok) throw new Error("expected a routed Home report");
+            assert.equal(report.retainedOnly, false);
+            assert.equal(report.wakeDelivered, false);
+
+            const rows = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly authority: string;
+                    readonly target_environment_id: string;
+                    readonly bot_epoch: number;
+                    readonly status: string;
+                  }>`
+                    SELECT authority, target_environment_id, bot_epoch, status
+                    FROM bot_outbox_actions
+                    WHERE bot_id = ${bot.botId} AND command_type = 'worker.report'
+                  `,
+              ),
+            );
+            assert.lengthOf(rows, 1);
+            assert.equal(rows[0]?.authority, "home");
+            assert.equal(rows[0]?.target_environment_id, "machine-B");
+            assert.equal(Number(rows[0]?.bot_epoch), 2);
+            assert.equal(rows[0]?.status, "pending");
+          }),
+          { conversation: true },
+        ),
+      ),
+  );
+
+  it.effect(
+    "a superseded non-Home machine keeps a worker report as history and enqueues no wake",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const database = yield* BotPersistence.BotDatabase;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Superseded History Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Report retained on a superseded machine",
+            });
+            const workerThread = ThreadId.make("thread-report-superseded");
+            const dispatched = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-report-superseded",
+              payload: { prompt: "Collect evidence" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-report-superseded",
+            });
+            const now = "2026-01-01T00:00:00.000Z";
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  yield* sql`UPDATE bots SET active_epoch = 2 WHERE bot_id = ${bot.botId}`;
+                  yield* sql`
+                    INSERT INTO bot_coordinator_state (
+                      bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                      updated_at, active_switch_id, home_machine_id
+                    ) VALUES (
+                      ${bot.botId}, 'machine-B', 2, 'active', NULL, ${now}, 'switch-b',
+                      'machine-H'
+                    )
+                    ON CONFLICT(bot_id) DO UPDATE SET
+                      active_machine_id = excluded.active_machine_id,
+                      active_epoch = excluded.active_epoch,
+                      status = excluded.status,
+                      pending_switch_id = excluded.pending_switch_id,
+                      updated_at = excluded.updated_at,
+                      active_switch_id = excluded.active_switch_id,
+                      home_machine_id = excluded.home_machine_id
+                  `;
+                }),
+              ),
+            );
+
+            const report = yield* handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              kind: "completed",
+              clientRequestId: "superseded-report",
+              body: "Late report from a superseded machine",
+            });
+            assert.equal(report.ok, true);
+            if (!report.ok) throw new Error("expected a retained report");
+            assert.equal(report.retainedOnly, true);
+            assert.equal(report.wakeDelivered, false);
+
+            const rows = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly action_id: string }>`
+                    SELECT action_id
+                    FROM bot_outbox_actions
+                    WHERE bot_id = ${bot.botId} AND command_type = 'worker.report'
+                  `,
+              ),
+            );
+            assert.lengthOf(rows, 0);
+          }),
+          { conversation: true },
+        ),
+      ),
+  );
+
+  it.effect("a worker report fails closed when the coordinator state cannot be read", () =>
+    withTempDir((stateDir) =>
+      withHandoff(
+        stateDir,
+        Effect.gen(function* () {
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const repository = yield* BotRepository.BotRepository;
+          const bots = yield* BotService.BotService;
+          const database = yield* BotPersistence.BotDatabase;
+
+          const createdBot = yield* bots.createBotBlank({ name: "Broken Coordinator Store Bot" });
+          const bot = createdBot.bot;
+          const home = yield* bots.openOrGetHomeChat(bot.botId);
+          const item = yield* repository.createItem({
+            botId: bot.botId,
+            chatId: home.chatId,
+            title: "Report with unreadable coordinator state",
+          });
+          const workerThread = ThreadId.make("thread-report-broken-coordinator");
+          const dispatched = yield* handoff.dispatchWorkerForItem({
+            botId: bot.botId,
+            itemId: item.itemId,
+            chatId: home.chatId,
+            workerEnvironmentId: workerEnvironment,
+            workerThreadId: workerThread,
+            commandId: "command-report-broken-coordinator",
+            payload: { prompt: "Collect evidence" },
+            botEpoch: bot.activeEpoch,
+            idempotencyKey: "dispatch-report-broken-coordinator",
+          });
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) => sql`DROP TABLE bot_coordinator_state`),
+          );
+
+          const exit = yield* Effect.exit(
+            handoff.routeWorkerReport({
+              botId: bot.botId,
+              workerId: dispatched.workerId,
+              kind: "completed",
+              clientRequestId: "broken-coordinator-report",
+              body: "Must not silently default to local coordination",
+            }),
+          );
+          assert.equal(exit._tag, "Failure");
+
+          const rows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly action_id: string }>`
+                    SELECT action_id
+                    FROM bot_outbox_actions
+                    WHERE bot_id = ${bot.botId} AND command_type = 'worker.report'
+                  `,
+            ),
+          );
+          assert.lengthOf(rows, 0);
+        }),
+        { conversation: true },
+      ),
+    ),
+  );
+
+  it.effect(
     "keeps a taken-over worker's late report as history without claiming the new ownership",
     () =>
       withTempDir((stateDir) =>

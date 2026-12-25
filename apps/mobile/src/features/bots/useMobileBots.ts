@@ -854,11 +854,16 @@ export async function loadBotHomeSnapshot(
 export async function resolveBotHomeThreadTarget(
   environmentId: EnvironmentId,
   botId: BotId,
+  options: {
+    readonly invoke?: (input: {
+      readonly botId: BotId;
+    }) => Promise<BotCallResult<Pick<BotGetResult, "homeChat">>>;
+  } = {},
 ): Promise<BotCallResult<BotChatThreadTarget | null> | null> {
   const requestToken = beginBotHomeRequest(environmentId, botId);
-  const result = await runBotAction(environmentId, (client) =>
-    client[BOT_WS_METHODS.get]({ botId }),
-  );
+  const result = options.invoke
+    ? await options.invoke({ botId })
+    : await runBotAction(environmentId, (client) => client[BOT_WS_METHODS.get]({ botId }));
   if (!acceptBotHomeResult(requestToken)) return null;
   if (!result.ok) return result;
   const home = botChatThreadState(result.value.homeChat);
@@ -2380,6 +2385,9 @@ export function useBotHome(
       botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey);
       setCoordinatorStatus(result.value.state);
       setSwitchGate((current) => ({ preflight: current.preflight, switch: null }));
+      // A move rebinds the Home and side chats to the new coordinator; drop stale thread refs before reloading.
+      setHomeChat(null);
+      setSideChats([]);
       refresh();
     }
     return result;

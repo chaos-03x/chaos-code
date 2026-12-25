@@ -15,13 +15,22 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { verifyBotSwitchRequest, type BotSwitchRequestPurpose } from "./BotSwitchRequest.ts";
+import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
+import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { classifyLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import { materializeBotTurnTarget } from "../domain/botTurnTarget.ts";
@@ -43,7 +52,9 @@ import {
   BOT_SWITCH_COMMIT_PATH,
   BOT_SWITCH_CONFIRM_COORDINATOR_PATH,
   BOT_SWITCH_DEMOTE_SCHEDULES_PATH,
+  BOT_SWITCH_ENSURE_CHAT_PATH,
   BOT_SWITCH_EXECUTE_TURN_PATH,
+  BOT_SWITCH_HOME_MCP_PATH,
   BOT_SWITCH_HOME_WRITE_PATH,
   BOT_SWITCH_INTERRUPT_RUN_PATH,
   BOT_SWITCH_RUN_STATUS_PATH,
@@ -67,8 +78,12 @@ import {
   type BotSwitchPeerConfirmCoordinatorInput,
   type BotSwitchPeerConfirmCoordinatorResult,
   type BotSwitchPeerDemoteSchedulesResult,
+  type BotSwitchPeerEnsureChatInput,
+  type BotSwitchPeerEnsureChatResult,
   type BotSwitchPeerExecuteLocalTurnInput,
   type BotSwitchPeerExecuteLocalTurnOutput,
+  type BotSwitchPeerHomeMcpInput,
+  type BotSwitchPeerHomeMcpResult,
   type BotSwitchPeerHomeWriteIntentInput,
   type BotSwitchPeerHomeWriteIntentResult,
   type BotSwitchPeerInterruptRunInput,
@@ -427,6 +442,84 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
           }
         : reject(verified);
     }
+    if (input.purpose === "home-mcp") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const switchId = bodyString(record, "switchId");
+      const epoch = bodyInteger(record, "epoch");
+      const environmentId = bodyString(record, "environmentId");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        switchId === null ||
+        epoch === null ||
+        environmentId === null
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch,
+          switchId,
+        },
+        nowMs,
+      });
+      if (!verified.ok) return reject(verified);
+      if (environmentId !== verified.request.issuer) {
+        return refusal(
+          403,
+          "request_invalid",
+          "The home-mcp environment does not match the verified request issuer.",
+        );
+      }
+      return {
+        purpose: input.purpose,
+        switchId: verified.request.switchId,
+        issuer: verified.request.issuer,
+        expiresAt: verified.request.expiresAt,
+        epoch: verified.request.epoch,
+      };
+    }
+    if (input.purpose === "ensure-chat") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const switchId = bodyString(record, "switchId");
+      const expectedEpoch = bodyInteger(record, "expectedEpoch");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        switchId === null ||
+        expectedEpoch === null
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch: expectedEpoch,
+          switchId,
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
+          }
+        : reject(verified);
+    }
     if (input.purpose === "run-status" || input.purpose === "interrupt-run") {
       const botId = bodyString(record, "botId");
       const targetMachineId = bodyString(record, "targetMachineId");
@@ -511,6 +604,9 @@ type BotSwitchDatabase = Pick<BotPersistence.BotDatabase["Service"], "transactio
 const SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
 
 const encodeJsonValue = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonRecord = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
 const isBotSwitchPeerError = Schema.is(BotSwitchPeerError);
 
 const peerFailure = (
@@ -3176,6 +3272,495 @@ export const makeCommitHomeWriteIntent =
       );
 
 /**
+ * H's side of a proxied Home MCP operation: this machine must be the bot's recorded Home writer
+ * and either the active coordinator at this exact epoch/switch, or (for an in-flight worker
+ * report only) the worker's thread must still be bot-managed on H.
+ */
+export interface BotHomeMcpServices {
+  readonly mcp?: BotMcpService.BotMcpService["Service"] | undefined;
+  readonly threadLaunch?: ThreadLaunchService.ThreadLaunchService["Service"] | undefined;
+  readonly managedProjectFolders?:
+    | ManagedProjectFolders.ManagedProjectFolders["Service"]
+    | undefined;
+  readonly threadManagement?:
+    | ThreadManagementService.ThreadManagementService["Service"]
+    | undefined;
+  readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"] | undefined;
+  readonly peerForwarding?: PeerForwarding.PeerForwarding["Service"] | undefined;
+  readonly repository?: BotRepository.BotRepository["Service"] | undefined;
+  readonly handoff?: BotHandoffService.BotHandoffService["Service"] | undefined;
+  readonly automation?: BotAutomationService.BotAutomationService["Service"] | undefined;
+  readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
+  readonly gate?: BotMaintenanceGateShape | undefined;
+}
+
+export const makeExecuteHomeMcp =
+  (options: {
+    readonly localMachineId: string;
+    readonly database: BotSwitchDatabase;
+    readonly services?: BotHomeMcpServices | undefined;
+  }) =>
+  (
+    input: BotSwitchPeerHomeMcpInput,
+  ): Effect.Effect<BotSwitchPeerHomeMcpResult, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const fail = (code: string, reason: string) =>
+        Effect.fail(
+          new BotSwitchPeerError({
+            machineId: options.localMachineId,
+            operation: "executeHomeMcp",
+            reason,
+            code,
+          }),
+        );
+      const verdict = yield* options.database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            classifyLocalHomeWriter(sql, {
+              botId: input.botId,
+              localMachineId: options.localMachineId,
+            }),
+          ),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(options.localMachineId, "executeHomeMcp", cause),
+          ),
+        );
+      if (verdict.kind === "unmigrated") {
+        return yield* fail(
+          "home_authority_unknown",
+          `bot ${input.botId} has no recorded Home authority column on this machine`,
+        );
+      }
+      if (verdict.kind === "not_home") {
+        return yield* fail(
+          "not_home",
+          `bot ${input.botId} is homed on ${verdict.homeMachineId}, not ${options.localMachineId}`,
+        );
+      }
+      const authority = yield* options.database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
+              return {
+                ok: false as const,
+                reason: "this machine has no coordinator state for any bot",
+              };
+            }
+            const columns = yield* tableColumns(sql, "bot_coordinator_state");
+            const rows = yield* sql.unsafe<Record<string, unknown>>(
+              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+              [input.botId],
+            );
+            const row = rows[0];
+            if (row !== undefined) {
+              const status = String(row["status"] ?? "");
+              const activeMachineId = String(row["active_machine_id"] ?? "");
+              const activeEpoch = Number(row["active_epoch"] ?? 0);
+              const activeSwitchId =
+                columns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
+                  ? (row["active_switch_id"] as string)
+                  : null;
+              if (
+                status === "active" &&
+                activeMachineId === input.environmentId &&
+                activeEpoch === input.epoch &&
+                activeSwitchId === input.switchId
+              ) {
+                return { ok: true as const };
+              }
+            }
+            if (input.operation === "worker.report" && input.roleKind === "work") {
+              const bindingId = input.bindingId?.trim() ?? "";
+              if (bindingId.length === 0) {
+                return { ok: false as const, reason: "worker report has no binding id" };
+              }
+              if (
+                !(yield* tableExists(sql, "bot_workers")) ||
+                !(yield* tableExists(sql, "bot_thread_control"))
+              ) {
+                return { ok: false as const, reason: "worker authority tables are unavailable" };
+              }
+              const workers = yield* sql<{ readonly worker_id: string }>`
+                SELECT w.worker_id
+                FROM bot_workers w
+                JOIN bot_thread_control c
+                  ON c.thread_id = w.worker_thread_id
+                 AND c.bot_id = w.bot_id
+                 AND c.binding_id = w.binding_id
+                 AND (
+                   c.environment_id = w.worker_environment_id
+                   OR c.environment_id = w.target_environment_id
+                 )
+                WHERE w.bot_id = ${input.botId}
+                  AND w.binding_id = ${bindingId}
+                  AND w.worker_thread_id = ${input.threadId}
+                  AND (
+                    w.worker_environment_id = ${input.environmentId}
+                    OR w.target_environment_id = ${input.environmentId}
+                  )
+                  AND c.state = 'bot_managed'
+                  AND c.bot_id = ${input.botId}
+                  AND c.binding_id = ${bindingId}
+                LIMIT 1
+              `;
+              if (workers.length > 0) return { ok: true as const };
+              return {
+                ok: false as const,
+                reason: `no active worker thread control matches bot ${input.botId} on ${input.environmentId}/${input.threadId}`,
+              };
+            }
+            return {
+              ok: false as const,
+              reason:
+                row === undefined
+                  ? `bot ${input.botId} is not registered here`
+                  : `bot ${input.botId} is not coordinated by ${input.environmentId} at epoch ${input.epoch} switch ${input.switchId}`,
+            };
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(options.localMachineId, "executeHomeMcp", cause),
+          ),
+        );
+      if (!authority.ok) {
+        return yield* fail("authority_rejected", authority.reason);
+      }
+      const captured = options.services;
+      const mcp =
+        captured?.mcp ??
+        Option.getOrUndefined(yield* Effect.serviceOption(BotMcpService.BotMcpService));
+      if (mcp === undefined) {
+        return yield* fail(
+          "home_mcp_handler_not_configured",
+          "BotMcpService is unavailable on this machine",
+        );
+      }
+      const threadLaunch =
+        captured?.threadLaunch ??
+        Option.getOrUndefined(yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService));
+      const managedProjectFolders =
+        captured?.managedProjectFolders ??
+        Option.getOrUndefined(
+          yield* Effect.serviceOption(ManagedProjectFolders.ManagedProjectFolders),
+        );
+      const threadManagement =
+        captured?.threadManagement ??
+        Option.getOrUndefined(
+          yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+        );
+      const providerRegistry =
+        captured?.providerRegistry ??
+        Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry));
+      const peerForwarding =
+        captured?.peerForwarding ??
+        Option.getOrUndefined(yield* Effect.serviceOption(PeerForwarding.PeerForwarding));
+      const repository =
+        captured?.repository ??
+        Option.getOrUndefined(yield* Effect.serviceOption(BotRepository.BotRepository));
+      const service = BotMcpService.withWorkerDispatchServices(mcp, {
+        ...(threadLaunch === undefined ? {} : { threadLaunch }),
+        ...(managedProjectFolders === undefined ? {} : { managedProjectFolders }),
+        ...(threadManagement === undefined ? {} : { threadManagement }),
+        ...(providerRegistry === undefined ? {} : { providerRegistry }),
+        ...(peerForwarding === undefined ? {} : { peerForwarding }),
+        ...(repository === undefined ? {} : { repository }),
+      });
+      let effect = service.executeTrustedHomeMcp(input);
+      const handoff =
+        captured?.handoff ??
+        Option.getOrUndefined(yield* Effect.serviceOption(BotHandoffService.BotHandoffService));
+      if (handoff !== undefined) {
+        effect = effect.pipe(Effect.provideService(BotHandoffService.BotHandoffService, handoff));
+      }
+      const automation =
+        captured?.automation ??
+        Option.getOrUndefined(
+          yield* Effect.serviceOption(BotAutomationService.BotAutomationService),
+        );
+      if (automation !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(BotAutomationService.BotAutomationService, automation),
+        );
+      }
+      const conversation =
+        captured?.conversation ??
+        Option.getOrUndefined(
+          yield* Effect.serviceOption(BotConversationService.BotConversationService),
+        );
+      if (conversation !== undefined) {
+        effect = effect.pipe(
+          Effect.provideService(BotConversationService.BotConversationService, conversation),
+        );
+      }
+      const gate =
+        captured?.gate ?? Option.getOrUndefined(yield* Effect.serviceOption(BotMaintenanceGate));
+      if (gate !== undefined) {
+        effect = effect.pipe(Effect.provideService(BotMaintenanceGate, gate));
+      }
+      return yield* effect;
+    });
+
+/**
+ * Makes one logical chat ready on this machine for a bot whose active coordinator is here. The
+ * chats row is created or refreshed without touching an existing active thread binding.
+ */
+export const makeEnsureLocalChat =
+  (options: {
+    readonly localMachineId: string;
+    readonly database: BotSwitchDatabase;
+    readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
+  }) =>
+  (
+    input: BotSwitchPeerEnsureChatInput,
+  ): Effect.Effect<BotSwitchPeerEnsureChatResult, BotSwitchPeerError> =>
+    Effect.gen(function* () {
+      const fail = (code: string, reason: string) =>
+        Effect.fail(
+          new BotSwitchPeerError({
+            machineId: options.localMachineId,
+            operation: "ensureLocalChat",
+            reason,
+            code,
+          }),
+        );
+      const prepared = yield* options.database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
+              return {
+                ok: false as const,
+                code: "coordinator_not_active",
+                reason: "this machine has no coordinator state for any bot",
+              };
+            }
+            const columns = yield* tableColumns(sql, "bot_coordinator_state");
+            const rows = yield* sql.unsafe<Record<string, unknown>>(
+              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+              [input.botId],
+            );
+            const row = rows[0];
+            if (row === undefined) {
+              return {
+                ok: false as const,
+                code: "coordinator_not_active",
+                reason: `bot ${input.botId} is not registered here`,
+              };
+            }
+            const status = String(row["status"] ?? "");
+            const activeMachineId = String(row["active_machine_id"] ?? "");
+            const activeEpoch = Number(row["active_epoch"] ?? 0);
+            const activeSwitchId =
+              columns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
+                ? (row["active_switch_id"] as string)
+                : null;
+            if (
+              status !== "active" ||
+              activeMachineId !== options.localMachineId ||
+              activeEpoch !== input.expectedEpoch ||
+              activeSwitchId !== input.switchId
+            ) {
+              return {
+                ok: false as const,
+                code: "coordinator_not_active",
+                reason: `bot ${input.botId} is not the active coordinator here at epoch ${input.expectedEpoch} switch ${input.switchId}`,
+              };
+            }
+            const botRows = yield* sql<{ readonly bot_id: string }>`
+              SELECT bot_id FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+            `;
+            if (botRows.length === 0) {
+              return {
+                ok: false as const,
+                code: "target_not_ready",
+                reason: `bot ${input.botId} is not present on this machine`,
+              };
+            }
+            const chatRows = yield* sql<{
+              readonly bot_id: string;
+              readonly kind: string;
+              readonly status: string;
+              readonly title: string | null;
+              readonly metadata_json: string;
+            }>`
+              SELECT bot_id, kind, status, title, metadata_json
+              FROM chats
+              WHERE chat_id = ${input.chatId}
+              LIMIT 1
+            `;
+            const existing = chatRows[0];
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            if (existing === undefined) {
+              const title =
+                input.title === undefined
+                  ? input.chatKind === "home"
+                    ? "Home"
+                    : "Side chat"
+                  : input.title;
+              const metadataJson = encodeJsonValue(input.metadata ?? {});
+              yield* sql`
+                INSERT INTO chats (
+                  chat_id,
+                  bot_id,
+                  kind,
+                  title,
+                  status,
+                  parent_chat_id,
+                  metadata_json,
+                  created_epoch,
+                  created_at,
+                  updated_at,
+                  archived_at,
+                  closed_at
+                ) VALUES (
+                  ${input.chatId},
+                  ${input.botId},
+                  ${input.chatKind},
+                  ${title},
+                  'open',
+                  NULL,
+                  ${metadataJson},
+                  ${input.expectedEpoch},
+                  ${nowIso},
+                  ${nowIso},
+                  NULL,
+                  NULL
+                )
+              `;
+              return { ok: true as const };
+            }
+            if (existing.bot_id !== input.botId) {
+              return {
+                ok: false as const,
+                code: "authority_rejected",
+                reason: `chat ${input.chatId} belongs to another bot on this machine`,
+              };
+            }
+            if (existing.kind !== input.chatKind) {
+              return {
+                ok: false as const,
+                code: "authority_rejected",
+                reason: `chat ${input.chatId} is ${existing.kind}, not ${input.chatKind}`,
+              };
+            }
+            if (existing.status !== "open") {
+              return {
+                ok: false as const,
+                code: "target_not_ready",
+                reason: `chat ${input.chatId} is ${existing.status}; only an open chat can be made ready`,
+              };
+            }
+            const bindingRows = (yield* tableExists(sql, "chat_bindings"))
+              ? yield* sql<{
+                  readonly generation: number;
+                  readonly environment_id: string;
+                  readonly thread_id: string;
+                  readonly status: string;
+                  readonly is_current: number;
+                }>`
+                  SELECT generation, environment_id, thread_id, status, is_current
+                  FROM chat_bindings
+                  WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
+                  ORDER BY generation DESC
+                  LIMIT 1
+                `
+              : [];
+            const latestBinding = bindingRows[0];
+            const generationIncremented =
+              latestBinding !== undefined && input.generation > Number(latestBinding.generation);
+            const activeThread =
+              latestBinding !== undefined &&
+              latestBinding.status === "ready" &&
+              Number(latestBinding.is_current) === 1 &&
+              latestBinding.thread_id.trim().length > 0;
+            if (generationIncremented && latestBinding !== undefined) {
+              yield* sql`
+                UPDATE chat_bindings
+                SET status = 'superseded', is_current = 0, updated_at = ${nowIso}
+                WHERE chat_id = ${input.chatId}
+                  AND bot_id = ${input.botId}
+                  AND generation = ${latestBinding.generation}
+              `;
+            }
+            const nextTitle = input.title === undefined ? existing.title : input.title;
+            let nextMetadataJson = existing.metadata_json;
+            if (input.metadata !== undefined) {
+              const decoded = decodeJsonRecord(existing.metadata_json);
+              const existingMetadata = Option.isSome(decoded) ? decoded.value : {};
+              const merged: Record<string, unknown> = {
+                ...existingMetadata,
+                ...input.metadata,
+                ...(activeThread && !generationIncremented && latestBinding !== undefined
+                  ? {
+                      environmentId: latestBinding.environment_id,
+                      threadId: latestBinding.thread_id,
+                      generation: Number(latestBinding.generation),
+                      locationState: existingMetadata["locationState"] ?? "ready",
+                    }
+                  : {}),
+              };
+              nextMetadataJson = encodeJsonValue(merged);
+            }
+            if (nextTitle !== existing.title || nextMetadataJson !== existing.metadata_json) {
+              yield* sql`
+                UPDATE chats
+                SET title = ${nextTitle}, metadata_json = ${nextMetadataJson}, updated_at = ${nowIso}
+                WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
+              `;
+            }
+            return { ok: true as const };
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            peerSwitchFailure(options.localMachineId, "ensureLocalChat", cause),
+          ),
+        );
+      if (!prepared.ok) {
+        return yield* fail(prepared.code, prepared.reason);
+      }
+      if (options.conversation === undefined) {
+        return yield* fail(
+          "target_not_ready",
+          "no conversation service is available to open the chat",
+        );
+      }
+      const ready = yield* options.conversation.ensureChatReady(input.botId, input.chatId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BotSwitchPeerError({
+              machineId: options.localMachineId,
+              operation: "ensureLocalChat",
+              reason: `chat ${input.chatId} could not be made ready: ${cause.message}`,
+              code: "target_not_ready",
+            }),
+        ),
+      );
+      const threadId = ready.threadId === null ? "" : String(ready.threadId).trim();
+      if (threadId.length === 0) {
+        return yield* fail("target_not_ready", `chat ${input.chatId} has no bound thread`);
+      }
+      if (ready.environmentId === null || String(ready.environmentId) !== options.localMachineId) {
+        return yield* fail(
+          "target_not_ready",
+          `chat ${input.chatId} is bound to ${
+            ready.environmentId === null ? "no environment" : String(ready.environmentId)
+          }, not ${options.localMachineId}`,
+        );
+      }
+      return {
+        chatId: ready.chat.chatId,
+        environmentId: options.localMachineId,
+        threadId,
+        generation: Number(ready.generation ?? input.generation),
+      };
+    });
+
+/**
  * Runs the local turn executor behind the coordinator check, so a revoked or replaced process can
  * never execute a turn even when a session was already prepared for it.
  */
@@ -3569,6 +4154,39 @@ export const layer = Layer.unwrap(
     );
     const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const commandReceipts = yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2);
+    const homeMcpMcp = yield* Effect.serviceOption(BotMcpService.BotMcpService);
+    const homeMcpThreadLaunch = yield* Effect.serviceOption(
+      ThreadLaunchService.ThreadLaunchService,
+    );
+    const homeMcpManagedProjectFolders = yield* Effect.serviceOption(
+      ManagedProjectFolders.ManagedProjectFolders,
+    );
+    const homeMcpProviderRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const homeMcpPeerForwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+    const homeMcpHandoff = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
+    const homeMcpAutomation = yield* Effect.serviceOption(
+      BotAutomationService.BotAutomationService,
+    );
+    const homeMcpGate = yield* Effect.serviceOption(BotMaintenanceGate);
+    const homeMcpServices: BotHomeMcpServices = {
+      ...(Option.isSome(homeMcpMcp) ? { mcp: homeMcpMcp.value } : {}),
+      ...(Option.isSome(homeMcpThreadLaunch) ? { threadLaunch: homeMcpThreadLaunch.value } : {}),
+      ...(Option.isSome(homeMcpManagedProjectFolders)
+        ? { managedProjectFolders: homeMcpManagedProjectFolders.value }
+        : {}),
+      ...(Option.isSome(threadManagement) ? { threadManagement: threadManagement.value } : {}),
+      ...(Option.isSome(homeMcpProviderRegistry)
+        ? { providerRegistry: homeMcpProviderRegistry.value }
+        : {}),
+      ...(Option.isSome(homeMcpPeerForwarding)
+        ? { peerForwarding: homeMcpPeerForwarding.value }
+        : {}),
+      ...(Option.isSome(repository) ? { repository: repository.value } : {}),
+      ...(Option.isSome(homeMcpHandoff) ? { handoff: homeMcpHandoff.value } : {}),
+      ...(Option.isSome(homeMcpAutomation) ? { automation: homeMcpAutomation.value } : {}),
+      ...(Option.isSome(conversation) ? { conversation: conversation.value } : {}),
+      ...(Option.isSome(homeMcpGate) ? { gate: homeMcpGate.value } : {}),
+    };
     const usableDatabase =
       Option.isSome(database) && database.value.enabled ? database.value : undefined;
     const revokeLocalCoordinator =
@@ -3604,7 +4222,7 @@ export const layer = Layer.unwrap(
             }),
           );
         }
-        return conversation.value.ensureChatReady(input.botId, input.homeChatId).pipe(
+        return conversation.value.ensureActivationChatReady(input.botId, input.homeChatId).pipe(
           Effect.mapError(
             (cause) =>
               new BotSwitchPeerError({
@@ -3728,6 +4346,22 @@ export const layer = Layer.unwrap(
             localMachineId,
             database: usableDatabase,
           });
+    const executeHomeMcp =
+      usableDatabase === undefined
+        ? undefined
+        : makeExecuteHomeMcp({
+            localMachineId,
+            database: usableDatabase,
+            services: homeMcpServices,
+          });
+    const ensureLocalChat =
+      usableDatabase === undefined
+        ? undefined
+        : makeEnsureLocalChat({
+            localMachineId,
+            database: usableDatabase,
+            conversation: Option.getOrUndefined(conversation),
+          });
     const handler = createBotSwitchPeerHttpHandler({
       machineId: localMachineId,
       snapshotTarget: { stateDir: BotRuntimeLayer.resolveBotsStateDir(config) },
@@ -3745,6 +4379,8 @@ export const layer = Layer.unwrap(
       ...(readRunStatus === undefined ? {} : { readRunStatus }),
       ...(interruptRun === undefined ? {} : { interruptRun }),
       ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
+      ...(executeHomeMcp === undefined ? {} : { executeHomeMcp }),
+      ...(ensureLocalChat === undefined ? {} : { ensureLocalChat }),
       ...(usableDatabase === undefined
         ? {}
         : { threadBelongsToBot: makeThreadBelongsToBot(usableDatabase, localMachineId) }),
@@ -3762,6 +4398,8 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_REVOKE_PATH, handler, { requestPurpose: "revoke" }),
       route(BOT_SWITCH_EXECUTE_TURN_PATH, handler, { requestPurpose: "execute-turn" }),
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
+      route(BOT_SWITCH_HOME_MCP_PATH, handler, { requestPurpose: "home-mcp" }),
+      route(BOT_SWITCH_ENSURE_CHAT_PATH, handler, { requestPurpose: "ensure-chat" }),
       route(BOT_SWITCH_RUN_STATUS_PATH, handler, { requestPurpose: "run-status" }),
       route(BOT_SWITCH_INTERRUPT_RUN_PATH, handler, { requestPurpose: "interrupt-run" }),
     );

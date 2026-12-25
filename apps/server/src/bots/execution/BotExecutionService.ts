@@ -73,6 +73,13 @@ export type BotExecutionTarget =
 export interface BotExecutionActiveBot {
   readonly botId: string;
   readonly activeEpoch: number;
+  readonly activeMachineId?: string | undefined;
+  readonly isHomeAuthorityOnly?: boolean | undefined;
+}
+
+export interface BotExecutionDispatchContext {
+  readonly activeMachineId?: string | undefined;
+  readonly isHomeAuthorityOnly?: boolean | undefined;
 }
 
 export interface BotExecutionDispatchInput {
@@ -83,6 +90,8 @@ export interface BotExecutionDispatchInput {
   readonly botControl: ThreadControlStore.ThreadControlBotOrigin | undefined;
   /** A Bot conversation thread is bound by its chat and never carries work control metadata. */
   readonly conversationThread: boolean;
+  readonly activeMachineId?: string | undefined;
+  readonly isHomeAuthorityOnly?: boolean | undefined;
 }
 
 export interface BotExecutionDispatchResult {
@@ -180,6 +189,7 @@ export interface BotExecutionServiceShape {
   ) => Effect.Effect<BotTargetReceipt>;
   readonly dispatchAction: (
     action: BotActionOutbox.BotOutboxAction,
+    context?: BotExecutionDispatchContext | undefined,
   ) => Effect.Effect<
     Option.Option<BotActionOutbox.BotOutboxAction>,
     BotActionOutbox.BotOutboxError
@@ -436,7 +446,7 @@ export const makeBotExecutionService = (
 
   const dispatchAction: BotExecutionServiceShape["dispatchAction"] = Effect.fn(
     "BotExecutionService.dispatchAction",
-  )(function* (action) {
+  )(function* (action, context) {
     if (action.status !== "claimed") {
       return yield* options.outbox.get(action.actionId);
     }
@@ -464,18 +474,26 @@ export const makeBotExecutionService = (
       if (released._tag === "Success") return Option.some(released.value);
       return yield* options.outbox.get(action.actionId);
     }
-    const conversationThread =
-      options.isConversationThread === undefined
+    const isLocalNativeDecision =
+      action.commandType === "native.decision" && action.targetEnvironmentId === environmentId;
+    const isRemoteCoordinatorTurn =
+      context?.isHomeAuthorityOnly === true ||
+      (context?.activeMachineId !== undefined && context.activeMachineId !== environmentId);
+    const skipLocalThreadChecks =
+      !isLocalNativeDecision &&
+      (action.targetEnvironmentId !== environmentId || isRemoteCoordinatorTurn);
+    const conversationThread = skipLocalThreadChecks
+      ? false
+      : options.isConversationThread === undefined
         ? false
         : yield* options
             .isConversationThread(target.threadId)
             .pipe(Effect.orElseSucceed(() => false));
-    // A controlled work thread requires the exact credentials the action was created under. Never
-    // rebind or upgrade a command to whatever control happens to be current at dispatch time.
-    // A conversation thread is owned by its chat binding and has no control row to match, and a
-    // native decision only delivers the owner's recorded answer to the exact request it verified.
+    // A controlled work thread requires the exact credentials the action was created under; never
+    // rebind or upgrade to current control. A conversation thread has no control row, a native
+    // decision only delivers the verified answer, and a remote target validates its own control.
     const requiresControlCredentials =
-      !conversationThread && action.commandType !== "native.decision";
+      !skipLocalThreadChecks && !conversationThread && action.commandType !== "native.decision";
     if (options.readControl !== undefined && requiresControlCredentials) {
       const control = yield* options
         .readControl(target.threadId)
@@ -526,6 +544,12 @@ export const makeBotExecutionService = (
             text: target.text,
             botControl,
             conversationThread,
+            ...(context?.activeMachineId === undefined
+              ? {}
+              : { activeMachineId: context.activeMachineId }),
+            ...(context?.isHomeAuthorityOnly === undefined
+              ? {}
+              : { isHomeAuthorityOnly: context.isHomeAuthorityOnly }),
           })
         : target.dispatch(commandId);
     const sent = yield* send.pipe(Effect.exit);
@@ -611,21 +635,31 @@ export const makeBotExecutionService = (
     let rejected = 0;
     const bots = yield* options.listActiveBots();
     for (const bot of bots) {
-      // A wake row from another epoch or targeted at another machine can never be claimed here;
-      // cancel it with a visible reason instead of letting claimPending freeze it as unknown.
-      yield* options.outbox
-        .cancelPendingCoordinatorWakeActions({
-          botId: bot.botId,
-          mismatchedEpoch: bot.activeEpoch,
-          mismatchedTargetEnvironmentId: environmentId,
-          reason: `Bot ${bot.botId} is coordinated here at epoch ${bot.activeEpoch} on ${environmentId}; a pending local wake from another epoch or machine was cancelled instead of freezing.`,
-        })
-        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotActionOutbox.BotOutboxAction>));
+      const isHomeAuthorityOnly = bot.isHomeAuthorityOnly === true;
+      if (!isHomeAuthorityOnly) {
+        // A wake row from another epoch or targeted at another machine can never be claimed here;
+        // cancel it with a visible reason instead of letting claimPending freeze it as unknown.
+        // Only coordinator rows are cancelled: H's own Home deliveries survive a move.
+        yield* options.outbox
+          .cancelPendingCoordinatorWakeActions({
+            botId: bot.botId,
+            mismatchedEpoch: bot.activeEpoch,
+            mismatchedTargetEnvironmentId: environmentId,
+            authority: "coordinator",
+            nowIso,
+            reason: `Bot ${bot.botId} is coordinated here at epoch ${bot.activeEpoch} on ${environmentId}; a pending local wake from another epoch or machine was cancelled instead of freezing.`,
+          })
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotActionOutbox.BotOutboxAction>));
+      }
       const claimed = yield* options.outbox
-        .claimPending({ botId: bot.botId, targetEnvironmentId: environmentId }, bot.activeEpoch)
+        .claimPending(
+          { botId: bot.botId, targetEnvironmentId: environmentId },
+          bot.activeEpoch,
+          isHomeAuthorityOnly ? { includeHomeAuthority: true } : undefined,
+        )
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotActionOutbox.BotOutboxAction>));
       for (const action of claimed) {
-        const result = yield* dispatchAction(action).pipe(
+        const result = yield* dispatchAction(action, bot).pipe(
           Effect.orElseSucceed(() => Option.none<BotActionOutbox.BotOutboxAction>()),
         );
         if (Option.isNone(result)) continue;

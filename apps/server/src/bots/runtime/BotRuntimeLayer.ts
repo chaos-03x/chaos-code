@@ -39,7 +39,9 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as ThreadToolkit from "../../mcp/toolkits/thread/tools.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
@@ -74,6 +76,7 @@ import * as BotConversationService from "./BotConversationService.ts";
 import * as BotAnswerService from "./BotAnswerService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotTurnContextService from "./BotTurnContextService.ts";
+import * as BotTurnRouter from "./BotTurnRouter.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 
 /** Set to `1` to run the server with bot persistence off; no bot database file is opened. */
@@ -889,6 +892,11 @@ const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
     WHERE type = 'table' AND name = ${table}
     LIMIT 1
   `.pipe(Effect.map((rows) => rows[0] !== undefined));
+
+const tableColumnsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table})
+  `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.name))));
 
 /**
  * The bot's MCP credentials are only meaningful while this machine actively coordinates it.
@@ -3257,7 +3265,7 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
     if (coordinator !== null) {
       if (
         coordinator.status !== "active" ||
-        BOT_COORDINATOR_SENTINEL_MACHINES.has(coordinator.active_machine_id) ||
+        BotTurnRouter.isBotCoordinatorSentinelMachineId(coordinator.active_machine_id) ||
         coordinator.active_machine_id !== String(input.environmentId)
       ) {
         return yield* dispatchError(
@@ -3597,8 +3605,6 @@ interface BotCoordinatorTurnRow {
   readonly home_machine_id: string | null;
 }
 
-const BOT_COORDINATOR_SENTINEL_MACHINES = new Set(["restore-pending", "revoked-superseded"]);
-
 const botCoordinatorTurnFailure = (machineId: string, reason: string, code?: string) =>
   new BotCoordinatorSwitch.BotSwitchPeerError({
     machineId,
@@ -3614,20 +3620,19 @@ const readBotCoordinatorTurnState = (
   BotCoordinatorTurnRow | null,
   BotPersistence.BotDatabaseError | BotPersistence.BotDatabaseDisabledError | SqlError.SqlError
 > =>
-  database
-    .transaction(
-      Effect.flatMap(
-        SqlClient.SqlClient,
-        (sql) =>
-          sql<BotCoordinatorTurnRow>`
-            SELECT active_machine_id, active_epoch, status, active_switch_id, home_machine_id
-            FROM bot_coordinator_state
-            WHERE bot_id = ${botId}
-            LIMIT 1
-          `,
-      ),
-    )
-    .pipe(Effect.map((rows) => rows[0] ?? null));
+  BotTurnRouter.readBotCoordinatorStateFailClosed(database, botId).pipe(
+    Effect.map((row) =>
+      row === null
+        ? null
+        : ({
+            active_machine_id: row.activeMachineId,
+            active_epoch: row.activeEpoch,
+            status: row.status,
+            active_switch_id: row.activeSwitchId,
+            home_machine_id: row.homeMachineId,
+          } satisfies BotCoordinatorTurnRow),
+    ),
+  );
 
 const coordinatorLeaseCaches = new WeakMap<object, Map<string, number>>();
 const coordinatorLeaseCacheFor = (database: object): Map<string, number> => {
@@ -4075,7 +4080,7 @@ const executeBotTurnWithServices = Effect.fn("BotRuntimeLayer.executeBotTurnWith
     }
     if (
       coordinator.status !== "active" ||
-      BOT_COORDINATOR_SENTINEL_MACHINES.has(coordinator.active_machine_id)
+      BotTurnRouter.isBotCoordinatorSentinelMachineId(coordinator.active_machine_id)
     ) {
       return yield* botCoordinatorTurnFailure(
         coordinator.active_machine_id,
@@ -4904,6 +4909,8 @@ interface BotGroupTurnExecutorServices {
   readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
   readonly coordinator: BotCoordinatorSwitch.BotCoordinatorSwitch["Service"];
   readonly runOutcomes?: BotRunOutcomeService.BotRunOutcomeService["Service"] | undefined;
+  readonly peerLinks?: PeerLinks.PeerLinks["Service"] | undefined;
+  readonly mirror?: BotChatHistoryMirror.BotChatHistoryMirrorShape | undefined;
 }
 
 /** The room turn as its bot reads it: who is here, what was said and who may act next. */
@@ -4945,15 +4952,24 @@ const makeBotGroupTurnExecutor = (
     const coordinator = yield* services.coordinator
       .getCoordinatorState(bot.botId)
       .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    const remoteCoordinatorMachineId =
+      Option.isSome(coordinator) &&
+      coordinator.value.status === "active" &&
+      coordinator.value.activeMachineId !== String(services.environmentId)
+        ? coordinator.value.activeMachineId
+        : null;
     if (Option.isSome(coordinator)) {
       if (coordinator.value.status !== "active") {
         return yield* failed(
           `bot ${bot.botId} coordinator is ${coordinator.value.status}; nothing was dispatched.`,
         );
       }
-      if (coordinator.value.activeMachineId !== String(services.environmentId)) {
+      if (
+        remoteCoordinatorMachineId !== null &&
+        BotTurnRouter.isBotCoordinatorSentinelMachineId(remoteCoordinatorMachineId)
+      ) {
         return yield* failed(
-          `bot ${bot.botId} is coordinated by ${coordinator.value.activeMachineId}, not ${services.environmentId}.`,
+          `bot ${bot.botId} coordinator is on sentinel machine ${remoteCoordinatorMachineId}; nothing was dispatched.`,
         );
       }
     }
@@ -4965,6 +4981,66 @@ const makeBotGroupTurnExecutor = (
         machineId: turn.turn.machineId,
       })
       .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    if (
+      groupChat.locationState !== "ready" ||
+      groupChat.threadId === null ||
+      String(groupChat.threadId).length === 0 ||
+      (groupChat.environmentId !== null &&
+        remoteCoordinatorMachineId === null &&
+        String(groupChat.environmentId) !== String(services.environmentId))
+    ) {
+      return yield* failed(
+        `group chat ${groupChat.chat.chatId} has no ready thread on this environment.`,
+      );
+    }
+    if (remoteCoordinatorMachineId !== null) {
+      const commandId = `bot-group-turn:${turn.turn.turnId}`;
+      const userMessageId = `bot-group-turn-message:${turn.turn.turnId}`;
+      const result = yield* executeBotTurnWithServices(
+        {
+          environmentId: services.environmentId,
+          database: services.database,
+          repository: services.repository,
+          conversation: services.conversation,
+          threadManagement: services.threadManagement,
+          peerLinks: services.peerLinks,
+          mirror: services.mirror,
+        },
+        {
+          botId: bot.botId,
+          chatId: groupChat.chat.chatId,
+          text: botGroupTurnPrompt(turn),
+          commandId,
+          source: "group",
+        },
+        services.runOutcomes === undefined
+          ? undefined
+          : {
+              runOutcomes: services.runOutcomes,
+              consumerKind: "group",
+              consumerRef: {
+                groupId: turn.group.id,
+                threadId: turn.threadId,
+                turnId: turn.turn.turnId,
+                botId: turn.turn.botId,
+                machineId: turn.turn.machineId,
+                generation: turn.turn.generation,
+              },
+              userMessageId,
+              deliverySuppressed: true,
+            },
+      ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+      if (result.settlement === "failed") {
+        return {
+          status: "failed" as const,
+          error: result.replyText.trim().length === 0 ? "group_turn_failed" : result.replyText,
+        };
+      }
+      if (result.settlement === "quiet" || result.replyText.trim().length === 0) {
+        return { status: "quiet" as const };
+      }
+      return { status: "replied" as const, text: result.replyText };
+    }
     if (
       groupChat.locationState !== "ready" ||
       groupChat.threadId === null ||
@@ -5209,6 +5285,22 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   const automations = Option.getOrUndefined(
     yield* Effect.serviceOption(BotAutomationService.BotAutomationService),
   );
+  const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+  const mirror = Option.getOrUndefined(
+    yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
+  );
+  const commandReceipts = Option.getOrUndefined(
+    yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2),
+  );
+  const coordinatorTurnServices: BotCoordinatorTurnServices = {
+    environmentId: currentEnvironmentId,
+    database,
+    repository,
+    conversation: botConversation,
+    threadManagement,
+    peerLinks,
+    mirror,
+  };
 
   let switchesCompleted = 0;
 
@@ -5316,10 +5408,13 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   // a visible reason on the machine that can no longer claim them.
   const movedWakeBots = yield* database
     .transaction(
-      Effect.flatMap(
-        SqlClient.SqlClient,
-        (sql) =>
-          sql<{
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const columns = yield* tableColumnsWithSql(sql, "bot_outbox_actions");
+          const authorityFilter = columns.has("authority")
+            ? sql`AND a.authority = 'coordinator'`
+            : sql``;
+          return yield* sql<{
             readonly bot_id: string;
             readonly active_machine_id: string;
             readonly active_epoch: number | null;
@@ -5330,8 +5425,10 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
             WHERE a.status IN ('pending', 'claimed')
               AND a.command_type IN (${BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE}, ${BotActionOutbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE})
               AND c.active_machine_id <> ${currentEnvironmentId}
+              ${authorityFilter}
             ORDER BY a.bot_id ASC
-          `,
+          `;
+        }),
       ),
     )
     .pipe(
@@ -5351,15 +5448,22 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
     );
   for (const row of movedWakeBots) {
     const reason = `Bot coordinator moved to ${row.active_machine_id} at epoch ${row.active_epoch ?? "unknown"}; pending local wake on ${currentEnvironmentId} was cancelled instead of freezing.`;
-    yield* outbox.cancelPendingCoordinatorWakeActions({ botId: row.bot_id, reason }).pipe(
-      Effect.asVoid,
-      Effect.catch((cause) =>
-        Effect.logWarning("Bot background driver could not cancel a moved local wake", {
-          botId: row.bot_id,
-          cause,
-        }),
-      ),
-    );
+    yield* outbox
+      .cancelPendingCoordinatorWakeActions({
+        botId: row.bot_id,
+        reason,
+        authority: "coordinator",
+        nowIso,
+      })
+      .pipe(
+        Effect.asVoid,
+        Effect.catch((cause) =>
+          Effect.logWarning("Bot background driver could not cancel a moved local wake", {
+            botId: row.bot_id,
+            cause,
+          }),
+        ),
+      );
   }
 
   const committedRows = yield* database
@@ -5430,6 +5534,22 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       });
     }
   }
+
+  const readAuthorityForAction = (botId: string) =>
+    BotTurnRouter.resolveAuthoritativeChatTarget({
+      database,
+      localEnvironmentId: currentEnvironmentId,
+      botId,
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Bot outbox could not read coordinator authority", {
+              botId,
+              cause,
+            }).pipe(Effect.as(null)),
+      ),
+    );
 
   // A bot send must carry the exact control it was created under. Resolving the chat and thread
   // stays here; BotExecutionService owns the outbox state machine and target receipt lookup.
@@ -5586,10 +5706,13 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         };
       }
       const workerThreadId = worker.worker_thread_id.trim();
-      if (workerThreadId.length > 0) {
-        const workerEnvironment = (
-          worker.target_environment_id || worker.worker_environment_id
-        ).trim();
+      const workerEnvironment = (
+        worker.target_environment_id || worker.worker_environment_id
+      ).trim();
+      if (
+        workerThreadId.length > 0 &&
+        (workerEnvironment.length === 0 || workerEnvironment === String(currentEnvironmentId))
+      ) {
         const control = yield* threadControl
           .getState(EnvironmentId.make(workerEnvironment), ThreadId.make(workerThreadId))
           .pipe(Effect.orElseSucceed(() => null));
@@ -5670,14 +5793,22 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           reason: `Worker report chat ${selectedChat.chatId} has no bound T3 thread yet.`,
         };
       }
+      const text = workerReportWakeText(report);
       if (
         bound.value.environmentId !== undefined &&
         bound.value.environmentId !== String(currentEnvironmentId)
       ) {
-        return {
-          kind: "rejected",
-          reason: `Worker report chat ${selectedChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
-        };
+        const authority = yield* readAuthorityForAction(action.botId);
+        if (authority === null) {
+          return { kind: "retry", reason: "coordinator state could not be read" };
+        }
+        if (authority.kind !== "remote" || authority.machineId !== bound.value.environmentId) {
+          return {
+            kind: "rejected",
+            reason: `Worker report chat ${selectedChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+          };
+        }
+        return { kind: "target", threadId: bound.value.threadId, text };
       }
       const turn = yield* turnContext
         .prepareTurnContext(action.botId, chatSessionIdOf(selectedChat), { firstRun: false })
@@ -5691,7 +5822,6 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           reason: `Worker report chat ${selectedChat.chatId} could not build a turn context.`,
         };
       }
-      const text = workerReportWakeText(report);
       return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
@@ -5747,41 +5877,52 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           reason: `Home chat ${home.chatId} has no bound T3 thread yet.`,
         };
       }
-      if (
+      const remoteBound =
         bound.value.environmentId !== undefined &&
-        bound.value.environmentId !== String(currentEnvironmentId)
-      ) {
-        return {
-          kind: "rejected",
-          reason: `Home chat ${home.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
-        };
-      }
-      const freshness = yield* evaluateFirstGreeting({
-        database,
-        threadManagement: threadService,
-        botId: action.botId,
-        threadId: bound.value.threadId,
-      });
-      if (freshness.kind !== "sendable") return freshness;
-      const turn = yield* turnContext
-        .prepareTurnContext(action.botId, chatSessionIdOf(home), { firstRun: true })
-        .pipe(
-          Effect.provideService(BotRepository.BotRepository, repository),
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning("Bot outbox could not build the first greeting turn context", {
-                  botId: action.botId,
-                  chatId: home.chatId,
-                  cause,
-                }).pipe(Effect.as(null)),
-          ),
-        );
-      if (turn === null) {
-        return {
-          kind: "retry",
-          reason: `Home chat ${home.chatId} could not build a turn context yet.`,
-        };
+        bound.value.environmentId !== String(currentEnvironmentId);
+      if (remoteBound) {
+        const authority = yield* readAuthorityForAction(action.botId);
+        if (authority === null) {
+          return { kind: "retry", reason: "coordinator state could not be read" };
+        }
+        if (
+          bound.value.environmentId === undefined ||
+          authority.kind !== "remote" ||
+          authority.machineId !== bound.value.environmentId
+        ) {
+          return {
+            kind: "rejected",
+            reason: `Home chat ${home.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+          };
+        }
+      } else {
+        const freshness = yield* evaluateFirstGreeting({
+          database,
+          threadManagement: threadService,
+          botId: action.botId,
+          threadId: bound.value.threadId,
+        });
+        if (freshness.kind !== "sendable") return freshness;
+        const turn = yield* turnContext
+          .prepareTurnContext(action.botId, chatSessionIdOf(home), { firstRun: true })
+          .pipe(
+            Effect.provideService(BotRepository.BotRepository, repository),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Bot outbox could not build the first greeting turn context", {
+                    botId: action.botId,
+                    chatId: home.chatId,
+                    cause,
+                  }).pipe(Effect.as(null)),
+            ),
+          );
+        if (turn === null) {
+          return {
+            kind: "retry",
+            reason: `Home chat ${home.chatId} could not build a turn context yet.`,
+          };
+        }
       }
       const kickoffRows = yield* database
         .transaction(
@@ -5824,6 +5965,11 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === "native.decision") {
+      if (action.targetEnvironmentId !== String(currentEnvironmentId)) {
+        // The native runtime request lives on another environment; let dispatchOutboxAction
+        // forward it instead of verifying it against this machine's local threads.
+        return { kind: "target", threadId: action.targetThreadId ?? "", text: "" };
+      }
       const answers = yield* Effect.serviceOption(BotAnswerService.BotAnswerService);
       if (Option.isNone(answers)) {
         return {
@@ -6021,27 +6167,536 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
     return { kind: "target", threadId: bound.value.threadId, text };
   });
 
+  const outboxDispatchError = (
+    reason: string,
+    disposition: BotExecutionService.BotExecutionDispatchDisposition = "ambiguous_transport",
+    retryable?: boolean,
+  ) =>
+    new BotExecutionService.BotExecutionDispatchError({
+      reason,
+      disposition,
+      ...(retryable === undefined ? {} : { retryable }),
+    });
+
+  const resolveForwardedChatId = Effect.fnUntraced(function* (
+    action: BotActionOutbox.BotOutboxAction,
+    payload: Record<string, unknown>,
+  ) {
+    const readId = (value: unknown): string | null =>
+      typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+    const direct =
+      readId(payload.chatId) ?? readId(payload.toChatId) ?? readId(payload.explicitDeliveryChatId);
+    if (direct !== null) return direct;
+    const nested = payload.notification;
+    if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+      const nestedId = readId((nested as Record<string, unknown>).chatId);
+      if (nestedId !== null) return nestedId;
+    }
+    const chats = yield* repository
+      .listChats(action.botId)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+    if (action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE) {
+      const report = parseWorkerReportWakePayload(payload);
+      if (report?.explicitDeliveryChatId) return report.explicitDeliveryChatId;
+      if (report !== null) {
+        const workerRows = yield* database
+          .transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly chat_id: string; readonly origin_chat_id: string | null }>`
+                SELECT chat_id, origin_chat_id
+                FROM bot_workers
+                WHERE worker_id = ${report.workerId}
+                LIMIT 1
+              `,
+            ),
+          )
+          .pipe(
+            Effect.orElseSucceed(
+              () =>
+                [] as ReadonlyArray<{
+                  readonly chat_id: string;
+                  readonly origin_chat_id: string | null;
+                }>,
+            ),
+          );
+        const worker = workerRows[0];
+        if (worker !== undefined) {
+          for (const candidateId of [worker.chat_id, worker.origin_chat_id]) {
+            if (typeof candidateId !== "string" || candidateId.trim().length === 0) continue;
+            const found = chats.find(
+              (chat) =>
+                chat.chatId === candidateId &&
+                chat.botId === action.botId &&
+                chat.status === "open",
+            );
+            if (found !== undefined) return found.chatId;
+          }
+        }
+      }
+    }
+    const home =
+      chats.find(
+        (chat) => chat.kind === "home" && chat.botId === action.botId && chat.status === "open",
+      ) ?? chats.find((chat) => chat.kind === "home" && chat.botId === action.botId);
+    return home?.chatId ?? null;
+  });
+
+  const forwardedOutboxSource = (commandType: string): BotCoordinatorSwitch.BotSwitchTurnSource => {
+    switch (commandType) {
+      case "worker.report":
+        return "worker";
+      case "chat.turn":
+        return "owner";
+      default:
+        return "system";
+    }
+  };
+
+  const markForwardedOutboxActionAccepted = Effect.fnUntraced(function* (input: {
+    readonly action: BotActionOutbox.BotOutboxAction;
+    readonly commandId: string;
+    readonly targetThreadId: string;
+    readonly runId?: string | null | undefined;
+  }) {
+    const now = yield* DateTime.now;
+    const reconciled = yield* outbox
+      .reconcileWithTargetReceipt(input.action.actionId, input.action.targetEnvironmentId, () =>
+        Effect.succeed({
+          state: "found" as const,
+          receipt: {
+            commandId: input.commandId,
+            commandType: input.action.commandType,
+            targetThreadId: input.targetThreadId,
+            receiptSequence: 1,
+            status: "accepted" as const,
+            error: null,
+            environmentId: input.action.targetEnvironmentId,
+            acceptedAt: DateTime.formatIso(now),
+            receiptJson: encodeJsonRecord({ forwarded: true, runId: input.runId ?? null }),
+            runId: input.runId ?? null,
+          },
+        }),
+      )
+      .pipe(Effect.exit);
+    if (Exit.isFailure(reconciled)) {
+      yield* Effect.logWarning("Forwarded bot outbox action could not be marked accepted", {
+        actionId: input.action.actionId,
+        cause: reconciled.cause,
+      });
+    }
+  });
+
+  const dispatchLocalNativeDecision = Effect.fnUntraced(function* (input: {
+    readonly action: BotActionOutbox.BotOutboxAction;
+    readonly commandId: string;
+    readonly payload: Record<string, unknown>;
+  }) {
+    if (threadManagement === undefined) {
+      return yield* outboxDispatchError(
+        "Thread state is unavailable on this server.",
+        "pre_send_failed",
+        true,
+      );
+    }
+    const originRaw = input.payload.origin;
+    const decisionRaw = input.payload.decision;
+    const origin =
+      typeof originRaw === "object" && originRaw !== null && !Array.isArray(originRaw)
+        ? (originRaw as Record<string, unknown>)
+        : null;
+    const decision =
+      typeof decisionRaw === "object" && decisionRaw !== null && !Array.isArray(decisionRaw)
+        ? (decisionRaw as Record<string, unknown>)
+        : null;
+    const originThreadId = typeof origin?.threadId === "string" ? origin.threadId.trim() : "";
+    const requestId = typeof origin?.requestId === "string" ? origin.requestId.trim() : "";
+    const kind = typeof decision?.kind === "string" ? decision.kind : "";
+    if (
+      origin === null ||
+      decision === null ||
+      originThreadId.length === 0 ||
+      requestId.length === 0 ||
+      (kind !== "approve" && kind !== "reject" && kind !== "answer")
+    ) {
+      return yield* outboxDispatchError(
+        "The native decision action has no usable original request or decision.",
+        "target_rejected",
+      );
+    }
+    let inputAnswers: Record<string, unknown> | undefined;
+    if (kind === "answer") {
+      const text = typeof decision.text === "string" ? decision.text.trim() : "";
+      if (text.length === 0) {
+        return yield* outboxDispatchError(
+          "The native decision carries no answer text.",
+          "pre_send_failed",
+          false,
+        );
+      }
+      const projection = yield* threadManagement
+        .getThreadProjection(ThreadId.make(originThreadId))
+        .pipe(
+          Effect.mapError((cause) =>
+            outboxDispatchError(errorMessageOf(cause), "pre_send_failed", false),
+          ),
+        );
+      const question = projection.turnItems.find(
+        (item) => item.type === "user_input_request" && String(item.requestId) === requestId,
+      );
+      if (question === undefined || question.type !== "user_input_request") {
+        return yield* outboxDispatchError(
+          `The question for request ${requestId} was not found.`,
+          "pre_send_failed",
+          false,
+        );
+      }
+      inputAnswers = Object.fromEntries(question.questions.map((entry) => [entry.id, text]));
+    }
+    yield* threadManagement
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(input.commandId),
+        threadId: ThreadId.make(originThreadId),
+        requestId: RuntimeRequestId.make(requestId),
+        ...(inputAnswers === undefined ? {} : { answers: inputAnswers }),
+        ...(kind === "approve"
+          ? { decision: "accept" as const }
+          : kind === "reject"
+            ? { decision: "decline" as const }
+            : {}),
+        createdBy: "system",
+        creationSource: "server",
+      })
+      .pipe(
+        Effect.mapError((cause) =>
+          outboxDispatchError(
+            errorMessageOf(cause),
+            isDeterministicTargetRejection(cause) ? "target_rejected" : "ambiguous_transport",
+          ),
+        ),
+      );
+    return {};
+  });
+
+  const dispatchRemoteNativeDecision = Effect.fnUntraced(function* (input: {
+    readonly action: BotActionOutbox.BotOutboxAction;
+    readonly commandId: string;
+    readonly payload: Record<string, unknown>;
+  }) {
+    if (input.action.targetEnvironmentId === String(currentEnvironmentId)) {
+      return yield* dispatchLocalNativeDecision(input);
+    }
+    const originRaw = input.payload.origin;
+    const decisionRaw = input.payload.decision;
+    const origin =
+      typeof originRaw === "object" && originRaw !== null && !Array.isArray(originRaw)
+        ? (originRaw as Record<string, unknown>)
+        : null;
+    const decision =
+      typeof decisionRaw === "object" && decisionRaw !== null && !Array.isArray(decisionRaw)
+        ? (decisionRaw as Record<string, unknown>)
+        : null;
+    const originThreadId = typeof origin?.threadId === "string" ? origin.threadId.trim() : "";
+    const requestId = typeof origin?.requestId === "string" ? origin.requestId.trim() : "";
+    const kind = typeof decision?.kind === "string" ? decision.kind : "";
+    if (
+      origin === null ||
+      decision === null ||
+      originThreadId.length === 0 ||
+      requestId.length === 0 ||
+      (kind !== "approve" && kind !== "reject" && kind !== "answer")
+    ) {
+      return yield* outboxDispatchError(
+        "The native decision action has no usable original request or decision.",
+        "target_rejected",
+      );
+    }
+    const peerForwarding = Option.getOrUndefined(
+      yield* Effect.serviceOption(PeerForwarding.PeerForwarding),
+    );
+    if (peerForwarding === undefined) {
+      return yield* outboxDispatchError(
+        `Native decision for ${input.action.targetEnvironmentId} cannot be forwarded: linked environments are unavailable on this server.`,
+        "pre_send_failed",
+        true,
+      );
+    }
+    if (kind !== "answer") {
+      return yield* outboxDispatchError(
+        `Native permission decisions on ${input.action.targetEnvironmentId} cannot be forwarded over a linked environment yet.`,
+        "pre_send_failed",
+        false,
+      );
+    }
+    const text = typeof decision.text === "string" ? decision.text.trim() : "";
+    if (text.length === 0) {
+      return yield* outboxDispatchError(
+        "The native decision carries no answer text.",
+        "pre_send_failed",
+        false,
+      );
+    }
+    const mapPeerForwardingFailure = (cause: unknown) => {
+      const record =
+        typeof cause === "object" && cause !== null
+          ? (cause as { readonly code?: unknown; readonly message?: unknown })
+          : undefined;
+      const code = typeof record?.code === "string" ? record.code : "";
+      const reason =
+        typeof record?.message === "string" && record.message.length > 0
+          ? record.message
+          : errorMessageOf(cause);
+      if (
+        code === "invalid_request" ||
+        code === "capability_denied" ||
+        code === "runtime_mode_escalation_denied"
+      ) {
+        return outboxDispatchError(reason, "target_rejected");
+      }
+      return outboxDispatchError(reason, "pre_send_failed", true);
+    };
+    const targetEnvironmentId = EnvironmentId.make(input.action.targetEnvironmentId);
+    const issuedAt = DateTime.toEpochMillis(yield* DateTime.now);
+    const scope = {
+      environmentId: currentEnvironmentId,
+      capabilities: new Set(["orchestration"] as const),
+      issuedAt,
+      requestNamespace: `bot-outbox:${input.action.botId}`,
+      thread: undefined,
+      client: {
+        sessionId: "bot-outbox",
+        label: "bot outbox",
+        access: "full-access" as const,
+      },
+    };
+    const read = yield* peerForwarding
+      .call(scope, ThreadToolkit.ThreadToolkit.tools.t3_pending_request, targetEnvironmentId, {
+        action: "read" as const,
+        environmentId: targetEnvironmentId,
+        threadId: ThreadId.make(originThreadId),
+        requestId: RuntimeRequestId.make(requestId),
+      })
+      .pipe(Effect.mapError(mapPeerForwardingFailure));
+    const readRecord =
+      typeof read === "object" && read !== null
+        ? (read as { readonly questions?: ReadonlyArray<{ readonly id?: unknown }> })
+        : undefined;
+    const questions = Array.isArray(readRecord?.questions) ? readRecord.questions : [];
+    const answers: Record<string, string> = {};
+    for (const question of questions) {
+      if (typeof question?.id === "string" && question.id.length > 0) {
+        answers[question.id] = text;
+      }
+    }
+    if (Object.keys(answers).length === 0) {
+      return yield* outboxDispatchError(
+        `The question for request ${requestId} was not found on ${input.action.targetEnvironmentId}.`,
+        "pre_send_failed",
+        false,
+      );
+    }
+    yield* peerForwarding
+      .call(scope, ThreadToolkit.ThreadToolkit.tools.t3_pending_request, targetEnvironmentId, {
+        action: "respond" as const,
+        environmentId: targetEnvironmentId,
+        threadId: ThreadId.make(originThreadId),
+        requestId: RuntimeRequestId.make(requestId),
+        answers,
+      })
+      .pipe(Effect.mapError(mapPeerForwardingFailure));
+    return {};
+  });
+
+  const dispatchRemoteOutboxAction = Effect.fnUntraced(function* (
+    input: BotExecutionService.BotExecutionDispatchInput,
+  ) {
+    const payload = parsePayloadObject(input.action.payloadJson) ?? {};
+    if (input.action.commandType === "native.decision") {
+      const result = yield* dispatchRemoteNativeDecision({
+        action: input.action,
+        commandId: input.commandId,
+        payload,
+      });
+      yield* markForwardedOutboxActionAccepted({
+        action: input.action,
+        commandId: input.commandId,
+        targetThreadId: input.targetThreadId,
+        runId: null,
+      });
+      return result;
+    }
+    const chatId = yield* resolveForwardedChatId(input.action, payload);
+    if (chatId === null) {
+      return yield* outboxDispatchError(
+        `Action ${input.action.actionId} has no chat to forward to ${input.action.targetEnvironmentId}.`,
+        "target_rejected",
+      );
+    }
+    const result = yield* executeBotTurnWithServices(coordinatorTurnServices, {
+      botId: input.action.botId,
+      text: input.text,
+      commandId: input.commandId,
+      chatId,
+      source: forwardedOutboxSource(input.action.commandType),
+    }).pipe(
+      Effect.mapError((error) => {
+        const record =
+          typeof error === "object" && error !== null
+            ? (error as { readonly code?: unknown; readonly reason?: unknown })
+            : undefined;
+        const code = typeof record?.code === "string" ? record.code : "";
+        const reason =
+          typeof record?.reason === "string" && record.reason.length > 0
+            ? record.reason
+            : errorMessageOf(error);
+        const unavailable =
+          code === "timeout" ||
+          code === "unreachable" ||
+          code === "no_peer_link" ||
+          code === "no_peer_links" ||
+          code === "coordinator_unavailable" ||
+          code === "coordinator_unconfirmed" ||
+          code === "peer_link_unavailable" ||
+          code === "switch_unavailable" ||
+          code === "response_unreadable" ||
+          /timed out|request failed|no peer link|unreachable|could not be read/i.test(reason);
+        if (unavailable) return outboxDispatchError(reason, "pre_send_failed", true);
+        const deterministic =
+          code === "coordinator_not_active" ||
+          code === "coordinator_changed" ||
+          code === "bot_not_active" ||
+          code === "bot_not_found" ||
+          code === "chat_not_ready" ||
+          code === "chat_not_found" ||
+          code === "thread_not_found" ||
+          code === "invalid_bot_id" ||
+          code === "invalid_command_id" ||
+          code === "invalid_text" ||
+          code === "invalid_request";
+        if (deterministic) return outboxDispatchError(reason, "target_rejected");
+        return outboxDispatchError(reason, "ambiguous_transport");
+      }),
+    );
+    if (
+      input.action.targetEnvironmentId === String(currentEnvironmentId) &&
+      commandReceipts !== undefined
+    ) {
+      const inserted = yield* commandReceipts
+        .insertIfAbsent({
+          commandId: CommandId.make(input.commandId),
+          threadId: ThreadId.make(input.targetThreadId),
+          commandType: input.action.commandType,
+          acceptedAt: yield* DateTime.now,
+          resultSequence: 1,
+          status: "accepted",
+          error: null,
+        })
+        .pipe(Effect.exit);
+      if (Exit.isSuccess(inserted)) {
+        return { runId: result.runId };
+      }
+    }
+    yield* markForwardedOutboxActionAccepted({
+      action: input.action,
+      commandId: input.commandId,
+      targetThreadId: input.targetThreadId,
+      runId: result.runId,
+    });
+    return { runId: result.runId };
+  });
+
   const listActiveBots = Effect.fn("BotRuntimeLayer.listActiveBots")(function* () {
     const rows = yield* database
       .transaction(
-        Effect.flatMap(
-          SqlClient.SqlClient,
-          (sql) =>
-            sql<ActiveCoordinatorRow>`
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const localRows = yield* sql<{
+              readonly bot_id: string;
+              readonly active_epoch: number;
+            }>`
               SELECT bot_id, active_epoch
               FROM bot_coordinator_state
               WHERE active_machine_id = ${currentEnvironmentId}
                 AND status = 'active'
               ORDER BY bot_id ASC
-            `,
+            `;
+            const combined: Array<{
+              readonly bot_id: string;
+              readonly active_epoch: number;
+              readonly active_machine_id: string;
+              readonly is_home_authority_only: number;
+            }> = localRows.map((row) => ({
+              bot_id: row.bot_id,
+              active_epoch: row.active_epoch,
+              active_machine_id: String(currentEnvironmentId),
+              is_home_authority_only: 0,
+            }));
+            if (!(yield* tableExistsWithSql(sql, "bot_outbox_actions"))) return combined;
+            const coordinatorColumns = yield* tableColumnsWithSql(sql, "bot_coordinator_state");
+            if (!coordinatorColumns.has("home_machine_id")) return combined;
+            const outboxColumns = yield* tableColumnsWithSql(sql, "bot_outbox_actions");
+            if (!outboxColumns.has("authority")) return combined;
+            const homeRows = yield* sql<{
+              readonly bot_id: string;
+              readonly active_epoch: number;
+              readonly active_machine_id: string;
+            }>`
+              SELECT c.bot_id, c.active_epoch, c.active_machine_id
+              FROM bot_coordinator_state AS c
+              JOIN bots AS b ON b.bot_id = c.bot_id
+              WHERE b.status = 'active'
+                AND c.status = 'active'
+                AND (
+                  c.home_machine_id = ${String(currentEnvironmentId)}
+                  OR c.home_machine_id IS NULL
+                )
+                AND c.active_machine_id <> ${String(currentEnvironmentId)}
+                AND EXISTS (
+                  SELECT 1
+                  FROM bot_outbox_actions AS a
+                  WHERE a.bot_id = c.bot_id
+                    AND a.status IN ('pending', 'claimed')
+                    AND a.authority = 'home'
+                )
+              ORDER BY c.bot_id ASC
+            `;
+            for (const row of homeRows) {
+              if (combined.some((entry) => entry.bot_id === row.bot_id)) continue;
+              combined.push({
+                bot_id: row.bot_id,
+                active_epoch: row.active_epoch,
+                active_machine_id: row.active_machine_id,
+                is_home_authority_only: 1,
+              });
+            }
+            return combined;
+          }),
         ),
       )
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ActiveCoordinatorRow>));
+      .pipe(
+        Effect.orElseSucceed(
+          () =>
+            [] as ReadonlyArray<{
+              readonly bot_id: string;
+              readonly active_epoch: number;
+              readonly active_machine_id: string;
+              readonly is_home_authority_only: number;
+            }>,
+        ),
+      );
     const bots: Array<BotExecutionService.BotExecutionActiveBot> = [];
     for (const row of rows) {
       const bot = yield* repository.getBot(row.bot_id).pipe(Effect.orElseSucceed(() => null));
       if (bot === null || bot.status !== "active") continue;
-      bots.push({ botId: row.bot_id, activeEpoch: bot.activeEpoch });
+      const homeAuthorityOnly = row.is_home_authority_only === 1;
+      bots.push({
+        botId: row.bot_id,
+        activeEpoch: bot.activeEpoch,
+        activeMachineId: homeAuthorityOnly ? row.active_machine_id : String(currentEnvironmentId),
+        isHomeAuthorityOnly: homeAuthorityOnly,
+      });
     }
     return bots;
   });
@@ -6087,6 +6742,32 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 disposition,
                 ...(retryable === undefined ? {} : { retryable }),
               });
+            let isRemote = false;
+            if (input.isHomeAuthorityOnly === true) {
+              isRemote = true;
+            } else if (input.activeMachineId !== undefined) {
+              isRemote = input.activeMachineId !== String(currentEnvironmentId);
+            } else {
+              const authority = yield* readAuthorityForAction(input.action.botId);
+              if (authority === null) {
+                return yield* dispatchError(
+                  `coordinator state for bot ${input.action.botId} could not be read`,
+                  "pre_send_failed",
+                  true,
+                );
+              }
+              if (authority.kind === "inactive") {
+                return yield* dispatchError(
+                  `bot ${input.action.botId} coordinator is inactive (${authority.status} on ${authority.machineId}): ${authority.reason}`,
+                  "pre_send_failed",
+                  true,
+                );
+              }
+              isRemote = authority.kind === "remote";
+            }
+            if (isRemote) {
+              return yield* dispatchRemoteOutboxAction(input);
+            }
             const queuedTurn =
               input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE ||
               input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE;
@@ -6213,7 +6894,6 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
 
   // Every consumer that starts a native run records its outcome here; one reconciler settles
   // them all so automation, connector and group replies share the same terminal-state rules.
-  const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
   const outcomeConversation = yield* BotConversationService.BotConversationService;
   const outcomeProjectionReader = makeBotRunOutcomeProjectionReader({
     peerLinks,
@@ -6226,9 +6906,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       conversation: outcomeConversation,
       threadManagement,
       peerLinks,
-      mirror: Option.getOrUndefined(
-        yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
-      ),
+      mirror,
     },
     runOutcomes,
   });
@@ -6280,6 +6958,8 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           threadControl,
           coordinator,
           runOutcomes,
+          peerLinks,
+          mirror,
         });
   const groupChecker =
     threadManagement === undefined
@@ -6316,15 +6996,44 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 Effect.orElseSucceed(() => null),
               ),
         });
+  const homeRemoteMachineIds = yield* database
+    .transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          if (!(yield* tableExistsWithSql(sql, "bot_coordinator_state"))) return [];
+          const columns = yield* tableColumnsWithSql(sql, "bot_coordinator_state");
+          if (!columns.has("home_machine_id")) return [];
+          const rows = yield* sql<{ readonly active_machine_id: string }>`
+            SELECT DISTINCT active_machine_id
+            FROM bot_coordinator_state
+            WHERE (
+                home_machine_id = ${String(currentEnvironmentId)}
+                OR home_machine_id IS NULL
+              )
+              AND active_machine_id <> ${String(currentEnvironmentId)}
+            ORDER BY active_machine_id ASC
+          `;
+          return rows
+            .map((row) => row.active_machine_id.trim())
+            .filter(
+              (machineId) =>
+                machineId.length > 0 && !BotTurnRouter.isBotCoordinatorSentinelMachineId(machineId),
+            );
+        }),
+      ),
+    )
+    .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
   const groupTurns = database.enabled
     ? yield* botGroups
         .drivePendingGroupTurns({
           executor: groupExecutor,
           // A member stored as `local` and one stored under this host's real environment id
-          // are both this process's work; any other machine's members stay for its own driver.
+          // are both this process's work; home-authority bots coordinated elsewhere are driven
+          // here and forwarded to their active coordinator.
           localMachineIds: [
             BotGroupService.BOT_GROUP_LOCAL_MACHINE_ID,
             String(currentEnvironmentId),
+            ...homeRemoteMachineIds,
           ],
           ...(groupChecker === undefined ? {} : { checkDispatchedTurn: groupChecker }),
         })

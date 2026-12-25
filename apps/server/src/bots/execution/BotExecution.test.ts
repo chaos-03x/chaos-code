@@ -966,3 +966,161 @@ it.effect("an ambiguous dispatch resolved by the target receipt is accepted, nev
     }).pipe(Effect.provide(outboxLayer(files))),
   ),
 );
+
+it.effect(
+  "drainLocalOutbox drains Home rows for a moved bot and skips local thread checks for remote turns",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const dispatched: Array<BotExecutionService.BotExecutionDispatchInput> = [];
+        let readControlCalls = 0;
+        let conversationCalls = 0;
+        const service = BotExecutionService.makeBotExecutionService({
+          environmentId,
+          outbox,
+          listActiveBots: () =>
+            Effect.succeed([
+              {
+                botId: "bot-1",
+                activeEpoch: 2,
+                activeMachineId: "peer-b",
+                isHomeAuthorityOnly: true,
+              },
+            ]),
+          readControl: () =>
+            Effect.sync(() => {
+              readControlCalls += 1;
+              return {
+                environmentId,
+                threadId: ThreadId.make(targetThreadId),
+                state: "bot_managed" as const,
+                botId: "bot-1",
+                bindingId: "binding-1",
+                controlVersion: 4,
+                updatedAt: "2026-01-01T00:00:00.000Z",
+              };
+            }),
+          isConversationThread: () =>
+            Effect.sync(() => {
+              conversationCalls += 1;
+              return true;
+            }),
+          resolveTarget: (action) =>
+            Effect.succeed({
+              kind: "target" as const,
+              threadId: action.targetThreadId ?? targetThreadId,
+              text: "Wake the moved bot",
+            }),
+          dispatch: (input) =>
+            Effect.sync(() => {
+              dispatched.push(input);
+              return { runId: "run:remote-turn" };
+            }),
+        });
+        const action = makeAction({
+          actionId: "action-home-remote",
+          idempotencyKey: "idem-home-remote",
+          targetEnvironmentId: "peer-b",
+          targetThreadId: "thread:remote",
+          commandType: BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE,
+          payload: { text: "Wake the moved bot" },
+          authority: "home",
+          botEpoch: 1,
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const now = yield* DateTime.now;
+        const later = DateTime.formatIso(DateTime.add(now, { seconds: 5 }));
+        const result = yield* service.drainLocalOutbox(later);
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0]?.activeMachineId, "peer-b");
+        assert.equal(dispatched[0]?.isHomeAuthorityOnly, true);
+        assert.equal(dispatched[0]?.targetThreadId, "thread:remote");
+        assert.equal(readControlCalls, 0);
+        assert.equal(conversationCalls, 0);
+        const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+        assert.notEqual(stored.status, "cancelled");
+        assert.notEqual(stored.status, "rejected");
+        assert.notEqual(stored.status, "pending");
+        assert.isAtLeast(stored.attemptNumber, 1);
+        assert.equal(result.rejected, 0);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);
+
+it.effect(
+  "a moved bot's local native.decision on H keeps local conversation checks and dispatch",
+  () =>
+    withFiles((files) =>
+      Effect.gen(function* () {
+        const outbox = yield* BotActionOutbox.BotActionOutbox;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const dispatched: Array<BotExecutionService.BotExecutionDispatchInput> = [];
+        let conversationCalls = 0;
+        const service = BotExecutionService.makeBotExecutionService({
+          environmentId,
+          outbox,
+          receipts,
+          isConversationThread: (threadId) =>
+            Effect.sync(() => {
+              conversationCalls += 1;
+              return threadId === targetThreadId;
+            }),
+          listActiveBots: () =>
+            Effect.succeed([
+              {
+                botId: "bot-1",
+                activeEpoch: 2,
+                activeMachineId: "peer-b",
+                isHomeAuthorityOnly: true,
+              },
+            ]),
+          resolveTarget: (action) =>
+            Effect.succeed({
+              kind: "target" as const,
+              threadId: action.targetThreadId ?? targetThreadId,
+              text: "Approve",
+            }),
+          dispatch: (input) =>
+            Effect.gen(function* () {
+              dispatched.push(input);
+              yield* receipts
+                .insertIfAbsent({
+                  commandId: CommandId.make(input.commandId),
+                  threadId: ThreadId.make(input.targetThreadId),
+                  commandType: "native.decision",
+                  acceptedAt: yield* DateTime.now,
+                  resultSequence: 5,
+                  status: "accepted",
+                  error: null,
+                })
+                .pipe(Effect.orDie);
+              return { runId: "run:native-decision" };
+            }),
+        });
+        const action = makeAction({
+          actionId: "action-home-native-decision",
+          idempotencyKey: "idem-home-native-decision",
+          commandType: "native.decision",
+          targetEnvironmentId: environmentId,
+          targetThreadId,
+          payload: { requestId: "request-1", decision: { kind: "approve" } },
+          authority: "home",
+          botEpoch: 1,
+        });
+        yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+        const now = yield* DateTime.now;
+        const later = DateTime.formatIso(DateTime.add(now, { seconds: 5 }));
+        const result = yield* service.drainLocalOutbox(later);
+        assert.equal(conversationCalls, 1);
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0]?.conversationThread, true);
+        assert.equal(dispatched[0]?.activeMachineId, "peer-b");
+        assert.equal(dispatched[0]?.isHomeAuthorityOnly, true);
+        const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+        assert.equal(stored.status, "accepted");
+        assert.equal(stored.receiptSequence, 5);
+        assert.isAtLeast(result.completed, 1);
+      }).pipe(Effect.provide(outboxLayer(files))),
+    ),
+);

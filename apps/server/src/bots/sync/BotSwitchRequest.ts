@@ -13,6 +13,8 @@ export const BotSwitchRequestPurpose = Schema.Literals([
   "execute-turn",
   "revoke",
   "home-write",
+  "home-mcp",
+  "ensure-chat",
   "run-status",
   "interrupt-run",
 ]);

@@ -2233,3 +2233,77 @@ it.effect("moveBot sends the bot profile, Home chat and open waits but never a s
     }),
   ),
 );
+
+it.effect("MoveBotResult exposes homeChatId and homeThreadId on move and idempotent replay", () =>
+  withSwitch((env) =>
+    Effect.gen(function* () {
+      const home = yield* Home.BotHomeSnapshot;
+      const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+      yield* coordinator.registerCoordinator("bot-1", "machine-A");
+      yield* home.syncFile("bot-1", "SOUL.md", "# Soul\n");
+
+      let commits = 0;
+      let transfers = 0;
+      const transport: Coordinator.BotSwitchPeerTransport = {
+        probeTarget: () =>
+          Effect.succeed({
+            connected: true,
+            modelAvailable: true,
+            repoMapped: true,
+            requiredTools: [],
+            availableTools: [],
+            authValid: true,
+            unresolvedHomeConflicts: [],
+          } satisfies Coordinator.PreflightChecks),
+        transferSnapshotAndMaterialize: (input) =>
+          Effect.sync(() => {
+            transfers += 1;
+            return {
+              snapshotDigest: input.manifest.manifestDigest,
+              materializedDir: `${env.root}/materialized`,
+              verifiedFiles: input.manifest.files.length,
+            };
+          }),
+        commitSnapshotActivation: (input) =>
+          Effect.sync(() => {
+            commits += 1;
+            return {
+              activated: true as const,
+              homeChatId: "chat-home-1",
+              homeThreadId: "thread-home-1",
+              snapshotDigest: input.snapshotDigest,
+              materializedDir: `${env.root}/materialized`,
+              verifiedFiles: 1,
+              leaseExpiresAt: 4_102_444_800_000,
+              ready: true,
+              activeSessionBindings: 1,
+            };
+          }),
+        abortSnapshotActivation: () =>
+          Effect.succeed({ aborted: true as const, clearedCoordinator: false }),
+        demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+        restoreSourceSchedules: () => Effect.void,
+      };
+
+      const input = {
+        botId: "bot-1",
+        targetMachineId: "machine-B",
+        switchId: "switch-move-home-ids",
+        expectedEpoch: 1,
+        peerTransport: transport,
+        homeSnapshot: home,
+      } as const;
+      const moved = yield* coordinator.moveBot(input);
+      assert.equal(moved.replayed, false);
+      assert.equal(moved.homeChatId, "chat-home-1");
+      assert.equal(moved.homeThreadId, "thread-home-1");
+
+      const replayed = yield* coordinator.moveBot(input);
+      assert.equal(replayed.replayed, true);
+      assert.equal(replayed.homeChatId, "chat-home-1");
+      assert.equal(replayed.homeThreadId, "thread-home-1");
+      assert.equal(commits, 1);
+      assert.equal(transfers, 1);
+    }),
+  ),
+);

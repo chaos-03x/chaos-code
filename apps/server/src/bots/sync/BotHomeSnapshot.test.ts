@@ -3522,3 +3522,439 @@ it.live(
       }),
     ),
 );
+
+it.effect(
+  "home-mcp and ensure-chat routes fail closed, validate payloads, and map peer errors",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(env.root, "peer-home-mcp-state");
+        const nowMs = yield* Clock.currentTimeMillis;
+        const probe = () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          });
+        const peerB = {
+          sessionId: "peer-b",
+          label: "machine-B",
+          peerEnvironmentId: "machine-B",
+        };
+        const peerH = {
+          sessionId: "peer-h",
+          label: "machine-H",
+          peerEnvironmentId: "machine-H",
+        };
+        const homeMcpVerified = {
+          purpose: "home-mcp" as const,
+          switchId: "switch-1",
+          issuer: "machine-B",
+          expiresAt: nowMs + 60_000,
+          epoch: 2,
+        };
+        const ensureChatVerified = {
+          purpose: "ensure-chat" as const,
+          switchId: "switch-1",
+          issuer: "machine-H",
+          expiresAt: nowMs + 60_000,
+          epoch: 2,
+        };
+        const homeMcpBody = (overrides: Record<string, unknown> = {}) => ({
+          targetMachineId: "machine-H",
+          botId: "bot-mcp",
+          epoch: 2,
+          switchId: "switch-1",
+          operation: "item.list",
+          mode: "read",
+          roleKind: "conversation",
+          sessionMode: "look_around",
+          bindingId: "binding-1",
+          environmentId: "machine-B",
+          threadId: "thread-1",
+          callerNamespace: "bot:bot-mcp",
+          payload: { status: "active" },
+          ...overrides,
+        });
+        const ensureChatBody = (overrides: Record<string, unknown> = {}) => ({
+          targetMachineId: "machine-B",
+          botId: "bot-mcp",
+          chatId: "chat-1",
+          chatKind: "home",
+          title: null,
+          metadata: { source: "moved" },
+          generation: 2,
+          runtimeMode: "default",
+          interactionMode: "default",
+          expectedEpoch: 2,
+          switchId: "switch-1",
+          ...overrides,
+        });
+
+        const unconfiguredHome = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-H",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+        });
+        const homeUnconfigured = yield* unconfiguredHome({
+          method: "POST",
+          path: Home.BOT_SWITCH_HOME_MCP_PATH,
+          headers: {},
+          body: JSON.stringify(homeMcpBody()),
+          authenticatedPeer: peerB,
+          verifiedRequest: homeMcpVerified,
+        });
+        assert.equal(homeUnconfigured.status, 501);
+        assert.deepStrictEqual(homeUnconfigured.body, {
+          error: "home_mcp_handler_not_configured",
+        });
+
+        const unconfiguredExecutor = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+        });
+        const chatUnconfigured = yield* unconfiguredExecutor({
+          method: "POST",
+          path: Home.BOT_SWITCH_ENSURE_CHAT_PATH,
+          headers: {},
+          body: JSON.stringify(ensureChatBody()),
+          authenticatedPeer: peerH,
+          verifiedRequest: ensureChatVerified,
+        });
+        assert.equal(chatUnconfigured.status, 501);
+        assert.deepStrictEqual(chatUnconfigured.body, {
+          error: "ensure_chat_handler_not_configured",
+        });
+
+        const mcpCalls: Array<Home.BotSwitchPeerHomeMcpInput> = [];
+        const homeHandler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-H",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          executeHomeMcp: (input) =>
+            Effect.sync(() => {
+              mcpCalls.push(input);
+              return { ok: true as const, result: { items: [{ itemId: "item-1" }] } };
+            }),
+        });
+        const postHomeMcp = (
+          body: unknown,
+          options: {
+            readonly peer?: Home.BotSwitchAuthenticatedPeer | undefined;
+            readonly verified?:
+              | NonNullable<Home.BotSwitchPeerHttpRequest["verifiedRequest"]>
+              | undefined;
+            readonly rawBody?: string;
+          } = {},
+        ) =>
+          homeHandler({
+            method: "POST",
+            path: Home.BOT_SWITCH_HOME_MCP_PATH,
+            headers: {},
+            body: options.rawBody ?? JSON.stringify(body),
+            ...(options.peer === undefined ? {} : { authenticatedPeer: options.peer }),
+            ...(options.verified === undefined ? {} : { verifiedRequest: options.verified }),
+          });
+
+        const malformed = yield* postHomeMcp(undefined, {
+          rawBody: "{not json",
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(malformed.status, 400);
+        assert.equal((malformed.body as { readonly error: string }).error, "invalid_request");
+
+        const badOperation = yield* postHomeMcp(homeMcpBody({ operation: "not.an.operation" }), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(badOperation.status, 400);
+        assert.equal((badOperation.body as { readonly error: string }).error, "invalid_request");
+
+        const wrongMachine = yield* postHomeMcp(homeMcpBody({ targetMachineId: "machine-OTHER" }), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(wrongMachine.status, 409);
+        assert.equal((wrongMachine.body as { readonly error: string }).error, "wrong_machine");
+
+        const unsafeBot = yield* postHomeMcp(homeMcpBody({ botId: "../escape" }), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(unsafeBot.status, 400);
+        assert.equal((unsafeBot.body as { readonly error: string }).error, "invalid_bot_id");
+
+        const invalidEpoch = yield* postHomeMcp(homeMcpBody({ epoch: 0 }), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(invalidEpoch.status, 400);
+        assert.equal((invalidEpoch.body as { readonly error: string }).error, "invalid_epoch");
+
+        const invalidThread = yield* postHomeMcp(homeMcpBody({ threadId: "../thread" }), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(invalidThread.status, 400);
+        assert.equal((invalidThread.body as { readonly error: string }).error, "invalid_thread_id");
+
+        const noIdentity = yield* postHomeMcp(homeMcpBody(), {
+          peer: { sessionId: "peer-b", label: "machine-B" },
+          verified: homeMcpVerified,
+        });
+        assert.equal(noIdentity.status, 403);
+        assert.equal(
+          (noIdentity.body as { readonly error: string }).error,
+          "peer_identity_required",
+        );
+
+        const noVerified = yield* postHomeMcp(homeMcpBody(), { peer: peerB });
+        assert.equal(noVerified.status, 403);
+        assert.equal((noVerified.body as { readonly error: string }).error, "request_invalid");
+
+        const wrongPurpose = yield* postHomeMcp(homeMcpBody(), {
+          peer: peerB,
+          verified: { ...homeMcpVerified, purpose: "execute-turn" },
+        });
+        assert.equal(wrongPurpose.status, 403);
+        assert.equal((wrongPurpose.body as { readonly error: string }).error, "request_invalid");
+
+        for (const override of [
+          { epoch: 3 },
+          { switchId: "switch-other" },
+          { issuer: "machine-OTHER" },
+        ]) {
+          const mismatch = yield* postHomeMcp(homeMcpBody(), {
+            peer: peerB,
+            verified: { ...homeMcpVerified, ...override },
+          });
+          assert.equal(mismatch.status, 403, JSON.stringify(override));
+          assert.equal(
+            (mismatch.body as { readonly error: string }).error,
+            "request_invalid",
+            JSON.stringify(override),
+          );
+        }
+
+        const oversized = yield* postHomeMcp(
+          homeMcpBody({
+            payload: { content: "x".repeat(Home.BOT_SWITCH_MAX_HOME_MCP_PAYLOAD_CHARS + 1) },
+          }),
+          { peer: peerB, verified: homeMcpVerified },
+        );
+        assert.equal(oversized.status, 413);
+        assert.equal((oversized.body as { readonly error: string }).error, "payload_too_large");
+
+        const happy = yield* postHomeMcp(homeMcpBody(), {
+          peer: peerB,
+          verified: homeMcpVerified,
+        });
+        assert.equal(happy.status, 200);
+        assert.deepStrictEqual(happy.body, {
+          ok: true,
+          result: { items: [{ itemId: "item-1" }] },
+        });
+        assert.lengthOf(mcpCalls, 1);
+        assert.deepStrictEqual(mcpCalls[0], {
+          botId: "bot-mcp",
+          operation: "item.list",
+          mode: "read",
+          roleKind: "conversation",
+          sessionMode: "look_around",
+          bindingId: "binding-1",
+          environmentId: "machine-B",
+          threadId: "thread-1",
+          epoch: 2,
+          switchId: "switch-1",
+          callerNamespace: "bot:bot-mcp",
+          payload: { status: "active" },
+        });
+
+        const failingHome = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-H",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          executeHomeMcp: () =>
+            Effect.fail(
+              new Home.BotSwitchPeerError({
+                machineId: "machine-B",
+                operation: "executeHomeMcp",
+                reason: "coordinator epoch is stale",
+                code: "epoch_stale",
+              }),
+            ),
+        });
+        const mappedError = yield* failingHome({
+          method: "POST",
+          path: Home.BOT_SWITCH_HOME_MCP_PATH,
+          headers: {},
+          body: JSON.stringify(homeMcpBody()),
+          authenticatedPeer: peerB,
+          verifiedRequest: homeMcpVerified,
+        });
+        assert.equal(mappedError.status, 409);
+        assert.equal((mappedError.body as { readonly error: string }).error, "epoch_stale");
+
+        const chatCalls: Array<Home.BotSwitchPeerEnsureChatInput> = [];
+        const chatHandler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          ensureLocalChat: (input) =>
+            Effect.sync(() => {
+              chatCalls.push(input);
+              return {
+                chatId: input.chatId,
+                environmentId: "machine-B",
+                threadId: "thread-2",
+                generation: input.generation,
+              };
+            }),
+        });
+        const postEnsureChat = (
+          body: unknown,
+          options: {
+            readonly peer?: Home.BotSwitchAuthenticatedPeer | undefined;
+            readonly verified?:
+              | NonNullable<Home.BotSwitchPeerHttpRequest["verifiedRequest"]>
+              | undefined;
+            readonly rawBody?: string;
+          } = {},
+        ) =>
+          chatHandler({
+            method: "POST",
+            path: Home.BOT_SWITCH_ENSURE_CHAT_PATH,
+            headers: {},
+            body: options.rawBody ?? JSON.stringify(body),
+            ...(options.peer === undefined ? {} : { authenticatedPeer: options.peer }),
+            ...(options.verified === undefined ? {} : { verifiedRequest: options.verified }),
+          });
+
+        const chatMalformed = yield* postEnsureChat(undefined, {
+          rawBody: "not json",
+          peer: peerH,
+          verified: ensureChatVerified,
+        });
+        assert.equal(chatMalformed.status, 400);
+        assert.equal((chatMalformed.body as { readonly error: string }).error, "invalid_request");
+
+        const chatWrongMachine = yield* postEnsureChat(
+          ensureChatBody({ targetMachineId: "machine-OTHER" }),
+          { peer: peerH, verified: ensureChatVerified },
+        );
+        assert.equal(chatWrongMachine.status, 409);
+        assert.equal((chatWrongMachine.body as { readonly error: string }).error, "wrong_machine");
+
+        const chatInvalidId = yield* postEnsureChat(ensureChatBody({ chatId: "../chat" }), {
+          peer: peerH,
+          verified: ensureChatVerified,
+        });
+        assert.equal(chatInvalidId.status, 400);
+        assert.equal((chatInvalidId.body as { readonly error: string }).error, "invalid_chat_id");
+
+        const chatInvalidGeneration = yield* postEnsureChat(ensureChatBody({ generation: -1 }), {
+          peer: peerH,
+          verified: ensureChatVerified,
+        });
+        assert.equal(chatInvalidGeneration.status, 400);
+        assert.equal(
+          (chatInvalidGeneration.body as { readonly error: string }).error,
+          "invalid_generation",
+        );
+
+        const chatInvalidTitle = yield* postEnsureChat(
+          ensureChatBody({
+            title: "x".repeat(Home.BOT_SWITCH_MAX_ENSURE_CHAT_TITLE_CHARS + 1),
+          }),
+          { peer: peerH, verified: ensureChatVerified },
+        );
+        assert.equal(chatInvalidTitle.status, 400);
+        assert.equal((chatInvalidTitle.body as { readonly error: string }).error, "invalid_title");
+
+        const chatOversizedMetadata = yield* postEnsureChat(
+          ensureChatBody({
+            metadata: {
+              content: "x".repeat(Home.BOT_SWITCH_MAX_ENSURE_CHAT_METADATA_CHARS + 1),
+            },
+          }),
+          { peer: peerH, verified: ensureChatVerified },
+        );
+        assert.equal(chatOversizedMetadata.status, 413);
+        assert.equal(
+          (chatOversizedMetadata.body as { readonly error: string }).error,
+          "metadata_too_large",
+        );
+
+        const chatNoVerified = yield* postEnsureChat(ensureChatBody(), { peer: peerH });
+        assert.equal(chatNoVerified.status, 403);
+        assert.equal((chatNoVerified.body as { readonly error: string }).error, "request_invalid");
+
+        const chatScopeMismatch = yield* postEnsureChat(ensureChatBody(), {
+          peer: peerH,
+          verified: { ...ensureChatVerified, epoch: 3 },
+        });
+        assert.equal(chatScopeMismatch.status, 403);
+        assert.equal(
+          (chatScopeMismatch.body as { readonly error: string }).error,
+          "request_invalid",
+        );
+
+        const chatHappy = yield* postEnsureChat(ensureChatBody(), {
+          peer: peerH,
+          verified: ensureChatVerified,
+        });
+        assert.equal(chatHappy.status, 200);
+        assert.deepStrictEqual(chatHappy.body, {
+          chatId: "chat-1",
+          environmentId: "machine-B",
+          threadId: "thread-2",
+          generation: 2,
+        });
+        assert.lengthOf(chatCalls, 1);
+        assert.deepStrictEqual(chatCalls[0], {
+          botId: "bot-mcp",
+          chatId: "chat-1",
+          chatKind: "home",
+          title: null,
+          metadata: { source: "moved" },
+          generation: 2,
+          runtimeMode: "default",
+          interactionMode: "default",
+          expectedEpoch: 2,
+          switchId: "switch-1",
+        });
+
+        const failingChat = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-B",
+          snapshotTarget: { stateDir },
+          probeLocalCapabilities: probe,
+          ensureLocalChat: () =>
+            Effect.fail(
+              new Home.BotSwitchPeerError({
+                machineId: "machine-H",
+                operation: "ensureLocalChat",
+                reason: "bot is homed on another machine",
+                code: "home_authority_mismatch",
+              }),
+            ),
+        });
+        const mappedChatError = yield* failingChat({
+          method: "POST",
+          path: Home.BOT_SWITCH_ENSURE_CHAT_PATH,
+          headers: {},
+          body: JSON.stringify(ensureChatBody()),
+          authenticatedPeer: peerH,
+          verifiedRequest: ensureChatVerified,
+        });
+        assert.equal(mappedChatError.status, 403);
+        assert.equal(
+          (mappedChatError.body as { readonly error: string }).error,
+          "home_authority_mismatch",
+        );
+      }),
+    ),
+);

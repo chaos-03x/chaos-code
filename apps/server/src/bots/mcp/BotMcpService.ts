@@ -2,32 +2,40 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  BotAskOwnerInput,
+  BotAutomationListInput,
+  BotAutomationUpsertInput,
+  BotChatListInput,
+  BotChatOpenInput,
+  BotChatResetInput,
+  BotItemCommentInput,
+  BotItemCreateInput,
+  BotItemListInput,
+  BotItemUpdateInput,
   BotMemoryReadResult,
+  BotMemoryUndoInput,
   BotMemoryWriteResult,
+  BotWaitResolveInput,
+  BotWaitUpsertInput,
+  BotWorkerDispatchInput,
+  BotWorkerListInput,
+  BotWorkerReportInput,
   CommandId,
+  EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
+  ProviderInstanceId,
   canonicalJsonDigest,
-  type BotAskOwnerInput,
   type BotAskOwnerResult,
-  type BotAutomationListInput,
   type BotAutomationListResult,
-  type BotAutomationUpsertInput,
   type BotAutomationUpsertResult,
-  type BotChatListInput,
   type BotChatListResult,
-  type BotChatOpenInput,
   type BotChatOpenResult,
-  type BotChatResetInput,
   type BotChatResetResult,
-  type BotItemCommentInput,
   type BotItemCommentResult,
-  type BotItemCreateInput,
   type BotItemCreateResult,
-  type BotItemListInput,
   type BotItemListResult,
-  type BotItemUpdateInput,
   type BotItemUpdateResult,
   type BotMcpAskKind,
   type BotMcpAutomationStatus,
@@ -42,19 +50,13 @@ import {
   type BotMcpWaitStatus,
   type BotMcpWaitView,
   type BotMemoryReadInput,
-  type BotMemoryUndoInput,
   type BotMemoryUndoResult,
   type BotMemoryWriteInput,
   type BotSessionBinding,
-  type BotWaitResolveInput,
   type BotWaitResolveResult,
-  type BotWaitUpsertInput,
   type BotWaitUpsertResult,
-  type BotWorkerDispatchInput,
   type BotWorkerDispatchResult,
-  type BotWorkerListInput,
   type BotWorkerListResult,
-  type BotWorkerReportInput,
   type BotWorkerReportResult,
   type ModelSelection,
   type ProviderInteractionMode,
@@ -90,9 +92,12 @@ import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
+import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotHomeWriteIntentDelivery from "../sync/BotHomeWriteIntentDelivery.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 /**
  * How long a pull request watch lives when the bot states no deadline. The preamble promises the
@@ -986,9 +991,17 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     providerInstanceId: thread.providerInstanceId,
     providerSessionId: thread.providerSessionId,
     epoch: authority.activeEpoch,
+    roleKind: row.role_kind === "work" ? ("work" as const) : ("conversation" as const),
+    bindingId: row.binding_id,
     sessionMode: row.session_mode ?? "",
   };
 });
+
+type ResolvedBotBinding = BotSessionBinding & {
+  readonly roleKind: "conversation" | "work";
+  readonly bindingId: string;
+  readonly sessionMode?: string | undefined;
+};
 
 /** A session the server dispatched for a read-only run may not change anything but its suggestions. */
 const assertSessionModeAllows = (
@@ -1000,6 +1013,99 @@ const assertSessionModeAllows = (
         new OrchestratorMcpFailure({ code: "capability_denied", message: LOOK_AROUND_REFUSAL }),
       )
     : Effect.void;
+
+const HOME_MCP_OPERATION_MODES: Readonly<
+  Record<BotHomeSnapshot.BotHomeMcpOperation, "read" | "write">
+> = {
+  "memory.undo": "write",
+  "chat.list": "read",
+  "chat.open": "write",
+  "chat.reset": "write",
+  "item.list": "read",
+  "item.create": "write",
+  "item.update": "write",
+  "item.comment": "write",
+  "wait.upsert": "write",
+  "wait.resolve": "write",
+  "automation.list": "read",
+  "automation.upsert": "write",
+  "owner.ask": "write",
+  "worker.dispatch": "write",
+  "worker.list": "read",
+  "worker.report": "write",
+  // A suggestion is the one write a read-only look session may make, so it resolves as a read.
+  suggest: "read",
+};
+
+const HOME_MCP_WORK_ALLOWED_OPERATIONS: ReadonlySet<BotHomeSnapshot.BotHomeMcpOperation> = new Set([
+  "chat.list",
+  "item.list",
+  "automation.list",
+  "worker.list",
+  "worker.report",
+]);
+
+const assertHomeMcpRoleAllows = (
+  roleKind: "conversation" | "work",
+  operation: BotHomeSnapshot.BotHomeMcpOperation,
+): Effect.Effect<void, OrchestratorMcpFailure> =>
+  roleKind === "work" && !HOME_MCP_WORK_ALLOWED_OPERATIONS.has(operation)
+    ? Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `Work session bindings may only call worker read tools and worker.report, never coordinator-only tool ${operation}.`,
+        }),
+      )
+    : Effect.void;
+
+type OrchestratorMcpFailureCode = OrchestratorMcpFailure["code"];
+
+const ORCHESTRATOR_MCP_FAILURE_CODES = new Set<OrchestratorMcpFailureCode>([
+  "capability_denied",
+  "parent_not_active",
+  "provider_unavailable",
+  "model_unavailable",
+  "runtime_mode_escalation_denied",
+  "interaction_mode_escalation_denied",
+  "task_not_found",
+  "task_not_cancellable",
+  "thread_not_found",
+  "run_not_found",
+  "thread_not_sendable",
+  "thread_not_interruptible",
+  "invalid_request",
+  "orchestration_error",
+  "thread_credential_required",
+  "target_required",
+  "capability_unavailable",
+]);
+
+const peerErrorCodeToMcpCode = (code: string | undefined): OrchestratorMcpFailureCode => {
+  if (code === undefined) return "orchestration_error";
+  if (code.endsWith("_handler_not_configured")) return "capability_unavailable";
+  if (
+    code === "coordinator_not_active" ||
+    code === "epoch_stale" ||
+    code === "home_authority_mismatch" ||
+    code === "home_authority_unknown" ||
+    code === "bot_not_active" ||
+    code === "request_invalid" ||
+    code === "not_home" ||
+    code === "authority_rejected"
+  ) {
+    return "capability_denied";
+  }
+  return "orchestration_error";
+};
+
+const decodeTrustedPayload = <A>(
+  operation: BotHomeSnapshot.BotHomeMcpOperation,
+  payload: unknown,
+  decode: (value: unknown) => Option.Option<A>,
+): Effect.Effect<A, OrchestratorMcpFailure> =>
+  Effect.fromOption(decode(payload), () =>
+    invalidRequest(`The payload for ${operation} is malformed.`),
+  );
 
 const assertClaims = Effect.fn("BotMcpService.assertClaims")(function* (
   binding: BotSessionBinding & { readonly sessionMode?: string | undefined },
@@ -1982,6 +2088,9 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotSuggestInput,
     ) => Effect.Effect<BotSuggestResult, OrchestratorMcpFailure>;
+    readonly executeTrustedHomeMcp: (
+      input: BotHomeSnapshot.BotSwitchPeerHomeMcpInput,
+    ) => Effect.Effect<BotHomeSnapshot.BotSwitchPeerHomeMcpResult>;
   }
 >()("t3/bots/mcp/BotMcpService") {}
 
@@ -2080,7 +2189,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const withBot = <A, E extends OrchestratorMcpFailure | SqlError>(
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
-    effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
+    effect: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
     options?: {
       readonly mode?: "read" | "write" | undefined;
       readonly access?: BotMcpBindingAccess | undefined;
@@ -2106,19 +2215,140 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const withBotWrite = <A, E extends OrchestratorMcpFailure | SqlError>(
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
-    effect: (sql: SqlClient.SqlClient, binding: BotSessionBinding) => Effect.Effect<A, E>,
+    effect: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
     options?: { readonly access?: BotMcpBindingAccess | undefined },
   ): Effect.Effect<A, OrchestratorMcpFailure> =>
     withBot(scope, input, effect, { mode: "write", access: options?.access });
 
-  /** Resolves the explicit non-TOFU session binding and its claims in one transaction. */
-  const authorizeBotAction = (
+  const unmigratedHomeFailure = (
+    operation: BotHomeSnapshot.BotHomeMcpOperation,
+    mode: "read" | "write",
+    binding: ResolvedBotBinding,
+  ) =>
+    invalidRequest(
+      mode === "write"
+        ? `Bot ${binding.botId} has no recorded Home authority column in this bot store, so its Home files may only be written on the Home machine: ${operation} was not written here.`
+        : `Bot ${binding.botId} has no recorded Home authority column in this bot store, so ${operation} cannot be safely answered here; use the Home machine after the store is migrated.`,
+    );
+
+  const forwardHomeMcp = Effect.fnUntraced(function* <A>(input: {
+    readonly operation: BotHomeSnapshot.BotHomeMcpOperation;
+    readonly mode: "read" | "write";
+    readonly scope: McpInvocationContext.McpInvocationScope;
+    readonly binding: ResolvedBotBinding;
+    readonly authority: Extract<
+      BotHomeAuthorityClient.RemoteHomePeerContext,
+      { readonly kind: "remote" }
+    >;
+    readonly payload: unknown;
+  }): Effect.fn.Return<A, OrchestratorMcpFailure> {
+    const { operation, mode, scope, binding, authority, payload } = input;
+    yield* assertHomeMcpRoleAllows(binding.roleKind, operation);
+    const switchId =
+      operation === "worker.report" && binding.roleKind === "work"
+        ? (authority.activeSwitchId ?? "worker-report")
+        : authority.activeSwitchId;
+    if (switchId === null || switchId.trim().length === 0) {
+      return yield* invalidRequest(
+        `Bot ${binding.botId} has no switch authorizing its coordinator lease, so Home ${authority.homeMachineId} would refuse ${operation}.`,
+      );
+    }
+    const result = yield* BotHomeAuthorityClient.forwardHomeMcpToHome({
+      botId: binding.botId,
+      operation,
+      mode,
+      roleKind: binding.roleKind,
+      ...(binding.sessionMode === undefined || binding.sessionMode === ""
+        ? {}
+        : { sessionMode: binding.sessionMode }),
+      ...(binding.bindingId.trim().length === 0 ? {} : { bindingId: binding.bindingId }),
+      environmentId: String(binding.environmentId),
+      threadId: String(binding.threadId),
+      epoch: binding.epoch,
+      switchId,
+      callerNamespace: scope.requestNamespace,
+      payload,
+      localMachineId: String(binding.environmentId),
+      homeMachineId: authority.homeMachineId,
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new OrchestratorMcpFailure({
+            code: peerErrorCodeToMcpCode(error.code),
+            message: `Home machine ${authority.homeMachineId} could not complete ${operation}: ${error.reason}`,
+          }),
+      ),
+    );
+    if (!result.ok) {
+      return yield* new OrchestratorMcpFailure({
+        code: ORCHESTRATOR_MCP_FAILURE_CODES.has(result.code as OrchestratorMcpFailureCode)
+          ? (result.code as OrchestratorMcpFailureCode)
+          : "orchestration_error",
+        message: result.message,
+      });
+    }
+    return result.result as A;
+  });
+
+  const withHomeRoutedBot = Effect.fn("BotMcpService.withHomeRoutedBot")(function* <
+    A,
+    E extends OrchestratorMcpFailure | SqlError,
+  >(
+    operation: BotHomeSnapshot.BotHomeMcpOperation,
+    mode: "read" | "write",
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
+    runLocal: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
+    options?: { readonly access?: BotMcpBindingAccess | undefined },
+  ): Effect.fn.Return<A, OrchestratorMcpFailure> {
+    const outcome = yield* database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const binding = yield* resolveBindingWithSql(sql, scope, mode, options?.access);
+          yield* assertClaims(binding, input);
+          yield* assertSessionModeAllows(mode, binding.sessionMode);
+          const route = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
+            botId: binding.botId,
+            localMachineId: String(binding.environmentId),
+          });
+          if (route.kind === "unmigrated") {
+            return yield* unmigratedHomeFailure(operation, mode, binding);
+          }
+          if (route.kind === "remote") {
+            return { kind: "remote" as const, binding, authority: route };
+          }
+          return { kind: "local" as const, value: yield* runLocal(sql, binding) };
+        }),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+    if (outcome.kind === "local") return outcome.value;
+    return yield* forwardHomeMcp<A>({
+      operation,
+      mode,
+      scope,
+      binding: outcome.binding,
+      authority: outcome.authority,
+      payload: input,
+    });
+  });
+
+  const authorizeHomeRouted = (
+    operation: BotHomeSnapshot.BotHomeMcpOperation,
     mode: "read" | "write",
+    scope: McpInvocationContext.McpInvocationScope,
+    input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     access?: BotMcpBindingAccess,
   ): Effect.Effect<
-    BotSessionBinding & { readonly sessionMode?: string | undefined },
+    | { readonly kind: "local"; readonly binding: ResolvedBotBinding }
+    | {
+        readonly kind: "remote";
+        readonly binding: ResolvedBotBinding;
+        readonly authority: Extract<
+          BotHomeAuthorityClient.RemoteHomePeerContext,
+          { readonly kind: "remote" }
+        >;
+      },
     OrchestratorMcpFailure
   > =>
     database
@@ -2128,7 +2358,17 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const binding = yield* resolveBindingWithSql(sql, scope, mode, access);
           yield* assertClaims(binding, input);
           yield* assertSessionModeAllows(mode, binding.sessionMode);
-          return binding;
+          const route = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
+            botId: binding.botId,
+            localMachineId: String(binding.environmentId),
+          });
+          if (route.kind === "unmigrated") {
+            return yield* unmigratedHomeFailure(operation, mode, binding);
+          }
+          if (route.kind === "remote") {
+            return { kind: "remote" as const, binding, authority: route };
+          }
+          return { kind: "local" as const, binding };
         }),
       )
       .pipe(Effect.mapError(mapStorageFailure));
@@ -2510,191 +2750,185 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     return written;
   });
 
+  const undoMemoryWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotMemoryUndoInput,
+  ) {
+    const targetRows = yield* sql<MemoryRevisionRow>`
+      SELECT
+        bot_id,
+        revision,
+        content,
+        created_at,
+        path,
+        digest,
+        client_request_id,
+        kind,
+        reverted_from_revision
+      FROM bot_memory_revisions
+      WHERE bot_id = ${binding.botId} AND revision = ${input.revision}
+      LIMIT 1
+    `;
+    const target = targetRows[0];
+    if (target === undefined) {
+      return yield* invalidRequest(
+        `Bot memory revision ${input.revision} was not found for the bound bot.`,
+      );
+    }
+    if (target.path.trim().length === 0) {
+      return yield* invalidRequest(
+        `Bot memory revision ${input.revision} has no file path to restore.`,
+      );
+    }
+    yield* validateMemoryPath(target.path);
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (input.clientRequestId !== undefined && clientRequestId === null) {
+      return yield* invalidRequest("clientRequestId must not be empty.");
+    }
+    if (clientRequestId !== null) {
+      const existingRows = yield* sql<MemoryRevisionRow>`
+        SELECT
+          bot_id,
+          revision,
+          content,
+          created_at,
+          path,
+          digest,
+          client_request_id,
+          kind,
+          reverted_from_revision
+        FROM bot_memory_revisions
+        WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
+        LIMIT 1
+      `;
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (
+          existing.kind === "undo" &&
+          Number(existing.reverted_from_revision) === Number(target.revision) &&
+          existing.path === target.path &&
+          existing.content === target.content
+        ) {
+          return {
+            botId: binding.botId,
+            path: existing.path,
+            revision: Number(existing.revision),
+            content: existing.content,
+            revertedFromRevision: Number(existing.reverted_from_revision),
+            createdAt: existing.created_at,
+            epoch: binding.epoch,
+            replayed: true,
+          };
+        }
+        return yield* invalidRequest(
+          `clientRequestId "${clientRequestId}" was already used for a different bot_memory_undo. Retry with identical input or use a new clientRequestId.`,
+        );
+      }
+    }
+    const digest = memoryDigest(target.path, target.content);
+    const nextRows = yield* sql<{ readonly revision: number }>`
+      SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+      FROM bot_memory_revisions
+      WHERE bot_id = ${binding.botId}
+    `;
+    const revision = Number(nextRows[0]?.revision ?? 1);
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO bot_memory_revisions (
+        bot_id,
+        revision,
+        content,
+        created_at,
+        path,
+        digest,
+        client_request_id,
+        kind,
+        reverted_from_revision
+      ) VALUES (
+        ${binding.botId},
+        ${revision},
+        ${target.content},
+        ${createdAt},
+        ${target.path},
+        ${digest},
+        ${clientRequestId},
+        'undo',
+        ${Number(target.revision)}
+      )
+    `;
+    yield* sql`
+      INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+      VALUES (${binding.botId}, ${target.path}, ${target.content}, ${createdAt}, ${revision})
+      ON CONFLICT(bot_id, path) DO UPDATE SET
+        content = excluded.content,
+        updated_at = excluded.updated_at,
+        revision = excluded.revision
+    `;
+    return {
+      botId: binding.botId,
+      path: target.path,
+      revision,
+      content: target.content,
+      revertedFromRevision: Number(target.revision),
+      createdAt,
+      epoch: binding.epoch,
+      replayed: false,
+    };
+  });
+
   const undoMemory = Effect.fn("BotMcpService.undoMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotMemoryUndoInput,
   ) {
-    const undone = yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const authority = yield* BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
-          botId: binding.botId,
-          localMachineId: binding.environmentId,
-        });
-        if (authority !== null && authority.unmigrated) {
-          return yield* invalidRequest(
-            `Bot ${binding.botId} has no recorded Home authority column in this bot store, so memory revisions are restored on the Home machine only: revision ${input.revision} was not undone here.`,
-          );
-        }
-        if (
-          authority !== null &&
-          authority.homeMachineId !== null &&
-          authority.homeMachineId !== binding.environmentId
-        ) {
-          return yield* invalidRequest(
-            `Bot ${binding.botId} is homed on ${authority.homeMachineId}; memory revisions are restored on the Home machine, not by rewriting this machine's snapshot.`,
-          );
-        }
-        const targetRows = yield* sql<MemoryRevisionRow>`
-          SELECT
-            bot_id,
-            revision,
-            content,
-            created_at,
-            path,
-            digest,
-            client_request_id,
-            kind,
-            reverted_from_revision
-          FROM bot_memory_revisions
-          WHERE bot_id = ${binding.botId} AND revision = ${input.revision}
-          LIMIT 1
-        `;
-        const target = targetRows[0];
-        if (target === undefined) {
-          return yield* invalidRequest(
-            `Bot memory revision ${input.revision} was not found for the bound bot.`,
-          );
-        }
-        if (target.path.trim().length === 0) {
-          return yield* invalidRequest(
-            `Bot memory revision ${input.revision} has no file path to restore.`,
-          );
-        }
-        yield* validateMemoryPath(target.path);
-        const clientRequestId = optionalTrimmed(input.clientRequestId);
-        if (input.clientRequestId !== undefined && clientRequestId === null) {
-          return yield* invalidRequest("clientRequestId must not be empty.");
-        }
-        if (clientRequestId !== null) {
-          const existingRows = yield* sql<MemoryRevisionRow>`
-            SELECT
-              bot_id,
-              revision,
-              content,
-              created_at,
-              path,
-              digest,
-              client_request_id,
-              kind,
-              reverted_from_revision
-            FROM bot_memory_revisions
-            WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
-            LIMIT 1
-          `;
-          const existing = existingRows[0];
-          if (existing !== undefined) {
-            if (
-              existing.kind === "undo" &&
-              Number(existing.reverted_from_revision) === Number(target.revision) &&
-              existing.path === target.path &&
-              existing.content === target.content
-            ) {
-              return {
-                botId: binding.botId,
-                path: existing.path,
-                revision: Number(existing.revision),
-                content: existing.content,
-                revertedFromRevision: Number(existing.reverted_from_revision),
-                createdAt: existing.created_at,
-                epoch: binding.epoch,
-                replayed: true,
-              };
-            }
-            return yield* invalidRequest(
-              `clientRequestId "${clientRequestId}" was already used for a different bot_memory_undo. Retry with identical input or use a new clientRequestId.`,
-            );
-          }
-        }
-        const digest = memoryDigest(target.path, target.content);
-        const nextRows = yield* sql<{ readonly revision: number }>`
-          SELECT COALESCE(MAX(revision), 0) + 1 AS revision
-          FROM bot_memory_revisions
-          WHERE bot_id = ${binding.botId}
-        `;
-        const revision = Number(nextRows[0]?.revision ?? 1);
-        const createdAt = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`
-          INSERT INTO bot_memory_revisions (
-            bot_id,
-            revision,
-            content,
-            created_at,
-            path,
-            digest,
-            client_request_id,
-            kind,
-            reverted_from_revision
-          ) VALUES (
-            ${binding.botId},
-            ${revision},
-            ${target.content},
-            ${createdAt},
-            ${target.path},
-            ${digest},
-            ${clientRequestId},
-            'undo',
-            ${Number(target.revision)}
-          )
-        `;
-        yield* sql`
-          INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
-          VALUES (${binding.botId}, ${target.path}, ${target.content}, ${createdAt}, ${revision})
-          ON CONFLICT(bot_id, path) DO UPDATE SET
-            content = excluded.content,
-            updated_at = excluded.updated_at,
-            revision = excluded.revision
-        `;
-        return {
-          botId: binding.botId,
-          path: target.path,
-          revision,
-          content: target.content,
-          revertedFromRevision: Number(target.revision),
-          createdAt,
-          epoch: binding.epoch,
-          replayed: false,
-        };
-      }),
+    const undone = yield* withHomeRoutedBot("memory.undo", "write", scope, input, (sql, binding) =>
+      undoMemoryWithSql(sql, binding, input),
     );
     // Same as writeMemory: a replay re-syncs, which is a no-op unless an earlier sync failed.
     yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
     return undone;
   });
 
+  const listChatsWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotChatListInput,
+  ) {
+    const kind = input.kind ?? null;
+    const status = input.status ?? null;
+    const rows = yield* sql<ChatRow>`
+      SELECT *
+      FROM chats
+      WHERE bot_id = ${binding.botId}
+        AND (${kind} IS NULL OR kind = ${kind})
+        AND (${status} IS NULL OR status = ${status})
+      ORDER BY created_at ASC, chat_id ASC
+    `;
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      chats: rows.map(toChatView),
+    };
+  });
+
   const listChats = Effect.fn("BotMcpService.listChats")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotChatListInput,
   ) {
-    return yield* withBot(
+    return yield* withHomeRoutedBot(
+      "chat.list",
+      "read",
       scope,
       input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const kind = input.kind ?? null;
-          const status = input.status ?? null;
-          const rows = yield* sql<ChatRow>`
-          SELECT *
-          FROM chats
-          WHERE bot_id = ${binding.botId}
-            AND (${kind} IS NULL OR kind = ${kind})
-            AND (${status} IS NULL OR status = ${status})
-          ORDER BY created_at ASC, chat_id ASC
-        `;
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            chats: rows.map(toChatView),
-          };
-        }),
+      (sql, binding) => listChatsWithSql(sql, binding, input),
       { access: "worker" },
     );
   });
 
-  const openChat = Effect.fn("BotMcpService.openChat")(function* (
-    scope: McpInvocationContext.McpInvocationScope,
+  const openChatWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotChatOpenInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write");
     const kind = input.kind ?? "side";
     const explicitChatId = optionalTrimmed(input.chatId);
     if (input.chatId !== undefined && explicitChatId === null) {
@@ -2834,11 +3068,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotChatOpenResult;
   });
 
-  const resetChat = Effect.fn("BotMcpService.resetChat")(function* (
+  const openChat = Effect.fn("BotMcpService.openChat")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotChatOpenInput,
+  ) {
+    const route = yield* authorizeHomeRouted("chat.open", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotChatOpenResult>({
+        operation: "chat.open",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* openChatWithBinding(route.binding, input);
+  });
+
+  const resetChatWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotChatResetInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write");
     const explicitChatId = optionalTrimmed(input.chatId);
     if (input.chatId !== undefined && explicitChatId === null) {
       return yield* invalidRequest("chatId must not be empty.");
@@ -2874,78 +3125,95 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotChatResetResult;
   });
 
-  const createItem = Effect.fn("BotMcpService.createItem")(function* (
+  const resetChat = Effect.fn("BotMcpService.resetChat")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotChatResetInput,
+  ) {
+    const route = yield* authorizeHomeRouted("chat.reset", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotChatResetResult>({
+        operation: "chat.reset",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* resetChatWithBinding(route.binding, input);
+  });
+
+  const createItemWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
     input: BotItemCreateInput,
   ) {
-    return yield* withBotWrite(scope, input, (sql, binding) =>
-      Effect.gen(function* () {
-        const title = input.title.trim();
-        if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
-        const status = input.status ?? "planned";
-        if (!isOneOf(ITEM_STATUSES, status)) {
-          return yield* invalidRequest("status must be a bot item status.");
-        }
-        const explicitItemId = optionalTrimmed(input.itemId);
-        if (input.itemId !== undefined && explicitItemId === null) {
-          return yield* invalidRequest("itemId must not be empty.");
-        }
-        const clientRequestId = optionalTrimmed(input.clientRequestId);
-        if (clientRequestId === null) {
-          return yield* invalidRequest("clientRequestId must not be empty.");
-        }
-        const chatId = optionalTrimmed(input.chatId);
-        if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
-        const description = input.description ?? null;
-        const doneMeans = input.doneMeans ?? null;
-        const snoozedUntil = input.snoozedUntil ?? null;
-        const requestJson = serializeJson({
-          itemId: explicitItemId,
-          chatId,
-          title,
-          description,
-          doneMeans,
-          status,
-          snoozedUntil,
-        });
-        const existingRows = yield* sql<ItemRow>`
+    const title = input.title.trim();
+    if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
+    const status = input.status ?? "planned";
+    if (!isOneOf(ITEM_STATUSES, status)) {
+      return yield* invalidRequest("status must be a bot item status.");
+    }
+    const explicitItemId = optionalTrimmed(input.itemId);
+    if (input.itemId !== undefined && explicitItemId === null) {
+      return yield* invalidRequest("itemId must not be empty.");
+    }
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (clientRequestId === null) {
+      return yield* invalidRequest("clientRequestId must not be empty.");
+    }
+    const chatId = optionalTrimmed(input.chatId);
+    if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
+    const description = input.description ?? null;
+    const doneMeans = input.doneMeans ?? null;
+    const snoozedUntil = input.snoozedUntil ?? null;
+    const requestJson = serializeJson({
+      itemId: explicitItemId,
+      chatId,
+      title,
+      description,
+      doneMeans,
+      status,
+      snoozedUntil,
+    });
+    const existingRows = yield* sql<ItemRow>`
           SELECT *
           FROM items
           WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
           LIMIT 1
         `;
-        const existing = existingRows[0];
-        if (existing !== undefined) {
-          if (existing.create_request_json === requestJson) {
-            return {
-              botId: binding.botId,
-              epoch: binding.epoch,
-              item: toItemView(existing),
-              replayed: true,
-            };
-          }
-          return yield* invalidRequest(
-            `clientRequestId "${clientRequestId}" was already used for a different bot_item_create. Retry with identical fields or use a new clientRequestId.`,
-          );
-        }
-        const itemId = explicitItemId ?? newId("item");
-        if (explicitItemId !== null) {
-          const duplicateRows = yield* sql<{ readonly item_id: string }>`
+    const existing = existingRows[0];
+    if (existing !== undefined) {
+      if (existing.create_request_json === requestJson) {
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          item: toItemView(existing),
+          replayed: true,
+        };
+      }
+      return yield* invalidRequest(
+        `clientRequestId "${clientRequestId}" was already used for a different bot_item_create. Retry with identical fields or use a new clientRequestId.`,
+      );
+    }
+    const itemId = explicitItemId ?? newId("item");
+    if (explicitItemId !== null) {
+      const duplicateRows = yield* sql<{ readonly item_id: string }>`
             SELECT item_id FROM items WHERE item_id = ${itemId} LIMIT 1
           `;
-          if (duplicateRows[0] !== undefined) {
-            return yield* invalidRequest(`Bot item "${itemId}" already exists.`);
-          }
-        }
-        const numberRows = yield* sql<{ readonly number: number }>`
+      if (duplicateRows[0] !== undefined) {
+        return yield* invalidRequest(`Bot item "${itemId}" already exists.`);
+      }
+    }
+    const numberRows = yield* sql<{ readonly number: number }>`
           SELECT COALESCE(MAX(number), 0) + 1 AS number
           FROM items
           WHERE bot_id = ${binding.botId}
         `;
-        const number = Number(numberRows[0]?.number ?? 1);
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const closedAt = isItemTerminal(status) ? nowIso : null;
-        yield* sql`
+    const number = Number(numberRows[0]?.number ?? 1);
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const closedAt = isItemTerminal(status) ? nowIso : null;
+    yield* sql`
           INSERT INTO items (
             item_id,
             bot_id,
@@ -2984,193 +3252,216 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             ${closedAt}
           )
         `;
-        const createdRows = yield* sql<ItemRow>`
+    const createdRows = yield* sql<ItemRow>`
           SELECT * FROM items WHERE item_id = ${itemId} LIMIT 1
         `;
-        const created = createdRows[0];
-        if (created === undefined) {
-          return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
-        }
-        return {
-          botId: binding.botId,
-          epoch: binding.epoch,
-          item: toItemView(created),
-          replayed: false,
-        };
-      }),
+    const created = createdRows[0];
+    if (created === undefined) {
+      return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
+    }
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      item: toItemView(created),
+      replayed: false,
+    };
+  });
+
+  const createItem = Effect.fn("BotMcpService.createItem")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotItemCreateInput,
+  ) {
+    return yield* withHomeRoutedBot("item.create", "write", scope, input, (sql, binding) =>
+      createItemWithSql(sql, binding, input),
     );
+  });
+
+  const listItemsWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotItemListInput,
+  ) {
+    const status = input.status ?? null;
+    const rows = yield* sql<ItemRow>`
+      SELECT *
+      FROM items
+      WHERE bot_id = ${binding.botId}
+        AND (${status} IS NULL OR status = ${status})
+      ORDER BY number ASC, item_id ASC
+    `;
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      items: rows.map(toItemView),
+    };
   });
 
   const listItems = Effect.fn("BotMcpService.listItems")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemListInput,
   ) {
-    return yield* withBot(
+    return yield* withHomeRoutedBot(
+      "item.list",
+      "read",
       scope,
       input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const status = input.status ?? null;
-          const rows = yield* sql<ItemRow>`
-          SELECT *
-          FROM items
-          WHERE bot_id = ${binding.botId}
-            AND (${status} IS NULL OR status = ${status})
-          ORDER BY number ASC, item_id ASC
-        `;
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            items: rows.map(toItemView),
-          };
-        }),
+      (sql, binding) => listItemsWithSql(sql, binding, input),
       { access: "worker" },
     );
+  });
+
+  const updateItemWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotItemUpdateInput,
+  ) {
+    const current = yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
+    const currentVersion = Number(current.version);
+    if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+      return yield* invalidRequest(
+        `Version conflict for bot item "${input.itemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
+      );
+    }
+    const title = input.title === undefined ? current.title : input.title.trim();
+    if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
+    const status = input.status ?? toItemStatus(current.status);
+    const description = input.description === undefined ? current.description : input.description;
+    const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
+    const snoozedUntil =
+      input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
+    const wasTerminal = isItemTerminal(toItemStatus(current.status));
+    const nextTerminal = isItemTerminal(status);
+    let closeNote = input.closeNote === undefined ? current.close_note : input.closeNote;
+    if (wasTerminal && !nextTerminal) closeNote = null;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const closedAt = nextTerminal ? (current.closed_at ?? nowIso) : null;
+    const updatedRows = yield* sql<ItemRow>`
+      UPDATE items
+      SET
+        title = ${title},
+        description = ${description},
+        done_means = ${doneMeans},
+        status = ${status},
+        version = ${currentVersion + 1},
+        snoozed_until = ${snoozedUntil},
+        close_note = ${closeNote},
+        last_activity_at = ${nowIso},
+        updated_at = ${nowIso},
+        closed_at = ${closedAt}
+      WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
+      RETURNING *
+    `;
+    const row = updatedRows[0];
+    if (row === undefined) {
+      return yield* invalidRequest(`Bot item "${input.itemId}" was not found for the bound bot.`);
+    }
+    return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
   });
 
   const updateItem = Effect.fn("BotMcpService.updateItem")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemUpdateInput,
   ) {
-    return yield* withBotWrite(
+    return yield* withHomeRoutedBot(
+      "item.update",
+      "write",
       scope,
       input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const current = yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
-          const currentVersion = Number(current.version);
-          if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
-            return yield* invalidRequest(
-              `Version conflict for bot item "${input.itemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
-            );
-          }
-          const title = input.title === undefined ? current.title : input.title.trim();
-          if (title.length === 0) return yield* invalidRequest("Item title must not be empty.");
-          const status = input.status ?? toItemStatus(current.status);
-          const description =
-            input.description === undefined ? current.description : input.description;
-          const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
-          const snoozedUntil =
-            input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
-          const wasTerminal = isItemTerminal(toItemStatus(current.status));
-          const nextTerminal = isItemTerminal(status);
-          let closeNote = input.closeNote === undefined ? current.close_note : input.closeNote;
-          if (wasTerminal && !nextTerminal) closeNote = null;
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          const closedAt = nextTerminal ? (current.closed_at ?? nowIso) : null;
-          const updatedRows = yield* sql<ItemRow>`
-          UPDATE items
-          SET
-            title = ${title},
-            description = ${description},
-            done_means = ${doneMeans},
-            status = ${status},
-            version = ${currentVersion + 1},
-            snoozed_until = ${snoozedUntil},
-            close_note = ${closeNote},
-            last_activity_at = ${nowIso},
-            updated_at = ${nowIso},
-            closed_at = ${closedAt}
-          WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
-          RETURNING *
-        `;
-          const row = updatedRows[0];
-          if (row === undefined) {
-            return yield* invalidRequest(
-              `Bot item "${input.itemId}" was not found for the bound bot.`,
-            );
-          }
-          return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
-        }),
+      (sql, binding) => updateItemWithSql(sql, binding, input),
       { access: "worker" },
     );
+  });
+
+  const addItemCommentWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotItemCommentInput,
+  ) {
+    if (input.body.trim().length === 0) {
+      return yield* invalidRequest("Comment body must not be empty.");
+    }
+    const authorKind = input.authorKind ?? "bot";
+    const authorId = optionalTrimmed(input.authorId);
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (clientRequestId === null) {
+      return yield* invalidRequest("clientRequestId must not be empty.");
+    }
+    yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
+    const existingRows = yield* sql<ItemCommentRow>`
+      SELECT *
+      FROM item_comments
+      WHERE item_id = ${input.itemId} AND client_request_id = ${clientRequestId}
+      LIMIT 1
+    `;
+    const existing = existingRows[0];
+    if (existing !== undefined) {
+      if (
+        existing.author_kind === authorKind &&
+        existing.author_id === authorId &&
+        existing.body === input.body
+      ) {
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          comment: toItemCommentView(existing),
+          replayed: true,
+        };
+      }
+      return yield* invalidRequest(
+        `clientRequestId "${clientRequestId}" was already used for a different bot_item_comment. Retry with identical body or use a new clientRequestId.`,
+      );
+    }
+    const commentId = newId("comment");
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO item_comments (
+        comment_id,
+        item_id,
+        client_request_id,
+        author_kind,
+        author_id,
+        body,
+        created_at
+      ) VALUES (
+        ${commentId},
+        ${input.itemId},
+        ${clientRequestId},
+        ${authorKind},
+        ${authorId},
+        ${input.body},
+        ${nowIso}
+      )
+    `;
+    yield* sql`
+      UPDATE items
+      SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
+      WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
+    `;
+    const rows = yield* sql<ItemCommentRow>`
+      SELECT * FROM item_comments WHERE comment_id = ${commentId} LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) {
+      return yield* invalidRequest(`Bot item comment "${commentId}" was not found after saving.`);
+    }
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      comment: toItemCommentView(row),
+      replayed: false,
+    };
   });
 
   const addItemComment = Effect.fn("BotMcpService.addItemComment")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotItemCommentInput,
   ) {
-    return yield* withBotWrite(
+    return yield* withHomeRoutedBot(
+      "item.comment",
+      "write",
       scope,
       input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          if (input.body.trim().length === 0) {
-            return yield* invalidRequest("Comment body must not be empty.");
-          }
-          const authorKind = input.authorKind ?? "bot";
-          const authorId = optionalTrimmed(input.authorId);
-          const clientRequestId = optionalTrimmed(input.clientRequestId);
-          if (clientRequestId === null) {
-            return yield* invalidRequest("clientRequestId must not be empty.");
-          }
-          yield* requireOwnedItemRow(sql, binding.botId, input.itemId);
-          const existingRows = yield* sql<ItemCommentRow>`
-          SELECT *
-          FROM item_comments
-          WHERE item_id = ${input.itemId} AND client_request_id = ${clientRequestId}
-          LIMIT 1
-        `;
-          const existing = existingRows[0];
-          if (existing !== undefined) {
-            if (
-              existing.author_kind === authorKind &&
-              existing.author_id === authorId &&
-              existing.body === input.body
-            ) {
-              return {
-                botId: binding.botId,
-                epoch: binding.epoch,
-                comment: toItemCommentView(existing),
-                replayed: true,
-              };
-            }
-            return yield* invalidRequest(
-              `clientRequestId "${clientRequestId}" was already used for a different bot_item_comment. Retry with identical body or use a new clientRequestId.`,
-            );
-          }
-          const commentId = newId("comment");
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          yield* sql`
-          INSERT INTO item_comments (
-            comment_id,
-            item_id,
-            client_request_id,
-            author_kind,
-            author_id,
-            body,
-            created_at
-          ) VALUES (
-            ${commentId},
-            ${input.itemId},
-            ${clientRequestId},
-            ${authorKind},
-            ${authorId},
-            ${input.body},
-            ${nowIso}
-          )
-        `;
-          yield* sql`
-          UPDATE items
-          SET last_activity_at = ${nowIso}, updated_at = ${nowIso}
-          WHERE item_id = ${input.itemId} AND bot_id = ${binding.botId}
-        `;
-          const rows = yield* sql<ItemCommentRow>`
-          SELECT * FROM item_comments WHERE comment_id = ${commentId} LIMIT 1
-        `;
-          const row = rows[0];
-          if (row === undefined) {
-            return yield* invalidRequest(
-              `Bot item comment "${commentId}" was not found after saving.`,
-            );
-          }
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            comment: toItemCommentView(row),
-            replayed: false,
-          };
-        }),
+      (sql, binding) => addItemCommentWithSql(sql, binding, input),
       { access: "worker" },
     );
   });
@@ -3240,200 +3531,219 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       );
   });
 
-  const upsertWait = Effect.fn("BotMcpService.upsertWait")(function* (
-    scope: McpInvocationContext.McpInvocationScope,
+  const maybeArmPrWatchWakeChannel = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotWaitUpsertInput,
   ) {
     // The wake channel is armed before any write, but only for a request that can become a watch.
-    // Authorization is the write path's own: a read-only session is refused here, before anything
-    // is armed, and the gate below skips malformed requests so they raise only their own error.
+    // Authorization already ran, so a read-only session was refused before anything is armed.
     if (
       optionalTrimmed(input.prKey) !== null &&
       optionalTrimmed(input.headSha) !== null &&
       optionalTrimmed(input.itemId) !== null &&
       Option.isSome(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge))
     ) {
-      const caller = yield* authorizeBotAction(scope, input, "write", "worker");
-      yield* armPrWatchWakeChannel(caller.botId, null);
+      yield* armPrWatchWakeChannel(binding.botId, null);
     }
-    return yield* withBotWrite(
-      scope,
-      input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const prKey = optionalTrimmed(input.prKey);
-          const headSha = optionalTrimmed(input.headSha);
-          const wantsWatch = input.prKey !== undefined || input.headSha !== undefined;
-          // A pull request wait is a durable watch: without the watch row, no CI or review
-          // transition can ever wake this bot, however patiently it waits.
-          const bridge = wantsWatch
-            ? yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge)
-            : Option.none<BotPrWatchBridge.BotPrWatchBridge["Service"]>();
-          if (wantsWatch) {
-            if (prKey === null || headSha === null) {
-              return yield* invalidRequest(
-                "prKey and headSha must both be set to watch a pull request; pass owner/repo#123 and the commit you just read.",
-              );
-            }
-            if (optionalTrimmed(input.itemId) === null) {
-              return yield* invalidRequest(
-                "Watching a pull request needs an itemId so the wake lands on the work it belongs to.",
-              );
-            }
-            if (Option.isNone(bridge)) {
-              return yield* new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: "Pull request watches are unavailable on this server.",
-              });
-            }
-          }
-          // A PR watch the bot did not time-box still gets the default the preamble promises.
-          // Ordinary waits keep their own semantics: this only fills a missing due date on the
-          // pull request path.
-          const watchInput: BotWaitUpsertInput =
-            prKey === null || optionalTrimmed(input.dueAt) !== null
-              ? input
-              : {
-                  ...input,
-                  dueAt: DateTime.formatIso(
-                    DateTime.add(yield* DateTime.now, {
-                      hours: PR_WATCH_DEFAULT_HORIZON_HOURS,
-                    }),
-                  ),
-                };
-          // A pull request owns one active watch. Asking again for the same commit refreshes it;
-          // asking at the new commit a worker pushed moves that watch instead of growing a second
-          // one, so the previous commit's events stop waking the bot.
-          const activeWatches =
-            prKey !== null && Option.isSome(bridge)
-              ? yield* bridge.value
-                  .listWatches({
-                    botId: binding.botId,
-                    itemId: optionalTrimmed(input.itemId) ?? undefined,
-                    prKey,
-                    status: "active",
-                  })
-                  .pipe(Effect.mapError(mapPrWatchFailure))
-              : [];
-          const sameCommit =
-            headSha === null ? undefined : activeWatches.find((watch) => watch.headSha === headSha);
-          const movable =
-            sameCommit === undefined
-              ? [...activeWatches].sort((left, right) =>
-                  right.createdAt.localeCompare(left.createdAt),
-                )[0]
-              : undefined;
-          const ownedWaitId = sameCommit?.waitId ?? movable?.waitId;
-          const wait = yield* upsertWaitWithSql(
-            sql,
-            binding.botId,
-            ownedWaitId === undefined ? watchInput : { ...watchInput, waitId: ownedWaitId },
-          );
-          if (prKey === null || headSha === null || Option.isNone(bridge)) {
-            return { botId: binding.botId, epoch: binding.epoch, wait };
-          }
-          const registration =
-            movable === undefined
-              ? yield* bridge.value
-                  .registerPrWatch({
-                    botId: binding.botId,
-                    itemId: wait.itemId ?? "",
-                    prKey,
-                    headSha,
-                    deadlineAt: wait.dueAt,
-                    source: "t3_watch",
-                    waitId: wait.waitId,
-                  })
-                  .pipe(Effect.mapError(mapPrWatchFailure))
-              : yield* bridge.value
-                  .rearmAfterFix({
-                    watchId: movable.watchId,
-                    newHeadSha: headSha,
-                    deadlineAt: wait.dueAt,
-                  })
-                  .pipe(Effect.mapError(mapPrWatchFailure));
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            wait: toWaitView(
-              yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId),
+  });
+
+  const upsertWaitWithSqlAndBinding = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotWaitUpsertInput,
+  ) {
+    const prKey = optionalTrimmed(input.prKey);
+    const headSha = optionalTrimmed(input.headSha);
+    const wantsWatch = input.prKey !== undefined || input.headSha !== undefined;
+    // A pull request wait is a durable watch: without the watch row, no CI or review
+    // transition can ever wake this bot, however patiently it waits.
+    const bridge = wantsWatch
+      ? yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge)
+      : Option.none<BotPrWatchBridge.BotPrWatchBridge["Service"]>();
+    if (wantsWatch) {
+      if (prKey === null || headSha === null) {
+        return yield* invalidRequest(
+          "prKey and headSha must both be set to watch a pull request; pass owner/repo#123 and the commit you just read.",
+        );
+      }
+      if (optionalTrimmed(input.itemId) === null) {
+        return yield* invalidRequest(
+          "Watching a pull request needs an itemId so the wake lands on the work it belongs to.",
+        );
+      }
+      if (Option.isNone(bridge)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Pull request watches are unavailable on this server.",
+        });
+      }
+    }
+    // A PR watch the bot did not time-box still gets the default the preamble promises.
+    // Ordinary waits keep their own semantics: this only fills a missing due date on the
+    // pull request path.
+    const watchInput: BotWaitUpsertInput =
+      prKey === null || optionalTrimmed(input.dueAt) !== null
+        ? input
+        : {
+            ...input,
+            dueAt: DateTime.formatIso(
+              DateTime.add(yield* DateTime.now, {
+                hours: PR_WATCH_DEFAULT_HORIZON_HOURS,
+              }),
             ),
           };
-        }),
-      { access: "worker" },
+    // A pull request owns one active watch. Asking again for the same commit refreshes it;
+    // asking at the new commit a worker pushed moves that watch instead of growing a second
+    // one, so the previous commit's events stop waking the bot.
+    const activeWatches =
+      prKey !== null && Option.isSome(bridge)
+        ? yield* bridge.value
+            .listWatches({
+              botId: binding.botId,
+              itemId: optionalTrimmed(input.itemId) ?? undefined,
+              prKey,
+              status: "active",
+            })
+            .pipe(Effect.mapError(mapPrWatchFailure))
+        : [];
+    const sameCommit =
+      headSha === null ? undefined : activeWatches.find((watch) => watch.headSha === headSha);
+    const movable =
+      sameCommit === undefined
+        ? [...activeWatches].sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0]
+        : undefined;
+    const ownedWaitId = sameCommit?.waitId ?? movable?.waitId;
+    const wait = yield* upsertWaitWithSql(
+      sql,
+      binding.botId,
+      ownedWaitId === undefined ? watchInput : { ...watchInput, waitId: ownedWaitId },
     );
+    if (prKey === null || headSha === null || Option.isNone(bridge)) {
+      return { botId: binding.botId, epoch: binding.epoch, wait };
+    }
+    const registration =
+      movable === undefined
+        ? yield* bridge.value
+            .registerPrWatch({
+              botId: binding.botId,
+              itemId: wait.itemId ?? "",
+              prKey,
+              headSha,
+              deadlineAt: wait.dueAt,
+              source: "t3_watch",
+              waitId: wait.waitId,
+            })
+            .pipe(Effect.mapError(mapPrWatchFailure))
+        : yield* bridge.value
+            .rearmAfterFix({
+              watchId: movable.watchId,
+              newHeadSha: headSha,
+              deadlineAt: wait.dueAt,
+            })
+            .pipe(Effect.mapError(mapPrWatchFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      wait: toWaitView(yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId)),
+    };
+  });
+
+  const upsertWait = Effect.fn("BotMcpService.upsertWait")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotWaitUpsertInput,
+  ) {
+    const route = yield* authorizeHomeRouted("wait.upsert", "write", scope, input, "worker");
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotWaitUpsertResult>({
+        operation: "wait.upsert",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    yield* maybeArmPrWatchWakeChannel(route.binding, input);
+    return yield* database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          upsertWaitWithSqlAndBinding(sql, route.binding, input),
+        ),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+  });
+
+  const resolveWaitWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotWaitResolveInput,
+  ) {
+    const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
+    if (toWaitStatus(current.status) !== "active") {
+      return {
+        botId: binding.botId,
+        epoch: binding.epoch,
+        wait: toWaitView(current),
+      };
+    }
+    const status = input.status ?? "resolved";
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const resolution = input.resolution === undefined ? current.resolution : input.resolution;
+    const updatedRows = yield* sql<WaitRow>`
+      UPDATE waits
+      SET
+        status = ${status},
+        resolution = ${resolution},
+        resolved_at = ${nowIso},
+        updated_at = ${nowIso}
+      WHERE wait_id = ${input.waitId} AND bot_id = ${binding.botId}
+      RETURNING *
+    `;
+    const row = updatedRows[0];
+    if (row === undefined) {
+      return yield* invalidRequest(`Bot wait "${input.waitId}" was not found for the bound bot.`);
+    }
+    // Ending the wait ends the watch it was standing on: a cancelled or closed watch must
+    // stop waking the bot, and expiry stays with the deadline sweep so it reports a reason.
+    const bridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
+    if (Option.isSome(bridge) && status !== "expired") {
+      const watches = yield* bridge.value
+        .listWatches({ botId: binding.botId, itemId: row.item_id ?? undefined })
+        .pipe(Effect.mapError(mapPrWatchFailure));
+      for (const watch of watches) {
+        if (watch.waitId !== input.waitId || watch.status !== "active") continue;
+        yield* bridge.value
+          .endWatch({
+            watchId: watch.watchId,
+            status: status === "cancelled" ? "cancelled" : "closed",
+            reason:
+              resolution !== null && resolution.trim().length > 0
+                ? resolution.trim()
+                : status === "cancelled"
+                  ? "watch_cancelled"
+                  : "watch_resolved",
+          })
+          .pipe(Effect.mapError(mapPrWatchFailure));
+      }
+    }
+    return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
   });
 
   const resolveWait = Effect.fn("BotMcpService.resolveWait")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWaitResolveInput,
   ) {
-    return yield* withBotWrite(
+    return yield* withHomeRoutedBot(
+      "wait.resolve",
+      "write",
       scope,
       input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
-          if (toWaitStatus(current.status) !== "active") {
-            return {
-              botId: binding.botId,
-              epoch: binding.epoch,
-              wait: toWaitView(current),
-            };
-          }
-          const status = input.status ?? "resolved";
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          const resolution = input.resolution === undefined ? current.resolution : input.resolution;
-          const updatedRows = yield* sql<WaitRow>`
-          UPDATE waits
-          SET
-            status = ${status},
-            resolution = ${resolution},
-            resolved_at = ${nowIso},
-            updated_at = ${nowIso}
-          WHERE wait_id = ${input.waitId} AND bot_id = ${binding.botId}
-          RETURNING *
-        `;
-          const row = updatedRows[0];
-          if (row === undefined) {
-            return yield* invalidRequest(
-              `Bot wait "${input.waitId}" was not found for the bound bot.`,
-            );
-          }
-          // Ending the wait ends the watch it was standing on: a cancelled or closed watch must
-          // stop waking the bot, and expiry stays with the deadline sweep so it reports a reason.
-          const bridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
-          if (Option.isSome(bridge) && status !== "expired") {
-            const watches = yield* bridge.value
-              .listWatches({ botId: binding.botId, itemId: row.item_id ?? undefined })
-              .pipe(Effect.mapError(mapPrWatchFailure));
-            for (const watch of watches) {
-              if (watch.waitId !== input.waitId || watch.status !== "active") continue;
-              yield* bridge.value
-                .endWatch({
-                  watchId: watch.watchId,
-                  status: status === "cancelled" ? "cancelled" : "closed",
-                  reason:
-                    resolution !== null && resolution.trim().length > 0
-                      ? resolution.trim()
-                      : status === "cancelled"
-                        ? "watch_cancelled"
-                        : "watch_resolved",
-                })
-                .pipe(Effect.mapError(mapPrWatchFailure));
-            }
-          }
-          return { botId: binding.botId, epoch: binding.epoch, wait: toWaitView(row) };
-        }),
+      (sql, binding) => resolveWaitWithSql(sql, binding, input),
       { access: "worker" },
     );
   });
 
-  const listAutomations = Effect.fn("BotMcpService.listAutomations")(function* (
-    scope: McpInvocationContext.McpInvocationScope,
-    input: BotAutomationListInput,
-  ) {
-    const binding = yield* authorizeBotAction(scope, input, "read", "worker");
+  const listAutomationsWithBinding = Effect.fnUntraced(function* (binding: ResolvedBotBinding) {
     const automationService = yield* resolveAutomationService();
     const automations = yield* automationService
       .listAutomations(binding.botId)
@@ -3445,11 +3755,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     };
   });
 
-  const upsertAutomation = Effect.fn("BotMcpService.upsertAutomation")(function* (
+  const listAutomations = Effect.fn("BotMcpService.listAutomations")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotAutomationListInput,
+  ) {
+    const route = yield* authorizeHomeRouted("automation.list", "read", scope, input, "worker");
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotAutomationListResult>({
+        operation: "automation.list",
+        mode: "read",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* listAutomationsWithBinding(route.binding);
+  });
+
+  const upsertAutomationWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotAutomationUpsertInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write");
     const name = input.name.trim();
     if (name.length === 0) return yield* invalidRequest("Automation name must not be empty.");
     const explicitAutomationId = optionalTrimmed(input.automationId);
@@ -3481,51 +3808,61 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     };
   });
 
-  const askOwner = Effect.fn("BotMcpService.askOwner")(function* (
+  const upsertAutomation = Effect.fn("BotMcpService.upsertAutomation")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotAutomationUpsertInput,
+  ) {
+    const route = yield* authorizeHomeRouted("automation.upsert", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotAutomationUpsertResult>({
+        operation: "automation.upsert",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* upsertAutomationWithBinding(route.binding, input);
+  });
+
+  const askOwnerWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
     input: BotAskOwnerInput,
   ) {
-    return yield* withBotWrite(
-      scope,
-      input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const title = input.title.trim();
-          if (title.length === 0) return yield* invalidRequest("Ask title must not be empty.");
-          const explicitItemId = optionalTrimmed(input.itemId);
-          if (input.itemId !== undefined && explicitItemId === null) {
-            return yield* invalidRequest("itemId must not be empty.");
-          }
-          const chatId = optionalTrimmed(input.chatId);
-          if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
-          const clientRequestId = optionalTrimmed(input.clientRequestId);
-          if (input.clientRequestId !== undefined && clientRequestId === null) {
-            return yield* invalidRequest("clientRequestId must not be empty.");
-          }
-          const askKind: BotMcpAskKind | null =
-            input.ask === null ? null : (input.ask ?? "decision");
-          const metadata = input.metadata ?? {};
-          const question = optionalTrimmed(input.question) ?? title;
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const title = input.title.trim();
+    if (title.length === 0) return yield* invalidRequest("Ask title must not be empty.");
+    const explicitItemId = optionalTrimmed(input.itemId);
+    if (input.itemId !== undefined && explicitItemId === null) {
+      return yield* invalidRequest("itemId must not be empty.");
+    }
+    const chatId = optionalTrimmed(input.chatId);
+    if (chatId !== null) yield* requireOwnedChatRow(sql, binding.botId, chatId);
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (input.clientRequestId !== undefined && clientRequestId === null) {
+      return yield* invalidRequest("clientRequestId must not be empty.");
+    }
+    const askKind: BotMcpAskKind | null = input.ask === null ? null : (input.ask ?? "decision");
+    const metadata = input.metadata ?? {};
+    const question = optionalTrimmed(input.question) ?? title;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
 
-          let itemRow: ItemRow;
-          if (explicitItemId !== null) {
-            const current = yield* requireOwnedItemRow(sql, binding.botId, explicitItemId);
-            const currentVersion = Number(current.version);
-            if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
-              return yield* invalidRequest(
-                `Version conflict for bot item "${explicitItemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
-              );
-            }
-            const description =
-              input.description === undefined ? current.description : input.description;
-            const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
-            const snoozedUntil =
-              input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
-            const closeNote = isItemTerminal(toItemStatus(current.status))
-              ? null
-              : current.close_note;
-            const updatedRows = yield* sql<ItemRow>`
+    let itemRow: ItemRow;
+    if (explicitItemId !== null) {
+      const current = yield* requireOwnedItemRow(sql, binding.botId, explicitItemId);
+      const currentVersion = Number(current.version);
+      if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+        return yield* invalidRequest(
+          `Version conflict for bot item "${explicitItemId}": expectedVersion ${input.expectedVersion} is stale; the latest version is ${currentVersion}. Read it again and retry.`,
+        );
+      }
+      const description = input.description === undefined ? current.description : input.description;
+      const doneMeans = input.doneMeans === undefined ? current.done_means : input.doneMeans;
+      const snoozedUntil =
+        input.snoozedUntil === undefined ? current.snoozed_until : input.snoozedUntil;
+      const closeNote = isItemTerminal(toItemStatus(current.status)) ? null : current.close_note;
+      const updatedRows = yield* sql<ItemRow>`
             UPDATE items
             SET
               title = ${title},
@@ -3541,65 +3878,65 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             WHERE item_id = ${explicitItemId} AND bot_id = ${binding.botId}
             RETURNING *
           `;
-            const updated = updatedRows[0];
-            if (updated === undefined) {
-              return yield* invalidRequest(
-                `Bot item "${explicitItemId}" was not found for the bound bot.`,
-              );
-            }
-            itemRow = updated;
-          } else {
-            const description = input.description ?? null;
-            const doneMeans = input.doneMeans ?? null;
-            const snoozedUntil = input.snoozedUntil ?? null;
-            const requestJson = serializeJson({
-              itemId: null,
-              chatId,
-              title,
-              description,
-              doneMeans,
-              status: "needs_you",
-              snoozedUntil,
-            });
-            if (clientRequestId !== null) {
-              const existingRows = yield* sql<ItemRow>`
+      const updated = updatedRows[0];
+      if (updated === undefined) {
+        return yield* invalidRequest(
+          `Bot item "${explicitItemId}" was not found for the bound bot.`,
+        );
+      }
+      itemRow = updated;
+    } else {
+      const description = input.description ?? null;
+      const doneMeans = input.doneMeans ?? null;
+      const snoozedUntil = input.snoozedUntil ?? null;
+      const requestJson = serializeJson({
+        itemId: null,
+        chatId,
+        title,
+        description,
+        doneMeans,
+        status: "needs_you",
+        snoozedUntil,
+      });
+      if (clientRequestId !== null) {
+        const existingRows = yield* sql<ItemRow>`
               SELECT *
               FROM items
               WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
               LIMIT 1
             `;
-              const existing = existingRows[0];
-              if (existing !== undefined) {
-                if (existing.create_request_json === requestJson) {
-                  const waitRows = yield* sql<WaitRow>`
+        const existing = existingRows[0];
+        if (existing !== undefined) {
+          if (existing.create_request_json === requestJson) {
+            const waitRows = yield* sql<WaitRow>`
                   SELECT *
                   FROM waits
                   WHERE bot_id = ${binding.botId} AND item_id = ${existing.item_id} AND status = 'active'
                   ORDER BY created_at DESC, wait_id DESC
                   LIMIT 1
                 `;
-                  const activeWait = waitRows[0];
-                  return {
-                    botId: binding.botId,
-                    epoch: binding.epoch,
-                    item: toItemView(existing),
-                    wait: activeWait === undefined ? null : toWaitView(activeWait),
-                    replayed: true,
-                  };
-                }
-                return yield* invalidRequest(
-                  `clientRequestId "${clientRequestId}" was already used for a different bot_ask_owner. Retry with identical fields or use a new clientRequestId.`,
-                );
-              }
-            }
-            const numberRows = yield* sql<{ readonly number: number }>`
+            const activeWait = waitRows[0];
+            return {
+              botId: binding.botId,
+              epoch: binding.epoch,
+              item: toItemView(existing),
+              wait: activeWait === undefined ? null : toWaitView(activeWait),
+              replayed: true,
+            };
+          }
+          return yield* invalidRequest(
+            `clientRequestId "${clientRequestId}" was already used for a different bot_ask_owner. Retry with identical fields or use a new clientRequestId.`,
+          );
+        }
+      }
+      const numberRows = yield* sql<{ readonly number: number }>`
             SELECT COALESCE(MAX(number), 0) + 1 AS number
             FROM items
             WHERE bot_id = ${binding.botId}
           `;
-            const number = Number(numberRows[0]?.number ?? 1);
-            const itemId = newId("item");
-            yield* sql`
+      const number = Number(numberRows[0]?.number ?? 1);
+      const itemId = newId("item");
+      yield* sql`
             INSERT INTO items (
               item_id,
               bot_id,
@@ -3638,49 +3975,61 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               NULL
             )
           `;
-            const createdRows = yield* sql<ItemRow>`
+      const createdRows = yield* sql<ItemRow>`
             SELECT * FROM items WHERE item_id = ${itemId} LIMIT 1
           `;
-            const created = createdRows[0];
-            if (created === undefined) {
-              return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
-            }
-            itemRow = created;
-          }
+      const created = createdRows[0];
+      if (created === undefined) {
+        return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
+      }
+      itemRow = created;
+    }
 
-          let wait: BotMcpWaitView | null = null;
-          if (askKind !== null) {
-            wait = yield* upsertWaitWithSql(sql, binding.botId, {
-              chatId,
-              itemId: itemRow.item_id,
-              kind: askKind,
-              reason: question,
-              status: "active",
-              metadata: { ...metadata, ask: askKind },
-            });
-            const refreshedRows = yield* sql<ItemRow>`
+    let wait: BotMcpWaitView | null = null;
+    if (askKind !== null) {
+      wait = yield* upsertWaitWithSql(sql, binding.botId, {
+        chatId,
+        itemId: itemRow.item_id,
+        kind: askKind,
+        reason: question,
+        status: "active",
+        metadata: { ...metadata, ask: askKind },
+      });
+      const refreshedRows = yield* sql<ItemRow>`
             SELECT * FROM items WHERE item_id = ${itemRow.item_id} AND bot_id = ${binding.botId} LIMIT 1
           `;
-            const refreshed = refreshedRows[0];
-            if (refreshed !== undefined) itemRow = refreshed;
-          }
-          return {
-            botId: binding.botId,
-            epoch: binding.epoch,
-            item: toItemView(itemRow),
-            wait,
-            replayed: false,
-          };
-        }),
+      const refreshed = refreshedRows[0];
+      if (refreshed !== undefined) itemRow = refreshed;
+    }
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      item: toItemView(itemRow),
+      wait,
+      replayed: false,
+    };
+  });
+
+  const askOwner = Effect.fn("BotMcpService.askOwner")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotAskOwnerInput,
+  ) {
+    return yield* withHomeRoutedBot(
+      "owner.ask",
+      "write",
+      scope,
+      input,
+      (sql, binding) => askOwnerWithSql(sql, binding, input),
       { access: "worker" },
     );
   });
 
-  const dispatchWorker = Effect.fn("BotMcpService.dispatchWorker")(function* (
+  const dispatchWorkerWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     scope: McpInvocationContext.McpInvocationScope,
     input: BotWorkerDispatchInput,
+    options?: { readonly localMachineId?: string | undefined },
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write");
     const handoff = yield* resolveHandoffService();
     const dispatchId = optionalTrimmed(input.dispatchId) ?? input.clientRequestId;
     const targetEnvironmentId = input.targetEnvironmentId ?? scope.environmentId;
@@ -3688,10 +4037,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     // both lets the handoff service enforce cross-machine capabilities (attachments today), while
     // the worker record names the environment the worker itself runs in.
     const originEnvironmentId = scope.environmentId;
+    const localMachineId = options?.localMachineId ?? String(scope.environmentId);
     const commandId =
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
     const launchesThread = optionalTrimmed(input.workerThreadId) === null;
-    const localTarget = String(targetEnvironmentId) === String(originEnvironmentId);
+    const localTarget = String(targetEnvironmentId) === localMachineId;
     const localLaunchAdapter =
       launchesThread && localTarget
         ? yield* Effect.gen(function* () {
@@ -3785,11 +4135,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotWorkerDispatchResult;
   });
 
-  const listWorkerDispatches = Effect.fn("BotMcpService.listWorkerDispatches")(function* (
+  const dispatchWorker = Effect.fn("BotMcpService.dispatchWorker")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerDispatchInput,
+  ) {
+    const route = yield* authorizeHomeRouted("worker.dispatch", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotWorkerDispatchResult>({
+        operation: "worker.dispatch",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* dispatchWorkerWithBinding(route.binding, scope, input);
+  });
+
+  const listWorkerDispatchesWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotWorkerListInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "read", "worker");
     const handoff = yield* resolveHandoffService();
     const workers = yield* handoff
       .listWorkers({ botId: binding.botId, itemId: input.itemId })
@@ -3820,11 +4187,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotWorkerListResult;
   });
 
-  const reportWorker = Effect.fn("BotMcpService.reportWorker")(function* (
+  const listWorkerDispatches = Effect.fn("BotMcpService.listWorkerDispatches")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerListInput,
+  ) {
+    const route = yield* authorizeHomeRouted("worker.list", "read", scope, input, "worker");
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotWorkerListResult>({
+        operation: "worker.list",
+        mode: "read",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* listWorkerDispatchesWithBinding(route.binding, input);
+  });
+
+  const reportWorkerWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotWorkerReportInput,
   ) {
-    const binding = yield* authorizeBotAction(scope, input, "write", "worker");
     const handoff = yield* resolveHandoffService();
     const result = yield* handoff
       .routeWorkerReport({
@@ -3857,12 +4241,28 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotWorkerReportResult;
   });
 
-  const suggest = Effect.fn("BotMcpService.suggest")(function* (
+  const reportWorker = Effect.fn("BotMcpService.reportWorker")(function* (
     scope: McpInvocationContext.McpInvocationScope,
+    input: BotWorkerReportInput,
+  ) {
+    const route = yield* authorizeHomeRouted("worker.report", "write", scope, input, "worker");
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotWorkerReportResult>({
+        operation: "worker.report",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* reportWorkerWithBinding(route.binding, input);
+  });
+
+  const suggestWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
     input: BotSuggestInput,
   ) {
-    // A suggestion is the one write a read-only look session may make, so it resolves as a read.
-    const binding = yield* authorizeBotAction(scope, {}, "read");
     // Only a Look Around turn may suggest work: Home chats, worker chats and tidy-up runs may not.
     if (binding.sessionMode !== "look_around") {
       return yield* new OrchestratorMcpFailure({
@@ -3895,8 +4295,288 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotSuggestResult;
   });
 
+  const suggest = Effect.fn("BotMcpService.suggest")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotSuggestInput,
+  ) {
+    // A suggestion is the one write a read-only look session may make, so it resolves as a read.
+    const route = yield* authorizeHomeRouted("suggest", "read", scope, {});
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotSuggestResult>({
+        operation: "suggest",
+        mode: "read",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* suggestWithBinding(route.binding, input);
+  });
+
+  const executeTrustedHomeMcp = Effect.fn("BotMcpService.executeTrustedHomeMcp")(function* (
+    input: BotHomeSnapshot.BotSwitchPeerHomeMcpInput,
+  ) {
+    const run = Effect.gen(function* () {
+      if (
+        input.botId.trim().length === 0 ||
+        input.environmentId.trim().length === 0 ||
+        input.threadId.trim().length === 0 ||
+        input.callerNamespace.trim().length === 0 ||
+        input.switchId.trim().length === 0 ||
+        !Number.isInteger(input.epoch) ||
+        input.epoch < 1
+      ) {
+        return yield* invalidRequest(
+          "Trusted Home MCP execution requires a valid bot, session, epoch and switch.",
+        );
+      }
+      const expectedMode = HOME_MCP_OPERATION_MODES[input.operation];
+      if (input.mode !== expectedMode) {
+        return yield* invalidRequest(
+          `Home MCP operation ${input.operation} requires mode ${expectedMode}, not ${input.mode}.`,
+        );
+      }
+      yield* assertHomeMcpRoleAllows(input.roleKind, input.operation);
+      yield* assertSessionModeAllows(input.mode, input.sessionMode);
+      if (
+        input.mode === "write" &&
+        input.sessionMode !== undefined &&
+        input.sessionMode.trim().length > 0
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: LOOK_AROUND_REFUSAL,
+        });
+      }
+      const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      if (Option.isNone(serverEnvironment)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message:
+            "The local machine identity is unavailable; refusing trusted Home MCP execution.",
+        });
+      }
+      const localMachineId = String(yield* serverEnvironment.value.getEnvironmentId);
+      yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            assertLocalHomeWriter(sql, {
+              botId: input.botId,
+              localMachineId,
+              operation: `home-mcp:${input.operation}`,
+            }),
+          ),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "BotHomeWriteNotHomeError"
+              ? invalidRequest(cause.message)
+              : mapStorageFailure(cause),
+          ),
+        );
+      if (input.mode === "write") {
+        const authority = yield* database
+          .transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) => readBotAuthorityWithSql(sql, input.botId)),
+          )
+          .pipe(Effect.mapError(mapStorageFailure));
+        if (authority.botStatus !== undefined && authority.botStatus !== "active") {
+          return yield* bindingFailure(
+            `Bot ${input.botId} is ${authority.botStatus}; refusing bot writes for a non-active bot.`,
+          );
+        }
+      }
+      const binding: ResolvedBotBinding = {
+        botId: input.botId,
+        environmentId: EnvironmentId.make(input.environmentId),
+        threadId: ThreadId.make(input.threadId),
+        providerInstanceId: ProviderInstanceId.make("home-mcp"),
+        providerSessionId: `home-mcp:${input.bindingId ?? input.threadId}`,
+        epoch: input.epoch,
+        roleKind: input.roleKind,
+        bindingId: input.bindingId ?? "",
+        sessionMode: input.sessionMode ?? "",
+      };
+      const scope: McpInvocationContext.McpInvocationScope = {
+        environmentId: binding.environmentId,
+        requestNamespace: input.callerNamespace,
+        thread: undefined,
+        client: undefined,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration"]),
+      };
+      const runSql = <A, E extends OrchestratorMcpFailure | SqlError>(
+        effect: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>,
+      ) =>
+        database
+          .transaction(Effect.flatMap(SqlClient.SqlClient, effect))
+          .pipe(Effect.mapError(mapStorageFailure));
+      switch (input.operation) {
+        case "memory.undo": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotMemoryUndoInput),
+          );
+          const undone = yield* runSql((sql) => undoMemoryWithSql(sql, binding, payload));
+          yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
+          return undone;
+        }
+        case "chat.list": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotChatListInput),
+          );
+          return yield* runSql((sql) => listChatsWithSql(sql, binding, payload));
+        }
+        case "chat.open": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotChatOpenInput),
+          );
+          return yield* openChatWithBinding(binding, payload);
+        }
+        case "chat.reset": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotChatResetInput),
+          );
+          return yield* resetChatWithBinding(binding, payload);
+        }
+        case "item.list": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotItemListInput),
+          );
+          return yield* runSql((sql) => listItemsWithSql(sql, binding, payload));
+        }
+        case "item.create": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotItemCreateInput),
+          );
+          return yield* runSql((sql) => createItemWithSql(sql, binding, payload));
+        }
+        case "item.update": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotItemUpdateInput),
+          );
+          return yield* runSql((sql) => updateItemWithSql(sql, binding, payload));
+        }
+        case "item.comment": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotItemCommentInput),
+          );
+          return yield* runSql((sql) => addItemCommentWithSql(sql, binding, payload));
+        }
+        case "wait.upsert": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWaitUpsertInput),
+          );
+          yield* maybeArmPrWatchWakeChannel(binding, payload);
+          return yield* runSql((sql) => upsertWaitWithSqlAndBinding(sql, binding, payload));
+        }
+        case "wait.resolve": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWaitResolveInput),
+          );
+          return yield* runSql((sql) => resolveWaitWithSql(sql, binding, payload));
+        }
+        case "automation.list": {
+          yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotAutomationListInput),
+          );
+          return yield* listAutomationsWithBinding(binding);
+        }
+        case "automation.upsert": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotAutomationUpsertInput),
+          );
+          return yield* upsertAutomationWithBinding(binding, payload);
+        }
+        case "owner.ask": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotAskOwnerInput),
+          );
+          return yield* runSql((sql) => askOwnerWithSql(sql, binding, payload));
+        }
+        case "worker.dispatch": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWorkerDispatchInput),
+          );
+          return yield* dispatchWorkerWithBinding(binding, scope, payload, { localMachineId });
+        }
+        case "worker.list": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWorkerListInput),
+          );
+          return yield* listWorkerDispatchesWithBinding(binding, payload);
+        }
+        case "worker.report": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWorkerReportInput),
+          );
+          return yield* reportWorkerWithBinding(binding, payload);
+        }
+        case "suggest": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotSuggestInputSchema),
+          );
+          return yield* suggestWithBinding(binding, payload);
+        }
+      }
+    });
+    const gated = input.mode === "write" ? withMaintenanceWrite(run) : run;
+    return yield* gated.pipe(
+      Effect.map((result) => ({ ok: true as const, result })),
+      Effect.catch((error) =>
+        Effect.succeed({
+          ok: false as const,
+          code: isOrchestratorMcpFailure(error) ? error.code : "orchestration_error",
+          message: isOrchestratorMcpFailure(error) ? error.message : describeAdapterError(error),
+        }),
+      ),
+      Effect.catchDefect((defect) =>
+        Effect.succeed({
+          ok: false as const,
+          code: "orchestration_error",
+          message: describeAdapterError(defect),
+        }),
+      ),
+    );
+  });
+
   return BotMcpService.of({
     resolveCallerBinding,
+    executeTrustedHomeMcp,
     readMemory,
     writeMemory: Effect.fn("BotMcpService.writeMemory")((scope, input) =>
       withMaintenanceWrite(writeMemory(scope, input)),
@@ -3984,48 +4664,54 @@ export interface BotWorkerDispatchServices {
 export const withWorkerDispatchServices = (
   service: BotMcpService["Service"],
   services: BotWorkerDispatchServices,
-): BotMcpService["Service"] =>
-  BotMcpService.of({
+): BotMcpService["Service"] => {
+  const withServices = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> => {
+    let provided = effect;
+    if (services.threadLaunch !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(ThreadLaunchService.ThreadLaunchService, services.threadLaunch),
+      );
+    }
+    if (services.managedProjectFolders !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(
+          ManagedProjectFolders.ManagedProjectFolders,
+          services.managedProjectFolders,
+        ),
+      );
+    }
+    if (services.threadManagement !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(
+          ThreadManagementService.ThreadManagementService,
+          services.threadManagement,
+        ),
+      );
+    }
+    if (services.providerRegistry !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(ProviderRegistry.ProviderRegistry, services.providerRegistry),
+      );
+    }
+    if (services.peerForwarding !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(PeerForwarding.PeerForwarding, services.peerForwarding),
+      );
+    }
+    if (services.repository !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(BotRepository.BotRepository, services.repository),
+      );
+    }
+    return provided;
+  };
+  return BotMcpService.of({
     ...service,
-    dispatchWorker: Effect.fn("BotMcpService.withWorkerDispatchServices")((scope, input) => {
-      let effect: Effect.Effect<BotWorkerDispatchResult, OrchestratorMcpFailure> =
-        service.dispatchWorker(scope, input);
-      if (services.threadLaunch !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(ThreadLaunchService.ThreadLaunchService, services.threadLaunch),
-        );
-      }
-      if (services.managedProjectFolders !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(
-            ManagedProjectFolders.ManagedProjectFolders,
-            services.managedProjectFolders,
-          ),
-        );
-      }
-      if (services.threadManagement !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(
-            ThreadManagementService.ThreadManagementService,
-            services.threadManagement,
-          ),
-        );
-      }
-      if (services.providerRegistry !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(ProviderRegistry.ProviderRegistry, services.providerRegistry),
-        );
-      }
-      if (services.peerForwarding !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(PeerForwarding.PeerForwarding, services.peerForwarding),
-        );
-      }
-      if (services.repository !== undefined) {
-        effect = effect.pipe(
-          Effect.provideService(BotRepository.BotRepository, services.repository),
-        );
-      }
-      return effect;
-    }),
+    dispatchWorker: Effect.fn("BotMcpService.withWorkerDispatchServices.dispatchWorker")(
+      (scope, input) => withServices(service.dispatchWorker(scope, input)),
+    ),
+    executeTrustedHomeMcp: Effect.fn(
+      "BotMcpService.withWorkerDispatchServices.executeTrustedHomeMcp",
+    )((input) => withServices(service.executeTrustedHomeMcp(input))),
   });
+};

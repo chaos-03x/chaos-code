@@ -421,6 +421,14 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly commitHomeWriteIntent?: (
     input: BotSwitchPeerHomeWriteIntentInput,
   ) => Effect.Effect<BotSwitchPeerHomeWriteIntentResult, BotSwitchPeerError>;
+  /** Proxies one Home-authoritative MCP operation; absent (or unconfigured) answers `501`. */
+  readonly executeHomeMcp?: (
+    input: BotSwitchPeerHomeMcpInput,
+  ) => Effect.Effect<BotSwitchPeerHomeMcpResult, BotSwitchPeerError>;
+  /** Ensures one logical chat exists on this machine for a moved bot; absent answers `501`. */
+  readonly ensureLocalChat?: (
+    input: BotSwitchPeerEnsureChatInput,
+  ) => Effect.Effect<BotSwitchPeerEnsureChatResult, BotSwitchPeerError>;
 }
 
 export interface BotSwitchPeerActivateLocalCoordinatorInput {
@@ -631,6 +639,116 @@ export type BotSwitchPeerHomeWriteIntentResult =
     }
   | { readonly committed: false; readonly reason: "authority_rejected"; readonly detail: string };
 
+/** Every bot MCP operation H owns and an executor may proxy to it over a peer link. */
+export const BOT_HOME_MCP_OPERATIONS = [
+  "memory.undo",
+  "chat.list",
+  "chat.open",
+  "chat.reset",
+  "item.list",
+  "item.create",
+  "item.update",
+  "item.comment",
+  "wait.upsert",
+  "wait.resolve",
+  "automation.list",
+  "automation.upsert",
+  "owner.ask",
+  "worker.dispatch",
+  "worker.list",
+  "worker.report",
+  "suggest",
+] as const;
+
+export const BotHomeMcpOperationSchema = Schema.Literals(BOT_HOME_MCP_OPERATIONS);
+export type BotHomeMcpOperation = typeof BotHomeMcpOperationSchema.Type;
+
+export interface BotSwitchPeerHomeMcpInput {
+  readonly botId: string;
+  readonly operation: BotHomeMcpOperation;
+  readonly mode: "read" | "write";
+  readonly roleKind: "conversation" | "work";
+  readonly sessionMode?: string;
+  readonly bindingId?: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly epoch: number;
+  readonly switchId: string;
+  readonly callerNamespace: string;
+  readonly payload: unknown;
+}
+
+export type BotSwitchPeerHomeMcpResult =
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface BotSwitchPeerEnsureChatInput {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly chatKind: "home" | "side" | "group";
+  readonly title?: string | null;
+  readonly metadata?: Record<string, unknown>;
+  readonly generation: number;
+  readonly runtimeMode?: string;
+  readonly interactionMode?: string;
+  readonly expectedEpoch: number;
+  readonly switchId: string;
+}
+
+export interface BotSwitchPeerEnsureChatResult {
+  readonly chatId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly generation: number;
+}
+
+export const BotSwitchPeerHomeMcpInputSchema = Schema.Struct({
+  botId: Schema.String,
+  operation: BotHomeMcpOperationSchema,
+  mode: Schema.Literals(["read", "write"]),
+  roleKind: Schema.Literals(["conversation", "work"]),
+  sessionMode: Schema.optionalKey(Schema.String),
+  bindingId: Schema.optionalKey(Schema.String),
+  environmentId: Schema.String,
+  threadId: Schema.String,
+  epoch: Schema.Int,
+  switchId: Schema.String,
+  callerNamespace: Schema.String,
+  payload: Schema.Unknown,
+});
+
+export const BotSwitchPeerHomeMcpResultSchema = Schema.Union([
+  Schema.Struct({
+    ok: Schema.Literal(true),
+    result: Schema.Unknown,
+  }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    code: Schema.String,
+    message: Schema.String,
+  }),
+]);
+
+export const BotSwitchPeerEnsureChatInputSchema = Schema.Struct({
+  botId: Schema.String,
+  chatId: Schema.String,
+  chatKind: Schema.Literals(["home", "side", "group"]),
+  title: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  generation: Schema.Int,
+  runtimeMode: Schema.optionalKey(Schema.String),
+  interactionMode: Schema.optionalKey(Schema.String),
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
+});
+
+export const BotSwitchPeerEnsureChatResultSchema = Schema.Struct({
+  chatId: Schema.String,
+  environmentId: Schema.String,
+  threadId: Schema.String,
+  generation: Schema.Int,
+});
+
 /** The authenticated peer-link caller of a bot-switch route, as proved by EnvironmentAuth. */
 export interface BotSwitchAuthenticatedPeer {
   readonly sessionId: string;
@@ -654,6 +772,8 @@ export interface BotSwitchPeerHttpRequest {
       | "execute-turn"
       | "revoke"
       | "home-write"
+      | "home-mcp"
+      | "ensure-chat"
       | "run-status"
       | "interrupt-run";
     readonly switchId: string;
@@ -684,6 +804,8 @@ export const BOT_SWITCH_RESTORE_SCHEDULES_PATH = "/bot-switch/restore-schedules"
 export const BOT_SWITCH_REVOKE_PATH = "/bot-switch/revoke";
 export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
 export const BOT_SWITCH_HOME_WRITE_PATH = "/bot-switch/home-write";
+export const BOT_SWITCH_HOME_MCP_PATH = "/bot-switch/home-mcp";
+export const BOT_SWITCH_ENSURE_CHAT_PATH = "/bot-switch/ensure-chat";
 /**
  * Read-only pull of a business execution's native status and projection (spec §18.1). H never
  * accepts a pushed result: it asks the executor that owns the run, over the same authenticated peer
@@ -696,6 +818,10 @@ export const BOT_SWITCH_INTERRUPT_RUN_PATH = "/bot-switch/interrupt-run";
 /** Bounds on the non-file state a transfer may carry, so a peer cannot flood a receiver. */
 export const BOT_SWITCH_MAX_TRANSFER_WAITS = 200;
 export const BOT_SWITCH_MAX_HOME_WRITE_CONTENT_CHARS = 2_000_000;
+export const BOT_SWITCH_MAX_HOME_MCP_PAYLOAD_CHARS = 2_000_000;
+export const BOT_SWITCH_MAX_ENSURE_CHAT_TITLE_CHARS = 500;
+export const BOT_SWITCH_MAX_ENSURE_CHAT_METADATA_CHARS = 200_000;
+export const BOT_SWITCH_MAX_CALLER_NAMESPACE_CHARS = 512;
 export const BOT_SWITCH_MAX_EXECUTE_TURN_TEXT_CHARS = 200_000;
 export const BOT_SWITCH_MAX_COMMAND_ID_CHARS = 200;
 
@@ -2180,6 +2306,38 @@ const HomeWriteIntentRequestPayloadSchema = Schema.Struct({
   chatId: Schema.optionalKey(Schema.String),
 });
 
+const HomeMcpRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  epoch: Schema.Int,
+  switchId: Schema.String,
+  operation: BotHomeMcpOperationSchema,
+  mode: Schema.Literals(["read", "write"]),
+  roleKind: Schema.Literals(["conversation", "work"]),
+  sessionMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  bindingId: Schema.optionalKey(Schema.String),
+  environmentId: Schema.String,
+  threadId: Schema.String,
+  callerNamespace: Schema.String,
+  payload: Schema.Unknown,
+});
+
+const EnsureChatRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  chatId: Schema.String,
+  chatKind: Schema.Literals(["home", "side", "group"]),
+  title: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  generation: Schema.Int,
+  runtimeMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  interactionMode: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  expectedEpoch: Schema.Int,
+  switchId: Schema.String,
+});
+
+const encodeJsonPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
 const decodeProbeRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(ProbeRequestPayloadSchema),
 );
@@ -2215,6 +2373,12 @@ const decodeRunStatusRequestPayload = Schema.decodeUnknownOption(
 );
 const decodeInterruptRunRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(InterruptRunRequestPayloadSchema),
+);
+const decodeHomeMcpRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(HomeMcpRequestPayloadSchema),
+);
+const decodeEnsureChatRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(EnsureChatRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -2333,6 +2497,12 @@ const peerHttpFailure = (
       if (error.code === "home_write_handler_not_configured") {
         return peerHttpResponse(501, { error: "home_write_handler_not_configured" });
       }
+      if (error.code === "home_mcp_handler_not_configured") {
+        return peerHttpResponse(501, { error: "home_mcp_handler_not_configured" });
+      }
+      if (error.code === "ensure_chat_handler_not_configured") {
+        return peerHttpResponse(501, { error: "ensure_chat_handler_not_configured" });
+      }
       if (error.code === "target_chat_missing") {
         return peerHttpResponse(409, { error: "target_chat_missing", reason: error.reason });
       }
@@ -2404,12 +2574,12 @@ export const createBotSwitchPeerHttpHandler = (
   const rejectUnsafeBotId = (botId: string): BotSwitchPeerHttpResponse | null =>
     isSnapshotBotIdSafe(botId) ? null : peerHttpResponse(400, { error: "invalid_bot_id" });
   /**
-   * A run-scoped route only acts on the envelope the HTTP layer verified. It is never optional
-   * here: the payload's ids alone would let any linked peer read or stop any thread on this machine.
+   * A scoped route only acts on the envelope the HTTP layer verified. It is never optional here:
+   * the payload's ids alone would let any linked peer act on another bot or thread.
    */
-  const requireVerifiedRunRequest = (
+  const requireVerifiedRequest = (
     request: BotSwitchPeerHttpRequest,
-    purpose: "run-status" | "interrupt-run",
+    purpose: "run-status" | "interrupt-run" | "home-mcp" | "ensure-chat",
   ): NonNullable<BotSwitchPeerHttpRequest["verifiedRequest"]> | BotSwitchPeerHttpResponse => {
     if (request.authenticatedPeer?.peerEnvironmentId === undefined) {
       return peerHttpResponse(403, { error: "peer_identity_required" });
@@ -2865,7 +3035,7 @@ export const createBotSwitchPeerHttpHandler = (
       }
       // A verified envelope is required: without it the only thing standing between a linked
       // peer and any thread's transcript would be the thread id it typed.
-      const verifiedRequest = requireVerifiedRunRequest(request, "run-status");
+      const verifiedRequest = requireVerifiedRequest(request, "run-status");
       if (isPeerResponse(verifiedRequest)) return verifiedRequest;
       if (options.readRunStatus === undefined) {
         return peerHttpResponse(501, { error: "run_status_handler_not_configured" });
@@ -2921,7 +3091,7 @@ export const createBotSwitchPeerHttpHandler = (
       }
       // Same gate as run-status: an interrupt names this bot's execution, never any run on the
       // machine that a caller happens to know the id of.
-      const verifiedRequest = requireVerifiedRunRequest(request, "interrupt-run");
+      const verifiedRequest = requireVerifiedRequest(request, "interrupt-run");
       if (isPeerResponse(verifiedRequest)) return verifiedRequest;
       if (options.interruptRun === undefined) {
         return peerHttpResponse(501, { error: "interrupt_handler_not_configured" });
@@ -2999,6 +3169,144 @@ export const createBotSwitchPeerHttpHandler = (
         reason: "authority_rejected",
         detail: result.detail,
       });
+    }
+
+    if (pathname === BOT_SWITCH_HOME_MCP_PATH) {
+      const input = decodeHomeMcpRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!Number.isInteger(payload.epoch) || payload.epoch < 1) {
+        return peerHttpResponse(400, { error: "invalid_epoch" });
+      }
+      if (payload.switchId.trim().length === 0) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      if (!isBotSwitchPeerIdSafe(payload.environmentId)) {
+        return peerHttpResponse(400, { error: "invalid_environment_id" });
+      }
+      if (!isBotSwitchPeerIdSafe(payload.threadId)) {
+        return peerHttpResponse(400, { error: "invalid_thread_id" });
+      }
+      if (payload.bindingId !== undefined && !isBotSwitchPeerIdSafe(payload.bindingId)) {
+        return peerHttpResponse(400, { error: "invalid_binding_id" });
+      }
+      if (
+        payload.callerNamespace.trim().length === 0 ||
+        payload.callerNamespace.length > BOT_SWITCH_MAX_CALLER_NAMESPACE_CHARS
+      ) {
+        return peerHttpResponse(400, { error: "invalid_caller_namespace" });
+      }
+      const payloadChars = encodeJsonPayload(payload.payload).length;
+      if (payloadChars > BOT_SWITCH_MAX_HOME_MCP_PAYLOAD_CHARS) {
+        return peerHttpResponse(413, {
+          error: "payload_too_large",
+          limit: BOT_SWITCH_MAX_HOME_MCP_PAYLOAD_CHARS,
+          actual: payloadChars,
+        });
+      }
+      const verifiedRequest = requireVerifiedRequest(request, "home-mcp");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      if (
+        verifiedRequest.epoch !== payload.epoch ||
+        verifiedRequest.switchId !== payload.switchId ||
+        verifiedRequest.issuer !== payload.environmentId
+      ) {
+        return peerHttpResponse(403, {
+          error: "request_invalid",
+          message: "The verified request does not match this home-mcp operation's scope.",
+        });
+      }
+      if (options.executeHomeMcp === undefined) {
+        return peerHttpResponse(501, { error: "home_mcp_handler_not_configured" });
+      }
+      const result = yield* options.executeHomeMcp({
+        botId: payload.botId,
+        operation: payload.operation,
+        mode: payload.mode,
+        roleKind: payload.roleKind,
+        ...(typeof payload.sessionMode === "string" ? { sessionMode: payload.sessionMode } : {}),
+        ...(payload.bindingId === undefined ? {} : { bindingId: payload.bindingId }),
+        environmentId: payload.environmentId,
+        threadId: payload.threadId,
+        epoch: payload.epoch,
+        switchId: payload.switchId,
+        callerNamespace: payload.callerNamespace,
+        payload: payload.payload,
+      });
+      return peerHttpResponse(200, result);
+    }
+
+    if (pathname === BOT_SWITCH_ENSURE_CHAT_PATH) {
+      const input = decodeEnsureChatRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (!isBotSwitchPeerIdSafe(payload.chatId)) {
+        return peerHttpResponse(400, { error: "invalid_chat_id" });
+      }
+      if (!Number.isInteger(payload.generation) || payload.generation < 0) {
+        return peerHttpResponse(400, { error: "invalid_generation" });
+      }
+      if (!Number.isInteger(payload.expectedEpoch) || payload.expectedEpoch < 1) {
+        return peerHttpResponse(400, { error: "invalid_epoch" });
+      }
+      if (payload.switchId.trim().length === 0) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      if (
+        typeof payload.title === "string" &&
+        payload.title.length > BOT_SWITCH_MAX_ENSURE_CHAT_TITLE_CHARS
+      ) {
+        return peerHttpResponse(400, { error: "invalid_title" });
+      }
+      if (payload.metadata !== undefined) {
+        const metadataChars = encodeJsonPayload(payload.metadata).length;
+        if (metadataChars > BOT_SWITCH_MAX_ENSURE_CHAT_METADATA_CHARS) {
+          return peerHttpResponse(413, {
+            error: "metadata_too_large",
+            limit: BOT_SWITCH_MAX_ENSURE_CHAT_METADATA_CHARS,
+            actual: metadataChars,
+          });
+        }
+      }
+      const verifiedRequest = requireVerifiedRequest(request, "ensure-chat");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      if (
+        verifiedRequest.epoch !== payload.expectedEpoch ||
+        verifiedRequest.switchId !== payload.switchId
+      ) {
+        return peerHttpResponse(403, {
+          error: "request_invalid",
+          message: "The verified request does not match this ensure-chat operation's scope.",
+        });
+      }
+      if (options.ensureLocalChat === undefined) {
+        return peerHttpResponse(501, { error: "ensure_chat_handler_not_configured" });
+      }
+      const result = yield* options.ensureLocalChat({
+        botId: payload.botId,
+        chatId: payload.chatId,
+        chatKind: payload.chatKind,
+        ...(payload.title === undefined ? {} : { title: payload.title }),
+        ...(payload.metadata === undefined ? {} : { metadata: payload.metadata }),
+        generation: payload.generation,
+        ...(typeof payload.runtimeMode === "string" ? { runtimeMode: payload.runtimeMode } : {}),
+        ...(typeof payload.interactionMode === "string"
+          ? { interactionMode: payload.interactionMode }
+          : {}),
+        expectedEpoch: payload.expectedEpoch,
+        switchId: payload.switchId,
+      });
+      return peerHttpResponse(200, result);
     }
 
     if (pathname === BOT_SWITCH_REVOKE_PATH) {
