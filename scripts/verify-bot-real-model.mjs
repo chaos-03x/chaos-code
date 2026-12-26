@@ -1,0 +1,1503 @@
+#!/usr/bin/env node
+/**
+ * Real-model eval harness: seven Bot flows against isolated server processes.
+ * Usage: node scripts/verify-bot-real-model.mjs [--scenarios 1,2,...] [--out report.md]
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
+
+const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
+// The same entry point the cross-machine integration proof spawns.
+const BIN_PATH = NodePath.join(REPO_ROOT, "apps/server/src/bin.ts");
+const READY_MARKER = "T3 Code server is ready.";
+// A dev URL keeps the server in web mode without serving a Vite bundle; nothing loads it.
+const CASE_DEV_URL = "http://127.0.0.1:5733";
+const ORCHESTRATION_PROTOCOL_VERSION = 2;
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone harness has no Effect runtime; it targets the host spawning the servers.
+const IS_WIN32 = NodeOS.platform() === "win32";
+
+const DEFAULT_PROVIDER = "opencode";
+const DEFAULT_MODEL = "magpie/auto/deepseek-v4.1-flash";
+const GATEWAY_CANDIDATES = ["http://[::1]:3425", "http://127.0.0.1:3425"];
+
+const SCENARIO_TITLES = {
+  1: "First greeting and real work in the Home chat",
+  2: "Memory read, write, version conflict and undo",
+  3: "Natural-language scheduled automation",
+  4: "Natural conversation plus a tool-free Tidy-Up and its undo",
+  5: "Read-only Look Around with quiet suppression",
+  6: "Two parallel workers with worktree isolation, takeover and hand-back",
+  7: "Two-server cross-machine move, remote chat and Needs you round trip",
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function log(message) {
+  process.stderr.write(`[real-model] ${message}\n`);
+}
+
+function usage() {
+  process.stdout.write(
+    [
+      "Usage: node scripts/verify-bot-real-model.mjs [options]",
+      "",
+      "Options:",
+      "  --scenarios <list>   comma-separated scenario numbers (default 1,2,3,4,5,6,7)",
+      "  --out <file>         Markdown report path (default <tmpdir>/real-model-eval-report.md)",
+      "  --model <id>         provider model id (default magpie/auto/deepseek-v4.1-flash)",
+      "  --provider <id>      provider instance id (default opencode)",
+      "  --timeout <seconds>  per-scenario timeout (default 900)",
+      "  --keep               keep the throwaway base directories after the run",
+      "  --help               print this help",
+      "",
+      "Scenarios:",
+      ...Object.entries(SCENARIO_TITLES).map(([id, title]) => `  ${id}. ${title}`),
+      "",
+      "Each scenario boots its own real server process under a fresh temp base dir and asserts the",
+      "SQLite rows, Home files and git worktrees the flow leaves behind. A structured JSON report is",
+      "written beside the Markdown one. The run fails closed when the Magpie gateway is unreachable.",
+      "",
+    ].join("\n"),
+  );
+}
+
+function parseArgs(argv) {
+  const options = {
+    scenarios: [1, 2, 3, 4, 5, 6, 7],
+    out: null,
+    model: DEFAULT_MODEL,
+    provider: DEFAULT_PROVIDER,
+    timeoutSeconds: 900,
+    keep: false,
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--scenarios") {
+      const raw = argv[++index] ?? "";
+      const parsed = raw
+        .split(",")
+        .map((entry) => Number(entry.trim()))
+        .filter((entry) => Number.isInteger(entry));
+      const unknown = parsed.filter((entry) => SCENARIO_TITLES[entry] === undefined);
+      if (parsed.length === 0 || unknown.length > 0) {
+        throw new Error(`--scenarios must list numbers in 1..7 (got ${JSON.stringify(raw)})`);
+      }
+      options.scenarios = [...new Set(parsed)].toSorted((left, right) => left - right);
+    } else if (arg === "--out") options.out = argv[++index] ?? null;
+    else if (arg === "--model") options.model = argv[++index] ?? DEFAULT_MODEL;
+    else if (arg === "--provider") options.provider = argv[++index] ?? DEFAULT_PROVIDER;
+    else if (arg === "--timeout") options.timeoutSeconds = Number(argv[++index] ?? "900");
+    else if (arg === "--keep") options.keep = true;
+    else if (arg === "--help" || arg === "-h") {
+      usage();
+      process.exit(0);
+    } else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0) {
+    throw new Error("--timeout must be a positive number of seconds");
+  }
+  return options;
+}
+
+/** A spawn environment that cannot inherit a live install or a stale port binding. */
+function cleanEnv() {
+  const env = { ...process.env };
+  for (const name of [
+    "T3CODE_HOME",
+    "T3CODE_DEV_AUTH_TOKEN",
+    "T3CODE_BOTS_DISABLED",
+    "CHAOS_BOTS_DISABLED",
+    "T3CODE_MODE",
+    "T3CODE_PORT",
+    "T3CODE_HOST",
+    "T3CODE_PORT_OFFSET",
+    "VITE_DEV_SERVER_URL",
+    "T3CODE_DEV_ALLOWED_ORIGINS",
+    "OPENCODE",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_PASSWORD",
+    "OPENCODE_SERVER_PASSWORD",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE_TERMINAL",
+  ]) {
+    delete env[name];
+  }
+  env["T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD"] = "0";
+  env["T3_DEV_REPLAY_MAX_DELAY_MS"] = "0";
+  return env;
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = NodeNet.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        reject(new Error("could not reserve a loopback port"));
+        return;
+      }
+      const { port } = address;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+const botsDbPath = (baseDir) => NodePath.join(baseDir, "bots", "userdata", "bots.sqlite");
+const stateDbPath = (baseDir) => NodePath.join(baseDir, "userdata", "statev2.sqlite");
+
+/** Every scenario writes the provider settings it needs into its own temp home. */
+function writeSettings(baseDir, { provider, model, gatewayUrl }) {
+  const userdata = NodePath.join(baseDir, "userdata");
+  NodeFS.mkdirSync(userdata, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(userdata, "settings.json"),
+    `${JSON.stringify(
+      {
+        defaultModelSelection: { instanceId: provider, model },
+        providerInstances: {
+          [provider]: {
+            driver: provider,
+            enabled: true,
+            config:
+              provider === "opencode"
+                ? // An empty serverUrl makes the driver spawn the local `opencode` CLI, which
+                  // reads the operator's own provider config (the Magpie gateway) from disk.
+                  { binaryPath: "opencode", serverUrl: "", customModels: [] }
+                : { baseUrl: gatewayUrl, customModels: [model] },
+          },
+          // Every other provider is off, so a launch that falls past this one reaches no model.
+          codex: { driver: "codex", enabled: false, config: { binaryPath: "/usr/bin/false" } },
+          claudeAgent: { driver: "claudeAgent", enabled: false },
+          cursor: { driver: "cursor", enabled: false },
+          muse: { driver: "muse", enabled: false },
+          pi: { driver: "pi", enabled: false },
+          antigravity: { driver: "antigravity", enabled: false },
+          // `--dev-url` makes the server seed Replay (dev); keep it off so no bot chat
+          // (proactive chats, moved threads) can fall onto canned replay replies.
+          devReplay: { driver: "acpRegistry", enabled: false, config: {} },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+function startServer({ label, baseDir, port }) {
+  const child = NodeChildProcess.spawn(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      BIN_PATH,
+      "serve",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--base-dir",
+      baseDir,
+      "--dev-url",
+      CASE_DEV_URL,
+      "--no-browser",
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: cleanEnv(),
+      // A POSIX group lets teardown reach every child the server spawns (provider CLIs).
+      detached: IS_WIN32,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const handle = {
+    label,
+    baseDir,
+    port,
+    child,
+    origin: `http://127.0.0.1:${port}`,
+    output: "",
+  };
+  const record = (chunk) => {
+    handle.output += chunk.toString("utf8");
+    if (handle.output.length > 200_000) handle.output = handle.output.slice(-120_000);
+  };
+  child.stdout.on("data", record);
+  child.stderr.on("data", record);
+  handle.exited = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  return handle;
+}
+
+async function waitForReady(handle, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (handle.output.includes(READY_MARKER)) return handle;
+    if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
+      throw new Error(
+        `${handle.label} exited before it was ready (code ${String(handle.child.exitCode)}):\n${handle.output.slice(-3000)}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `${handle.label} was not ready within ${timeoutMs}ms:\n${handle.output.slice(-3000)}`,
+      );
+    }
+    await sleep(250);
+  }
+}
+
+async function stopServer(handle, graceMs = 5_000) {
+  if (handle === null) return;
+  if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
+  const signalGroup = (signal) => {
+    try {
+      if (IS_WIN32) handle.child.kill(signal);
+      else process.kill(-handle.child.pid, signal);
+    } catch {
+      // Already gone.
+    }
+  };
+  signalGroup("SIGTERM");
+  const stopped = await Promise.race([
+    handle.exited.then(() => true),
+    sleep(graceMs).then(() => false),
+  ]);
+  if (!stopped) {
+    signalGroup("SIGKILL");
+    await Promise.race([handle.exited, sleep(3_000)]);
+  }
+}
+
+/** `chmod -R` first: Bot Home snapshots materialize read-only files. */
+async function removeTree(target) {
+  if (!NodeFS.existsSync(target)) return;
+  try {
+    NodeFS.rmSync(target, { recursive: true, force: true });
+  } catch {
+    try {
+      NodeChildProcess.execFileSync("chmod", ["-R", "u+rwX", target], { stdio: "ignore" });
+    } catch {
+      // Nothing left to widen.
+    }
+    NodeFS.rmSync(target, { recursive: true, force: true });
+  }
+}
+
+function mintToken(baseDir) {
+  const output = NodeChildProcess.execFileSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      BIN_PATH,
+      "auth",
+      "session",
+      "issue",
+      "--base-dir",
+      baseDir,
+      "--token-only",
+      "--label",
+      "bot-real-model",
+    ],
+    { cwd: REPO_ROOT, env: cleanEnv(), encoding: "utf8", timeout: 60_000 },
+  ).trim();
+  if (output.length === 0) throw new Error(`auth session issue printed no token for ${baseDir}`);
+  return output;
+}
+
+function readEnvironmentId(baseDir) {
+  const value = NodeFS.readFileSync(
+    NodePath.join(baseDir, "userdata", "environment-id"),
+    "utf8",
+  ).trim();
+  if (value.length === 0) throw new Error(`environment-id is empty under ${baseDir}`);
+  return value;
+}
+
+/**
+ * The server speaks `effect/rpc` JSON envelopes on one socket per client, so a scenario can call
+ * any handler the web client calls without importing the Effect runtime into this script.
+ */
+async function connectRpc(origin, token) {
+  const ticketResponse = await fetch(`${origin}/api/auth/websocket-ticket`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!ticketResponse.ok) {
+    throw new Error(
+      `websocket-ticket HTTP ${ticketResponse.status}: ${(await ticketResponse.text()).slice(0, 300)}`,
+    );
+  }
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    `${origin.replace(/^http/u, "ws")}/ws?orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}&wsTicket=${encodeURIComponent(ticket)}`,
+  );
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", () => resolve(), { once: true });
+    socket.addEventListener("error", () => reject(new Error(`socket open failed: ${origin}`)), {
+      once: true,
+    });
+  });
+
+  const pending = new Map();
+  let nextId = 0;
+  socket.addEventListener("message", (event) => {
+    let message;
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (message._tag === "Defect") {
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`rpc defect: ${JSON.stringify(message.defect).slice(0, 300)}`));
+      }
+      pending.clear();
+      return;
+    }
+    const entry = pending.get(message.requestId);
+    if (entry === undefined) return;
+    if (message._tag === "Chunk") {
+      entry.chunks.push(...message.values);
+      // The server holds streamed chunks until the client acknowledges them.
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: message.requestId }));
+      return;
+    }
+    if (message._tag !== "Exit") return;
+    pending.delete(message.requestId);
+    clearTimeout(entry.timer);
+    if (message.exit._tag === "Success") entry.resolve(message.exit.value);
+    else {
+      entry.reject(
+        new Error(`rpc ${entry.tag} failed: ${JSON.stringify(message.exit.cause).slice(0, 500)}`),
+      );
+    }
+  });
+
+  const call = (tag, payload, { timeoutMs = 240_000 } = {}) =>
+    new Promise((resolve, reject) => {
+      const id = `real-model-${++nextId}`;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`rpc ${tag} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      pending.set(id, { tag, resolve, reject, timer, chunks: [] });
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+    });
+
+  return { origin, call, close: () => socket.close() };
+}
+
+function queryRows(dbPath, sql, bindings = []) {
+  if (!NodeFS.existsSync(dbPath)) return [];
+  let db = null;
+  try {
+    db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 5000");
+    return db.prepare(sql).all(...bindings);
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // A closed handle must not fail an assertion.
+    }
+  }
+}
+
+const findBot = (baseDir, botId) =>
+  queryRows(botsDbPath(baseDir), "SELECT * FROM bots WHERE bot_id = ?", [botId])[0] ?? null;
+
+const readItems = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    "SELECT item_id, title, status, chat_id FROM items WHERE bot_id = ? ORDER BY created_at ASC",
+    [botId],
+  );
+
+const readWaits = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    "SELECT wait_id, kind, reason, status, resolution FROM waits WHERE bot_id = ? ORDER BY created_at ASC",
+    [botId],
+  );
+
+const readAutomations = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    "SELECT automation_id, name, schedule, time_zone, enabled, status FROM automations WHERE bot_id = ? ORDER BY created_at ASC",
+    [botId],
+  );
+
+const readWorkers = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    "SELECT worker_id, worker_thread_id, item_id, dispatch_status FROM bot_workers WHERE bot_id = ? ORDER BY created_at ASC",
+    [botId],
+  );
+
+const readRevisions = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    "SELECT revision, kind, reverted_from_revision FROM bot_memory_revisions WHERE bot_id = ? ORDER BY revision ASC",
+    [botId],
+  );
+
+/** Settled assistant messages of one thread, straight from the orchestrator's projection. */
+function readAssistantReplies(baseDir, threadId) {
+  return queryRows(
+    stateDbPath(baseDir),
+    `SELECT message_id, json_extract(payload_json, '$.text') AS text, streaming
+       FROM orchestration_v2_projection_messages
+      WHERE thread_id = ? AND role = 'assistant'
+      ORDER BY created_at ASC, message_id ASC`,
+    [threadId],
+  ).filter((row) => Number(row.streaming) === 0 && String(row.text ?? "").trim().length > 0);
+}
+
+/**
+ * A short trace of what the model actually did: its replies plus any tool rows the projection
+ * kept, so a failing scenario can be read without opening the database.
+ */
+function readTurnTrace(baseDir, threadId) {
+  const replies = readAssistantReplies(baseDir, threadId).map((row) => ({
+    kind: "assistant",
+    text: String(row.text).replace(/\s+/gu, " ").slice(0, 220),
+  }));
+  const toolTables = queryRows(
+    stateDbPath(baseDir),
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '%turn_item%'",
+  ).map((row) => String(row.name));
+  const tools = [];
+  for (const table of toolTables) {
+    const rows = queryRows(
+      stateDbPath(baseDir),
+      `SELECT * FROM ${table} WHERE thread_id = ? ORDER BY rowid DESC LIMIT 20`,
+      [threadId],
+    );
+    for (const row of rows) {
+      const json = String(row.payload_json ?? row.json ?? "");
+      const match = /"(?:toolName|title|kind)"\s*:\s*"([^"]{1,80})"/u.exec(json);
+      tools.push({ kind: "tool", text: `${table}: ${match?.[1] ?? "(unnamed)"}` });
+    }
+  }
+  return [...replies.slice(-6), ...tools.slice(0, 12)];
+}
+
+async function waitFor(label, read, predicate, timeoutMs, intervalMs = 750) {
+  const deadline = Date.now() + timeoutMs;
+  let value = await read();
+  for (;;) {
+    if (predicate(value)) return { ok: true, value };
+    if (Date.now() >= deadline) return { ok: false, value, timedOut: true, label };
+    await sleep(intervalMs);
+    value = await read();
+  }
+}
+
+/** The Home chat's native thread becomes `ready` once the server bound it. */
+async function waitForHomeThread(baseDir, botId, timeoutMs) {
+  const result = await waitFor(
+    "home chat binding",
+    () =>
+      queryRows(
+        botsDbPath(baseDir),
+        `SELECT c.chat_id, b.environment_id, b.thread_id, b.status
+           FROM chats c LEFT JOIN chat_bindings b ON b.chat_id = c.chat_id AND b.is_current = 1
+          WHERE c.bot_id = ? AND c.kind = 'home' AND c.status = 'open'
+          ORDER BY c.created_at DESC LIMIT 1`,
+        [botId],
+      )[0] ?? null,
+    (row) => row !== null && row.status === "ready" && Boolean(row.thread_id),
+    timeoutMs,
+  );
+  if (!result.ok) {
+    throw new Error(
+      `the Home chat of ${botId} never bound a thread: ${JSON.stringify(result.value)}`,
+    );
+  }
+  return result.value;
+}
+
+async function waitForReplyCount(baseDir, threadId, expected, timeoutMs) {
+  return waitFor(
+    `assistant reply #${expected + 1}`,
+    () => readAssistantReplies(baseDir, threadId),
+    (rows) => rows.length > expected,
+    timeoutMs,
+    500,
+  );
+}
+
+/** One user turn in a native thread, as the composer dispatches it. */
+async function sendTurn(rpc, threadId, text) {
+  return rpc.call("orchestration.dispatchCommand", {
+    type: "message.dispatch",
+    createdBy: "user",
+    creationSource: "web",
+    commandId: `command:real-model:${NodeCrypto.randomUUID()}`,
+    threadId,
+    messageId: `message:real-model:${NodeCrypto.randomUUID()}`,
+    text,
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+  });
+}
+
+/** The ready marker prints before provider status checks finish; bot chats need a ready provider. */
+async function waitForProviderReady(rpc, providerId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const config = await rpc.call("server.getConfig", {});
+      const provider = (config?.providers ?? []).find((entry) => entry.instanceId === providerId);
+      if (
+        provider !== undefined &&
+        provider.enabled &&
+        provider.installed &&
+        provider.status === "ready" &&
+        provider.auth?.status !== "unauthenticated" &&
+        (provider.models?.length ?? 0) > 0
+      ) {
+        return true;
+      }
+    } catch {
+      // Provider status may still be hydrating; keep polling until the deadline.
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(250);
+  }
+}
+
+function checks() {
+  const entries = [];
+  const check = (name, ok, detail) => {
+    entries.push({ name, ok: Boolean(ok), detail: detail === undefined ? null : String(detail) });
+    log(
+      `${ok ? "PASS" : "FAIL"} ${name}${detail === undefined ? "" : ` — ${String(detail).replace(/\s+/gu, " ").slice(0, 220)}`}`,
+    );
+    return Boolean(ok);
+  };
+  return { entries, check };
+}
+
+/** 1. A brand-new Bot greets the owner and then does real work through its tools. */
+async function scenario1(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Real Model ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    goal: "Keep this repository's dependencies current and report what changed.",
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot posted a real first-run greeting",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").length > 10,
+    String(greeting.value.at(-1)?.text ?? "(no reply)").slice(0, 200),
+  );
+
+  const kickoff = await waitFor(
+    "kickoff transition",
+    () => findBot(surface.baseDir, botId),
+    (row) => row !== null && String(row.kickoff_status ?? "pending") !== "pending",
+    timeoutMs,
+  );
+  check(
+    "the first-run kickoff left its pending state",
+    kickoff.ok,
+    `kickoff_status=${String(kickoff.value?.kickoff_status)}`,
+  );
+
+  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    "Create a work item titled 'Real model check' on this Home chat, then reply with the single word DONE.",
+  );
+  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
+  check(
+    "a real assistant reply settled for the work request",
+    reply.ok,
+    `${readAssistantReplies(surface.baseDir, home.thread_id).length} assistant replies`,
+  );
+  const item = await waitFor(
+    "work item",
+    () => readItems(surface.baseDir, botId),
+    (rows) => rows.some((row) => String(row.title).toLowerCase().includes("real model check")),
+    timeoutMs,
+  );
+  check(
+    "the model created a real work item through its tools",
+    item.ok,
+    JSON.stringify(item.value?.map((row) => row.title)),
+  );
+  return { botId, threadId: home.thread_id, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+}
+
+/** 2. Memory reads, writes, rejects a stale write, and undo restores the earlier revision. */
+async function scenario2(ctx) {
+  const { surface, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Memory ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+  });
+  const botId = created.bot.botId;
+  const path = "MEMORY.md";
+  const before = await surface.rpc.call("bots.homeFile.read", { botId, path });
+  check(
+    "memory starts at revision 0",
+    Number(before.revision) === 0,
+    `revision=${before.revision}`,
+  );
+
+  const first = `# Memory\n\n- First real-model fact ${surface.suffix}\n`;
+  const firstWrite = await surface.rpc.call("bots.homeFile.write", {
+    botId,
+    path,
+    content: first,
+    baseVersion: Number(before.revision),
+    clientRequestId: `real-model-memory-1-${surface.suffix}`,
+  });
+  const readBack = await surface.rpc.call("bots.homeFile.read", { botId, path });
+  check(
+    "the first write persisted with a new revision",
+    readBack.content === first && Number(readBack.revision) === Number(firstWrite.revision),
+    `revision ${before.revision} -> ${readBack.revision}`,
+  );
+
+  const second = `# Memory\n\n- Second real-model fact ${surface.suffix}\n`;
+  const secondWrite = await surface.rpc.call("bots.homeFile.write", {
+    botId,
+    path,
+    content: second,
+    baseVersion: Number(readBack.revision),
+    clientRequestId: `real-model-memory-2-${surface.suffix}`,
+  });
+  check(
+    "the second write advanced the revision",
+    Number(secondWrite.revision) > Number(firstWrite.revision),
+    `revision ${firstWrite.revision} -> ${secondWrite.revision}`,
+  );
+
+  const stale = await surface.rpc
+    .call("bots.homeFile.write", {
+      botId,
+      path,
+      content: "# Memory\n- stale draft\n",
+      baseVersion: Number(firstWrite.revision),
+      clientRequestId: `real-model-memory-stale-${surface.suffix}`,
+    })
+    .then(() => ({ ok: true }))
+    .catch((cause) => ({ ok: false, message: String(cause.message ?? cause) }));
+  check(
+    "a stale base version is rejected instead of overwriting",
+    !stale.ok,
+    stale.ok ? "the stale write was accepted" : stale.message.slice(0, 200),
+  );
+  const afterStale = await surface.rpc.call("bots.homeFile.read", { botId, path });
+  check(
+    "the rejected write left the newer content in place",
+    afterStale.content === second,
+    String(afterStale.content).slice(0, 120),
+  );
+
+  const revisions = await surface.rpc.call("bots.memoryRevisions.list", { botId, path });
+  const target = revisions.revisions.find(
+    (row) => Number(row.revision) === Number(firstWrite.revision),
+  );
+  check(
+    "both writes are recorded as revisions",
+    revisions.revisions.length >= 2,
+    JSON.stringify(revisions.revisions.map((row) => [row.revision, row.kind])),
+  );
+
+  const undo = await surface.rpc.call("bots.memoryRevision.undo", {
+    botId,
+    revision: Number(target?.revision ?? firstWrite.revision),
+  });
+  const afterUndo = await surface.rpc.call("bots.homeFile.read", { botId, path });
+  const undoRow = readRevisions(surface.baseDir, botId).at(-1) ?? null;
+  check(
+    "undo restores the earlier content as a new revision",
+    afterUndo.content === first && Number(undo.revision) > Number(secondWrite.revision),
+    `revision=${undo.revision} kind=${String(undoRow?.kind)}`,
+  );
+  check(
+    "the undo row records which revision it reverted",
+    Number(undoRow?.reverted_from_revision) === Number(firstWrite.revision),
+    JSON.stringify(undoRow),
+  );
+  return { botId, revisions: readRevisions(surface.baseDir, botId) };
+}
+
+/** 3. A natural sentence becomes a real, scheduled automation row. */
+async function scenario3(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Schedule ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    "Create a scheduled automation named 'Daily PR digest' that runs every weekday at 09:00 in Asia/Shanghai and summarizes the open pull requests. Reply DONE when it exists.",
+  );
+  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
+  check(
+    "the model answered the scheduling request",
+    reply.ok,
+    String(reply.value.at(-1)?.text ?? "").slice(0, 160),
+  );
+
+  const automation = await waitFor(
+    "automation row",
+    () => readAutomations(surface.baseDir, botId),
+    (rows) => rows.length > 0,
+    timeoutMs,
+  );
+  const row = automation.value?.[0] ?? null;
+  check(
+    "a real automations row exists with a weekday schedule",
+    row !== null && String(row.schedule ?? "").length > 0 && Number(row.enabled) === 1,
+    JSON.stringify(row),
+  );
+  check(
+    "the automation kept the Bot's time zone",
+    row !== null && String(row.time_zone) === "Asia/Shanghai",
+    String(row?.time_zone),
+  );
+  return { botId, automation: row, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+}
+
+/** 4. Conversation, then a tool-free Tidy-Up that changes MEMORY.md, then its undo. */
+async function scenario4(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Tidy ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+
+  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    [
+      "Reply with a numbered list of three short facts you would keep in memory about this repository. Do not read any file and do not call any tool.",
+      "Use exactly these three facts:",
+      "1. The web client is a React and Vite app under apps/web.",
+      "2. The server is an Effect service under apps/server.",
+      "3. Mobile clients live under apps/mobile and apps/mobile-nitro.",
+    ].join("\n"),
+  );
+  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
+  const text = String(reply.value.at(-1)?.text ?? "");
+  check(
+    "the model replied with a numbered list and no tool call",
+    /(^|\n)\s*1[.)]/u.test(text) && /\b2[.)]/u.test(text),
+    text.replace(/\s+/gu, " ").slice(0, 200),
+  );
+
+  // Only dated, non-owner lines are tidy-up eligible: owner rules and undated lines are protected.
+  const ownerLine = "- Owner rule: always keep release notes short";
+  const undatedLine = "- Duplicate note about releases";
+  const seeded = [
+    "# Memory",
+    "",
+    "- 2025-01-10: Temporary staging proxy enabled on port 3001 for login migration",
+    "- 2025-01-12: Staging proxy migration finished; port 3001 retired",
+    ownerLine,
+    undatedLine,
+    undatedLine,
+    "",
+  ].join("\n");
+  const before = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  await surface.rpc.call("bots.homeFile.write", {
+    botId,
+    path: "MEMORY.md",
+    content: seeded,
+    baseVersion: Number(before.revision),
+    clientRequestId: `real-model-tidy-seed-${surface.suffix}`,
+  });
+  const seededRead = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+
+  await surface.rpc.call("bots.proactive.runNow", { botId, kind: "tidy_up" });
+  const tidied = await waitFor(
+    "tidy-up revision",
+    async () => {
+      const file = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+      return { file, revisions: readRevisions(surface.baseDir, botId) };
+    },
+    (value) => Number(value.file.revision) > Number(seededRead.revision),
+    timeoutMs,
+    1_000,
+  );
+  const tidiedRevision = Number(tidied.value.file.revision);
+  check(
+    "the Tidy-Up wrote a real MEMORY.md revision",
+    tidied.ok,
+    `revision ${seededRead.revision} -> ${tidiedRevision}`,
+  );
+  const tidiedContent = String(tidied.value.file.content ?? "");
+  check(
+    "the Tidy-Up content changed from the seeded memory",
+    tidiedContent !== seeded,
+    tidiedContent.replace(/\s+/gu, " ").slice(0, 200),
+  );
+  check(
+    "the Tidy-Up kept the owner rule and both undated duplicates untouched",
+    tidiedContent.split(ownerLine).length - 1 === 1 &&
+      tidiedContent.split(undatedLine).length - 1 === 2,
+    tidiedContent.replace(/\s+/gu, " ").slice(0, 240),
+  );
+  check(
+    "the Tidy-Up only touched the dated staging-proxy lines",
+    !tidiedContent.includes("Temporary staging proxy enabled on port 3001") ||
+      !tidiedContent.includes("Staging proxy migration finished; port 3001 retired"),
+    tidiedContent.replace(/\s+/gu, " ").slice(0, 240),
+  );
+
+  const undo = await surface.rpc.call("bots.tidyUp.undo", { botId, revisionId: tidiedRevision });
+  const restored = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  check(
+    "the Tidy-Up undo restored the pre-tidy content",
+    restored.content === seeded && Number(undo.revision) > tidiedRevision,
+    `revision=${undo.revision}`,
+  );
+  return { botId, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+}
+
+/** 5. Look Around reads, decides nothing is worth doing, and stays quiet without writing. */
+async function scenario5(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Quiet ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    goal: "Watch the repository and stay silent unless something needs the owner.",
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  const before = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+
+  await surface.rpc.call("bots.proactive.save", {
+    botId,
+    lookAround: {
+      enabled: true,
+      schedule: "0 * * * *",
+      focus: "Report only when a real dependency change needs the owner.",
+    },
+  });
+  await surface.rpc.call("bots.proactive.runNow", { botId, kind: "look_around" });
+
+  const outcome = await waitFor(
+    "look-around outcome",
+    () =>
+      queryRows(
+        botsDbPath(surface.baseDir),
+        `SELECT outcome_id, consumer_kind, result_state, final_text, delivered_at
+           FROM bot_run_outcomes WHERE bot_id = ? ORDER BY created_at DESC LIMIT 3`,
+        [botId],
+      ),
+    (rows) => rows.length > 0 && rows.every((row) => row.result_state !== "pending"),
+    timeoutMs,
+    1_000,
+  );
+  const row = outcome.value?.[0] ?? null;
+  check("Look Around settled a real run outcome", outcome.ok && row !== null, JSON.stringify(row));
+  check(
+    "the read-only pass produced no memory write",
+    (await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" })).content ===
+      before.content,
+    `revision ${before.revision}`,
+  );
+  const intents = queryRows(
+    botsDbPath(surface.baseDir),
+    "SELECT intent_id FROM bot_home_file_write_intents WHERE bot_id = ?",
+    [botId],
+  );
+  check(
+    "the read-only pass proposed no Home write intent",
+    intents.length === 0,
+    `${intents.length} intent(s)`,
+  );
+  const suggestions = await surface.rpc.call("bots.suggestions.list", { botId });
+  return {
+    botId,
+    outcome: row,
+    quiet: row === null ? null : String(row.result_state),
+    suggestions: suggestions.suggestions.length,
+  };
+}
+
+/** 6. Two worktree-isolated workers on one git project, with takeover and hand-back. */
+async function scenario6(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const project = await surface.rpc.call("projects.createNew", {
+    name: `Worktree ${surface.suffix}`,
+  });
+  const repo = project.workspaceRoot;
+  check(
+    "a real git project exists for the workers",
+    NodeFS.existsSync(NodePath.join(repo, ".git")),
+    repo,
+  );
+
+  const created = await surface.rpc.call("bots.create", {
+    name: `Workers ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    projectIds: [project.projectId],
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    [
+      "Create one work item titled 'Parallel worktree check', then dispatch exactly two workers for it in parallel.",
+      `Use modelSelection ${JSON.stringify({ instanceId: model.instanceId, model: model.model })} and workspaceStrategy {"type":"worktree"} for both.`,
+      "When both workers exist, reply DONE.",
+    ].join(" "),
+  );
+
+  const workers = await waitFor(
+    "two workers",
+    () => readWorkers(surface.baseDir, botId),
+    (rows) =>
+      rows.length >= 2 &&
+      rows.every(
+        (row) =>
+          row.dispatch_status === "launched" &&
+          String(row.worker_thread_id ?? "").trim().length > 0,
+      ),
+    timeoutMs,
+    1_000,
+  );
+  check(
+    "the Bot dispatched two real workers",
+    workers.ok,
+    JSON.stringify(workers.value?.map((row) => row.worker_thread_id)),
+  );
+
+  const worktrees = NodeChildProcess.execFileSync(
+    "git",
+    ["-C", repo, "worktree", "list", "--porcelain"],
+    {
+      encoding: "utf8",
+    },
+  )
+    .split("\n")
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => line.slice("worktree ".length).trim());
+  check(
+    "two distinct real git worktrees were created",
+    worktrees.length >= 3 && new Set(worktrees).size === worktrees.length,
+    JSON.stringify(worktrees),
+  );
+  const status = NodeChildProcess.execFileSync("git", ["-C", repo, "status", "--porcelain"], {
+    encoding: "utf8",
+  }).trim();
+  check("the root working tree stayed clean", status === "", status.slice(0, 200) || "clean");
+
+  const first = workers.value?.[0] ?? null;
+  if (first !== null) {
+    const control = await surface.rpc.call("bots.threadControl.get", {
+      environmentId: surface.environmentId,
+      threadId: first.worker_thread_id,
+    });
+    await surface.rpc.call("bots.threadControl.takeOver", {
+      environmentId: surface.environmentId,
+      threadId: first.worker_thread_id,
+    });
+    const taken = await surface.rpc.call("bots.threadControl.get", {
+      environmentId: surface.environmentId,
+      threadId: first.worker_thread_id,
+    });
+    check(
+      "Take over flipped the worker to user_taken_over",
+      taken.state === "user_taken_over" &&
+        Number(taken.controlVersion) > Number(control.controlVersion),
+      `v${control.controlVersion} -> v${taken.controlVersion}`,
+    );
+    await surface.rpc.call("bots.threadControl.handBack", {
+      environmentId: surface.environmentId,
+      threadId: first.worker_thread_id,
+      botId,
+      bindingId: String(taken.bindingId),
+      expectedVersion: Number(taken.controlVersion),
+    });
+    const handedBack = await surface.rpc.call("bots.threadControl.get", {
+      environmentId: surface.environmentId,
+      threadId: first.worker_thread_id,
+    });
+    check(
+      "Hand back returned the worker to bot_managed",
+      handedBack.state === "bot_managed",
+      `v${handedBack.controlVersion}`,
+    );
+  }
+  return { botId, repo, worktrees, workers: workers.value };
+}
+
+/** 7. A Bot moves H -> B, works there, asks the owner, and the answer reaches B. */
+async function scenario7(ctx) {
+  const { model, timeoutMs, check } = ctx;
+  const homeSurface = await ctx.boot("H");
+  const peerSurface = await ctx.boot("B");
+  const H = homeSurface;
+  const B = peerSurface;
+
+  const codeForB = await peerPairingCode(B, B.token);
+  const link = await H.rpc.call("peerLinks.link", {
+    url: B.origin,
+    pairingCode: codeForB,
+    access: "auto",
+  });
+  check(
+    "H linked B as a real peer",
+    String(link.environmentId) === String(B.environmentId),
+    `${link.environmentId}`,
+  );
+  const codeForH = await peerPairingCode(H, H.token);
+  const backLink = await B.rpc.call("peerLinks.link", {
+    url: H.origin,
+    pairingCode: codeForH,
+    access: "auto",
+  });
+  check(
+    "B linked H back as a real peer",
+    String(backLink.environmentId) === String(H.environmentId),
+    `${backLink.environmentId}`,
+  );
+
+  const created = await H.rpc.call("bots.create", {
+    name: `Cross ${H.suffix}`,
+    timeZone: "Asia/Shanghai",
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  await H.rpc.call("bots.homeChat.open", { botId });
+  const homeOnH = await waitForHomeThread(H.baseDir, botId, timeoutMs);
+
+  const move = await H.rpc.call("bots.switch.move", {
+    botId,
+    targetEnvironmentId: B.environmentId,
+    clientRequestId: `real-model-move-${H.suffix}`,
+  });
+  check(
+    "the Bot moved to B with a snapshot digest",
+    String(move.toMachineId) === String(B.environmentId) && String(move.snapshotDigest).length > 0,
+    `${move.fromMachineId} -> ${move.toMachineId} (${move.verifiedFiles} files)`,
+  );
+  const coordinator = await waitFor(
+    "coordinator state on B",
+    () =>
+      queryRows(
+        botsDbPath(B.baseDir),
+        "SELECT bot_id, active_machine_id, active_epoch, status FROM bot_coordinator_state WHERE bot_id = ?",
+        [botId],
+      )[0] ?? null,
+    (row) => row !== null && String(row.active_machine_id) === String(B.environmentId),
+    timeoutMs,
+  );
+  check(
+    "B recorded the coordinator authority for the Bot",
+    coordinator.ok,
+    JSON.stringify(coordinator.value),
+  );
+
+  // Work continues on B; the Home authority rows must stay on H alone.
+  const chatOnB = await B.rpc.call("bots.homeChat.open", { botId });
+  const threadOnB = String(chatOnB.chat.threadId ?? "");
+  check("B opens the moved Bot's home chat", threadOnB.length > 0, threadOnB);
+  const baseline = readAssistantReplies(B.baseDir, threadOnB).length;
+  await sendTurn(
+    B.rpc,
+    threadOnB,
+    "Create a work item titled 'Cross machine check', then ask me whether to continue. Reply DONE after asking.",
+  );
+  const reply = await waitForReplyCount(B.baseDir, threadOnB, baseline, timeoutMs);
+  check(
+    "the moved Bot answered on B",
+    reply.ok,
+    String(reply.value.at(-1)?.text ?? "").slice(0, 160),
+  );
+
+  const itemOnH = await waitFor(
+    "item on H",
+    () => readItems(H.baseDir, botId),
+    (rows) => rows.some((row) => String(row.title).toLowerCase().includes("cross machine check")),
+    timeoutMs,
+  );
+  check(
+    "the work item landed on H's authoritative database",
+    itemOnH.ok,
+    JSON.stringify(itemOnH.value?.map((row) => row.title)),
+  );
+  const waitOnH = await waitFor(
+    "owner ask on H",
+    () => readWaits(H.baseDir, botId),
+    (rows) => rows.some((row) => row.status === "active"),
+    timeoutMs,
+  );
+  const activeWait = waitOnH.value?.find((row) => row.status === "active") ?? null;
+  check(
+    "the Bot's question landed in Needs you on H",
+    activeWait !== null,
+    JSON.stringify(activeWait),
+  );
+
+  const itemsOnB = readItems(B.baseDir, botId);
+  const waitsOnB = readWaits(B.baseDir, botId);
+  check(
+    "B holds zero split-brain item or wait rows",
+    itemsOnB.length === 0 && waitsOnB.length === 0,
+    `items=${itemsOnB.length} waits=${waitsOnB.length}`,
+  );
+
+  if (activeWait !== null) {
+    const answered = await H.rpc.call("bots.waits.answer", {
+      botId,
+      waitId: activeWait.wait_id,
+      clientRequestId: `real-model-answer-${H.suffix}`,
+      decision: { kind: "answer", text: "Continue with the next step." },
+    });
+    check(
+      "the owner's answer was applied on H",
+      ["applied", "replayed"].includes(String(answered.outcome)),
+      `outcome=${answered.outcome} delivery=${String(answered.deliveryActionId)}`,
+    );
+    const delivered = await waitFor(
+      "answer delivery to B",
+      () =>
+        queryRows(
+          botsDbPath(H.baseDir),
+          `SELECT action_id, command_type, status FROM bot_outbox_actions
+            WHERE action_id LIKE '%answer%' ORDER BY created_at DESC LIMIT 5`,
+        ),
+      (rows) =>
+        rows.some((row) => ["accepted", "completed", "claimed"].includes(String(row.status))),
+      timeoutMs,
+    );
+    check(
+      "H queued and settled a real answer delivery toward B",
+      delivered.ok,
+      JSON.stringify(delivered.value),
+    );
+  }
+  return {
+    botId,
+    homeThreadH: homeOnH.thread_id,
+    homeThreadB: threadOnB,
+    move: { from: move.fromMachineId, to: move.toMachineId, files: move.verifiedFiles },
+  };
+}
+
+async function peerPairingCode(surface, token) {
+  const response = await fetch(`${surface.origin}/api/auth/pairing-token`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ access: "auto", purpose: "peer-link" }),
+  });
+  if (!response.ok) {
+    throw new Error(
+      `pairing-token HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`,
+    );
+  }
+  const body = await response.json();
+  if (typeof body.credential !== "string" || body.credential.length === 0) {
+    throw new Error("pairing-token returned no credential");
+  }
+  return body.credential;
+}
+
+const SCENARIOS = {
+  1: scenario1,
+  2: scenario2,
+  3: scenario3,
+  4: scenario4,
+  5: scenario5,
+  6: scenario6,
+  7: scenario7,
+};
+
+function markdownReport(report) {
+  const lines = [];
+  lines.push("# Chaos Code Bot real-model evaluation");
+  lines.push("");
+  lines.push(`- Generated: ${report.generatedAt}`);
+  lines.push(`- Provider: \`${report.provider}\` · model: \`${report.model}\``);
+  lines.push(`- Gateway: ${report.gateway.reachable ? report.gateway.url : "unreachable"}`);
+  lines.push(
+    `- Scenarios: ${report.scenarios.length} · passed: ${report.passed} · failed: ${report.failed}`,
+  );
+  lines.push(`- Duration: ${(report.durationMs / 1000).toFixed(1)}s`);
+  lines.push("");
+  lines.push("| # | Scenario | Result | Latency | Assertions |");
+  lines.push("| ---: | --- | --- | ---: | --- |");
+  for (const scenario of report.scenarios) {
+    const failed = scenario.checks.filter((entry) => !entry.ok).length;
+    lines.push(
+      `| ${scenario.id} | ${scenario.title} | ${scenario.ok ? "PASS" : "FAIL"} | ${(scenario.latencyMs / 1000).toFixed(1)}s | ${scenario.checks.length - failed}/${scenario.checks.length} |`,
+    );
+  }
+  lines.push("");
+  for (const scenario of report.scenarios) {
+    lines.push(`## ${scenario.id}. ${scenario.title}`);
+    lines.push("");
+    lines.push(
+      `- Result: **${scenario.ok ? "PASS" : "FAIL"}** in ${(scenario.latencyMs / 1000).toFixed(1)}s`,
+    );
+    lines.push(
+      `- Evidence: ${scenario.evidence === null ? "(none)" : `\`${JSON.stringify(scenario.evidence).slice(0, 400)}\``}`,
+    );
+    if (scenario.error !== null)
+      lines.push(`- Error: \`${scenario.error.replace(/\s+/gu, " ").slice(0, 400)}\``);
+    lines.push("");
+    lines.push("| Assertion | Result | Detail |");
+    lines.push("| --- | --- | --- |");
+    for (const entry of scenario.checks) {
+      lines.push(
+        `| ${entry.name} | ${entry.ok ? "PASS" : "FAIL"} | ${(entry.detail ?? "").replace(/\|/gu, "\\|").slice(0, 300)} |`,
+      );
+    }
+    lines.push("");
+    if (scenario.trace.length > 0) {
+      lines.push("Tool / reply trace:");
+      lines.push("");
+      for (const entry of scenario.trace) lines.push(`- \`${entry.kind}\` ${entry.text}`);
+      lines.push("");
+    }
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+async function probeGateway() {
+  const configured = process.env.MAGPIE_GATEWAY_URL?.trim();
+  const candidates =
+    configured === undefined || configured === "" ? GATEWAY_CANDIDATES : [configured];
+  const failures = [];
+  for (const baseUrl of candidates) {
+    try {
+      const response = await fetch(`${baseUrl}/v1/models`, { signal: AbortSignal.timeout(2500) });
+      if (!response.ok) {
+        failures.push(`${baseUrl}: HTTP ${response.status}`);
+        continue;
+      }
+      const body = await response.json();
+      return {
+        reachable: true,
+        url: baseUrl,
+        models: (body?.data ?? []).map((entry) => String(entry?.id ?? "")),
+        failures,
+      };
+    } catch (cause) {
+      failures.push(`${baseUrl}: ${String(cause instanceof Error ? cause.message : cause)}`);
+    }
+  }
+  return { reachable: false, url: null, models: [], failures };
+}
+
+async function main() {
+  let options;
+  try {
+    options = parseArgs(process.argv.slice(2));
+  } catch (cause) {
+    process.stderr.write(`${cause instanceof Error ? cause.message : String(cause)}\n\n`);
+    usage();
+    process.exit(2);
+  }
+
+  const startedAt = Date.now();
+  const runId = new Date(startedAt).toISOString().replace(/[:.]/gu, "-");
+  const tempRoot = NodePath.join(NodeOS.tmpdir(), `chaos-real-model-${runId}`);
+  const outPath = NodePath.resolve(
+    options.out ?? NodePath.join(NodeOS.tmpdir(), "real-model-eval-report.md"),
+  );
+  const jsonPath = outPath.endsWith(".md") ? `${outPath.slice(0, -3)}.json` : `${outPath}.json`;
+
+  log(
+    `provider=${options.provider} model=${options.model} scenarios=${options.scenarios.join(",")}`,
+  );
+  const gateway = await probeGateway();
+  const report = {
+    generatedAt: new Date(startedAt).toISOString(),
+    provider: options.provider,
+    model: options.model,
+    gateway,
+    scenarios: [],
+    passed: 0,
+    failed: 0,
+    durationMs: 0,
+    artifacts: { tempRoot, markdown: outPath, json: jsonPath },
+  };
+
+  if (!gateway.reachable) {
+    report.failed = options.scenarios.length;
+    for (const id of options.scenarios) {
+      report.scenarios.push({
+        id,
+        title: SCENARIO_TITLES[id],
+        ok: false,
+        latencyMs: 0,
+        checks: [
+          {
+            name: "the Magpie gateway is reachable",
+            ok: false,
+            detail: gateway.failures.join(" | ") || "no candidate answered /v1/models",
+          },
+        ],
+        trace: [],
+        evidence: null,
+        error: "Magpie gateway unreachable; the real-model run fails closed.",
+      });
+    }
+    report.durationMs = Date.now() - startedAt;
+    NodeFS.mkdirSync(NodePath.dirname(outPath), { recursive: true });
+    NodeFS.writeFileSync(outPath, markdownReport(report));
+    NodeFS.writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`);
+    process.stderr.write(
+      `[real-model] Magpie gateway unreachable (${gateway.failures.join(" | ")}); wrote ${outPath}\n`,
+    );
+    process.exit(1);
+  }
+
+  NodeFS.mkdirSync(tempRoot, { recursive: true });
+  const servers = [];
+  const rpcs = [];
+  const model = { instanceId: options.provider, model: options.model };
+  const timeoutMs = options.timeoutSeconds * 1000;
+
+  const boot = async (label) => {
+    const suffix = NodeCrypto.randomBytes(2).toString("hex");
+    const baseDir = NodePath.join(tempRoot, `${label.toLowerCase()}-${suffix}`);
+    NodeFS.mkdirSync(baseDir, { recursive: true });
+    writeSettings(baseDir, {
+      provider: options.provider,
+      model: options.model,
+      gatewayUrl: gateway.url,
+    });
+    const port = await freePort();
+    const server = startServer({ label, baseDir, port });
+    servers.push(server);
+    await waitForReady(server, Math.min(timeoutMs, 180_000));
+    log(`${label} server ready at ${server.origin} (${baseDir})`);
+    const token = mintToken(baseDir);
+    const environmentId = readEnvironmentId(baseDir);
+    const rpc = await connectRpc(server.origin, token);
+    rpcs.push(rpc);
+    const providerReady = await waitForProviderReady(
+      rpc,
+      options.provider,
+      Math.min(timeoutMs, 60_000),
+    );
+    if (!providerReady) {
+      log(`${label} provider ${options.provider} was not ready before the boot wait ended`);
+    }
+    return { label, suffix, baseDir, port, origin: server.origin, token, environmentId, rpc };
+  };
+
+  try {
+    for (const id of options.scenarios) {
+      const scenarioStartedAt = Date.now();
+      const entries = checks();
+      const ctx = {
+        model,
+        timeoutMs,
+        check: entries.check,
+        boot,
+      };
+      let evidence = null;
+      let trace = [];
+      let error = null;
+      try {
+        // Scenario 7 boots its own pair (H and B) inside the driver; every other scenario gets one.
+        if (id !== 7) ctx.surface = await boot(`S${id}`);
+        const result = await SCENARIOS[id](ctx);
+        evidence = result;
+        trace = result?.trace ?? [];
+      } catch (cause) {
+        error = String(cause instanceof Error ? (cause.message ?? String(cause)) : cause);
+        entries.check(`scenario ${id} completed without throwing`, false, error.slice(0, 400));
+      }
+      const ok =
+        entries.entries.length > 0 && entries.entries.every((entry) => entry.ok) && error === null;
+      const latencyMs = Date.now() - scenarioStartedAt;
+      report.scenarios.push({
+        id,
+        title: SCENARIO_TITLES[id],
+        ok,
+        latencyMs,
+        checks: entries.entries,
+        trace,
+        evidence,
+        error,
+      });
+      if (ok) report.passed += 1;
+      else report.failed += 1;
+      log(`scenario ${id} ${ok ? "PASS" : "FAIL"} in ${(latencyMs / 1000).toFixed(1)}s`);
+
+      // Tear each scenario's processes down before the next one starts.
+      for (const rpc of rpcs.splice(0)) {
+        try {
+          rpc.close();
+        } catch {
+          // Already closed.
+        }
+      }
+      for (const server of servers.splice(0)) {
+        await stopServer(server);
+      }
+    }
+  } finally {
+    for (const rpc of rpcs.splice(0)) {
+      try {
+        rpc.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    for (const server of servers.splice(0)) {
+      await stopServer(server);
+    }
+    if (!options.keep) await removeTree(tempRoot);
+    else log(`kept throwaway base dirs under ${tempRoot}`);
+  }
+
+  report.durationMs = Date.now() - startedAt;
+  NodeFS.mkdirSync(NodePath.dirname(outPath), { recursive: true });
+  NodeFS.writeFileSync(outPath, markdownReport(report));
+  NodeFS.writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`);
+  process.stdout.write(
+    `real-model eval: ${report.passed}/${report.scenarios.length} passed in ${(report.durationMs / 1000).toFixed(1)}s\n` +
+      `markdown: ${outPath}\njson: ${jsonPath}\n`,
+  );
+  process.exit(report.failed === 0 ? 0 : 1);
+}
+
+await main();

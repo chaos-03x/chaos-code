@@ -111,6 +111,7 @@ const MODES = [
   "bot-memory",
   "bot-handoff-control",
   "bot-automations-groups-connectors",
+  "bots-full",
   "restart",
 ];
 
@@ -127,6 +128,9 @@ function usage() {
       "  bot-memory                        Home memory write, read-back, stale-write conflict and revision undo.",
       "  bot-handoff-control               native thread handed to a Bot, user takeover and hand-back transitions.",
       "  bot-automations-groups-connectors automation create/pause/resume/run, group room and connector surfaces.",
+      "  bots-full                         the visual audit surface: Create dialog, Home panel, Automations, Machine /",
+      "                                    Authority / WriteIntents / Undelivered, Workers and a mobile viewport, each",
+      "                                    captured as a PNG plus screenshots-manifest.json in the artifacts directory.",
       "  restart                           bot-create, then a full stack restart on the same home: history persists and",
       "                                    a follow-up turn still answers.",
       "",
@@ -919,10 +923,14 @@ function watchPage(page, state) {
   });
 }
 
-async function screenshot(page, artifactsDir, label, shots) {
+async function screenshot(page, artifactsDir, label, shots, timeoutMs) {
   const target = NodePath.join(artifactsDir, `${label}.png`);
   NodeFS.mkdirSync(artifactsDir, { recursive: true });
-  await page.screenshot({ path: target, fullPage: false });
+  await page.screenshot({
+    path: target,
+    fullPage: false,
+    ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
+  });
   shots.push({ label, path: target, bytes: NodeFS.statSync(target).size });
   log(`screenshot ${label} -> ${target}`);
   return target;
@@ -3036,6 +3044,612 @@ async function runAutomationsGroupsConnectorsFlow({
   };
 }
 
+/** The six captures the visual audit expects, in order; the manifest lists exactly these. */
+const BOTS_FULL_SHOTS = [
+  "01-bot-create",
+  "02-bot-home-panel",
+  "03-bot-workspace-automations",
+  "04-bot-workspace-machine",
+  "05-bot-workers-list",
+  "06-bot-mobile-viewport",
+];
+
+/**
+ * Runs one RPC batch from inside the signed-in page. Seeding reuses the app's own authenticated
+ * socket (cookie -> ws ticket), so it exercises the same transport a user's click does.
+ */
+async function callBotRpcFromPage(page, requests) {
+  return page.evaluate(async (batch) => {
+    const ticketResponse = await fetch("/api/auth/websocket-ticket", { method: "POST" });
+    if (!ticketResponse.ok) throw new Error(`websocket-ticket HTTP ${ticketResponse.status}`);
+    const { ticket } = await ticketResponse.json();
+    const socket = new WebSocket(
+      `${location.origin.replace(/^http/u, "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
+    );
+    await new Promise((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("seed socket failed")), {
+        once: true,
+      });
+    });
+    const results = [];
+    let nextId = 0;
+    const call = (tag, payload) =>
+      new Promise((resolve, reject) => {
+        const id = `seed-${++nextId}`;
+        const onMessage = (event) => {
+          const message = JSON.parse(String(event.data));
+          if (message._tag !== "Defect" && message.requestId !== id) return;
+          clearTimeout(timer);
+          socket.removeEventListener("message", onMessage);
+          if (message._tag === "Defect") {
+            reject(new Error(`${tag} defect: ${JSON.stringify(message.defect).slice(0, 160)}`));
+            return;
+          }
+          if (message.exit._tag === "Success") resolve(message.exit.value);
+          else
+            reject(new Error(`${tag} failed: ${JSON.stringify(message.exit.cause).slice(0, 200)}`));
+        };
+        const timer = setTimeout(() => {
+          socket.removeEventListener("message", onMessage);
+          reject(new Error(`${tag} timed out`));
+        }, 30_000);
+        socket.addEventListener("message", onMessage);
+        socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+      });
+    try {
+      for (const request of batch) {
+        try {
+          await call(request.tag, request.payload);
+          results.push({ ok: true, tag: request.tag });
+        } catch (cause) {
+          results.push({
+            ok: false,
+            tag: request.tag,
+            error: String(cause instanceof Error ? cause.message : cause),
+          });
+        }
+      }
+    } finally {
+      socket.close();
+    }
+    return results;
+  }, requests);
+}
+
+/**
+ * Inserts the visual rows no user-facing call creates: two workers and their thread control, one
+ * result whose delivery never confirmed, and one pending Home write intent. Everything is written
+ * into this run's throwaway bots.sqlite, never the live install.
+ */
+function seedVisualRows(home, { botId, chatId, environmentId, runSuffix }) {
+  const now = new Date().toISOString();
+  const managedThreadId = `thread:visual-managed-${runSuffix}`;
+  const takeoverThreadId = `thread:visual-takeover-${runSuffix}`;
+  const itemId = `item:visual-worker-${runSuffix}`;
+  const outcomeId = `outcome:visual-${runSuffix}`;
+  const intentId = `intent:visual-${runSuffix}`;
+  const intentContent = "# MEMORY.md\n- Seeded write intent for the visual audit\n";
+  return queryBots(home, (db) => {
+    db.exec("PRAGMA busy_timeout = 5000");
+    const insertWorker = db.prepare(
+      `INSERT OR REPLACE INTO bot_workers (
+         worker_id, idempotency_key, bot_id, item_id, chat_id, worker_environment_id,
+         target_environment_id, dispatch_id, worker_thread_id, command_id, command_type,
+         binding_id, outbox_action_id, bot_epoch, control_version, payload_json, created_at,
+         updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertWorker.run(
+      `worker:visual-managed-${runSuffix}`,
+      `visual-managed-${runSuffix}`,
+      botId,
+      itemId,
+      chatId,
+      environmentId,
+      environmentId,
+      `dispatch:visual-managed-${runSuffix}`,
+      managedThreadId,
+      `command:visual-managed-${runSuffix}`,
+      "bot.worker.dispatch",
+      `binding:visual-managed-${runSuffix}`,
+      `outbox:visual-managed-${runSuffix}`,
+      1,
+      1,
+      "{}",
+      now,
+      now,
+    );
+    insertWorker.run(
+      `worker:visual-takeover-${runSuffix}`,
+      `visual-takeover-${runSuffix}`,
+      botId,
+      itemId,
+      chatId,
+      environmentId,
+      environmentId,
+      `dispatch:visual-takeover-${runSuffix}`,
+      takeoverThreadId,
+      `command:visual-takeover-${runSuffix}`,
+      "bot.worker.dispatch",
+      `binding:visual-takeover-${runSuffix}`,
+      `outbox:visual-takeover-${runSuffix}`,
+      1,
+      2,
+      "{}",
+      now,
+      now,
+    );
+    const insertControl = db.prepare(
+      `INSERT OR REPLACE INTO bot_thread_control (
+         environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertControl.run(
+      environmentId,
+      managedThreadId,
+      "bot_managed",
+      botId,
+      `binding:visual-managed-${runSuffix}`,
+      1,
+      now,
+    );
+    insertControl.run(
+      environmentId,
+      takeoverThreadId,
+      "user_taken_over",
+      botId,
+      `binding:visual-takeover-${runSuffix}`,
+      2,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO bot_automation_suggestions (
+         suggestion_id, bot_id, run_id, title, why, ask, link, source, status, created_at,
+         resolved_at
+       ) VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, 'open', ?, NULL)`,
+    ).run(
+      `suggestion:visual-${runSuffix}`,
+      botId,
+      "Draft a release note for the 2.4 update",
+      "Three dependency PRs merged since the last release note.",
+      "Summarize the three merged dependency PRs in one paragraph.",
+      "look_around",
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO bot_run_outcomes (
+         outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
+         consumer_ref_json, result_state, final_text, created_at, updated_at, settled_at,
+         run_wait_started_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      outcomeId,
+      botId,
+      environmentId,
+      managedThreadId,
+      `command:visual-outcome-${runSuffix}`,
+      "automation",
+      '{"kind":"automation"}',
+      "failed",
+      "The scheduled release check finished but its chat could not be reached.",
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO bot_home_file_write_intents (
+         intent_id, bot_id, path, base_version, content, content_sha256, client_request_id,
+         execution_environment_id, execution_epoch, source, status, attempt_count, created_at,
+         updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      intentId,
+      botId,
+      "MEMORY.md",
+      1,
+      intentContent,
+      sha256Hex(intentContent),
+      `visual-intent-${runSuffix}`,
+      environmentId,
+      1,
+      "local",
+      "pending",
+      0,
+      now,
+      now,
+    );
+    return { managedThreadId, takeoverThreadId, itemId, outcomeId, intentId };
+  });
+}
+
+/**
+ * The visual audit surface: one Bot whose Home panel, Automations editor, machine/authority panels
+ * and Workers list are populated, captured as six PNGs plus screenshots-manifest.json.
+ */
+async function runBotsFullFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "full: ";
+  const viewports = new Map();
+  const capture = async (label) => {
+    viewports.set(label, page.viewportSize() ?? { width: 1440, height: 900 });
+    return captureState(page, artifactsDir, label, shots, checks);
+  };
+
+  const created = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix,
+    templateId: "dependency-updates",
+    purpose: "Keeps dependencies current and reports back.",
+    showApp: true,
+    dialogScreenshot: "01-bot-create",
+    chipScreenshot: "01b-bot-created",
+  });
+  viewports.set("01-bot-create", { width: 1440, height: 900 });
+  const bot = created.snapshot.bot;
+  const binding = created.binding;
+
+  // Items and the owner ask go through the page's own socket; the rows only a real model or a
+  // handoff creates go straight into this run's throwaway bots.sqlite.
+  const seededRpc = await callBotRpcFromPage(page, [
+    {
+      tag: "bots.items.create",
+      payload: {
+        botId: bot.bot_id,
+        title: "Review the three open dependency PRs",
+        status: "working",
+        clientRequestId: `visual-working-${runSuffix}`,
+      },
+    },
+    {
+      tag: "bots.items.create",
+      payload: {
+        botId: bot.bot_id,
+        title: "Waiting on CI for the 2.4 release",
+        status: "waiting",
+        clientRequestId: `visual-waiting-${runSuffix}`,
+      },
+    },
+    {
+      tag: "bots.items.create",
+      payload: {
+        botId: bot.bot_id,
+        title: "Approve the release note draft",
+        status: "needs_you",
+        clientRequestId: `visual-needs-${runSuffix}`,
+      },
+    },
+    {
+      tag: "bots.waits.upsert",
+      payload: { botId: bot.bot_id, kind: "decision", reason: "Open the release PR now?" },
+    },
+  ]);
+  for (const entry of seededRpc) {
+    check(checks, `${prefix}seed ${entry.tag}`, entry.ok, entry.error ?? "ok");
+  }
+
+  let seeded = null;
+  try {
+    seeded = await seedVisualRows(home, {
+      botId: bot.bot_id,
+      chatId: binding.chat_id,
+      environmentId: binding.environment_id,
+      runSuffix,
+    });
+    check(
+      checks,
+      `${prefix}seeded workers, thread control, an undelivered result and a write intent`,
+      true,
+      `${seeded.managedThreadId}, ${seeded.takeoverThreadId}`,
+    );
+  } catch (cause) {
+    check(
+      checks,
+      `${prefix}seeded workers, thread control, an undelivered result and a write intent`,
+      false,
+      String(cause instanceof Error ? cause.message : cause),
+    );
+  }
+
+  // Reload so every panel reads the seeded rows back from the server, the way a second visit does.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByTestId("bot-top-bar").waitFor({ state: "visible", timeout: 90_000 });
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 90_000 });
+  check(checks, `${prefix}home panel renders after the seeded reload`, true, page.url());
+  const botThreadUrl = page.url();
+  // The workspace snapshot loads after the panel's first paint; wait for the seeded item before reading.
+  await page
+    .waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="bot-home-in-progress"]')
+          ?.textContent?.includes("Review the three open dependency PRs") === true,
+      undefined,
+      { timeout: 60_000 },
+    )
+    .catch(() => {});
+
+  const needsText = await page
+    .getByTestId("bot-home-needs-you")
+    .innerText()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}Needs you lists the seeded ask and wait`,
+    needsText.includes("Approve the release note draft") &&
+      needsText.includes("Open the release PR now?"),
+    needsText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  const progressText = await page
+    .getByTestId("bot-home-in-progress")
+    .innerText()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}In progress lists the seeded working item`,
+    progressText.includes("Review the three open dependency PRs"),
+    progressText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  const waitingRendered = (await page.getByTestId("bot-home-waiting").count()) > 0;
+  const waitingText = waitingRendered ? await page.getByTestId("bot-home-waiting").innerText() : "";
+  check(
+    checks,
+    `${prefix}Waiting lists the seeded CI wait`,
+    waitingRendered && waitingText.includes("Waiting on CI for the 2.4 release"),
+    waitingRendered ? waitingText.replace(/\s+/gu, " ").slice(0, 180) : "waiting section absent",
+  );
+  await capture("02-bot-home-panel");
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding,
+    section: "Automations",
+    checks,
+    label: "full",
+  });
+  await page.getByTestId("bot-proactive-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="bot-automations-panel"]')
+          ?.textContent?.includes("New advisories and major versions") === true,
+      undefined,
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
+  const automationsText = await page.getByTestId("bot-automations-panel").innerText();
+  check(
+    checks,
+    `${prefix}the template's paused automation is listed`,
+    automationsText.includes("New advisories and major versions") &&
+      automationsText.includes("Paused"),
+    automationsText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  const proactiveText = await page.getByTestId("bot-proactive-panel").innerText();
+  check(
+    checks,
+    `${prefix}Proactive shows Look Around and Memory Upkeep with schedules`,
+    proactiveText.includes("Look Around") && proactiveText.includes("Memory Upkeep"),
+    proactiveText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await page
+    .getByTestId("bot-automations-panel")
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  await capture("03-bot-workspace-automations");
+
+  await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .getByRole("tab", { name: "General", exact: true })
+    .click();
+  await page.getByTestId("bot-undelivered-results").waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-undelivered-results").scrollIntoViewIfNeeded();
+  const undeliveredText = await page.getByTestId("bot-undelivered-results").innerText();
+  check(
+    checks,
+    `${prefix}Undelivered lists the seeded stranded result`,
+    undeliveredText.includes("scheduled release check"),
+    undeliveredText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  const authorityPresent = (await page.getByTestId("bot-home-authority-panel").count()) > 0;
+  check(
+    checks,
+    `${prefix}Home authority panel renders`,
+    authorityPresent,
+    authorityPresent ? "present" : "missing",
+  );
+  const machineSwitcherPresent =
+    (await page.getByTestId("bot-machine-switcher").count()) > 0 ||
+    (await page.getByTestId("bot-machine-switcher-wrap").count()) > 0;
+  check(
+    checks,
+    `${prefix}machine switcher renders in the workspace header`,
+    machineSwitcherPresent,
+    machineSwitcherPresent ? "present" : "missing",
+  );
+  await capture("04-bot-workspace-machine");
+
+  // The WriteIntents panel lives inside the SOUL & Memory section, so capture it there too.
+  await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .getByRole("tab", { name: "SOUL & Memory", exact: true })
+    .click();
+  await page
+    .waitForFunction(
+      () =>
+        [...document.querySelectorAll('[data-testid="bot-home-write-intents"]')].some(
+          (node) => node.textContent?.includes("Seeded write intent") === true,
+        ),
+      undefined,
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
+  const intentsPanel = page
+    .getByTestId("bot-home-write-intents")
+    .filter({ hasText: "Seeded write intent" })
+    .first();
+  const intentsFound = (await intentsPanel.count()) > 0;
+  if (intentsFound) await intentsPanel.scrollIntoViewIfNeeded();
+  const intentsText = intentsFound ? await intentsPanel.innerText() : "";
+  check(
+    checks,
+    `${prefix}Write intents lists the seeded pending Home write`,
+    intentsText.includes("Seeded write intent") || intentsText.includes("MEMORY.md"),
+    intentsText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  viewports.set(
+    "04b-bot-workspace-write-intents",
+    page.viewportSize() ?? { width: 1440, height: 900 },
+  );
+  try {
+    await screenshot(page, artifactsDir, "04b-bot-workspace-write-intents", shots, 8_000);
+    await assertNoHorizontalOverflow(page, checks, "04b-bot-workspace-write-intents");
+  } catch (cause) {
+    check(
+      checks,
+      `${prefix}04b-bot-workspace-write-intents screenshot captured`,
+      false,
+      String(cause instanceof Error ? cause.message.split("\n")[0] : cause),
+    );
+  }
+
+  // Reload back to the Bot thread so the Workers view is read from a clean page, not the workspace.
+  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("bot-top-bar").waitFor({ state: "visible", timeout: 90_000 });
+  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  await page.getByTestId("bot-worker-list").waitFor({ state: "visible", timeout: 60_000 });
+  if (seeded !== null) {
+    const managedRow = page.getByTestId(`worker-row-${seeded.managedThreadId}`);
+    const takeoverRow = page.getByTestId(`worker-row-${seeded.takeoverThreadId}`);
+    await managedRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+    await takeoverRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+    check(
+      checks,
+      `${prefix}Workers shows a Bot-managed row with Take over`,
+      await managedRow
+        .getByRole("button", { name: "Take over", exact: true })
+        .isVisible()
+        .catch(() => false),
+      (await managedRow.innerText().catch(() => "")).replace(/\s+/gu, " ").slice(0, 160),
+    );
+    check(
+      checks,
+      `${prefix}Workers shows a taken-over row with Hand back`,
+      await takeoverRow
+        .getByRole("button", { name: "Hand back", exact: true })
+        .isVisible()
+        .catch(() => false),
+      (await takeoverRow.innerText().catch(() => "")).replace(/\s+/gu, " ").slice(0, 160),
+    );
+  }
+  await capture("05-bot-workers-list");
+
+  // The same Bot at phone width, so the panel and workspace layouts are audited there too.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
+  await page
+    .getByTestId("bot-top-bar")
+    .waitFor({ state: "visible", timeout: 90_000 })
+    .catch(() => {});
+  await page
+    .getByTestId("bot-home-panel")
+    .waitFor({ state: "visible", timeout: 45_000 })
+    .catch(() => {});
+  // The panel paints its loading placeholder before the workspace snapshot selects this Bot.
+  await page
+    .waitForFunction(
+      () => {
+        const loading = document.querySelector('[data-testid="bot-home-loading"]');
+        return loading === null || loading.offsetParent === null;
+      },
+      undefined,
+      { timeout: 45_000 },
+    )
+    .catch(() => {});
+  if (
+    !(await page
+      .getByTestId("bot-home-panel")
+      .isVisible()
+      .catch(() => false))
+  ) {
+    await openHomeThreadFromBotWorkspace(page, binding, botName).catch(() => {});
+  }
+  const mobileRendered =
+    (await page
+      .getByTestId("bot-home-panel")
+      .isVisible()
+      .catch(() => false)) ||
+    (await page
+      .getByTestId("bot-workspace")
+      .isVisible()
+      .catch(() => false));
+  check(
+    checks,
+    `${prefix}mobile viewport renders Bot Home or the Bot workspace`,
+    mobileRendered,
+    page.url(),
+  );
+  viewports.set("06-bot-mobile-viewport", { width: 390, height: 844 });
+  await screenshot(page, artifactsDir, "06-bot-mobile-viewport", shots);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const manifestShots = BOTS_FULL_SHOTS.flatMap((label) => {
+    const shot = shots.find((entry) => entry.label === label);
+    return shot === undefined
+      ? []
+      : [
+          {
+            label,
+            path: shot.path,
+            viewport: viewports.get(label) ?? { width: 1440, height: 900 },
+          },
+        ];
+  });
+  const manifestPath = NodePath.join(artifactsDir, "screenshots-manifest.json");
+  NodeFS.writeFileSync(
+    manifestPath,
+    `${JSON.stringify(
+      { generatedAt: new Date().toISOString(), mode: "bots-full", shots: manifestShots },
+      null,
+      2,
+    )}\n`,
+  );
+  check(
+    checks,
+    `${prefix}screenshots-manifest.json lists all six captures`,
+    manifestShots.length === BOTS_FULL_SHOTS.length,
+    `${manifestShots.length}/${BOTS_FULL_SHOTS.length} at ${manifestPath}`,
+  );
+  for (const shot of manifestShots) {
+    const bytes = NodeFS.existsSync(shot.path) ? NodeFS.statSync(shot.path).size : 0;
+    check(checks, `${prefix}${shot.label}.png is a non-empty capture`, bytes > 0, `${bytes} bytes`);
+  }
+
+  return { created, seeded, shots: manifestShots, manifestPath };
+}
+
 async function main() {
   let options;
   try {
@@ -3460,6 +4074,30 @@ async function main() {
         groupThread: result.groupThread,
         groupMessage: result.groupMessage,
         connector: result.connector,
+      });
+    } else if (options.mode === "bots-full") {
+      const result = await runBotsFullFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `Visual Bot ${runId.slice(-6)}`,
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.flow = {
+        bot: result.created.snapshot.bot,
+        seeded: result.seeded,
+        manifestPath: result.manifestPath,
+        shots: result.shots,
+      };
+      report.sqlite.push({
+        path: result.created.snapshot.dbPath,
+        bot: result.created.snapshot.bot,
+        binding: result.created.binding,
       });
     } else {
       const created = await createBlankBot({
