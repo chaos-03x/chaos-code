@@ -11,12 +11,16 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { msg } from "gt-i18n";
 
-import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
+import { codexAuthDeliveryUrl } from "@t3tools/shared/codexAuthHandoff";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
+import {
+  readDesktopCodexAuthHandoff,
+  readDesktopProviderAuthReturnUrl,
+  toSharedAppLink,
+} from "./DesktopAppLinks.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import { m } from "../i18n/messages.ts";
-import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { readPairingAppLink } from "@t3tools/shared/remote";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -274,7 +278,7 @@ export const make = Effect.gen(function* () {
 
       const startProviderAuthHandoff = (value: string | undefined) => {
         if (!value) return false;
-        const request = readCodexAuthHandoff(value, environment.isDevelopment);
+        const request = readDesktopCodexAuthHandoff(value, environment.isDevelopment);
         if (!request) return false;
         void runPromise(
           Effect.gen(function* () {
@@ -300,8 +304,11 @@ export const make = Effect.gen(function* () {
         return true;
       };
       const resumeProviderAuth = (value: string | undefined) => {
-        const destination = providerAuthReturnUrl(value);
-        const expectedOrigin = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://app`;
+        const destination = readDesktopProviderAuthReturnUrl(
+          value ?? "",
+          environment.isDevelopment,
+        );
+        const expectedOrigin = ElectronProtocol.getDesktopOrigin(environment.isDevelopment);
         if (!destination?.startsWith(`${expectedOrigin}/`)) return false;
         void runPromise(
           Effect.gen(function* () {
@@ -318,9 +325,11 @@ export const make = Effect.gen(function* () {
         return true;
       };
       const openAppLink = (value: string | undefined) => {
-        if (!value || (promptLinkAppPath(value) === null && readPairingAppLink(value) === null))
+        if (!value) return false;
+        const sharedLink = toSharedAppLink(value, environment.isDevelopment);
+        if (promptLinkAppPath(sharedLink) === null && readPairingAppLink(sharedLink) === null)
           return false;
-        void runPromise(webLinks.receive(value));
+        void runPromise(webLinks.receive(sharedLink));
         return true;
       };
       const args = yield* HostProcess.Arguments;

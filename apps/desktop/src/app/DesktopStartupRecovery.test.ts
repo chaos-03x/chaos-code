@@ -109,6 +109,7 @@ it.effect.each([false, true])("shows a refusal after a crash (started: %s)", (st
       });
       const html = yield* Queue.take(loaded);
       expect(html).toContain("Conflicting migration");
+      expect(html).toContain("Chaos Code could not start");
       expect(html).not.toContain("tries again");
       yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
       yield* Deferred.await(closed);

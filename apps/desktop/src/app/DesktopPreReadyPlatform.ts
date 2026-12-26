@@ -59,6 +59,7 @@ export class DesktopPreReadyElectronOptions extends Context.Service<
 
 const LinuxDesktopEntryConfig = Config.all({
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
+  chaosCodeHome: trimmedString("CHAOS_CODE_HOME"),
   t3Home: trimmedString("T3CODE_HOME"),
   launcherPath: trimmedString("T3CODE_DESKTOP_LAUNCHER_PATH"),
   appImagePath: trimmedString("APPIMAGE"),
@@ -159,7 +160,13 @@ export const make = Effect.gen(function* () {
                 appImagePath: appImagePath.value,
                 executablePath: process.execPath,
                 pid: process.pid,
-                t3Home: Option.map(linuxDesktopEntryConfig.t3Home, NodePath.posix.resolve),
+                t3Home: Option.map(
+                  Option.orElse(
+                    linuxDesktopEntryConfig.chaosCodeHome,
+                    () => linuxDesktopEntryConfig.t3Home,
+                  ),
+                  NodePath.posix.resolve,
+                ),
               }),
               { encoding: "utf8", mode: 0o755 },
             );

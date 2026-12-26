@@ -68,8 +68,32 @@ describe("DesktopEnvironment", () => {
       );
       const production = yield* makeEnvironment();
 
-      assert.equal(development.stateDir, "/Users/alice/.t3/dev");
-      assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
+      assert.equal(development.stateDir, "/Users/alice/.chaos-code/dev");
+      assert.equal(production.stateDir, "/Users/alice/.chaos-code/userdata");
+    }),
+  );
+
+  it.effect("prefers CHAOS_CODE_HOME over T3CODE_HOME and isolates the app identity", () =>
+    Effect.gen(function* () {
+      const chaosHome = yield* makeEnvironment(
+        {},
+        { CHAOS_CODE_HOME: "/Users/alice/.chaos-home", T3CODE_HOME: "/Users/alice/.t3" },
+      );
+      const legacyHome = yield* makeEnvironment({}, { T3CODE_HOME: "/Users/alice/.t3" });
+      const production = yield* makeEnvironment();
+
+      assert.equal(chaosHome.baseDir, "/Users/alice/.chaos-home");
+      assert.equal(legacyHome.baseDir, "/Users/alice/.t3");
+      assert.equal(production.baseDir, "/Users/alice/.chaos-code");
+      assert.equal(production.appUserModelId, "com.chaoscode.desktop");
+      const development = yield* makeEnvironment(
+        {},
+        { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+      );
+      assert.equal(development.appUserModelId, "com.chaoscode.desktop.dev");
+      assert.equal(production.branding.baseName, "Chaos Code");
+      assert.notEqual(production.appUserModelId, "com.t3tools.t3code");
+      assert.equal(production.linuxDesktopEntryName, "com.chaoscode.ChaosCode.desktop");
     }),
   );
 });

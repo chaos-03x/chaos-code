@@ -371,6 +371,14 @@ function shouldBroadcastDownloadProgress(
   return nextStep !== previousStep || nextPercent === 100;
 }
 
+export function isOfficialUpstreamUpdateFeed(feed: {
+  readonly provider?: string | undefined;
+  readonly owner?: string | undefined;
+  readonly repo?: string | undefined;
+}): boolean {
+  return feed.provider === "github" && feed.owner === "pingdotgg" && feed.repo === "t3code";
+}
+
 function getAutoUpdateDisabledReason(args: {
   policy: DesktopUpdatePolicy.UpdatePolicy;
   isDevelopment: boolean;
@@ -381,9 +389,13 @@ function getAutoUpdateDisabledReason(args: {
   manualInstall: boolean;
   disabledByEnv: boolean;
   hasUpdateFeedConfig: boolean;
+  hasOfficialUpstreamFeed: boolean;
 }): string | null {
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
+  }
+  if (args.hasOfficialUpstreamFeed) {
+    return "Automatic updates from the official T3 Code release feed are disabled in Chaos Code.";
   }
   if (!args.hasUpdateFeedConfig) {
     return "Automatic updates are not available because no update feed is configured.";
@@ -503,10 +515,7 @@ export const make = Effect.gen(function* () {
           )
       : false;
 
-  const officialFeed = Option.exists(
-    appUpdateYmlConfig,
-    (feed) => feed.provider === "github" && feed.owner === "pingdotgg" && feed.repo === "t3code",
-  );
+  const officialFeed = Option.exists(appUpdateYmlConfig, isOfficialUpstreamUpdateFeed);
   // AUR also unpacks AppImages. Leave system-owned copies to their package manager.
   const userId = yield* HostProcess.UserId;
   const manualInstall =
@@ -536,7 +545,10 @@ export const make = Effect.gen(function* () {
         manualInstall,
         disabledByEnv: config.disableAutoUpdate,
         hasUpdateFeedConfig:
-          Option.isSome(appUpdateYmlConfig) || mockUpdates || policy.feedUrl !== undefined,
+          (Option.isSome(appUpdateYmlConfig) && !officialFeed) ||
+          mockUpdates ||
+          policy.feedUrl !== undefined,
+        hasOfficialUpstreamFeed: officialFeed && policy.feedUrl === undefined && !mockUpdates,
       }),
     );
   });

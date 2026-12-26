@@ -732,4 +732,55 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
     }),
   );
+
+  it.effect("prefers --base-dir, then CHAOS_CODE_HOME, then T3CODE_HOME, then ~/.chaos-code", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "chaos-cli-home-precedence-" });
+      const home = path.join(root, "home");
+      const flagBaseDir = path.join(root, "flag");
+      const chaosHome = path.join(root, "chaos-home");
+      const t3Home = path.join(root, "t3-home");
+      const resolveBaseDirFor = (input: {
+        readonly flagBaseDir?: string;
+        readonly env: Record<string, string>;
+      }) =>
+        resolveServerConfig(
+          {
+            ...minimalWebFlags(flagBaseDir),
+            baseDir:
+              input.flagBaseDir === undefined ? Option.none() : Option.some(input.flagBaseDir),
+          },
+          Option.none(),
+          { prepareDirectories: false },
+        ).pipe(
+          Effect.map((config) => config.baseDir),
+          Effect.provide(
+            Layer.merge(
+              NetService.layer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: input.env })),
+            ),
+          ),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+
+      expect(
+        yield* resolveBaseDirFor({
+          env: { CHAOS_CODE_HOME: chaosHome, T3CODE_HOME: t3Home },
+        }),
+      ).toBe(chaosHome);
+      expect(yield* resolveBaseDirFor({ env: { T3CODE_HOME: t3Home } })).toBe(t3Home);
+      expect(
+        yield* resolveBaseDirFor({ env: { CHAOS_CODE_HOME: "  ", T3CODE_HOME: t3Home } }),
+      ).toBe(t3Home);
+      expect(yield* resolveBaseDirFor({ env: {} })).toBe(path.join(home, ".chaos-code"));
+      expect(
+        yield* resolveBaseDirFor({
+          flagBaseDir,
+          env: { CHAOS_CODE_HOME: chaosHome, T3CODE_HOME: t3Home },
+        }),
+      ).toBe(flagBaseDir);
+    }).pipe(Effect.scoped),
+  );
 });

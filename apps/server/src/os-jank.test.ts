@@ -4,12 +4,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
 import {
   fixPath,
   PosixAccountShell,
   PosixShellProbeExecFile,
   refreshWindowsPath,
+  resolveBaseDir,
 } from "./os-jank.ts";
 
 it.effect("hydrates PATH when the desktop handoff is absent", () =>
@@ -174,4 +176,16 @@ it.effect("adds a directory an installer wrote to the registry after launch", ()
 
     assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
   }),
+);
+
+it.effect("defaults the base directory to ~/.chaos-code and expands explicit paths", () =>
+  Effect.gen(function* () {
+    const { join } = yield* Path.Path;
+    assert.equal(yield* resolveBaseDir(undefined), join("/home/alice", ".chaos-code"));
+    assert.equal(yield* resolveBaseDir("  "), join("/home/alice", ".chaos-code"));
+    assert.equal(yield* resolveBaseDir("~/custom"), join("/home/alice", "custom"));
+  }).pipe(
+    Effect.provide(NodeServices.layer),
+    Effect.provideService(HostProcess.HomeDirectory, "/home/alice"),
+  ),
 );

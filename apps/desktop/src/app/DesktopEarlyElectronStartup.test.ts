@@ -25,6 +25,35 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "kwallet6");
   });
 
+  it("honors CHAOS_CODE_HOME before T3CODE_HOME and defaults to ~/.chaos-code", () => {
+    const readPaths: string[] = [];
+    resolveEarlyLinuxPasswordStorePreference({
+      env: {
+        CHAOS_CODE_HOME: "/home/user/.chaos-code-explicit",
+        T3CODE_HOME: "/home/user/.t3",
+      },
+      homeDirectory: "/home/user",
+      joinPath,
+      readFileString: (path) => {
+        readPaths.push(path);
+        return "{}";
+      },
+    });
+    resolveEarlyLinuxPasswordStorePreference({
+      env: {},
+      homeDirectory: "/home/user",
+      joinPath,
+      readFileString: (path) => {
+        readPaths.push(path);
+        return "{}";
+      },
+    });
+    assert.deepEqual(readPaths, [
+      "/home/user/.chaos-code-explicit/userdata/desktop-settings.json",
+      "/home/user/.chaos-code/userdata/desktop-settings.json",
+    ]);
+  });
+
   it("falls back to auto when the early settings document is missing or invalid", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
       env: {},
