@@ -457,6 +457,19 @@ export interface TidyUpChat {
   readonly lines: readonly TidyUpChatLine[];
   /** Latest activity in this chat; carried by the reader so capacity can bound the watermark. */
   readonly latestAtMillis?: number | undefined;
+  /** Stable chat identity for the keyset read cursor. */
+  readonly chatId?: string | undefined;
+  /** The last mirrored segment this chat excerpt covered. */
+  readonly lastSegmentId?: string | undefined;
+  /** True when the reader already packed this chat within the tidy-up capacity caps. */
+  readonly prebounded?: boolean | undefined;
+}
+
+/** Monotonic cursor in tidy-up history: the last consumed segment's SQLite rowid. */
+export interface TidyUpCursor {
+  readonly throughRowid: number;
+  /** The last consumed segment's occurred_at as informational/legacy metadata. */
+  readonly throughMillis?: number | undefined;
 }
 
 /** Source: stablyai/orca @ fd496e64a (MIT) `bot-memory-tidy-up.ts:46`. */
@@ -486,13 +499,28 @@ const memoryFilesText = (
   return { topics: topics.join("\n\n"), archive };
 };
 
+export const tidyUpChatExcerpt = (text: string, budget: number): string => {
+  if (budget <= 0) return "";
+  if (text.length <= budget) return text;
+  const marker = "\n[...]\n";
+  if (budget <= marker.length) return text.slice(0, budget);
+  const room = budget - marker.length;
+  const headLength = Math.min(2_000, Math.ceil(room / 2));
+  const tailLength = room - headLength;
+  return `${text.slice(0, headLength)}${marker}${tailLength > 0 ? text.slice(-tailLength) : ""}`;
+};
+
+const tidyUpChatLineText = ({ by, text }: TidyUpChatLine): string => {
+  const normalized = text.includes("\n[...]\n") ? text : text.replace(/\s+/g, " ").trim();
+  return `${by === "owner" ? "Owner" : "You"}: ${normalized}`;
+};
+
 const tidyUpChatText = (chat: TidyUpChat, left: number): string => {
-  const rows = chat.lines.map(({ by, text }) =>
-    by === "owner"
-      ? `Owner: ${text.replace(/\s+/g, " ").trim()}`
-      : `You: ${text.replace(/\s+/g, " ").trim()}`,
-  );
-  return rows.join("\n").slice(-Math.min(TIDY_UP_CHATS.chars, left));
+  const rows = chat.lines.map(tidyUpChatLineText);
+  const joined = rows.join("\n");
+  if (chat.prebounded === true) return joined;
+  // Keep the opening and closing of an oversized chat so an early decision is never dropped.
+  return tidyUpChatExcerpt(joined, Math.min(TIDY_UP_CHATS.chars, left));
 };
 
 /** The chats whose text fits one prompt's bounded capacity (max chats, per-chat and total chars). */
@@ -513,10 +541,10 @@ const chatsText = (chats: readonly TidyUpChat[]): string => {
   let left: number = TIDY_UP_CHATS.total;
   const parts: string[] = [];
   for (const chat of chats.slice(0, TIDY_UP_CHATS.max)) {
-    if (left <= 0) break;
-    const text = tidyUpChatText(chat, left);
+    if (chat.prebounded !== true && left <= 0) break;
+    const text = tidyUpChatText(chat, chat.prebounded === true ? TIDY_UP_CHATS.total : left);
     if (text === "") break;
-    left -= text.length;
+    if (chat.prebounded !== true) left -= text.length;
     parts.push(`## Chat${chat.title === null ? "" : ` "${chat.title}"`}\n${text}`);
   }
   return parts.join("\n\n");

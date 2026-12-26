@@ -415,9 +415,15 @@ const botRow = (botId: string) =>
             readonly default_time_zone: string | null;
             readonly kickoff_source: string | null;
             readonly kickoff_status: string | null;
+            readonly first_greeting_status: string | null;
             readonly template_id: string | null;
           }>`
-          SELECT default_time_zone, kickoff_source, kickoff_status, template_id
+          SELECT
+            default_time_zone,
+            kickoff_source,
+            kickoff_status,
+            first_greeting_status,
+            template_id
           FROM bots
           WHERE bot_id = ${botId}
           LIMIT 1
@@ -951,7 +957,31 @@ it.live(
           ownerTurn: false,
           hasAssistantReply: true,
         });
-        assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+        assert.equal((yield* botRow(botId))?.kickoff_status, "pending");
+        assert.equal((yield* botRow(botId))?.first_greeting_status, "delivered");
+
+        // A completed greeting never replays on a later tick.
+        yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+        yield* worker.drain();
+        assert.lengthOf(turns, 1, "the greeting must reach the provider only once");
+
+        // A fresh provider session (restart or model switch) between greeting and the owner's
+        // first real turn still carries first-run rules, but never the "just created" kickoff.
+        const switchedPrompt = yield* hook.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make(`owner-switched-session-${botId}`),
+          providerInstanceId,
+          providerSessionId: ProviderSessionId.make(`session-switched-${botId}`),
+          providerThreadId: ProviderThreadId.make(`provider-thread-switched-${botId}`),
+          isFreshSession: true,
+          firstRunEligible: true,
+        });
+        assert.isString(switchedPrompt);
+        if (switchedPrompt !== null) {
+          assert.include(switchedPrompt, BOT_FIRST_RUN_RULES);
+          assert.include(switchedPrompt, "## SOUL.md");
+          assert.notInclude(switchedPrompt, BOT_CREATED_KICKOFF);
+        }
 
         // Finish the greeting run and start the owner's next turn on the same provider session.
         const freshProjection = yield* orchestrator.getThreadProjection(homeThreadId);
@@ -1008,7 +1038,37 @@ it.live(
         assert.lengthOf(turns, 2, "the owner's next turn must reach the provider");
         const ownerPrompt = turns[1]!.turn.message.text;
         assert.equal(occurrences(ownerPrompt, BOT_CREATED_KICKOFF), 0);
-        assert.equal(occurrences(ownerPrompt, BOT_FIRST_RUN_RULES), 0);
+        assert.equal(occurrences(ownerPrompt, BOT_FIRST_RUN_RULES), 1);
+        assert.include(ownerPrompt, "## SOUL.md");
+
+        // Only the owner's completed real Home turn consumes first-run rules.
+        yield* finishScriptedTurn(turns[1]!, homeThreadId);
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: turns[1]!.turn.runId,
+          status: "completed",
+          ownerTurn: true,
+          hasAssistantReply: true,
+        });
+        assert.equal((yield* botRow(botId))?.kickoff_status, "delivered");
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`owner-second-${botId}`),
+          threadId: homeThreadId,
+          messageId: MessageId.make(`owner-second-message-${botId}`),
+          text: "And the next task?",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.lengthOf(turns, 3, "the owner's second turn must reach the provider");
+        const secondOwnerPrompt = turns[2]!.turn.message.text;
+        assert.equal(occurrences(secondOwnerPrompt, BOT_CREATED_KICKOFF), 0);
+        assert.equal(occurrences(secondOwnerPrompt, BOT_FIRST_RUN_RULES), 0);
       }),
     );
   },
@@ -3718,3 +3778,382 @@ it.live("an inactive coordinator fails closed instead of launching a local threa
     { environmentId: EnvironmentId.make("machine-h") },
   );
 });
+
+const withTidyUpTestHarness = <A, E>(
+  options: { readonly prefix: string; readonly now: number },
+  use: (context: {
+    readonly conversation: BotConversationService.BotConversationService["Service"];
+    readonly repository: BotRepository.BotRepository["Service"];
+    readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape;
+    readonly automationService: BotAutomationService.BotAutomationService["Service"];
+    readonly database: BotDatabase.BotDatabase["Service"];
+    readonly prompts: Array<string>;
+  }) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: options.prefix });
+    const nativeTurns = new Map<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >();
+    let launched = 0;
+    const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+      Layer.orDie,
+      Layer.provide(NodeServices.layer),
+    );
+    const environment = Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Tidy regression bot",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "test",
+          capabilities: {},
+        } as never),
+      }),
+    );
+    const threads = Layer.succeed(
+      ThreadManagementService.ThreadManagementService,
+      ThreadManagementService.ThreadManagementService.of({
+        getThreadProjection: (threadId: ThreadId) =>
+          Effect.succeed(
+            (nativeTurns.get(String(threadId)) ?? {
+              runs: [],
+              messages: [],
+            }) as never,
+          ),
+        dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+    );
+    const launch = Layer.succeed(
+      ThreadLaunchService.ThreadLaunchService,
+      ThreadLaunchService.ThreadLaunchService.of({
+        launch: () =>
+          Effect.sync(() => {
+            launched += 1;
+            return {
+              threadId: ThreadId.make(`thread:tidy-regression-${launched}`),
+              projection: {} as never,
+              resumed: false,
+            };
+          }),
+        checkWorktreeBase: () => Effect.void,
+        isNonGitProject: () => Effect.succeed(false),
+        childWorktreeRepositories: () => Effect.undefined,
+        resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+        retryPreparation: () => Effect.die(new Error("unused")),
+        prepareRun: () => Effect.void,
+      } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
+    );
+    const folders = Layer.succeed(
+      ManagedProjectFolders.ManagedProjectFolders,
+      ManagedProjectFolders.ManagedProjectFolders.of({
+        scratchRoot: Effect.succeedSome("/tmp/bot-tidy-regression-scratch"),
+        settledScratchRoot: Effect.succeedSome("/tmp/bot-tidy-regression-scratch"),
+        ensureScratchProject: Effect.succeed({
+          projectId: ProjectId.make("project:bot-tidy-regression-test"),
+        }),
+        isScratchProject: () => Effect.succeed(true),
+        folderForThread: () => Effect.succeedNone,
+        namedProjectsRoot: "/tmp/bot-tidy-regression-projects",
+        createNamedProject: () => Effect.die(new Error("unused")),
+      } as never),
+    );
+    const scheduler = Layer.succeed(
+      Scheduler.Scheduler,
+      Scheduler.Scheduler.of({ register: () => Effect.void }),
+    );
+    const hooks = BotRuntimeLayer.layerBotUpstreamHooks.pipe(
+      Layer.provide(runtime),
+      Layer.provide(environment),
+      Layer.provide(NodeServices.layer),
+    );
+    const prompts: Array<string> = [];
+    const automation = Layer.unwrap(
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+        return BotAutomationService.layerWithOptions({
+          localMachineId: String(environmentId),
+          readTidyUpChats: BotRuntimeLayer.makeBotTidyUpChatsReader({
+            repository,
+            database,
+            mirror,
+          }),
+          runTidyUpModelTurn: (input) =>
+            Effect.sync(() => {
+              prompts.push(input.prompt);
+              return "[]";
+            }),
+        });
+      }),
+    ).pipe(Layer.provide(runtime), Layer.provide(scheduler));
+    const app = Layer.mergeAll(
+      runtime,
+      environment,
+      threads,
+      launch,
+      folders,
+      scheduler,
+      ProviderRegistryMock.layer([provider]),
+      hooks,
+      automation,
+    ).pipe(Layer.provide(NodeServices.layer));
+
+    return yield* Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const repository = yield* BotRepository.BotRepository;
+      const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+      const automationService = yield* BotAutomationService.BotAutomationService;
+      const database = yield* BotDatabase.BotDatabase;
+      return yield* use({
+        conversation,
+        repository,
+        mirror,
+        automationService,
+        database,
+        prompts,
+      });
+    }).pipe(
+      Effect.provide(app),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const ingestTidyOwnerSegment = (input: {
+  readonly mirror: BotChatHistoryMirror.BotChatHistoryMirrorShape;
+  readonly chatId: string;
+  readonly eventId: string;
+  readonly seq: number;
+  readonly text: string;
+  readonly at: string;
+  readonly commandId: string;
+}) =>
+  input.mirror
+    .ingestRemoteEvents({
+      chatId: input.chatId,
+      generation: 1,
+      environmentId,
+      threadId: `thread:${input.chatId}`,
+      events: [
+        {
+          originEventId: input.eventId,
+          originSeq: input.seq,
+          role: "user",
+          source: "owner",
+          commandId: input.commandId,
+          messageId: `msg:${input.eventId}`,
+          text: input.text,
+          status: "complete",
+          occurredAt: input.at,
+        },
+      ],
+    })
+    .pipe(Effect.asVoid);
+
+it.live("tidy-up packs a long chat by rowid segments without dropping middle turns", () =>
+  withTidyUpTestHarness(
+    { prefix: "t3-bot-long-tidy-", now: Date.parse("2027-02-04T10:00:00.000Z") },
+    ({ repository, mirror, automationService, prompts }) =>
+      Effect.gen(function* () {
+        const NOW = Date.parse("2027-02-04T10:00:00.000Z");
+        const created = yield* repository.createBot({ name: "Long tidy bot" });
+        const botId = created.botId;
+        const chatId = "chat-long-tidy";
+        yield* repository.createChat({ botId, kind: "side", chatId, title: "Long chat" });
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: "# Memory\n",
+          baseVersion: 0,
+          clientRequestId: "seed-long-tidy",
+        });
+        const makeText = (marker: string, fill: string) => {
+          const prefix = `${marker} `;
+          return prefix + fill.repeat(1000 - prefix.length);
+        };
+        const texts = [
+          makeText("EARLY-DECISION", "a"),
+          makeText("TURN-TWO", "b"),
+          makeText("TURN-THREE", "c"),
+          makeText("MIDDLE-DECISION", "d"),
+          makeText("TURN-FIVE", "e"),
+          makeText("LATE-DECISION", "f"),
+        ];
+        yield* mirror.ingestRemoteEvents({
+          chatId,
+          generation: 1,
+          environmentId,
+          threadId: `thread:${chatId}`,
+          events: texts.map((text, index) => ({
+            originEventId: `long:${index + 1}`,
+            originSeq: index + 1,
+            role: "user" as const,
+            source: "owner" as const,
+            commandId: `long-cmd-${index + 1}`,
+            messageId: `long-msg-${index + 1}`,
+            text,
+            status: "complete" as const,
+            occurredAt: DateTime.formatIso(
+              DateTime.makeUnsafe(NOW - (texts.length - index) * 1_000),
+            ),
+          })),
+        });
+
+        yield* automationService.runTidyUp(botId, { nowMillis: NOW });
+        const first = prompts[0] ?? "";
+        assert.include(first, "EARLY-DECISION");
+        assert.include(first, "MIDDLE-DECISION");
+        assert.notInclude(first, "LATE-DECISION");
+
+        yield* automationService.runTidyUp(botId, { nowMillis: NOW + 60_000 });
+        const second = prompts[1] ?? "";
+        assert.include(second, "LATE-DECISION");
+        const combined = `${first}\n${second}`;
+        for (const marker of [
+          "EARLY-DECISION",
+          "TURN-TWO",
+          "TURN-THREE",
+          "MIDDLE-DECISION",
+          "TURN-FIVE",
+          "LATE-DECISION",
+        ]) {
+          assert.include(combined, marker);
+        }
+      }),
+  ),
+);
+
+it.live(
+  "tidy-up rowid cursor picks same-timestamp ordinal:10 and a lexically smaller chat after a run",
+  () =>
+    withTidyUpTestHarness(
+      { prefix: "t3-bot-same-ts-tidy-", now: Date.parse("2027-02-05T10:00:00.000Z") },
+      ({ repository, mirror, automationService, prompts, database }) =>
+        Effect.gen(function* () {
+          const NOW = Date.parse("2027-02-05T10:00:00.000Z");
+          const created = yield* repository.createBot({ name: "Same timestamp bot" });
+          const botId = created.botId;
+          yield* repository.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n",
+            baseVersion: 0,
+            clientRequestId: "seed-same-ts-tidy",
+          });
+          yield* repository.createChat({ botId, kind: "side", chatId: "chat-z", title: "Z" });
+          yield* repository.createChat({ botId, kind: "side", chatId: "chat-a", title: "A" });
+          const at = DateTime.formatIso(DateTime.makeUnsafe(NOW - 5_000));
+
+          yield* ingestTidyOwnerSegment({
+            mirror,
+            chatId: "chat-z",
+            eventId: "evt:ordinal:9",
+            seq: 9,
+            text: "ORDINAL-NINE selection",
+            at,
+            commandId: "cmd-z-9",
+          });
+          yield* automationService.runTidyUp(botId, { nowMillis: NOW });
+          assert.include(prompts[0] ?? "", "ORDINAL-NINE selection");
+          assert.notInclude(prompts[0] ?? "", "ORDINAL-TEN selection");
+
+          yield* ingestTidyOwnerSegment({
+            mirror,
+            chatId: "chat-z",
+            eventId: "evt:ordinal:10",
+            seq: 10,
+            text: "ORDINAL-TEN selection",
+            at,
+            commandId: "cmd-z-10",
+          });
+          yield* ingestTidyOwnerSegment({
+            mirror,
+            chatId: "chat-a",
+            eventId: "evt:ordinal:0",
+            seq: 1,
+            text: "SMALLER-CHAT selection",
+            at,
+            commandId: "cmd-a-1",
+          });
+          yield* automationService.runTidyUp(botId, { nowMillis: NOW + 60_000 });
+          const second = prompts[1] ?? "";
+          assert.include(second, "ORDINAL-TEN selection");
+          assert.include(second, "SMALLER-CHAT selection");
+
+          const state = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly tidy_through_rowid: number | null }>`
+                  SELECT tidy_through_rowid
+                  FROM bot_look_around_state
+                  WHERE bot_id = ${botId} AND kind = 'tidy-up'
+                  LIMIT 1
+                `,
+            ),
+          );
+          assert.isTrue(Number(state[0]?.tidy_through_rowid ?? 0) > 0);
+        }),
+    ),
+);
+
+it.live(
+  "a non-truncated tidy-up advances by rowid so a same-millisecond mirrored segment is not skipped",
+  () =>
+    withTidyUpTestHarness(
+      { prefix: "t3-bot-same-ms-tidy-", now: Date.parse("2027-02-06T10:00:00.000Z") },
+      ({ repository, mirror, automationService, prompts }) =>
+        Effect.gen(function* () {
+          const NOW = Date.parse("2027-02-06T10:00:00.000Z");
+          const created = yield* repository.createBot({ name: "Same millisecond bot" });
+          const botId = created.botId;
+          yield* repository.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n",
+            baseVersion: 0,
+            clientRequestId: "seed-same-ms-tidy",
+          });
+          const chatId = "chat-same-ms";
+          yield* repository.createChat({ botId, kind: "side", chatId, title: "Same ms" });
+          const at = DateTime.formatIso(DateTime.makeUnsafe(NOW));
+
+          yield* ingestTidyOwnerSegment({
+            mirror,
+            chatId,
+            eventId: "evt:before",
+            seq: 1,
+            text: "BEFORE-SENTINEL selection",
+            at,
+            commandId: "cmd-before",
+          });
+          yield* automationService.runTidyUp(botId, { nowMillis: NOW });
+          assert.include(prompts[0] ?? "", "BEFORE-SENTINEL selection");
+
+          yield* ingestTidyOwnerSegment({
+            mirror,
+            chatId,
+            eventId: "evt:after",
+            seq: 2,
+            text: "AFTER-SENTINEL selection",
+            at,
+            commandId: "cmd-after",
+          });
+          yield* automationService.runTidyUp(botId, { nowMillis: NOW + 60_000 });
+          assert.include(prompts[1] ?? "", "AFTER-SENTINEL selection");
+        }),
+    ),
+);

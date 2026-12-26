@@ -21,6 +21,8 @@ export interface BotTurnKickoff {
   readonly source: BotTurnKickoffSource | string | null;
   readonly templateId?: string | null | undefined;
   readonly goal?: string | null | undefined;
+  /** The one-shot "just created, greet" kickoff already happened; keep first-run rules only. */
+  readonly greetingDelivered?: boolean | undefined;
 }
 
 export interface BotTurnContextInput {
@@ -254,7 +256,8 @@ const make = Effect.gen(function* () {
       if (existing.memoryDigest !== memoryDigest) changedPaths.push(BOT_TURN_MEMORY_PATH);
     }
 
-    const kickoffPending = input.kickoff?.pending === true;
+    const firstRunPending = input.kickoff?.pending === true;
+    const kickoffPending = firstRunPending && input.kickoff?.greetingDelivered !== true;
     const kickoffText = kickoffPending && input.kickoff ? buildBotKickoffText(input.kickoff) : null;
     const preamble = buildBotPreamble(
       {
@@ -262,15 +265,18 @@ const make = Effect.gen(function* () {
         agent: input.agent,
         soul,
         memory,
-        firstRun: kickoffPending,
+        firstRun: firstRunPending,
         homeDirPath: input.homeDirPath,
       },
       botRulesBlock(input.agent),
     );
     const changeNote = buildChangeNote(changedPaths, compacted);
-    const parts = freshSession
-      ? [kickoffText, compacted ? changeNote : null, preamble]
-      : [kickoffText, changeNote, changedHomeContent(changedPaths, soul, memory) || null];
+    // First-run rules ride every Home turn until the owner's first real turn completes, even
+    // when the greeting already established the provider session.
+    const parts =
+      freshSession || firstRunPending
+        ? [kickoffText, compacted ? changeNote : null, preamble]
+        : [kickoffText, changeNote, changedHomeContent(changedPaths, soul, memory) || null];
     const text = parts
       .filter((part): part is string => part !== null && part.trim().length > 0)
       .join("\n\n");
@@ -282,7 +288,7 @@ const make = Effect.gen(function* () {
       memoryDigest,
       rulesDigest,
       compactionGen: existing?.compactionGen ?? 0,
-      firstRunActive: kickoffPending,
+      firstRunActive: firstRunPending,
     };
 
     return {

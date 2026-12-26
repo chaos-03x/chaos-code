@@ -19,12 +19,72 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import {
+  normalizeThreadPullRequestKey,
+  threadPullRequestKeyOf,
+} from "../../sourceControl/threadPullRequests.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 
 export const PR_WATCH_SOURCES = ["t3_watch", "webhook", "poll"] as const;
 export type PrWatchSource = (typeof PR_WATCH_SOURCES)[number];
+
+export interface BotPrKeyParts {
+  readonly host: string;
+  readonly repository: string;
+  readonly number: number;
+}
+
+/**
+ * Parses `owner/repo#31` (GitHub shorthand) or `<host>/<owner>/<repo>#31` (including nested
+ * repository paths) into a host-scoped pull request identity. Unknown/malformed input is null.
+ */
+export const parseBotPrKey = (raw: string): BotPrKeyParts | null => {
+  const trimmed = raw.trim();
+  const hash = trimmed.lastIndexOf("#");
+  if (hash <= 0 || hash === trimmed.length - 1) return null;
+  const numberText = trimmed.slice(hash + 1).trim();
+  if (!/^[0-9]+$/.test(numberText)) return null;
+  const number = Number(numberText);
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  const path = trimmed.slice(0, hash).trim();
+  const segments = path.split("/");
+  if (segments.length < 2 || segments.some((segment) => segment.length === 0)) return null;
+  const host = segments.length === 2 ? "github.com" : segments[0]!;
+  const repository = segments.length === 2 ? segments.join("/") : segments.slice(1).join("/");
+  const normalized = normalizeThreadPullRequestKey({ host, repository, number });
+  return {
+    host: normalized.host,
+    repository: normalized.repository,
+    number: normalized.number,
+  };
+};
+
+/** The canonical `<host>/<owner>/<repo>#<N>` form T3's native pull request keys use. */
+export const normalizeBotPrKey = (raw: string): string => {
+  const parts = parseBotPrKey(raw);
+  return parts === null ? raw.trim() : threadPullRequestKeyOf(parts);
+};
+
+export const botPrKeyAliases = (raw: string): ReadonlyArray<string> => {
+  const canonical = normalizeBotPrKey(raw);
+  const aliases = new Set<string>([canonical.toLowerCase()]);
+  const parts = parseBotPrKey(canonical);
+  // Legacy rows stored GitHub's shorthand `owner/repo#N` without the host.
+  if (parts !== null && parts.host === "github.com") {
+    aliases.add(`${parts.repository}#${parts.number}`.toLowerCase());
+  }
+  return [...aliases];
+};
+
+/** Canonical key plus its lower-cased legacy alias for SQL matching of old rows. */
+const prKeyMatch = (raw: string) => {
+  const canonical = normalizeBotPrKey(raw);
+  const lower = canonical.toLowerCase();
+  const legacy = botPrKeyAliases(raw).find((alias) => alias !== lower) ?? lower;
+  return { canonical, lower, legacy };
+};
 
 export const PR_WATCH_EVENT_KINDS = [
   "ci_pending",
@@ -463,7 +523,7 @@ const toWatchRecord = (row: WatchRow): BotPrWatchRecord => ({
   watchId: row.watch_id,
   botId: row.bot_id,
   itemId: row.item_id,
-  prKey: row.pr_key,
+  prKey: normalizeBotPrKey(row.pr_key),
   headSha: row.head_sha,
   source: (PR_WATCH_SOURCES as ReadonlyArray<string>).includes(row.source)
     ? (row.source as PrWatchSource)
@@ -493,7 +553,7 @@ const toDeliveryRecord = (row: DeliveryRow): BotPrWatchDeliveryRecord => ({
   botId: row.bot_id,
   watchId: row.watch_id,
   itemId: row.item_id,
-  prKey: row.pr_key,
+  prKey: normalizeBotPrKey(row.pr_key),
   headSha: row.head_sha,
   eventKind: requireEventKind(row.event_kind) ?? "ci_pending",
   source: (PR_WATCH_SOURCES as ReadonlyArray<string>).includes(row.source)
@@ -705,7 +765,8 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
         : setItemStatus(repository, itemId, "waiting");
     const botId = yield* requireText("botId", input.botId);
     const itemId = yield* requireText("itemId", input.itemId);
-    const prKey = yield* requireText("prKey", input.prKey);
+    const rawPrKey = yield* requireText("prKey", input.prKey);
+    const { canonical: prKey, lower: prKeyLower, legacy: prKeyLegacy } = prKeyMatch(rawPrKey);
     const headSha = yield* requireText("headSha", input.headSha);
     const source = input.source ?? "t3_watch";
     if (requireSource("source", source) === null) {
@@ -732,7 +793,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           SELECT * FROM bot_pr_watches
           WHERE bot_id = ${botId}
             AND item_id = ${itemId}
-            AND pr_key = ${prKey}
+            AND lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
             AND head_sha = ${headSha}
             AND status = 'active'
           ORDER BY created_at ASC, watch_id ASC
@@ -762,6 +823,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           yield* sql`
             UPDATE bot_pr_watches
             SET
+              pr_key = ${prKey},
               deadline_at = ${deadlineAt ?? existing.deadline_at},
               source = ${existing.source},
               updated_at = ${nowIso}
@@ -853,7 +915,8 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
     "BotPrWatchBridge.ingestPrEvent",
   )(function* (input) {
     const botId = yield* requireText("botId", input.botId);
-    const prKey = yield* requireText("prKey", input.prKey);
+    const rawPrKey = yield* requireText("prKey", input.prKey);
+    const { canonical: prKey, lower: prKeyLower, legacy: prKeyLegacy } = prKeyMatch(rawPrKey);
     const headSha = yield* requireText("headSha", input.headSha);
     const eventKind = requireEventKind(input.eventKind);
     if (eventKind === null) {
@@ -880,7 +943,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
         const duplicateRows = yield* sql<DeliveryRow>`
           SELECT * FROM bot_pr_watch_deliveries
           WHERE bot_id = ${botId}
-            AND pr_key = ${prKey}
+            AND lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
             AND head_sha = ${headSha}
             AND event_kind = ${eventKind}
           LIMIT 1
@@ -941,7 +1004,9 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
 
         const activeRows = yield* sql<WatchRow>`
           SELECT * FROM bot_pr_watches
-          WHERE bot_id = ${botId} AND pr_key = ${prKey} AND status = 'active'
+          WHERE bot_id = ${botId}
+            AND lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
+            AND status = 'active'
           ORDER BY created_at ASC, watch_id ASC
         `;
         const matchingActive = activeRows.find((row) => row.head_sha === headSha);
@@ -1175,6 +1240,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
         yield* sql`
           UPDATE bot_pr_watches
           SET
+            pr_key = ${watch.prKey},
             head_sha = ${newHeadSha},
             status = 'active',
             deadline_at = ${deadlineAt},
@@ -1339,15 +1405,12 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
           const metadata = parseDetail(row.metadata_json);
           if (typeof metadata !== "object" || metadata === null) continue;
           const record = metadata as Readonly<Record<string, unknown>>;
-          const prKey = typeof record["prKey"] === "string" ? record["prKey"].trim() : "";
+          const rawPrKey = typeof record["prKey"] === "string" ? record["prKey"].trim() : "";
+          const prKeyMatchValue = rawPrKey.length === 0 ? null : prKeyMatch(rawPrKey);
+          const prKey = prKeyMatchValue?.canonical ?? "";
           const headSha = typeof record["headSha"] === "string" ? record["headSha"].trim() : "";
-          const sourceInput = record["source"];
-          const source =
-            typeof sourceInput === "string"
-              ? (requireSource("source", sourceInput) ?? "t3_watch")
-              : "t3_watch";
-          const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
-          if (prKey.length === 0 || headSha.length === 0) continue;
+          if (prKeyMatchValue === null || headSha.length === 0) continue;
+          const { lower: prKeyLower, legacy: prKeyLegacy } = prKeyMatchValue;
           const dueAtExit = yield* Effect.exit(normalizeDeadlineAt(row.due_at));
           if (Exit.isFailure(dueAtExit)) {
             yield* Effect.logWarning(
@@ -1380,6 +1443,12 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
             continue;
           }
           const dueAt = dueAtExit.value;
+          const sourceInput = record["source"];
+          const source =
+            typeof sourceInput === "string"
+              ? (requireSource("source", sourceInput) ?? "t3_watch")
+              : "t3_watch";
+          const watchId = typeof record["watchId"] === "string" ? record["watchId"].trim() : "";
           const waitKey = `${row.item_id}\u0000${prKey}`;
           if (claimedWaitKeys.has(waitKey)) {
             yield* repository.resolveWait({
@@ -1400,7 +1469,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
             SELECT watch_id, head_sha, wait_id, source, deadline_at FROM bot_pr_watches
             WHERE bot_id = ${botId}
               AND item_id = ${row.item_id}
-              AND pr_key = ${prKey}
+              AND lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
               AND status = 'active'
             ORDER BY created_at ASC, watch_id ASC
           `;
@@ -1415,6 +1484,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
               yield* sql`
                 UPDATE bot_pr_watches
                 SET
+                  pr_key = ${prKey},
                   head_sha = ${headSha},
                   source = ${source},
                   deadline_at = ${dueAt},
@@ -1446,6 +1516,7 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
             yield* sql`
               UPDATE bot_pr_watches
               SET
+                pr_key = ${prKey},
                 head_sha = ${headSha},
                 source = ${source},
                 wait_id = ${row.wait_id},
@@ -1508,14 +1579,19 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
         const sql = yield* SqlClient.SqlClient;
         const botId = filter?.botId ?? null;
         const itemId = filter?.itemId ?? null;
-        const prKey = filter?.prKey ?? null;
+        const prKeyMatchValue = filter?.prKey === undefined ? null : prKeyMatch(filter.prKey);
+        const prKeyLower = prKeyMatchValue?.lower ?? null;
+        const prKeyLegacy = prKeyMatchValue?.legacy ?? null;
         const headSha = filter?.headSha ?? null;
         const status = filter?.status ?? null;
         const rows = yield* sql<WatchRow>`
           SELECT * FROM bot_pr_watches
           WHERE (${botId} IS NULL OR bot_id = ${botId})
             AND (${itemId} IS NULL OR item_id = ${itemId})
-            AND (${prKey} IS NULL OR pr_key = ${prKey})
+            AND (
+              ${prKeyLower} IS NULL
+              OR lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
+            )
             AND (${headSha} IS NULL OR head_sha = ${headSha})
             AND (${status} IS NULL OR status = ${status})
           ORDER BY created_at ASC, watch_id ASC
@@ -1532,13 +1608,18 @@ const make = Effect.fn("BotPrWatchBridge.make")(function* (options: BotPrWatchBr
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const botId = filter?.botId ?? null;
-        const prKey = filter?.prKey ?? null;
+        const prKeyMatchValue = filter?.prKey === undefined ? null : prKeyMatch(filter.prKey);
+        const prKeyLower = prKeyMatchValue?.lower ?? null;
+        const prKeyLegacy = prKeyMatchValue?.legacy ?? null;
         const headSha = filter?.headSha ?? null;
         const eventKind = filter?.eventKind ?? null;
         const rows = yield* sql<DeliveryRow>`
           SELECT * FROM bot_pr_watch_deliveries
           WHERE (${botId} IS NULL OR bot_id = ${botId})
-            AND (${prKey} IS NULL OR pr_key = ${prKey})
+            AND (
+              ${prKeyLower} IS NULL
+              OR lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
+            )
             AND (${headSha} IS NULL OR head_sha = ${headSha})
             AND (${eventKind} IS NULL OR event_kind = ${eventKind})
           ORDER BY created_at ASC, delivery_id ASC

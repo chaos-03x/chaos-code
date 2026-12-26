@@ -25,11 +25,13 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as PullRequestWatchService from "../../pullRequest/PullRequestWatchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import {
   BOT_WORKER_STOP_COMMAND_PREFIX,
@@ -3113,6 +3115,10 @@ export interface BotHomeMcpServices {
   readonly repository?: BotRepository.BotRepository["Service"] | undefined;
   readonly projectService?: ProjectService.ProjectService["Service"] | undefined;
   readonly gitVcsDriver?: GitVcsDriver.GitVcsDriver["Service"] | undefined;
+  readonly pullRequestWatch?:
+    | PullRequestWatchService.PullRequestWatchService["Service"]
+    | undefined;
+  readonly orchestrator?: Orchestrator.OrchestratorV2["Service"] | undefined;
   readonly handoff?: BotHandoffService.BotHandoffService["Service"] | undefined;
   readonly automation?: BotAutomationService.BotAutomationService["Service"] | undefined;
   readonly conversation?: BotConversationService.BotConversationService["Service"] | undefined;
@@ -3289,6 +3295,14 @@ export const makeExecuteHomeMcp =
       const gitVcsDriver =
         captured?.gitVcsDriver ??
         Option.getOrUndefined(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
+      const pullRequestWatch =
+        captured?.pullRequestWatch ??
+        Option.getOrUndefined(
+          yield* Effect.serviceOption(PullRequestWatchService.PullRequestWatchService),
+        );
+      const orchestrator =
+        captured?.orchestrator ??
+        Option.getOrUndefined(yield* Effect.serviceOption(Orchestrator.OrchestratorV2));
       const service = BotMcpService.withWorkerDispatchServices(mcp, {
         ...(threadLaunch === undefined ? {} : { threadLaunch }),
         ...(managedProjectFolders === undefined ? {} : { managedProjectFolders }),
@@ -3298,6 +3312,8 @@ export const makeExecuteHomeMcp =
         ...(repository === undefined ? {} : { repository }),
         ...(projectService === undefined ? {} : { projectService }),
         ...(gitVcsDriver === undefined ? {} : { gitVcsDriver }),
+        ...(pullRequestWatch === undefined ? {} : { pullRequestWatch }),
+        ...(orchestrator === undefined ? {} : { orchestrator }),
       });
       let effect = service.executeTrustedHomeMcp({
         ...input,
@@ -4217,6 +4233,10 @@ export const layer = Layer.unwrap(
     const homeMcpPeerForwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
     const homeMcpProjectService = yield* Effect.serviceOption(ProjectService.ProjectService);
     const homeMcpGitVcsDriver = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+    const homeMcpPullRequestWatch = yield* Effect.serviceOption(
+      PullRequestWatchService.PullRequestWatchService,
+    );
+    const homeMcpOrchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
     const homeMcpHandoff = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
     const homeMcpAutomation = yield* Effect.serviceOption(
       BotAutomationService.BotAutomationService,
@@ -4240,6 +4260,10 @@ export const layer = Layer.unwrap(
         ? { projectService: homeMcpProjectService.value }
         : {}),
       ...(Option.isSome(homeMcpGitVcsDriver) ? { gitVcsDriver: homeMcpGitVcsDriver.value } : {}),
+      ...(Option.isSome(homeMcpPullRequestWatch)
+        ? { pullRequestWatch: homeMcpPullRequestWatch.value }
+        : {}),
+      ...(Option.isSome(homeMcpOrchestrator) ? { orchestrator: homeMcpOrchestrator.value } : {}),
       ...(Option.isSome(homeMcpHandoff) ? { handoff: homeMcpHandoff.value } : {}),
       ...(Option.isSome(homeMcpAutomation) ? { automation: homeMcpAutomation.value } : {}),
       ...(Option.isSome(conversation) ? { conversation: conversation.value } : {}),

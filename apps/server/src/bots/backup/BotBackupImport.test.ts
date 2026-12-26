@@ -293,7 +293,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 9);
+        assert.equal(verification.manifest.db.schemaVersion, 10);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1717,7 +1717,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 9);
+        assert.equal(outcome.restored.schemaVersion, 10);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -2226,7 +2226,7 @@ it.effect("refuses a pre-V9 backup into a live V9 store but still migrates it of
           ),
         };
       }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-      assert.equal(rows.health.schemaVersion, 9);
+      assert.equal(rows.health.schemaVersion, 10);
       assert.deepEqual(rows.outcomes, [{ outcome_id: "outcome-pre-v9", result_state: "success" }]);
     }),
   ),

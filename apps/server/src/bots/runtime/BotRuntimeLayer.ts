@@ -1360,40 +1360,14 @@ const legacyNonOwnerCommandPrefixes = [
   "command:bot:outbox:",
 ] as const;
 
-const segmentIsOwnerTurn = (segment: BotChatHistoryMirror.ChatHistorySegment): boolean => {
+const segmentIsOwnerTurn = (segment: {
+  readonly source: string | null;
+  readonly commandId: string | null;
+}): boolean => {
   if (segment.source !== null) return segment.source === "owner";
   const commandId = segment.commandId;
   if (commandId === null || commandId.length === 0) return false;
   return !legacyNonOwnerCommandPrefixes.some((prefix) => commandId.startsWith(prefix));
-};
-
-/**
- * The owner's own turns and the bot's replies to them, in order. A turn is included only when its
- * recorded business source says the owner started it: a model message's `user` role alone does not
- * make a prompt, connector message, worker report or look-around an owner's voice.
- */
-const ownerChatLines = (
-  segments: ReadonlyArray<BotChatHistoryMirror.ChatHistorySegment>,
-): ReadonlyArray<BotMemoryTidyUpOps.TidyUpChatLine> => {
-  const lines: Array<BotMemoryTidyUpOps.TidyUpChatLine> = [];
-  const ownerTurnCommands = new Set<string>();
-  let currentCommand: string | null = null;
-  for (const segment of segments) {
-    if (!segmentIsOwnerTurn(segment)) continue;
-    const text = segment.text.replace(/\s+/g, " ").trim();
-    if (segment.commandId !== null && segment.commandId.length > 0) {
-      currentCommand = segment.commandId;
-    }
-    if (segment.role === "user") {
-      if (currentCommand !== null) ownerTurnCommands.add(currentCommand);
-      if (text.length > 0) lines.push({ by: "owner", text });
-      continue;
-    }
-    if (segment.role !== "assistant") continue;
-    if (currentCommand === null || !ownerTurnCommands.has(currentCommand)) continue;
-    if (text.length > 0) lines.push({ by: "bot", text });
-  }
-  return lines;
 };
 
 export const makeBotRunOutcomeDeliverers = (
@@ -2513,9 +2487,10 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
           sql<{
             readonly status: string | null;
             readonly kickoff_status: string | null;
+            readonly first_greeting_status: string | null;
             readonly template_id: string | null;
           }>`
-            SELECT status, kickoff_status, template_id
+            SELECT status, kickoff_status, first_greeting_status, template_id
             FROM bots
             WHERE bot_id = ${input.botId}
             LIMIT 1
@@ -2528,6 +2503,7 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
           [] as ReadonlyArray<{
             readonly status: string | null;
             readonly kickoff_status: string | null;
+            readonly first_greeting_status: string | null;
             readonly template_id: string | null;
           }>,
       ),
@@ -2543,6 +2519,12 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
     return {
       kind: "rejected",
       reason: `Bot ${input.botId} first run is already consumed (kickoff_status=${bot.kickoff_status ?? "missing"}); the first greeting will not be sent.`,
+    };
+  }
+  if (bot.first_greeting_status !== "pending") {
+    return {
+      kind: "rejected",
+      reason: `Bot ${input.botId} first greeting was already delivered (first_greeting_status=${bot.first_greeting_status ?? "missing"}); the first greeting will not be sent again.`,
     };
   }
   if (input.threadId === null || input.threadManagement === undefined) {
@@ -2760,12 +2742,14 @@ export const layerBotTurnContextHook: Layer.Layer<
             if (threadRole.kind === "conversation") {
               return sql<{
                 readonly kickoff_status: string | null;
+                readonly first_greeting_status: string | null;
                 readonly kickoff_source: string | null;
                 readonly template_id: string | null;
                 readonly metadata_json: string | null;
               }>`
                   SELECT
                     b.kickoff_status,
+                    b.first_greeting_status,
                     b.kickoff_source,
                     b.template_id,
                     c.metadata_json
@@ -2777,12 +2761,14 @@ export const layerBotTurnContextHook: Layer.Layer<
             }
             return sql<{
               readonly kickoff_status: string | null;
+              readonly first_greeting_status: string | null;
               readonly kickoff_source: string | null;
               readonly template_id: string | null;
               readonly metadata_json: string | null;
             }>`
                 SELECT
                   kickoff_status,
+                  first_greeting_status,
                   kickoff_source,
                   template_id,
                   NULL AS metadata_json
@@ -2796,11 +2782,12 @@ export const layerBotTurnContextHook: Layer.Layer<
       const kickoffRow = kickoff[0];
       const metadata = parsePayloadObject(kickoffRow?.metadata_json ?? "{}") ?? {};
       const goal = typeof metadata.goal === "string" ? metadata.goal : null;
-      const kickoffPending =
+      const firstRunPending =
         threadRole.kind === "conversation" &&
         threadRole.chatKind === "home" &&
         kickoffRow?.kickoff_status === "pending" &&
         (input.firstRunEligible ?? true);
+      const greetingDelivered = kickoffRow?.first_greeting_status !== "pending";
       const homeDirPath = yield* fetchMaterializedBotHome({
         botId: bot.botId,
         database,
@@ -2814,7 +2801,8 @@ export const layerBotTurnContextHook: Layer.Layer<
         isFreshSession: input.isFreshSession,
         homeDirPath,
         kickoff: {
-          pending: kickoffPending,
+          pending: firstRunPending,
+          greetingDelivered,
           source: kickoffRow?.kickoff_source ?? null,
           templateId: kickoffRow?.template_id ?? null,
           goal,
@@ -2837,6 +2825,24 @@ export const layerBotTurnContextHook: Layer.Layer<
           return next;
         });
         yield* turnContext.commitTurnContext(pending.tracker);
+        // The provider accepted a greeting turn: the greeting is durably spent even if the run
+        // later fails, while the owner's first-run rules stay pending until the owner's turn.
+        const role = yield* conversation
+          .resolveThreadRole(environmentId, input.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (role !== null && role.kind === "conversation") {
+          const greetingRun = yield* isFirstGreetingRun(
+            database,
+            String(role.botId),
+            String(input.runId),
+          );
+          if (greetingRun) {
+            yield* conversation.markFirstGreetingDeliveredForHomeThread(
+              environmentId,
+              input.threadId,
+            );
+          }
+        }
       },
     );
 
@@ -2866,10 +2872,8 @@ export const layerBotTurnContextHook: Layer.Layer<
             }
           }
         } else {
-          // The bot's own first greeting also ends first run. Only the exact greeting run may
-          // consume it: another non-owner Home turn (group, automation, worker report) must not.
-          // This hook runs in the Orchestrator's fiber, where ThreadManagementService is absent,
-          // so the greeting is recognized from the outbox row that delivered the run.
+          // A greeting is one-shot; only the owner's completed Home turn ends first-run rules.
+          // Greeting runs are recognized from the outbox row that delivered the run.
           const role = yield* conversation
             .resolveThreadRole(input.environmentId, input.threadId)
             .pipe(Effect.orElseSucceed(() => null));
@@ -2880,7 +2884,7 @@ export const layerBotTurnContextHook: Layer.Layer<
               String(input.runId),
             );
             if (greetingRun) {
-              yield* conversation.markKickoffDeliveredForHomeThread(
+              yield* conversation.markFirstGreetingDeliveredForHomeThread(
                 input.environmentId,
                 input.threadId,
               );
@@ -7756,7 +7760,7 @@ export const makeBotTidyUpChatsReader = (options: {
     BotAutomationService.BotAutomationServiceOptions["readTidyUpChats"]
   > = Effect.fn("BotRuntimeLayer.readTidyUpChats")(function* (input) {
     // An unreadable window is a failure, never an empty one: the automation layer keeps the
-    // tidy-up watermark where it was when the read fails (spec §18.3).
+    // tidy-up cursor where it was when the read fails (spec §18.3).
     const unreadable = (detail: string) =>
       new BotAutomationService.BotAutomationDispatchError({
         reason: `The tidy-up could not read its recent chats: ${detail}`,
@@ -7765,97 +7769,203 @@ export const makeBotTidyUpChatsReader = (options: {
     const chats = yield* repository
       .listChats(input.botId)
       .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-    const eligible = chats.filter((chat) => {
-      if (chat.kind === "group" || chat.status !== "open") return false;
+    const eligibleChats = new Map<string, BotRepository.ChatRecord>();
+    for (const chat of chats) {
+      if (chat.kind === "group" || chat.status !== "open") continue;
       // A proactive chat is a look-around / tidy-up workspace, never the owner's voice.
       const metadata = chat.metadata ?? {};
-      if (metadata.proactiveKind !== undefined || metadata.hidden === true) return false;
-      return true;
-    });
-    // A chat qualifies when its newest segment is inside the window. A row that arrived late is
-    // still read: it is marked `late` and its arrival time is what counts for the window, so a
-    // delayed report can never be skipped just because its own timestamp is older.
-    const perChat = yield* database
+      if (metadata.proactiveKind !== undefined || metadata.hidden === true) continue;
+      eligibleChats.set(chat.chatId, chat);
+    }
+    if (eligibleChats.size === 0) return { chats: [] };
+
+    const after = input.after;
+    const throughRowid =
+      after !== undefined && Number.isInteger(after.throughRowid) && after.throughRowid > 0
+        ? after.throughRowid
+        : 0;
+    const cutoffIso = Number.isFinite(input.fromMillis)
+      ? DateTime.formatIso(DateTime.makeUnsafe(input.fromMillis))
+      : "1970-01-01T00:00:00.000Z";
+    type SegmentRow = {
+      readonly rowid: number;
+      readonly chat_id: string;
+      readonly role: string;
+      readonly source: string | null;
+      readonly command_id: string | null;
+      readonly text: string;
+      readonly origin_event_id: string;
+      readonly occurred_at: string;
+    };
+    const rows = yield* database
       .transaction(
-        Effect.flatMap(
-          SqlClient.SqlClient,
-          (sql) =>
-            sql<{
-              readonly chat_id: string;
-              readonly latest_at: string | null;
-            }>`
-              SELECT chat_id, MAX(
-                CASE WHEN home_order_state = 'late' THEN synced_at ELSE occurred_at END
-              ) AS latest_at
-              FROM bot_chat_history_segments
-              GROUP BY chat_id
-            `,
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          throughRowid > 0
+            ? sql<SegmentRow>`
+                SELECT
+                  s.rowid AS rowid,
+                  s.chat_id AS chat_id,
+                  s.role AS role,
+                  s.source AS source,
+                  s.command_id AS command_id,
+                  s.text AS text,
+                  s.origin_event_id AS origin_event_id,
+                  s.occurred_at AS occurred_at
+                FROM bot_chat_history_segments AS s
+                JOIN chats AS c ON c.chat_id = s.chat_id
+                WHERE c.bot_id = ${input.botId} AND s.rowid > ${throughRowid}
+                ORDER BY s.rowid ASC
+              `
+            : sql<SegmentRow>`
+                SELECT
+                  s.rowid AS rowid,
+                  s.chat_id AS chat_id,
+                  s.role AS role,
+                  s.source AS source,
+                  s.command_id AS command_id,
+                  s.text AS text,
+                  s.origin_event_id AS origin_event_id,
+                  s.occurred_at AS occurred_at
+                FROM bot_chat_history_segments AS s
+                JOIN chats AS c ON c.chat_id = s.chat_id
+                WHERE c.bot_id = ${input.botId} AND s.occurred_at >= ${cutoffIso}
+                ORDER BY s.rowid ASC
+              `,
         ),
       )
       .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-    const latestByChat = new Map(
-      perChat.map((row) => [row.chat_id, Date.parse(row.latest_at ?? "")]),
+    const ownerTurnCommandsByChat = new Map<string, Set<string>>();
+    const chatIds = [...new Set(rows.map((row) => row.chat_id))].filter((chatId) =>
+      eligibleChats.has(chatId),
     );
-    const mirror =
-      options.mirror ??
-      Option.getOrUndefined(yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror));
-    if (mirror === undefined) {
-      return yield* unreadable("the chat history mirror is unavailable on this machine");
-    }
-    // Oldest first, so a bounded read covers a contiguous window: when capacity stops the run,
-    // the watermark can stop at the last covered chat and newer chats wait for the next run.
-    const candidates = eligible
-      .map((chat) => ({
-        chat,
-        latestAt: latestByChat.get(chat.chatId) ?? Number.NaN,
-      }))
-      .filter(
-        (candidate) =>
-          Number.isFinite(candidate.latestAt) &&
-          candidate.latestAt >= input.fromMillis &&
-          candidate.latestAt <= input.throughMillis,
-      )
-      .sort(
-        (left, right) =>
-          left.latestAt - right.latestAt || left.chat.chatId.localeCompare(right.chat.chatId),
-      );
-    const selected: Array<{
-      readonly chat: BotMemoryTidyUpOps.TidyUpChat;
-      readonly latestAt: number;
-    }> = [];
-    let truncated = false;
-    for (const candidate of candidates) {
-      if (selected.length >= BotMemoryTidyUpOps.TIDY_UP_CHATS.max) {
-        truncated = true;
-        break;
-      }
-      const segments = yield* mirror
-        .readChatHistory({ chatId: candidate.chat.chatId })
+    if (chatIds.length > 0) {
+      const userRows = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly chat_id: string;
+                readonly command_id: string | null;
+                readonly source: string | null;
+              }>`
+              SELECT chat_id, command_id, source
+              FROM bot_chat_history_segments
+              WHERE role = 'user'
+                AND command_id IS NOT NULL
+                AND ${sql.in("chat_id", chatIds)}
+            `,
+          ),
+        )
         .pipe(Effect.mapError((cause) => unreadable(errorMessageOf(cause))));
-      const lines = ownerChatLines(segments);
-      if (lines.length === 0) continue;
-      const tidyChat: BotMemoryTidyUpOps.TidyUpChat = {
-        title: candidate.chat.title ?? null,
-        lines,
-        latestAtMillis: candidate.latestAt,
-      };
-      const bounded = BotMemoryTidyUpOps.boundTidyUpChats([
-        ...selected.map((entry) => entry.chat),
-        tidyChat,
-      ]);
-      if (!bounded.includes(tidyChat)) {
-        truncated = true;
+      for (const row of userRows) {
+        if (row.command_id === null || row.command_id.length === 0) continue;
+        if (!segmentIsOwnerTurn({ source: row.source, commandId: row.command_id })) continue;
+        const commands = ownerTurnCommandsByChat.get(row.chat_id) ?? new Set<string>();
+        commands.add(row.command_id);
+        ownerTurnCommandsByChat.set(row.chat_id, commands);
+      }
+    }
+    const lineForSegment = (row: SegmentRow): BotMemoryTidyUpOps.TidyUpChatLine | null => {
+      if (!segmentIsOwnerTurn({ source: row.source, commandId: row.command_id })) return null;
+      const text = row.text.replace(/\s+/g, " ").trim();
+      if (row.role === "user") {
+        if (row.command_id !== null && row.command_id.length > 0) {
+          const commands = ownerTurnCommandsByChat.get(row.chat_id) ?? new Set<string>();
+          commands.add(row.command_id);
+          ownerTurnCommandsByChat.set(row.chat_id, commands);
+        }
+        return text.length > 0 ? { by: "owner", text } : null;
+      }
+      if (row.role !== "assistant") return null;
+      if (row.command_id === null || row.command_id.length === 0) return null;
+      if (!(ownerTurnCommandsByChat.get(row.chat_id)?.has(row.command_id) ?? false)) return null;
+      return text.length > 0 ? { by: "bot", text } : null;
+    };
+    type ChatBucket = {
+      readonly chatId: string;
+      readonly title: string | null;
+      readonly lines: Array<BotMemoryTidyUpOps.TidyUpChatLine>;
+      chars: number;
+      lastSegmentId: string;
+      lastRowid: number;
+      latestAtMillis: number;
+    };
+    const buckets = new Map<string, ChatBucket>();
+    let totalChars = 0;
+    let lastIncluded: { readonly rowid: number; readonly occurredAt: string } | undefined;
+    for (const row of rows) {
+      const chat = eligibleChats.get(row.chat_id);
+      if (chat === undefined) continue;
+      let line = lineForSegment(row);
+      if (line === null) continue;
+      const rowid = Number(row.rowid);
+      const existing = buckets.get(row.chat_id);
+      if (existing === undefined) {
+        if (buckets.size >= BotMemoryTidyUpOps.TIDY_UP_CHATS.max) break;
+        const remainingTotal = BotMemoryTidyUpOps.TIDY_UP_CHATS.total - totalChars;
+        if (remainingTotal <= 0) break;
+        const segmentBudget = Math.min(BotMemoryTidyUpOps.TIDY_UP_CHATS.chars, remainingTotal);
+        if (line.text.length > segmentBudget) {
+          // A single oversized message on an otherwise empty chat is consumed with a bounded
+          // head+tail excerpt, so the cursor advances without silently dropping middle segments.
+          if (line.text.length <= BotMemoryTidyUpOps.TIDY_UP_CHATS.chars) break;
+          const excerpt = BotMemoryTidyUpOps.tidyUpChatExcerpt(line.text, segmentBudget);
+          if (excerpt.length === 0) break;
+          line = { by: line.by, text: excerpt };
+        }
+        const bucket: ChatBucket = {
+          chatId: row.chat_id,
+          title: chat.title ?? null,
+          lines: [line],
+          chars: line.text.length,
+          lastSegmentId: row.origin_event_id,
+          lastRowid: rowid,
+          latestAtMillis: Date.parse(row.occurred_at),
+        };
+        buckets.set(row.chat_id, bucket);
+        totalChars += line.text.length;
+        lastIncluded = { rowid, occurredAt: row.occurred_at };
+        continue;
+      }
+      if (
+        existing.chars + line.text.length > BotMemoryTidyUpOps.TIDY_UP_CHATS.chars ||
+        totalChars + line.text.length > BotMemoryTidyUpOps.TIDY_UP_CHATS.total
+      ) {
         break;
       }
-      selected.push({ chat: tidyChat, latestAt: candidate.latestAt });
+      existing.lines.push(line);
+      existing.chars += line.text.length;
+      totalChars += line.text.length;
+      existing.lastSegmentId = row.origin_event_id;
+      existing.lastRowid = rowid;
+      existing.latestAtMillis = Date.parse(row.occurred_at);
+      lastIncluded = { rowid, occurredAt: row.occurred_at };
     }
-    // The prompt still reads newest chat first inside this batch.
-    const tidyChats = [...selected].reverse().map((entry) => entry.chat);
-    const coveredThroughMillis =
-      truncated && selected.length > 0 ? selected[selected.length - 1]?.latestAt : undefined;
+    // The prompt reads newest chat first inside this batch.
+    const tidyChats = [...buckets.values()].reverse().map(
+      (bucket) =>
+        ({
+          title: bucket.title,
+          lines: bucket.lines,
+          latestAtMillis: bucket.latestAtMillis,
+          chatId: bucket.chatId,
+          lastSegmentId: bucket.lastSegmentId,
+          prebounded: true,
+        }) satisfies BotMemoryTidyUpOps.TidyUpChat,
+    );
+    const coveredThrough =
+      lastIncluded === undefined
+        ? undefined
+        : {
+            throughRowid: lastIncluded.rowid,
+            throughMillis: Number.isFinite(Date.parse(lastIncluded.occurredAt))
+              ? Date.parse(lastIncluded.occurredAt)
+              : 0,
+          };
     return {
       chats: tidyChats,
-      ...(coveredThroughMillis === undefined ? {} : { coveredThroughMillis }),
+      ...(coveredThrough === undefined ? {} : { coveredThrough }),
     };
   });
   return readTidyUpChats;

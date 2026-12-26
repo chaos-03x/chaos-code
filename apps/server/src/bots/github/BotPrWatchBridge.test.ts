@@ -124,7 +124,7 @@ describe("BotPrWatchBridge", () => {
             const links = yield* repository.listItemLinks(item.itemId);
             assert.deepEqual(
               links.map((link) => ({ kind: link.kind, ref: link.ref })),
-              [{ kind: "pr", ref: "owner/repo#1" }],
+              [{ kind: "pr", ref: "github.com/owner/repo#1" }],
             );
 
             const fromWatch = yield* bridge.ingestPrEvent({
@@ -559,7 +559,7 @@ describe("BotPrWatchBridge", () => {
             const persisted = yield* bridge.getWatch(watchId);
             assert.equal(persisted?.status, "active");
             assert.equal(persisted?.headSha, "sha-reopen");
-            assert.equal(persisted?.prKey, "owner/repo#7");
+            assert.equal(persisted?.prKey, "github.com/owner/repo#7");
             assert.equal(persisted?.deadlineAt, "2027-01-01T12:00:00.000Z");
             const watches = yield* bridge.listWatches({ status: "active" });
             assert.lengthOf(watches, 1);

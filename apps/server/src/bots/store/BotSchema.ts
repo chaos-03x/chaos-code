@@ -1852,6 +1852,44 @@ export const BOT_V9_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V9,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V10: BotPersistence.BotMigration = {
+  version: 10,
+  name: "BotFirstGreetingAndTidyCursor",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Greeting delivery is independent from the owner's first-run work rules: a greeting can be
+    // sent once while owner first-run rules stay pending until the owner's first Home turn.
+    yield* addColumnIfMissing(
+      sql,
+      "bots",
+      "first_greeting_status",
+      "TEXT NOT NULL DEFAULT 'pending'",
+    );
+    yield* sql`
+      UPDATE bots
+      SET first_greeting_status = 'delivered'
+      WHERE first_greeting_status = 'pending'
+        AND (
+          kickoff_status = 'delivered'
+          OR EXISTS (
+            SELECT 1
+            FROM bot_outbox_actions AS o
+            WHERE o.bot_id = bots.bot_id
+              AND o.command_type = 'first.greeting'
+              AND o.status IN ('accepted', 'completed', 'dispatched_unknown', 'frozen_unknown')
+          )
+        )
+    `;
+    // Tidy-up's monotonic cursor is the last consumed segment's SQLite rowid; legacy rows with a
+    // numeric-only `tidy_through_ms` keep rowid NULL and are read inclusively from that instant.
+    yield* addColumnIfMissing(sql, "bot_look_around_state", "tidy_through_rowid", "INTEGER");
+  }),
+};
+
+export const BOT_V10_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V10,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1862,4 +1900,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V7_MIGRATIONS,
   ...BOT_V8_MIGRATIONS,
   ...BOT_V9_MIGRATIONS,
+  ...BOT_V10_MIGRATIONS,
 ];

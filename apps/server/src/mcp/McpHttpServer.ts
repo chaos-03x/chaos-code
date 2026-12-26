@@ -1704,6 +1704,9 @@ export const layerBotToolkit = Layer.unwrap(
     const repository = yield* Effect.serviceOption(BotRepository.BotRepository);
     const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
     const gitVcsDriver = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+    const pullRequestWatch = yield* Effect.serviceOption(
+      PullRequestWatchService.PullRequestWatchService,
+    );
     const workerDispatchServices: BotMcpService.BotWorkerDispatchServices = {
       ...(Option.isSome(threadLaunch) ? { threadLaunch: threadLaunch.value } : {}),
       ...(Option.isSome(managedProjectFolders)
@@ -1715,6 +1718,7 @@ export const layerBotToolkit = Layer.unwrap(
       ...(Option.isSome(repository) ? { repository: repository.value } : {}),
       ...(Option.isSome(projectService) ? { projectService: projectService.value } : {}),
       ...(Option.isSome(gitVcsDriver) ? { gitVcsDriver: gitVcsDriver.value } : {}),
+      ...(Option.isSome(pullRequestWatch) ? { pullRequestWatch: pullRequestWatch.value } : {}),
     };
     const mcpServiceWithWorkerDispatch = Layer.effect(
       BotMcpService.BotMcpService,
@@ -1861,7 +1865,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
-);
+).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const enabledWhenFallbackClient = {
   protocolVersion: "2025-06-18",

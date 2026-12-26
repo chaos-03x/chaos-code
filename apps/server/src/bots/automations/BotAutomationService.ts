@@ -752,10 +752,10 @@ export interface BotTidyUpModelTurnInput {
 export interface BotTidyUpChatsReadResult {
   readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>;
   /**
-   * Set only when the read stopped at its bounded capacity: the latest chat activity it actually
-   * covered. The tidy-up watermark must stop here so the omitted chats stay unread, never skip.
+   * Last segment rowid actually included in this read. The tidy-up cursor advances here so
+   * omitted segments stay unread next run and same-timestamp/late rows are never skipped.
    */
-  readonly coveredThroughMillis?: number | undefined;
+  readonly coveredThrough?: BotMemoryTidyUpOps.TidyUpCursor | undefined;
 }
 
 export type BotTidyUpChatsRead =
@@ -765,13 +765,20 @@ export type BotTidyUpChatsRead =
 export interface BotTidyUpChatsInput {
   readonly botId: string;
   /**
-   * Only chats whose history moved after this instant. The caller advances it to the instant it
-   * actually processed, so a failed run never skips unread content.
+   * Only chats whose history moved after this instant. Kept as a legacy bound; the keyset
+   * `after` cursor is authoritative when present.
    */
   readonly fromMillis: number;
   /** Upper bound captured before the chats are read, so a run never misses what arrives during it. */
   readonly throughMillis: number;
   readonly nowMillis: number;
+  /** Monotonic rowid after which unprocessed segments are read, including same-timestamp rows. */
+  readonly after?:
+    | {
+        readonly throughRowid: number;
+        readonly throughMillis?: number | undefined;
+      }
+    | undefined;
 }
 
 export interface BotAutomationServiceOptions {
@@ -1607,10 +1614,22 @@ const sanitizeAutomationConfig = (
 };
 
 const automationConnectorPlatform = (input: {
+  readonly automationId?: string | undefined;
+  readonly botId?: string | undefined;
   readonly eventSource: string | null;
   readonly config: Readonly<Record<string, unknown>>;
 }): string | undefined => {
   const eventSource = input.eventSource?.trim();
+  if (
+    input.automationId !== undefined &&
+    input.botId !== undefined &&
+    isInternalBotAutomation({ automationId: input.automationId, botId: input.botId }) &&
+    (eventSource === undefined || eventSource.length === 0 || eventSource === "github")
+  ) {
+    // The internal PR watch wake channel receives native T3 source-control events, never
+    // connector webhooks, so it needs no external connector pairing to arm or fire.
+    return undefined;
+  }
   if (eventSource !== undefined && eventSource.length > 0) {
     return connectorPlatformFor(eventSource);
   }
@@ -2077,9 +2096,14 @@ const isConnectorPairedSql = Effect.fn("BotAutomationService.isConnectorPaired")
 
 const missingConnectorPlatformSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
-  automation: Pick<BotRepository.AutomationRecord, "botId" | "eventSource" | "config">,
+  automation: Pick<
+    BotRepository.AutomationRecord,
+    "botId" | "automationId" | "eventSource" | "config"
+  >,
 ) {
   const platform = automationConnectorPlatform({
+    automationId: automation.automationId,
+    botId: automation.botId,
     eventSource: automation.eventSource,
     config: automation.config,
   });
@@ -3244,7 +3268,7 @@ export const layerWithOptions = (
         | {
             readonly kind: "ok";
             readonly chats: ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat>;
-            readonly coveredThroughMillis?: number | undefined;
+            readonly coveredThrough?: BotMemoryTidyUpOps.TidyUpCursor | undefined;
           }
         | { readonly kind: "unreadable"; readonly reason: string }
         | {
@@ -3259,8 +3283,13 @@ export const layerWithOptions = (
               sql<{
                 readonly tidy_through_ms: number | null;
                 readonly tidy_first_from_ms: number | null;
+                readonly tidy_through_rowid: number | null;
               }>`
-              SELECT tidy_through_ms, tidy_first_from_ms FROM bot_look_around_state
+              SELECT
+                tidy_through_ms,
+                tidy_first_from_ms,
+                tidy_through_rowid
+              FROM bot_look_around_state
               WHERE bot_id = ${botId} AND kind = 'tidy-up'
             `,
           ),
@@ -3269,6 +3298,12 @@ export const layerWithOptions = (
           state[0]?.tidy_through_ms === null || state[0]?.tidy_through_ms === undefined
             ? 0
             : Number(state[0].tidy_through_ms);
+        const rawThroughRowid =
+          state[0]?.tidy_through_rowid === null || state[0]?.tidy_through_rowid === undefined
+            ? 0
+            : Number(state[0].tidy_through_rowid);
+        const throughRowid =
+          Number.isInteger(rawThroughRowid) && rawThroughRowid > 0 ? rawThroughRowid : 0;
         const firstFrom =
           state[0]?.tidy_first_from_ms === null || state[0]?.tidy_first_from_ms === undefined
             ? nowMillis - BotMemoryTidyUpOps.TIDY_UP_FIRST_LOOKBACK_MS
@@ -3302,8 +3337,21 @@ export const layerWithOptions = (
         if (options.readTidyUpChats === undefined) {
           return { kind: "no_reader" as const, chats: [] };
         }
+        const after =
+          throughRowid > 0
+            ? {
+                throughRowid,
+                ...(through > 0 ? { throughMillis: through } : {}),
+              }
+            : undefined;
         const read = yield* options
-          .readTidyUpChats({ botId, fromMillis: readFrom, throughMillis: nowMillis, nowMillis })
+          .readTidyUpChats({
+            botId,
+            fromMillis: readFrom,
+            throughMillis: nowMillis,
+            nowMillis,
+            ...(after === undefined ? {} : { after }),
+          })
           .pipe(Effect.catchCause(() => Effect.succeed(null as BotTidyUpChatsRead | null)));
         if (read === null) {
           return { kind: "unreadable" as const, reason: "the chat history read failed" };
@@ -3311,12 +3359,11 @@ export const layerWithOptions = (
         const normalized: BotTidyUpChatsReadResult = Array.isArray(read)
           ? { chats: read as ReadonlyArray<BotMemoryTidyUpOps.TidyUpChat> }
           : (read as BotTidyUpChatsReadResult);
+        const coveredThrough = normalized.coveredThrough;
         return {
           kind: "ok" as const,
           chats: normalized.chats,
-          ...(normalized.coveredThroughMillis === undefined
-            ? {}
-            : { coveredThroughMillis: normalized.coveredThroughMillis }),
+          ...(coveredThrough === undefined ? {} : { coveredThrough }),
         };
       });
 
@@ -3339,7 +3386,7 @@ export const layerWithOptions = (
         const today = nowIso.slice(0, 10);
         const beforeMemoryFiles = yield* readMemoryFiles(botId);
         const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
-        let coveredThroughMillis: number | undefined;
+        let coveredThrough: BotMemoryTidyUpOps.TidyUpCursor | undefined;
         // Only a run that read its own window may advance the ceiling; a recovered reply
         // (opsReplyJson) read no chats, so its window is not known here.
         let readWindowForModel = false;
@@ -3356,7 +3403,7 @@ export const layerWithOptions = (
               reason: `The tidy-up could not read its recent chats: ${window.reason}`,
             });
           }
-          coveredThroughMillis = window.kind === "ok" ? window.coveredThroughMillis : undefined;
+          coveredThrough = window.kind === "ok" ? window.coveredThrough : undefined;
           readWindowForModel = true;
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
@@ -3569,22 +3616,39 @@ export const layerWithOptions = (
         const diff = changed ? memoryDiff(freshMemory.content, nextMemory) : "";
         const appliedCount = applied?.appliedCount ?? 0;
         const unchanged = writes.length === 0;
-        // A model-driven tidy-up advances only through what its bounded read covered: a truncated
-        // read stops at the last chat it included so omitted chats stay eligible next run.
-        if (readWindowForModel) {
-          const nextThroughMillis = coveredThroughMillis ?? nowMillis;
+        // A model-driven tidy-up advances only to the last segment its reader actually included.
+        // Zero included segments leave the cursor untouched: never invent a synthetic now sentinel
+        // that could skip same-millisecond rows arriving next.
+        const nextCursor = readWindowForModel ? coveredThrough : undefined;
+        const nextRowid = nextCursor === undefined ? 0 : Number(nextCursor.throughRowid);
+        if (nextCursor !== undefined && Number.isInteger(nextRowid) && nextRowid > 0) {
+          const nextMillis = Number(nextCursor.throughMillis ?? 0);
           yield* withSql(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) => sql`
-                INSERT INTO bot_look_around_state (bot_id, kind, updated_at, tidy_through_ms)
-                VALUES (${botId}, 'tidy-up', ${nowIso}, ${nextThroughMillis})
+                INSERT INTO bot_look_around_state (
+                  bot_id,
+                  kind,
+                  updated_at,
+                  tidy_through_ms,
+                  tidy_through_rowid
+                )
+                VALUES (
+                  ${botId},
+                  'tidy-up',
+                  ${nowIso},
+                  ${Number.isFinite(nextMillis) ? nextMillis : 0},
+                  ${nextRowid}
+                )
                 ON CONFLICT(bot_id, kind) DO UPDATE SET
-                  tidy_through_ms = MAX(
-                    COALESCE(bot_look_around_state.tidy_through_ms, 0),
-                    excluded.tidy_through_ms
-                  ),
+                  tidy_through_ms = excluded.tidy_through_ms,
+                  tidy_through_rowid = excluded.tidy_through_rowid,
                   updated_at = excluded.updated_at
+                WHERE excluded.tidy_through_rowid > COALESCE(
+                    bot_look_around_state.tidy_through_rowid,
+                    0
+                  )
               `,
             ),
           ).pipe(Effect.ignore);
@@ -5359,7 +5423,12 @@ export const layerWithOptions = (
           const nextEnabled = input.enabled ?? nextStatus === "active";
           const wasActive = existing !== null && existing.enabled && existing.status === "active";
           const nextIsActive = nextEnabled && nextStatus === "active";
-          const platform = automationConnectorPlatform({ eventSource, config });
+          const platform = automationConnectorPlatform({
+            automationId: existing?.automationId ?? input.automationId,
+            botId: input.botId,
+            eventSource,
+            config,
+          });
           if (nextIsActive && platform !== undefined) {
             const paired = yield* withSql(
               Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -5536,7 +5605,7 @@ export const layerWithOptions = (
 
       const deliverPrWatchEvent: BotAutomationService["Service"]["deliverPrWatchEvent"] =
         Effect.fnUntraced(function* (input: PrWatchAutomationEventInput) {
-          const prKey = input.prKey.trim();
+          const prKey = BotPrWatchBridge.normalizeBotPrKey(input.prKey);
           const headSha = input.headSha.trim();
           const eventKind = input.eventKind.trim();
           if (prKey.length === 0 || headSha.length === 0 || eventKind.length === 0) {
@@ -6084,7 +6153,15 @@ export const layerWithOptions = (
               reason: "source and eventId must not be empty",
             });
           }
-          const prKey = input.prKey?.trim() || undefined;
+          const rawPrKey = input.prKey?.trim() || undefined;
+          const prKey =
+            rawPrKey === undefined ? undefined : BotPrWatchBridge.normalizeBotPrKey(rawPrKey);
+          const prKeyAliasesLower =
+            rawPrKey === undefined
+              ? []
+              : BotPrWatchBridge.botPrKeyAliases(rawPrKey).map((alias) => alias.toLowerCase());
+          const prKeyLower = prKey?.toLowerCase() ?? null;
+          const prKeyLegacy = prKeyAliasesLower.find((alias) => alias !== prKeyLower) ?? prKeyLower;
           const headSha = input.headSha?.trim() || undefined;
           const payload = input.payload ?? {};
           const outcome = yield* withSql(
@@ -6121,13 +6198,15 @@ export const layerWithOptions = (
                   activeEpoch,
                 });
               }
-              const platform = connectorPlatformFor(source);
-              const paired = yield* isConnectorPairedSql(sql, automation.botId, platform);
-              if (!paired) {
-                return yield* new BotAutomationConnectorMissingError({
-                  botId: automation.botId,
-                  platform,
-                });
+              if (!(isInternalBotAutomation(automation) && source === "github")) {
+                const platform = connectorPlatformFor(source);
+                const paired = yield* isConnectorPairedSql(sql, automation.botId, platform);
+                if (!paired) {
+                  return yield* new BotAutomationConnectorMissingError({
+                    botId: automation.botId,
+                    platform,
+                  });
+                }
               }
               const eventKind =
                 input.eventKind?.trim() ||
@@ -6210,7 +6289,7 @@ export const layerWithOptions = (
                   SELECT bot_id, pr_key, head_sha, event_kind, automation_id
                   FROM bot_pr_watch_events
                   WHERE bot_id = ${automation.botId}
-                    AND pr_key = ${prKey}
+                    AND lower(pr_key) IN (${prKeyLower}, ${prKeyLegacy})
                     AND head_sha = ${headSha}
                     AND event_kind = ${eventKind}
                   LIMIT 1

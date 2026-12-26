@@ -67,6 +67,7 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -86,6 +87,7 @@ import { resolveInteractionMode, resolveRuntimeMode } from "../../mcp/delegatedT
 import { readCaller } from "../../mcp/threadAccess.ts";
 import { OrchestratorToolkit } from "../../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import { DispatchModeLimit } from "../../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -93,7 +95,9 @@ import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as PullRequestWatchService from "../../pullRequest/PullRequestWatchService.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { sourceControlDefinitions } from "../../sourceControl/sourceControlDefinitions.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -2468,6 +2472,20 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const authorityLockAtMake = yield* Effect.serviceOption(
     BotCoordinatorSwitch.BotSwitchAuthorityLock,
   );
+  const pullRequestWatchAtMake = yield* Effect.serviceOption(
+    PullRequestWatchService.PullRequestWatchService,
+  );
+  const orchestratorAtMake = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const resolvePullRequestWatchService = Effect.fnUntraced(function* () {
+    if (Option.isSome(pullRequestWatchAtMake)) return pullRequestWatchAtMake.value;
+    return Option.getOrUndefined(
+      yield* Effect.serviceOption(PullRequestWatchService.PullRequestWatchService),
+    );
+  });
+  const resolveOrchestrator = Effect.fnUntraced(function* () {
+    if (Option.isSome(orchestratorAtMake)) return orchestratorAtMake.value;
+    return Option.getOrUndefined(yield* Effect.serviceOption(Orchestrator.OrchestratorV2));
+  });
   const withMaintenanceWrite = Effect.fn("BotMcpService.withMaintenanceWrite")(function* <A, E, R>(
     effect: Effect.Effect<A, E, R>,
   ) {
@@ -4068,7 +4086,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
    * Strict on purpose: with nothing written yet, a channel that cannot be armed must refuse the
    * watch rather than commit one that can never fire.
    */
-  const armPrWatchWakeChannel = Effect.fnUntraced(function* (botId: string, chatId: string | null) {
+  const inspectPrWatchWakeChannel = Effect.fnUntraced(function* (botId: string) {
     const automationService = yield* resolveAutomationService();
     const automations = yield* automationService
       .listAutomations(botId)
@@ -4079,8 +4097,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       automations.some((automation) =>
         BotAutomationService.automationReceivesPrWatchEvent(automation),
       )
-    )
-      return;
+    ) {
+      return { automationService, needsSave: false as const };
+    }
     // Re-arming must never write an owner's pause away: this channel is a row on the surface
     // owners pause from, so a row that exists but is not active is their decision, not stale
     // state, and only they can undo it.
@@ -4096,6 +4115,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           : `The pull request watch channel is ${idleChannel.status}, so a new watch would never wake you. Tell your owner the channel is ${idleChannel.status} and can be restored in Automations; promise nothing until it is active again.`,
       );
     }
+    return { automationService, needsSave: true as const };
+  });
+
+  const armPrWatchWakeChannel = Effect.fnUntraced(function* (
+    automationService: BotAutomationService.BotAutomationService["Service"],
+    botId: string,
+    chatId: string | null,
+  ) {
     yield* automationService
       .saveAutomation({
         // Automations are one global table, so the id must carry the bot: two bots on one machine
@@ -4127,19 +4154,132 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       );
   });
 
+  /**
+   * Arms T3's native pull request watch on the bot's bound thread. Without `link.watch` the
+   * PullRequestWatchReactor ignores the pull request, so a Bot watch must not exist without it.
+   * Fails honestly when T3 cannot watch (no native service/host, PR already ended, rejected).
+   */
+  const armNativePrWatch = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    prKey: string,
+  ) {
+    const parts = BotPrWatchBridge.parseBotPrKey(prKey);
+    if (parts === null) {
+      return yield* invalidRequest(
+        `prKey "${prKey}" must be owner/repo#123 or <host>/owner/repo#123.`,
+      );
+    }
+    const watches = yield* resolvePullRequestWatchService();
+    if (watches !== undefined) {
+      const result = yield* watches
+        .setWatching({
+          threadId: binding.threadId,
+          target: {
+            host: parts.host,
+            repository: parts.repository,
+            number: parts.number,
+          },
+          watching: true,
+        })
+        .pipe(
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+            const error = Cause.findErrorOption(cause);
+            const detail =
+              Option.isSome(error) &&
+              typeof error.value === "object" &&
+              error.value !== null &&
+              "message" in error.value &&
+              typeof error.value.message === "string"
+                ? error.value.message
+                : `T3 could not arm a native pull request watch for ${prKey}.`;
+            return Effect.fail(
+              invalidRequest(
+                `T3 could not arm a native pull request watch for ${prKey}: ${detail}`,
+              ),
+            );
+          }),
+        );
+      if (!result.watching) {
+        return yield* invalidRequest(
+          result.state === "merged" || result.state === "closed"
+            ? `Pull request ${prKey} is already ${result.state}; there is nothing to watch.`
+            : `T3 could not arm a native pull request watch for ${prKey}.`,
+        );
+      }
+      return;
+    }
+    const orchestrator = yield* resolveOrchestrator();
+    if (orchestrator === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "T3's native pull request watch service is unavailable on this server, so a pull request cannot be watched. Tell your owner to connect a supported source-control host and restart T3 Code.",
+      });
+    }
+    const definition =
+      sourceControlDefinitions.findByPublicHost(parts.host) ??
+      sourceControlDefinitions.findByRepositoryKey(`${parts.host}/${parts.repository}`);
+    const url = definition?.changeRequestUrl({
+      host: parts.host,
+      repository: parts.repository,
+      number: parts.number,
+    });
+    if (url === null || url === undefined) {
+      return yield* invalidRequest(
+        `T3 cannot build a pull request URL for ${prKey}; pass a host with a known source-control integration.`,
+      );
+    }
+    yield* orchestrator
+      .dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make(
+          `server:bot-pr-watch:${binding.threadId}:${NodeCrypto.randomUUID()}`,
+        ),
+        threadId: binding.threadId,
+        host: parts.host,
+        repository: parts.repository,
+        number: parts.number,
+        watching: true,
+        link: { url, source: "agent" },
+      })
+      .pipe(
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+          const error = Cause.findErrorOption(cause);
+          const detail =
+            Option.isSome(error) &&
+            typeof error.value === "object" &&
+            error.value !== null &&
+            "message" in error.value &&
+            typeof error.value.message === "string"
+              ? error.value.message
+              : `T3 could not arm a native pull request watch for ${prKey}.`;
+          return Effect.fail(
+            invalidRequest(`T3 could not arm a native pull request watch for ${prKey}: ${detail}`),
+          );
+        }),
+      );
+  });
+
   const maybeArmPrWatchWakeChannel = Effect.fnUntraced(function* (
     binding: ResolvedBotBinding,
     input: BotWaitUpsertInput,
   ) {
-    // The wake channel is armed before any write, but only for a request that can become a watch.
-    // Authorization already ran, so a read-only session was refused before anything is armed.
+    // The wake channel and native watch are armed before any write, but only for a request that
+    // can become a watch. Authorization already ran, so a read-only session was refused first.
+    const rawPrKey = optionalTrimmed(input.prKey);
     if (
-      optionalTrimmed(input.prKey) !== null &&
+      rawPrKey !== null &&
       optionalTrimmed(input.headSha) !== null &&
       optionalTrimmed(input.itemId) !== null &&
       Option.isSome(yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge))
     ) {
-      yield* armPrWatchWakeChannel(binding.botId, null);
+      const channel = yield* inspectPrWatchWakeChannel(binding.botId);
+      yield* armNativePrWatch(binding, BotPrWatchBridge.normalizeBotPrKey(rawPrKey));
+      if (channel.needsSave) {
+        yield* armPrWatchWakeChannel(channel.automationService, binding.botId, null);
+      }
     }
   });
 
@@ -4148,7 +4288,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     binding: ResolvedBotBinding,
     input: BotWaitUpsertInput,
   ) {
-    const prKey = optionalTrimmed(input.prKey);
+    const rawPrKey = optionalTrimmed(input.prKey);
+    const prKey = rawPrKey === null ? null : BotPrWatchBridge.normalizeBotPrKey(rawPrKey);
     const headSha = optionalTrimmed(input.headSha);
     const wantsWatch = input.prKey !== undefined || input.headSha !== undefined;
     // A pull request wait is a durable watch: without the watch row, no CI or review
@@ -4159,7 +4300,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (wantsWatch) {
       if (prKey === null || headSha === null) {
         return yield* invalidRequest(
-          "prKey and headSha must both be set to watch a pull request; pass owner/repo#123 and the commit you just read.",
+          "prKey and headSha must both be set to watch a pull request; pass owner/repo#123 or <host>/owner/repo#123 and the commit you just read.",
         );
       }
       if (optionalTrimmed(input.itemId) === null) {
@@ -5280,11 +5421,21 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             input.payload,
             Schema.decodeUnknownOption(BotWaitUpsertInput),
           );
-          return yield* runFenced(
+          // Arm external services before taking the SQLite write transaction: runLockedFence
+          // already verified the authority fence and holds the switch authority lock, and the
+          // upsert transaction re-checks the fence before committing any Home write.
+          return yield* runLockedFence(
             Effect.gen(function* () {
               yield* maybeArmPrWatchWakeChannel(binding, payload);
-              const sql = yield* SqlClient.SqlClient;
-              return yield* upsertWaitWithSqlAndBinding(sql, binding, payload);
+              return yield* database
+                .transaction(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* verifyAuthorityFence(sql);
+                    return yield* upsertWaitWithSqlAndBinding(sql, binding, payload);
+                  }),
+                )
+                .pipe(Effect.mapError(mapStorageFailure));
             }),
           );
         }
@@ -5459,6 +5610,10 @@ export interface BotWorkerDispatchServices {
   readonly repository?: BotRepository.BotRepository["Service"] | undefined;
   readonly projectService?: ProjectService.ProjectService["Service"] | undefined;
   readonly gitVcsDriver?: GitVcsDriver.GitVcsDriver["Service"] | undefined;
+  readonly pullRequestWatch?:
+    | PullRequestWatchService.PullRequestWatchService["Service"]
+    | undefined;
+  readonly orchestrator?: Orchestrator.OrchestratorV2["Service"] | undefined;
 }
 
 /**
@@ -5518,12 +5673,28 @@ export const withWorkerDispatchServices = (
         Effect.provideService(GitVcsDriver.GitVcsDriver, services.gitVcsDriver),
       );
     }
+    if (services.pullRequestWatch !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(
+          PullRequestWatchService.PullRequestWatchService,
+          services.pullRequestWatch,
+        ),
+      );
+    }
+    if (services.orchestrator !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, services.orchestrator),
+      );
+    }
     return provided;
   };
   return BotMcpService.of({
     ...service,
     dispatchWorker: Effect.fn("BotMcpService.withWorkerDispatchServices.dispatchWorker")(
       (scope, input) => withServices(service.dispatchWorker(scope, input)),
+    ),
+    upsertWait: Effect.fn("BotMcpService.withWorkerDispatchServices.upsertWait")((scope, input) =>
+      withServices(service.upsertWait(scope, input)),
     ),
     executeTrustedHomeMcp: Effect.fn(
       "BotMcpService.withWorkerDispatchServices.executeTrustedHomeMcp",

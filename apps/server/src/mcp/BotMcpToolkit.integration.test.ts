@@ -45,6 +45,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -116,6 +117,8 @@ interface LayerHarnessOptions {
   readonly includeConversation?: boolean | undefined;
   readonly automationCalls?: Array<string> | undefined;
   readonly launchControl?: { failNext: boolean } | undefined;
+  readonly includeNativePrWatch?: boolean | undefined;
+  readonly nativePrWatchRejects?: string | undefined;
 }
 
 const mcpTestProvider = Schema.decodeSync(ServerProvider)({
@@ -404,10 +407,39 @@ const layerHarness = (
             layerConversationTestSupport({ launchControl: options?.launchControl }),
           ),
         );
+  const nativePrWatchLayer =
+    options?.includeNativePrWatch === false
+      ? Layer.empty
+      : Layer.succeed(
+          PullRequestWatchService.PullRequestWatchService,
+          PullRequestWatchService.PullRequestWatchService.of({
+            setWatching: (input) =>
+              options?.nativePrWatchRejects === undefined
+                ? Effect.sync(() => {
+                    const host = (input.target.host ?? "github.com").toLowerCase();
+                    const repository = (input.target.repository ?? "").toLowerCase();
+                    const number = input.target.number ?? 0;
+                    return {
+                      host,
+                      repository,
+                      number,
+                      url: input.target.url ?? `https://${host}/${repository}/pull/${number}`,
+                      watching: input.watching,
+                      wasWatching: false,
+                    };
+                  })
+                : Effect.fail(
+                    new PullRequestWatchService.PullRequestWatchFailedError({
+                      cause: new Error(options.nativePrWatchRejects),
+                    }),
+                  ),
+          }),
+        );
   const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
     // The PR watch bridge is production wiring: upstream PR transitions reach it through
     // makeBotPrWatchEventHookLayer, exactly as server.ts mounts them.
     Layer.provideMerge(BotPrWatchBridge.layer),
+    Layer.provideMerge(nativePrWatchLayer),
     Layer.provideMerge(layerHandoff),
     Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -1102,9 +1134,15 @@ const pairGithubConnector = (botId: string) =>
     );
   });
 
+const prKeySqlAliases = (prKey: string): readonly [string, string] => {
+  const aliases = BotPrWatchBridge.botPrKeyAliases(prKey).map((alias) => alias.toLowerCase());
+  return [aliases[0] ?? prKey.toLowerCase(), aliases[1] ?? aliases[0] ?? prKey.toLowerCase()];
+};
+
 const prWatchRows = (prKey: string) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
+    const [alias, legacy] = prKeySqlAliases(prKey);
     return yield* db.transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
@@ -1122,7 +1160,7 @@ const prWatchRows = (prKey: string) =>
           }>`
           SELECT watch_id, bot_id, item_id, pr_key, head_sha, status, wait_id, deadline_at, end_reason
           FROM bot_pr_watches
-          WHERE pr_key = ${prKey}
+          WHERE lower(pr_key) IN (${alias}, ${legacy})
           ORDER BY created_at ASC, watch_id ASC
         `,
       ),
@@ -1155,6 +1193,7 @@ const prWatchWakeAutomations = (botId: string) =>
 const prWatchDeliveries = (prKey: string) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
+    const [alias, legacy] = prKeySqlAliases(prKey);
     return yield* db.transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
@@ -1168,7 +1207,7 @@ const prWatchDeliveries = (prKey: string) =>
           }>`
           SELECT watch_id, head_sha, event_kind, wake_bot, outcome
           FROM bot_pr_watch_deliveries
-          WHERE pr_key = ${prKey}
+          WHERE lower(pr_key) IN (${alias}, ${legacy})
           ORDER BY created_at ASC, delivery_id ASC
         `,
       ),
@@ -1179,6 +1218,7 @@ const prWatchDeliveries = (prKey: string) =>
 const prWatchWakeRuns = (botId: string, prKey: string) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
+    const [alias, legacy] = prKeySqlAliases(prKey);
     return yield* db.transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
@@ -1191,7 +1231,7 @@ const prWatchWakeRuns = (botId: string, prKey: string) =>
           }>`
           SELECT automation_id, head_sha, event_kind, status
           FROM bot_automation_runs
-          WHERE bot_id = ${botId} AND pr_key = ${prKey}
+          WHERE bot_id = ${botId} AND lower(pr_key) IN (${alias}, ${legacy})
           ORDER BY created_at ASC, run_id ASC
         `,
       ),
@@ -1340,6 +1380,9 @@ const withRemoteBotMachines = <A, E>(
     readonly b: RemoteMachine;
     readonly h: RemoteMachine;
     readonly forwardedPaths: Array<string>;
+    readonly prWatchCalls: Array<
+      Parameters<PullRequestWatchService.PullRequestWatchService["Service"]["setWatching"]>[0]
+    >;
   }) => Effect.Effect<A, E>,
   options?: { readonly bPeerLinks?: PeerLinks.PeerLinks["Service"] | undefined },
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -1390,8 +1433,33 @@ const withRemoteBotMachines = <A, E>(
       hPeerLinks,
       new Set([String(REMOTE_MACHINE_B), String(REMOTE_MACHINE_H)]),
     );
+    const prWatchCalls: Array<
+      Parameters<PullRequestWatchService.PullRequestWatchService["Service"]["setWatching"]>[0]
+    > = [];
+    const hPrWatchService = PullRequestWatchService.PullRequestWatchService.of({
+      setWatching: (input) =>
+        Effect.sync(() => {
+          prWatchCalls.push(input);
+          const host = (input.target.host ?? "github.com").toLowerCase();
+          const repository = (input.target.repository ?? "").toLowerCase();
+          const number = input.target.number ?? 0;
+          return {
+            host,
+            repository,
+            number,
+            url: input.target.url ?? `https://${host}/${repository}/pull/${number}`,
+            watching: input.watching,
+            wasWatching: false,
+          };
+        }),
+    });
     const hWeb = HttpRouter.toWebHandler(
-      BotSwitchPeerHttp.layer.pipe(Layer.provideMerge(Layer.succeedContext(h.baseContext))),
+      BotSwitchPeerHttp.layer.pipe(
+        Layer.provideMerge(Layer.succeedContext(h.baseContext)),
+        Layer.provideMerge(
+          Layer.succeed(PullRequestWatchService.PullRequestWatchService, hPrWatchService),
+        ),
+      ),
       { disableLogger: true },
     );
     handlers[`${String(REMOTE_MACHINE_H).toLowerCase()}.test`] = hWeb.handler as unknown as (
@@ -1421,7 +1489,7 @@ const withRemoteBotMachines = <A, E>(
     handlers[`${String(REMOTE_MACHINE_B).toLowerCase()}.test`] = bWeb.handler as unknown as (
       request: Request,
     ) => Promise<Response>;
-    return yield* use({ b, h, forwardedPaths }).pipe(
+    return yield* use({ b, h, forwardedPaths, prWatchCalls }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
           yield* Effect.promise(() => hWeb.dispose()).pipe(Effect.ignore);
@@ -3911,7 +3979,7 @@ it.effect("a bot's PR watch never reaches the watch table", () =>
       expect(watches[0]).toMatchObject({
         bot_id: "bot-1",
         item_id: itemId,
-        pr_key: "owner/repo#12",
+        pr_key: "github.com/owner/repo#12",
         head_sha: "1a2b3c4d",
         status: "active",
         deadline_at: "2026-01-01T02:00:00.000Z",
@@ -4302,7 +4370,69 @@ it.effect("two bots on one machine each watch their own pull request", () =>
   ),
 );
 
-it.effect("a PR watch whose wake channel cannot be armed writes nothing and says why", () =>
+it.effect(
+  "a PR watch arms its native watch and wake channel without any GitHub connector row",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const db = yield* BotDatabase.BotDatabase;
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        // No GitHub connector account is paired: the internal wake channel rides T3's native
+        // source-control watch instead of an external bot connector.
+        const created = yield* callTool(
+          "bot_item_create",
+          { clientRequestId: "item-channel-unpaired", title: "Watch without a connector row" },
+          boundScope,
+        );
+        const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+
+        const armed = yield* callTool(
+          "bot_wait_upsert",
+          {
+            itemId,
+            kind: "external_ci",
+            reason: "Watching pull request owner/repo#61 at eeee5555",
+            prKey: "owner/repo#61",
+            headSha: "eeee5555",
+          },
+          boundScope,
+        );
+        expect(
+          armed.isError,
+          `an unpaired bot must still arm a native watch: ${JSON.stringify(declaredFailure(armed))}`,
+        ).toBe(false);
+        const watches = yield* prWatchRows("owner/repo#61");
+        expect(watches).toHaveLength(1);
+        expect(watches[0]).toMatchObject({ pr_key: "github.com/owner/repo#61" });
+        expect(yield* countWaits("bot-1")).toBe(1);
+        const channels = yield* prWatchWakeAutomations("bot-1");
+        expect(channels).toHaveLength(1);
+        expect(channels[0]).toMatchObject({
+          automation_id: "auto-pr-watch:bot-1",
+          kind: "event",
+          enabled: 1,
+          status: "active",
+        });
+        const connectors = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM connector_accounts WHERE bot_id = 'bot-1'
+            `,
+          ),
+        );
+        expect(connectors[0]?.count ?? 0).toBe(0);
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect("a PR watch whose native watch cannot be armed writes nothing and says why", () =>
   withTempDir((stateDir) =>
     Effect.gen(function* () {
       yield* seedBot("bot-1");
@@ -4311,10 +4441,9 @@ it.effect("a PR watch whose wake channel cannot be armed writes nothing and says
         threadId: boundThreadId,
         providerSessionId: boundProviderSessionId,
       });
-      // No GitHub account is paired for this bot, so nothing could ever wake it.
       const created = yield* callTool(
         "bot_item_create",
-        { clientRequestId: "item-channel-unpaired", title: "Watch with GitHub disconnected" },
+        { clientRequestId: "item-channel-unpaired", title: "Watch with no native source control" },
         boundScope,
       );
       const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
@@ -4331,14 +4460,21 @@ it.effect("a PR watch whose wake channel cannot be armed writes nothing and says
         boundScope,
       );
       const failure = declaredFailure(armed);
-      expect(armed.isError, "an unpaired GitHub account must refuse the watch").toBe(true);
-      expect(failure).toMatchObject({ _tag: "OrchestratorMcpFailure", code: "invalid_request" });
+      expect(armed.isError, "a watch that cannot be monitored must refuse the request").toBe(true);
+      expect(failure).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "capability_denied",
+      });
       // The model must be able to act on the message: tell the owner, promise nothing.
-      expect(String(failure?.["message"]).toLowerCase()).toContain("github");
+      expect(String(failure?.["message"]).toLowerCase()).toContain("pull request");
       // Nothing was written: no watch that can never fire, and no wait standing on it.
       expect(yield* prWatchRows("owner/repo#61")).toHaveLength(0);
       expect(yield* countWaits("bot-1")).toBe(0);
-    }).pipe(Effect.provide(layerHarness(stateDir))),
+    }).pipe(
+      Effect.provide(
+        layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { includeNativePrWatch: false }),
+      ),
+    ),
   ),
 );
 
@@ -9277,4 +9413,56 @@ it.live(
         }
       }),
     ),
+);
+
+it.live("remote executeTrustedHomeMcp wait.upsert arms PullRequestWatchService on H", () =>
+  withRemoteBotMachines(({ b, h, prWatchCalls }) =>
+    Effect.gen(function* () {
+      const botId = "bot-remote-pr-watch";
+      const chatId = "chat-remote-pr-watch";
+      yield* seedRemoteCoordinatorSetup({
+        b,
+        h,
+        botId,
+        chatId,
+        bind: {
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        },
+      });
+      yield* pairGithubConnector(botId).pipe(Effect.provideContext(h.baseContext));
+      const bScope: McpInvocationContext.McpInvocationScope = {
+        ...threadScope(boundThreadId, boundProviderSessionId),
+        environmentId: REMOTE_MACHINE_B,
+      };
+      const created = yield* b.callTool(
+        "bot_item_create",
+        { clientRequestId: "remote-pr-watch-item", title: "Remote PR watch", chatId },
+        bScope,
+      );
+      expect(created.isError, JSON.stringify(declaredFailure(created))).toBe(false);
+      const itemId = (created.structuredContent as { item: { itemId: string } }).item.itemId;
+      const armed = yield* b.callTool(
+        "bot_wait_upsert",
+        {
+          itemId,
+          kind: "external_ci",
+          reason: "Watching pull request owner/repo#99 at deadbeef",
+          prKey: "owner/repo#99",
+          headSha: "deadbeef",
+        },
+        bScope,
+      );
+      expect(armed.isError, JSON.stringify(declaredFailure(armed))).toBe(false);
+      expect(prWatchCalls).toHaveLength(1);
+      expect(prWatchCalls[0]).toMatchObject({
+        threadId: boundThreadId,
+        target: { host: "github.com", repository: "owner/repo", number: 99 },
+        watching: true,
+      });
+      expect(
+        yield* prWatchRows("owner/repo#99").pipe(Effect.provideContext(h.baseContext)),
+      ).toHaveLength(1);
+    }),
+  ),
 );

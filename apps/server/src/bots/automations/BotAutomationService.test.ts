@@ -3970,15 +3970,21 @@ describe("BotAutomationService", () => {
                 fromMillis: input.fromMillis,
                 throughMillis: input.throughMillis,
               });
-              return [
-                {
-                  title: "Tea",
-                  lines: [
-                    { by: "owner" as const, text: "I now prefer green tea." },
-                    { by: "bot" as const, text: "Noted." },
-                  ],
+              return {
+                chats: [
+                  {
+                    title: "Tea",
+                    lines: [
+                      { by: "owner" as const, text: "I now prefer green tea." },
+                      { by: "bot" as const, text: "Noted." },
+                    ],
+                  },
+                ],
+                coveredThrough: {
+                  throughRowid: windows.length,
+                  throughMillis: input.throughMillis,
                 },
-              ];
+              };
             }),
           runTidyUpModelTurn: (input) =>
             Effect.sync(() => {
@@ -4053,17 +4059,24 @@ describe("BotAutomationService", () => {
     withTempDir((stateDir) => {
       let readable = true;
       let modelCalls = 0;
+      let rowid = 0;
       return withServices(
         stateDir,
         {
-          readTidyUpChats: () =>
+          readTidyUpChats: (input) =>
             readable
-              ? Effect.succeed([
-                  {
-                    title: "Tea",
-                    lines: [{ by: "owner" as const, text: "I now prefer green tea." }],
-                  },
-                ])
+              ? Effect.sync(() => {
+                  rowid += 1;
+                  return {
+                    chats: [
+                      {
+                        title: "Tea",
+                        lines: [{ by: "owner" as const, text: "I now prefer green tea." }],
+                      },
+                    ],
+                    coveredThrough: { throughRowid: rowid, throughMillis: input.nowMillis },
+                  };
+                })
               : Effect.fail(
                   new BotAutomationService.BotAutomationDispatchError({
                     reason: "the chat history read failed",

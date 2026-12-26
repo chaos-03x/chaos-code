@@ -229,6 +229,14 @@ export class BotConversationService extends Context.Service<
       environmentId: EnvironmentId,
       threadId: ThreadId,
     ) => Effect.Effect<boolean, BotRepository.BotRepositoryError>;
+    /**
+     * Records that the one-shot first greeting was delivered, without consuming the owner's
+     * pending first-run rules. Returns whether this call consumed the pending greeting.
+     */
+    readonly markFirstGreetingDeliveredForHomeThread: (
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, BotRepository.BotRepositoryError>;
   }
 >()("t3/bots/runtime/BotConversationService") {}
 
@@ -2181,6 +2189,41 @@ const make = Effect.gen(function* () {
       },
     );
 
+  const markFirstGreetingDeliveredForHomeThread: BotConversationService["Service"]["markFirstGreetingDeliveredForHomeThread"] =
+    Effect.fn("BotConversationService.markFirstGreetingDeliveredForHomeThread")(
+      function* (environmentId, threadId) {
+        return yield* run(
+          "markFirstGreetingDeliveredForHomeThread",
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const rows = yield* sql<{ readonly bot_id: string }>`
+                SELECT b.bot_id
+                FROM chat_bindings AS cb
+                JOIN chats AS c ON c.chat_id = cb.chat_id
+                JOIN bots AS b ON b.bot_id = cb.bot_id
+                WHERE cb.environment_id = ${environmentId}
+                  AND cb.thread_id = ${threadId}
+                  AND cb.is_current = 1
+                  AND cb.status = 'ready'
+                  AND c.kind = 'home'
+                  AND b.first_greeting_status = 'pending'
+                LIMIT 1
+              `;
+              const row = rows[0];
+              if (row === undefined) return false;
+              const deliveredAt = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                UPDATE bots
+                SET first_greeting_status = 'delivered', updated_at = ${deliveredAt}
+                WHERE bot_id = ${row.bot_id} AND first_greeting_status = 'pending'
+              `;
+              return true;
+            }),
+          ),
+        );
+      },
+    );
+
   return BotConversationService.of({
     createBot,
     openHomeChat,
@@ -2199,6 +2242,7 @@ const make = Effect.gen(function* () {
     listChatsWithLocations,
     resolveThreadRole,
     markKickoffDeliveredForHomeThread,
+    markFirstGreetingDeliveredForHomeThread,
   });
 });
 
