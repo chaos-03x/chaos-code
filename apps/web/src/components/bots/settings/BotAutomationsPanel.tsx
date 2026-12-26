@@ -9,6 +9,7 @@ import { CircleAlertIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
+import { cn } from "~/lib/utils";
 import { Alert, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -21,6 +22,7 @@ import { ScheduleEditor, type ScheduleKind } from "./BotBackupImportPanel";
 import {
   botItemSummaryStatusToServer,
   defaultAutomationTimeZone,
+  effectiveBotTimeZone,
   useBotsStore,
   type BotsControllerState,
   type BotAutomationRunView,
@@ -34,7 +36,6 @@ const RECURRING_KINDS: ReadonlyArray<ScheduleKind> = [
   "hourly",
   "custom",
 ];
-const PROACTIVE_ZONE = "UTC";
 
 function confirmAction(message: string): Promise<boolean> {
   return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
@@ -145,6 +146,11 @@ function ProactivePanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmingUndo, setConfirmingUndo] = useState(false);
   const settings: BotProactiveSettingsView | null = controllerSettings;
+  const bot =
+    controller.selectedBot?.botId === botId
+      ? controller.selectedBot
+      : (controller.botRecords.find((record) => record.botId === botId) ?? null);
+  const proactiveZone = effectiveBotTimeZone(bot);
   const [synced, setSynced] = useState<BotProactiveSettingsView | null>(settings);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted proactive settings when the panel mounts
   useEffect(() => {
@@ -252,8 +258,8 @@ function ProactivePanel({
         <ScheduleEditor
           key={`look:${botId}`}
           value={lookSchedule}
-          timeZone={PROACTIVE_ZONE}
-          defaultTimeZone={PROACTIVE_ZONE}
+          timeZone={proactiveZone}
+          defaultTimeZone={proactiveZone}
           kinds={RECURRING_KINDS}
           testIdPrefix="bot-proactive-look-schedule"
           disabled={busy !== null}
@@ -294,19 +300,24 @@ function ProactivePanel({
             }}
           />
         </div>
-        <ScheduleEditor
-          key={`tidy:${botId}`}
-          value={tidySchedule}
-          timeZone={PROACTIVE_ZONE}
-          defaultTimeZone={PROACTIVE_ZONE}
-          kinds={RECURRING_KINDS}
-          testIdPrefix="bot-proactive-tidy-schedule"
-          disabled={busy !== null}
-          onChange={(next) => {
-            setTidySchedule(next);
-            setDirty(true);
-          }}
-        />
+        <div
+          data-testid="bot-proactive-tidy-schedule-wrap"
+          className={cn(!tidyEnabled && "opacity-50 pointer-events-none")}
+        >
+          <ScheduleEditor
+            key={`tidy:${botId}`}
+            value={tidySchedule}
+            timeZone={proactiveZone}
+            defaultTimeZone={proactiveZone}
+            kinds={RECURRING_KINDS}
+            testIdPrefix="bot-proactive-tidy-schedule"
+            disabled={busy !== null || !tidyEnabled}
+            onChange={(next) => {
+              setTidySchedule(next);
+              setDirty(true);
+            }}
+          />
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           {btn(gt`Tidy now`, () => void runNow("tidy_up"), {
             t: "bot-proactive-tidy-now",
@@ -556,11 +567,16 @@ export function BotAutomationsPanel({
                     v: "ghost-muted",
                     d: busy !== null,
                   })}
-                  {btn(gt`Delete`, () => removeAutomation(automation), {
-                    v: "ghost-destructive",
-                    t: `bot-automation-delete-${automation.automationId}`,
-                    d: busy !== null,
-                  })}
+                  <button
+                    key={`bot-automation-delete-${automation.automationId}`}
+                    type="button"
+                    disabled={busy !== null}
+                    className="inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-sm border border-transparent px-1.5 font-medium text-xs text-destructive outline-none transition-colors hover:bg-accent hover:text-destructive focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
+                    data-testid={`bot-automation-delete-${automation.automationId}`}
+                    onClick={() => removeAutomation(automation)}
+                  >
+                    {gt`Delete`}
+                  </button>
                 </div>
               </li>
             ))}

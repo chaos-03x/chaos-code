@@ -2,7 +2,10 @@ import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { AppState, Pressable, ScrollView, View } from "react-native";
-import { resolveBotMascotState } from "@t3tools/client-runtime/bots";
+import {
+  resolveBotMascotActivityFromTurnItem,
+  resolveBotMascotState,
+} from "@t3tools/client-runtime/bots";
 import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -11,7 +14,8 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
 import { botHomeRouteTarget, mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
-import { BotMascot } from "./BotMascot";
+import { BotMascot, useBotMascotLive } from "./BotMascot";
+import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   resolveBotHomeThreadTarget,
   useEnvironmentSupportsBots,
@@ -75,16 +79,34 @@ function FolderPill(props: {
 
 function BotChip(props: {
   readonly bot: BotSummary;
+  readonly environmentId: string;
   readonly opening: boolean;
   readonly onPress: () => void;
   readonly onOpenInfo: () => void;
 }) {
   const gt = useGT();
+  const [pressed, setPressed] = useState(false);
   const mutedState = props.bot.status !== "active";
   const state = resolveBotMascotState({
     paused: mutedState,
     needsYou: props.bot.needsYou > 0,
     working: props.bot.working > 0,
+  });
+  const preciseActivity = resolveBotMascotActivityFromTurnItem(null);
+  const activity =
+    state !== "working"
+      ? "focus"
+      : preciseActivity !== "focus"
+        ? preciseActivity
+        : props.bot.working > 0
+          ? "dispatching"
+          : "focus";
+  const live = useBotMascotLive({
+    environmentId: props.environmentId,
+    coordinatorId: `strip:${String(props.bot.id)}`,
+    botId: String(props.bot.id),
+    state,
+    activity,
   });
   const label =
     props.bot.needsYou > 0
@@ -106,6 +128,8 @@ function BotChip(props: {
         accessibilityState={{ busy: props.opening }}
         disabled={props.opening}
         onPress={props.onPress}
+        onPressIn={() => setPressed(true)}
+        onPressOut={() => setPressed(false)}
         className="min-h-11 max-w-[200px] flex-row items-center gap-2 py-1 pl-2 pr-2 active:opacity-70"
       >
         <View className="size-11 items-center justify-center">
@@ -115,9 +139,13 @@ function BotChip(props: {
             <BotMascot
               botId={String(props.bot.id)}
               mascot={props.bot.mascot ?? null}
-              state={state}
+              state={live.state}
+              activity={live.activity}
+              allowBlush={live.celebration !== null}
+              pressed={pressed}
               size={36}
               badge
+              testID={`bot-strip-mascot-${String(props.bot.id)}`}
             />
           )}
         </View>
@@ -242,7 +270,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           onPress={openCreate}
           className="min-h-11 flex-row items-center gap-2 self-start rounded-full border border-dashed border-border px-3 py-1.5 active:opacity-70"
         >
-          <SymbolView name="plus" size={13} tintColorClassName="accent-icon-muted" />
+          <ChaosBrandMascot size={28} testID="chaos-brand-mascot-empty" />
           <Text className="text-sm text-foreground-muted">{gt`Create a bot`}</Text>
         </Pressable>
       ) : (
@@ -282,6 +310,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
                 <BotChip
                   key={String(bot.id)}
                   bot={bot}
+                  environmentId={String(environmentId)}
                   opening={openingBotId === String(bot.id)}
                   onPress={() => void openBot(bot)}
                   onOpenInfo={() => openBotHome(bot)}

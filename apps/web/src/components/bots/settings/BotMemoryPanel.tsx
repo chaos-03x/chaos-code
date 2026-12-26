@@ -72,6 +72,43 @@ function PanelAlert({
 
 const CARD_CLASS = "flex flex-col gap-3 rounded-xl border border-border bg-card p-4";
 
+export type BotMemoryEditorStatus = "loading" | "needs_load" | "unsaved" | "pending_sync" | "saved";
+
+export function botMemoryEditorStatus(input: {
+  readonly loading: boolean;
+  readonly baseRevision: number | null;
+  readonly dirty: boolean;
+  readonly pendingWriteForActiveFile: boolean;
+}): BotMemoryEditorStatus {
+  if (input.loading) return "loading";
+  if (input.baseRevision === null) return "needs_load";
+  if (input.dirty) return "unsaved";
+  return input.pendingWriteForActiveFile ? "pending_sync" : "saved";
+}
+
+export function BotMemoryEditorStatusText({
+  path,
+  status,
+}: {
+  readonly path: BotMemoryPath;
+  readonly status: BotMemoryEditorStatus;
+}) {
+  const gt = useGT();
+  return (
+    <span className="text-muted-foreground text-xs">
+      {status === "loading"
+        ? gt`Loading ${path}…`
+        : status === "needs_load"
+          ? gt`Load the file before saving.`
+          : status === "unsaved"
+            ? gt`Unsaved edits`
+            : status === "pending_sync"
+              ? gt`No unsaved edits · pending sync`
+              : gt`Saved`}
+    </span>
+  );
+}
+
 export function BotMemoryPanel({
   controller,
   botId,
@@ -245,6 +282,15 @@ export function BotMemoryPanel({
     { path: "memory/archive.md" as BotMemoryPath, label: gt`memory/archive.md` },
     ...topicPaths.map((path) => ({ path, label: path })),
   ];
+  const pendingWriteForActiveFile = controller.homeWriteIntents.some(
+    (intent) => intent.path === memory.path && intent.status === "pending",
+  );
+  const editorStatus = botMemoryEditorStatus({
+    loading: memory.loading,
+    baseRevision: memory.baseRevision,
+    dirty: memory.dirty,
+    pendingWriteForActiveFile,
+  });
 
   return (
     <div className="flex flex-col gap-4" data-testid="bot-memory-panel">
@@ -325,15 +371,7 @@ export function BotMemoryPanel({
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-muted-foreground text-xs">
-            {memory.loading
-              ? gt`Loading ${memory.path}…`
-              : memory.baseRevision === null
-                ? gt`Load the file before saving.`
-                : memory.dirty
-                  ? gt`Unsaved edits`
-                  : gt`Saved`}
-          </span>
+          <BotMemoryEditorStatusText path={memory.path} status={editorStatus} />
           <div className="flex gap-2">
             <Button
               size="sm"

@@ -1,6 +1,11 @@
 import type { ThreadId } from "@t3tools/contracts";
 import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
-import { botWorkerRunStatusLabel, isBotWorkerActiveRunStatus } from "@t3tools/client-runtime/bots";
+import {
+  botWorkerRunStatusLabel,
+  isBotWorkerActiveRunStatus,
+  resolveBotMascotActivityFromTurnItem,
+  resolveBotMascotState,
+} from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
@@ -9,6 +14,7 @@ import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { Notice } from "../../../components/ui/Notice";
 import { botWorkerKey, type MobileBotWorkerSummary } from "../botLogic";
+import { BotMascot, useBotMascotLive } from "../BotMascot";
 import type { BotThreadControlView, MobileBotHomeReturn } from "../useMobileBots";
 import { BotCard, errorMessage } from "./botSectionPrimitives";
 
@@ -36,6 +42,7 @@ function controlWorkerBucketLabel(
 
 export function ControlWorkerRow(props: {
   readonly worker: MobileBotWorkerSummary;
+  readonly mascot?: string | null | undefined;
   readonly workerId: string | null;
   readonly bindingId: string | null;
   readonly busy: boolean;
@@ -49,6 +56,21 @@ export function ControlWorkerRow(props: {
   const botManaged = props.worker.controlState === "bot_managed";
   const takenOver = props.worker.controlState === "user_taken_over";
   const activeRun = isBotWorkerActiveRunStatus(props.worker.status);
+  const workerMascotState = resolveBotMascotState({
+    paused: !botManaged,
+    failed: botManaged && props.worker.status === "failed",
+    working: botManaged && props.worker.status === "running",
+    waiting: botManaged && props.worker.status === "waiting",
+    done: botManaged && props.worker.status === "completed",
+  });
+  const workerMascotActivity = resolveBotMascotActivityFromTurnItem(null);
+  const workerMascotLive = useBotMascotLive({
+    environmentId: String(props.worker.environmentId),
+    coordinatorId: `worker:${String(props.worker.threadId)}`,
+    botId: String(props.worker.botId),
+    state: workerMascotState,
+    activity: workerMascotActivity,
+  });
   const title =
     props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
 
@@ -88,19 +110,31 @@ export function ControlWorkerRow(props: {
 
   return (
     <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <View className="min-w-0">
-        <Text numberOfLines={1} className="font-t3-medium text-foreground">
-          {title}
-        </Text>
-        <Text selectable className="text-xs text-foreground-muted">
-          {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · v${{ version: String(props.worker.controlVersion) }}`}
-        </Text>
-        <Text selectable className="text-xs text-foreground-muted">
-          {gt`Run status: ${{ status: botWorkerRunStatusLabel(props.worker.status) }}`}
-          {props.worker.latestRunId === null
-            ? ""
-            : gt` · run ${{ runId: props.worker.latestRunId }}`}
-        </Text>
+      <View className="flex-row items-start gap-2">
+        <BotMascot
+          botId={String(props.worker.botId)}
+          mascot={props.mascot ?? null}
+          state={workerMascotLive.state}
+          activity={workerMascotLive.activity}
+          allowBlush={workerMascotLive.celebration !== null}
+          size={36}
+          badge={false}
+          testID={`bot-worker-mascot-${String(props.worker.threadId)}`}
+        />
+        <View className="min-w-0 flex-1">
+          <Text numberOfLines={1} className="font-t3-medium text-foreground">
+            {title}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · v${{ version: String(props.worker.controlVersion) }}`}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Run status: ${{ status: botWorkerRunStatusLabel(props.worker.status) }}`}
+            {props.worker.latestRunId === null
+              ? ""
+              : gt` · run ${{ runId: props.worker.latestRunId }}`}
+          </Text>
+        </View>
       </View>
       <View className="flex-row flex-wrap gap-2">
         {botManaged ? (
@@ -142,6 +176,7 @@ export function ThreadControlCard(props: {
   readonly control: BotThreadControlView | null;
   readonly initialThreadId: ThreadId | null;
   readonly botId: string | null;
+  readonly mascot?: string | null | undefined;
   readonly onInspect: MobileBotHomeReturn["inspectThreadControl"];
   readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
   readonly onHandBack: MobileBotHomeReturn["handBackThread"];
@@ -215,6 +250,7 @@ export function ThreadControlCard(props: {
                   <ControlWorkerRow
                     key={`${String(worker.botId)}:${String(worker.environmentId)}:${String(worker.threadId)}`}
                     worker={worker}
+                    mascot={props.mascot ?? null}
                     workerId={
                       props.workerIds[
                         botWorkerKey(String(worker.environmentId), String(worker.threadId))

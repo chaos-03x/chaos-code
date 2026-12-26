@@ -19,12 +19,14 @@ import {
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
 import {
+  BotMascotEventCoordinator,
   applyBotSnapshotUpdate,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentConflictReasonBody,
   botIsApprovalWaitKind,
+  botMascotAvatarKey,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
@@ -32,8 +34,12 @@ import {
   filterTemplatesByCategoryAndQuery,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
+  parseBotMascot,
   partitionWorkersByState,
+  resolveBotMascotActivityFromTurnItem,
+  resolveBotMascotState,
   safeSuggestionLink,
+  serializeBotMascot,
   sortBotsForHeader,
   suggestionLinkLabel,
   type BotShellState,
@@ -432,6 +438,101 @@ describe("bot state helpers", () => {
       ENVIRONMENT_ID,
       THREAD_ID,
     ]);
+  });
+});
+
+describe("bot mascot materials and activity semantics", () => {
+  it("roundtrips plush and ceramic appearances and keeps custom emoji fallback", () => {
+    expect(serializeBotMascot({ kind: "plush", shape: "cloud", glaze: "celadon" })).toBe(
+      "plush:cloud:celadon",
+    );
+    expect(parseBotMascot("plush:cloud:celadon", "bot_ignored")).toEqual({
+      kind: "plush",
+      shape: "cloud",
+      glaze: "celadon",
+    });
+    expect(parseBotMascot("  plush: Bear : Obsidian ", "bot_ignored")).toEqual({
+      kind: "plush",
+      shape: "bear",
+      glaze: "obsidian",
+    });
+    const fallback = parseBotMascot("🦊", "bot_emoji");
+    expect(fallback.customEmoji).toBe("🦊");
+    expect(fallback.kind).toBe("ceramic");
+    expect(serializeBotMascot(fallback)).toBe(`ceramic:${fallback.shape}:${fallback.glaze}`);
+  });
+
+  it("keeps state priority and structured turn-item activity mapping", () => {
+    expect(
+      resolveBotMascotState({
+        paused: true,
+        failed: true,
+        needsYou: true,
+        working: true,
+      }),
+    ).toBe("paused");
+    expect(
+      resolveBotMascotState({
+        failed: true,
+        needsYou: true,
+        working: true,
+      }),
+    ).toBe("failed");
+    expect(resolveBotMascotState({ needsYou: true, working: true })).toBe("needs-you");
+    expect(resolveBotMascotState({ working: true, waiting: true })).toBe("working");
+    expect(resolveBotMascotState({ waiting: true, done: true })).toBe("waiting");
+    expect(resolveBotMascotState({ done: true, greeting: true })).toBe("done");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "file_search" })).toBe("searching");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "file_change" })).toBe("editing");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "command_execution" })).toBe("running");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "dynamic_tool", toolName: "Read" })).toBe(
+      "reading",
+    );
+    expect(
+      resolveBotMascotActivityFromTurnItem({
+        type: "assistant_message",
+        title: "read file",
+        text: "file_search",
+      } as never),
+    ).toBe("focus");
+  });
+
+  it("renders the initial snapshot statically and never celebrates unknown, cancelled, or taken-over outcomes", () => {
+    const coordinator = new BotMascotEventCoordinator();
+    const initial = coordinator.hydrate({
+      atMs: 100,
+      bots: [
+        {
+          environmentId: "environment:test",
+          botId: "bot-1",
+          state: "working",
+          activity: "editing",
+        },
+      ],
+    });
+    expect(initial.static).toBe(true);
+    expect(initial.bots[botMascotAvatarKey("environment:test", "bot-1")]?.celebration).toBeNull();
+
+    const outcomes = [
+      { kind: "unknown-outcome" as const, refId: "unknown-1" },
+      { kind: "cancelled" as const, refId: "cancelled-1" },
+      { kind: "taken-over" as const, refId: "taken-over-1" },
+    ];
+    outcomes.forEach((outcome, index) => {
+      coordinator.dispatch({
+        kind: outcome.kind,
+        environmentId: "environment:test",
+        botId: "bot-1",
+        refId: outcome.refId,
+        atMs: 200 + index,
+      });
+      const snapshot = coordinator.snapshot(200 + index);
+      const bot = snapshot.bots[botMascotAvatarKey("environment:test", "bot-1")];
+      expect(bot?.celebration).toBeNull();
+      expect(bot?.state).not.toBe("done");
+      expect(bot?.activity).toBe("focus");
+      expect(bot?.preempted).toBe(true);
+    });
   });
 });
 

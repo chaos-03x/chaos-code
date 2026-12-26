@@ -7,6 +7,7 @@ import {
 } from "@react-navigation/native";
 import {
   BOT_MASCOT_GLAZES,
+  BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
   defaultBotMascotAppearance,
   filterTemplatesByCategoryAndQuery,
@@ -14,6 +15,7 @@ import {
   serializeBotMascot,
   type BotMascotAppearance,
   type BotMascotGlazeId,
+  type BotMascotMaterial,
   type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
 import type { BotTemplateSummary, ModelSelection, ProjectId } from "@t3tools/contracts";
@@ -48,6 +50,7 @@ import {
   type BotTemplateCategoryFilter,
 } from "./botLogic";
 import { BotMascot } from "./BotMascot";
+import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { useBotTemplates, useMobileBots } from "./useMobileBots";
 
 const MODEL_DEFAULT_ACTION = "model:default";
@@ -120,6 +123,15 @@ function mascotGlazeLabel(glaze: BotMascotGlazeId, gt: ReturnType<typeof useGT>)
       return gt`Tangerine Glaze`;
     case "obsidian":
       return gt`Matte Obsidian`;
+  }
+}
+
+function mascotMaterialLabel(material: BotMascotMaterial, gt: ReturnType<typeof useGT>): string {
+  switch (material) {
+    case "ceramic":
+      return gt`Ceramic`;
+    case "plush":
+      return gt`Plush`;
   }
 }
 
@@ -266,6 +278,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
   const [mascot, setMascot] = useState<string | null>(null);
   const [mascotTouched, setMascotTouched] = useState(false);
+  const [pressedShape, setPressedShape] = useState<BotMascotShapeId | null>(null);
   const [appearance, setAppearance] = useState<BotMascotAppearance>(() =>
     defaultBotMascotAppearance("new-bot"),
   );
@@ -357,18 +370,27 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const createBlocked = botCreateDisabled({ name, templateId, creating, templatesDisabled });
   const previewState = name.trim().length > 0 ? "greeting" : "idle";
 
-  const chooseShape = (shape: BotMascotShapeId) => {
-    const next = { ...appearance, shape };
-    setAppearance(next);
-    setMascot(serializeBotMascot(next));
+  const applyMascotAppearance = (next: BotMascotAppearance) => {
+    const normalized: BotMascotAppearance = {
+      kind: next.kind,
+      shape: next.shape,
+      glaze: next.glaze,
+    };
+    setAppearance(normalized);
+    setMascot(serializeBotMascot(normalized));
     setMascotTouched(true);
   };
 
+  const chooseMaterial = (kind: BotMascotMaterial) => {
+    applyMascotAppearance({ ...appearance, kind });
+  };
+
+  const chooseShape = (shape: BotMascotShapeId) => {
+    applyMascotAppearance({ ...appearance, shape });
+  };
+
   const chooseGlaze = (glaze: BotMascotGlazeId) => {
-    const next = { ...appearance, glaze };
-    setAppearance(next);
-    setMascot(serializeBotMascot(next));
-    setMascotTouched(true);
+    applyMascotAppearance({ ...appearance, glaze });
   };
 
   const selectTemplate = (nextTemplateId: string | null) => {
@@ -461,6 +483,9 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           className="flex-1"
           contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
         >
+          <View className="items-center py-6">
+            <ChaosBrandMascot size={72} testID="chaos-brand-mascot-empty" />
+          </View>
           <EmptyState
             title={gt`No environment connected`}
             detail={gt`Connect to an environment first, then create a bot there.`}
@@ -542,6 +567,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               <BotMascot
                 appearance={appearance}
                 state={previewState}
+                allowBlush={previewState === "greeting"}
                 size={68}
                 badge
                 accessibilityLabel={gt`Bot mascot preview`}
@@ -564,11 +590,39 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           </View>
           <View className="gap-2">
             <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Ceramic mascot`}
+              {gt`Mascot material`}
             </Text>
             <Text className="text-xs text-foreground-muted">
-              {gt`Pick a silhouette and a glaze.`}
+              {gt`Pick a material, silhouette and glaze.`}
             </Text>
+            <View className="flex-row gap-2">
+              {BOT_MASCOT_MATERIALS.map((material) => {
+                const selected = appearance.kind === material;
+                const label = mascotMaterialLabel(material, gt);
+                return (
+                  <Pressable
+                    key={material}
+                    accessibilityRole="radio"
+                    accessibilityLabel={label}
+                    accessibilityState={{ selected }}
+                    onPress={() => chooseMaterial(material)}
+                    className={cn(
+                      "min-h-11 min-w-11 flex-1 items-center justify-center rounded-xl border px-3 py-2 active:opacity-75",
+                      selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+                    )}
+                  >
+                    <Text
+                      className={cn(
+                        "text-sm font-t3-medium",
+                        selected ? "text-foreground" : "text-foreground-muted",
+                      )}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
             <View className="flex-row flex-wrap gap-2">
               {BOT_MASCOT_SHAPES.map((shape) => {
                 const selected = appearance.shape === shape.id;
@@ -580,6 +634,10 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
                     accessibilityLabel={label}
                     accessibilityState={{ selected }}
                     onPress={() => chooseShape(shape.id)}
+                    onPressIn={() => setPressedShape(shape.id)}
+                    onPressOut={() =>
+                      setPressedShape((current) => (current === shape.id ? null : current))
+                    }
                     className={cn(
                       "min-h-11 min-w-11 flex-1 basis-[30%] items-center justify-center gap-0.5 rounded-xl border px-1 py-1.5 active:opacity-75",
                       selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
@@ -588,6 +646,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
                     <BotMascot
                       appearance={{ ...appearance, shape: shape.id }}
                       state="idle"
+                      pressed={pressedShape === shape.id}
                       size={30}
                       badge={false}
                     />

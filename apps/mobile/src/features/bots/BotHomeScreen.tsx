@@ -2,26 +2,31 @@ import { useIsFocused, type StaticScreenProps } from "@react-navigation/native";
 import { isBotHomeAuthorityMismatchText } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
-import { AppState, Pressable, ScrollView, View } from "react-native";
+import { AppState, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
-import { SymbolView } from "../../components/ui/AppSymbol";
+import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Notice } from "../../components/ui/Notice";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { usePreparedConnection } from "../../state/session";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
 import {
+  activeBotWorkers,
+  botChatThreadState,
   normalizeBotHomeRouteParams,
   resolveBotEnvironmentId,
+  resolveBotReconfirmTargetEnvironmentId,
   type BotMemoryFileName,
 } from "./botLogic";
-import { HomeChatCard, SideChatsCard } from "./sections/BotHomeChatsSection";
+import { ChatsSection } from "./sections/BotHomeChatsSection";
 import { GroupsCard } from "./sections/BotGroupsSection";
-import { InProgressSection, WaitingSection } from "./sections/BotHomeItemsSection";
+import { InProgressSection, NewItemSheet, WaitingSection } from "./sections/BotHomeItemsSection";
 import { NeedsYouSection, TopSummaryCard } from "./sections/BotHomeOverviewSection";
 import { CoordinatorDiagnosticsCard, HomeAuthorityCard } from "./sections/BotAuthoritySection";
 import {
@@ -90,6 +95,8 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   } = useBotTemplates(environmentId);
   const [memoryPath, setMemoryPath] = useState<BotMemoryFileName>("SOUL.md");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newItemOpen, setNewItemOpen] = useState(false);
+  const [groupsOpen, setGroupsOpen] = useState(false);
   const soulMemory = useBotMemory(environmentId, botId, "SOUL.md");
   const memoryMemory = useBotMemory(environmentId, botId, "MEMORY.md");
   const memory = memoryPath === "SOUL.md" ? soulMemory : memoryMemory;
@@ -106,9 +113,45 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
     return result;
   };
 
+  const openNeedChat = () => {
+    const currentTarget = botChatThreadState(home.homeChat).target;
+    if (currentTarget !== null) {
+      openThread({
+        environmentId: String(currentTarget.environmentId),
+        threadId: String(currentTarget.threadId),
+      });
+      return;
+    }
+    void home.openHomeChat().then((result) => {
+      if (result === null || !result.ok) return;
+      const target = botChatThreadState(result.value.chat).target;
+      if (target === null) return;
+      openThread({
+        environmentId: String(target.environmentId),
+        threadId: String(target.threadId),
+      });
+    });
+  };
+
   const soulText = soulMemory.draft;
   const memoryText = memoryMemory.draft;
   const templateMemoryLoading = soulMemory.loading || memoryMemory.loading;
+  const localEnvironmentId = environmentId === null ? null : String(environmentId);
+  const activeMachineId =
+    resolveBotReconfirmTargetEnvironmentId({
+      activeMachineId: home.coordinatorStatus?.activeMachineId ?? home.bot?.defaultMachine,
+      localEnvironmentId,
+    }) ?? "";
+  const activeWorkerCount = activeBotWorkers(home.workers ?? []).length;
+  const activeItemCount = (home.items ?? []).filter(
+    (item) => item.status !== "done" && item.status !== "canceled",
+  ).length;
+  const hasActiveSections =
+    (home.now?.needs?.length ?? 0) > 0 ||
+    (home.now?.passiveWaits?.length ?? 0) > 0 ||
+    activeWorkerCount > 0 ||
+    activeItemCount > 0 ||
+    (home.suggestions?.length ?? 0) > 0;
 
   // Section wiring is kept in one place so the screen stays a calm Orca-style composition.
   const sections = {
@@ -129,6 +172,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       now: home.now,
       waits: home.waits ?? [],
       onAnswer: home.answerWait,
+      onOpenNeed: openNeedChat,
     },
     suggestions: {
       suggestions: home.suggestions ?? [],
@@ -142,23 +186,24 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       items: home.items ?? [],
       comments: home.comments ?? {},
       workers: home.workers ?? [],
-      workerBindingId: home.workerBindingId,
+      workerIds: home.workerIds ?? {},
+      environments,
+      activeMachineId,
       onOpenWorker: (worker: (typeof home.workers)[number]) =>
         openThread({
           environmentId: String(worker.environmentId),
           threadId: String(worker.threadId),
         }),
-      onTakeOver: home.takeOverThread,
-      onHandBack: home.handBackThread,
-      onCreateItem: home.createItem,
+      onStopWorker: home.stopWorker,
+      onAddItem: () => setNewItemOpen(true),
       onUpdateItem: home.updateItem,
       onComment: home.addItemComment,
     },
     chats: {
       homeChat: home.homeChat,
       homeHistory: home.chatHistoryChatId === home.homeChat?.chatId ? (home.chatHistory ?? []) : [],
-      historyLoading: home.chatHistoryLoading,
-      historyError: home.chatHistoryError,
+      historyLoading: home.chatHistoryLoading === true,
+      historyError: home.chatHistoryError ?? null,
       onLoadHistory: home.loadChatHistory,
       onOpenHomeChat: home.openHomeChat,
       onResetHomeChat: home.resetHomeChat,
@@ -213,7 +258,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
         showsVerticalScrollIndicator={false}
         className="flex-1"
         keyboardShouldPersistTaps="handled"
-        contentContainerClassName="gap-5 px-5 pt-4"
+        contentContainerClassName="gap-3 px-4 pt-2"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         {botId === null ? (
@@ -239,60 +284,59 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
               />
             ) : (
               <>
-                <TopSummaryCard {...sections.overview} bot={home.bot} />
-                <NeedsYouSection {...sections.needs} />
+                <TopSummaryCard
+                  {...sections.overview}
+                  bot={home.bot}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onAddItem={() => setNewItemOpen(true)}
+                />
+                {hasActiveSections ? (
+                  <>
+                    <NeedsYouSection {...sections.needs} />
 
-                {sections.suggestions.suggestions.length > 0 ? (
-                  <SuggestionsSection {...sections.suggestions} />
-                ) : null}
+                    {sections.suggestions.suggestions.length > 0 ? (
+                      <SuggestionsSection {...sections.suggestions} />
+                    ) : null}
 
-                <InProgressSection {...sections.items} />
-                <WaitingSection now={home.now} />
-
-                <View className="gap-3">
-                  <View className="gap-0.5 px-1">
-                    <Text className="text-base font-t3-bold text-foreground">
-                      {gt`Chats & Groups`}
+                    <InProgressSection {...sections.items} />
+                    <WaitingSection now={home.now} />
+                  </>
+                ) : (
+                  <View className="items-center gap-2 px-4 py-6">
+                    <Text className="text-sm font-t3-medium text-foreground">
+                      {gt`All quiet right now.`}
                     </Text>
-                  </View>
-                  <HomeChatCard
-                    chat={sections.chats.homeChat}
-                    onOpen={sections.chats.onOpenHomeChat}
-                    onReset={sections.chats.onResetHomeChat}
-                    history={sections.chats.homeHistory}
-                    historyLoading={sections.chats.historyLoading}
-                    historyError={sections.chats.historyError}
-                    onLoadHistory={sections.chats.onLoadHistory}
-                  />
-                  <SideChatsCard
-                    chats={sections.chats.sideChats}
-                    onOpen={sections.chats.onOpenSideChat}
-                    onClose={sections.chats.onCloseSideChat}
-                    onEnsureReady={sections.chats.onEnsureReady}
-                  />
-                  <GroupsCard {...sections.groups} />
-                </View>
-
-                <View className="overflow-hidden rounded-[18px] border border-border bg-card">
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={gt`Settings & Diagnostics`}
-                    accessibilityState={{ expanded: settingsOpen }}
-                    onPress={() => setSettingsOpen((open) => !open)}
-                    className="min-h-12 flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
-                  >
-                    <Text className="font-t3-medium text-foreground">
-                      {gt`Settings & Diagnostics`}
+                    <Text className="text-center text-xs text-foreground-muted">
+                      {gt`Nothing needs you, and nothing is running.`}
                     </Text>
-                    <SymbolView
-                      name={settingsOpen ? "chevron.up" : "chevron.down"}
-                      size={14}
-                      tintColorClassName="accent-chevron"
-                      type="monochrome"
+                    <Button
+                      label={gt`Add item`}
+                      icon="plus"
+                      tone="secondary"
+                      onPress={() => setNewItemOpen(true)}
                     />
-                  </Pressable>
-                  {settingsOpen ? (
-                    <View className="gap-5 border-t border-border-subtle p-4">
+                  </View>
+                )}
+
+                <ChatsSection
+                  {...sections.chats}
+                  groups={{
+                    count: sections.groups.groups.length,
+                    open: groupsOpen,
+                    onToggle: () => setGroupsOpen((open) => !open),
+                    children: <GroupsCard {...sections.groups} />,
+                  }}
+                />
+                <NewItemSheet
+                  open={newItemOpen}
+                  onClose={() => setNewItemOpen(false)}
+                  onCreateItem={home.createItem}
+                />
+                {settingsOpen ? (
+                  <Sheet title={gt`Settings & Diagnostics`} onClose={() => setSettingsOpen(false)}>
+                    <SheetScrollView
+                      contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 20 }}
+                    >
                       <MemoryCard path={memoryPath} onPathChange={setMemoryPath} memory={memory} />
                       <HomeWriteIntentsCard
                         intents={home.homeWriteIntents ?? []}
@@ -404,9 +448,9 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                         onRebind={home.rebindHomeAuthority}
                       />
                       <CoordinatorDiagnosticsCard bot={home.bot} status={home.coordinatorStatus} />
-                    </View>
-                  ) : null}
-                </View>
+                    </SheetScrollView>
+                  </Sheet>
+                ) : null}
               </>
             )}
           </>

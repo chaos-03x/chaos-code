@@ -25,9 +25,14 @@ import { RegistryContext } from "@effect/atom-react";
 import { AsyncResult, AtomRegistry } from "effect/reactivity";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
+  BOT_MASCOT_ACTIVITIES,
+  CHAOS_BRAND_MASCOT_GLAZE_GRADIENT,
+  CHAOS_BRAND_MASCOT_SMALL,
+  BotMascotEventCoordinator,
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentConflictReasonBody,
   botHomeWriteIntentUnverifiedCommitNotice,
+  botMascotAvatarKey,
   buildBotCreateDraft,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
@@ -37,6 +42,7 @@ import {
   humanizeBotSchedule,
   parseScheduleToPreset,
   partitionWorkersByState,
+  resolveBotMascotPersonality,
   schedulePresetToCron,
   sortBotsForHeader,
 } from "@t3tools/client-runtime/bots";
@@ -49,8 +55,15 @@ import { OwnerWindowContext } from "../../lib/ownerWindow";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
 import { PortalContainerContext } from "../ui/portal-container";
+import { BotCreateDialog, type BotCreateSubmitInput } from "./BotCreateDialog";
 import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotHomePanel";
-import { BotMascot } from "./BotMascot";
+import {
+  BotMascot,
+  buildBotMascotObservedEvents,
+  resolveBotMascotActivityFromTurnItems,
+} from "./BotMascot";
+import { getBotMascotPlushAssetUrl } from "./botMascotPlushAssets";
+import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { BotTopBar, groupBotsForHeader } from "./BotTopBar";
 import {
   AutomationsPanel,
@@ -73,6 +86,7 @@ import {
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
 import { BotSettingsDrawer } from "./settings/BotSettingsDrawer";
+import { BotMemoryEditorStatusText, botMemoryEditorStatus } from "./settings/BotMemoryPanel";
 import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
 import { BotWorkerList } from "./BotWorkerList";
 import {
@@ -3388,7 +3402,9 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(html).toContain('data-testid="bot-home-panel"');
     expect(html).toContain('data-testid="bot-home-settings"');
     expect(html).toContain('data-testid="bot-machine-switcher"');
-    expect(html).toContain("Run on:");
+    expect(html).not.toContain("Run on:");
+    expect(html).toContain("Mac Mini");
+    expect(html).toContain("2 in progress");
     expect(html).toContain("Needs you");
     expect(html).toContain("Ship release?");
     expect(html).toContain("Approve");
@@ -3397,7 +3413,9 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(html).toContain("Update release notes");
     expect(html).toContain("Waiting");
     expect(html).toContain("Waiting on CI");
-    expect(html).toContain("Waiting on event");
+    expect(html).not.toContain("Waiting on event");
+    expect(html).not.toContain("Question for you");
+    expect(html).not.toContain("Bot · Mac Mini");
     expect(html).not.toContain("From bots.now.get");
     expect(html).not.toContain("waiting_chat");
     expect(html).not.toContain("owner_action");
@@ -4311,7 +4329,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
     expect(html).toContain('data-testid="bot-wait-answer-wait-signin"');
     expect(html).not.toContain('data-testid="bot-wait-approve-wait-signin"');
     expect(html).not.toContain('data-testid="bot-wait-reject-wait-signin"');
-    expect(html).toContain("Question for you");
+    expect(html).not.toContain("Question for you");
     expect(html).toContain("Sign in");
     expect(html.split("Approve deploy").length - 1).toBe(1);
 
@@ -4395,13 +4413,15 @@ describe("desktop Bot R3 race and calmness regressions", () => {
     const statusSection = html.slice(statusStart, statusStart + 200);
     expect(statusSection).not.toContain("Working on");
     expect(statusSection).toContain("Idle");
-    const progressStart = html.indexOf('data-testid="bot-home-in-progress"');
-    const progressEnd = html.indexOf('data-testid="bot-home-waiting"');
-    const progressSection = html.slice(progressStart, progressEnd);
-    expect(progressSection).not.toContain("Waiting item");
-    expect(progressSection).toContain("No work in progress.");
-    const waitingSection = html.slice(progressEnd);
+    expect(html).not.toContain('data-testid="bot-home-in-progress"');
+    expect(html).not.toContain("No work in progress.");
+    expect(html).not.toContain('data-testid="bot-home-needs-you"');
+    const waitingStart = html.indexOf('data-testid="bot-home-waiting"');
+    const chatsStart = html.indexOf('data-testid="bot-home-chats"');
+    expect(waitingStart).toBeGreaterThan(-1);
+    const waitingSection = html.slice(waitingStart, chatsStart);
     expect(waitingSection).toContain("Waiting item");
+    expect(waitingSection).not.toContain("Waiting on event");
     expect(html.split("Waiting item").length - 1).toBe(1);
     expect(html).not.toContain('data-testid="bot-home-item-item-waiting"');
   });
@@ -5371,13 +5391,25 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     const focusedHtml = renderToStaticMarkup(
       createElement(AutomationsPanel, { controller: focusedController, botId: BOT_ID }),
     );
-    expect(focusedHtml).toContain("Every day at 9:00 AM UTC");
-    expect(focusedHtml).toContain("Every day at 3:00 AM UTC");
+    expect(focusedHtml).toContain("Every day at 9:00 AM PT");
+    expect(focusedHtml).toContain("Every day at 3:00 AM PT");
     expect(focusedHtml).not.toContain("America/Los_Angeles");
     expect(effectiveBotTimeZone(botRecord({ timeZone: "America/Los_Angeles" }))).toBe(
       "America/Los_Angeles",
     );
     expect(effectiveBotTimeZone(null)).toBe(defaultAutomationTimeZone());
+
+    const chinaController: BotsControllerState = {
+      ...focusedController,
+      selectedBot: botRecord({ timeZone: "Asia/Shanghai" }),
+    };
+    const chinaHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller: chinaController, botId: BOT_ID }),
+    );
+    expect(chinaHtml).toContain("Every day at 9:00 AM China Time");
+    expect(chinaHtml).toContain("Every day at 3:00 AM China Time");
+    expect(chinaHtml).not.toContain("Every day at 9:00 AM UTC");
+    expect(chinaHtml).not.toContain("Every day at 3:00 AM UTC");
   });
 
   it("wires proactive settings, run-now, suggestions and tidy-up undo through the controller", async () => {
@@ -5658,9 +5690,9 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).not.toContain("javascript:alert(1)");
     expect(html).not.toContain("Already handled");
     const suggestionsStart = html.indexOf('data-testid="bot-home-suggestions"');
-    const progressStart = html.indexOf('data-testid="bot-home-in-progress"');
+    const chatsStart = html.indexOf('data-testid="bot-home-chats"');
     expect(suggestionsStart).toBeGreaterThan(-1);
-    expect(suggestionsStart).toBeLessThan(progressStart);
+    expect(suggestionsStart).toBeLessThan(chatsStart);
 
     const emptyHtml = renderToStaticMarkup(
       createElement(BotHomePanel, {
@@ -7046,6 +7078,7 @@ describe("Bot pop-out window behavior", () => {
       get: () => visibility,
     });
     const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const blinkInterval = resolveBotMascotPersonality("bot-1").blinkIntervalMs;
     const container = createContainer();
     await mountIn(
       container,
@@ -7060,9 +7093,8 @@ describe("Bot pop-out window behavior", () => {
     expect(mascotClass()).toContain("bm-mascot--ambient");
     expect(mascotClass()).not.toContain("bm-mascot--blinking");
 
-    // 7000 + (seed % 4000) is at most 10_999 ms.
     await act(async () => {
-      vi.advanceTimersByTime(10_999);
+      vi.advanceTimersByTime(blinkInterval + 1);
     });
     expect(mascotClass()).toContain("bm-mascot--blinking");
 
@@ -7072,7 +7104,7 @@ describe("Bot pop-out window behavior", () => {
     expect(mascotClass()).not.toContain("bm-mascot--blinking");
 
     await act(async () => {
-      vi.advanceTimersByTime(10_999);
+      vi.advanceTimersByTime(blinkInterval + 1);
     });
     expect(mascotClass()).toContain("bm-mascot--blinking");
 
@@ -7093,7 +7125,7 @@ describe("Bot pop-out window behavior", () => {
     });
     expect(mascotClass()).toContain("bm-mascot--ambient");
     await act(async () => {
-      vi.advanceTimersByTime(10_999);
+      vi.advanceTimersByTime(blinkInterval + 1);
     });
     expect(mascotClass()).toContain("bm-mascot--blinking");
 
@@ -7157,5 +7189,1755 @@ describe("Bot pop-out window behavior", () => {
     });
     expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(false);
     expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
+  });
+});
+
+describe("Bot Home declutter layout and interactions", () => {
+  const machines = [
+    {
+      environmentId: ENVIRONMENT_ID,
+      label: "Mac Pro",
+      connected: true,
+      machine: "desktop" as const,
+    },
+    {
+      environmentId: TARGET_ENVIRONMENT_ID,
+      label: "dev",
+      connected: true,
+      machine: "server" as const,
+    },
+  ];
+  const noop = () => {};
+
+  const baseHomeController = (
+    overrides: Partial<BotsControllerState> = {},
+  ): BotsControllerState => {
+    const base = createInitialBotsControllerState();
+    return {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: { ...base.shell, bots: [botSummary()] },
+      ...overrides,
+    };
+  };
+
+  it("auto-hides empty active sections and shows a calm idle cue with chats", () => {
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller: baseHomeController(),
+        machines,
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bot-home-idle"');
+    expect(html).toContain("Nothing needs you right now. Send a message to get started.");
+    expect(html).not.toContain('data-testid="bot-home-needs-you"');
+    expect(html).not.toContain('data-testid="bot-home-in-progress"');
+    expect(html).not.toContain('data-testid="bot-home-waiting"');
+    expect(html).not.toContain('data-testid="bot-home-suggestions"');
+    expect(html).toContain('data-testid="bot-home-chats"');
+    expect(html).toContain("Home chat");
+    expect(html).not.toContain("No side chats yet.");
+    expect(html).not.toContain("No groups yet.");
+  });
+
+  it("renders unified two-line progress rows with quiet worker metadata and collapsed groups", () => {
+    const localThread = ThreadId.make("thread-local");
+    const remoteThread = ThreadId.make("thread-remote");
+    const base = baseHomeController();
+    const controller: BotsControllerState = {
+      ...base,
+      shell: {
+        ...base.shell,
+        bots: [botSummary()],
+        workers: [
+          worker({
+            threadId: localThread,
+            title: "Fix the login state regression",
+            environmentId: ENVIRONMENT_ID,
+          }),
+          worker({
+            threadId: remoteThread,
+            title: "Check payment callback timeouts",
+            environmentId: TARGET_ENVIRONMENT_ID,
+          }),
+        ],
+        items: [
+          botItemSummaryFromView(
+            itemFixture({
+              itemId: "item-notes",
+              title: "Draft v2.4.1 release notes",
+              description: "Summarize 18 commits into 4 groups",
+              status: "working",
+            }),
+          ),
+        ],
+      },
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${localThread}`]: { runStatus: "running", latestRunId: "run-1" },
+        [`${TARGET_ENVIRONMENT_ID}:${remoteThread}`]: {
+          runStatus: "running",
+          latestRunId: "run-2",
+        },
+      },
+      groups: [groupFixture({ id: "group-1", name: "Release Room" })],
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines,
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toContain("Fix the login state regression");
+    expect(html).toContain("Check payment callback timeouts");
+    expect(html).toContain("Draft v2.4.1 release notes");
+    expect(html).toContain("Summarize 18 commits into 4 groups");
+    expect(html).toContain("Worker · dev");
+    expect(html).toContain(">Worker<");
+    expect(html).not.toContain("Bot · Mac Pro");
+    expect(html).not.toContain(">Running<");
+    expect(html).toContain('data-testid="bot-home-worker-stop-thread-local"');
+    expect(html).toContain('aria-label="Stop Fix the login state regression"');
+    expect(html).toContain('data-testid="bot-home-groups-toggle"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('data-testid="bot-home-group-group-1"');
+    expect(html).not.toContain("No groups yet.");
+  });
+
+  describe("portaled controls", () => {
+    const roots: Array<ReturnType<typeof createRoot>> = [];
+    const elements: HTMLElement[] = [];
+
+    const createContainer = (): HTMLElement => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      elements.push(container);
+      return container;
+    };
+
+    const mountIn = async (
+      container: HTMLElement,
+      element: ReturnType<typeof createElement>,
+    ): Promise<void> => {
+      const root = createRoot(container);
+      roots.push(root);
+      await act(async () => {
+        root.render(element);
+      });
+    };
+
+    beforeEach(() => {
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    });
+
+    afterEach(async () => {
+      for (const root of roots.splice(0)) {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+      for (const element of elements.splice(0)) {
+        element.remove();
+      }
+      globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+    });
+
+    it("reveals the active-work warning only inside the machine popover and confirms a move inline", async () => {
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          groupsList: async () => ({ ok: true, value: { groups: [] } }),
+          suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+        }),
+      );
+      const base = baseHomeController();
+      const controller: BotsControllerState = {
+        ...base,
+        shell: {
+          ...base.shell,
+          bots: [botSummary()],
+          workers: [worker({ title: "Fix the login state regression" })],
+        },
+        workerRuns: {
+          [`${ENVIRONMENT_ID}:${THREAD_ID}`]: { runStatus: "running", latestRunId: "run-1" },
+        },
+      };
+      const panelRoot = createContainer();
+      const portalRoot = createContainer();
+      await mountIn(
+        panelRoot,
+        createElement(
+          PortalContainerContext,
+          { value: portalRoot },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller,
+            machines,
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      expect(panelRoot.querySelector('[data-testid="bot-machine-activity-warning"]')).toBeNull();
+      expect(portalRoot.querySelector('[data-testid="bot-machine-activity-warning"]')).toBeNull();
+      const trigger = panelRoot.querySelector<HTMLButtonElement>(
+        '[data-testid="bot-machine-switcher"]',
+      );
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger?.click();
+      });
+      expect(
+        portalRoot.querySelector('[data-testid="bot-machine-switcher-popover"]'),
+      ).not.toBeNull();
+      expect(
+        portalRoot.querySelector('[data-testid="bot-machine-activity-warning"]')?.textContent,
+      ).toContain("active work");
+      const option = portalRoot.querySelector<HTMLButtonElement>(
+        `[data-testid="bot-machine-option-${TARGET_ENVIRONMENT_ID}"]`,
+      );
+      expect(option).not.toBeNull();
+      await act(async () => {
+        option?.click();
+      });
+      expect(
+        portalRoot.querySelector('[data-testid="bot-machine-inline-confirm-move"]'),
+      ).not.toBeNull();
+      const cancel = portalRoot.querySelector<HTMLButtonElement>(
+        '[data-testid="bot-machine-inline-confirm"] button',
+      );
+      expect(cancel).not.toBeNull();
+      await act(async () => {
+        cancel?.click();
+      });
+      expect(
+        portalRoot.querySelector('[data-testid="bot-machine-inline-confirm-move"]'),
+      ).toBeNull();
+    });
+
+    it("moves archive and reset into the overflow menu, confirms reset, and expands groups", async () => {
+      const resetCalls: string[] = [];
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          groupsList: async () => ({ ok: true, value: { groups: [] } }),
+          suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+          chatsHistory: async (input) => ({
+            ok: true,
+            value: { chatId: input.chatId, segments: [] },
+          }),
+          homeChatReset: async (botId) => {
+            resetCalls.push(String(botId));
+            return {
+              ok: true,
+              value: {
+                chat: chatFixture({
+                  environmentId: ENVIRONMENT_ID,
+                  threadId: THREAD_ID,
+                  generation: 2,
+                  locationState: "ready",
+                }),
+                archivedChatId: null,
+              },
+            };
+          },
+        }),
+      );
+      seedBotsTestEnvironment();
+      const historySegment = {
+        chatId: "chat-home",
+        generation: 1,
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        originEventId: "event-1",
+        originSeq: 0,
+        role: "assistant" as const,
+        source: "owner" as const,
+        commandId: null,
+        messageId: null,
+        text: "Hello from history",
+        attachments: [],
+        status: "complete" as const,
+        occurredAt: T0,
+        syncedAt: T0,
+        homeSeq: 1,
+        homeOrderState: "assigned" as const,
+        homeSeqOrigin: "arrival" as const,
+      };
+      const controller: BotsControllerState = {
+        ...baseHomeController(),
+        groups: [groupFixture({ id: "group-1", name: "Release Room" })],
+        chatHistoryChatId: "chat-home",
+        chatHistory: [historySegment],
+      };
+      const panelRoot = createContainer();
+      const portalRoot = createContainer();
+      await mountIn(
+        panelRoot,
+        createElement(
+          PortalContainerContext,
+          { value: portalRoot },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller,
+            machines,
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      const more = panelRoot.querySelector<HTMLButtonElement>('[data-testid="bot-home-more"]');
+      expect(more).not.toBeNull();
+      await act(async () => {
+        more?.click();
+      });
+      expect(
+        portalRoot.querySelector('[data-testid="bot-home-archived-history"]')?.textContent,
+      ).toContain("Archived History");
+      expect(
+        portalRoot.querySelector('[data-testid="bot-home-reset-home"]')?.textContent,
+      ).toContain("Reset Home");
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>('[data-testid="bot-home-archived-history"]')
+          ?.click();
+      });
+      expect(portalRoot.querySelector('[data-testid="bot-home-archived-history"]')).toBeNull();
+      expect(
+        panelRoot.querySelector('[data-testid="bot-home-chat-history"]')?.textContent,
+      ).toContain("Hello from history");
+
+      await act(async () => {
+        more?.click();
+      });
+      await act(async () => {
+        portalRoot.querySelector<HTMLButtonElement>('[data-testid="bot-home-reset-home"]')?.click();
+      });
+      const confirmView = portalRoot.querySelector('[data-testid="bot-home-reset-confirm-view"]');
+      expect(confirmView?.textContent).toContain("Reset home chat?");
+      const cancel = [...(confirmView?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent?.trim() === "Cancel",
+      );
+      expect(cancel).not.toBeUndefined();
+      await act(async () => {
+        cancel?.click();
+      });
+      expect(portalRoot.querySelector('[data-testid="bot-home-reset-confirm-view"]')).toBeNull();
+      expect(portalRoot.querySelector('[data-testid="bot-home-reset-home"]')).not.toBeNull();
+
+      await act(async () => {
+        portalRoot.querySelector<HTMLButtonElement>('[data-testid="bot-home-reset-home"]')?.click();
+      });
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>('[data-testid="bot-home-reset-confirm"]')
+          ?.click();
+        await Promise.resolve();
+      });
+      expect(resetCalls).toEqual([String(BOT_ID)]);
+      expect(portalRoot.querySelector('[data-testid="bot-home-reset-confirm"]')).toBeNull();
+
+      expect(panelRoot.querySelector('[data-testid="bot-home-group-group-1"]')).toBeNull();
+      await act(async () => {
+        panelRoot
+          .querySelector<HTMLButtonElement>('[data-testid="bot-home-groups-toggle"]')
+          ?.click();
+      });
+      const groupRow = panelRoot.querySelector<HTMLButtonElement>(
+        '[data-testid="bot-home-group-group-1"]',
+      );
+      expect(groupRow?.textContent).toContain("Release Room");
+      await act(async () => {
+        groupRow?.click();
+      });
+      expect(useBotsStore.getState().ui.workspaceOpen).toBe(true);
+    });
+  });
+});
+
+describe("Chaos mascot materials, brand mark and real-event wiring", () => {
+  const noop = () => {};
+  const WORKER_THREAD_ID = ThreadId.make("thread-worker");
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const rootsByContainer = new Map<HTMLElement, ReturnType<typeof createRoot>>();
+  const elements: HTMLElement[] = [];
+
+  const createContainer = (): HTMLElement => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    elements.push(container);
+    return container;
+  };
+
+  const mount = async (element: ReturnType<typeof createElement>): Promise<HTMLElement> => {
+    const container = createContainer();
+    const root = createRoot(container);
+    roots.push(root);
+    rootsByContainer.set(container, root);
+    await act(async () => {
+      root.render(element);
+    });
+    return container;
+  };
+
+  const rerender = async (
+    container: HTMLElement,
+    element: ReturnType<typeof createElement>,
+  ): Promise<void> => {
+    const root = rootsByContainer.get(container);
+    if (root !== undefined) {
+      await act(async () => {
+        root.render(element);
+      });
+      return;
+    }
+    const nextRoot = createRoot(container);
+    roots.push(nextRoot);
+    rootsByContainer.set(container, nextRoot);
+    await act(async () => {
+      nextRoot.render(element);
+    });
+  };
+
+  const clickSelector = async (selector: string): Promise<HTMLButtonElement> => {
+    const element = document.querySelector<HTMLButtonElement>(selector);
+    expect(element).not.toBeNull();
+    await act(async () => {
+      element?.click();
+    });
+    return element!;
+  };
+
+  const clickButtonWithText = async (text: string): Promise<HTMLButtonElement> => {
+    const element = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent?.trim() === text,
+    );
+    expect(element).not.toBeUndefined();
+    await act(async () => {
+      element?.click();
+    });
+    return element!;
+  };
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const element of elements.splice(0)) {
+      element.remove();
+    }
+    rootsByContainer.clear();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  });
+
+  it("renders ChaosBrandMascot optical small/large modes and starAway", () => {
+    const small = renderToStaticMarkup(
+      createElement(ChaosBrandMascot, { size: 24, title: "Chaos brand" }),
+    );
+    expect(small).toContain('data-mode="small"');
+    expect(small).toContain(CHAOS_BRAND_MASCOT_SMALL.fill);
+    expect(small).not.toContain("radialGradient");
+    expect(small).not.toContain("<ellipse");
+    expect(small).toContain('role="img"');
+    expect(small).toContain("Chaos brand");
+    expect(small).toContain("chaos-brand-mascot__spark");
+
+    const large = renderToStaticMarkup(createElement(ChaosBrandMascot, { size: 64 }));
+    expect(large).toContain('data-mode="full"');
+    expect(large).toContain("radialGradient");
+    expect(large).toContain(CHAOS_BRAND_MASCOT_GLAZE_GRADIENT.stops[0].color);
+    expect(large).toContain("<ellipse");
+    expect(large).toContain('aria-hidden="true"');
+    expect(large).toContain("chaos-brand-mascot__spark");
+
+    const away = renderToStaticMarkup(
+      createElement(ChaosBrandMascot, { size: 64, starAway: true, reducedMotion: true }),
+    );
+    expect(away).toContain('data-star-away="true"');
+    expect(away).toContain('data-reduced-motion="true"');
+    expect(away).toContain("chaos-brand-mascot--still");
+    expect(away).not.toContain("chaos-brand-mascot__spark");
+  });
+
+  it("renders Honey Plush WebP beneath live eyes and cutout badge while keeping Ceramic blush transient", () => {
+    const plushUrl = getBotMascotPlushAssetUrl("bear", "tangerine");
+    const plushHtml = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-plush",
+        appearance: { kind: "plush", shape: "bear", glaze: "tangerine" },
+        state: "working",
+        size: 32,
+        badge: true,
+      }),
+    );
+    expect(plushHtml).toContain('data-bot-mascot-material="plush"');
+    expect(plushHtml).toContain('class="bm-mascot__plush"');
+    expect(plushHtml).toContain(plushUrl);
+    expect(plushHtml).toContain("bm-mascot__svg--overlay");
+    expect(plushHtml).toContain("bm-mascot__eye--near");
+    expect(plushHtml).toContain("bm-mascot__eye--far");
+    expect(plushHtml).toContain('data-testid="bot-mascot-badge"');
+    expect(plushHtml.indexOf("<img")).toBeGreaterThan(-1);
+    expect(plushHtml.indexOf("<img")).toBeLessThan(plushHtml.indexOf("bm-mascot__svg--overlay"));
+    expect(plushHtml.indexOf("bm-mascot__svg--overlay")).toBeLessThan(
+      plushHtml.indexOf('data-testid="bot-mascot-badge"'),
+    );
+    expect(plushHtml).not.toContain("bot-mascot-blush");
+
+    const compactPlush = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-plush",
+        appearance: { kind: "plush", shape: "cube", glaze: "ivory" },
+        state: "working",
+        size: 24,
+        badge: true,
+      }),
+    );
+    expect(compactPlush).toContain("bm-mascot--compact");
+    expect(compactPlush).toContain("bm-mascot__eye--near");
+    expect(compactPlush).toContain("bm-mascot__eye--far");
+    expect(compactPlush).toContain('data-testid="bot-mascot-badge"');
+
+    const ceramicIdle = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-ceramic",
+        appearance: { kind: "ceramic", shape: "cube", glaze: "peach" },
+        state: "idle",
+        size: 64,
+      }),
+    );
+    expect(ceramicIdle).toContain('data-bot-mascot-material="ceramic"');
+    expect(ceramicIdle).not.toContain("bm-mascot__plush");
+    expect(ceramicIdle).not.toContain("bot-mascot-blush");
+
+    const ceramicWorking = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-ceramic",
+        appearance: { kind: "ceramic", shape: "cube", glaze: "peach" },
+        state: "working",
+        size: 64,
+      }),
+    );
+    expect(ceramicWorking).not.toContain("bot-mascot-blush");
+
+    for (const state of ["done", "greeting"] as const) {
+      const transientBlush = renderToStaticMarkup(
+        createElement(BotMascot, {
+          botId: "bot-ceramic",
+          appearance: { kind: "ceramic", shape: "cube", glaze: "peach" },
+          state,
+          size: 64,
+        }),
+      );
+      expect(transientBlush).toContain('data-testid="bot-mascot-blush"');
+    }
+  });
+
+  it("derives activity from structured turn items and applies per-bot personality and handoff props", () => {
+    const items = [
+      { item: { type: "file_search", status: "completed", runId: "run-1" } },
+      { item: { type: "dynamic_tool", toolName: "Read", status: "running", runId: "run-2" } },
+    ];
+    expect(resolveBotMascotActivityFromTurnItems(items)).toBe("reading");
+    expect(resolveBotMascotActivityFromTurnItems(items, { runId: "run-1" })).toBe("focus");
+    expect(
+      resolveBotMascotActivityFromTurnItems(
+        [{ item: { type: "file_change", status: "running", runId: "run-2" } }],
+        { runId: "run-2" },
+      ),
+    ).toBe("editing");
+    expect(
+      resolveBotMascotActivityFromTurnItems([
+        { item: { type: "command_execution", status: "completed", runId: "run-2" } },
+      ]),
+    ).toBe("focus");
+
+    for (const activity of BOT_MASCOT_ACTIVITIES) {
+      const activityHtml = renderToStaticMarkup(
+        createElement(BotMascot, {
+          botId: "bot-activity",
+          state: "working",
+          activity,
+          size: 64,
+        }),
+      );
+      expect(activityHtml).toContain(`data-bot-mascot-activity="${activity}"`);
+    }
+
+    let botA = "bot-persona-0";
+    let botB = "bot-persona-1";
+    for (let index = 2; index < 64; index += 1) {
+      const a = resolveBotMascotPersonality(botA);
+      const b = resolveBotMascotPersonality(botB);
+      if (a.tiltBiasDeg !== b.tiltBiasDeg && a.blinkIntervalMs !== b.blinkIntervalMs) break;
+      botB = `bot-persona-${index}`;
+    }
+    expect(resolveBotMascotPersonality(botA).blinkIntervalMs).not.toBe(
+      resolveBotMascotPersonality(botB).blinkIntervalMs,
+    );
+    const idleA = renderToStaticMarkup(
+      createElement(BotMascot, { botId: botA, state: "idle", size: 64 }),
+    );
+    const idleB = renderToStaticMarkup(
+      createElement(BotMascot, { botId: botB, state: "idle", size: 64 }),
+    );
+    const poseA = /--bm-pose-r:([^;]+)/.exec(idleA)?.[1];
+    const poseB = /--bm-pose-r:([^;]+)/.exec(idleB)?.[1];
+    expect(poseA).toBeDefined();
+    expect(poseB).toBeDefined();
+    expect(poseA).not.toBe(poseB);
+
+    const handoffHtml = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: botA,
+        state: "working",
+        size: 48,
+        handoffHint: {
+          refId: "ref-1",
+          mode: "local-hint",
+          direction: "to-worker",
+          role: "local",
+          startedAtMs: 0,
+          durationMs: 900,
+          progress: 0.2,
+          partnerVisible: false,
+          starVisible: false,
+          reactionDelayMs: 0,
+        },
+        starTransferring: "outbound",
+        celebrating: true,
+      }),
+    );
+    expect(handoffHtml).toContain('data-bot-mascot-handoff="local-hint"');
+    expect(handoffHtml).toContain('data-bot-mascot-star="outbound"');
+    expect(handoffHtml).toContain('data-bot-mascot-celebrating="true"');
+    expect(handoffHtml).toContain("bm-mascot__star-transfer");
+    expect(handoffHtml).toContain("bm-mascot--celebrating");
+  });
+
+  it("keeps compact pills for narrow Needs you and Suggestions actions", () => {
+    const base = createInitialBotsControllerState();
+    const controller: BotsControllerState = {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...base.shell,
+        bots: [botSummary()],
+        needs: [
+          {
+            id: "need-pill",
+            botId: BOT_ID,
+            kind: "owner_action",
+            title: "Confirm release notes",
+            chatId: "chat-home",
+            itemId: null,
+            createdAt: T0,
+          },
+        ],
+      },
+      waits: [
+        waitFixture({
+          waitId: "wait-pill",
+          kind: "decision",
+          reason: "Ship release?",
+          status: "active",
+        }),
+      ],
+      suggestions: [suggestionFixture()],
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    for (const testId of [
+      "bot-wait-answer-wait-pill",
+      "bot-need-open-need-pill",
+      "bot-suggestion-start-suggestion-1",
+    ]) {
+      const tag = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html)?.[0] ?? "";
+      expect(tag).toContain("h-8 px-3 shrink-0 whitespace-nowrap");
+      expect(tag).toContain("min-w-16");
+      expect(tag).toContain("[&amp;_svg]:size-3.5");
+      expect(tag).not.toContain("min-h-11");
+    }
+    expect(html).toContain("lucide-play size-3.5");
+    const needsStart = html.indexOf('data-testid="bot-home-needs-you"');
+    const suggestionsStart = html.indexOf('data-testid="bot-home-suggestions"');
+    const needsSection = html.slice(needsStart, suggestionsStart);
+    expect(needsSection).not.toContain("hover:bg-accent/50");
+  });
+
+  it("serializes Ceramic and Plush choices in the create dialog and preserves kind across shape/glaze changes", async () => {
+    const submissions: BotCreateSubmitInput[] = [];
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [
+            template({ id: "tpl-plush", name: "Plush template", mascot: "ceramic:cube:ivory" }),
+          ],
+          machines: [],
+          onOpenChange: noop,
+          onSubmit: async (input) => {
+            submissions.push(input);
+            return { ok: true };
+          },
+        }),
+      ),
+    );
+    await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-mascot-toggle"]');
+    await clickSelector('[data-testid="bot-create-mascot-material-plush"]');
+    await clickSelector('[data-testid="bot-create-mascot-shape-bear"]');
+    await clickSelector('[data-testid="bot-create-mascot-glaze-obsidian"]');
+    await clickSelector('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(submissions.at(-1)?.mascot).toBe("plush:bear:obsidian");
+
+    await clickSelector('[data-testid="bot-create-mascot-material-ceramic"]');
+    await clickSelector('[data-testid="bot-create-mascot-shape-cloud"]');
+    await clickSelector('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(submissions.at(-1)?.mascot).toBe("ceramic:cloud:obsidian");
+  });
+
+  it("preserves Plush kind across shape/glaze edits in the General panel and keeps custom emoji compatible", async () => {
+    const updates: Array<{ readonly botId: BotId; readonly mascot: string | null }> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: "# Soul\n\n## Goal\nKeep releases calm",
+            updatedAt: T0,
+          },
+        }),
+        update: async (input) => {
+          updates.push({ botId: input.botId, mascot: input.mascot ?? null });
+          return { ok: true, value: { bot: botRecord({ mascot: input.mascot ?? null }) } };
+        },
+      }),
+    );
+    const base = createInitialBotsControllerState();
+    const selectedBot = botRecord({ mascot: "ceramic:cube:celadon" });
+    const controller: BotsControllerState = {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot,
+      shell: { ...base.shell, bots: [botSummary({ mascot: "ceramic:cube:celadon" })] },
+    };
+    useBotsStore.setState({
+      environmentId: ENVIRONMENT_ID,
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      controller,
+    });
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotMachineAuthorityPanel, {
+          controller,
+          bot: selectedBot,
+          environmentId: ENVIRONMENT_ID,
+          machines: [],
+          includeAuthority: false,
+          includeDiagnostics: false,
+          includeUndelivered: false,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickSelector('[data-testid="bot-general-mascot-material-plush"]');
+    await clickSelector('[data-testid="bot-general-mascot-shape-bear"]');
+    await clickSelector('[data-testid="bot-general-mascot-glaze-obsidian"]');
+    await clickButtonWithText("Save details");
+    await act(async () => {
+      await drain();
+    });
+    expect(updates.at(-1)?.mascot).toBe("plush:bear:obsidian");
+
+    const emojiController: BotsControllerState = {
+      ...controller,
+      selectedBot: botRecord({ mascot: "🦊" }),
+      shell: { ...base.shell, bots: [botSummary({ mascot: "🦊" })] },
+    };
+    const emojiHtml = renderToStaticMarkup(
+      createElement(BotMachineAuthorityPanel, {
+        controller: emojiController,
+        bot: botRecord({ mascot: "🦊" }),
+        environmentId: ENVIRONMENT_ID,
+        machines: [],
+        includeAuthority: false,
+        includeDiagnostics: false,
+        includeUndelivered: false,
+      }),
+    );
+    expect(emojiHtml).toContain("bm-mascot__emoji");
+    expect(emojiHtml).toContain("🦊");
+    expect(emojiHtml).toContain('data-testid="bot-general-mascot-material-ceramic"');
+    expect(emojiHtml).toContain('data-testid="bot-general-mascot-material-plush"');
+  });
+
+  it("builds coordinator events only from real accepted dispatch and confirmed valid report records", () => {
+    const environmentId = String(ENVIRONMENT_ID);
+    const botId = String(BOT_ID);
+    const workerObserved = {
+      avatarId: "worker:worker-1",
+      workerId: "worker-1",
+      environmentId,
+      threadId: String(WORKER_THREAD_ID),
+      controlState: "bot_managed" as const,
+      status: "running" as const,
+      runStatus: "running" as const,
+      latestRunId: "run-1",
+    };
+    const dispatchAction = {
+      actionId: "dispatch-1",
+      commandType: "bot.worker.dispatch",
+      status: "accepted",
+      targetThreadId: String(WORKER_THREAD_ID),
+    };
+    const reportAction = {
+      actionId: "report-1",
+      commandType: "worker.report",
+      status: "accepted",
+    };
+    const workerComment = {
+      commentId: "comment-1",
+      itemId: "item-1",
+      authorKind: "worker",
+      authorId: "worker-1",
+    };
+
+    const acceptedDispatch = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [workerObserved],
+      actions: [dispatchAction],
+    });
+    expect(acceptedDispatch).toEqual([
+      expect.objectContaining({
+        kind: "dispatch",
+        status: "accepted",
+        partnerBotId: "worker:worker-1",
+      }),
+    ]);
+
+    const fallbackDispatch = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [workerObserved],
+    });
+    expect(fallbackDispatch).toEqual([
+      expect.objectContaining({ kind: "dispatch", status: "accepted" }),
+    ]);
+
+    for (const status of ["cancelled", "frozen_unknown", "failed"] as const) {
+      const events = buildBotMascotObservedEvents({
+        environmentId,
+        botId,
+        workers: [workerObserved],
+        actions: [{ ...dispatchAction, status }],
+      });
+      expect(events.some((event) => event.kind === "dispatch")).toBe(false);
+      expect(events.some((event) => event.kind === "report")).toBe(false);
+    }
+
+    const takenOver = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [{ ...workerObserved, controlState: "user_taken_over" }],
+      actions: [dispatchAction, reportAction],
+      comments: [workerComment],
+      items: [{ id: "item-1", status: "done" }],
+    });
+    expect(takenOver.some((event) => event.kind === "dispatch")).toBe(false);
+    expect(takenOver.some((event) => event.kind === "report")).toBe(false);
+
+    const unknownRun = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [{ ...workerObserved, runStatus: "unknown" }],
+    });
+    expect(unknownRun.some((event) => event.kind === "dispatch")).toBe(false);
+
+    const successReport = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [workerObserved],
+      actions: [reportAction],
+      comments: [workerComment],
+      items: [{ id: "item-1", status: "done" }],
+    });
+    expect(successReport.filter((event) => event.kind === "report")).toEqual([
+      expect.objectContaining({
+        kind: "report",
+        outcome: "success",
+        confirmed: true,
+        partnerBotId: "worker:worker-1",
+      }),
+    ]);
+
+    const quietReport = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [workerObserved],
+      actions: [reportAction],
+      comments: [workerComment],
+      items: [{ id: "item-1", status: "open" }],
+    });
+    expect(quietReport.filter((event) => event.kind === "report")).toEqual([
+      expect.objectContaining({ kind: "report", outcome: "quiet", confirmed: true }),
+    ]);
+
+    for (const status of ["pending", "cancelled", "frozen_unknown", "failed"] as const) {
+      const events = buildBotMascotObservedEvents({
+        environmentId,
+        botId,
+        workers: [workerObserved],
+        actions: [{ ...reportAction, status }],
+        comments: [workerComment],
+        items: [{ id: "item-1", status: "done" }],
+      });
+      expect(events.some((event) => event.kind === "report")).toBe(false);
+    }
+
+    for (const input of [
+      {
+        comments: [workerComment],
+        items: [{ id: "item-1", status: "cancelled" }],
+      },
+      {
+        comments: [{ ...workerComment, authorKind: "bot" }],
+        items: [{ id: "item-1", status: "done" }],
+      },
+      {
+        comments: [{ ...workerComment, authorId: "other-worker" }],
+        items: [{ id: "item-1", status: "done" }],
+      },
+    ]) {
+      const events = buildBotMascotObservedEvents({
+        environmentId,
+        botId,
+        workers: [workerObserved],
+        actions: [reportAction],
+        comments: input.comments,
+        items: input.items,
+      });
+      expect(events.some((event) => event.kind === "report")).toBe(false);
+    }
+
+    const reportEvent = successReport.find((event) => event.kind === "report")!;
+    const coordinator = new BotMascotEventCoordinator();
+    const initial = coordinator.hydrate({
+      atMs: 100,
+      bots: [{ environmentId, botId, state: "working" }],
+      history: [{ ...reportEvent, atMs: 10 }],
+    });
+    expect(initial.static).toBe(true);
+    expect(initial.bots[botMascotAvatarKey(environmentId, botId)]?.celebration).toBeNull();
+    coordinator.dispatch({ ...reportEvent, atMs: 200 });
+    expect(
+      coordinator.snapshot(200).bots[botMascotAvatarKey(environmentId, botId)]?.celebration,
+    ).toBeNull();
+  });
+
+  const homeController = (overrides: Partial<BotsControllerState> = {}): BotsControllerState => {
+    const base = createInitialBotsControllerState();
+    const workerSummary = worker({
+      threadId: WORKER_THREAD_ID,
+      title: "Build release",
+      environmentId: ENVIRONMENT_ID,
+      status: "running",
+    });
+    return {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord({ mascot: "ceramic:cube:ivory" }),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...base.shell,
+        bots: [botSummary({ mascot: "ceramic:cube:ivory", working: 1 })],
+        workers: [workerSummary],
+      },
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
+          runStatus: "running",
+          latestRunId: "run-1",
+        },
+      },
+      workerIds: { [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: "worker-1" },
+      suggestions: [],
+      ...overrides,
+    };
+  };
+
+  const reportActionTrace = (overrides: Partial<BotActionTraceView> = {}): BotActionTraceView => ({
+    ...actionTraceFixture(),
+    actionId: "report-action-1",
+    commandType: "worker.report",
+    commandId: null,
+    runId: null,
+    targetEnvironmentId: String(ENVIRONMENT_ID),
+    targetThreadId: null,
+    status: "accepted",
+    lastError: null,
+    ...overrides,
+  });
+
+  it("hydrates initial Bot Home snapshots statically and only animates live confirmed reports", async () => {
+    vi.useFakeTimers();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+      }),
+    );
+    const baseController = homeController();
+    const container = await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: baseController,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(container.querySelector(".bm-mascot--celebrating")).toBeNull();
+    expect(container.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    expect(container.querySelector("[data-bot-mascot-handoff]")).toBeNull();
+
+    const historical = homeController({
+      shell: {
+        ...baseController.shell,
+        items: [botItemSummaryFromView(itemFixture({ itemId: "item-1", status: "done" }))],
+      },
+      actions: [reportActionTrace()],
+      comments: [
+        commentFixture({
+          commentId: "comment-1",
+          itemId: "item-1",
+          authorKind: "worker",
+          authorId: "worker-1",
+        }),
+      ],
+    });
+    await rerender(
+      container,
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: historical,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    // The report arrived after mount, so it is a live event; a fresh mount of the same
+    // records is hydrated as history and stays static.
+    expect(container.querySelector(".bm-mascot--celebrating")).not.toBeNull();
+    expect(container.querySelector('[aria-label="Alpha mascot"]')).not.toBeNull();
+    const mainAvatar = container.querySelector<HTMLElement>('[aria-label="Alpha mascot"]');
+    expect(mainAvatar?.className).toContain("bm-mascot--star-inbound");
+    const workerAvatar = container.querySelector<HTMLElement>(
+      '[data-testid="bot-home-worker-thread-worker"] .bm-mascot',
+    );
+    expect(workerAvatar?.className).toContain("bm-mascot--star-outbound");
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(container.querySelector(".bm-mascot--celebrating")).toBeNull();
+    expect(container.querySelector(".bm-mascot__star-transfer")).toBeNull();
+
+    const freshContainer = await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: historical,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(freshContainer.querySelector(".bm-mascot--celebrating")).toBeNull();
+    expect(freshContainer.querySelector(".bm-mascot__star-transfer")).toBeNull();
+  });
+
+  it("degrades a live report to a local hint without a visible worker avatar and never celebrates invalid outcomes", async () => {
+    vi.useFakeTimers();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+      }),
+    );
+    const base = createInitialBotsControllerState();
+    const completedWorker = worker({
+      threadId: WORKER_THREAD_ID,
+      title: "Finished task",
+      environmentId: ENVIRONMENT_ID,
+      status: "completed",
+    });
+    const localBase = homeController({
+      shell: {
+        ...base.shell,
+        bots: [botSummary({ mascot: "ceramic:cube:ivory" })],
+        workers: [completedWorker],
+      },
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
+          runStatus: "completed",
+          latestRunId: null,
+        },
+      },
+    });
+    const container = await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: localBase,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const localReport = homeController({
+      shell: {
+        ...localBase.shell,
+        items: [botItemSummaryFromView(itemFixture({ itemId: "item-1", status: "done" }))],
+      },
+      workerRuns: localBase.workerRuns,
+      actions: [reportActionTrace()],
+      comments: [
+        commentFixture({
+          commentId: "comment-1",
+          itemId: "item-1",
+          authorKind: "worker",
+          authorId: "worker-1",
+        }),
+      ],
+    });
+    await rerender(
+      container,
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: localReport,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const mainAvatar = container.querySelector<HTMLElement>('[aria-label="Alpha mascot"]');
+    expect(mainAvatar?.className).toContain("bm-mascot--handoff-local-hint");
+    expect(mainAvatar?.className).toContain("bm-mascot--celebrating");
+    expect(mainAvatar?.getAttribute("data-bot-mascot-handoff")).toBe("local-hint");
+    expect(container.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    expect(container.querySelector('[data-testid="bot-home-worker-thread-worker"]')).toBeNull();
+
+    for (const invalid of [
+      { status: "cancelled" as const },
+      { status: "frozen_unknown" as const },
+      { status: "rejected" as const },
+    ]) {
+      const invalidContainer = await mount(
+        createElement(
+          OwnerWindowContext,
+          { value: window },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller: homeController({
+              shell: {
+                ...base.shell,
+                bots: [botSummary({ mascot: "ceramic:cube:ivory", working: 1 })],
+                workers: [worker({ threadId: WORKER_THREAD_ID, title: "Build release" })],
+                items: [botItemSummaryFromView(itemFixture({ itemId: "item-1", status: "done" }))],
+              },
+              actions: [reportActionTrace({ actionId: `invalid-${invalid.status}`, ...invalid })],
+              comments: [
+                commentFixture({
+                  commentId: "comment-1",
+                  itemId: "item-1",
+                  authorKind: "worker",
+                  authorId: "worker-1",
+                }),
+              ],
+            }),
+            machines: [],
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      await act(async () => {
+        await drain();
+      });
+      expect(invalidContainer.querySelector(".bm-mascot--celebrating")).toBeNull();
+      expect(invalidContainer.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    }
+
+    const takenOverContainer = await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller: homeController({
+            shell: {
+              ...base.shell,
+              bots: [botSummary({ mascot: "ceramic:cube:ivory", working: 1 })],
+              workers: [
+                worker({
+                  threadId: WORKER_THREAD_ID,
+                  title: "Build release",
+                  controlState: "user_taken_over",
+                }),
+              ],
+              items: [botItemSummaryFromView(itemFixture({ itemId: "item-1", status: "done" }))],
+            },
+            actions: [reportActionTrace({ actionId: "invalid-taken-over" })],
+            comments: [
+              commentFixture({
+                commentId: "comment-1",
+                itemId: "item-1",
+                authorKind: "worker",
+                authorId: "worker-1",
+              }),
+            ],
+          }),
+          machines: [],
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(takenOverContainer.querySelector(".bm-mascot--celebrating")).toBeNull();
+    expect(takenOverContainer.querySelector(".bm-mascot__star-transfer")).toBeNull();
+  });
+});
+
+describe("desktop Bot helium visual audit fixes", () => {
+  const noop = () => {};
+  const session = {
+    authenticated: true,
+    permissions: [AuthOrchestrationOperateScope],
+    scopes: [AuthOrchestrationOperateScope],
+    auth: {},
+  } as unknown as AuthSessionState;
+
+  const renderWithSession = (element: ReturnType<typeof createElement>): string => {
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          environmentSession.sessionStateAtom(ENVIRONMENT_ID),
+          AsyncResult.success(session),
+          { skipInitialRun: true },
+        ],
+      ],
+    });
+    const html = renderToStaticMarkup(
+      createElement(RegistryContext.Provider, { value: registry }, element),
+    );
+    registry.dispose();
+    return html;
+  };
+
+  const tagFor = (html: string, testId: string): string =>
+    new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html)?.[0] ?? "";
+
+  it("UX-P0-2: lets the environment selector shrink instead of overlapping Create Bot", () => {
+    const html = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [botSummary({ name: "Alpha", needsYou: 2 })],
+        activeBotId: BOT_ID,
+        globalNeedsYou: 2,
+        machines: [
+          {
+            environmentId: ENVIRONMENT_ID,
+            label: "chaos.z",
+            connected: true,
+            machine: "server",
+          },
+        ],
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        busy: false,
+        onSelectEnvironment: noop,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+      }),
+    );
+    const trigger = tagFor(html, "bots-machine-selector");
+    expect(trigger).toContain("min-w-0");
+    expect(trigger).not.toContain("min-w-28");
+    expect(html).toContain("min-w-0 flex-1 overflow-hidden");
+  });
+
+  it("UX-P1-2/3/6/7: aligns pills, keeps Needs you rows calm, and matches worker/task rows", () => {
+    const takenThread = ThreadId.make("thread-taken-home");
+    const activeItem = botItemSummaryFromView(
+      itemFixture({
+        itemId: "item-active-home",
+        title: "Review the three open dependency PRs",
+        description: "Summarize the dependency updates",
+        status: "working",
+      }),
+    );
+    const needs = needsFromBotNow(
+      BOT_ID,
+      {
+        needsYou: 1,
+        working: 1,
+        needs: [
+          {
+            kind: "owner_action",
+            key: "confirm-release",
+            title: "Confirm release notes",
+            chatId: "chat-home",
+          },
+        ],
+        passiveWaits: [],
+      },
+      T0,
+    );
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...createInitialBotsControllerState().shell,
+        bots: [botSummary({ working: 1 })],
+        items: [activeItem],
+        workers: [
+          worker({
+            threadId: takenThread,
+            title: "Check payment callback timeouts",
+            controlState: "user_taken_over",
+            status: "running",
+          }),
+        ],
+        needs,
+      },
+      waits: [
+        waitFixture({
+          waitId: "wait-pill-home",
+          kind: "decision",
+          reason: "Ship release?",
+          status: "active",
+        }),
+      ],
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${takenThread}`]: { runStatus: "running", latestRunId: "run-taken" },
+      },
+      suggestions: [suggestionFixture()],
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    const needId = `${BOT_ID}:confirm-release`;
+    for (const testId of [
+      "bot-wait-answer-wait-pill-home",
+      `bot-need-open-${needId}`,
+      "bot-suggestion-start-suggestion-1",
+    ]) {
+      const tag = tagFor(html, testId);
+      expect(tag).toContain("min-w-16");
+      expect(tag).toContain("[&amp;_svg]:size-3.5");
+    }
+    expect(html).toContain("lucide-play size-3.5");
+    const needsStart = html.indexOf('data-testid="bot-home-needs-you"');
+    const suggestionsStart = html.indexOf('data-testid="bot-home-suggestions"');
+    expect(needsStart).toBeGreaterThan(-1);
+    expect(html.slice(needsStart, suggestionsStart)).not.toContain("hover:bg-accent/50");
+
+    expect(html).toContain("Worker · Taken over");
+    const itemTag =
+      /<button[^>]*data-testid="bot-home-item-item-active-home"[^>]*>[\s\S]*?<\/button>/.exec(
+        html,
+      )?.[0];
+    expect(itemTag).toBeDefined();
+    expect(itemTag).toContain("size-[22px]");
+    expect(itemTag).toContain("lucide-list-todo");
+    expect(itemTag!.indexOf("lucide-list-todo")).toBeLessThan(
+      itemTag!.indexOf("Review the three open dependency PRs"),
+    );
+    const stopTag = tagFor(html, `bot-home-worker-stop-${takenThread}`);
+    expect(stopTag).toContain("border-border/60");
+    expect(stopTag).toContain("bg-muted/40");
+    expect(stopTag).toContain("sm:border-transparent");
+    expect(stopTag).toContain("sm:bg-transparent");
+    expect(stopTag).toContain("sm:hover:bg-muted");
+  });
+
+  it("UX-P1-3: moves worker status badges to the metadata line and omits Running when taken over", () => {
+    const managedThread = ThreadId.make("thread-managed-list");
+    const takenThread = ThreadId.make("thread-taken-list");
+    const html = renderToStaticMarkup(
+      createElement(BotWorkerList, {
+        workers: [
+          worker({
+            threadId: managedThread,
+            title: "Fix the login state regression",
+            status: "running",
+          }),
+          worker({
+            threadId: takenThread,
+            title: "Check payment callback timeouts",
+            controlState: "user_taken_over",
+            status: "running",
+          }),
+        ],
+        controls: [],
+        bots: [botSummary()],
+        query: "",
+        status: "ready",
+        disabled: false,
+        error: null,
+        scanning: false,
+        workerError: null,
+        busy: false,
+        environmentLabels: new Map([[ENVIRONMENT_ID, "Mac Mini"]]),
+        onQueryChange: noop,
+        onRetry: noop,
+        onScan: noop,
+        onTakeOver: noop,
+        onHandBack: noop,
+      }),
+    );
+    const rowFor = (threadId: ThreadId): string => {
+      const start = html.indexOf(`data-testid="worker-row-${threadId}"`);
+      expect(start).toBeGreaterThan(-1);
+      return html.slice(start, html.indexOf("</li>", start));
+    };
+    const managedRow = rowFor(managedThread);
+    const takenRow = rowFor(takenThread);
+    expect(managedRow).toContain('data-testid="worker-run-status-thread-managed-list"');
+    expect(managedRow).toContain("Running");
+    expect(takenRow).toContain('data-testid="worker-control-state-thread-taken-list"');
+    expect(takenRow).toContain("Taken over");
+    expect(takenRow).not.toContain('data-testid="worker-run-status-thread-taken-list"');
+    const titleLine = takenRow.slice(0, takenRow.indexOf("</div>"));
+    expect(titleLine).not.toContain("worker-control-state-");
+    expect(takenRow.indexOf("Taken over")).toBeGreaterThan(takenRow.indexOf("Mac Mini"));
+  });
+
+  it("UX-P1-5: shows pending sync instead of Saved when a Home write intent targets the active file", () => {
+    const base = { loading: false, baseRevision: 2, dirty: false };
+    expect(botMemoryEditorStatus({ ...base, pendingWriteForActiveFile: true })).toBe(
+      "pending_sync",
+    );
+    expect(botMemoryEditorStatus({ ...base, pendingWriteForActiveFile: false })).toBe("saved");
+    expect(botMemoryEditorStatus({ ...base, dirty: true, pendingWriteForActiveFile: true })).toBe(
+      "unsaved",
+    );
+    expect(botMemoryEditorStatus({ ...base, loading: true, pendingWriteForActiveFile: true })).toBe(
+      "loading",
+    );
+    expect(
+      botMemoryEditorStatus({ ...base, baseRevision: null, pendingWriteForActiveFile: true }),
+    ).toBe("needs_load");
+    expect(
+      renderToStaticMarkup(
+        createElement(BotMemoryEditorStatusText, {
+          path: "MEMORY.md" as BotHomeWriteIntentView["path"],
+          status: "pending_sync",
+        }),
+      ),
+    ).toContain("No unsaved edits · pending sync");
+    expect(
+      renderToStaticMarkup(
+        createElement(BotMemoryEditorStatusText, {
+          path: "MEMORY.md" as BotHomeWriteIntentView["path"],
+          status: "saved",
+        }),
+      ),
+    ).toContain("Saved");
+  });
+
+  it("UX-P1-1/4/9: stacks the recorded Home with its machine name, self-starts Save purpose, and shows one undelivered status", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      coordinatorState: coordinatorStateFixture({
+        recordedHomeMachineId: String(TARGET_ENVIRONMENT_ID),
+        activeMachineId: String(ENVIRONMENT_ID),
+      }),
+      undeliveredResults: [
+        {
+          outcomeId: "outcome-1",
+          consumerKind: "chat",
+          resultState: "failed",
+          deliveryState: "waiting_for_review",
+          finalText: null,
+          errorCode: "connector_send_failed",
+          errorMessage: "Telegram rejected the reply.",
+          settledAt: T0,
+          updatedAt: T0,
+        },
+      ],
+    };
+    const html = renderWithSession(
+      createElement(BotMachineAuthorityPanel, {
+        controller,
+        bot: botRecord(),
+        environmentId: ENVIRONMENT_ID,
+        machines: [
+          {
+            environmentId: TARGET_ENVIRONMENT_ID,
+            label: "dev",
+            connected: true,
+            machine: "server",
+          },
+        ],
+      }),
+    );
+    expect(html).toContain('data-testid="bot-home-authority-recorded"');
+    expect(html).toContain("dev");
+    expect(html).toContain("break-all");
+    expect(html).toContain(String(TARGET_ENVIRONMENT_ID));
+    const savePurposeStart = html.indexOf(">Save purpose<");
+    expect(savePurposeStart).toBeGreaterThan(-1);
+    const savePurposeWrapper = html.lastIndexOf('<div class="self-start">', savePurposeStart);
+    expect(savePurposeWrapper).toBeGreaterThan(-1);
+    const savePurposeMarkup = html.slice(savePurposeWrapper, savePurposeStart);
+    expect(savePurposeMarkup).toContain("<button");
+    expect(savePurposeMarkup).not.toContain("</div>");
+
+    const undeliveredStart = html.indexOf('data-testid="bot-undelivered-outcome-1"');
+    expect(undeliveredStart).toBeGreaterThan(-1);
+    const undeliveredRow = html.slice(undeliveredStart, html.indexOf("</li>", undeliveredStart));
+    expect(undeliveredRow).toContain("Automatic delivery gave up; a review is needed");
+    expect(undeliveredRow).not.toContain(">Failed<");
+    expect(undeliveredRow.match(/data-slot="badge"/g) ?? []).toHaveLength(1);
+  });
+
+  it("UX-P1-10/11: dims Memory Upkeep controls while off and keeps Delete visibly destructive", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord({ timeZone: "Asia/Shanghai" }),
+      proactive: proactiveSettingsFixture({
+        lookAround: { enabled: true, schedule: "0 9 * * *", focus: "release risks" },
+        tidyUp: { enabled: false, schedule: "0 3 * * *" },
+      }),
+      automations: [automationFixture()],
+    };
+    const html = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller, botId: BOT_ID }),
+    );
+    const wrapTag =
+      /<div[^>]*data-testid="bot-proactive-tidy-schedule-wrap"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(wrapTag).toContain("opacity-50");
+    expect(wrapTag).toContain("pointer-events-none");
+    const presetTag = tagFor(html, "bot-proactive-tidy-schedule-preset-daily");
+    expect(presetTag).toMatch(/\sdisabled(?:=|\s|>)/);
+    const tidyNowTag = tagFor(html, "bot-proactive-tidy-now");
+    expect(tidyNowTag).not.toMatch(/\sdisabled(?:=|\s|>)/);
+    const deleteTag = tagFor(html, "bot-automation-delete-auto-1");
+    expect(deleteTag).toContain("text-destructive");
+    expect(deleteTag).toContain("hover:text-destructive");
+
+    const enabledHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, {
+        controller: {
+          ...controller,
+          proactive: proactiveSettingsFixture({
+            lookAround: { enabled: true, schedule: "0 9 * * *", focus: "release risks" },
+            tidyUp: { enabled: true, schedule: "0 3 * * *" },
+          }),
+        },
+        botId: BOT_ID,
+      }),
+    );
+    const enabledWrapTag =
+      /<div[^>]*data-testid="bot-proactive-tidy-schedule-wrap"[^>]*>/.exec(enabledHtml)?.[0] ?? "";
+    expect(enabledWrapTag).not.toContain("opacity-50");
+    expect(tagFor(enabledHtml, "bot-proactive-tidy-schedule-preset-daily")).not.toMatch(
+      /\sdisabled(?:=|\s|>)/,
+    );
+  });
+
+  it("UX-P2-2: frames Ceramic/Plush as a segmented track, hides the picker hint while open, and pads the dialog body", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            OwnerWindowContext,
+            { value: window },
+            createElement(BotCreateDialog, {
+              open: true,
+              templates: [],
+              machines: [],
+              onOpenChange: noop,
+              onSubmit: async () => ({ ok: true }),
+            }),
+          ),
+        );
+      });
+      const panel = document.querySelector('[data-slot="dialog-panel"]');
+      expect(panel?.querySelector(".pb-4")).not.toBeNull();
+      expect(document.body.textContent).toContain(
+        "Click the mascot to pick its material, shape and glaze.",
+      );
+      const toggle = document.querySelector<HTMLButtonElement>(
+        '[data-testid="bot-create-mascot-toggle"]',
+      );
+      expect(toggle).not.toBeNull();
+      await act(async () => {
+        toggle?.click();
+      });
+      expect(document.querySelector('[data-testid="bot-create-mascot-picker"]')).not.toBeNull();
+      const materialGroup = document.querySelector('[role="group"][aria-label="Mascot material"]');
+      expect(materialGroup?.className).toContain("inline-flex rounded-lg bg-muted/70 p-0.5");
+      expect(document.body.textContent).not.toContain(
+        "Click the mascot to pick its material, shape and glaze.",
+      );
+    } catch (error) {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+      throw error;
+    }
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
   });
 });

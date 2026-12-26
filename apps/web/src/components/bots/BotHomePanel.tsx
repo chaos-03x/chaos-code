@@ -9,23 +9,28 @@ import type {
 } from "@t3tools/contracts";
 import {
   botIsApprovalWaitKind,
-  botItemStatusLabel,
+  botMascotAvatarKey,
   botWaitKindLabel,
   isBotWorkerActiveRunStatus,
   safeSuggestionLink,
   suggestionLinkLabel,
+  type BotMascotState,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
+  ArchiveIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   ClockIcon,
+  EllipsisIcon,
   ExternalLinkIcon,
-  InboxIcon,
-  LightbulbIcon,
-  MessagesSquareIcon,
+  ListTodoIcon,
+  MessageSquareIcon,
   PlayIcon,
   PlusIcon,
+  RotateCcwIcon,
   SendIcon,
   ServerIcon,
   SettingsIcon,
@@ -33,20 +38,31 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
+import { readThreadTurnItems } from "~/state/entities";
 import { cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
-import { BotMascot } from "./BotMascot";
-import { workerModelBranchMeta, workerRunStatusVariant } from "./BotWorkerList";
+import {
+  BotMascot,
+  botMascotStarTransferringFromStar,
+  botMascotStateFromWorkerStatus,
+  botMascotWorkerAvatarId,
+  buildBotMascotObservedEvents,
+  resolveBotMascotActivityFromTurnItems,
+  useBotMascotEventCoordinator,
+  useBotMascotReducedMotion,
+} from "./BotMascot";
+import { ChaosBrandMascot } from "./ChaosBrandMascot";
+import { workerDisplayStatus } from "./BotWorkerList";
 import {
   botChatThreadRef,
   botThreadBindingBelongsToHome,
@@ -90,16 +106,20 @@ export function BotMachineSwitcher({
   botId,
   machines,
   compact = false,
+  variant = "default",
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
   readonly machines: ReadonlyArray<BotMachineOption>;
   readonly compact?: boolean;
+  readonly variant?: "default" | "inline";
 }) {
   const gt = useGT();
   const [busy, setBusy] = useState<string | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [lastTarget, setLastTarget] = useState<EnvironmentId | null>(null);
+  const [inlineOpen, setInlineOpen] = useState(false);
+  const [pendingTarget, setPendingTarget] = useState<EnvironmentId | null>(null);
 
   const coordinator =
     controller.coordinatorState?.botId === botId ? controller.coordinatorState : null;
@@ -133,14 +153,36 @@ export function BotMachineSwitcher({
     label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
   }));
 
-  const moveTo = async (target: EnvironmentId) => {
-    if (busy !== null || target.length === 0 || target === activeMachineId) return;
+  const validateMoveTarget = (target: EnvironmentId): boolean => {
+    if (busy !== null || target.length === 0 || target === activeMachineId) return false;
     const targetMachine = machines.find((machine) => machine.environmentId === target);
     if (targetMachine !== undefined && !targetMachine.connected) {
       setMoveError(gt`That machine is offline. Choose a connected machine.`);
       setLastTarget(null);
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const performMove = async (target: EnvironmentId) => {
+    setBusy("move");
+    setMoveError(null);
+    setLastTarget(target);
+    const result = await useBotsStore.getState().moveBot(botId, {
+      targetEnvironmentId: target,
+      expectedEpoch: coordinator?.activeEpoch ?? null,
+    });
+    if (!result.ok) {
+      setMoveError(result.error.message);
+    } else if (variant === "inline") {
+      setPendingTarget(null);
+      setInlineOpen(false);
+    }
+    setBusy(null);
+  };
+
+  const moveTo = async (target: EnvironmentId) => {
+    if (!validateMoveTarget(target)) return;
     if (activeWorkers.length > 0) {
       const confirmed =
         (await requestConfirmDialog(
@@ -149,15 +191,17 @@ export function BotMachineSwitcher({
         )) === true;
       if (!confirmed) return;
     }
-    setBusy("move");
-    setMoveError(null);
-    setLastTarget(target);
-    const result = await useBotsStore.getState().moveBot(botId, {
-      targetEnvironmentId: target,
-      expectedEpoch: coordinator?.activeEpoch ?? null,
-    });
-    if (!result.ok) setMoveError(result.error.message);
-    setBusy(null);
+    await performMove(target);
+  };
+
+  const requestInlineMove = (target: EnvironmentId) => {
+    if (!validateMoveTarget(target)) return;
+    if (activeWorkers.length > 0) {
+      setPendingTarget(target);
+      setMoveError(null);
+      return;
+    }
+    void performMove(target);
   };
 
   const cancel = async () => {
@@ -180,6 +224,232 @@ export function BotMachineSwitcher({
     if (!result.ok) setMoveError(result.error.message);
     setBusy(null);
   };
+
+  const moveErrorBlock =
+    moveError !== null ? (
+      <div
+        data-testid="bot-machine-move-error"
+        className="flex flex-wrap items-center gap-1.5 text-destructive text-2xs"
+      >
+        <CircleAlertIcon aria-hidden className="size-3 shrink-0" />
+        <span>
+          {gt`Could not move this Bot.`} {moveError}
+        </span>
+        {lastTarget !== null ? (
+          <Button
+            type="button"
+            size="micro"
+            variant="outline"
+            disabled={busy !== null}
+            onClick={() => {
+              if (variant === "inline") requestInlineMove(lastTarget);
+              else void moveTo(lastTarget);
+            }}
+          >
+            {gt`Retry`}
+          </Button>
+        ) : null}
+      </div>
+    ) : null;
+
+  const recoveringBlock =
+    isRecovering && coordinator !== null ? (
+      <div
+        data-testid="bot-switch-recovering"
+        className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-1.5 text-2xs"
+      >
+        <span className="min-w-0 flex-1 text-warning-foreground">
+          {gt`This Bot needs to be reconfirmed on its machine before it can continue.`}
+        </span>
+        {reconfirmTarget !== null ? (
+          <Button
+            type="button"
+            size="micro"
+            variant="outline"
+            data-testid="bot-switch-reconfirm"
+            disabled={busy !== null}
+            onClick={() => void reconfirm()}
+          >
+            {busy === "reconfirm" ? <Spinner size="xs" /> : null}
+            {gt`Reconfirm`}
+          </Button>
+        ) : (
+          <span className="text-muted-foreground text-2xs">{gt`Choose a real machine first.`}</span>
+        )}
+      </div>
+    ) : null;
+
+  const pausedBlock =
+    pendingSwitchId !== null ? (
+      <div
+        data-testid="bot-switch-paused"
+        className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-2xs"
+      >
+        <span className="min-w-0 flex-1 text-muted-foreground">
+          {gt`A machine move is paused. Cancel it to keep using the Bot on its machine.`}
+        </span>
+        <Button
+          type="button"
+          size="micro"
+          variant="outline"
+          data-testid="bot-switch-cancel"
+          disabled={busy !== null}
+          onClick={() => void cancel()}
+        >
+          {busy === "cancel" ? <Spinner size="xs" /> : null}
+          {gt`Cancel switch`}
+        </Button>
+      </div>
+    ) : null;
+
+  if (variant === "inline") {
+    const selectedLabel = selectedMachine?.label ?? gt`Choose a machine`;
+    const pendingMachine =
+      pendingTarget === null
+        ? null
+        : (machines.find((machine) => machine.environmentId === pendingTarget) ?? null);
+    return (
+      <span data-testid="bot-machine-switcher-wrap" className="inline-flex min-w-0">
+        <Popover
+          open={inlineOpen}
+          onOpenChange={(open) => {
+            setInlineOpen(open);
+            if (!open) {
+              setPendingTarget(null);
+              setMoveError(null);
+            }
+          }}
+        >
+          <PopoverTrigger
+            render={
+              <button
+                type="button"
+                data-testid="bot-machine-switcher"
+                aria-label={gt`Run on machine`}
+                disabled={machines.length === 0}
+                className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-0.5 rounded-md px-1 py-0.5 font-medium text-muted-foreground text-xs transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 aria-expanded:bg-accent aria-expanded:text-foreground"
+              />
+            }
+          >
+            <span className="truncate">{selectedLabel}</span>
+            {busy === "move" ? (
+              <Spinner size="xs" tone="muted" />
+            ) : (
+              <ChevronDownIcon aria-hidden className="size-3 shrink-0 opacity-70" />
+            )}
+          </PopoverTrigger>
+          <PopoverPopup
+            side="bottom"
+            align="start"
+            sideOffset={6}
+            width="md"
+            padding="compact"
+            aria-label={gt`Switch machine`}
+          >
+            <div className="flex flex-col gap-1.5" data-testid="bot-machine-switcher-popover">
+              <div className="flex flex-col gap-0.5 px-1.5 pt-0.5">
+                <span className="font-medium text-2xs text-muted-foreground uppercase tracking-wide">
+                  {gt`Run on`}
+                </span>
+                <span className="font-semibold text-xs">{gt`Switch machine`}</span>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label={gt`Choose a machine`}
+                className="flex flex-col gap-0.5"
+              >
+                {machines.map((machine) => {
+                  const current = machine.environmentId === activeMachineId;
+                  const isPending = pendingTarget === machine.environmentId;
+                  return (
+                    <button
+                      key={machine.environmentId}
+                      type="button"
+                      role="radio"
+                      aria-checked={current}
+                      data-testid={`bot-machine-option-${machine.environmentId}`}
+                      disabled={!canSwitch || !machine.connected || busy !== null}
+                      onClick={() => {
+                        if (current) {
+                          setInlineOpen(false);
+                          return;
+                        }
+                        requestInlineMove(machine.environmentId);
+                      }}
+                      className={cn(
+                        "flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-50 sm:min-h-10",
+                        current && "bg-muted/60",
+                        isPending && "bg-primary/10 ring-1 ring-primary/30",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
+                          current && "bg-primary/10 text-primary",
+                        )}
+                      >
+                        <EnvironmentMachineIcon kind={machine.machine} className="size-3.5" />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-medium">{machine.label}</span>
+                      <span className="shrink-0 text-2xs text-muted-foreground">
+                        {current ? (
+                          <CheckIcon aria-hidden className="size-3.5 text-primary" />
+                        ) : !machine.connected ? (
+                          gt`Offline`
+                        ) : (
+                          gt`Switch`
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {activeWorkers.length > 0 && canSwitch ? (
+                <Alert variant="warning" size="compact" data-testid="bot-machine-activity-warning">
+                  <CircleAlertIcon />
+                  <AlertDescription>
+                    {gt`This Bot has active work. Moving it may pause that work until the move finishes.`}
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+              {moveErrorBlock}
+              {recoveringBlock}
+              {pausedBlock}
+              {pendingTarget !== null && pendingMachine !== null && canSwitch ? (
+                <div
+                  data-testid="bot-machine-inline-confirm"
+                  className="flex items-center justify-end gap-1.5 px-1 pb-0.5"
+                >
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost-muted"
+                    disabled={busy !== null}
+                    onClick={() => setPendingTarget(null)}
+                  >
+                    {gt`Cancel`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    data-testid="bot-machine-inline-confirm-move"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      if (pendingTarget !== null) void performMove(pendingTarget);
+                    }}
+                  >
+                    {busy === "move" ? <Spinner size="xs" /> : null}
+                    {gt`Move to ${{ machine: pendingMachine.label }}`}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </PopoverPopup>
+        </Popover>
+      </span>
+    );
+  }
 
   return (
     <div className="flex min-w-0 flex-col gap-1.5" data-testid="bot-machine-switcher-wrap">
@@ -229,78 +499,9 @@ export function BotMachineSwitcher({
         </p>
       ) : null}
 
-      {moveError !== null ? (
-        <div
-          data-testid="bot-machine-move-error"
-          className="flex flex-wrap items-center gap-1.5 text-destructive text-2xs"
-        >
-          <CircleAlertIcon aria-hidden className="size-3 shrink-0" />
-          <span>
-            {gt`Could not move this Bot.`} {moveError}
-          </span>
-          {lastTarget !== null ? (
-            <Button
-              type="button"
-              size="micro"
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() => void moveTo(lastTarget)}
-            >
-              {gt`Retry`}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {isRecovering && coordinator !== null ? (
-        <div
-          data-testid="bot-switch-recovering"
-          className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-1.5 text-2xs"
-        >
-          <span className="min-w-0 flex-1 text-warning-foreground">
-            {gt`This Bot needs to be reconfirmed on its machine before it can continue.`}
-          </span>
-          {reconfirmTarget !== null ? (
-            <Button
-              type="button"
-              size="micro"
-              variant="outline"
-              data-testid="bot-switch-reconfirm"
-              disabled={busy !== null}
-              onClick={() => void reconfirm()}
-            >
-              {busy === "reconfirm" ? <Spinner size="xs" /> : null}
-              {gt`Reconfirm`}
-            </Button>
-          ) : (
-            <span className="text-muted-foreground text-2xs">
-              {gt`Choose a real machine first.`}
-            </span>
-          )}
-        </div>
-      ) : null}
-
-      {pendingSwitchId !== null ? (
-        <div
-          data-testid="bot-switch-paused"
-          className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-2xs"
-        >
-          <span className="min-w-0 flex-1 text-muted-foreground">
-            {gt`A machine move is paused. Cancel it to keep using the Bot on its machine.`}
-          </span>
-          <Button
-            type="button"
-            size="micro"
-            variant="outline"
-            data-testid="bot-switch-cancel"
-            disabled={busy !== null}
-            onClick={() => void cancel()}
-          >
-            {busy === "cancel" ? <Spinner size="xs" /> : null}
-            {gt`Cancel switch`}
-          </Button>
-        </div>
-      ) : null}
+      {moveErrorBlock}
+      {recoveringBlock}
+      {pausedBlock}
     </div>
   );
 }
@@ -338,24 +539,9 @@ function ownerEntryApprovalRank(entry: OwnerEntry): number {
   return ownerEntryIsApproval(entry) ? 0 : 1;
 }
 
-function itemStatusVariant(status: string): "secondary" | "warning" | "success" | "outline" {
-  switch (status) {
-    case "working":
-    case "running":
-    case "open":
-      return "secondary";
-    case "waiting":
-    case "needs_you":
-      return "warning";
-    case "done":
-    case "completed":
-      return "success";
-    case "cancelled":
-    case "canceled":
-      return "outline";
-    default:
-      return "outline";
-  }
+function waitKindMetaLabel(kind: string): string | null {
+  const label = botWaitKindLabel(kind);
+  return label === "Question for you" ? null : label;
 }
 
 function historyRoleLabel(gt: ReturnType<typeof useGT>, role: string): string {
@@ -389,6 +575,30 @@ function groupIncludesBot(group: BotGroupView, botId: BotId): boolean {
     );
   }
   return true;
+}
+
+function CompactActionPill({
+  variant = "default",
+  className,
+  ...props
+}: ComponentProps<"button"> & {
+  readonly variant?: "default" | "outline";
+}) {
+  return (
+    <button
+      type="button"
+      {...props}
+      className={cn(
+        "h-8 px-3 shrink-0 whitespace-nowrap",
+        "min-w-16 [&_svg]:size-3.5",
+        "relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border font-medium text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64",
+        variant === "outline"
+          ? "border-input bg-popover text-foreground shadow-xs/5 hover:bg-accent/50"
+          : "border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
+        className,
+      )}
+    />
+  );
 }
 
 export interface BotHomePanelProps {
@@ -433,6 +643,9 @@ export function BotHomePanel({
   const botCapable = useBotsSelector((state) => state.botCapableEnvironmentIds);
   const binding = findBotThreadBinding(controller.threadBindings, threadRef);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [showAllNeeds, setShowAllNeeds] = useState(false);
   const [answeringWaitId, setAnsweringWaitId] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState("");
@@ -462,6 +675,9 @@ export function BotHomePanel({
     setSyncedNoticeScope(noticeScope);
     setSuggestionNotice(null);
     setArchivedOpen(false);
+    setGroupsOpen(false);
+    setMenuOpen(false);
+    setResetConfirmOpen(false);
   }
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bound Bot's suggestions from the environment RPC
@@ -479,6 +695,156 @@ export function BotHomePanel({
     void useBotsStore.getState().selectBot(boundSelectionTarget);
   }, [boundSelectionTarget]);
 
+  const coordinatorBotId = binding?.botId ?? null;
+  const coordinatorBotSummary =
+    coordinatorBotId === null ? null : summaryForBinding(controller, coordinatorBotId);
+  const coordinatorWorkspaceMatches =
+    coordinatorBotId !== null &&
+    controller.selectedBotId === coordinatorBotId &&
+    controller.selectedBot !== null;
+  const coordinatorEnvironmentId =
+    controller.environmentId !== null ? String(controller.environmentId) : null;
+  const coordinatorWorkers =
+    coordinatorBotId === null
+      ? []
+      : controller.shell.workers.filter((worker) => worker.botId === coordinatorBotId);
+  const coordinatorWorkerRunStatus = (worker: (typeof coordinatorWorkers)[number]): string => {
+    const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
+    return run?.runStatus !== undefined && run.runStatus !== "unknown"
+      ? run.runStatus
+      : worker.status;
+  };
+  const coordinatorActiveWorkers = coordinatorWorkers.filter((worker) => {
+    const status = coordinatorWorkerRunStatus(worker);
+    if (worker.controlState === "user_taken_over") {
+      return status !== "completed" && status !== "failed" && status !== "idle";
+    }
+    return status === "running";
+  });
+  const coordinatorWaitingWorkers = coordinatorWorkers.filter((worker) => {
+    if (worker.controlState === "user_taken_over") return false;
+    const status = coordinatorWorkerRunStatus(worker);
+    return status === "waiting" || status === "needs_you";
+  });
+  const coordinatorWorkerEntries = coordinatorWorkers.flatMap((worker) => {
+    const threadId = worker.threadId;
+    if (!hasBotThreadId(threadId)) return [];
+    const key = `${worker.environmentId}:${threadId}`;
+    const workerId = controller.workerIds[key] ?? null;
+    const run = controller.workerRuns[key];
+    const avatarId = botMascotWorkerAvatarId(
+      String(worker.environmentId),
+      String(threadId),
+      workerId,
+    );
+    const displayStatus = workerDisplayStatus({
+      controlState: worker.controlState,
+      runStatus: run?.runStatus ?? "unknown",
+      workerStatus: worker.status,
+    });
+    return [{ worker, avatarId, workerId, key, run, displayStatus }];
+  });
+  const coordinatorWorkerByKey = new Map(
+    coordinatorWorkerEntries.map((entry) => [entry.key, entry] as const),
+  );
+  const coordinatorItems = coordinatorWorkspaceMatches ? controller.shell.items : [];
+  const coordinatorWaits = coordinatorWorkspaceMatches ? controller.waits : [];
+  const coordinatorOwnerNeeds =
+    coordinatorBotId === null
+      ? []
+      : controller.shell.needs.filter(
+          (need) => need.botId === coordinatorBotId && need.passive !== true,
+        );
+  const coordinatorPassiveNeeds =
+    coordinatorBotId === null
+      ? []
+      : controller.shell.needs.filter(
+          (need) => need.botId === coordinatorBotId && need.passive === true,
+        );
+  const coordinatorActiveWaits =
+    coordinatorBotId === null
+      ? []
+      : coordinatorWaits.filter(
+          (wait) => wait.status === "active" && String(wait.botId) === String(coordinatorBotId),
+        );
+  const coordinatorMainState: BotMascotState =
+    coordinatorBotSummary?.status === "paused" || coordinatorBotSummary?.status === "archived"
+      ? "paused"
+      : coordinatorOwnerNeeds.length > 0 || coordinatorActiveWaits.length > 0
+        ? "needs-you"
+        : coordinatorActiveWorkers.length > 0
+          ? "working"
+          : coordinatorWaitingWorkers.length > 0 || coordinatorPassiveNeeds.length > 0
+            ? "waiting"
+            : "idle";
+  const coordinatorEvents =
+    coordinatorEnvironmentId === null || coordinatorBotId === null
+      ? []
+      : buildBotMascotObservedEvents({
+          environmentId: coordinatorEnvironmentId,
+          botId: String(coordinatorBotId),
+          botStatus: coordinatorBotSummary?.status ?? null,
+          workers: coordinatorWorkerEntries.map(({ worker, avatarId, workerId, run }) => ({
+            avatarId,
+            workerId,
+            environmentId: String(worker.environmentId),
+            threadId: String(worker.threadId),
+            controlState: worker.controlState,
+            status: worker.status,
+            runStatus: run?.runStatus,
+            latestRunId: run?.latestRunId ?? null,
+          })),
+          actions: coordinatorWorkspaceMatches ? controller.actions : [],
+          comments: coordinatorWorkspaceMatches ? controller.comments : [],
+          items: coordinatorItems.map((item) => ({ id: item.id, status: item.status })),
+          waits: coordinatorWaits.map((wait) => ({ waitId: wait.waitId, status: wait.status })),
+          workerIdByThreadKey: controller.workerIds,
+        });
+  const coordinatorVisibleAvatars =
+    coordinatorEnvironmentId === null || coordinatorBotId === null
+      ? []
+      : [
+          botMascotAvatarKey(coordinatorEnvironmentId, String(coordinatorBotId)),
+          ...coordinatorWorkerEntries
+            .filter(({ worker }) => coordinatorActiveWorkers.includes(worker))
+            .map(({ avatarId }) => botMascotAvatarKey(coordinatorEnvironmentId, avatarId)),
+        ];
+  const coordinatorBots = [
+    ...(coordinatorBotId === null || coordinatorEnvironmentId === null
+      ? []
+      : [
+          {
+            environmentId: coordinatorEnvironmentId,
+            botId: String(coordinatorBotId),
+            state: coordinatorMainState,
+            activity: "focus" as const,
+          },
+        ]),
+    ...coordinatorWorkerEntries.map(({ worker, avatarId, run, displayStatus }) => ({
+      environmentId: coordinatorEnvironmentId ?? "",
+      botId: avatarId,
+      state: botMascotStateFromWorkerStatus(displayStatus),
+      activity: resolveBotMascotActivityFromTurnItems(
+        readThreadTurnItems({ environmentId: worker.environmentId, threadId: worker.threadId }),
+        { runId: run?.latestRunId ?? null },
+      ),
+    })),
+  ];
+  const reducedMotion = useBotMascotReducedMotion();
+  const coordinatorSnapshot = useBotMascotEventCoordinator({
+    enabled:
+      binding !== null &&
+      botCapable !== null &&
+      botCapable.length > 0 &&
+      coordinatorEnvironmentId !== null,
+    environmentId: coordinatorEnvironmentId,
+    hydrateKey: `${coordinatorBotId ?? ""}|${coordinatorWorkspaceMatches ? "workspace" : "empty"}`,
+    bots: coordinatorBots,
+    visibleAvatars: coordinatorVisibleAvatars,
+    events: coordinatorEvents,
+    reducedMotion,
+  });
+
   if (botCapable === null || botCapable.length === 0) return null;
 
   if (binding === null) {
@@ -492,6 +858,7 @@ export function BotHomePanel({
           data-testid="bot-home-empty"
           className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center"
         >
+          <ChaosBrandMascot size={44} className="mb-1 shrink-0" />
           <p className="text-muted-foreground text-xs">
             {gt`This thread is no longer linked to a Bot.`}
           </p>
@@ -569,25 +936,55 @@ export function BotHomePanel({
           : waitingWorkers.length > 0 || passiveNeeds.length > 0
             ? "waiting"
             : "idle";
-  const workingItem = activeItems[0] ?? null;
-  const activeWorker = activeWorkers[0] ?? null;
-  const activeWorkerTitle = activeWorker === null ? null : activeWorker.title?.trim() || null;
+  const coordinatorMainAvatarKey =
+    coordinatorEnvironmentId === null
+      ? null
+      : botMascotAvatarKey(coordinatorEnvironmentId, String(botId));
+  const mainCoordinatorSnapshot =
+    coordinatorMainAvatarKey === null
+      ? null
+      : (coordinatorSnapshot.bots[coordinatorMainAvatarKey] ?? null);
+  const mainCelebrating =
+    mainCoordinatorSnapshot !== null && mainCoordinatorSnapshot.celebration !== null;
+  const mainHandoff = mainCoordinatorSnapshot?.handoff ?? null;
+  const mainStar =
+    mainCoordinatorSnapshot === null
+      ? null
+      : botMascotStarTransferringFromStar(mainCoordinatorSnapshot.star);
+  const mainActivity = resolveBotMascotActivityFromTurnItems(readThreadTurnItems(threadRef));
+  const activeWorkCount = activeItems.length + activeWorkers.length;
+  const pendingSwitchId =
+    coordinator?.status === "paused_switching" ? coordinator.pendingSwitchId : null;
   const statusLine =
-    ownerEntries.length > 0
-      ? gt`Needs you`
-      : workingItem !== null
-        ? gt`Working on ${{ title: workingItem.title }}`
-        : activeWorker !== null
-          ? activeWorkerTitle !== null
-            ? gt`Working on ${{ title: activeWorkerTitle }}`
-            : gt`Working`
-          : gt`Idle`;
+    pendingSwitchId !== null
+      ? gt`Move paused`
+      : recovering
+        ? gt`Recovering`
+        : activeWorkCount > 0
+          ? gt`${{ count: activeWorkCount }} in progress`
+          : ownerEntries.length > 0
+            ? gt`Needs you`
+            : gt`Idle`;
+  const homeMachineId =
+    coordinator?.activeMachineId ??
+    controller.selectedBot?.defaultMachine ??
+    controller.environmentId ??
+    "";
+  const machineLabelFor = (environmentId: EnvironmentId): string =>
+    machineOptions.find((machine) => machine.environmentId === environmentId)?.label ??
+    String(environmentId);
   const groupsForBot = controller.groups.filter((group) => groupIncludesBot(group, botId));
   const openSuggestions = workspaceMatches
     ? controller.suggestions.filter(
         (suggestion) => suggestion.botId === botId && suggestion.status === "open",
       )
     : [];
+  const hasActiveSections =
+    ownerEntries.length > 0 ||
+    openSuggestions.length > 0 ||
+    activeWorkCount > 0 ||
+    waitingWorkers.length > 0 ||
+    passiveNeeds.length > 0;
   const historySegments =
     homeChat !== null && controller.chatHistoryChatId === homeChat.chatId
       ? controller.chatHistory
@@ -830,43 +1227,55 @@ export function BotHomePanel({
     else openSettings();
   };
   const touchButtonClass = "min-h-11 sm:min-h-0";
-
   return (
     <section
       data-testid="bot-home-panel"
       aria-label={gt`Bot home`}
       className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background text-foreground"
     >
-      <header className="flex shrink-0 flex-col gap-2 border-border/60 border-b px-3 py-2.5">
-        <div className="flex min-w-0 items-start gap-2">
+      <header className="flex shrink-0 items-center gap-2 border-border/60 border-b bg-background px-2.5 py-2 pl-3.5 sm:min-h-16">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <BotMascot
             botId={botId}
             mascot={bot.mascot ?? null}
             name={bot.name}
-            state={mascotState}
-            size={64}
+            state={mainCelebrating ? "done" : mascotState}
+            activity={mainActivity}
+            handoffHint={mainHandoff}
+            celebrating={mainCelebrating}
+            starTransferring={mainStar}
+            size={44}
             allowPointerGaze
             label={gt`${{ name: bot.name }} mascot`}
             className="shrink-0"
           />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="flex min-w-0 items-center gap-1.5 font-semibold text-sm">
-              <span className="truncate">{bot.name}</span>
-              {recovering ? (
-                <Badge size="sm" variant="warning">
-                  {gt`Recovering`}
-                </Badge>
-              ) : null}
+          <div className="flex min-w-0 flex-1 flex-col gap-px">
+            <span className="truncate font-semibold text-sm leading-tight tracking-tight">
+              {bot.name}
             </span>
-            <span data-testid="bot-home-status" className="truncate text-muted-foreground text-xs">
-              {statusLine}
-            </span>
+            <div className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
+              <BotMachineSwitcher
+                controller={controller}
+                botId={botId}
+                machines={machineOptions}
+                compact
+                variant="inline"
+              />
+              <span aria-hidden="true" className="text-muted-foreground/70">
+                ·
+              </span>
+              <span data-testid="bot-home-status" className="min-w-0 truncate">
+                {statusLine}
+              </span>
+            </div>
           </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
           <SharedTooltipTrigger
             render={
               <Button
                 type="button"
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost-muted"
                 aria-label={gt`Bot settings`}
                 data-testid="bot-home-settings"
@@ -878,14 +1287,118 @@ export function BotHomePanel({
             }
             label={gt`Bot settings`}
           />
-        </div>
-        <div className="min-w-0 w-full">
-          <BotMachineSwitcher
-            controller={controller}
-            botId={botId}
-            machines={machineOptions}
-            compact
-          />
+          <Popover
+            open={menuOpen}
+            onOpenChange={(open) => {
+              setMenuOpen(open);
+              if (!open) setResetConfirmOpen(false);
+            }}
+          >
+            <PopoverTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost-muted"
+                  aria-label={gt`More actions`}
+                  title={gt`More`}
+                  data-testid="bot-home-more"
+                />
+              }
+            >
+              <EllipsisIcon />
+            </PopoverTrigger>
+            <PopoverPopup
+              align="end"
+              sideOffset={6}
+              width="sm"
+              padding="compact"
+              role={resetConfirmOpen ? "dialog" : "menu"}
+              aria-label={resetConfirmOpen ? gt`Reset home chat?` : gt`More actions`}
+            >
+              {resetConfirmOpen ? (
+                <div
+                  className="flex flex-col gap-2 px-1 py-0.5"
+                  data-testid="bot-home-reset-confirm-view"
+                >
+                  <p className="flex items-center gap-1.5 font-semibold text-destructive text-xs">
+                    <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />
+                    {gt`Reset home chat?`}
+                  </p>
+                  <p className="text-2xs text-muted-foreground leading-relaxed">
+                    {gt`All messages in the home chat will be cleared and restored to the initial greeting. This cannot be undone.`}
+                  </p>
+                  <div className="flex items-center justify-end gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() => setResetConfirmOpen(false)}
+                    >
+                      {gt`Cancel`}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="destructive"
+                      data-testid="bot-home-reset-confirm"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setResetConfirmOpen(false);
+                        void resetHome();
+                      }}
+                    >
+                      {busy === "reset-home" ? <Spinner size="xs" /> : null}
+                      {gt`Reset`}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="bot-home-archived-history"
+                    aria-expanded={archivedOpen}
+                    disabled={homeChat === null}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      toggleArchivedHistory();
+                    }}
+                    className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left text-foreground text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 sm:min-h-10"
+                  >
+                    <ArchiveIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="flex min-w-0 flex-1 flex-col gap-px">
+                      <span className="font-medium">
+                        {archivedOpen ? gt`Hide archived history` : gt`Archived History`}
+                      </span>
+                      <span className="text-2xs text-muted-foreground">
+                        {gt`Keep the record and hide it from Chats`}
+                      </span>
+                    </span>
+                  </button>
+                  <div role="separator" className="mx-1 my-1 h-px bg-border" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="bot-home-reset-home"
+                    disabled={busy !== null || homeChat === null}
+                    onClick={() => setResetConfirmOpen(true)}
+                    className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left text-destructive text-xs outline-none hover:bg-destructive/8 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 sm:min-h-10"
+                  >
+                    <RotateCcwIcon aria-hidden className="size-3.5 shrink-0" />
+                    <span className="flex min-w-0 flex-1 flex-col gap-px">
+                      <span className="font-medium">{gt`Reset Home`}</span>
+                      <span className="text-2xs text-muted-foreground">
+                        {gt`Clear the home chat and restore the greeting`}
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              )}
+            </PopoverPopup>
+          </Popover>
         </div>
       </header>
 
@@ -911,661 +1424,732 @@ export function BotHomePanel({
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
-        {controller.notice !== null ? (
-          <Alert variant="info" size="compact" data-testid="bot-home-notice">
-            <CircleAlertIcon />
-            <AlertDescription>{controller.notice}</AlertDescription>
-            <AlertAction>
-              <Button
-                type="button"
-                size="icon-micro"
-                variant="ghost-muted"
-                aria-label={gt`Dismiss notice`}
-                onClick={() => useBotsStore.getState().setNotice(null)}
-              >
-                <XIcon />
-              </Button>
-            </AlertAction>
-          </Alert>
-        ) : null}
-        {actionError !== null ? (
-          <Alert variant="error" size="compact" data-testid="bot-home-action-error">
-            <CircleAlertIcon />
-            <AlertDescription>{actionError.message}</AlertDescription>
-            <AlertAction>
-              <Button
-                type="button"
-                size="micro"
-                variant="outline"
-                data-testid="bot-home-action-retry"
-                disabled={busy !== null}
-                onClick={() => {
-                  const retry = actionError.retry;
-                  setActionError(null);
-                  retry();
-                }}
-              >
-                {gt`Retry`}
-              </Button>
-            </AlertAction>
-          </Alert>
-        ) : null}
-        {suggestionNotice !== null ? (
-          <Alert variant="success" size="compact" data-testid="bot-home-suggestion-started">
-            <CheckIcon />
-            <AlertDescription>
-              {gt`Started`} "{suggestionNotice.title}"
-            </AlertDescription>
-            <AlertAction>
-              <Button
-                type="button"
-                size="micro"
-                variant="outline"
-                data-testid="bot-home-suggestion-open-chat"
-                onClick={() => openStartedSuggestionChat(suggestionNotice.startedThreadId)}
-              >
-                {gt`Open chat`}
-              </Button>
-            </AlertAction>
-          </Alert>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-5">
+        {controller.notice !== null || actionError !== null || suggestionNotice !== null ? (
+          <div className="flex flex-col gap-2 py-2">
+            {controller.notice !== null ? (
+              <Alert variant="info" size="compact" data-testid="bot-home-notice">
+                <CircleAlertIcon />
+                <AlertDescription>{controller.notice}</AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    size="icon-micro"
+                    variant="ghost-muted"
+                    aria-label={gt`Dismiss notice`}
+                    onClick={() => useBotsStore.getState().setNotice(null)}
+                  >
+                    <XIcon />
+                  </Button>
+                </AlertAction>
+              </Alert>
+            ) : null}
+            {actionError !== null ? (
+              <Alert variant="error" size="compact" data-testid="bot-home-action-error">
+                <CircleAlertIcon />
+                <AlertDescription>{actionError.message}</AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    data-testid="bot-home-action-retry"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      const retry = actionError.retry;
+                      setActionError(null);
+                      retry();
+                    }}
+                  >
+                    {gt`Retry`}
+                  </Button>
+                </AlertAction>
+              </Alert>
+            ) : null}
+            {suggestionNotice !== null ? (
+              <Alert variant="success" size="compact" data-testid="bot-home-suggestion-started">
+                <CheckIcon />
+                <AlertDescription>
+                  {gt`Started`} "{suggestionNotice.title}"
+                </AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    data-testid="bot-home-suggestion-open-chat"
+                    onClick={() => openStartedSuggestionChat(suggestionNotice.startedThreadId)}
+                  >
+                    {gt`Open chat`}
+                  </Button>
+                </AlertAction>
+              </Alert>
+            ) : null}
+          </div>
         ) : null}
 
         {!workspaceMatches ? (
           <div
             data-testid="bot-home-loading"
-            className="flex items-center gap-2 px-1 py-4 text-muted-foreground text-xs"
+            className="flex items-center gap-2 px-2 py-4 text-muted-foreground text-xs"
           >
             <Spinner size="xs" tone="muted" />
             <span>{gt`Loading Bot…`}</span>
           </div>
         ) : (
           <>
-            <section className="flex flex-col gap-2" data-testid="bot-home-needs-you">
-              <div className="flex items-center gap-1.5">
-                <InboxIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="font-medium text-xs">{gt`Needs you`}</h2>
-                {ownerEntries.length > 0 ? (
-                  <Badge size="sm" variant="warning">
-                    {ownerEntries.length}
-                  </Badge>
-                ) : null}
+            {!hasActiveSections ? (
+              <div
+                data-testid="bot-home-idle"
+                className="flex flex-col items-center px-4 pt-7 pb-3.5 text-center"
+              >
+                <BotMascot
+                  botId={botId}
+                  mascot={bot.mascot ?? null}
+                  name={bot.name}
+                  state={
+                    mainCelebrating ? "done" : mascotState === "idle" ? "greeting" : mascotState
+                  }
+                  activity={mainActivity}
+                  handoffHint={mainHandoff}
+                  celebrating={mainCelebrating}
+                  starTransferring={mainStar}
+                  size={64}
+                  className="mb-2.5 shrink-0"
+                />
+                <p className="font-semibold text-base leading-snug tracking-tight">
+                  {gt`Hi, I'm ${{ name: bot.name }}`}
+                </p>
+                <p className="mt-1 max-w-72 text-muted-foreground text-xs leading-relaxed">
+                  {gt`Nothing needs you right now. Send a message to get started.`}
+                </p>
               </div>
-              {ownerEntries.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`Nothing needs you right now.`}</p>
-              ) : (
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {visibleOwnerEntries.map((entry) => {
-                    if (entry.type === "wait") {
-                      const wait = entry.wait;
-                      const answering = answeringWaitId === wait.waitId;
-                      const isBusy = busy !== null;
-                      const isApproval = botIsApprovalWaitKind(wait.kind);
+            ) : null}
+
+            <div className="flex flex-col divide-y divide-border/60">
+              {ownerEntries.length > 0 ? (
+                <section className="flex flex-col gap-1 py-3" data-testid="bot-home-needs-you">
+                  <div className="flex items-center gap-1.5 px-2 pb-1">
+                    <h2 className="font-medium text-muted-foreground text-xs">{gt`Needs you`}</h2>
+                    <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary/10 px-1.5 text-2xs text-primary tabular-nums leading-5">
+                      {ownerEntries.length}
+                    </span>
+                  </div>
+                  <ul className="flex flex-col gap-0.5">
+                    {visibleOwnerEntries.map((entry) => {
+                      if (entry.type === "wait") {
+                        const wait = entry.wait;
+                        const answering = answeringWaitId === wait.waitId;
+                        const isBusy = busy !== null;
+                        const isApproval = botIsApprovalWaitKind(wait.kind);
+                        const kindLabel = waitKindMetaLabel(wait.kind);
+                        return (
+                          <li
+                            key={entry.key}
+                            data-testid={`bot-need-${wait.waitId}`}
+                            className="flex min-w-0 flex-col gap-1.5"
+                          >
+                            <div className="group relative flex min-w-0 items-center gap-2 rounded-xl px-2 py-2">
+                              <button
+                                type="button"
+                                data-testid={`bot-wait-open-${wait.waitId}`}
+                                disabled={isBusy}
+                                onClick={() => openChatById(wait.chatId)}
+                                className="flex min-h-11 min-w-0 flex-1 flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring sm:min-h-0"
+                              >
+                                <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                  {wait.reason}
+                                </span>
+                                {kindLabel !== null ? (
+                                  <span className="text-2xs text-muted-foreground">
+                                    {kindLabel}
+                                  </span>
+                                ) : null}
+                              </button>
+                              <div className="relative z-10 flex shrink-0 items-center gap-1">
+                                {isApproval ? (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost-muted"
+                                      data-testid={`bot-wait-reject-${wait.waitId}`}
+                                      className={touchButtonClass}
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        void answerWait(wait.waitId, { kind: "reject" })
+                                      }
+                                    >
+                                      {gt`Reject`}
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="default"
+                                      data-testid={`bot-wait-approve-${wait.waitId}`}
+                                      className={touchButtonClass}
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        void answerWait(wait.waitId, { kind: "approve" })
+                                      }
+                                    >
+                                      {busy === `wait:${wait.waitId}:approve` ? (
+                                        <Spinner size="xs" />
+                                      ) : (
+                                        <CheckIcon />
+                                      )}
+                                      {gt`Approve`}
+                                    </Button>
+                                  </>
+                                ) : (
+                                  <CompactActionPill
+                                    variant="default"
+                                    data-testid={`bot-wait-answer-${wait.waitId}`}
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setAnsweringWaitId(answering ? null : wait.waitId);
+                                      setAnswerText("");
+                                    }}
+                                  >
+                                    {gt`Answer`}
+                                  </CompactActionPill>
+                                )}
+                              </div>
+                            </div>
+                            {!isApproval && answering ? (
+                              <div className="flex items-end gap-1.5 px-2">
+                                <Input
+                                  value={answerText}
+                                  disabled={isBusy}
+                                  onChange={(event) => setAnswerText(event.currentTarget.value)}
+                                  placeholder={gt`Answer the Bot`}
+                                  aria-label={gt`Wait answer`}
+                                  onKeyDown={(event) => {
+                                    if (event.key !== "Enter") return;
+                                    event.preventDefault();
+                                    const text = answerText.trim();
+                                    if (text.length > 0 && !isBusy) {
+                                      void answerWait(wait.waitId, { kind: "answer", text });
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  aria-label={gt`Send answer`}
+                                  className={touchButtonClass}
+                                  data-testid={`bot-wait-answer-submit-${wait.waitId}`}
+                                  disabled={isBusy || answerText.trim().length === 0}
+                                  onClick={() => {
+                                    const text = answerText.trim();
+                                    if (text.length > 0) {
+                                      void answerWait(wait.waitId, { kind: "answer", text });
+                                    }
+                                  }}
+                                >
+                                  <SendIcon />
+                                </Button>
+                              </div>
+                            ) : null}
+                          </li>
+                        );
+                      }
+                      const need = entry.need;
+                      const kindLabel = waitKindMetaLabel(need.kind);
                       return (
                         <li
                           key={entry.key}
-                          data-testid={`bot-need-${wait.waitId}`}
-                          className="flex min-w-0 flex-col gap-1.5 py-2 text-xs first:pt-0"
+                          data-testid={`bot-need-${need.id}`}
+                          className="flex min-w-0 flex-col gap-1.5"
                         >
-                          <div className="flex min-w-0 items-start gap-2">
-                            <span className="min-w-0 flex-1 font-medium">{wait.reason}</span>
-                            <Badge size="sm" variant="outline">
-                              {botWaitKindLabel(wait.kind)}
-                            </Badge>
-                          </div>
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            {isApproval ? (
-                              <>
-                                <Button
-                                  type="button"
-                                  size="micro"
-                                  variant="outline"
-                                  data-testid={`bot-wait-approve-${wait.waitId}`}
-                                  className={touchButtonClass}
-                                  disabled={isBusy}
-                                  onClick={() => void answerWait(wait.waitId, { kind: "approve" })}
-                                >
-                                  {busy === `wait:${wait.waitId}:approve` ? (
-                                    <Spinner size="xs" />
-                                  ) : (
-                                    <CheckIcon />
-                                  )}
-                                  {gt`Approve`}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="micro"
-                                  variant="ghost-muted"
-                                  data-testid={`bot-wait-reject-${wait.waitId}`}
-                                  className={touchButtonClass}
-                                  disabled={isBusy}
-                                  onClick={() => void answerWait(wait.waitId, { kind: "reject" })}
-                                >
-                                  {gt`Reject`}
-                                </Button>
-                              </>
-                            ) : (
-                              <Button
-                                type="button"
-                                size="micro"
-                                variant="ghost-muted"
-                                data-testid={`bot-wait-answer-${wait.waitId}`}
-                                className={touchButtonClass}
-                                disabled={isBusy}
-                                onClick={() => {
-                                  setAnsweringWaitId(answering ? null : wait.waitId);
-                                  setAnswerText("");
-                                }}
+                          <div className="group relative flex min-w-0 items-center gap-2 rounded-xl px-2 py-2">
+                            <button
+                              type="button"
+                              onClick={() => openChatById(need.chatId)}
+                              className="flex min-h-11 min-w-0 flex-1 flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring sm:min-h-0"
+                            >
+                              <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                {need.title}
+                              </span>
+                              {kindLabel !== null ? (
+                                <span className="text-2xs text-muted-foreground">{kindLabel}</span>
+                              ) : null}
+                            </button>
+                            <div className="relative z-10 flex shrink-0 items-center">
+                              <CompactActionPill
+                                variant="default"
+                                data-testid={`bot-need-open-${need.id}`}
+                                onClick={() => openChatById(need.chatId)}
                               >
-                                {gt`Answer`}
-                              </Button>
-                            )}
+                                {gt`Open`}
+                              </CompactActionPill>
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {hiddenNeedsCount > 0 || (showAllNeeds && ownerEntries.length > 5) ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost-muted"
+                      className={cn("mx-2 w-fit", touchButtonClass)}
+                      data-testid="bot-home-show-more-needs"
+                      onClick={() => setShowAllNeeds((value) => !value)}
+                    >
+                      {showAllNeeds ? gt`Show less` : gt`Show ${{ count: hiddenNeedsCount }} more`}
+                    </Button>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {openSuggestions.length > 0 ? (
+                <section className="flex flex-col gap-1 py-3" data-testid="bot-home-suggestions">
+                  <div className="flex items-center gap-1.5 px-2 pb-1">
+                    <h2 className="font-medium text-muted-foreground text-xs">{gt`Suggestions`}</h2>
+                    <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-2xs text-muted-foreground tabular-nums leading-5">
+                      {openSuggestions.length}
+                    </span>
+                  </div>
+                  <ul className="flex flex-col gap-0.5">
+                    {openSuggestions.map((suggestion) => {
+                      const link = safeSuggestionLink(suggestion.link);
+                      const isBusy = busy !== null;
+                      const askExpanded = expandedSuggestionAsks.includes(suggestion.suggestionId);
+                      const askCanExpand =
+                        suggestion.ask.length > 120 || suggestion.ask.includes("\n");
+                      return (
+                        <li
+                          key={suggestion.suggestionId}
+                          data-testid={`bot-suggestion-${suggestion.suggestionId}`}
+                          className="flex min-w-0 flex-col gap-1.5 rounded-xl px-2 py-2 text-xs hover:bg-accent/30"
+                        >
+                          <span className="min-w-0 font-medium">{suggestion.title}</span>
+                          {suggestion.why.trim().length > 0 ? (
+                            <p className="text-muted-foreground">{suggestion.why}</p>
+                          ) : null}
+                          {suggestion.ask.trim().length > 0 ? (
+                            <div className="flex flex-col gap-1">
+                              <p
+                                data-testid={`bot-suggestion-ask-${suggestion.suggestionId}`}
+                                className={cn(
+                                  "whitespace-pre-wrap text-foreground/90",
+                                  !askExpanded && "line-clamp-3",
+                                )}
+                              >
+                                {suggestion.ask}
+                              </p>
+                              {askCanExpand ? (
+                                <button
+                                  type="button"
+                                  aria-expanded={askExpanded}
+                                  data-testid={`bot-suggestion-ask-toggle-${suggestion.suggestionId}`}
+                                  className="w-fit text-primary text-2xs underline-offset-2 hover:underline"
+                                  onClick={() => toggleSuggestionAsk(suggestion.suggestionId)}
+                                >
+                                  {askExpanded ? gt`Show less` : gt`Show more`}
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                          {link !== null ? (
+                            <a
+                              href={link}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`bot-suggestion-link-${suggestion.suggestionId}`}
+                              className="inline-flex w-fit items-center gap-1 text-primary text-2xs underline-offset-2 hover:underline"
+                            >
+                              <ExternalLinkIcon aria-hidden className="size-3" />
+                              {suggestionLinkLabel(link)}
+                            </a>
+                          ) : null}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <CompactActionPill
+                              variant="outline"
+                              data-testid={`bot-suggestion-start-${suggestion.suggestionId}`}
+                              disabled={isBusy}
+                              onClick={() => void actOnSuggestion(suggestion, "accept")}
+                            >
+                              {busy === `suggestion:${suggestion.suggestionId}:accept` ? (
+                                <Spinner size="xs" />
+                              ) : (
+                                <PlayIcon className="size-3.5" />
+                              )}
+                              {gt`Start`}
+                            </CompactActionPill>
                             <Button
                               type="button"
                               size="micro"
                               variant="ghost-muted"
-                              data-testid={`bot-wait-open-${wait.waitId}`}
+                              data-testid={`bot-suggestion-dismiss-${suggestion.suggestionId}`}
                               className={touchButtonClass}
                               disabled={isBusy}
-                              onClick={() => openChatById(wait.chatId)}
+                              onClick={() => void actOnSuggestion(suggestion, "dismiss")}
                             >
-                              {gt`Open`}
+                              {busy === `suggestion:${suggestion.suggestionId}:dismiss` ? (
+                                <Spinner size="xs" />
+                              ) : null}
+                              {gt`Dismiss`}
                             </Button>
                           </div>
-                          {!isApproval && answering ? (
-                            <div className="flex items-end gap-1.5">
-                              <Input
-                                value={answerText}
-                                disabled={isBusy}
-                                onChange={(event) => setAnswerText(event.currentTarget.value)}
-                                placeholder={gt`Answer the Bot`}
-                                aria-label={gt`Wait answer`}
-                                onKeyDown={(event) => {
-                                  if (event.key !== "Enter") return;
-                                  event.preventDefault();
-                                  const text = answerText.trim();
-                                  if (text.length > 0 && !isBusy) {
-                                    void answerWait(wait.waitId, { kind: "answer", text });
-                                  }
-                                }}
-                              />
-                              <Button
-                                type="button"
-                                size="sm"
-                                aria-label={gt`Send answer`}
-                                className={touchButtonClass}
-                                data-testid={`bot-wait-answer-submit-${wait.waitId}`}
-                                disabled={isBusy || answerText.trim().length === 0}
-                                onClick={() => {
-                                  const text = answerText.trim();
-                                  if (text.length > 0) {
-                                    void answerWait(wait.waitId, { kind: "answer", text });
-                                  }
-                                }}
-                              >
-                                <SendIcon />
-                              </Button>
-                            </div>
-                          ) : null}
                         </li>
                       );
-                    }
-                    const need = entry.need;
-                    return (
-                      <li
-                        key={entry.key}
-                        data-testid={`bot-need-${need.id}`}
-                        className="flex min-w-0 flex-col gap-1.5 py-2 text-xs first:pt-0"
-                      >
-                        <div className="flex min-w-0 items-start gap-2">
-                          <span className="min-w-0 flex-1 font-medium">{need.title}</span>
-                          <Badge size="sm" variant="outline">
-                            {botWaitKindLabel(need.kind)}
-                          </Badge>
-                        </div>
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <Button
-                            type="button"
-                            size="micro"
-                            variant="ghost-muted"
-                            className={touchButtonClass}
-                            data-testid={`bot-need-open-${need.id}`}
-                            onClick={() => openChatById(need.chatId)}
-                          >
-                            {gt`Open`}
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-              {hiddenNeedsCount > 0 || (showAllNeeds && ownerEntries.length > 5) ? (
-                <Button
-                  type="button"
-                  size="micro"
-                  variant="ghost-muted"
-                  className={touchButtonClass}
-                  data-testid="bot-home-show-more-needs"
-                  onClick={() => setShowAllNeeds((value) => !value)}
-                >
-                  {showAllNeeds ? gt`Show less` : gt`Show ${{ count: hiddenNeedsCount }} more`}
-                </Button>
+                    })}
+                  </ul>
+                </section>
               ) : null}
-            </section>
 
-            {openSuggestions.length > 0 ? (
-              <section className="flex flex-col gap-2" data-testid="bot-home-suggestions">
-                <div className="flex items-center gap-1.5">
-                  <LightbulbIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                  <h2 className="font-medium text-xs">{gt`Suggestions`}</h2>
-                  <Badge size="sm" variant="secondary">
-                    {openSuggestions.length}
-                  </Badge>
-                </div>
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {openSuggestions.map((suggestion) => {
-                    const link = safeSuggestionLink(suggestion.link);
-                    const isBusy = busy !== null;
-                    const askExpanded = expandedSuggestionAsks.includes(suggestion.suggestionId);
-                    const askCanExpand =
-                      suggestion.ask.length > 120 || suggestion.ask.includes("\n");
-                    return (
-                      <li
-                        key={suggestion.suggestionId}
-                        data-testid={`bot-suggestion-${suggestion.suggestionId}`}
-                        className="flex min-w-0 flex-col gap-1.5 py-2 text-xs first:pt-0"
-                      >
-                        <span className="min-w-0 font-medium">{suggestion.title}</span>
-                        {suggestion.why.trim().length > 0 ? (
-                          <p className="text-muted-foreground">{suggestion.why}</p>
-                        ) : null}
-                        {suggestion.ask.trim().length > 0 ? (
-                          <div className="flex flex-col gap-1">
-                            <p
-                              data-testid={`bot-suggestion-ask-${suggestion.suggestionId}`}
-                              className={cn(
-                                "whitespace-pre-wrap text-foreground/90",
-                                !askExpanded && "line-clamp-3",
-                              )}
-                            >
-                              {suggestion.ask}
-                            </p>
-                            {askCanExpand ? (
-                              <button
-                                type="button"
-                                aria-expanded={askExpanded}
-                                data-testid={`bot-suggestion-ask-toggle-${suggestion.suggestionId}`}
-                                className="w-fit text-primary text-2xs underline-offset-2 hover:underline"
-                                onClick={() => toggleSuggestionAsk(suggestion.suggestionId)}
-                              >
-                                {askExpanded ? gt`Show less` : gt`Show more`}
-                              </button>
-                            ) : null}
-                          </div>
-                        ) : null}
-                        {link !== null ? (
-                          <a
-                            href={link}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            data-testid={`bot-suggestion-link-${suggestion.suggestionId}`}
-                            className="inline-flex w-fit items-center gap-1 text-primary text-2xs underline-offset-2 hover:underline"
-                          >
-                            <ExternalLinkIcon aria-hidden className="size-3" />
-                            {suggestionLinkLabel(link)}
-                          </a>
-                        ) : null}
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Button
-                            type="button"
-                            size="micro"
-                            variant="outline"
-                            data-testid={`bot-suggestion-start-${suggestion.suggestionId}`}
-                            className={touchButtonClass}
-                            disabled={isBusy}
-                            onClick={() => void actOnSuggestion(suggestion, "accept")}
-                          >
-                            {busy === `suggestion:${suggestion.suggestionId}:accept` ? (
-                              <Spinner size="xs" />
-                            ) : (
-                              <PlayIcon />
-                            )}
-                            {gt`Start`}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="micro"
-                            variant="ghost-muted"
-                            data-testid={`bot-suggestion-dismiss-${suggestion.suggestionId}`}
-                            className={touchButtonClass}
-                            disabled={isBusy}
-                            onClick={() => void actOnSuggestion(suggestion, "dismiss")}
-                          >
-                            {busy === `suggestion:${suggestion.suggestionId}:dismiss` ? (
-                              <Spinner size="xs" />
-                            ) : null}
-                            {gt`Dismiss`}
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            ) : null}
-
-            <section className="flex flex-col gap-2" data-testid="bot-home-in-progress">
-              <div className="flex items-center gap-1.5">
-                <PlayIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="font-medium text-xs">{gt`In progress`}</h2>
-                {activeItems.length + activeWorkers.length > 0 ? (
-                  <Badge size="sm" variant="secondary">
-                    {activeItems.length + activeWorkers.length}
-                  </Badge>
-                ) : null}
-              </div>
-              {activeItems.length === 0 && activeWorkers.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No work in progress.`}</p>
-              ) : (
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {activeWorkers.map((worker) => {
-                    const threadId = worker.threadId;
-                    if (!hasBotThreadId(threadId)) return null;
-                    const key = `${worker.environmentId}:${threadId}`;
-                    const run = controller.workerRuns[key];
-                    const status =
-                      run?.runStatus !== undefined && run.runStatus !== "unknown"
-                        ? run.runStatus
-                        : worker.status;
-                    const title = worker.title?.trim() || gt`Bot task`;
-                    const threadRef: ScopedThreadRef = {
-                      environmentId: worker.environmentId,
-                      threadId,
-                    };
-                    return (
-                      <li key={`${worker.botId}:${key}`} className="py-2 first:pt-0">
-                        <div className="flex min-w-0 items-start gap-2">
+              {activeWorkCount > 0 ? (
+                <section className="flex flex-col gap-1 py-3" data-testid="bot-home-in-progress">
+                  <div className="flex items-center gap-1.5 px-2 pb-1">
+                    <h2 className="font-medium text-muted-foreground text-xs">{gt`In progress`}</h2>
+                    <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-2xs text-muted-foreground tabular-nums leading-5">
+                      {activeWorkCount}
+                    </span>
+                  </div>
+                  <ul className="flex flex-col gap-0.5">
+                    {activeWorkers.map((worker) => {
+                      const threadId = worker.threadId;
+                      if (!hasBotThreadId(threadId)) return null;
+                      const key = `${worker.environmentId}:${threadId}`;
+                      const title = worker.title?.trim() || gt`Bot task`;
+                      const isRemote = String(worker.environmentId) !== String(homeMachineId);
+                      const metaParts = [
+                        isRemote
+                          ? gt`Worker · ${{ machine: machineLabelFor(worker.environmentId) }}`
+                          : gt`Worker`,
+                        ...(worker.controlState === "user_taken_over" ? [gt`Taken over`] : []),
+                      ];
+                      const meta = metaParts.join(" · ");
+                      const threadRef: ScopedThreadRef = {
+                        environmentId: worker.environmentId,
+                        threadId,
+                      };
+                      const stopping = busy === `stop:${threadId}`;
+                      const workerEntry = coordinatorWorkerByKey.get(key);
+                      const workerRun = controller.workerRuns[key];
+                      const workerActivity = resolveBotMascotActivityFromTurnItems(
+                        readThreadTurnItems(threadRef),
+                        { runId: workerRun?.latestRunId ?? null },
+                      );
+                      const workerSnapshot =
+                        workerEntry === undefined || coordinatorEnvironmentId === null
+                          ? null
+                          : (coordinatorSnapshot.bots[
+                              botMascotAvatarKey(coordinatorEnvironmentId, workerEntry.avatarId)
+                            ] ?? null);
+                      const workerCelebrating =
+                        workerSnapshot !== null && workerSnapshot.celebration !== null;
+                      const workerHandoff = workerSnapshot?.handoff ?? null;
+                      const workerStar =
+                        workerSnapshot === null
+                          ? null
+                          : botMascotStarTransferringFromStar(workerSnapshot.star);
+                      const workerState =
+                        workerEntry === undefined
+                          ? botMascotStateFromWorkerStatus(workerRun?.runStatus ?? worker.status)
+                          : botMascotStateFromWorkerStatus(workerEntry.displayStatus);
+                      return (
+                        <li
+                          key={`${worker.botId}:${key}`}
+                          className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-1 hover:bg-accent/50"
+                        >
                           <button
                             type="button"
                             data-testid={`bot-home-worker-${threadId}`}
                             onClick={() => openThreadRef(threadRef)}
-                            className="flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-0.5 text-left text-xs transition-colors hover:text-foreground sm:min-h-0"
+                            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
-                              <Badge size="sm" variant={workerRunStatusVariant(status)}>
-                                {status === "running"
-                                  ? gt`Running`
-                                  : status === "waiting" || status === "needs_you"
-                                    ? gt`Waiting`
-                                    : status === "failed"
-                                      ? gt`Failed`
-                                      : status === "completed" || status === "idle"
-                                        ? gt`Completed`
-                                        : worker.controlState === "user_taken_over"
-                                          ? gt`Taken over`
-                                          : gt`Running`}
-                              </Badge>
+                            <BotMascot
+                              botId={botId}
+                              mascot={bot.mascot ?? null}
+                              name={bot.name}
+                              state={workerCelebrating ? "done" : workerState}
+                              activity={workerActivity}
+                              handoffHint={workerHandoff}
+                              celebrating={workerCelebrating}
+                              starTransferring={workerStar}
+                              size={22}
+                              className="shrink-0"
+                            />
+                            <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                              <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                {title}
+                              </span>
+                              <span className="line-clamp-2 text-2xs text-muted-foreground leading-snug">
+                                {meta}
+                              </span>
                             </span>
-                            {(() => {
-                              const environmentLabel =
-                                machineOptions.find(
-                                  (machine) => machine.environmentId === worker.environmentId,
-                                )?.label ?? String(worker.environmentId);
-                              const meta = workerModelBranchMeta(
-                                worker,
-                                controller.shell.bots.find((entry) => entry.id === worker.botId),
-                                environmentLabel,
-                              );
-                              return (
-                                <span className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground">
-                                  <span className="truncate">{meta.model}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="min-w-0 truncate font-mono text-3xs">
-                                    {meta.branch}
-                                  </span>
-                                </span>
-                              );
-                            })()}
                           </button>
-                          <Button
+                          <div className="relative z-10 flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              data-testid={`bot-home-worker-stop-${threadId}`}
+                              aria-label={gt`Stop ${{ title }}`}
+                              className="inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/60 bg-muted/40 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:size-7 sm:border-transparent sm:bg-transparent sm:hover:bg-muted"
+                              disabled={busy !== null}
+                              onClick={() => void stopHomeWorker(worker)}
+                            >
+                              {stopping ? (
+                                <Spinner size="xs" />
+                              ) : (
+                                <SquareIcon aria-hidden className="size-2.5 fill-current" />
+                              )}
+                            </button>
+                            <ChevronRightIcon
+                              aria-hidden
+                              className="size-3.5 shrink-0 text-muted-foreground/60"
+                            />
+                          </div>
+                        </li>
+                      );
+                    })}
+                    {activeItems.map((item) => {
+                      const description = item.description?.trim();
+                      const meta =
+                        description !== undefined && description.length > 0
+                          ? description
+                          : gt`Task`;
+                      return (
+                        <li
+                          key={item.id}
+                          className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-2 hover:bg-accent/50"
+                        >
+                          <button
                             type="button"
-                            size="micro"
-                            variant="ghost-muted"
-                            data-testid={`bot-home-worker-stop-${threadId}`}
-                            className={touchButtonClass}
-                            disabled={busy !== null}
-                            onClick={() => void stopHomeWorker(worker)}
+                            data-testid={`bot-home-item-${item.id}`}
+                            onClick={() => openItem(item.chatId)}
+                            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
                           >
-                            {busy === `stop:${threadId}` ? (
-                              <Spinner size="xs" />
-                            ) : (
-                              <SquareIcon className="size-2 fill-current" />
-                            )}
-                            {gt`Stop`}
-                          </Button>
-                        </div>
+                            <span
+                              aria-hidden="true"
+                              className="flex size-[22px] shrink-0 items-center justify-center text-muted-foreground"
+                            >
+                              <ListTodoIcon className="size-3.5" />
+                            </span>
+                            <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                              <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                {item.title}
+                              </span>
+                              <span className="line-clamp-2 text-2xs text-muted-foreground leading-snug">
+                                {meta}
+                              </span>
+                            </span>
+                          </button>
+                          <ChevronRightIcon
+                            aria-hidden
+                            className="size-3.5 shrink-0 text-muted-foreground/60"
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ) : null}
+
+              {waitingWorkers.length > 0 || passiveNeeds.length > 0 ? (
+                <section className="flex flex-col gap-1 py-3" data-testid="bot-home-waiting">
+                  <div className="flex items-center gap-1.5 px-2 pb-1">
+                    <h2 className="font-medium text-muted-foreground text-xs">{gt`Waiting`}</h2>
+                    <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-2xs text-muted-foreground tabular-nums leading-5">
+                      {waitingWorkers.length + passiveNeeds.length}
+                    </span>
+                  </div>
+                  <ul className="flex flex-col gap-0.5">
+                    {waitingWorkers.map((worker) => {
+                      const threadId = worker.threadId;
+                      if (!hasBotThreadId(threadId)) return null;
+                      const key = `${worker.environmentId}:${threadId}`;
+                      const title = worker.title?.trim() || gt`Bot task`;
+                      return (
+                        <li
+                          key={`waiting:${worker.botId}:${key}`}
+                          data-testid={`bot-home-waiting-worker-${threadId}`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`bot-home-waiting-worker-open-${threadId}`}
+                            onClick={() =>
+                              openThreadRef({
+                                environmentId: worker.environmentId,
+                                threadId,
+                              })
+                            }
+                            className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-muted-foreground text-xs outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                          >
+                            <ClockIcon
+                              aria-hidden
+                              className="size-3.5 shrink-0 text-muted-foreground"
+                            />
+                            <span className="line-clamp-2 min-w-0 flex-1 leading-snug">
+                              {title}
+                            </span>
+                            <ChevronRightIcon
+                              aria-hidden
+                              className="size-3.5 shrink-0 text-muted-foreground/60"
+                            />
+                          </button>
+                        </li>
+                      );
+                    })}
+                    {passiveNeeds.map((need) => (
+                      <li
+                        key={need.id}
+                        data-testid={`bot-home-waiting-${need.id}`}
+                        className="flex min-h-11 min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-muted-foreground text-xs sm:min-h-9"
+                      >
+                        <ClockIcon
+                          aria-hidden
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                        <span className="line-clamp-2 min-w-0 flex-1 leading-snug">
+                          {need.title}
+                        </span>
                       </li>
-                    );
-                  })}
-                  {activeItems.map((item) => (
-                    <li key={item.id}>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+
+              <section className="flex flex-col gap-1 py-3" data-testid="bot-home-chats">
+                <div className="flex min-h-7 items-center justify-between gap-2 px-2">
+                  <h2 className="font-medium text-muted-foreground text-xs">{gt`Chats`}</h2>
+                  <div className="flex shrink-0 items-center">
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost-muted"
+                      aria-label={gt`New side chat`}
+                      title={gt`New side chat`}
+                      data-testid="bot-home-new-side-chat"
+                      disabled={busy !== null}
+                      onClick={() => void createSideChat()}
+                    >
+                      {busy === "new-side-chat" ? <Spinner size="xs" /> : <PlusIcon />}
+                    </Button>
+                  </div>
+                </div>
+                <ul className="flex flex-col gap-0.5">
+                  {homeChat !== null ? (
+                    <li data-testid="bot-home-chat-home">
                       <button
                         type="button"
-                        data-testid={`bot-home-item-${item.id}`}
-                        onClick={() => openItem(item.chatId)}
-                        className="flex min-h-11 w-full min-w-0 items-center gap-2 py-2 text-left text-xs transition-colors hover:text-foreground sm:min-h-0"
+                        disabled={busy !== null}
+                        onClick={() => void openHomeChat()}
+                        className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60 sm:min-h-9"
                       >
-                        <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
-                        <Badge size="sm" variant={itemStatusVariant(item.status)}>
-                          {botItemStatusLabel(item.status)}
-                        </Badge>
+                        <MessageSquareIcon aria-hidden className="size-3.5 shrink-0 text-primary" />
+                        <span className="min-w-0 flex-1 truncate font-medium">{gt`Home chat`}</span>
+                        <span className="shrink-0 text-2xs text-primary">{gt`Current`}</span>
                       </button>
                     </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            {passiveNeeds.length > 0 || waitingWorkers.length > 0 ? (
-              <section className="flex flex-col gap-2" data-testid="bot-home-waiting">
-                <div className="flex items-center gap-1.5">
-                  <ClockIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                  <h2 className="font-medium text-xs">{gt`Waiting`}</h2>
-                </div>
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {waitingWorkers.map((worker) => {
-                    const threadId = worker.threadId;
-                    if (!hasBotThreadId(threadId)) return null;
-                    const key = `${worker.environmentId}:${threadId}`;
-                    const title = worker.title?.trim() || gt`Bot task`;
-                    const environmentLabel =
-                      machineOptions.find(
-                        (machine) => machine.environmentId === worker.environmentId,
-                      )?.label ?? String(worker.environmentId);
-                    const meta = workerModelBranchMeta(
-                      worker,
-                      controller.shell.bots.find((entry) => entry.id === worker.botId),
-                      environmentLabel,
-                    );
+                  ) : null}
+                  {sideChats.map((chat) => {
+                    const ready = botChatThreadRef(chat) !== null;
                     return (
-                      <li
-                        key={`waiting:${worker.botId}:${key}`}
-                        data-testid={`bot-home-waiting-worker-${threadId}`}
-                        className="flex min-w-0 items-center gap-2 py-2 text-xs"
-                      >
+                      <li key={chat.chatId} data-testid={`bot-home-chat-${chat.chatId}`}>
                         <button
                           type="button"
-                          data-testid={`bot-home-waiting-worker-open-${threadId}`}
-                          onClick={() =>
-                            openThreadRef({
-                              environmentId: worker.environmentId,
-                              threadId,
-                            })
-                          }
-                          className="flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-0.5 text-left text-muted-foreground transition-colors hover:text-foreground sm:min-h-0"
+                          disabled={busy !== null}
+                          onClick={() => void retrySideChat(chat)}
+                          className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60 sm:min-h-9"
                         >
-                          <span className="min-w-0 truncate font-medium">{title}</span>
-                          <span className="min-w-0 truncate text-2xs">
-                            {meta.model} · {meta.branch}
+                          <MessageSquareIcon
+                            aria-hidden
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                          />
+                          <span className="min-w-0 flex-1 truncate">
+                            {chat.title?.trim() || gt`Side chat`}
                           </span>
+                          {!ready ? (
+                            <span className="flex shrink-0 items-center gap-1 text-2xs text-muted-foreground">
+                              {busy === `chat:${chat.chatId}` ? (
+                                <Spinner size="xs" tone="muted" />
+                              ) : null}
+                              {gt`Retry`}
+                            </span>
+                          ) : null}
                         </button>
-                        <Badge size="sm" variant="outline">
-                          {gt`Waiting`}
-                        </Badge>
                       </li>
                     );
                   })}
-                  {passiveNeeds.map((need) => (
-                    <li
-                      key={need.id}
-                      data-testid={`bot-home-waiting-${need.id}`}
-                      className="flex min-w-0 items-center gap-2 py-2 text-xs"
-                    >
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                        {need.title}
-                      </span>
-                      <Badge size="sm" variant="outline">
-                        {botWaitKindLabel(need.kind)}
-                      </Badge>
-                    </li>
-                  ))}
                 </ul>
-              </section>
-            ) : null}
-            <section className="flex flex-col gap-2" data-testid="bot-home-chats">
-              <div className="flex items-center gap-1.5">
-                <MessagesSquareIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="min-w-0 flex-1 font-medium text-xs">{gt`Chats & Groups`}</h2>
-                {sideChats.length > 0 ? (
-                  <Badge size="sm" variant="secondary">
-                    {sideChats.length}
-                  </Badge>
-                ) : null}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="micro"
-                  variant="outline"
-                  data-testid="bot-home-reset-home"
-                  className={touchButtonClass}
-                  disabled={busy !== null || homeChat === null}
-                  onClick={() => void resetHome()}
-                >
-                  {busy === "reset-home" ? <Spinner size="xs" /> : <InboxIcon />}
-                  {gt`Reset Home`}
-                </Button>
-                <Button
-                  type="button"
-                  size="micro"
-                  variant="ghost-muted"
-                  data-testid="bot-home-archived-history"
-                  className={touchButtonClass}
-                  aria-expanded={archivedOpen}
-                  disabled={homeChat === null}
-                  onClick={toggleArchivedHistory}
-                >
-                  <ClockIcon aria-hidden className="size-3" />
-                  {archivedOpen ? gt`Hide archived history` : gt`Archived History`}
-                </Button>
-                <Button
-                  type="button"
-                  size="micro"
-                  variant="outline"
-                  data-testid="bot-home-new-side-chat"
-                  className={touchButtonClass}
-                  disabled={busy !== null}
-                  onClick={() => void createSideChat()}
-                >
-                  {busy === "new-side-chat" ? <Spinner size="xs" /> : <PlusIcon />}
-                  {gt`New side chat`}
-                </Button>
-              </div>
-              {archivedOpen ? (
-                <ul
-                  data-testid="bot-home-chat-history"
-                  className="flex max-h-56 flex-col divide-y divide-border/50 overflow-y-auto rounded-md border border-border/60"
-                >
-                  {historySegments.length === 0 ? (
-                    <li className="px-2 py-2 text-muted-foreground text-xs">
-                      {gt`No archived history yet.`}
-                    </li>
-                  ) : (
-                    historySegments.map((segment, index) => (
-                      <li
-                        key={`${segment.chatId}:${segment.generation}:${segment.originEventId}:${segment.originSeq}`}
-                        data-testid={`bot-home-history-segment-${index}`}
-                        className="flex min-w-0 flex-col gap-0.5 px-2 py-1.5 text-xs"
-                      >
-                        <span className="text-3xs text-muted-foreground uppercase tracking-wide">
-                          {historyRoleLabel(gt, segment.role)}
-                        </span>
-                        <span className="whitespace-pre-wrap break-words">{segment.text}</span>
+                {archivedOpen ? (
+                  <ul
+                    data-testid="bot-home-chat-history"
+                    className="mx-1 mt-1 flex max-h-56 flex-col divide-y divide-border/60 overflow-y-auto rounded-lg border border-border/60"
+                  >
+                    {historySegments.length === 0 ? (
+                      <li className="px-2 py-2 text-muted-foreground text-xs">
+                        {gt`No archived history yet.`}
                       </li>
-                    ))
-                  )}
-                </ul>
-              ) : null}
-              {sideChats.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No side chats yet.`}</p>
-              ) : (
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {sideChats.map((chat) => (
-                    <li
-                      key={chat.chatId}
-                      data-testid={`bot-home-chat-${chat.chatId}`}
-                      className="flex min-w-0 items-center gap-2 py-2 text-xs"
-                    >
-                      <span className="min-w-0 flex-1 truncate font-medium">
-                        {chat.title?.trim() || gt`Side chat`}
-                      </span>
-                      <Button
-                        type="button"
-                        size="micro"
-                        variant="outline"
-                        className={touchButtonClass}
-                        disabled={busy !== null}
-                        onClick={() => void retrySideChat(chat)}
-                      >
-                        {botChatThreadRef(chat) !== null ? gt`Open` : gt`Retry`}
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <div className="flex items-center gap-1.5 pt-1">
-                <UsersIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                <h2 className="font-medium text-xs">{gt`Groups`}</h2>
-                {groupsForBot.length > 0 ? (
-                  <Badge size="sm" variant="secondary">
-                    {groupsForBot.length}
-                  </Badge>
+                    ) : (
+                      historySegments.map((segment, index) => (
+                        <li
+                          key={`${segment.chatId}:${segment.generation}:${segment.originEventId}:${segment.originSeq}`}
+                          data-testid={`bot-home-history-segment-${index}`}
+                          className="flex min-w-0 flex-col gap-0.5 px-2 py-1.5 text-xs"
+                        >
+                          <span className="text-3xs text-muted-foreground uppercase tracking-wide">
+                            {historyRoleLabel(gt, segment.role)}
+                          </span>
+                          <span className="whitespace-pre-wrap break-words">{segment.text}</span>
+                        </li>
+                      ))
+                    )}
+                  </ul>
                 ) : null}
-              </div>
-              {groupsForBot.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No groups yet.`}</p>
-              ) : (
-                <ul className="flex flex-col divide-y divide-border/50">
-                  {groupsForBot.map((group) => (
-                    <li key={group.id} className="flex min-w-0 items-center gap-2 py-2 text-xs">
-                      <span className="min-w-0 flex-1 truncate font-medium">{group.name}</span>
-                      <Button
-                        type="button"
-                        size="micro"
-                        variant="outline"
-                        data-testid={`bot-home-group-${group.id}`}
-                        className={touchButtonClass}
-                        onClick={() => openGroup(group.id)}
-                      >
-                        {gt`Open room`}
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
+                {groupsForBot.length > 0 ? (
+                  <div className="mt-1 flex flex-col gap-0.5">
+                    <button
+                      type="button"
+                      data-testid="bot-home-groups-toggle"
+                      aria-expanded={groupsOpen}
+                      onClick={() => setGroupsOpen((value) => !value)}
+                      className="flex min-h-11 w-full items-center gap-2 rounded-xl px-2 text-left text-muted-foreground text-xs outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-8"
+                    >
+                      <UsersIcon aria-hidden className="size-3.5 shrink-0" />
+                      <span className="min-w-0 flex-1">{gt`Groups`}</span>
+                      <span className="shrink-0 text-2xs tabular-nums">{groupsForBot.length}</span>
+                      <ChevronRightIcon
+                        aria-hidden
+                        className={cn(
+                          "size-3.5 shrink-0 transition-transform",
+                          groupsOpen && "rotate-90",
+                        )}
+                      />
+                    </button>
+                    {groupsOpen ? (
+                      <ul className="flex flex-col gap-0.5">
+                        {groupsForBot.map((group) => (
+                          <li key={group.id}>
+                            <button
+                              type="button"
+                              data-testid={`bot-home-group-${group.id}`}
+                              onClick={() => openGroup(group.id)}
+                              className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                            >
+                              <UsersIcon
+                                aria-hidden
+                                className="size-3.5 shrink-0 text-muted-foreground"
+                              />
+                              <span className="min-w-0 flex-1 truncate font-medium">
+                                {group.name}
+                              </span>
+                              <span className="shrink-0 text-2xs text-muted-foreground">
+                                {gt`Open room`}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            </div>
           </>
         )}
       </div>

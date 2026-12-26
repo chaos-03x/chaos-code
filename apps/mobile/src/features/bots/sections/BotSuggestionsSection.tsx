@@ -11,7 +11,7 @@ import { Notice } from "../../../components/ui/Notice";
 import { useOpenThread } from "../../threads/thread-inspector-navigation";
 import { botChatThreadState } from "../botLogic";
 import type { BotChatView, BotSuggestionView, MobileBotHomeReturn } from "../useMobileBots";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import { OrcaSection, errorMessage } from "./botSectionPrimitives";
 
 export function SuggestionsSection(props: {
   readonly suggestions: ReadonlyArray<BotSuggestionView>;
@@ -82,7 +82,7 @@ export function SuggestionsSection(props: {
   };
 
   return (
-    <BotCard title={gt`Suggestions`} subtitle={gt`Next steps your bot found for you`}>
+    <OrcaSection title={gt`Suggestions`} count={props.suggestions.length}>
       {started === null ? null : (
         <View className="gap-2 rounded-xl border border-border bg-card p-3">
           <Text className="text-sm font-t3-medium text-foreground">
@@ -158,6 +158,6 @@ export function SuggestionsSection(props: {
         );
       })}
       {error === null ? null : <Notice tone="danger" message={error} />}
-    </BotCard>
+    </OrcaSection>
   );
 }

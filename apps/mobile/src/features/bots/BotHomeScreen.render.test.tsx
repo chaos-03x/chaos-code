@@ -70,6 +70,24 @@ vi.mock("react-native", async () => {
       children,
     );
   return {
+    AccessibilityInfo: {
+      announceForAccessibility() {},
+      isReduceMotionEnabled: async () => false,
+      addEventListener: () => ({ remove() {} }),
+    },
+    Animated: {
+      Value: class {
+        public value = 1;
+        setValue(next: number) {
+          this.value = next;
+        }
+        stopAnimation() {}
+      },
+      View: Slot,
+      spring: () => ({ start: () => {} }),
+    },
+    Image: (props: { readonly testID?: string }) =>
+      React.createElement("img", { alt: "", "data-testid": props.testID }),
     View: Slot,
     ScrollView: Slot,
     Text: ({ children }: { readonly children?: ReactNode }) =>
@@ -78,7 +96,6 @@ vi.mock("react-native", async () => {
     AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
     Linking: { openURL: async () => {} },
     Platform: { OS: "ios" },
-    AccessibilityInfo: { announceForAccessibility() {} },
     Alert: { alert() {}, prompt() {} },
     StyleSheet: {
       create: <T,>(styles: T) => styles,
@@ -103,6 +120,7 @@ vi.mock("react-native-svg", async () => {
     LinearGradient: Slot,
     Mask: Slot,
     Path: Leaf,
+    RadialGradient: Slot,
     Rect: Leaf,
     Stop: Leaf,
   };
@@ -113,6 +131,32 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
+
+vi.mock("./botMascotPlushAssets", () => ({
+  getBotMascotPlushAssetSource: (shape: string, glaze: string) => ({
+    uri: `plush:${shape}:${glaze}`,
+  }),
+}));
+
+vi.mock("./BotMascot", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./BotMascot")>();
+  const React = await import("react");
+  return {
+    ...actual,
+    BotMascot: (props: {
+      readonly testID?: string;
+      readonly state?: string;
+      readonly activity?: string;
+      readonly allowBlush?: boolean;
+    }) =>
+      React.createElement("div", {
+        "data-testid": props.testID ?? "bot-mascot",
+        "data-state": props.state,
+        "data-activity": props.activity ?? "focus",
+        "data-blush": props.allowBlush === true ? "true" : "false",
+      }),
+  };
+});
 
 vi.mock("../../components/ui/useControlTheme", () => ({
   useControlTheme: () => ({ colorScheme: "light", colors: {} }),
@@ -931,6 +975,102 @@ describe("mobile worker stop and Home authority render", () => {
       });
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it("separates main bot and worker mascot inputs without celebrating taken-over or unknown runs", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const unknownThread = ThreadId.make("thread-unknown");
+    const takenOverFailedThread = ThreadId.make("thread-taken-failed");
+    mocks.home = botHomeFixture({
+      now: { needsYou: 0, working: 1, needs: [], passiveWaits: [] },
+      workers: [
+        {
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          title: "Running worker",
+          controlState: "bot_managed",
+          controlVersion: 1,
+          status: "running",
+          latestRunId: "run-1",
+        },
+        {
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: unknownThread,
+          title: "Taken over unknown worker",
+          controlState: "user_taken_over",
+          controlVersion: 2,
+          status: "unknown",
+          latestRunId: "run-2",
+        },
+        {
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: takenOverFailedThread,
+          title: "Taken over failed worker",
+          controlState: "user_taken_over",
+          controlVersion: 3,
+          status: "failed",
+          latestRunId: "run-3",
+        },
+      ],
+    });
+    const running = await mountBotHome();
+    try {
+      const main = running.host.querySelector('[data-testid="bot-home-mascot"]');
+      expect(main?.getAttribute("data-state")).toBe("working");
+      expect(main?.getAttribute("data-activity")).toBe("dispatching");
+      expect(main?.getAttribute("data-blush")).toBe("false");
+
+      const worker = running.host.querySelector(`[data-testid="bot-worker-mascot-${THREAD_ID}"]`);
+      expect(worker?.getAttribute("data-state")).toBe("working");
+      expect(worker?.getAttribute("data-activity")).toBe("focus");
+      expect(worker?.getAttribute("data-blush")).toBe("false");
+
+      const takenOver = running.host.querySelector(
+        `[data-testid="bot-worker-mascot-${unknownThread}"]`,
+      );
+      expect(takenOver?.getAttribute("data-state")).toBe("paused");
+      expect(takenOver?.getAttribute("data-blush")).toBe("false");
+
+      const takenOverFailed = running.host.querySelector(
+        `[data-testid="bot-worker-mascot-${takenOverFailedThread}"]`,
+      );
+      expect(takenOverFailed?.getAttribute("data-state")).toBe("paused");
+      expect(takenOverFailed?.getAttribute("data-blush")).toBe("false");
+    } finally {
+      await running.cleanup();
+    }
+
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      workers: [
+        {
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          title: "Failed worker",
+          controlState: "bot_managed",
+          controlVersion: 1,
+          status: "failed",
+          latestRunId: "run-4",
+        },
+      ],
+    });
+    const failed = await mountBotHome();
+    try {
+      const main = failed.host.querySelector('[data-testid="bot-home-mascot"]');
+      expect(main?.getAttribute("data-state")).toBe("failed");
+      expect(main?.getAttribute("data-activity")).toBe("focus");
+      expect(main?.getAttribute("data-blush")).toBe("false");
+      const worker = failed.host.querySelector(`[data-testid="bot-worker-mascot-${THREAD_ID}"]`);
+      expect(worker?.getAttribute("data-state")).toBe("failed");
+      expect(worker?.getAttribute("data-activity")).toBe("focus");
+      expect(worker?.getAttribute("data-blush")).toBe("false");
+    } finally {
+      await failed.cleanup();
     }
   });
 

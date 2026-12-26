@@ -209,7 +209,7 @@ export function BotTopBar({
             ) : null}
             {busy ? <Spinner size="xs" tone="muted" /> : null}
           </div>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 overflow-hidden">
             <Select
               modal={false}
               items={machineItems}
@@ -227,7 +227,7 @@ export function BotTopBar({
                     variant="ghost"
                     aria-label={gt`Environment`}
                     data-testid="bots-machine-selector"
-                    className="w-full min-w-28 max-w-none"
+                    className="w-full min-w-0 max-w-none"
                     disabled={machines.length === 0}
                   >
                     <EnvironmentMachineIcon

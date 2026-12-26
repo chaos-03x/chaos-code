@@ -8,16 +8,17 @@ import type {
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   BOT_MASCOT_GLAZES,
+  BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
   botActionStatusLabel,
   botUndeliveredDeliveryLabel,
   botUndeliveredResultBody,
-  botUndeliveredResultStateLabel,
   isBotHomeAuthorityMismatchText,
   parseBotMascot,
   recordedHomeMachineIdFromText,
   serializeBotMascot,
   type BotMascotGlazeId,
+  type BotMascotMaterial,
   type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
@@ -53,7 +54,12 @@ import { Switch } from "../../ui/switch";
 import { toastManager } from "../../ui/toast";
 import { Textarea } from "../../ui/textarea";
 import { BotMachineSwitcher, resolveReconfirmTargetMachineId } from "../BotHomePanel";
-import { BotMascot, botMascotGlazeLabel, botMascotShapeLabel } from "../BotMascot";
+import {
+  BotMascot,
+  botMascotGlazeLabel,
+  botMascotMaterialLabel,
+  botMascotShapeLabel,
+} from "../BotMascot";
 import {
   makeDefaultBotRpcInvoker,
   useBotsSelector,
@@ -127,19 +133,28 @@ function MascotPicker({
 }) {
   const gt = useGT();
   const appearance = parseBotMascot(mascot, "bot");
+  const chooseMaterial = (material: BotMascotMaterial) =>
+    onSelect(
+      serializeBotMascot({ kind: material, shape: appearance.shape, glaze: appearance.glaze }),
+    );
   const chooseShape = (shape: BotMascotShapeId) =>
-    onSelect(serializeBotMascot({ kind: "ceramic", shape, glaze: appearance.glaze }));
+    onSelect(serializeBotMascot({ kind: appearance.kind, shape, glaze: appearance.glaze }));
   const chooseGlaze = (glaze: BotMascotGlazeId) =>
-    onSelect(serializeBotMascot({ kind: "ceramic", shape: appearance.shape, glaze }));
+    onSelect(serializeBotMascot({ kind: appearance.kind, shape: appearance.shape, glaze }));
   return (
     // prettier-ignore
     <div className="flex flex-wrap items-start gap-3">
       <div className="flex size-16 items-center justify-center rounded-xl bg-muted/40"><BotMascot mascot={mascot} size={52} /></div>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Mascot material`}>
+          {BOT_MASCOT_MATERIALS.map((material) => (
+            <button key={material} type="button" disabled={disabled} aria-pressed={appearance.kind === material} data-testid={`bot-general-mascot-material-${material}`} onClick={() => chooseMaterial(material)} className={cn("h-6 cursor-pointer rounded-md border px-2 text-xs", appearance.kind === material ? "border-foreground/40 bg-foreground/[0.08] font-medium" : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground")}>{botMascotMaterialLabel(gt, material)}</button>
+          ))}
+        </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Mascot shape`}>
           {BOT_MASCOT_SHAPES.map((shape) => (
             <button key={shape.id} type="button" disabled={disabled} aria-pressed={appearance.shape === shape.id} aria-label={botMascotShapeLabel(gt, shape.id)} data-testid={`bot-general-mascot-shape-${shape.id}`} onClick={() => chooseShape(shape.id)} className={cn("flex size-8 cursor-pointer items-center justify-center rounded-lg border", appearance.shape === shape.id ? "border-foreground/40 bg-foreground/[0.08]" : "border-transparent hover:bg-accent")}>
-              <BotMascot appearance={{ kind: "ceramic", shape: shape.id, glaze: appearance.glaze }} size={24} />
+              <BotMascot appearance={{ kind: appearance.kind, shape: shape.id, glaze: appearance.glaze }} size={24} />
             </button>
           ))}
         </div>
@@ -292,7 +307,7 @@ function GeneralPanel({
             const next = event.currentTarget.value;
             if (next.trim().length === 0) {
               const appearance = parseBotMascot(mascot, bot.botId);
-              setMascot(serializeBotMascot({ kind: "ceramic", shape: appearance.shape, glaze: appearance.glaze }));
+              setMascot(serializeBotMascot({ kind: appearance.kind, shape: appearance.shape, glaze: appearance.glaze }));
               return;
             }
             setMascot(next);
@@ -305,7 +320,7 @@ function GeneralPanel({
           {btn(gt`Delete`, () => void deleteBot(), { v: "ghost-destructive", d: disabled })}
         </div>
         <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-purpose">{gt`Purpose`}</Label><Textarea id="bot-general-purpose" rows={3} value={purpose} disabled={disabled} placeholder={gt`What is this bot responsible for?`} onChange={(event) => { setPurpose(event.currentTarget.value); setPurposeDirty(true); }} /></div>
-        {btn(gt`Save purpose`, () => void savePurpose(), { d: disabled || !purposeDirty })}
+        <div className="self-start">{btn(gt`Save purpose`, () => void savePurpose(), { d: disabled || !purposeDirty })}</div>
       </section>
       <BotOrganizationPanel controller={controller} bot={bot} disabled={disabled} />
       <Dialog open={copyOpen} onOpenChange={(open) => !busy && setCopyOpen(open)}>
@@ -510,6 +525,7 @@ export function HomeAuthorityPanel({
     value: machine.environmentId,
     label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
   }));
+  const recordedMachine = machines.find((machine) => machine.environmentId === recorded) ?? null;
   const rebind = async () => {
     if (busy) return;
     setBusy(true);
@@ -531,26 +547,106 @@ export function HomeAuthorityPanel({
     );
   };
   return (
-    // prettier-ignore
-    <section data-testid="bot-home-authority-panel" className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs">
-      <div className="flex items-center gap-2"><ServerIcon aria-hidden className="size-3.5 text-muted-foreground" /><h4 className="font-medium text-xs">{gt`Home authority`}</h4></div>
-      <p className="text-muted-foreground text-2xs">{gt`Only the machine recorded as this bot's Home may write its Home files. Re-bind it here to the machine that should own this bot.`}</p>
-      {mismatchText !== undefined && mismatchText.length > 0 ? <Alert variant="error" size="compact" data-testid="bot-home-authority-mismatch"><CircleAlertIcon /><AlertDescription>{mismatchText}</AlertDescription></Alert> : null}
+    <section
+      data-testid="bot-home-authority-panel"
+      className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+    >
+      <div className="flex items-center gap-2">
+        <ServerIcon aria-hidden className="size-3.5 text-muted-foreground" />
+        <h4 className="font-medium text-xs">{gt`Home authority`}</h4>
+      </div>
+      <p className="text-muted-foreground text-2xs">
+        {gt`Only the machine recorded as this bot's Home may write its Home files. Re-bind it here to the machine that should own this bot.`}
+      </p>
+      {mismatchText !== undefined && mismatchText.length > 0 ? (
+        <Alert variant="error" size="compact" data-testid="bot-home-authority-mismatch">
+          <CircleAlertIcon />
+          <AlertDescription>{mismatchText}</AlertDescription>
+        </Alert>
+      ) : null}
+      <div
+        data-testid="bot-home-authority-recorded"
+        className="flex min-w-0 flex-col gap-0.5 rounded-md border border-border/70 bg-card/60 px-2.5 py-2"
+      >
+        <span className="text-muted-foreground text-2xs">{gt`Recorded Home today`}</span>
+        <span className="min-w-0 break-words font-medium text-xs">
+          {recordedMachine !== null
+            ? recordedMachine.label
+            : recorded.length > 0
+              ? gt`Unknown machine`
+              : "-"}
+        </span>
+        {recorded.length > 0 ? (
+          <span className="break-all font-mono text-2xs text-muted-foreground">{recorded}</span>
+        ) : null}
+      </div>
       {canRebind ? (
-        <div className="flex flex-wrap items-end gap-2">
-          <div className="flex min-w-40 flex-1 flex-col gap-1"><Label htmlFor="bot-home-authority-expected">{gt`Recorded Home today`}</Label><Input id="bot-home-authority-expected" size="sm" font="mono" value={expected} disabled={busy} onChange={(event) => setDraftExpected(event.currentTarget.value)} /></div>
-          <div className="flex min-w-40 flex-1 flex-col gap-1"><Label>{gt`New Home`}</Label>
-            <Select items={machineItems} value={homeMachineId.length === 0 ? null : homeMachineId} onValueChange={(value) => typeof value === "string" && setHomeMachineId(value)}>
-              <SelectTrigger size="sm" data-testid="bot-home-authority-target" disabled={busy || machineItems.length === 0}><SelectValue placeholder={gt`Choose a machine`} /></SelectTrigger>
-              <SelectPopup align="start" alignItemWithTrigger={false}>{machines.map((machine) => <SelectItem key={machine.environmentId} value={machine.environmentId} disabled={!machine.connected}>{machine.label}</SelectItem>)}</SelectPopup>
-            </Select>
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="bot-home-authority-expected">{gt`Home machine ID`}</Label>
+            <Input
+              id="bot-home-authority-expected"
+              size="sm"
+              font="mono"
+              value={expected}
+              disabled={busy}
+              onChange={(event) => setDraftExpected(event.currentTarget.value)}
+            />
           </div>
-          {btn(gt`Re-bind Home`, () => void rebind(), { t: "bot-home-authority-rebind", s: "sm", d: busy || homeMachineId.length === 0 || expected.trim().length === 0 })}
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="flex min-w-40 flex-1 flex-col gap-1">
+              <Label>{gt`New Home`}</Label>
+              <Select
+                items={machineItems}
+                value={homeMachineId.length === 0 ? null : homeMachineId}
+                onValueChange={(value) => typeof value === "string" && setHomeMachineId(value)}
+              >
+                <SelectTrigger
+                  size="sm"
+                  data-testid="bot-home-authority-target"
+                  disabled={busy || machineItems.length === 0}
+                >
+                  <SelectValue placeholder={gt`Choose a machine`} />
+                </SelectTrigger>
+                <SelectPopup align="start" alignItemWithTrigger={false}>
+                  {machines.map((machine) => (
+                    <SelectItem
+                      key={machine.environmentId}
+                      value={machine.environmentId}
+                      disabled={!machine.connected}
+                    >
+                      {machine.label}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+            {btn(gt`Re-bind Home`, () => void rebind(), {
+              t: "bot-home-authority-rebind",
+              s: "sm",
+              d: busy || homeMachineId.length === 0 || expected.trim().length === 0,
+            })}
+          </div>
         </div>
-      ) : <p className="text-muted-foreground text-2xs">{gt`Re-binding a Home needs permission to operate this environment.`}</p>}
+      ) : (
+        <p className="text-muted-foreground text-2xs">
+          {gt`Re-binding a Home needs permission to operate this environment.`}
+        </p>
+      )}
       {error !== null ? <p className="text-destructive text-2xs">{error}</p> : null}
-      {notice !== null ? <p className="text-muted-foreground text-2xs" data-testid="bot-home-authority-notice">{notice}</p> : null}
-      {last !== null ? <p data-testid="bot-home-authority-last" className="text-muted-foreground text-2xs">{gt`Last re-bind: ${{ from: last.previousHomeMachineId ?? "-" }} → ${{ to: last.homeMachineId }}.`}</p> : null}
+      {notice !== null ? (
+        <p className="text-muted-foreground text-2xs" data-testid="bot-home-authority-notice">
+          {notice}
+        </p>
+      ) : null}
+      {last !== null ? (
+        <p
+          data-testid="bot-home-authority-last"
+          className="break-all text-muted-foreground text-2xs"
+        >
+          {gt`Last re-bind: ${{ from: last.previousHomeMachineId ?? "-" }} → ${{ to: last.homeMachineId }}.`}
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -633,7 +729,7 @@ export function UndeliveredResultsPanel({
             const body = botUndeliveredResultBody(result);
             return (
               <li key={result.outcomeId} data-testid={`bot-undelivered-${result.outcomeId}`} className="flex flex-col gap-1 rounded-md border border-border/70 bg-card/60 p-2.5">
-                <div className="flex flex-wrap items-center gap-1.5"><Badge size="sm" variant={result.deliveryState === "owed" ? "warning" : "error"}>{botUndeliveredDeliveryLabel(result.deliveryState)}</Badge><Badge size="sm" variant="outline">{botUndeliveredResultStateLabel(result.resultState)}</Badge></div>
+                <div className="flex flex-wrap items-center gap-1.5"><Badge size="sm" variant={result.deliveryState === "owed" ? "warning" : "error"}>{botUndeliveredDeliveryLabel(result.deliveryState)}</Badge></div>
                 {body === null ? <p className="text-muted-foreground text-2xs">{gt`No result text was kept.`}</p> : <p className="whitespace-pre-wrap break-words">{body}</p>}
                 {result.errorCode === null ? null : <p className="font-mono text-2xs text-muted-foreground">{result.errorCode}</p>}
               </li>

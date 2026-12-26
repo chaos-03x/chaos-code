@@ -4,14 +4,18 @@ import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
+import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import { Menu } from "../../../components/ui/Menu";
 import { Notice } from "../../../components/ui/Notice";
-import { OrcaSection, errorMessage } from "./botSectionPrimitives";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import {
   activeBotWorkers,
+  botMachineLabel,
+  botWorkerKey,
   sortBotWorkersForProgress,
   type MobileBotWorkerSummary,
 } from "../botLogic";
@@ -21,6 +25,7 @@ import type {
   BotNowView,
   MobileBotHomeReturn,
 } from "../useMobileBots";
+import { OrcaSection, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
 
 function commentAuthorLabel(
   authorKind: BotCommentView["authorKind"],
@@ -49,74 +54,73 @@ const ITEM_STATUS_OPTIONS: ReadonlyArray<BotItemView["status"]> = [
 
 export function WorkerRow(props: {
   readonly worker: MobileBotWorkerSummary;
-  readonly bindingId: string | null;
-  readonly busy: boolean;
+  readonly workerId: string | null;
+  readonly crossMachineLabel: string | null;
   readonly onOpen: () => void;
-  readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
-  readonly onHandBack: MobileBotHomeReturn["handBackThread"];
+  readonly onStop: MobileBotHomeReturn["stopWorker"];
   readonly onError: (message: string | null) => void;
 }) {
   const gt = useGT();
-  const [pending, setPending] = useState<"takeover" | "handback" | null>(null);
+  const [pending, setPending] = useState(false);
   const statusLabel = botWorkerRunStatusLabel(props.worker.status);
   const title =
     props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
-  const botManaged = props.worker.controlState === "bot_managed";
-  const takenOver = props.worker.controlState === "user_taken_over";
+  const meta =
+    props.crossMachineLabel !== null
+      ? gt`Worker · ${{ machine: props.crossMachineLabel }}`
+      : props.worker.status === "running"
+        ? gt`Worker`
+        : gt`Worker · ${{ status: statusLabel }}`;
+  const stopDisabled = pending || props.workerId === null;
 
-  const takeOver = async () => {
+  const stop = async () => {
+    if (props.workerId === null) return;
     props.onError(null);
-    setPending("takeover");
-    const result = await props.onTakeOver(props.worker.threadId, props.worker.environmentId);
-    if (result !== null && !result.ok) props.onError(errorMessage(result));
-    setPending(null);
-  };
-
-  const handBack = async () => {
-    if (props.bindingId === null) return;
-    props.onError(null);
-    setPending("handback");
-    const result = await props.onHandBack({
-      threadId: props.worker.threadId,
-      botId: String(props.worker.botId),
-      bindingId: props.bindingId,
-      expectedVersion: props.worker.controlVersion,
+    setPending(true);
+    const result = await props.onStop({
+      botId: props.worker.botId,
+      workerId: props.workerId,
       environmentId: props.worker.environmentId,
+      threadId: props.worker.threadId,
     });
     if (result !== null && !result.ok) props.onError(errorMessage(result));
-    setPending(null);
+    setPending(false);
   };
 
   return (
-    <View className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3">
+    <View className="min-h-[60px] flex-row items-center gap-1 rounded-xl px-1">
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={gt`Open ${{ title }}, ${{ status: statusLabel }}`}
         onPress={props.onOpen}
-        className="min-w-0 flex-1 gap-0.5 active:opacity-70"
+        className="min-h-11 min-w-0 flex-1 justify-center gap-0.5 py-2 active:opacity-70"
       >
-        <Text numberOfLines={1} className="font-t3-medium text-foreground">
+        <Text numberOfLines={2} className="text-sm font-t3-medium text-foreground">
           {title}
         </Text>
-        <Text className="text-xs text-foreground-muted">{statusLabel}</Text>
+        <Text numberOfLines={1} className="text-xs text-foreground-muted">
+          {meta}
+        </Text>
       </Pressable>
-      {botManaged ? (
-        <Button
-          label={gt`Take over`}
-          loading={pending === "takeover"}
-          disabled={props.busy || pending !== null}
-          onPress={() => void takeOver()}
-        />
-      ) : takenOver ? (
-        <Button
-          label={gt`Hand back`}
-          loading={pending === "handback"}
-          disabled={props.busy || pending !== null || props.bindingId === null}
-          onPress={() => void handBack()}
-        />
-      ) : (
-        <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-muted" />
-      )}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Stop ${{ title }}`}
+        accessibilityState={{ busy: pending, disabled: stopDisabled }}
+        disabled={stopDisabled}
+        onPress={() => void stop()}
+        className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
+      >
+        {pending ? (
+          <AppActivityIndicator colorClassName="accent-icon-muted" />
+        ) : (
+          <SymbolView
+            name="stop.fill"
+            size={12}
+            tintColorClassName="accent-icon-muted"
+            type="monochrome"
+          />
+        )}
+      </Pressable>
     </View>
   );
 }
@@ -128,6 +132,7 @@ export function ItemRow(props: {
   readonly onComment: MobileBotHomeReturn["addItemComment"];
 }) {
   const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
   const [comment, setComment] = useState("");
   const [showComment, setShowComment] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -166,78 +171,104 @@ export function ItemRow(props: {
   };
 
   return (
-    <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <View className="flex-row items-start gap-2">
-        <Text className="pt-0.5 text-xs font-t3-bold text-foreground-muted">
-          #{props.item.number}
-        </Text>
-        <View className="min-w-0 flex-1 gap-1">
-          <Text className="font-t3-medium text-foreground">{props.item.title}</Text>
+    <View className="gap-1 rounded-xl px-1 py-0.5">
+      <View className="min-h-[56px] flex-row items-center gap-1">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`Open ${{ title: props.item.title }}`}
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((open) => !open)}
+          className="min-h-11 min-w-0 flex-1 justify-center gap-0.5 py-2 active:opacity-70"
+        >
+          <Text numberOfLines={2} className="text-sm font-t3-medium text-foreground">
+            {props.item.title}
+          </Text>
+          <Text numberOfLines={1} className="text-xs text-foreground-muted">
+            {gt`#${{ number: String(props.item.number) }} · ${{ status: statusLabel }}`}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`${{ title: props.item.title }} details`}
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((open) => !open)}
+          className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
+        >
+          <SymbolView
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={12}
+            tintColorClassName="accent-icon-muted"
+            type="monochrome"
+          />
+        </Pressable>
+      </View>
+      {expanded ? (
+        <View className="gap-2 pb-2 pl-2 pr-1">
           {props.item.doneMeans ? (
             <Text className="text-xs text-foreground-muted">
               {gt`Done when: ${{ doneMeans: props.item.doneMeans }}`}
             </Text>
           ) : null}
-        </View>
-        <Menu
-          actions={statusActions}
-          onPressAction={({ nativeEvent }) =>
-            void updateStatus(nativeEvent.event as BotItemView["status"])
-          }
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={gt`Change status, ${{ status: statusLabel }}`}
-            disabled={busy !== null}
-            className="min-h-11 flex-row items-center gap-1 rounded-full bg-subtle px-3 py-1 active:opacity-70"
+          <Menu
+            actions={statusActions}
+            onPressAction={({ nativeEvent }) =>
+              void updateStatus(nativeEvent.event as BotItemView["status"])
+            }
           >
-            <Text className="text-xs font-t3-medium text-foreground">{statusLabel}</Text>
-            <SymbolView
-              name="chevron.down"
-              size={10}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
-            />
-          </Pressable>
-        </Menu>
-      </View>
-      {props.comments.length > 0 ? (
-        <View className="gap-1">
-          {props.comments.map((entry) => (
-            <View key={entry.commentId} className="rounded-lg bg-subtle px-2 py-1.5">
-              <Text className="text-xs font-t3-medium text-foreground-muted">
-                {commentAuthorLabel(entry.authorKind, gt)}
-              </Text>
-              <Text selectable className="text-sm text-foreground">
-                {entry.body}
-              </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Change status, ${{ status: statusLabel }}`}
+              disabled={busy !== null}
+              className="min-h-11 flex-row items-center gap-1 self-start rounded-full bg-subtle px-3 py-1 active:opacity-70"
+            >
+              <Text className="text-xs font-t3-medium text-foreground">{statusLabel}</Text>
+              <SymbolView
+                name="chevron.down"
+                size={10}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            </Pressable>
+          </Menu>
+          {props.comments.length > 0 ? (
+            <View className="gap-1">
+              {props.comments.map((entry) => (
+                <View key={entry.commentId} className="rounded-lg bg-subtle px-2 py-1.5">
+                  <Text className="text-xs font-t3-medium text-foreground-muted">
+                    {commentAuthorLabel(entry.authorKind, gt)}
+                  </Text>
+                  <Text selectable className="text-sm text-foreground">
+                    {entry.body}
+                  </Text>
+                </View>
+              ))}
             </View>
-          ))}
+          ) : null}
+          {error !== null ? <Notice tone="danger" message={error} /> : null}
+          {showComment ? (
+            <View className="gap-2">
+              <View className="flex-row gap-2">
+                <AppTextInput
+                  accessibilityLabel={gt`Comment on ${{ title: props.item.title }}`}
+                  placeholder={gt`Add a comment`}
+                  value={comment}
+                  onChangeText={setComment}
+                  className="min-h-11 flex-1 py-2"
+                />
+                <Button
+                  label={gt`Comment`}
+                  loading={busy === "comment"}
+                  disabled={busy !== null || comment.trim().length === 0}
+                  onPress={() => void addComment()}
+                />
+              </View>
+              <Button label={gt`Close`} tone="text" onPress={() => setShowComment(false)} />
+            </View>
+          ) : (
+            <Button label={gt`Comment`} tone="text" onPress={() => setShowComment(true)} />
+          )}
         </View>
       ) : null}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {showComment ? (
-        <View className="gap-2">
-          <View className="flex-row gap-2">
-            <AppTextInput
-              accessibilityLabel={gt`Comment on ${{ title: props.item.title }}`}
-              placeholder={gt`Add a comment`}
-              value={comment}
-              onChangeText={setComment}
-              className="min-h-11 flex-1 py-2"
-            />
-            <Button
-              label={gt`Comment`}
-              loading={busy === "comment"}
-              disabled={busy !== null || comment.trim().length === 0}
-              onPress={() => void addComment()}
-            />
-          </View>
-          <Button label={gt`Close`} tone="text" onPress={() => setShowComment(false)} />
-        </View>
-      ) : (
-        <Button label={gt`Comment`} tone="text" onPress={() => setShowComment(true)} />
-      )}
     </View>
   );
 }
@@ -246,21 +277,72 @@ export function InProgressSection(props: {
   readonly items: ReadonlyArray<BotItemView>;
   readonly comments: Readonly<Record<string, ReadonlyArray<BotCommentView>>>;
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
-  readonly workerBindingId: MobileBotHomeReturn["workerBindingId"];
+  readonly workerIds: MobileBotHomeReturn["workerIds"];
+  readonly environments: ReadonlyArray<WorkspaceEnvironment>;
+  readonly activeMachineId: string;
   readonly onOpenWorker: (worker: MobileBotWorkerSummary) => void;
-  readonly onTakeOver: MobileBotHomeReturn["takeOverThread"];
-  readonly onHandBack: MobileBotHomeReturn["handBackThread"];
-  readonly onCreateItem: MobileBotHomeReturn["createItem"];
+  readonly onStopWorker: MobileBotHomeReturn["stopWorker"];
+  readonly onAddItem: () => void;
   readonly onUpdateItem: MobileBotHomeReturn["updateItem"];
   readonly onComment: MobileBotHomeReturn["addItemComment"];
 }) {
   const gt = useGT();
   const sortedWorkers = sortBotWorkersForProgress(activeBotWorkers(props.workers));
-  const [showNewItem, setShowNewItem] = useState(false);
+  const activeItems = props.items.filter(
+    (item) => item.status !== "done" && item.status !== "canceled",
+  );
+  const [error, setError] = useState<string | null>(null);
+  if (sortedWorkers.length === 0 && activeItems.length === 0) return null;
+  const machineLabelForWorker = (worker: MobileBotWorkerSummary): string | null => {
+    const workerEnvironmentId = String(worker.environmentId);
+    if (workerEnvironmentId === props.activeMachineId) return null;
+    return botMachineLabel(props.environments, workerEnvironmentId, gt`Unknown machine`);
+  };
+  return (
+    <OrcaSection title={gt`In progress`} count={sortedWorkers.length + activeItems.length}>
+      <View className="gap-0.5">
+        {sortedWorkers.map((worker) => (
+          <WorkerRow
+            key={`${String(worker.environmentId)}:${String(worker.threadId)}`}
+            worker={worker}
+            workerId={
+              props.workerIds[
+                botWorkerKey(String(worker.environmentId), String(worker.threadId))
+              ] ?? null
+            }
+            crossMachineLabel={machineLabelForWorker(worker)}
+            onOpen={() => props.onOpenWorker(worker)}
+            onStop={props.onStopWorker}
+            onError={setError}
+          />
+        ))}
+        {activeItems.map((item) => (
+          <ItemRow
+            key={item.itemId}
+            item={item}
+            comments={props.comments[item.itemId] ?? []}
+            onUpdate={props.onUpdateItem}
+            onComment={props.onComment}
+          />
+        ))}
+      </View>
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      <Button label={gt`Add item`} icon="plus" tone="secondary" onPress={props.onAddItem} />
+    </OrcaSection>
+  );
+}
+
+export function NewItemSheet(props: {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly onCreateItem: MobileBotHomeReturn["createItem"];
+}) {
+  const gt = useGT();
   const [title, setTitle] = useState("");
   const [doneMeans, setDoneMeans] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  if (!props.open) return null;
 
   const create = async () => {
     const trimmed = title.trim();
@@ -274,128 +356,79 @@ export function InProgressSection(props: {
       title: trimmed,
       ...(doneMeans.trim().length === 0 ? {} : { doneMeans: doneMeans.trim() }),
     });
-    if (result !== null) {
-      if (result.ok) {
-        setTitle("");
-        setDoneMeans("");
-        setShowNewItem(false);
-      } else {
-        setError(errorMessage(result));
-      }
-    }
     setBusy(false);
+    if (result !== null) {
+      if (!result.ok) {
+        setError(errorMessage(result));
+        return;
+      }
+      setTitle("");
+      setDoneMeans("");
+      props.onClose();
+    }
   };
 
   return (
-    <OrcaSection title={gt`In progress`}>
-      {sortedWorkers.length === 0 && props.items.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">{gt`Nothing in progress right now.`}</Text>
-      ) : (
-        <View className="gap-3">
-          {sortedWorkers.length > 0 ? (
-            <View className="gap-2">
-              <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                {gt`Workers`}
-              </Text>
-              {sortedWorkers.map((worker) => (
-                <WorkerRow
-                  key={`${String(worker.environmentId)}:${String(worker.threadId)}`}
-                  worker={worker}
-                  bindingId={props.workerBindingId(
-                    String(worker.environmentId),
-                    String(worker.threadId),
-                  )}
-                  busy={busy}
-                  onOpen={() => props.onOpenWorker(worker)}
-                  onTakeOver={props.onTakeOver}
-                  onHandBack={props.onHandBack}
-                  onError={setError}
-                />
-              ))}
-            </View>
-          ) : null}
-          {props.items.length > 0 ? (
-            <View className="gap-2">
-              <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                {gt`Items`}
-              </Text>
-              {props.items.map((item) => (
-                <ItemRow
-                  key={item.itemId}
-                  item={item}
-                  comments={props.comments[item.itemId] ?? []}
-                  onUpdate={props.onUpdateItem}
-                  onComment={props.onComment}
-                />
-              ))}
-            </View>
-          ) : null}
-        </View>
-      )}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {showNewItem ? (
-        <View className="gap-2 rounded-xl bg-subtle p-3">
-          <AppTextInput
-            accessibilityLabel={gt`Item title`}
-            placeholder={gt`What should be tracked?`}
-            value={title}
-            onChangeText={setTitle}
-          />
-          <AppTextInput
-            accessibilityLabel={gt`Done means`}
-            placeholder={gt`What counts as done? (optional)`}
-            value={doneMeans}
-            onChangeText={setDoneMeans}
-          />
-          <View className="flex-row gap-2">
-            <Button
-              label={gt`Add item`}
-              icon="plus"
-              loading={busy}
-              disabled={busy}
-              onPress={() => void create()}
-            />
-            <Button
-              label={gt`Cancel`}
-              tone="secondary"
-              disabled={busy}
-              onPress={() => setShowNewItem(false)}
-            />
-          </View>
-        </View>
-      ) : (
-        <Button
-          label={gt`Add item`}
-          icon="plus"
-          tone="secondary"
-          onPress={() => setShowNewItem(true)}
+    <Sheet
+      title={gt`New item`}
+      onClose={() => {
+        if (!busy) props.onClose();
+      }}
+      dismissDisabled={busy}
+    >
+      <SheetScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 12 }}>
+        <AppTextInput
+          accessibilityLabel={gt`Item title`}
+          placeholder={gt`What should be tracked?`}
+          value={title}
+          onChangeText={setTitle}
         />
-      )}
-    </OrcaSection>
+        <AppTextInput
+          accessibilityLabel={gt`Done means`}
+          placeholder={gt`What counts as done? (optional)`}
+          value={doneMeans}
+          onChangeText={setDoneMeans}
+        />
+        {error !== null ? <Notice tone="danger" message={error} /> : null}
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            label={gt`Add item`}
+            icon="plus"
+            loading={busy}
+            disabled={busy}
+            onPress={() => void create()}
+          />
+          <Button label={gt`Cancel`} tone="secondary" disabled={busy} onPress={props.onClose} />
+        </View>
+      </SheetScrollView>
+    </Sheet>
   );
 }
 
 export function WaitingSection(props: { readonly now: BotNowView | null }) {
   const gt = useGT();
   const waits = props.now?.passiveWaits ?? [];
+  if (waits.length === 0) return null;
   return (
-    <OrcaSection
-      title={gt`Waiting`}
-      subtitle={waits.length === 0 ? gt`Nothing waiting in the background.` : undefined}
-    >
-      {waits.length > 0 ? (
-        <View className="gap-2">
-          {waits.map((wait) => (
-            <View
-              key={wait.key}
-              className="flex-row items-center gap-2 rounded-xl bg-subtle px-3 py-2"
+    <OrcaSection title={gt`Waiting`} count={waits.length}>
+      <View className="gap-0.5">
+        {waits.map((wait) => (
+          <View key={wait.key} className="min-h-11 flex-row items-center gap-2 px-1 py-2">
+            <SymbolView
+              name="clock"
+              size={14}
+              tintColorClassName="accent-icon-muted"
+              type="monochrome"
+            />
+            <Text
+              numberOfLines={2}
+              className="min-w-0 flex-1 text-xs font-t3-medium text-foreground-muted"
             >
-              <SymbolView name="clock" size={14} tintColorClassName="accent-icon-muted" />
-              <Text className="min-w-0 flex-1 text-sm text-foreground">{wait.label}</Text>
-            </View>
-          ))}
-        </View>
-      ) : null}
+              {wait.label}
+            </Text>
+          </View>
+        ))}
+      </View>
     </OrcaSection>
   );
 }

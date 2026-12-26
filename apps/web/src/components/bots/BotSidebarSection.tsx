@@ -6,12 +6,22 @@ import type {
   ScopedThreadRef,
   ServerProviderModel,
 } from "@t3tools/contracts";
+import { botMascotAvatarKey } from "@t3tools/client-runtime/bots";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { T, useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { SidebarGroup } from "../ui/sidebar";
+import {
+  BotMascotCoordinatorContext,
+  botMascotStateFromSummary,
+  botMascotWorkerAvatarId,
+  buildBotMascotObservedEvents,
+  useBotMascotEventCoordinator,
+  useBotMascotReducedMotion,
+} from "./BotMascot";
+import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   BotCreateDialog,
   type BotCreateModelOption,
@@ -73,6 +83,86 @@ export function BotSidebarSection({
   const [botCreateError, setBotCreateError] = useState<string | null>(null);
   const [handoffSubmitting, setHandoffSubmitting] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
+  const reducedMotion = useBotMascotReducedMotion();
+  const controller = bots.controller;
+  const coordinatorEnvironmentId = bots.environmentId === null ? null : String(bots.environmentId);
+  const coordinatorEvents =
+    coordinatorEnvironmentId === null
+      ? []
+      : controller.shell.bots.flatMap((bot) => {
+          const selected =
+            controller.selectedBotId !== null &&
+            String(controller.selectedBotId) === String(bot.id);
+          const workers = controller.shell.workers
+            .filter((worker) => worker.botId === bot.id)
+            .flatMap((worker) => {
+              const threadId = worker.threadId;
+              if (typeof threadId !== "string" || threadId.length === 0) return [];
+              const key = `${worker.environmentId}:${threadId}`;
+              const workerId = controller.workerIds[key] ?? null;
+              const run = controller.workerRuns[key];
+              return [
+                {
+                  avatarId: botMascotWorkerAvatarId(
+                    String(worker.environmentId),
+                    threadId,
+                    workerId,
+                  ),
+                  workerId,
+                  environmentId: String(worker.environmentId),
+                  threadId,
+                  controlState: worker.controlState,
+                  status: worker.status,
+                  runStatus: run?.runStatus,
+                  latestRunId: run?.latestRunId ?? null,
+                },
+              ];
+            });
+          return buildBotMascotObservedEvents({
+            environmentId: coordinatorEnvironmentId,
+            botId: String(bot.id),
+            botStatus: bot.status,
+            workers,
+            actions: selected ? controller.actions : [],
+            comments: selected ? controller.comments : [],
+            items: selected
+              ? controller.shell.items.map((item) => ({ id: item.id, status: item.status }))
+              : [],
+            waits: selected
+              ? controller.waits.map((wait) => ({ waitId: wait.waitId, status: wait.status }))
+              : [],
+            workerIdByThreadKey: controller.workerIds,
+          });
+        });
+  const coordinatorBots = controller.shell.bots.map((bot) => ({
+    environmentId: coordinatorEnvironmentId ?? "",
+    botId: String(bot.id),
+    state: botMascotStateFromSummary({
+      status: bot.status,
+      needsYou: bot.needsYou,
+      working: bot.working,
+    }),
+    activity: "focus" as const,
+  }));
+  const coordinatorVisibleAvatars =
+    coordinatorEnvironmentId === null
+      ? []
+      : controller.shell.bots.map((bot) =>
+          botMascotAvatarKey(coordinatorEnvironmentId, String(bot.id)),
+        );
+  const coordinatorSnapshot = useBotMascotEventCoordinator({
+    enabled: bots.botsSupported && coordinatorEnvironmentId !== null,
+    environmentId: coordinatorEnvironmentId,
+    hydrateKey: `${controller.selectedBotId ?? ""}|${controller.selectedBot !== null ? "workspace" : "empty"}`,
+    bots: coordinatorBots,
+    visibleAvatars: coordinatorVisibleAvatars,
+    events: coordinatorEvents,
+    reducedMotion,
+  });
+  const coordinatorLookup = {
+    environmentId: coordinatorEnvironmentId,
+    snapshot: coordinatorSnapshot,
+  };
 
   if (!bots.botsSupported) return <>{projectsHeader}</>;
 
@@ -106,7 +196,7 @@ export function BotSidebarSection({
   const workerCount = bots.controller.shell.workers.length;
 
   return (
-    <>
+    <BotMascotCoordinatorContext.Provider value={coordinatorLookup}>
       <BotTopBar
         bots={bots.controller.shell.bots}
         activeBotId={bots.selectedBotId}
@@ -191,6 +281,19 @@ export function BotSidebarSection({
           ) : null}
         </button>
       </div>
+      {bots.view === "projects" &&
+      controller.shell.bots.length === 0 &&
+      controller.status !== "loading" &&
+      controller.status !== "unavailable" &&
+      controller.status !== "error" &&
+      !controller.disabled ? (
+        <div
+          data-testid="bot-sidebar-empty-brand"
+          className="flex items-center justify-center px-2 py-2"
+        >
+          <ChaosBrandMascot size={28} className="opacity-80" />
+        </div>
+      ) : null}
       {bots.view === "projects" ? projectsHeader : null}
       <BotCreateDialog
         open={bots.ui.createDialogOpen}
@@ -262,7 +365,7 @@ export function BotSidebarSection({
           })().finally(() => setHandoffSubmitting(false));
         }}
       />
-    </>
+    </BotMascotCoordinatorContext.Provider>
   );
 }
 

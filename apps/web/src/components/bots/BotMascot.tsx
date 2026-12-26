@@ -2,22 +2,39 @@
 import {
   DEFAULT_BOT_MASCOT_PITCH,
   DEFAULT_BOT_MASCOT_YAW,
+  botMascotAvatarKey,
   parseBotMascot,
+  resolveBotMascotActivityFromTurnItem,
   resolveBotMascotFrame,
+  resolveBotMascotPersonality,
   resolveBotMascotState,
+  type BotMascotActivity,
   type BotMascotAppearance,
   type BotMascotBadgeTone,
+  type BotMascotDispatchStatus,
+  type BotMascotEvent,
+  type BotMascotEventCoordinatorOptions,
+  type BotMascotEventSnapshot,
   type BotMascotEyeFrame,
   type BotMascotEyeKind,
   type BotMascotGlazeId,
+  type BotMascotHandoffHint,
+  type BotMascotMaterial,
+  type BotMascotPreemptReason,
+  type BotMascotReportOutcome,
   type BotMascotShape,
   type BotMascotShapeId,
   type BotMascotState,
   type BotMascotStateInput,
+  type BotMascotTurnItemSignal,
+  BotMascotEventCoordinator,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
+  createContext,
+  use,
   useEffect,
+  useEffectEvent,
   useId,
   useRef,
   useState,
@@ -27,6 +44,7 @@ import {
 } from "react";
 
 import { useOwnerWindow } from "~/lib/ownerWindow";
+import { getBotMascotPlushAssetUrl } from "./botMascotPlushAssets";
 
 import "./BotMascot.css";
 
@@ -70,6 +88,19 @@ export function botMascotGlazeLabel(gt: ReturnType<typeof useGT>, glaze: BotMasc
   }
 }
 
+export function botMascotMaterialLabel(
+  gt: ReturnType<typeof useGT>,
+  material: BotMascotMaterial,
+): string {
+  switch (material) {
+    case "plush":
+      return gt`Plush`;
+    case "ceramic":
+    default:
+      return gt`Ceramic`;
+  }
+}
+
 export interface BotMascotProps {
   readonly botId?: string | undefined;
   readonly mascot?: string | null | undefined;
@@ -84,6 +115,10 @@ export interface BotMascotProps {
   readonly greeting?: boolean | undefined;
   readonly state?: BotMascotState | undefined;
   readonly stateInput?: BotMascotStateInput | undefined;
+  readonly activity?: BotMascotActivity | undefined;
+  readonly handoffHint?: BotMascotHandoffHint | null | undefined;
+  readonly celebrating?: boolean | undefined;
+  readonly starTransferring?: "outbound" | "inbound" | null | undefined;
   readonly size?: number | undefined;
   readonly badge?: boolean | undefined;
   readonly badgeTone?: BotMascotBadgeTone | undefined;
@@ -133,17 +168,590 @@ export function botMascotStateFromWorkerStatus(status: string | null | undefined
   }
 }
 
-function hashBotMascotSeed(value: string): number {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
+export type BotMascotTurnItemLike = BotMascotTurnItemSignal & {
+  readonly status?: unknown;
+  readonly runId?: unknown;
+  readonly item?: BotMascotTurnItemLike | null | undefined;
+};
+
+function isActiveTurnItemStatus(status: unknown): boolean {
+  if (status === undefined || status === null || status === "") return true;
+  if (typeof status !== "string") return false;
+  const token = status.trim().toLowerCase();
+  return token === "pending" || token === "running" || token === "waiting";
 }
 
-function clampUnit(value: number): number {
-  return Math.min(1, Math.max(-1, value));
+/**
+ * Maps only the latest active structured turn item into a mascot activity. Callers pass turn
+ * items from a thread whose detail is already loaded/subscribed; prose and counts never count.
+ */
+export function resolveBotMascotActivityFromTurnItems(
+  items: ReadonlyArray<BotMascotTurnItemLike> | null | undefined,
+  options?: { readonly runId?: string | null | undefined } | null,
+): BotMascotActivity {
+  if (!Array.isArray(items) || items.length === 0) return "focus";
+  const runId = options?.runId?.trim() ?? "";
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const row = items[index];
+    if (row === null || row === undefined) continue;
+    const item = row.item ?? row;
+    if (item === null || typeof item !== "object") continue;
+    if (!isActiveTurnItemStatus(item.status)) continue;
+    if (
+      runId.length > 0 &&
+      typeof item.runId === "string" &&
+      item.runId.length > 0 &&
+      item.runId !== runId
+    ) {
+      continue;
+    }
+    const activity = resolveBotMascotActivityFromTurnItem(item);
+    if (activity !== "focus") return activity;
+  }
+  return "focus";
+}
+
+export interface BotMascotObservedWorker {
+  readonly avatarId: string;
+  readonly workerId?: string | null | undefined;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly controlState?: string | null | undefined;
+  readonly status?: string | null | undefined;
+  readonly runStatus?: string | null | undefined;
+  readonly latestRunId?: string | null | undefined;
+}
+
+export interface BotMascotObservedAction {
+  readonly actionId: string;
+  readonly commandType: string;
+  readonly status: string;
+  readonly targetThreadId?: string | null | undefined;
+  readonly createdAt?: string | null | undefined;
+  readonly updatedAt?: string | null | undefined;
+}
+
+export interface BotMascotObservedComment {
+  readonly commentId: string;
+  readonly itemId: string;
+  readonly authorKind: string;
+  readonly authorId?: string | null | undefined;
+  readonly createdAt?: string | null | undefined;
+}
+
+export interface BotMascotObservedItem {
+  readonly id: string;
+  readonly status: string;
+  readonly updatedAt?: string | null | undefined;
+  readonly closedAt?: string | null | undefined;
+}
+
+export interface BotMascotObservedWait {
+  readonly waitId: string;
+  readonly status?: string | null | undefined;
+}
+
+export interface BuildBotMascotObservedEventsInput {
+  readonly environmentId: string;
+  readonly botId: string;
+  readonly botStatus?: string | null | undefined;
+  readonly workers?: ReadonlyArray<BotMascotObservedWorker> | null | undefined;
+  readonly actions?: ReadonlyArray<BotMascotObservedAction> | null | undefined;
+  readonly comments?: ReadonlyArray<BotMascotObservedComment> | null | undefined;
+  readonly items?: ReadonlyArray<BotMascotObservedItem> | null | undefined;
+  readonly waits?: ReadonlyArray<BotMascotObservedWait> | null | undefined;
+  readonly workerIdByThreadKey?: Readonly<Record<string, string>> | null | undefined;
+}
+
+function normalizedToken(value: string | null | undefined): string {
+  return value?.trim().toLowerCase() ?? "";
+}
+
+function dispatchStatusFromActionStatus(status: string): BotMascotDispatchStatus {
+  switch (normalizedToken(status)) {
+    case "accepted":
+      return "accepted";
+    case "launched":
+      return "launched";
+    case "completed":
+      return "accepted";
+    case "failed":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "rejected":
+      return "rejected";
+    case "user_taken_over":
+    case "taken-over":
+    case "taken_over":
+      return "user_taken_over";
+    case "planned":
+    case "claimed":
+    case "pending":
+      return "planned";
+    case "dispatched_unknown":
+    case "frozen_unknown":
+    case "unknown_outcome":
+    case "unknown":
+    default:
+      return "unknown_outcome";
+  }
+}
+
+function preemptKindForDispatchStatus(
+  status: BotMascotDispatchStatus,
+): BotMascotPreemptReason | null {
+  switch (status) {
+    case "cancelled":
+    case "rejected":
+      return "cancelled";
+    case "failed":
+    case "blocked":
+      return "failed";
+    case "user_taken_over":
+    case "taken-over":
+      return "taken-over";
+    case "dispatched_unknown":
+    case "frozen_unknown":
+    case "unknown_outcome":
+      return "unknown-outcome";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Derives mascot events only from real observed records: accepted dispatch actions or active
+ * bot-managed worker runs, delivered report wakes paired with a worker comment on an open item,
+ * and invalid/cancelled/taken-over outcomes as preemptions. Initial snapshots are hydrated as
+ * history by the coordinator hook, so existing records never replay as animations.
+ */
+export function buildBotMascotObservedEvents(
+  input: BuildBotMascotObservedEventsInput,
+): BotMascotEvent[] {
+  const environmentId = input.environmentId.trim();
+  const botId = input.botId.trim();
+  if (environmentId.length === 0 || botId.length === 0) return [];
+  const events: BotMascotEvent[] = [];
+  const workers = input.workers ?? [];
+  const workerIdByAvatar = new Map<string, string>();
+  for (const worker of workers) {
+    const workerId =
+      worker.workerId?.trim() ||
+      input.workerIdByThreadKey?.[`${worker.environmentId}:${worker.threadId}`]?.trim() ||
+      "";
+    if (workerId.length > 0) workerIdByAvatar.set(worker.avatarId, workerId);
+  }
+  const workerForThread = (threadId: string | null | undefined) => {
+    const id = threadId?.trim() ?? "";
+    if (id.length === 0) return undefined;
+    return workers.find((worker) => worker.threadId === id);
+  };
+  const workerForId = (workerId: string | null | undefined) => {
+    const id = workerId?.trim() ?? "";
+    if (id.length === 0) return undefined;
+    return workers.find(
+      (worker) => worker.workerId?.trim() === id || workerIdByAvatar.get(worker.avatarId) === id,
+    );
+  };
+  const isTakenOver = (worker: BotMascotObservedWorker): boolean =>
+    normalizedToken(worker.controlState) === "user_taken_over";
+  const isBotManaged = (worker: BotMascotObservedWorker): boolean => {
+    const state = normalizedToken(worker.controlState);
+    return state.length === 0 || state === "bot_managed";
+  };
+
+  const botStatus = normalizedToken(input.botStatus);
+  if (botStatus === "paused" || botStatus === "archived") {
+    events.push({
+      kind: "paused",
+      environmentId,
+      botId,
+      refId: `bot-status:${botStatus}`,
+      atMs: 0,
+    });
+  }
+  for (const wait of input.waits ?? []) {
+    if (normalizedToken(wait.status ?? "active") !== "active") continue;
+    events.push({
+      kind: "needs-you",
+      environmentId,
+      botId,
+      refId: `wait:${wait.waitId}:needs-you`,
+      atMs: 0,
+    });
+  }
+
+  const dispatchHandledAvatars = new Set<string>();
+  for (const action of input.actions ?? []) {
+    if (normalizedToken(action.commandType) !== "bot.worker.dispatch") continue;
+    const worker = workerForThread(action.targetThreadId);
+    const refId = `dispatch:${action.actionId}`;
+    const mapped = dispatchStatusFromActionStatus(action.status);
+    if (mapped === "planned") continue;
+    if (worker !== undefined) dispatchHandledAvatars.add(worker.avatarId);
+    if (worker !== undefined && isTakenOver(worker)) {
+      events.push({ kind: "taken-over", environmentId, botId, refId, atMs: 0 });
+      continue;
+    }
+    if (mapped === "accepted" || mapped === "launched") {
+      events.push({
+        kind: "dispatch",
+        environmentId,
+        botId,
+        refId,
+        status: mapped,
+        partnerBotId: worker?.avatarId ?? null,
+        atMs: 0,
+      });
+      continue;
+    }
+    const preemptKind = preemptKindForDispatchStatus(mapped);
+    if (preemptKind !== null) {
+      events.push({ kind: preemptKind, environmentId, botId, refId, atMs: 0 });
+    }
+  }
+
+  for (const worker of workers) {
+    if (dispatchHandledAvatars.has(worker.avatarId)) continue;
+    if (isTakenOver(worker)) {
+      events.push({
+        kind: "taken-over",
+        environmentId,
+        botId,
+        refId: `worker-dispatch:${worker.avatarId}`,
+        atMs: 0,
+      });
+      continue;
+    }
+    if (!isBotManaged(worker)) continue;
+    const status = normalizedToken(worker.status);
+    const runStatus = normalizedToken(worker.runStatus);
+    if (status === "failed" || status === "cancelled" || status === "completed") continue;
+    if (
+      runStatus === "failed" ||
+      runStatus === "completed" ||
+      runStatus === "idle" ||
+      runStatus === "unknown"
+    ) {
+      continue;
+    }
+    const accepted =
+      runStatus === "running" ||
+      (runStatus.length === 0 &&
+        (status === "running" || status === "waiting" || status === "needs_you"));
+    if (!accepted) continue;
+    events.push({
+      kind: "dispatch",
+      environmentId,
+      botId,
+      refId: `worker-dispatch:${worker.avatarId}`,
+      status: "accepted",
+      partnerBotId: worker.avatarId,
+      atMs: 0,
+    });
+  }
+
+  const itemById = new Map((input.items ?? []).map((item) => [item.id, item] as const));
+  const workerComments = (input.comments ?? []).filter(
+    (comment) => normalizedToken(comment.authorKind) === "worker",
+  );
+  for (const action of input.actions ?? []) {
+    if (normalizedToken(action.commandType) !== "worker.report") continue;
+    const refId = `report:${action.actionId}`;
+    const status = normalizedToken(action.status);
+    if (status === "cancelled" || status === "rejected") {
+      events.push({ kind: "cancelled", environmentId, botId, refId, atMs: 0 });
+      continue;
+    }
+    if (
+      status === "dispatched_unknown" ||
+      status === "frozen_unknown" ||
+      status === "unknown" ||
+      status === "unknown_outcome"
+    ) {
+      events.push({ kind: "unknown-outcome", environmentId, botId, refId, atMs: 0 });
+      continue;
+    }
+    if (status === "failed") {
+      events.push({ kind: "failed", environmentId, botId, refId, atMs: 0 });
+      continue;
+    }
+    if (status !== "accepted" && status !== "completed" && status !== "launched") continue;
+    let matched: {
+      readonly comment: BotMascotObservedComment;
+      readonly worker: BotMascotObservedWorker;
+      readonly item: BotMascotObservedItem;
+    } | null = null;
+    for (let index = workerComments.length - 1; index >= 0; index -= 1) {
+      const comment = workerComments[index]!;
+      const worker = workerForId(comment.authorId);
+      if (worker === undefined || !isBotManaged(worker) || isTakenOver(worker)) continue;
+      const item = itemById.get(comment.itemId);
+      if (item === undefined) continue;
+      const itemStatus = normalizedToken(item.status);
+      if (itemStatus === "canceled" || itemStatus === "cancelled") continue;
+      matched = { comment, worker, item };
+      break;
+    }
+    if (matched === null) continue;
+    const outcome: BotMascotReportOutcome =
+      normalizedToken(matched.item.status) === "done" ? "success" : "quiet";
+    const delegationRefId = `report-delegation:${action.actionId}:${matched.worker.avatarId}`;
+    events.push({
+      kind: "dispatch",
+      environmentId,
+      botId,
+      refId: delegationRefId,
+      status: "accepted",
+      partnerBotId: matched.worker.avatarId,
+      atMs: 0,
+    });
+    events.push({
+      kind: "report",
+      environmentId,
+      botId,
+      refId: delegationRefId,
+      outcome,
+      confirmed: true,
+      partnerBotId: matched.worker.avatarId,
+      atMs: 0,
+    });
+  }
+
+  return events;
+}
+
+export interface BotMascotCoordinatorBotFeed {
+  readonly environmentId?: string | undefined;
+  readonly botId: string;
+  readonly state?: BotMascotState | null | undefined;
+  readonly activity?: BotMascotActivity | null | undefined;
+  readonly visible?: boolean | undefined;
+}
+
+export interface BotMascotCoordinatorFeed {
+  readonly enabled?: boolean | undefined;
+  readonly environmentId?: string | null | undefined;
+  readonly hydrateKey?: string | undefined;
+  readonly bots?: ReadonlyArray<BotMascotCoordinatorBotFeed> | null | undefined;
+  readonly visibleAvatars?: ReadonlyArray<string> | null | undefined;
+  readonly events?: ReadonlyArray<BotMascotEvent> | null | undefined;
+  readonly reducedMotion?: boolean | undefined;
+  readonly options?: BotMascotEventCoordinatorOptions | undefined;
+}
+
+export interface BotMascotCoordinatorLookup {
+  readonly environmentId: string | null;
+  readonly snapshot: BotMascotEventSnapshot | null;
+}
+
+export const BotMascotCoordinatorContext = createContext<BotMascotCoordinatorLookup | null>(null);
+
+export function botMascotWorkerAvatarId(
+  environmentId: string,
+  threadId: string,
+  workerId?: string | null,
+): string {
+  const id = workerId?.trim() ?? "";
+  return id.length > 0 ? `worker:${id}` : `worker:${environmentId}:${threadId}`;
+}
+
+export function botMascotStarTransferringFromStar(
+  star: "none" | "sending" | "receiving" | "returning" | "catching",
+): "outbound" | "inbound" | null {
+  switch (star) {
+    case "sending":
+    case "returning":
+      return "outbound";
+    case "receiving":
+    case "catching":
+      return "inbound";
+    default:
+      return null;
+  }
+}
+
+function coordinatorEnvironmentKey(feed: BotMascotCoordinatorFeed): string {
+  if (feed.enabled === false) return "disabled";
+  const environment = feed.environmentId?.trim() ?? "";
+  const hydrateKey = feed.hydrateKey?.trim() ?? "";
+  return hydrateKey.length > 0 ? `${environment}|${hydrateKey}` : environment;
+}
+
+interface CoordinatorStore {
+  readonly coordinator: BotMascotEventCoordinator;
+  readonly snapshot: BotMascotEventSnapshot;
+  readonly environmentKey: string;
+}
+
+function createCoordinatorStore(feed: BotMascotCoordinatorFeed, now: number): CoordinatorStore {
+  const coordinator = new BotMascotEventCoordinator({
+    ...feed.options,
+    reducedMotion: feed.reducedMotion === true,
+  });
+  const environmentId = feed.environmentId?.trim() ?? "";
+  const events = feed.events ?? [];
+  const history = events.map((event) => ({
+    ...event,
+    atMs: Math.min(event.atMs, now),
+  }));
+  const snapshot = coordinator.hydrate({
+    atMs: now,
+    bots: (feed.bots ?? []).map((bot) => ({
+      environmentId: bot.environmentId?.trim() || environmentId,
+      botId: bot.botId,
+      state: bot.state ?? "idle",
+      activity: bot.activity ?? "focus",
+      ...(bot.visible === undefined ? {} : { visible: bot.visible }),
+    })),
+    visibleAvatars: feed.visibleAvatars ?? undefined,
+    history,
+  });
+  return { coordinator, snapshot, environmentKey: coordinatorEnvironmentKey(feed) };
+}
+
+function snapshotSignature(snapshot: BotMascotEventSnapshot): string {
+  const transfer = snapshot.starTransfer;
+  const bots = Object.keys(snapshot.bots)
+    .sort()
+    .map((key) => {
+      const bot = snapshot.bots[key]!;
+      return [
+        key,
+        bot.state,
+        bot.activity,
+        bot.baseActivity,
+        bot.pendingActivity ?? "",
+        bot.preempted ? "1" : "0",
+        bot.preemptedReason ?? "",
+        bot.celebration ? `${bot.celebration.refId}:${bot.celebration.progress.toFixed(2)}` : "",
+        bot.handoff
+          ? `${bot.handoff.mode}:${bot.handoff.direction}:${bot.handoff.role}:${bot.handoff.progress.toFixed(2)}`
+          : "",
+        bot.star,
+      ].join("|");
+    })
+    .join(";");
+  return [
+    snapshot.static ? "1" : "0",
+    transfer ? `${transfer.id}:${transfer.progress.toFixed(2)}` : "",
+    bots,
+  ].join("~");
+}
+
+function nextCoordinatorBoundary(snapshot: BotMascotEventSnapshot, now: number): number | null {
+  let next: number | null = null;
+  const consider = (at: number | null | undefined) => {
+    if (at === null || at === undefined || !Number.isFinite(at) || at <= now) return;
+    if (next === null || at < next) next = at;
+  };
+  if (snapshot.starTransfer !== null) {
+    consider(snapshot.starTransfer.startedAtMs + snapshot.starTransfer.durationMs);
+  }
+  for (const bot of Object.values(snapshot.bots)) {
+    if (bot.celebration !== null) {
+      consider(bot.celebration.startedAtMs + bot.celebration.durationMs);
+    }
+    if (bot.handoff !== null) {
+      consider(bot.handoff.startedAtMs + bot.handoff.durationMs);
+    }
+    if (bot.pendingActivity !== null) {
+      consider(snapshot.atMs + bot.dwellRemainingMs);
+    }
+  }
+  return next;
+}
+
+/**
+ * Owns one BotMascotEventCoordinator for a mounted surface. The first render hydrates the
+ * current snapshot as static history; later observations dispatch live events, and a single
+ * boundary timer refreshes transient state without a continuous frame loop.
+ */
+export function useBotMascotEventCoordinator(
+  feed: BotMascotCoordinatorFeed,
+): BotMascotEventSnapshot {
+  const ownerWindow = useOwnerWindow();
+  const [store, setStore] = useState<CoordinatorStore>(() =>
+    createCoordinatorStore(feed, Date.now()),
+  );
+  const environmentKey = coordinatorEnvironmentKey(feed);
+  const coordinator = store.coordinator;
+  const feedKey = JSON.stringify({
+    environmentKey,
+    enabled: feed.enabled !== false,
+    reducedMotion: feed.reducedMotion === true,
+    environmentId: feed.environmentId ?? null,
+    hydrateKey: feed.hydrateKey ?? "",
+    bots: (feed.bots ?? []).map((bot) => [
+      bot.environmentId ?? "",
+      bot.botId,
+      bot.state ?? "idle",
+      bot.activity ?? "focus",
+      bot.visible ?? null,
+    ]),
+    visibleAvatars: feed.visibleAvatars ?? null,
+    events: feed.events ?? [],
+  });
+  const applyFeed = useEffectEvent(() => {
+    if (feed.enabled === false) return;
+    const now = Date.now();
+    if (store.environmentKey !== environmentKey) {
+      setStore(createCoordinatorStore(feed, now));
+      return;
+    }
+    coordinator.setReducedMotion(feed.reducedMotion === true);
+    coordinator.setVisibleAvatars(feed.visibleAvatars ?? null);
+    for (const event of feed.events ?? []) {
+      coordinator.dispatch({ ...event, atMs: Math.max(event.atMs, now) });
+    }
+    const nextSnapshot = coordinator.snapshot(now);
+    setStore((current) => {
+      if (current.coordinator !== coordinator) return current;
+      if (snapshotSignature(current.snapshot) === snapshotSignature(nextSnapshot)) {
+        return current;
+      }
+      return { ...current, snapshot: nextSnapshot };
+    });
+  });
+
+  /* oxlint-disable react/set-state-in-effect, react/exhaustive-effect-dependencies, t3code/no-unreasoned-state-sync -- synchronizes the external event coordinator with newly observed feed changes while mounted */
+  useEffect(() => {
+    applyFeed();
+  }, [feedKey, environmentKey, coordinator, ownerWindow]);
+  /* oxlint-enable react/set-state-in-effect, react/exhaustive-effect-dependencies, t3code/no-unreasoned-state-sync */
+
+  const snapshot = store.snapshot;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules one boundary timer while a handoff, celebration or dwell is active
+  useEffect(() => {
+    if (feed.enabled === false || snapshot.static) return;
+    if (typeof ownerWindow.setTimeout !== "function") return;
+    const now = Date.now();
+    const boundary = nextCoordinatorBoundary(snapshot, now);
+    if (boundary === null) return;
+    const delay = Math.max(1, boundary - now) + 8;
+    const timer = ownerWindow.setTimeout(() => {
+      const at = Date.now();
+      const nextSnapshot = coordinator.snapshot(at);
+      setStore((current) => {
+        if (current.coordinator !== coordinator) return current;
+        if (snapshotSignature(current.snapshot) === snapshotSignature(nextSnapshot)) {
+          return current;
+        }
+        return { ...current, snapshot: nextSnapshot };
+      });
+    }, delay);
+    return () => {
+      if (typeof ownerWindow.clearTimeout === "function") {
+        ownerWindow.clearTimeout(timer);
+      }
+    };
+  }, [coordinator, feed.enabled, ownerWindow, snapshot]);
+
+  return snapshot;
 }
 
 interface ReducedMotionStore {
@@ -161,9 +769,15 @@ function reducedMotionStoreFor(view: Window): ReducedMotionStore {
   const openQuery = () => {
     if (query === null && typeof view.matchMedia === "function") {
       query = view.matchMedia("(prefers-reduced-motion: reduce)");
-      query.addEventListener("change", () => {
-        for (const listener of listeners) listener();
-      });
+      if (typeof query.addEventListener === "function") {
+        query.addEventListener("change", () => {
+          for (const listener of listeners) listener();
+        });
+      } else if (typeof query.addListener === "function") {
+        query.addListener(() => {
+          for (const listener of listeners) listener();
+        });
+      }
     }
     return query;
   };
@@ -187,6 +801,16 @@ function reducedMotionStoreFor(view: Window): ReducedMotionStore {
 
 function getServerReducedMotionSnapshot(): boolean {
   return false;
+}
+
+export function useBotMascotReducedMotion(): boolean {
+  const ownerWindow = useOwnerWindow();
+  const store = reducedMotionStoreFor(ownerWindow);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, getServerReducedMotionSnapshot);
+}
+
+function clampUnit(value: number): number {
+  return Math.min(1, Math.max(-1, value));
 }
 
 function eyeStrokeWidth(shape: BotMascotShape): number {
@@ -329,6 +953,43 @@ function renderEye(
   );
 }
 
+function renderBlush(shape: BotMascotShape, opacity: number): ReactElement | null {
+  if (!(opacity > 0)) return null;
+  const nearX = 64 - shape.eyeGap - 1.8;
+  const farX = 64 + shape.eyeGap + 1.8;
+  const cy = shape.eyeY + 8.2;
+  return (
+    <g className="bm-mascot__blush" data-testid="bot-mascot-blush" opacity={opacity}>
+      <ellipse cx={nearX} cy={cy} rx={5.2} ry={3} fill="var(--bm-blush)" />
+      <ellipse cx={farX} cy={cy} rx={5.2} ry={3} fill="var(--bm-blush)" />
+    </g>
+  );
+}
+
+function renderPip(shape: BotMascotShape, state: BotMascotState): ReactElement | null {
+  const pipColor =
+    state === "failed"
+      ? "#e4576a"
+      : state === "needs-you"
+        ? "#f6a723"
+        : state === "done"
+          ? "#1fa77e"
+          : null;
+  if (pipColor === null) return null;
+  return (
+    <circle
+      className="bm-mascot__pip"
+      cx={shape.pip.x}
+      cy={shape.pip.y}
+      r={3.5}
+      fill={pipColor}
+      stroke="var(--bm-cutout)"
+      strokeWidth={1.6}
+      opacity={0.92}
+    />
+  );
+}
+
 export function BotMascot({
   botId,
   mascot,
@@ -343,6 +1004,10 @@ export function BotMascot({
   greeting,
   state,
   stateInput,
+  activity,
+  handoffHint,
+  celebrating,
+  starTransferring,
   size = DEFAULT_BOT_MASCOT_SIZE,
   badge = false,
   badgeTone,
@@ -354,6 +1019,7 @@ export function BotMascot({
   const generatedId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const ownerWindow = useOwnerWindow();
   const rootRef = useRef<HTMLSpanElement | null>(null);
+  const coordinatorLookup = use(BotMascotCoordinatorContext);
   const reducedMotionStore = reducedMotionStoreFor(ownerWindow);
   const systemReducedMotion = useSyncExternalStore(
     reducedMotionStore.subscribe,
@@ -383,24 +1049,95 @@ export function BotMascot({
         }));
   const resolvedSize = Number.isFinite(size) ? Math.max(0, size) : DEFAULT_BOT_MASCOT_SIZE;
   const isReducedMotion = reducedMotion === true || systemReducedMotion;
+  const coordinatorEnvironmentId = coordinatorLookup?.environmentId ?? null;
+  const coordinatorBot =
+    coordinatorEnvironmentId !== null &&
+    coordinatorLookup?.snapshot !== null &&
+    coordinatorLookup?.snapshot !== undefined &&
+    botId !== undefined &&
+    botId.length > 0
+      ? (coordinatorLookup.snapshot.bots[botMascotAvatarKey(coordinatorEnvironmentId, botId)] ??
+        null)
+      : null;
+  const resolvedHandoffHint: BotMascotHandoffHint | null =
+    handoffHint !== undefined ? handoffHint : (coordinatorBot?.handoff ?? null);
+  const resolvedCelebrating: boolean =
+    celebrating !== undefined
+      ? celebrating
+      : coordinatorBot?.celebration !== null && coordinatorBot?.celebration !== undefined;
+  const resolvedStarTransferring: "outbound" | "inbound" | null =
+    starTransferring !== undefined
+      ? starTransferring
+      : coordinatorBot !== null
+        ? botMascotStarTransferringFromStar(coordinatorBot.star)
+        : null;
+  const transferActivity: BotMascotActivity | null =
+    resolvedHandoffHint !== null
+      ? resolvedHandoffHint.direction === "to-worker"
+        ? "dispatching"
+        : "reporting"
+      : resolvedStarTransferring === "outbound"
+        ? "dispatching"
+        : resolvedStarTransferring === "inbound"
+          ? "reporting"
+          : null;
+  const lookupActivity = coordinatorBot?.activity;
+  const baseActivity: BotMascotActivity =
+    activity ??
+    (lookupActivity !== undefined && lookupActivity !== "focus" ? lookupActivity : "focus");
+  const resolvedActivity = transferActivity ?? baseActivity;
+  const isBlockingState =
+    resolvedState === "paused" || resolvedState === "failed" || resolvedState === "needs-you";
+  const displayState: BotMascotState = resolvedCelebrating
+    ? isBlockingState
+      ? resolvedState
+      : "done"
+    : (resolvedStarTransferring !== null || resolvedHandoffHint !== null) && !isBlockingState
+      ? "working"
+      : resolvedState;
+  const localHintActive = resolvedHandoffHint?.mode === "local-hint";
+  const effectiveYaw = clampUnit(
+    gaze.yaw +
+      (localHintActive ? (resolvedHandoffHint.direction === "to-worker" ? 0.55 : -0.55) : 0),
+  );
+  const personality = resolveBotMascotPersonality(botId);
   const frame = resolveBotMascotFrame({
     appearance: resolvedAppearance,
-    state: resolvedState,
+    state: displayState,
     size: resolvedSize,
-    yaw: gaze.yaw,
+    yaw: effectiveYaw,
     pitch: gaze.pitch,
     reducedMotion: isReducedMotion,
+    activity: resolvedActivity,
+    botId,
+    material: resolvedAppearance.kind,
+    allowBlush: true,
   });
   const shape = frame.shape;
   const glaze = frame.glaze;
-  const seed = hashBotMascotSeed(`${seedText}:${frame.appearance.shape}:${frame.appearance.glaze}`);
+  const isPlush = frame.material === "plush" && resolvedAppearance.customEmoji === undefined;
+  const plushSrc = isPlush ? getBotMascotPlushAssetUrl(shape.id, glaze.id) : null;
   const bodyGradientId = `bm-body-${generatedId}`;
   const clipId = `bm-clip-${generatedId}`;
   const pointerGazeActive = allowPointerGaze && frame.allowPointerGaze;
+  const blush = renderBlush(shape, frame.blushOpacity);
+  const pip = renderPip(shape, frame.state);
+  const handoffDurationMs = resolvedHandoffHint?.durationMs ?? 900;
+  const handoffDelayMs =
+    resolvedHandoffHint === null
+      ? 0
+      : -Math.max(0, Math.min(1, resolvedHandoffHint.progress)) * resolvedHandoffHint.durationMs +
+        resolvedHandoffHint.reactionDelayMs;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps pointer gaze in step with the owner window's pointermove while mounted
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps pointer gaze in step with the owner window's pointermove while mounted and visible
   useEffect(() => {
-    if (!pointerGazeActive || typeof ownerWindow.requestAnimationFrame !== "function") return;
+    if (
+      !pointerGazeActive ||
+      !ambientActive ||
+      typeof ownerWindow.requestAnimationFrame !== "function"
+    ) {
+      return;
+    }
     let raf = 0;
     let pending = false;
     let nextYaw = DEFAULT_BOT_MASCOT_YAW;
@@ -423,17 +1160,27 @@ export function BotMascot({
     };
     ownerWindow.addEventListener("pointermove", onPointerMove, { passive: true });
     return () => {
-      ownerWindow.removeEventListener("pointermove", onPointerMove);
-      if (raf !== 0) ownerWindow.cancelAnimationFrame(raf);
+      if (typeof ownerWindow.removeEventListener === "function") {
+        ownerWindow.removeEventListener("pointermove", onPointerMove);
+      }
+      if (raf !== 0 && typeof ownerWindow.cancelAnimationFrame === "function") {
+        ownerWindow.cancelAnimationFrame(raf);
+      }
     };
-  }, [pointerGazeActive, ownerWindow]);
+  }, [pointerGazeActive, ambientActive, ownerWindow]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses ambient motion while the mascot is offscreen or the owner window is unfocused
   useEffect(() => {
     if (!frame.allowMotion) return;
     const node = rootRef.current;
     const doc = ownerWindow.document;
-    if (node === null || doc === undefined || typeof ownerWindow.addEventListener !== "function") {
+    if (
+      node === null ||
+      doc === undefined ||
+      typeof ownerWindow.addEventListener !== "function" ||
+      typeof doc.addEventListener !== "function" ||
+      typeof doc.removeEventListener !== "function"
+    ) {
       return;
     }
     let visible = true;
@@ -457,7 +1204,9 @@ export function BotMascot({
     observer?.observe(node);
     const syncFocus = () => {
       focused =
-        doc.visibilityState !== "hidden" && (typeof doc.hasFocus !== "function" || doc.hasFocus());
+        doc.visibilityState !== "hidden" &&
+        doc.hidden !== true &&
+        (typeof doc.hasFocus !== "function" || doc.hasFocus());
       update();
     };
     syncFocus();
@@ -466,8 +1215,10 @@ export function BotMascot({
     doc.addEventListener("visibilitychange", syncFocus);
     return () => {
       observer?.disconnect();
-      ownerWindow.removeEventListener("focus", syncFocus);
-      ownerWindow.removeEventListener("blur", syncFocus);
+      if (typeof ownerWindow.removeEventListener === "function") {
+        ownerWindow.removeEventListener("focus", syncFocus);
+        ownerWindow.removeEventListener("blur", syncFocus);
+      }
       doc.removeEventListener("visibilitychange", syncFocus);
     };
   }, [frame.allowMotion, ownerWindow]);
@@ -479,26 +1230,33 @@ export function BotMascot({
     let blinkTimer: number | null = null;
     let clearTimer: number | null = null;
     const scheduleNext = () => {
-      blinkTimer = ownerWindow.setTimeout(
-        () => {
-          blinkTimer = null;
-          setBlinking(true);
-          clearTimer = ownerWindow.setTimeout(() => {
-            clearTimer = null;
-            setBlinking(false);
-            scheduleNext();
-          }, 580);
-        },
-        7000 + (seed % 4000),
-      );
+      blinkTimer = ownerWindow.setTimeout(() => {
+        blinkTimer = null;
+        setBlinking(true);
+        clearTimer = ownerWindow.setTimeout(() => {
+          clearTimer = null;
+          setBlinking(false);
+          scheduleNext();
+        }, 580);
+      }, personality.blinkIntervalMs);
     };
     scheduleNext();
     return () => {
-      if (blinkTimer !== null) ownerWindow.clearTimeout(blinkTimer);
-      if (clearTimer !== null) ownerWindow.clearTimeout(clearTimer);
+      if (blinkTimer !== null && typeof ownerWindow.clearTimeout === "function") {
+        ownerWindow.clearTimeout(blinkTimer);
+      }
+      if (clearTimer !== null && typeof ownerWindow.clearTimeout === "function") {
+        ownerWindow.clearTimeout(clearTimer);
+      }
       setBlinking(false);
     };
-  }, [ambientActive, frame.allowBlink, frame.allowMotion, ownerWindow, seed]);
+  }, [
+    ambientActive,
+    frame.allowBlink,
+    frame.allowMotion,
+    ownerWindow,
+    personality.blinkIntervalMs,
+  ]);
 
   const tone: BotMascotBadgeTone = badgeTone ?? frame.badgeTone;
   const showBadge = badge && tone !== "none";
@@ -507,11 +1265,15 @@ export function BotMascot({
     "--bm-pose-x": `${frame.bodyOffsetX}px`,
     "--bm-pose-y": `${frame.bodyOffsetY}px`,
     "--bm-pose-r": `${frame.bodyTiltDeg}deg`,
+    "--bm-pose-x-pct": `${(frame.bodyOffsetX / 128) * 100}%`,
+    "--bm-pose-y-pct": `${(frame.bodyOffsetY / 128) * 100}%`,
     "--bm-face-x": `${frame.faceOffsetX}px`,
     "--bm-face-y": `${frame.faceOffsetY}px`,
     "--bm-face-r": `${frame.faceTiltDeg}deg`,
     "--bm-near": frame.nearScaleX,
     "--bm-far": frame.farScaleX,
+    "--bm-handoff-duration": `${handoffDurationMs}ms`,
+    "--bm-handoff-delay": `${handoffDelayMs}ms`,
     "--bm-light": glaze.light,
     "--bm-mid": glaze.mid,
     "--bm-shadow": glaze.shadow,
@@ -525,26 +1287,24 @@ export function BotMascot({
   } as CSSProperties;
   const classes = [
     "bm-mascot",
+    `bm-mascot--material-${frame.material}`,
+    frame.material === "plush" ? "bm-mascot--plush" : "",
     `bm-mascot--state-${frame.state}`,
     frame.size >= 60 ? "bm-mascot--lg" : frame.size >= 30 ? "bm-mascot--md" : "bm-mascot--sm",
     frame.size <= 24 ? "bm-mascot--compact" : "",
     frame.allowMotion ? "" : "bm-mascot--still",
+    frame.allowMotion && !ambientActive ? "bm-mascot--inactive" : "",
     frame.allowBlink ? "bm-mascot--blink" : "",
     ambientActive && frame.allowMotion ? "bm-mascot--ambient" : "",
     blinking && ambientActive && frame.allowBlink && frame.allowMotion ? "bm-mascot--blinking" : "",
+    resolvedCelebrating ? "bm-mascot--celebrating" : "",
+    resolvedHandoffHint !== null ? `bm-mascot--handoff-${resolvedHandoffHint.mode}` : "",
+    resolvedStarTransferring !== null ? `bm-mascot--star-${resolvedStarTransferring}` : "",
     pointerGazeActive ? "bm-mascot--live" : "",
     className ?? "",
   ]
     .filter((entry) => entry.length > 0)
     .join(" ");
-  const pipColor =
-    frame.state === "failed"
-      ? "#e4576a"
-      : frame.state === "needs-you"
-        ? "#f6a723"
-        : frame.state === "done"
-          ? "#1fa77e"
-          : null;
 
   return (
     <span
@@ -555,6 +1315,11 @@ export function BotMascot({
       aria-label={label}
       aria-hidden={label === undefined ? true : undefined}
       data-bot-mascot-state={frame.state}
+      data-bot-mascot-material={frame.material}
+      data-bot-mascot-activity={frame.activity}
+      data-bot-mascot-handoff={resolvedHandoffHint?.mode}
+      data-bot-mascot-star={resolvedStarTransferring ?? undefined}
+      data-bot-mascot-celebrating={resolvedCelebrating ? "true" : undefined}
       data-bot-mascot-shape={shape.id}
       data-bot-mascot-glaze={glaze.id}
       data-bot-mascot-size={frame.size}
@@ -565,6 +1330,58 @@ export function BotMascot({
           <span className="bm-mascot__emoji" aria-hidden="true">
             {resolvedAppearance.customEmoji}
           </span>
+        ) : isPlush && plushSrc !== null ? (
+          <>
+            <svg
+              className="bm-mascot__svg bm-mascot__svg--backdrop"
+              viewBox={shape.viewBox}
+              aria-hidden="true"
+              focusable="false"
+            >
+              <ellipse
+                className="bm-mascot__halo"
+                cx={shape.groundHalo.cx}
+                cy={shape.groundHalo.cy}
+                rx={shape.groundHalo.rx}
+                ry={shape.groundHalo.ry}
+                fill="var(--bm-c-light)"
+                opacity={0.18}
+              />
+              <ellipse
+                className="bm-mascot__ground"
+                cx={shape.groundShadow.cx}
+                cy={shape.groundShadow.cy}
+                rx={shape.groundShadow.rx}
+                ry={shape.groundShadow.ry}
+                fill="var(--bm-ground)"
+              />
+            </svg>
+            <span className="bm-mascot__plush-pose">
+              <img
+                className="bm-mascot__plush"
+                src={plushSrc}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                decoding="async"
+              />
+              <svg
+                className="bm-mascot__svg bm-mascot__svg--overlay"
+                viewBox={shape.viewBox}
+                aria-hidden="true"
+                focusable="false"
+              >
+                <g className="bm-mascot__face">
+                  <g className="bm-mascot__eyes">
+                    {renderEye(frame.eyeKind, frame.nearEye, shape, frame.showGlint, "near-eye")}
+                    {renderEye(frame.eyeKind, frame.farEye, shape, frame.showGlint, "far-eye")}
+                  </g>
+                  {blush}
+                </g>
+                {pip}
+              </svg>
+            </span>
+          </>
         ) : (
           <svg
             className="bm-mascot__svg"
@@ -646,22 +1463,26 @@ export function BotMascot({
                   {renderEye(frame.eyeKind, frame.nearEye, shape, frame.showGlint, "near-eye")}
                   {renderEye(frame.eyeKind, frame.farEye, shape, frame.showGlint, "far-eye")}
                 </g>
+                {blush}
               </g>
-              {pipColor !== null ? (
-                <circle
-                  className="bm-mascot__pip"
-                  cx={shape.pip.x}
-                  cy={shape.pip.y}
-                  r={3.5}
-                  fill={pipColor}
-                  stroke="var(--bm-cutout)"
-                  strokeWidth={1.6}
-                  opacity={0.92}
-                />
-              ) : null}
+              {pip}
             </g>
           </svg>
         )}
+        {resolvedStarTransferring !== null && !isReducedMotion ? (
+          <span
+            className="bm-mascot__star-transfer"
+            data-direction={resolvedStarTransferring}
+            aria-hidden="true"
+          >
+            <svg viewBox="0 0 16 16" focusable="false">
+              <path
+                d="M8 1.2C8.7 4.2 9.1 5 12.8 8C9.1 11 8.7 11.8 8 14.8C7.3 11.8 6.9 11 3.2 8C6.9 5 7.3 4.2 8 1.2Z"
+                fill="var(--bm-spark)"
+              />
+            </svg>
+          </span>
+        ) : null}
       </span>
       {showBadge ? (
         <span

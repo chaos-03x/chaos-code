@@ -161,6 +161,28 @@ vi.mock("react-native", async () => {
       children,
     );
   return {
+    AccessibilityInfo: {
+      announceForAccessibility() {},
+      isReduceMotionEnabled: async () => false,
+      addEventListener: () => ({ remove() {} }),
+    },
+    Animated: {
+      Value: class {
+        public value = 1;
+        setValue(next: number) {
+          this.value = next;
+        }
+        stopAnimation() {}
+      },
+      View: Slot,
+      spring: () => ({ start: () => {} }),
+    },
+    Image: (props: { readonly testID?: string; readonly source?: unknown }) =>
+      React.createElement("img", {
+        alt: "",
+        "data-testid": props.testID,
+        "data-source": JSON.stringify(props.source),
+      }),
     View: Slot,
     ScrollView: Slot,
     Text: ({ children }: { readonly children?: ReactNode }) =>
@@ -174,7 +196,6 @@ vi.mock("react-native", async () => {
       },
     },
     Platform: { OS: "ios" },
-    AccessibilityInfo: { announceForAccessibility() {} },
     Alert: { alert() {}, prompt() {} },
     StyleSheet: {
       create: <T,>(styles: T) => styles,
@@ -187,10 +208,17 @@ vi.mock("react-native-svg", async () => {
   const React = await import("react");
   const Slot = ({ children }: { readonly children?: ReactNode }) =>
     React.createElement(React.Fragment, null, children);
+  const SvgSlot = ({
+    children,
+    testID,
+  }: {
+    readonly children?: ReactNode;
+    readonly testID?: string;
+  }) => React.createElement("svg", { "data-testid": testID }, children);
   const Leaf = () => null;
   return {
-    default: Slot,
-    Svg: Slot,
+    default: SvgSlot,
+    Svg: SvgSlot,
     Circle: Leaf,
     ClipPath: Slot,
     Defs: Slot,
@@ -199,6 +227,7 @@ vi.mock("react-native-svg", async () => {
     LinearGradient: Slot,
     Mask: Slot,
     Path: Leaf,
+    RadialGradient: Slot,
     Rect: Leaf,
     Stop: Leaf,
   };
@@ -217,6 +246,12 @@ vi.mock("expo-clipboard", () => ({
 
 vi.mock("../../components/ui/useControlTheme", () => ({
   useControlTheme: () => ({ colorScheme: "light", colors: {} }),
+}));
+
+vi.mock("./botMascotPlushAssets", () => ({
+  getBotMascotPlushAssetSource: (shape: string, glaze: string) => ({
+    uri: `plush:${shape}:${glaze}`,
+  }),
 }));
 
 vi.mock("@react-navigation/native", () => ({
@@ -3312,6 +3347,7 @@ describe("mobile bots strip render behavior", () => {
     expect(byLabel(empty.host, "Create your first bot").getAttribute("data-class")).toContain(
       "min-h-11",
     );
+    expect(empty.host.querySelector('[data-testid="chaos-brand-mascot-empty"]')).not.toBeNull();
   });
 });
 
@@ -3447,23 +3483,27 @@ describe("BotHomeScreen render behavior", () => {
     });
     const mounted = await mountBotHome({ openSettings: false });
     expect(mounted.host.textContent).toContain("Needs you");
-    expect(mounted.host.textContent).toContain("In progress");
-    expect(mounted.host.textContent).toContain("Chats & Groups");
-    expect(mounted.host.textContent).toContain("Settings & Diagnostics");
-    expect(mounted.host.textContent).toContain("Run on");
+    expect(mounted.host.textContent).toContain("Chats");
+    expect(byLabel(mounted.host, "Settings & Diagnostics")).toBeDefined();
+    expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
 
-    const approvalRow = rowForText(mounted.host, "Approve deploy?", { minButtons: 2 });
-    expect(buttonsByText(approvalRow, "Approve")).toHaveLength(1);
-    expect(buttonsByText(approvalRow, "Reject")).toHaveLength(1);
-    expect(buttonsByText(approvalRow, "Answer")).toHaveLength(0);
-    expect(approvalRow.querySelector("input")).toBeNull();
+    const approvalRow = rowForText(mounted.host, "Approve deploy?", { minButtons: 1 });
+    expect(buttonsByText(approvalRow, "Review")).toHaveLength(1);
+    expect(buttonsByText(approvalRow, "Approve")).toHaveLength(0);
+    expect(buttonsByText(approvalRow, "Reject")).toHaveLength(0);
+    await click(buttonsByText(approvalRow, "Review")[0]);
+    const expandedApprovalRow = rowForText(mounted.host, "Approve deploy?", { minButtons: 3 });
+    expect(buttonsByText(expandedApprovalRow, "Approve")).toHaveLength(1);
+    expect(buttonsByText(expandedApprovalRow, "Reject")).toHaveLength(1);
+    expect(buttonsByText(expandedApprovalRow, "Answer")).toHaveLength(0);
+    expect(expandedApprovalRow.querySelector("input")).toBeNull();
 
     const decisionRow = rowForText(mounted.host, "Which rollout?", { minButtons: 1 });
     expect(buttonsByText(decisionRow, "Answer")).toHaveLength(1);
     expect(buttonsByText(decisionRow, "Approve")).toHaveLength(0);
     expect(buttonsByText(decisionRow, "Reject")).toHaveLength(0);
 
-    await click(buttonsByText(approvalRow, "Approve")[0]);
+    await click(buttonsByText(expandedApprovalRow, "Approve")[0]);
     expect(answerWait).toHaveBeenCalledWith({
       waitId: "wait-approval",
       decision: { kind: "approve" },
@@ -3471,10 +3511,11 @@ describe("BotHomeScreen render behavior", () => {
     });
 
     await click(buttonsByText(decisionRow, "Answer")[0]);
-    const answerInput = inputByLabelPrefix(decisionRow, "Answer ");
+    const expandedDecisionRow = rowForText(mounted.host, "Which rollout?", { minButtons: 3 });
+    const answerInput = inputByLabelPrefix(expandedDecisionRow, "Answer ");
     expect(answerInput).not.toBeNull();
     await changeInput(answerInput, "Ship v2");
-    await click(buttonsByText(decisionRow, "Send answer")[0]);
+    await click(buttonsByText(expandedDecisionRow, "Send answer")[0]);
     expect(answerWait).toHaveBeenLastCalledWith({
       waitId: "wait-decision",
       decision: { kind: "answer", text: "Ship v2" },
@@ -3502,7 +3543,6 @@ describe("BotHomeScreen render behavior", () => {
       },
     });
     const recovering = await mountBotHome({ openSettings: false });
-    expect(recovering.host.textContent).toContain("Run on");
     expect(recovering.host.textContent).toContain("Studio Mac");
     expect(recovering.host.textContent).toContain(
       "Confirm this bot on Studio Mac before replies resume.",
@@ -3512,6 +3552,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(buttonsByText(recovering.host, "Commit switch")).toHaveLength(0);
     await click(byText(recovering.host, "Confirm on Studio Mac"));
     expect(reconfirmCoordinator).toHaveBeenCalledWith(String(ENVIRONMENT_ID));
+    await click(byLabel(recovering.host, "More actions"));
     await click(byText(recovering.host, "Pause Bot"));
     expect(setBotStatus).toHaveBeenCalledWith("paused");
 
@@ -3537,6 +3578,7 @@ describe("BotHomeScreen render behavior", () => {
     );
     await click(byText(paused.host, "Cancel switch"));
     expect(cancelSwitch).toHaveBeenCalledWith("switch-1");
+    await click(byLabel(paused.host, "More actions"));
     await click(byText(paused.host, "Resume Bot"));
     expect(setBotStatus).toHaveBeenCalledWith("active");
 
@@ -3562,10 +3604,14 @@ describe("BotHomeScreen render behavior", () => {
       },
     });
     const active = await mountBotHome({ openSettings: false });
+    expect(active.host.textContent).not.toContain(
+      "1 active workers may be interrupted when you move this bot.",
+    );
+    await click(byLabel(active.host, "Run on: Studio Mac"));
     expect(active.host.textContent).toContain(
       "1 active workers may be interrupted when you move this bot.",
     );
-    await click(byText(active.host, "Laptop"));
+    await click(byLabel(active.host, "Laptop"));
     expect(moveBot).not.toHaveBeenCalled();
     expect(mocks.confirmRequests).toHaveLength(1);
     expect(mocks.confirmRequests[0]?.title).toBe("Move this bot?");
@@ -4003,6 +4049,8 @@ describe("BotHomeScreen render behavior", () => {
       botList: { bots: [makeBotSummary()] },
     });
     const mounted = await mountBotHome({ openSettings: false });
+    expect(mounted.host.textContent).not.toContain("Group chats");
+    await click(byLabel(mounted.host, "Groups"));
     const groupCard = cardForText(mounted.host, "Group chats");
     expect(groupCard.textContent).toContain("Release room");
     expect(groupCard.textContent).toContain("Ship it");
@@ -4218,6 +4266,241 @@ describe("BotHomeScreen render behavior", () => {
     const recheck = byText(mounted.host, "Recheck");
     await click(recheck);
     expect(recheckAction).toHaveBeenCalledWith("action-1");
+  });
+
+  it("declutters the header, auto-hides empty sections, and keeps the idle cue calm", async () => {
+    configureComponentMocks({ home: { homeChat: null, groups: [] } });
+    const mounted = await mountBotHome({ openSettings: false });
+    expect(mounted.host.textContent).toContain("Alpha");
+    expect(mounted.host.textContent).toContain("Studio Mac");
+    expect(mounted.host.textContent).toContain("Idle");
+    expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
+    expect(byLabel(mounted.host, "Settings & Diagnostics")).toBeDefined();
+    expect(byLabel(mounted.host, "More actions")).toBeDefined();
+    expect(mounted.host.textContent).not.toContain("Needs you");
+    expect(mounted.host.textContent).not.toContain("In progress");
+    expect(mounted.host.textContent).not.toContain("Waiting");
+    expect(mounted.host.textContent).not.toContain("Suggestions");
+    expect(mounted.host.textContent).toContain("All quiet right now.");
+    expect(mounted.host.textContent).toContain("Chats");
+    expect(
+      allInteractive(mounted.host).some(
+        (element) => element.getAttribute("aria-label") === "Groups",
+      ),
+    ).toBe(false);
+    await click(byLabel(mounted.host, "Run on: Studio Mac"));
+    expect(mounted.host.querySelector('[aria-label="Switch machine"]')).not.toBeNull();
+    expect(byLabel(mounted.host, "Laptop")).toBeDefined();
+  });
+
+  it("opens a non-wait need through the row and its single Open action", async () => {
+    configureComponentMocks({
+      home: {
+        homeChat: makeChat(ENVIRONMENT_ID),
+        now: {
+          needsYou: 1,
+          working: 0,
+          needs: [{ key: "item:item-1", kind: "decision", title: "Pick rollout", chatId: null }],
+          passiveWaits: [],
+        },
+      },
+    });
+    const mounted = await mountBotHome({ openSettings: false });
+    expect(mounted.host.textContent).toContain("Needs you");
+    expect(mounted.host.textContent).toContain("Pick rollout");
+    expect(mounted.host.textContent).toContain(botWaitKindLabel("decision"));
+    const openButton = byText(mounted.host, "Open");
+    expect(Number.parseFloat((openButton as HTMLElement).style.minHeight)).toBeGreaterThanOrEqual(
+      44,
+    );
+    await click(openButton);
+    expect(mocks.threadOpens).toEqual([
+      { environmentId: String(ENVIRONMENT_ID), threadId: String(THREAD_ID) },
+    ]);
+  });
+
+  it("renders unified In progress rows with cross-machine metadata and a 44pt Stop", async () => {
+    const remoteThread = ThreadId.make("thread-remote");
+    const stopWorker = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        stopped: true,
+        workerId: "worker-1",
+        threadId: THREAD_ID,
+        runId: RunId.make("run-1"),
+        status: "interrupted" as const,
+      },
+    }));
+    configureComponentMocks({
+      home: {
+        stopWorker,
+        workerIds: {
+          [`${String(ENVIRONMENT_ID)}:${String(THREAD_ID)}`]: "worker-1",
+          [`${String(OTHER_ENVIRONMENT_ID)}:${String(remoteThread)}`]: "worker-2",
+        },
+        workers: [
+          {
+            botId: BOT_ID,
+            environmentId: ENVIRONMENT_ID,
+            threadId: THREAD_ID,
+            title: "Fix login regression",
+            controlState: "bot_managed",
+            controlVersion: 1,
+            status: "running",
+            latestRunId: "run-1",
+          },
+          {
+            botId: BOT_ID,
+            environmentId: OTHER_ENVIRONMENT_ID,
+            threadId: remoteThread,
+            title: "Check payment timeout",
+            controlState: "bot_managed",
+            controlVersion: 1,
+            status: "running",
+            latestRunId: "run-2",
+          },
+        ],
+        coordinatorStatus: coordinatorState({
+          activeMachineId: String(ENVIRONMENT_ID),
+          activeEpoch: 1,
+          status: "active",
+        }),
+        now: {
+          needsYou: 0,
+          working: 2,
+          needs: [],
+          passiveWaits: [{ key: "wait:pr", label: "PR #421 · Waiting for CI", chatId: null }],
+        },
+      },
+    });
+    const mounted = await mountBotHome({ openSettings: false });
+    expect(mounted.host.textContent).toContain("2 in progress");
+    expect(mounted.host.textContent).toContain("Fix login regression");
+    expect(mounted.host.textContent).toContain("Check payment timeout");
+    expect(mounted.host.textContent).toContain("Worker · Laptop");
+    expect(mounted.host.textContent).not.toContain("Bot · Studio Mac");
+    expect(mounted.host.textContent).not.toContain("Running");
+    expect(mounted.host.textContent).toContain("PR #421 · Waiting for CI");
+    expect(mounted.host.textContent).not.toContain("Waiting on event");
+    const stopButton = byLabel(mounted.host, "Stop Fix login regression");
+    expect(stopButton.getAttribute("data-class")).toContain("min-h-11");
+    expect(stopButton.getAttribute("data-class")).toContain("min-w-11");
+    await click(stopButton);
+    expect(stopWorker).toHaveBeenCalledWith({
+      botId: BOT_ID,
+      workerId: "worker-1",
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+    });
+    await click(byLabel(mounted.host, "Open Fix login regression, Working"));
+    expect(mocks.threadOpens).toContainEqual({
+      environmentId: String(ENVIRONMENT_ID),
+      threadId: String(THREAD_ID),
+    });
+  });
+
+  it("unifies Chats with new side chat, archived history, reset confirmation, and collapsed groups", async () => {
+    const homeChat = makeChat(ENVIRONMENT_ID);
+    const sideChat = makeChat(ENVIRONMENT_ID, {
+      chatId: "chat-side",
+      kind: "side",
+      title: "Release notes",
+      threadId: ThreadId.make("thread-side"),
+    });
+    const loadChatHistory = vi.fn(async () => null);
+    const resetHomeChat = vi.fn(async () => null);
+    const openSideChat = vi.fn(async () => ({
+      ok: true as const,
+      value: { chat: sideChat },
+    }));
+    const closeSideChat = vi.fn(async () => null);
+    const ensureChatReady = vi.fn(async () => null);
+    configureComponentMocks({
+      home: {
+        homeChat,
+        sideChats: [sideChat],
+        chatHistoryChatId: homeChat.chatId,
+        chatHistory: [
+          {
+            chatId: homeChat.chatId,
+            generation: 1,
+            environmentId: ENVIRONMENT_ID,
+            threadId: THREAD_ID,
+            originEventId: "event-1",
+            originSeq: 1,
+            role: "assistant",
+            source: "home",
+            commandId: null,
+            messageId: null,
+            text: "Earlier reply",
+            attachments: [],
+            status: "complete",
+            occurredAt: SNAPSHOT_TIMESTAMP,
+            syncedAt: SNAPSHOT_TIMESTAMP,
+            homeSeq: 1,
+            homeOrderState: "assigned",
+            homeSeqOrigin: "arrival",
+          },
+        ],
+        chatHistoryLoading: false,
+        chatHistoryError: null,
+        loadChatHistory,
+        resetHomeChat,
+        openSideChat,
+        closeSideChat,
+        ensureChatReady,
+        groups: [groupView()],
+      },
+    });
+    const mounted = await mountBotHome({ openSettings: false });
+    expect(mounted.host.textContent).toContain("Chats");
+    expect(mounted.host.textContent).toContain("Release notes");
+    expect(mounted.host.textContent).not.toContain("Group chats");
+    await click(byLabel(mounted.host, "Groups"));
+    expect(mounted.host.textContent).toContain("Group chats");
+
+    await click(byLabel(mounted.host, "Chat options"));
+    expect(mounted.host.querySelector('[aria-label="Chat options"]')).not.toBeNull();
+    await click(byLabel(mounted.host, "Reset Home"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Reset home chat?");
+    expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+    });
+    await flushMicrotasks();
+    expect(resetHomeChat).toHaveBeenCalled();
+
+    await click(byLabel(mounted.host, "Chat options"));
+    await click(byLabel(mounted.host, "Archived History"));
+    expect(loadChatHistory).toHaveBeenCalledWith({ chatId: homeChat.chatId });
+    expect(mounted.host.querySelector('[aria-label="Archived History"]')).not.toBeNull();
+    expect(mounted.host.textContent).toContain("Earlier reply");
+
+    await click(byLabel(mounted.host, "New side chat"));
+    await changeInput(inputByLabel(mounted.host, "Side chat title"), "Release notes");
+    await click(byText(mounted.host, "Start"));
+    expect(openSideChat).toHaveBeenCalledWith("Release notes");
+    expect(inputByLabel(mounted.host, "Side chat title")).toBeNull();
+  });
+
+  it("keeps the Add item flow available from the calm idle cue", async () => {
+    const createItem = vi.fn(async () => ({ ok: true as const, value: { item: {} } }));
+    configureComponentMocks({ home: { createItem } });
+    const mounted = await mountBotHome({ openSettings: false });
+    await click(byText(mounted.host, "Add item"));
+    const sheet = mounted.host.querySelector('[aria-label="New item"]');
+    expect(sheet).not.toBeNull();
+    await changeInput(inputByLabel(mounted.host, "Item title"), "Ship v2.4.1");
+    await changeInput(inputByLabel(mounted.host, "Done means"), "Notes published");
+    const sheetButtons = [...sheet!.querySelectorAll("button")].filter(
+      (button) => button.textContent === "Add item",
+    );
+    expect(sheetButtons).toHaveLength(1);
+    await click(sheetButtons[0]);
+    expect(createItem).toHaveBeenCalledWith({
+      title: "Ship v2.4.1",
+      doneMeans: "Notes published",
+    });
   });
 });
 
@@ -4499,7 +4782,7 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     expect(latestList?.disabled).toBe(true);
   });
 
-  it("renders the ceramic picker on BotCreateScreen, lists personal templates and saves ceramic:<shape>:<glaze>", async () => {
+  it("renders the material picker on BotCreateScreen, lists personal templates and saves plush:<shape>:<glaze>", async () => {
     const createBot = vi.fn(async () => ({
       ok: true as const,
       value: {
@@ -4532,18 +4815,64 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
         },
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
-    expect(mounted.host.textContent).toContain("Ceramic mascot");
+    expect(mounted.host.textContent).toContain("Mascot material");
     expect(mounted.host.textContent).toContain("Release checklist");
+    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
+    const plush = byLabel(mounted.host, "Plush");
+    expect(plush.getAttribute("data-class")).toContain("min-h-11");
+    expect(plush.getAttribute("data-class")).toContain("min-w-11");
+    await click(plush);
+    expect(byLabel(mounted.host, "Plush").getAttribute("aria-selected")).toBe("true");
     await click(byLabel(mounted.host, "Cloud Pebble"));
+    await click(byLabel(mounted.host, "Mint Celadon"));
+    await click(byLabel(mounted.host, "Warm Ivory"));
     await click(byLabel(mounted.host, "Mint Celadon"));
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Nova");
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
     expect(createBot).toHaveBeenCalledWith(
-      expect.objectContaining({ mascot: "ceramic:cloud:celadon" }),
+      expect.objectContaining({ mascot: "plush:cloud:celadon" }),
     );
     const shapeTarget = byLabel(mounted.host, "Cloud Pebble");
     expect(shapeTarget.getAttribute("data-class")).toContain("min-h-11");
+  });
+
+  it("keeps custom emoji template mascots until the user explicitly edits the mascot", async () => {
+    const createBot = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        bot: workspaceSnapshot(ENVIRONMENT_ID).bot,
+        homeChat: makeChat(ENVIRONMENT_ID),
+      },
+    }));
+    configureComponentMocks({
+      botList: { createBot },
+      templates: [makeTemplate({ mascot: "🦊" })],
+    });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+    await click(byLabel(mounted.host, "Dependency updates"));
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Emoji bot");
+    await click(byText(mounted.host, "Create bot"));
+    await mounted.flush();
+    expect(createBot).toHaveBeenLastCalledWith(expect.objectContaining({ mascot: "🦊" }));
+
+    createBot.mockClear();
+    await click(byLabel(mounted.host, "Plush"));
+    await click(byLabel(mounted.host, "Cloud Pebble"));
+    await click(byLabel(mounted.host, "Mint Celadon"));
+    await click(byText(mounted.host, "Create bot"));
+    await mounted.flush();
+    expect(createBot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mascot: "plush:cloud:celadon" }),
+    );
   });
 
   it("renders personal template saving in Bot Home settings", async () => {

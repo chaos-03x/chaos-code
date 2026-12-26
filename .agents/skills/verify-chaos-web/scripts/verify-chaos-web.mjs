@@ -3169,11 +3169,191 @@ async function callBotRpcFromPage(page, requests) {
 }
 
 /**
+ * The worker threads launch through the app's own WS API so the client snapshot lists them.
+ * Read the Bot's real home thread row for the project and model selection those launches need.
+ */
+async function readHomeThreadLaunchMetadata(home, homeThreadId) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbPath = NodePath.join(home, "userdata", "statev2.sqlite");
+  if (!NodeFS.existsSync(dbPath)) {
+    throw new Error(`statev2.sqlite was not found at ${dbPath}`);
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const source = db
+      .prepare(
+        `SELECT project_id, default_provider, provider_instance_id, runtime_mode,
+                interaction_mode, payload_json
+           FROM orchestration_v2_projection_threads
+          WHERE thread_id = ?
+          LIMIT 1`,
+      )
+      .get(homeThreadId);
+    if (source === undefined) {
+      throw new Error(`Home thread ${homeThreadId} is missing from statev2.sqlite`);
+    }
+    const payload = JSON.parse(source.payload_json);
+    const providerInstanceId =
+      source.provider_instance_id ?? source.default_provider ?? payload.providerInstanceId;
+    return {
+      projectId: source.project_id,
+      providerInstanceId,
+      modelSelection: payload.modelSelection ?? {
+        instanceId: providerInstanceId,
+        model: "default",
+      },
+      runtimeMode: payload.runtimeMode ?? source.runtime_mode,
+      interactionMode: payload.interactionMode ?? source.interaction_mode,
+    };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // A closed handle must not fail the seed.
+    }
+  }
+}
+
+/**
+ * Give each launched worker thread a running projection run and nest it under the home thread
+ * like a subagent, so the Home panel lists it as active without cluttering the sidebar thread list.
+ */
+async function finalizeWorkerThreads(home, { homeThreadId, threadIds }) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbPath = NodePath.join(home, "userdata", "statev2.sqlite");
+  if (!NodeFS.existsSync(dbPath)) {
+    throw new Error(`statev2.sqlite was not found at ${dbPath}`);
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    const source = db
+      .prepare(
+        `SELECT default_provider, provider_instance_id, runtime_mode, interaction_mode, payload_json
+           FROM orchestration_v2_projection_threads
+          WHERE thread_id = ?
+          LIMIT 1`,
+      )
+      .get(homeThreadId);
+    if (source === undefined) {
+      throw new Error(`Home thread ${homeThreadId} is missing from statev2.sqlite`);
+    }
+    const baseThreadPayload = JSON.parse(source.payload_json);
+    const providerInstanceId =
+      source.provider_instance_id ??
+      source.default_provider ??
+      baseThreadPayload.providerInstanceId;
+    const sourceRun =
+      db
+        .prepare(
+          `SELECT provider, payload_json
+             FROM orchestration_v2_projection_runs
+            WHERE thread_id = ?
+            ORDER BY ordinal DESC, run_id DESC
+            LIMIT 1`,
+        )
+        .get(homeThreadId) ??
+      db
+        .prepare(
+          `SELECT provider, payload_json
+             FROM orchestration_v2_projection_runs
+            ORDER BY requested_at DESC, run_id DESC
+            LIMIT 1`,
+        )
+        .get();
+    const now = new Date().toISOString();
+    const insertRun = db.prepare(
+      `INSERT OR REPLACE INTO orchestration_v2_projection_runs (
+         run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id, status,
+         requested_at, completed_at, payload_json
+       ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)`,
+    );
+    const updateThread = db.prepare(
+      `UPDATE orchestration_v2_projection_threads
+          SET payload_json = ?, updated_at = ?
+        WHERE thread_id = ?`,
+    );
+    for (const threadId of threadIds) {
+      const runId = `run:${threadId}`;
+      const runPayload =
+        sourceRun === undefined
+          ? {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection: baseThreadPayload.modelSelection ?? {
+                instanceId: providerInstanceId,
+                model: "default",
+              },
+              providerThreadId: null,
+              userMessageId: `${threadId}:seed-message`,
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+              workStartedAt: now,
+            }
+          : {
+              ...JSON.parse(sourceRun.payload_json),
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              providerThreadId: null,
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              workStartedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            };
+      insertRun.run(
+        runId,
+        threadId,
+        1,
+        providerInstanceId,
+        providerInstanceId,
+        "running",
+        now,
+        JSON.stringify(runPayload),
+      );
+      const threadRow = db
+        .prepare(`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?`)
+        .get(threadId);
+      if (threadRow !== undefined) {
+        const payload = JSON.parse(threadRow.payload_json);
+        payload.lineage = {
+          parentThreadId: homeThreadId,
+          relationshipToParent: "subagent",
+          rootThreadId: homeThreadId,
+        };
+        payload.updatedAt = now;
+        updateThread.run(JSON.stringify(payload), now, threadId);
+      }
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // A closed handle must not fail the seed.
+    }
+  }
+}
+
+/**
  * Inserts the visual rows no user-facing call creates: two workers and their thread control, one
  * result whose delivery never confirmed, and one pending Home write intent. Everything is written
  * into this run's throwaway bots.sqlite, never the live install.
  */
-function seedVisualRows(home, { botId, chatId, environmentId, runSuffix }) {
+async function seedVisualRows(home, { botId, chatId, environmentId, runSuffix, homeThreadId }) {
   const now = new Date().toISOString();
   const managedThreadId = `thread:visual-managed-${runSuffix}`;
   const takeoverThreadId = `thread:visual-takeover-${runSuffix}`;
@@ -3181,7 +3361,7 @@ function seedVisualRows(home, { botId, chatId, environmentId, runSuffix }) {
   const outcomeId = `outcome:visual-${runSuffix}`;
   const intentId = `intent:visual-${runSuffix}`;
   const intentContent = "# MEMORY.md\n- Seeded write intent for the visual audit\n";
-  return queryBots(home, (db) => {
+  const seeded = await queryBots(home, (db) => {
     db.exec("PRAGMA busy_timeout = 5000");
     const insertWorker = db.prepare(
       `INSERT OR REPLACE INTO bot_workers (
@@ -3313,6 +3493,8 @@ function seedVisualRows(home, { botId, chatId, environmentId, runSuffix }) {
     );
     return { managedThreadId, takeoverThreadId, itemId, outcomeId, intentId };
   });
+  const launch = await readHomeThreadLaunchMetadata(home, homeThreadId);
+  return { ...seeded, launch };
 }
 
 /**
@@ -3407,6 +3589,7 @@ async function runBotsFullFlow({
       chatId: binding.chat_id,
       environmentId: binding.environment_id,
       runSuffix,
+      homeThreadId: binding.thread_id,
     });
     check(
       checks,
@@ -3414,6 +3597,44 @@ async function runBotsFullFlow({
       true,
       `${seeded.managedThreadId}, ${seeded.takeoverThreadId}`,
     );
+    const workerThreadSeeds = [
+      {
+        suffix: "managed",
+        threadId: seeded.managedThreadId,
+        title: "Fix the login state regression",
+      },
+      {
+        suffix: "takeover",
+        threadId: seeded.takeoverThreadId,
+        title: "Check payment callback timeouts",
+      },
+    ];
+    const launched = await callBotRpcFromPage(
+      page,
+      workerThreadSeeds.map((entry) => ({
+        tag: "orchestration.launchThread",
+        payload: {
+          commandId: `visual-worker-thread-${entry.suffix}-${runSuffix}`,
+          threadId: entry.threadId,
+          projectId: seeded.launch.projectId,
+          title: entry.title,
+          generateTitle: false,
+          modelSelection: seeded.launch.modelSelection,
+          runtimeMode: seeded.launch.runtimeMode,
+          interactionMode: seeded.launch.interactionMode,
+          workspaceStrategy: { type: "root" },
+        },
+      })),
+    );
+    for (const entry of launched) {
+      check(checks, `${prefix}launch worker thread ${entry.tag}`, entry.ok, entry.error ?? "ok");
+    }
+    if (launched.every((entry) => entry.ok)) {
+      await finalizeWorkerThreads(home, {
+        homeThreadId: binding.thread_id,
+        threadIds: workerThreadSeeds.map((entry) => entry.threadId),
+      });
+    }
   } catch (cause) {
     check(
       checks,
@@ -3495,6 +3716,20 @@ async function runBotsFullFlow({
     }),
   );
 
+  // Worker titles come from the native thread projection; visiting Workers runs that scan.
+  await sidebarTabs.getByRole("tab", { name: /^Workers\b/ }).click();
+  await page
+    .waitForFunction(
+      (expected) =>
+        document
+          .querySelector('[data-testid^="bot-home-worker-"]')
+          ?.textContent?.includes(expected) === true,
+      "Fix the login state regression",
+      { timeout: 15_000 },
+    )
+    .catch(() => {});
+  await projectsTab.click();
+
   // The workspace snapshot loads after the panel's first paint; wait for the seeded item before reading.
   await page
     .waitForFunction(
@@ -3526,6 +3761,14 @@ async function runBotsFullFlow({
     checks,
     `${prefix}In progress lists the seeded working item`,
     progressText.includes("Review the three open dependency PRs"),
+    progressText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  check(
+    checks,
+    `${prefix}In progress lists meaningful seeded worker titles`,
+    progressText.includes("Fix the login state regression") &&
+      progressText.includes("Check payment callback timeouts") &&
+      !progressText.includes("Bot task"),
     progressText.replace(/\s+/gu, " ").slice(0, 180),
   );
   const waitingRendered = (await page.getByTestId("bot-home-waiting").count()) > 0;
@@ -3753,8 +3996,8 @@ async function runBotsFullFlow({
   await capture("05-bot-workers-list");
 
   // The same Bot at phone width, so the panel and workspace layouts are audited there too.
+  // Keep the current client state so the worker titles loaded by the Workers scan stay in place.
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
   await page
     .getByTestId("bot-top-bar")
     .waitFor({ state: "visible", timeout: 90_000 })
@@ -3796,6 +4039,22 @@ async function runBotsFullFlow({
     `${prefix}mobile viewport renders Bot Home or the Bot workspace`,
     mobileRendered,
     page.url(),
+  );
+  await page
+    .getByTestId("bot-home-panel")
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .catch(() => {});
+  const mobileHomeText = await page
+    .getByTestId("bot-home-panel")
+    .innerText()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}mobile Home lists meaningful seeded worker titles`,
+    mobileHomeText.includes("Fix the login state regression") &&
+      mobileHomeText.includes("Check payment callback timeouts") &&
+      !mobileHomeText.includes("Bot task"),
+    mobileHomeText.replace(/\s+/gu, " ").slice(0, 180),
   );
   viewports.set("06-bot-mobile-viewport", { width: 390, height: 844 });
   await screenshot(page, artifactsDir, "06-bot-mobile-viewport", shots);
