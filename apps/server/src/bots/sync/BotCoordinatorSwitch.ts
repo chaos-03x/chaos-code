@@ -47,8 +47,6 @@ export const APPROVAL_STATUSES = ["pending", "approved", "rejected"] as const;
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 
 export const CoordinatorStatusSchema = Schema.Literals(COORDINATOR_STATUSES);
-export const SwitchLogStatusSchema = Schema.Literals(SWITCH_LOG_STATUSES);
-export const ApprovalStatusSchema = Schema.Literals(APPROVAL_STATUSES);
 
 export class BotEpochStaleError extends Schema.TaggedError<BotEpochStaleError>()(
   "BotEpochStaleError",
@@ -1658,72 +1656,6 @@ export type BotCoordinatorError =
   | BotDispatchNotFoundError
   | BotDispatchConflictError
   | BotInflightActionConflictError;
-
-export const BOT_COORDINATOR_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS bot_coordinator_state (
-  bot_id TEXT PRIMARY KEY,
-  active_machine_id TEXT NOT NULL,
-  active_epoch INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'paused_switching', 'recovering')),
-  pending_switch_id TEXT,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bot_switch_log (
-  switch_id TEXT PRIMARY KEY,
-  bot_id TEXT NOT NULL,
-  from_machine_id TEXT NOT NULL,
-  to_machine_id TEXT NOT NULL,
-  expected_epoch INTEGER NOT NULL,
-  new_epoch INTEGER,
-  source_offline INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('initiated', 'committed', 'ready', 'failed')),
-  in_flight_json TEXT NOT NULL,
-  snapshot_digest TEXT,
-  preflight_verified_at TEXT,
-  result_json TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bot_switch_preflights (
-  bot_id TEXT NOT NULL,
-  source_epoch INTEGER NOT NULL,
-  target_machine_id TEXT NOT NULL,
-  ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
-  verified_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  reasons_json TEXT NOT NULL,
-  checks_json TEXT NOT NULL,
-  snapshot_digest TEXT,
-  PRIMARY KEY (bot_id, source_epoch, target_machine_id)
-);
-CREATE TABLE IF NOT EXISTS bot_approvals (
-  approval_id TEXT PRIMARY KEY,
-  bot_id TEXT NOT NULL,
-  machine_id TEXT NOT NULL,
-  epoch INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
-  payload_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bot_inflight_actions (
-  action_id TEXT PRIMARY KEY,
-  bot_id TEXT NOT NULL,
-  machine_id TEXT NOT NULL,
-  epoch INTEGER NOT NULL,
-  description TEXT NOT NULL,
-  outcome TEXT NOT NULL,
-  recorded_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bot_dispatches (
-  dispatch_id TEXT PRIMARY KEY,
-  bot_id TEXT NOT NULL,
-  machine_id TEXT NOT NULL,
-  epoch INTEGER NOT NULL,
-  payload_json TEXT NOT NULL,
-  created_at TEXT NOT NULL
-)
-`.trim();
 
 export const initBotCoordinatorSchema: Effect.Effect<void, SqlError.SqlError, SqlClient.SqlClient> =
   Effect.gen(function* () {
@@ -4983,12 +4915,3 @@ export const getCoordinatorState = (sql: SqlClient.SqlClient, botId: string) =>
   getStateRow(sql, botId).pipe(
     Effect.map((row) => Option.map(Option.fromUndefinedOr(row), rowToCoordinatorState)),
   );
-
-export const assertCoordinatorAuthorizedWithSql = (
-  sql: SqlClient.SqlClient,
-  botId: string,
-  machineId: string,
-  epoch: number,
-  operation = "authorize",
-): Effect.Effect<void, BotEpochStaleError | SqlError.SqlError> =>
-  assertAuthorizedWithSql(sql, botId, machineId, epoch, operation);

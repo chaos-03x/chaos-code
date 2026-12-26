@@ -121,15 +121,6 @@ export type BotTemplate = {
   readonly example: readonly [string, string];
 };
 
-/** Ids from before templates carried packages; an older host knows only these. */
-export const LEGACY_BOT_TEMPLATE_IDS = [
-  "support",
-  "release",
-  "followup",
-  "feedback",
-  "briefing",
-] as const;
-
 const BOT_TEMPLATES_CODING: readonly BotTemplate[] = [
   {
     id: "pr-review",
@@ -880,10 +871,6 @@ export const BOT_TEMPLATES: readonly BotTemplate[] = [
 
 export function botTemplate(id: string | undefined): BotTemplate | null {
   return BOT_TEMPLATES.find((entry) => entry.id === id) ?? null;
-}
-
-export function isLegacyBotTemplateId(id: string): boolean {
-  return LEGACY_BOT_TEMPLATE_IDS.some((legacy) => legacy === id);
 }
 
 export const BOT_CREATED_KICKOFF = "Chaos Code: you were just created. Start your first-run setup.";

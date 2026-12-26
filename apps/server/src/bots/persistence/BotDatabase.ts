@@ -512,10 +512,3 @@ export const layerBotDatabaseFromSqlClient = (
       }),
     ),
   );
-
-export const runBotTransaction = Effect.fn("BotDatabase.runTransaction")(function* <A, E, R>(
-  effect: Effect.Effect<A, E, R>,
-) {
-  const database = yield* BotDatabase;
-  return yield* database.transaction(effect);
-});

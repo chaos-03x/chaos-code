@@ -90,7 +90,6 @@ export const ThreadControlError = Schema.Union([
 export type ThreadControlError = typeof ThreadControlError.Type;
 
 const isThreadControlDomainError = Schema.is(ThreadControlDomainError);
-export const isThreadControlError = Schema.is(ThreadControlError);
 
 export interface BotReleaseResult {
   readonly releasedThreads: number;

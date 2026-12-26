@@ -412,7 +412,7 @@ export const telegramPairingCodeMatches = (rawUpdate: unknown, pairingCode: stri
   return (asString(message.text) ?? "").trim() === code;
 };
 
-export const normalizeTelegramUpdate = (
+const normalizeTelegramUpdate = (
   rawUpdate: unknown,
   options: TelegramNormalizationOptions,
 ): TelegramNormalizedUpdate | undefined => {
@@ -540,9 +540,6 @@ export const normalizeTelegramUpdate = (
   };
   return { updateId, event, pairingCodeMatched };
 };
-
-export const nextTelegramOffset = (lastUpdateId: number | null | undefined): number | undefined =>
-  lastUpdateId === null || lastUpdateId === undefined ? undefined : lastUpdateId + 1;
 
 export class TelegramConnectorAdapter {
   private readonly transport: TelegramConnectorTransport;

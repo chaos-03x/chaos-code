@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import { isKnownTimeZone } from "../automations/scheduleParsing.ts";
 import { releaseAllForBotWithSql } from "../control/ThreadControlStore.ts";
@@ -570,6 +571,251 @@ export interface SaveCustomTemplateInput {
   readonly template: unknown;
 }
 
+export interface CoordinatorStateSnapshot {
+  readonly raw: Readonly<Record<string, unknown>>;
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status: string;
+  readonly pendingSwitchId: string | null;
+  readonly homeSnapshotVersion: number | null;
+  readonly activeSwitchId: string | null;
+  readonly homeMachineId: string | null;
+  readonly updatedAt: string | null;
+}
+
+export interface UpsertCoordinatorStateSnapshotInput {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly switchId: string;
+  readonly homeSnapshotVersion: number;
+  readonly homeMachineId: string | null;
+  readonly updatedAt: string;
+}
+
+export interface MarkCoordinatorStateActiveInput {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly switchId: string;
+  readonly homeSnapshotVersion: number;
+  readonly homeMachineId: string | null;
+  readonly updatedAt: string;
+}
+
+export interface MarkCoordinatorStateRevokedInput {
+  readonly botId: string;
+  readonly machineId: string;
+  readonly supersededByEpoch: number;
+  readonly updatedAt: string;
+}
+
+export interface UpdateCoordinatorHomeMachineInput {
+  readonly botId: string;
+  readonly homeMachineId: string;
+  readonly updatedAt: string;
+}
+
+export interface InsertCoordinatorStateSnapshotInput {
+  readonly botId: string;
+  readonly activeMachineId: string;
+  readonly activeEpoch: number;
+  readonly status: string;
+  readonly activeSwitchId: string;
+  readonly pendingSwitchId: string | null;
+  readonly homeMachineId: string | null;
+  readonly updatedAt: string;
+}
+
+export interface BotSnapshotStatus {
+  readonly botId: string;
+  readonly status: string | null;
+  readonly pausedAt: string | null;
+}
+
+export interface UpsertBotSnapshotInput {
+  readonly botId: string;
+  readonly name: string;
+  readonly nowIso: string;
+  readonly templateId: string | null;
+  readonly mascot: string | null;
+  readonly defaultMachine: string;
+  readonly projectBindingsJson: string;
+  readonly activeEpoch: number;
+  readonly status?: string | undefined;
+  readonly pausedAt?: string | null | undefined;
+  readonly homeVersion: number;
+  readonly kickoffStatus?: string | null | undefined;
+}
+
+export interface InsertBotPlaceholderInput {
+  readonly botId: string;
+  readonly activeEpoch: number;
+  readonly nowIso: string;
+}
+
+export interface UpdateBotStateEpochInput {
+  readonly botId: string;
+  readonly activeEpoch: number;
+  readonly updatedAt: string;
+}
+
+export interface ChatSnapshotRecord {
+  readonly chatId: string;
+  readonly botId: string;
+  readonly kind: string;
+  readonly title: string | null;
+  readonly status: string;
+  readonly metadataJson: string;
+}
+
+export interface UpsertChatSnapshotInput {
+  readonly chatId: string;
+  readonly botId: string;
+  readonly kind: string;
+  readonly title: string | null;
+  readonly status: string;
+  readonly parentChatId: string | null;
+  readonly metadataJson: string;
+  readonly createdEpoch: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archivedAt: string | null;
+  readonly closedAt: string | null;
+}
+
+export interface ArchiveChatSnapshotInput {
+  readonly chatId: string;
+  readonly updatedAt: string;
+  readonly includeArchivedAt?: boolean | undefined;
+}
+
+export interface CloseChatSnapshotInput {
+  readonly chatId: string;
+  readonly closedAt: string;
+  readonly updatedAt: string;
+}
+
+export interface EnsureHomeChatSnapshotInput {
+  readonly botId: string;
+  readonly homeChatId?: string | undefined;
+  readonly expectedNewEpoch: number;
+  readonly nowIso: string;
+}
+
+export interface InsertChatSnapshotInput {
+  readonly chatId: string;
+  readonly botId: string;
+  readonly kind: string;
+  readonly title: string | null;
+  readonly metadataJson: string;
+  readonly createdEpoch: number;
+  readonly nowIso: string;
+}
+
+export interface UpdateChatSnapshotDetailsInput {
+  readonly chatId: string;
+  readonly botId: string;
+  readonly title: string | null;
+  readonly metadataJson: string;
+  readonly updatedAt: string;
+}
+
+export interface ReadyChatBindingSnapshot {
+  readonly generation: number;
+  readonly threadId: string;
+}
+
+export interface LatestChatBindingSnapshot {
+  readonly generation: number;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly status: string;
+  readonly isCurrent: boolean;
+}
+
+export interface UpsertChatBindingSnapshotInput {
+  readonly chatId: string;
+  readonly generation: number;
+  readonly botId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly status: string;
+  readonly operationId?: string | null | undefined;
+  readonly isCurrent: boolean;
+  readonly failureJson?: string | null | undefined;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ThreadSessionBindingSnapshot {
+  readonly sessionId: string;
+  readonly bindingId: string;
+  readonly providerInstanceId: string;
+  readonly providerSessionId: string;
+  readonly roleKind: string;
+  readonly status: string;
+}
+
+export interface ReadinessSessionBindingSnapshotInput {
+  readonly botId: string;
+  readonly sessionId: string;
+  readonly nowIso: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly providerInstanceId: string;
+  readonly expectedNewEpoch: number;
+  readonly bindingId: string;
+}
+
+export interface UpsertSessionBindingSnapshotInput {
+  readonly botId: string;
+  readonly sessionId: string;
+  readonly createdAt: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly providerInstanceId: string;
+  readonly providerSessionId: string;
+  readonly epoch: number;
+  readonly bindingId: string;
+  readonly botEpoch: number;
+  readonly roleKind: string;
+  readonly controlVersion: number;
+  readonly status: string;
+  readonly revokedAt: string | null;
+  readonly updatedAt: string;
+}
+
+export interface HomeFileSnapshotRecord {
+  readonly content: string;
+  readonly revision: number;
+}
+
+export interface UpsertHomeFileSnapshotInput {
+  readonly botId: string;
+  readonly path: string;
+  readonly content: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly minimumRevision: number;
+  readonly nowIso: string;
+}
+
+export interface UpsertHomeSnapshotFileInput {
+  readonly botId: string;
+  readonly path: string;
+  readonly revision: number;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly updatedAt: string;
+}
+
+export interface DeleteHomeFileSnapshotInput {
+  readonly botId: string;
+  readonly path: string;
+}
+
 export class BotRepository extends Context.Service<
   BotRepository,
   {
@@ -674,6 +920,53 @@ export class BotRepository extends Context.Service<
     readonly deleteCustomTemplate: (
       templateId: string,
     ) => Effect.Effect<boolean, BotRepositoryError>;
+
+    readonly readCoordinatorStateSnapshot: (
+      botId: string,
+    ) => Effect.Effect<CoordinatorStateSnapshot | null, BotRepositoryError>;
+    readonly upsertCoordinatorStateSnapshot: (
+      input: UpsertCoordinatorStateSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+    readonly deleteCoordinatorStateSnapshot: (
+      botId: string,
+    ) => Effect.Effect<void, BotRepositoryError>;
+
+    readonly readBotSnapshotStatus: (
+      botId: string,
+    ) => Effect.Effect<BotSnapshotStatus | null, BotRepositoryError>;
+    readonly upsertBotSnapshot: (
+      input: UpsertBotSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+
+    readonly readChatSnapshot: (
+      chatId: string,
+    ) => Effect.Effect<ChatSnapshotRecord | null, BotRepositoryError>;
+    readonly upsertChatSnapshot: (
+      input: UpsertChatSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+    readonly archiveChatSnapshot: (
+      input: ArchiveChatSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+    readonly closeChatSnapshot: (
+      input: CloseChatSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+
+    readonly upsertChatBindingSnapshot: (
+      input: UpsertChatBindingSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+    readonly upsertSessionBindingSnapshot: (
+      input: UpsertSessionBindingSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+
+    readonly deleteHomeFileSnapshot: (
+      input: DeleteHomeFileSnapshotInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
+    readonly upsertHomeFileSnapshot: (
+      input: UpsertHomeFileSnapshotInput,
+    ) => Effect.Effect<number, BotRepositoryError>;
+    readonly upsertHomeSnapshotFile: (
+      input: UpsertHomeSnapshotFileInput,
+    ) => Effect.Effect<void, BotRepositoryError>;
   }
 >()("t3/bots/store/BotRepository") {}
 
@@ -1172,6 +1465,11 @@ const tableHasColumnWithSql = (sql: SqlClient.SqlClient, table: string, column: 
     SELECT name FROM pragma_table_info(${table}) WHERE name = ${column} LIMIT 1
   `.pipe(Effect.map((rows) => rows.length > 0));
 
+const tableColumnsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table})
+  `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.name))));
+
 const appendBotChangeWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   change: {
@@ -1197,6 +1495,1381 @@ const appendBotChangeWithSql = Effect.fnUntraced(function* (
     )
   `;
 });
+
+export interface BotSnapshotPlane {
+  readonly readCoordinatorState: (
+    botId: string,
+  ) => Effect.Effect<CoordinatorStateSnapshot | null, SqlError.SqlError>;
+  readonly upsertCoordinatorStateRecovering: (
+    input: UpsertCoordinatorStateSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly markCoordinatorStateActive: (
+    input: MarkCoordinatorStateActiveInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly markCoordinatorStateRevoked: (
+    input: MarkCoordinatorStateRevokedInput,
+  ) => Effect.Effect<boolean, SqlError.SqlError>;
+  readonly deleteCoordinatorState: (botId: string) => Effect.Effect<void, SqlError.SqlError>;
+  readonly replaceCoordinatorStateRow: (
+    botId: string,
+    rawRow: Readonly<Record<string, unknown>> | null,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly updateCoordinatorHomeMachineId: (
+    input: UpdateCoordinatorHomeMachineInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly insertCoordinatorStateIfAbsent: (
+    columns: ReadonlySet<string>,
+    input: InsertCoordinatorStateSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+
+  readonly readBotState: (
+    botId: string,
+  ) => Effect.Effect<BotSnapshotStatus | null, SqlError.SqlError>;
+  readonly upsertActivatedBotState: (
+    columns: ReadonlySet<string>,
+    input: UpsertBotSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly insertBotPlaceholderIfAbsent: (
+    columns: ReadonlySet<string>,
+    input: InsertBotPlaceholderInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly updateBotStateEpoch: (
+    input: UpdateBotStateEpochInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+
+  readonly readChatId: (chatId: string) => Effect.Effect<string | null, SqlError.SqlError>;
+  readonly readChatOwnerBotId: (chatId: string) => Effect.Effect<string | null, SqlError.SqlError>;
+  readonly findOpenHomeChatId: (botId: string) => Effect.Effect<string | null, SqlError.SqlError>;
+  readonly readChatMetadataJson: (
+    chatId: string,
+  ) => Effect.Effect<string | null, SqlError.SqlError>;
+  readonly readChatSnapshot: (
+    chatId: string,
+  ) => Effect.Effect<ChatSnapshotRecord | null, SqlError.SqlError>;
+  readonly upsertChatSnapshot: (
+    input: UpsertChatSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly insertChatSnapshot: (
+    input: InsertChatSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly updateChatSnapshotDetails: (
+    input: UpdateChatSnapshotDetailsInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly archiveChatSnapshot: (
+    input: ArchiveChatSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly closeChatSnapshot: (
+    input: CloseChatSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly ensureHomeChatSnapshot: (
+    columns: ReadonlySet<string>,
+    input: EnsureHomeChatSnapshotInput,
+  ) => Effect.Effect<string, SqlError.SqlError>;
+
+  readonly readReadyChatBinding: (input: {
+    readonly chatId: string;
+    readonly botId: string;
+    readonly environmentId: string;
+  }) => Effect.Effect<ReadyChatBindingSnapshot | null, SqlError.SqlError>;
+  readonly closeReadyChatBindings: (input: {
+    readonly botId: string;
+    readonly environmentId?: string | undefined;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly readLatestChatBinding: (input: {
+    readonly chatId: string;
+    readonly botId: string;
+  }) => Effect.Effect<LatestChatBindingSnapshot | null, SqlError.SqlError>;
+  readonly supersedeChatBinding: (input: {
+    readonly chatId: string;
+    readonly botId: string;
+    readonly generation: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly hasReadyChatBinding: (input: {
+    readonly botId: string;
+    readonly threadId: string;
+    readonly environmentId: string;
+  }) => Effect.Effect<boolean, SqlError.SqlError>;
+  readonly upsertChatBindingSnapshot: (
+    input: UpsertChatBindingSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+
+  readonly revokeConversationSessionBindings: (input: {
+    readonly botId: string;
+    readonly environmentId?: string | undefined;
+    readonly belowEpoch: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly revokeEpochSessionBindings: (input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly expectedEpoch: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly revokeThreadSessionBindings: (input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly updatedAt: string;
+    readonly excludeSessionId?: string | undefined;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly countActiveSessionBindings: (input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly botEpoch: number;
+    readonly requireRevokedAtNull: boolean;
+  }) => Effect.Effect<number, SqlError.SqlError>;
+  readonly listThreadSessionBindings: (input: {
+    readonly botId: string;
+    readonly environmentId: string;
+    readonly threadId: string;
+  }) => Effect.Effect<ReadonlyArray<ThreadSessionBindingSnapshot>, SqlError.SqlError>;
+  readonly reactivateWorkSessionBinding: (input: {
+    readonly botId: string;
+    readonly sessionId: string;
+    readonly bindingId: string;
+    readonly controlVersion: number;
+    readonly epoch: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly replaceReadinessSessionBinding: (
+    columns: ReadonlySet<string>,
+    input: ReadinessSessionBindingSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly upsertSessionBindingSnapshot: (
+    columns: ReadonlySet<string>,
+    input: UpsertSessionBindingSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly upsertWorkSessionBinding: (
+    columns: ReadonlySet<string>,
+    input: {
+      readonly botId: string;
+      readonly sessionId: string;
+      readonly environmentId: string;
+      readonly threadId: string;
+      readonly epoch: number;
+      readonly bindingId: string;
+      readonly controlVersion: number;
+      readonly nowIso: string;
+    },
+  ) => Effect.Effect<void, SqlError.SqlError>;
+
+  readonly readHomeFileSnapshot: (input: {
+    readonly botId: string;
+    readonly path: string;
+    readonly hasRevision: boolean;
+  }) => Effect.Effect<HomeFileSnapshotRecord | null, SqlError.SqlError>;
+  readonly upsertHomeFileSnapshot: (
+    columns: ReadonlySet<string>,
+    input: UpsertHomeFileSnapshotInput,
+  ) => Effect.Effect<number, SqlError.SqlError>;
+  readonly listHomeFilePaths: (
+    botId: string,
+  ) => Effect.Effect<ReadonlyArray<string>, SqlError.SqlError>;
+  readonly deleteHomeFileSnapshot: (
+    input: DeleteHomeFileSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly upsertHomeSnapshotState: (input: {
+    readonly botId: string;
+    readonly version: number;
+    readonly updatedAt: string;
+  }) => Effect.Effect<void, SqlError.SqlError>;
+  readonly upsertHomeSnapshotFile: (
+    input: UpsertHomeSnapshotFileInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+  readonly listHomeSnapshotFilePaths: (
+    botId: string,
+  ) => Effect.Effect<ReadonlyArray<string>, SqlError.SqlError>;
+  readonly deleteHomeSnapshotFile: (
+    input: DeleteHomeFileSnapshotInput,
+  ) => Effect.Effect<void, SqlError.SqlError>;
+}
+
+const snapshotText = (value: unknown): string =>
+  typeof value === "string" ? value : value === null || value === undefined ? "" : String(value);
+
+const snapshotNumber = (value: unknown): number => Number(value ?? 0);
+
+const snapshotNullableText = (value: unknown): string | null =>
+  typeof value === "string" ? value : null;
+
+/**
+ * Binds the snapshot-plane SQL used by cross-machine transfer to one SqlClient. Keeping these
+ * operations here lets BotSwitchPeerHttp run them inside its own transaction (and keeps raw-SqlClient
+ * unit harnesses working without a BotRepository layer).
+ */
+export const makeBotSnapshotPlane = (sql: SqlClient.SqlClient): BotSnapshotPlane => {
+  const readCoordinatorState = Effect.fn("BotSnapshotPlane.readCoordinatorState")(function* (
+    botId: string,
+  ) {
+    const rows = yield* sql<Record<string, unknown>>`
+      SELECT * FROM bot_coordinator_state WHERE bot_id = ${botId} LIMIT 1
+    `;
+    const raw = rows[0];
+    if (raw === undefined) return null;
+    const homeSnapshotVersion = raw["home_snapshot_version"];
+    return {
+      raw,
+      botId: snapshotText(raw["bot_id"]),
+      activeMachineId: snapshotText(raw["active_machine_id"]),
+      activeEpoch: snapshotNumber(raw["active_epoch"]),
+      status: snapshotText(raw["status"]),
+      pendingSwitchId: snapshotNullableText(raw["pending_switch_id"]),
+      homeSnapshotVersion:
+        homeSnapshotVersion === null || homeSnapshotVersion === undefined
+          ? null
+          : Number(homeSnapshotVersion),
+      activeSwitchId: snapshotNullableText(raw["active_switch_id"]),
+      homeMachineId: snapshotNullableText(raw["home_machine_id"]),
+      updatedAt: snapshotNullableText(raw["updated_at"]),
+    } satisfies CoordinatorStateSnapshot;
+  });
+
+  const upsertCoordinatorStateRecovering = Effect.fn(
+    "BotSnapshotPlane.upsertCoordinatorStateRecovering",
+  )(function* (input: UpsertCoordinatorStateSnapshotInput) {
+    yield* sql`
+      INSERT INTO bot_coordinator_state (
+        bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+        home_snapshot_version, active_switch_id, home_machine_id, updated_at
+      ) VALUES (
+        ${input.botId}, ${input.activeMachineId}, ${input.activeEpoch}, 'recovering',
+        ${input.switchId}, ${input.homeSnapshotVersion}, ${input.switchId},
+        ${input.homeMachineId}, ${input.updatedAt}
+      )
+      ON CONFLICT(bot_id) DO UPDATE SET
+        active_machine_id = excluded.active_machine_id,
+        active_epoch = excluded.active_epoch,
+        status = 'recovering',
+        pending_switch_id = excluded.pending_switch_id,
+        home_snapshot_version = excluded.home_snapshot_version,
+        active_switch_id = excluded.active_switch_id,
+        home_machine_id = COALESCE(bot_coordinator_state.home_machine_id, excluded.home_machine_id),
+        updated_at = excluded.updated_at
+    `;
+  });
+
+  const markCoordinatorStateActive = Effect.fn("BotSnapshotPlane.markCoordinatorStateActive")(
+    function* (input: MarkCoordinatorStateActiveInput) {
+      yield* sql`
+        UPDATE bot_coordinator_state
+        SET status = 'active',
+          pending_switch_id = NULL,
+          active_switch_id = ${input.switchId},
+          home_snapshot_version = ${input.homeSnapshotVersion},
+          home_machine_id = ${input.homeMachineId},
+          updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND active_machine_id = ${input.activeMachineId}
+          AND active_epoch = ${input.activeEpoch}
+          AND status = 'recovering'
+      `;
+    },
+  );
+
+  const markCoordinatorStateRevoked = Effect.fn("BotSnapshotPlane.markCoordinatorStateRevoked")(
+    function* (input: MarkCoordinatorStateRevokedInput) {
+      const rows = yield* sql<{ readonly bot_id: string }>`
+        UPDATE bot_coordinator_state
+        SET active_machine_id = 'revoked-superseded',
+          status = 'recovering',
+          active_epoch = ${input.supersededByEpoch},
+          pending_switch_id = NULL,
+          updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND active_machine_id = ${input.machineId}
+          AND active_epoch < ${input.supersededByEpoch}
+        RETURNING bot_id
+      `;
+      return rows.length > 0;
+    },
+  );
+
+  const deleteCoordinatorState = Effect.fn("BotSnapshotPlane.deleteCoordinatorState")(function* (
+    botId: string,
+  ) {
+    yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;
+  });
+
+  const replaceCoordinatorStateRow = Effect.fn("BotSnapshotPlane.replaceCoordinatorStateRow")(
+    function* (botId: string, rawRow: Readonly<Record<string, unknown>> | null) {
+      yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;
+      if (rawRow === null) return;
+      const columns = Object.keys(rawRow).filter((column) => /^[a-z_][a-z0-9_]*$/.test(column));
+      if (columns.length === 0) return;
+      const placeholders = columns.map(() => "?").join(", ");
+      const values = columns.map((column) => rawRow[column]);
+      yield* sql.unsafe(
+        `INSERT INTO bot_coordinator_state (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${placeholders})`,
+        values,
+      );
+    },
+  );
+
+  const updateCoordinatorHomeMachineId = Effect.fn(
+    "BotSnapshotPlane.updateCoordinatorHomeMachineId",
+  )(function* (input: UpdateCoordinatorHomeMachineInput) {
+    yield* sql`
+      UPDATE bot_coordinator_state
+      SET home_machine_id = ${input.homeMachineId}, updated_at = ${input.updatedAt}
+      WHERE bot_id = ${input.botId}
+    `;
+  });
+
+  const insertCoordinatorStateIfAbsent = Effect.fn(
+    "BotSnapshotPlane.insertCoordinatorStateIfAbsent",
+  )(function* (columns: ReadonlySet<string>, input: InsertCoordinatorStateSnapshotInput) {
+    const writable = [
+      "bot_id",
+      "active_machine_id",
+      "active_epoch",
+      "status",
+      "pending_switch_id",
+      "updated_at",
+      "active_switch_id",
+      "home_machine_id",
+    ].filter((column) => columns.has(column));
+    const values = writable.map((column) => {
+      switch (column) {
+        case "bot_id":
+          return input.botId;
+        case "active_machine_id":
+          return input.activeMachineId;
+        case "active_epoch":
+          return input.activeEpoch;
+        case "home_machine_id":
+          return input.homeMachineId;
+        case "status":
+          return input.status;
+        case "active_switch_id":
+          return input.activeSwitchId;
+        case "pending_switch_id":
+          return input.pendingSwitchId;
+        default:
+          return input.updatedAt;
+      }
+    });
+    yield* sql.unsafe(
+      `INSERT INTO bot_coordinator_state (${writable.join(", ")}) ` +
+        `VALUES (${writable.map(() => "?").join(", ")}) ` +
+        `ON CONFLICT(bot_id) DO NOTHING`,
+      values,
+    );
+  });
+
+  const readBotState = Effect.fn("BotSnapshotPlane.readBotState")(function* (botId: string) {
+    const rows = yield* sql<Record<string, unknown>>`
+      SELECT * FROM bots WHERE bot_id = ${botId} LIMIT 1
+    `;
+    const raw = rows[0];
+    if (raw === undefined) return null;
+    return {
+      botId: snapshotText(raw["bot_id"]),
+      status: snapshotNullableText(raw["status"]),
+      pausedAt: snapshotNullableText(raw["paused_at"]),
+    } satisfies BotSnapshotStatus;
+  });
+
+  const upsertActivatedBotState = Effect.fn("BotSnapshotPlane.upsertActivatedBotState")(function* (
+    columns: ReadonlySet<string>,
+    input: UpsertBotSnapshotInput,
+  ) {
+    const existing = yield* readBotState(input.botId);
+    const values: Record<string, unknown> = {
+      bot_id: input.botId,
+      name: input.name,
+    };
+    if (columns.has("created_at")) values["created_at"] = input.nowIso;
+    values["updated_at"] = input.nowIso;
+    if (columns.has("template_id")) values["template_id"] = input.templateId;
+    if (columns.has("mascot")) values["mascot"] = input.mascot;
+    if (columns.has("default_machine")) values["default_machine"] = input.defaultMachine;
+    if (columns.has("project_bindings_json")) {
+      values["project_bindings_json"] = input.projectBindingsJson;
+    }
+    if (columns.has("active_epoch")) values["active_epoch"] = input.activeEpoch;
+    // A transferred pause/archive state wins; otherwise the target's existing state is
+    // kept, so an activation never resurrects a paused or archived bot.
+    if (columns.has("status")) {
+      const preservedStatus =
+        input.status !== undefined && input.status.trim().length > 0
+          ? input.status
+          : (existing?.status ?? "active");
+      values["status"] = preservedStatus;
+    }
+    if (columns.has("paused_at")) {
+      values["paused_at"] =
+        input.pausedAt !== undefined ? input.pausedAt : (existing?.pausedAt ?? null);
+    }
+    if (columns.has("home_version")) values["home_version"] = input.homeVersion;
+    if (columns.has("kickoff_status")) {
+      // Preserve a still-pending first run from the source profile; only a source that
+      // already consumed its kickoff marks the target delivered.
+      values["kickoff_status"] = input.kickoffStatus === "pending" ? "pending" : "delivered";
+    }
+    const writable = Object.keys(values);
+    const updates = writable
+      .filter((column) => column !== "bot_id" && column !== "created_at")
+      .map((column) => `${column} = excluded.${column}`);
+    yield* sql.unsafe(
+      `INSERT INTO bots (${writable.join(", ")}) ` +
+        `VALUES (${writable.map(() => "?").join(", ")}) ` +
+        `ON CONFLICT(bot_id) DO UPDATE SET ${updates.join(", ")}`,
+      writable.map((column) => values[column]),
+    );
+  });
+
+  const insertBotPlaceholderIfAbsent = Effect.fn("BotSnapshotPlane.insertBotPlaceholderIfAbsent")(
+    function* (columns: ReadonlySet<string>, input: InsertBotPlaceholderInput) {
+      const writable = [
+        "bot_id",
+        "name",
+        "created_at",
+        "updated_at",
+        "active_epoch",
+        "status",
+        "project_bindings_json",
+      ].filter((column) => columns.has(column));
+      const values = writable.map((column) => {
+        switch (column) {
+          case "bot_id":
+          case "name":
+            return input.botId;
+          case "active_epoch":
+            return input.activeEpoch;
+          case "status":
+            return "active";
+          case "project_bindings_json":
+            return "[]";
+          default:
+            return input.nowIso;
+        }
+      });
+      yield* sql.unsafe(
+        `INSERT INTO bots (${writable.join(", ")}) ` +
+          `VALUES (${writable.map(() => "?").join(", ")}) ` +
+          `ON CONFLICT(bot_id) DO NOTHING`,
+        values,
+      );
+    },
+  );
+
+  const updateBotStateEpoch = Effect.fn("BotSnapshotPlane.updateBotStateEpoch")(function* (
+    input: UpdateBotStateEpochInput,
+  ) {
+    yield* sql`
+      UPDATE bots
+      SET active_epoch = ${input.activeEpoch}, updated_at = ${input.updatedAt}
+      WHERE bot_id = ${input.botId}
+    `;
+  });
+
+  const readChatId = Effect.fn("BotSnapshotPlane.readChatId")(function* (chatId: string) {
+    const rows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id FROM chats WHERE chat_id = ${chatId} LIMIT 1
+    `;
+    return rows[0]?.chat_id ?? null;
+  });
+
+  const readChatOwnerBotId = Effect.fn("BotSnapshotPlane.readChatOwnerBotId")(function* (
+    chatId: string,
+  ) {
+    const rows = yield* sql<{ readonly bot_id: string }>`
+      SELECT bot_id FROM chats WHERE chat_id = ${chatId} LIMIT 1
+    `;
+    return rows[0]?.bot_id ?? null;
+  });
+
+  const findOpenHomeChatId = Effect.fn("BotSnapshotPlane.findOpenHomeChatId")(function* (
+    botId: string,
+  ) {
+    const rows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id FROM chats
+      WHERE bot_id = ${botId} AND kind = 'home' AND status = 'open'
+      ORDER BY updated_at DESC, chat_id ASC
+      LIMIT 1
+    `;
+    return rows[0]?.chat_id ?? null;
+  });
+
+  const readChatMetadataJson = Effect.fn("BotSnapshotPlane.readChatMetadataJson")(function* (
+    chatId: string,
+  ) {
+    const rows = yield* sql<{ readonly metadata_json: string }>`
+      SELECT metadata_json FROM chats WHERE chat_id = ${chatId} LIMIT 1
+    `;
+    return rows[0]?.metadata_json ?? null;
+  });
+
+  const readChatSnapshot = Effect.fn("BotSnapshotPlane.readChatSnapshot")(function* (
+    chatId: string,
+  ) {
+    const rows = yield* sql<{
+      readonly chat_id: string;
+      readonly bot_id: string;
+      readonly kind: string;
+      readonly status: string;
+      readonly title: string | null;
+      readonly metadata_json: string;
+    }>`
+      SELECT chat_id, bot_id, kind, status, title, metadata_json
+      FROM chats
+      WHERE chat_id = ${chatId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) return null;
+    return {
+      chatId: row.chat_id,
+      botId: row.bot_id,
+      kind: row.kind,
+      title: row.title,
+      status: row.status,
+      metadataJson: row.metadata_json,
+    } satisfies ChatSnapshotRecord;
+  });
+
+  const upsertChatSnapshot = Effect.fn("BotSnapshotPlane.upsertChatSnapshot")(function* (
+    input: UpsertChatSnapshotInput,
+  ) {
+    yield* sql`
+      INSERT INTO chats (
+        chat_id, bot_id, kind, title, status, parent_chat_id, metadata_json,
+        created_epoch, created_at, updated_at, archived_at, closed_at
+      ) VALUES (
+        ${input.chatId}, ${input.botId}, ${input.kind}, ${input.title}, ${input.status},
+        ${input.parentChatId}, ${input.metadataJson}, ${input.createdEpoch}, ${input.createdAt},
+        ${input.updatedAt}, ${input.archivedAt}, ${input.closedAt}
+      )
+      ON CONFLICT(chat_id) DO UPDATE SET
+        bot_id = excluded.bot_id,
+        kind = excluded.kind,
+        title = excluded.title,
+        status = excluded.status,
+        parent_chat_id = excluded.parent_chat_id,
+        metadata_json = excluded.metadata_json,
+        created_epoch = excluded.created_epoch,
+        updated_at = excluded.updated_at,
+        archived_at = excluded.archived_at,
+        closed_at = excluded.closed_at
+    `;
+  });
+
+  const insertChatSnapshot = Effect.fn("BotSnapshotPlane.insertChatSnapshot")(function* (
+    input: InsertChatSnapshotInput,
+  ) {
+    yield* sql`
+      INSERT INTO chats (
+        chat_id, bot_id, kind, title, status, parent_chat_id, metadata_json,
+        created_epoch, created_at, updated_at, archived_at, closed_at
+      ) VALUES (
+        ${input.chatId}, ${input.botId}, ${input.kind}, ${input.title}, 'open', NULL,
+        ${input.metadataJson}, ${input.createdEpoch}, ${input.nowIso}, ${input.nowIso}, NULL, NULL
+      )
+    `;
+  });
+
+  const updateChatSnapshotDetails = Effect.fn("BotSnapshotPlane.updateChatSnapshotDetails")(
+    function* (input: UpdateChatSnapshotDetailsInput) {
+      yield* sql`
+        UPDATE chats
+        SET title = ${input.title}, metadata_json = ${input.metadataJson}, updated_at = ${input.updatedAt}
+        WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
+      `;
+    },
+  );
+
+  const archiveChatSnapshot = Effect.fn("BotSnapshotPlane.archiveChatSnapshot")(function* (
+    input: ArchiveChatSnapshotInput,
+  ) {
+    yield* sql`
+      UPDATE chats
+      SET status = 'archived', updated_at = ${input.updatedAt}
+      WHERE chat_id = ${input.chatId}
+    `;
+    if (input.includeArchivedAt === true) {
+      yield* sql`
+        UPDATE chats
+        SET archived_at = COALESCE(archived_at, ${input.updatedAt})
+        WHERE chat_id = ${input.chatId}
+      `;
+    }
+  });
+
+  const closeChatSnapshot = Effect.fn("BotSnapshotPlane.closeChatSnapshot")(function* (
+    input: CloseChatSnapshotInput,
+  ) {
+    yield* sql`
+      UPDATE chats
+      SET status = 'closed', closed_at = ${input.closedAt}, updated_at = ${input.updatedAt}
+      WHERE chat_id = ${input.chatId}
+    `;
+  });
+
+  const ensureHomeChatSnapshot = Effect.fn("BotSnapshotPlane.ensureHomeChatSnapshot")(function* (
+    columns: ReadonlySet<string>,
+    input: EnsureHomeChatSnapshotInput,
+  ) {
+    let resolvedHomeChatId = input.homeChatId ?? `home:${input.botId}`;
+    const openHomeChatId = yield* findOpenHomeChatId(input.botId);
+    if (input.homeChatId !== undefined) {
+      const owner = yield* readChatOwnerBotId(input.homeChatId);
+      // Never hijack another bot's chat: fall back to this bot's own open Home.
+      if (owner !== null && owner !== input.botId) {
+        resolvedHomeChatId = openHomeChatId ?? `home:${input.botId}`;
+      }
+    } else if (openHomeChatId !== null) {
+      resolvedHomeChatId = openHomeChatId;
+    }
+    if (openHomeChatId !== null && openHomeChatId !== resolvedHomeChatId) {
+      yield* archiveChatSnapshot({
+        chatId: openHomeChatId,
+        updatedAt: input.nowIso,
+        includeArchivedAt: columns.has("archived_at"),
+      });
+    }
+    const existingChatId = yield* readChatId(resolvedHomeChatId);
+    if (existingChatId === null) {
+      const insertColumns = [
+        "chat_id",
+        "bot_id",
+        "kind",
+        "status",
+        "created_at",
+        "updated_at",
+        "title",
+        "metadata_json",
+        "created_epoch",
+      ].filter((column) => columns.has(column));
+      const insertValues = insertColumns.map((column) => {
+        switch (column) {
+          case "chat_id":
+            return resolvedHomeChatId;
+          case "bot_id":
+            return input.botId;
+          case "kind":
+            return "home";
+          case "status":
+            return "open";
+          case "created_at":
+          case "updated_at":
+            return input.nowIso;
+          case "title":
+            return "Home";
+          case "metadata_json":
+            return "{}";
+          default:
+            return input.expectedNewEpoch;
+        }
+      });
+      yield* sql.unsafe(
+        `INSERT INTO chats (${insertColumns.join(", ")}) ` +
+          `VALUES (${insertColumns.map(() => "?").join(", ")})`,
+        insertValues,
+      );
+    } else {
+      yield* sql`
+        UPDATE chats
+        SET status = 'open', updated_at = ${input.nowIso}
+        WHERE chat_id = ${resolvedHomeChatId}
+      `;
+      if (columns.has("archived_at")) {
+        yield* sql`
+          UPDATE chats SET archived_at = NULL WHERE chat_id = ${resolvedHomeChatId}
+        `;
+      }
+      if (columns.has("closed_at")) {
+        yield* sql`
+          UPDATE chats SET closed_at = NULL WHERE chat_id = ${resolvedHomeChatId}
+        `;
+      }
+    }
+    return resolvedHomeChatId;
+  });
+
+  const readReadyChatBinding = Effect.fn("BotSnapshotPlane.readReadyChatBinding")(
+    function* (input: {
+      readonly chatId: string;
+      readonly botId: string;
+      readonly environmentId: string;
+    }) {
+      const rows = yield* sql<{ readonly generation: number; readonly thread_id: string }>`
+      SELECT generation, thread_id
+      FROM chat_bindings
+      WHERE chat_id = ${input.chatId}
+        AND bot_id = ${input.botId}
+        AND environment_id = ${input.environmentId}
+        AND status = 'ready'
+        AND is_current = 1
+        AND trim(thread_id) <> ''
+      LIMIT 1
+    `;
+      const row = rows[0];
+      return row === undefined
+        ? null
+        : ({
+            generation: Number(row.generation),
+            threadId: row.thread_id,
+          } satisfies ReadyChatBindingSnapshot);
+    },
+  );
+
+  const closeReadyChatBindings = Effect.fn("BotSnapshotPlane.closeReadyChatBindings")(
+    function* (input: {
+      readonly botId: string;
+      readonly environmentId?: string | undefined;
+      readonly updatedAt: string;
+    }) {
+      if (input.environmentId === undefined) {
+        yield* sql`
+        UPDATE chat_bindings
+        SET status = 'closed', is_current = 0, updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND status = 'ready'
+          AND is_current = 1
+      `;
+        return;
+      }
+      yield* sql`
+      UPDATE chat_bindings
+      SET status = 'closed', is_current = 0, updated_at = ${input.updatedAt}
+      WHERE bot_id = ${input.botId}
+        AND environment_id = ${input.environmentId}
+        AND status = 'ready'
+        AND is_current = 1
+    `;
+    },
+  );
+
+  const readLatestChatBinding = Effect.fn("BotSnapshotPlane.readLatestChatBinding")(
+    function* (input: { readonly chatId: string; readonly botId: string }) {
+      const rows = yield* sql<{
+        readonly generation: number;
+        readonly environment_id: string;
+        readonly thread_id: string;
+        readonly status: string;
+        readonly is_current: number;
+      }>`
+      SELECT generation, environment_id, thread_id, status, is_current
+      FROM chat_bindings
+      WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
+      ORDER BY generation DESC
+      LIMIT 1
+    `;
+      const row = rows[0];
+      if (row === undefined) return null;
+      return {
+        generation: Number(row.generation),
+        environmentId: row.environment_id,
+        threadId: row.thread_id,
+        status: row.status,
+        isCurrent: Number(row.is_current) === 1,
+      } satisfies LatestChatBindingSnapshot;
+    },
+  );
+
+  const supersedeChatBinding = Effect.fn("BotSnapshotPlane.supersedeChatBinding")(
+    function* (input: {
+      readonly chatId: string;
+      readonly botId: string;
+      readonly generation: number;
+      readonly updatedAt: string;
+    }) {
+      yield* sql`
+      UPDATE chat_bindings
+      SET status = 'superseded', is_current = 0, updated_at = ${input.updatedAt}
+      WHERE chat_id = ${input.chatId}
+        AND bot_id = ${input.botId}
+        AND generation = ${input.generation}
+    `;
+    },
+  );
+
+  const hasReadyChatBinding = Effect.fn("BotSnapshotPlane.hasReadyChatBinding")(function* (input: {
+    readonly botId: string;
+    readonly threadId: string;
+    readonly environmentId: string;
+  }) {
+    const rows = yield* sql<{ readonly one: number }>`
+      SELECT 1 AS one
+      FROM chat_bindings
+      WHERE bot_id = ${input.botId}
+        AND thread_id = ${input.threadId}
+        AND environment_id = ${input.environmentId}
+        AND is_current = 1
+        AND status = 'ready'
+      LIMIT 1
+    `;
+    return rows.length > 0;
+  });
+
+  const upsertChatBindingSnapshot = Effect.fn("BotSnapshotPlane.upsertChatBindingSnapshot")(
+    function* (input: UpsertChatBindingSnapshotInput) {
+      yield* sql`
+        INSERT INTO chat_bindings (
+          chat_id, generation, bot_id, environment_id, thread_id, status,
+          operation_id, is_current, failure_json, created_at, updated_at
+        ) VALUES (
+          ${input.chatId}, ${input.generation}, ${input.botId}, ${input.environmentId},
+          ${input.threadId}, ${input.status}, ${input.operationId ?? null},
+          ${input.isCurrent ? 1 : 0}, ${input.failureJson ?? null}, ${input.createdAt},
+          ${input.updatedAt}
+        )
+        ON CONFLICT(chat_id, generation) DO UPDATE SET
+          bot_id = excluded.bot_id,
+          environment_id = excluded.environment_id,
+          thread_id = excluded.thread_id,
+          status = excluded.status,
+          operation_id = excluded.operation_id,
+          is_current = excluded.is_current,
+          failure_json = excluded.failure_json,
+          updated_at = excluded.updated_at
+      `;
+    },
+  );
+
+  const revokeConversationSessionBindings = Effect.fn(
+    "BotSnapshotPlane.revokeConversationSessionBindings",
+  )(function* (input: {
+    readonly botId: string;
+    readonly environmentId?: string | undefined;
+    readonly belowEpoch: number;
+    readonly updatedAt: string;
+  }) {
+    if (input.environmentId === undefined) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET status = 'revoked',
+          revoked_at = COALESCE(revoked_at, ${input.updatedAt}),
+          updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND role_kind = 'conversation'
+          AND status = 'active'
+          AND bot_epoch < ${input.belowEpoch}
+      `;
+      return;
+    }
+    yield* sql`
+      UPDATE bot_session_bindings
+      SET status = 'revoked',
+        revoked_at = COALESCE(revoked_at, ${input.updatedAt}),
+        updated_at = ${input.updatedAt}
+      WHERE bot_id = ${input.botId}
+        AND environment_id = ${input.environmentId}
+        AND status = 'active'
+        AND role_kind = 'conversation'
+        AND bot_epoch < ${input.belowEpoch}
+    `;
+  });
+
+  const revokeEpochSessionBindings = Effect.fn("BotSnapshotPlane.revokeEpochSessionBindings")(
+    function* (input: {
+      readonly botId: string;
+      readonly environmentId: string;
+      readonly expectedEpoch: number;
+      readonly updatedAt: string;
+    }) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET status = 'revoked', updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND bot_epoch = ${input.expectedEpoch}
+          AND status = 'active'
+      `;
+    },
+  );
+
+  const revokeThreadSessionBindings = Effect.fn("BotSnapshotPlane.revokeThreadSessionBindings")(
+    function* (input: {
+      readonly botId: string;
+      readonly environmentId: string;
+      readonly threadId: string;
+      readonly updatedAt: string;
+      readonly excludeSessionId?: string | undefined;
+    }) {
+      if (input.excludeSessionId === undefined) {
+        yield* sql`
+          UPDATE bot_session_bindings
+          SET status = 'revoked',
+            revoked_at = COALESCE(revoked_at, ${input.updatedAt}),
+            updated_at = ${input.updatedAt}
+          WHERE bot_id = ${input.botId}
+            AND environment_id = ${input.environmentId}
+            AND thread_id = ${input.threadId}
+            AND status = 'active'
+        `;
+        return;
+      }
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET status = 'revoked',
+          revoked_at = COALESCE(revoked_at, ${input.updatedAt}),
+          updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+          AND session_id <> ${input.excludeSessionId}
+          AND status = 'active'
+      `;
+    },
+  );
+
+  const countActiveSessionBindings = Effect.fn("BotSnapshotPlane.countActiveSessionBindings")(
+    function* (input: {
+      readonly botId: string;
+      readonly environmentId: string;
+      readonly botEpoch: number;
+      readonly requireRevokedAtNull: boolean;
+    }) {
+      const rows = input.requireRevokedAtNull
+        ? yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM bot_session_bindings
+            WHERE bot_id = ${input.botId} AND environment_id = ${input.environmentId}
+              AND status = 'active' AND bot_epoch = ${input.botEpoch}
+              AND revoked_at IS NULL
+          `
+        : yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM bot_session_bindings
+            WHERE bot_id = ${input.botId} AND environment_id = ${input.environmentId}
+              AND status = 'active' AND bot_epoch = ${input.botEpoch}
+          `;
+      return Number(rows[0]?.count ?? 0);
+    },
+  );
+
+  const listThreadSessionBindings = Effect.fn("BotSnapshotPlane.listThreadSessionBindings")(
+    function* (input: {
+      readonly botId: string;
+      readonly environmentId: string;
+      readonly threadId: string;
+    }) {
+      const rows = yield* sql<{
+        readonly session_id: string;
+        readonly binding_id: string;
+        readonly provider_instance_id: string;
+        readonly provider_session_id: string;
+        readonly role_kind: string;
+        readonly status: string;
+      }>`
+        SELECT session_id, binding_id, provider_instance_id, provider_session_id, role_kind, status
+        FROM bot_session_bindings
+        WHERE bot_id = ${input.botId}
+          AND environment_id = ${input.environmentId}
+          AND thread_id = ${input.threadId}
+        ORDER BY created_at ASC
+      `;
+      return rows.map(
+        (row) =>
+          ({
+            sessionId: row.session_id,
+            bindingId: row.binding_id,
+            providerInstanceId: row.provider_instance_id,
+            providerSessionId: row.provider_session_id,
+            roleKind: row.role_kind,
+            status: row.status,
+          }) satisfies ThreadSessionBindingSnapshot,
+      );
+    },
+  );
+
+  const reactivateWorkSessionBinding = Effect.fn("BotSnapshotPlane.reactivateWorkSessionBinding")(
+    function* (input: {
+      readonly botId: string;
+      readonly sessionId: string;
+      readonly bindingId: string;
+      readonly controlVersion: number;
+      readonly epoch: number;
+      readonly updatedAt: string;
+    }) {
+      yield* sql`
+        UPDATE bot_session_bindings
+        SET role_kind = 'work',
+          binding_id = ${input.bindingId},
+          control_version = ${input.controlVersion},
+          bot_epoch = ${input.epoch},
+          epoch = ${input.epoch},
+          status = 'active',
+          revoked_at = NULL,
+          updated_at = ${input.updatedAt}
+        WHERE bot_id = ${input.botId} AND session_id = ${input.sessionId}
+      `;
+    },
+  );
+
+  const replaceReadinessSessionBinding = Effect.fn(
+    "BotSnapshotPlane.replaceReadinessSessionBinding",
+  )(function* (columns: ReadonlySet<string>, input: ReadinessSessionBindingSnapshotInput) {
+    const writable = [
+      "bot_id",
+      "session_id",
+      "created_at",
+      "environment_id",
+      "thread_id",
+      "provider_instance_id",
+      "provider_session_id",
+      "epoch",
+      "binding_id",
+      "bot_epoch",
+      "role_kind",
+      "control_version",
+      "status",
+      "revoked_at",
+      "updated_at",
+    ].filter((column) => columns.has(column));
+    const values = writable.map((column) => {
+      switch (column) {
+        case "bot_id":
+          return input.botId;
+        case "session_id":
+        case "provider_session_id":
+          return input.sessionId;
+        case "created_at":
+        case "updated_at":
+          return input.nowIso;
+        case "environment_id":
+          return input.environmentId;
+        case "thread_id":
+          return input.threadId;
+        case "provider_instance_id":
+          return input.providerInstanceId;
+        case "epoch":
+        case "bot_epoch":
+          return input.expectedNewEpoch;
+        case "binding_id":
+          return input.bindingId;
+        case "role_kind":
+          return "conversation";
+        case "control_version":
+          return 0;
+        case "status":
+          return "active";
+        default:
+          return null;
+      }
+    });
+    yield* sql.unsafe(
+      `INSERT OR REPLACE INTO bot_session_bindings (${writable.join(", ")}) ` +
+        `VALUES (${writable.map(() => "?").join(", ")})`,
+      values,
+    );
+  });
+
+  const upsertSessionBindingSnapshot = Effect.fn("BotSnapshotPlane.upsertSessionBindingSnapshot")(
+    function* (columns: ReadonlySet<string>, input: UpsertSessionBindingSnapshotInput) {
+      const writable = [
+        "bot_id",
+        "session_id",
+        "created_at",
+        "environment_id",
+        "thread_id",
+        "provider_instance_id",
+        "provider_session_id",
+        "epoch",
+        "binding_id",
+        "bot_epoch",
+        "role_kind",
+        "control_version",
+        "status",
+        "revoked_at",
+        "updated_at",
+      ].filter((column) => columns.has(column));
+      const values: Array<unknown> = writable.map((column) => {
+        switch (column) {
+          case "bot_id":
+            return input.botId;
+          case "session_id":
+            return input.sessionId;
+          case "created_at":
+            return input.createdAt;
+          case "environment_id":
+            return input.environmentId;
+          case "thread_id":
+            return input.threadId;
+          case "provider_instance_id":
+            return input.providerInstanceId;
+          case "provider_session_id":
+            return input.providerSessionId;
+          case "epoch":
+            return input.epoch;
+          case "binding_id":
+            return input.bindingId;
+          case "bot_epoch":
+            return input.botEpoch;
+          case "role_kind":
+            return input.roleKind;
+          case "control_version":
+            return input.controlVersion;
+          case "status":
+            return input.status;
+          case "revoked_at":
+            return input.revokedAt;
+          default:
+            return input.updatedAt;
+        }
+      });
+      const updates = writable
+        .filter((column) => column !== "bot_id" && column !== "session_id")
+        .map((column) => `${column} = excluded.${column}`);
+      yield* sql.unsafe(
+        `INSERT INTO bot_session_bindings (${writable.join(", ")}) ` +
+          `VALUES (${writable.map(() => "?").join(", ")}) ` +
+          `ON CONFLICT(bot_id, session_id) DO UPDATE SET ${updates.join(", ")}`,
+        values,
+      );
+    },
+  );
+
+  const upsertWorkSessionBinding = Effect.fn("BotSnapshotPlane.upsertWorkSessionBinding")(
+    function* (
+      columns: ReadonlySet<string>,
+      input: {
+        readonly botId: string;
+        readonly sessionId: string;
+        readonly environmentId: string;
+        readonly threadId: string;
+        readonly epoch: number;
+        readonly bindingId: string;
+        readonly controlVersion: number;
+        readonly nowIso: string;
+      },
+    ) {
+      yield* upsertSessionBindingSnapshot(columns, {
+        botId: input.botId,
+        sessionId: input.sessionId,
+        createdAt: input.nowIso,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        providerInstanceId: "",
+        providerSessionId: "",
+        epoch: input.epoch,
+        bindingId: input.bindingId,
+        botEpoch: input.epoch,
+        roleKind: "work",
+        controlVersion: input.controlVersion,
+        status: "active",
+        revokedAt: null,
+        updatedAt: input.nowIso,
+      });
+    },
+  );
+
+  const readHomeFileSnapshot = Effect.fn("BotSnapshotPlane.readHomeFileSnapshot")(
+    function* (input: {
+      readonly botId: string;
+      readonly path: string;
+      readonly hasRevision: boolean;
+    }) {
+      let rows: ReadonlyArray<{ readonly content: string; readonly revision: number }>;
+      if (input.hasRevision) {
+        rows = yield* sql<{ readonly content: string; readonly revision: number }>`
+        SELECT content, revision FROM bot_home_files
+        WHERE bot_id = ${input.botId} AND path = ${input.path}
+        LIMIT 1
+      `;
+      } else {
+        rows = yield* sql<{ readonly content: string; readonly revision: number }>`
+        SELECT content, 0 AS revision FROM bot_home_files
+        WHERE bot_id = ${input.botId} AND path = ${input.path}
+        LIMIT 1
+      `;
+      }
+      const row = rows[0];
+      if (row === undefined) return null;
+      return {
+        content: row.content,
+        revision: Number(row.revision),
+      } satisfies HomeFileSnapshotRecord;
+    },
+  );
+
+  const upsertHomeFileSnapshot = Effect.fn("BotSnapshotPlane.upsertHomeFileSnapshot")(function* (
+    columns: ReadonlySet<string>,
+    input: UpsertHomeFileSnapshotInput,
+  ) {
+    const existing = yield* readHomeFileSnapshot({
+      botId: input.botId,
+      path: input.path,
+      hasRevision: columns.has("revision"),
+    });
+    let revision: number;
+    if (existing !== null && existing.content === input.content) {
+      revision = Math.max(existing.revision, input.minimumRevision);
+    } else {
+      revision = Math.max((existing?.revision ?? 0) + 1, input.minimumRevision, 1);
+    }
+    const writable = [
+      "bot_id",
+      "path",
+      "content",
+      "updated_at",
+      "revision",
+      "sha256",
+      "bytes",
+    ].filter((column) => columns.has(column));
+    const values = writable.map((column) => {
+      switch (column) {
+        case "bot_id":
+          return input.botId;
+        case "path":
+          return input.path;
+        case "content":
+          return input.content;
+        case "updated_at":
+          return input.nowIso;
+        case "revision":
+          return revision;
+        case "sha256":
+          return input.sha256;
+        default:
+          return input.bytes;
+      }
+    });
+    const updates = writable
+      .filter((column) => column !== "bot_id" && column !== "path")
+      .map((column) => `${column} = excluded.${column}`);
+    yield* sql.unsafe(
+      `INSERT INTO bot_home_files (${writable.join(", ")}) ` +
+        `VALUES (${writable.map(() => "?").join(", ")}) ` +
+        `ON CONFLICT(bot_id, path) DO UPDATE SET ${updates.join(", ")}`,
+      values,
+    );
+    if (yield* tableExistsWithSql(sql, "bot_changes")) {
+      yield* sql`
+        INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+        VALUES (
+          'home_file',
+          ${`${input.botId}:${input.path}`},
+          ${input.botId},
+          ${revision},
+          0,
+          ${input.nowIso}
+        )
+      `;
+    }
+    return revision;
+  });
+
+  const listHomeFilePaths = Effect.fn("BotSnapshotPlane.listHomeFilePaths")(function* (
+    botId: string,
+  ) {
+    const rows = yield* sql<{ readonly path: string }>`
+      SELECT path FROM bot_home_files WHERE bot_id = ${botId}
+    `;
+    return rows.map((row) => row.path);
+  });
+
+  const deleteHomeFileSnapshot = Effect.fn("BotSnapshotPlane.deleteHomeFileSnapshot")(function* (
+    input: DeleteHomeFileSnapshotInput,
+  ) {
+    yield* sql`
+      DELETE FROM bot_home_files
+      WHERE bot_id = ${input.botId} AND path = ${input.path}
+    `;
+  });
+
+  const upsertHomeSnapshotState = Effect.fn("BotSnapshotPlane.upsertHomeSnapshotState")(
+    function* (input: {
+      readonly botId: string;
+      readonly version: number;
+      readonly updatedAt: string;
+    }) {
+      yield* sql`
+      INSERT INTO bot_home_snapshot_state (bot_id, version, updated_at)
+      VALUES (${input.botId}, ${input.version}, ${input.updatedAt})
+      ON CONFLICT(bot_id) DO UPDATE SET
+        version = MAX(bot_home_snapshot_state.version, excluded.version),
+        updated_at = excluded.updated_at
+    `;
+    },
+  );
+
+  const upsertHomeSnapshotFile = Effect.fn("BotSnapshotPlane.upsertHomeSnapshotFile")(function* (
+    input: UpsertHomeSnapshotFileInput,
+  ) {
+    yield* sql`
+      INSERT INTO bot_home_snapshot_files (
+        bot_id, path, revision, sha256, bytes, updated_at
+      ) VALUES (
+        ${input.botId}, ${input.path}, ${input.revision}, ${input.sha256},
+        ${input.bytes}, ${input.updatedAt}
+      )
+      ON CONFLICT(bot_id, path) DO UPDATE SET
+        revision = MAX(bot_home_snapshot_files.revision, excluded.revision),
+        sha256 = excluded.sha256,
+        bytes = excluded.bytes,
+        updated_at = excluded.updated_at
+    `;
+  });
+
+  const listHomeSnapshotFilePaths = Effect.fn("BotSnapshotPlane.listHomeSnapshotFilePaths")(
+    function* (botId: string) {
+      const rows = yield* sql<{ readonly path: string }>`
+        SELECT path FROM bot_home_snapshot_files WHERE bot_id = ${botId}
+      `;
+      return rows.map((row) => row.path);
+    },
+  );
+
+  const deleteHomeSnapshotFile = Effect.fn("BotSnapshotPlane.deleteHomeSnapshotFile")(function* (
+    input: DeleteHomeFileSnapshotInput,
+  ) {
+    yield* sql`
+      DELETE FROM bot_home_snapshot_files
+      WHERE bot_id = ${input.botId} AND path = ${input.path}
+    `;
+  });
+
+  return {
+    readCoordinatorState,
+    upsertCoordinatorStateRecovering,
+    markCoordinatorStateActive,
+    markCoordinatorStateRevoked,
+    deleteCoordinatorState,
+    replaceCoordinatorStateRow,
+    updateCoordinatorHomeMachineId,
+    insertCoordinatorStateIfAbsent,
+    readBotState,
+    upsertActivatedBotState,
+    insertBotPlaceholderIfAbsent,
+    updateBotStateEpoch,
+    readChatId,
+    readChatOwnerBotId,
+    findOpenHomeChatId,
+    readChatMetadataJson,
+    readChatSnapshot,
+    upsertChatSnapshot,
+    insertChatSnapshot,
+    updateChatSnapshotDetails,
+    archiveChatSnapshot,
+    closeChatSnapshot,
+    ensureHomeChatSnapshot,
+    readReadyChatBinding,
+    closeReadyChatBindings,
+    readLatestChatBinding,
+    supersedeChatBinding,
+    hasReadyChatBinding,
+    upsertChatBindingSnapshot,
+    revokeConversationSessionBindings,
+    revokeEpochSessionBindings,
+    revokeThreadSessionBindings,
+    countActiveSessionBindings,
+    listThreadSessionBindings,
+    reactivateWorkSessionBinding,
+    replaceReadinessSessionBinding,
+    upsertSessionBindingSnapshot,
+    upsertWorkSessionBinding,
+    readHomeFileSnapshot,
+    upsertHomeFileSnapshot,
+    listHomeFilePaths,
+    deleteHomeFileSnapshot,
+    upsertHomeSnapshotState,
+    upsertHomeSnapshotFile,
+    listHomeSnapshotFilePaths,
+    deleteHomeSnapshotFile,
+  };
+};
 
 const make = Effect.gen(function* () {
   const database = yield* BotPersistence.BotDatabase;
@@ -3657,6 +5330,157 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const readCoordinatorStateSnapshot: BotRepository["Service"]["readCoordinatorStateSnapshot"] = (
+    botId,
+  ) =>
+    runTransaction(
+      database,
+      "readCoordinatorStateSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* makeBotSnapshotPlane(sql).readCoordinatorState(botId);
+      }),
+    );
+
+  const upsertCoordinatorStateSnapshot: BotRepository["Service"]["upsertCoordinatorStateSnapshot"] =
+    (input) =>
+      runTransaction(
+        database,
+        "upsertCoordinatorStateSnapshot",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* makeBotSnapshotPlane(sql).upsertCoordinatorStateRecovering(input);
+        }),
+      );
+
+  const deleteCoordinatorStateSnapshot: BotRepository["Service"]["deleteCoordinatorStateSnapshot"] =
+    (botId) =>
+      runTransaction(
+        database,
+        "deleteCoordinatorStateSnapshot",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* makeBotSnapshotPlane(sql).deleteCoordinatorState(botId);
+        }),
+      );
+
+  const readBotSnapshotStatus: BotRepository["Service"]["readBotSnapshotStatus"] = (botId) =>
+    runTransaction(
+      database,
+      "readBotSnapshotStatus",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* makeBotSnapshotPlane(sql).readBotState(botId);
+      }),
+    );
+
+  const upsertBotSnapshot: BotRepository["Service"]["upsertBotSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "upsertBotSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const columns = yield* tableColumnsWithSql(sql, "bots");
+        yield* makeBotSnapshotPlane(sql).upsertActivatedBotState(columns, input);
+      }),
+    );
+
+  const readChatSnapshot: BotRepository["Service"]["readChatSnapshot"] = (chatId) =>
+    runTransaction(
+      database,
+      "readChatSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* makeBotSnapshotPlane(sql).readChatSnapshot(chatId);
+      }),
+    );
+
+  const upsertChatSnapshot: BotRepository["Service"]["upsertChatSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "upsertChatSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).upsertChatSnapshot(input);
+      }),
+    );
+
+  const archiveChatSnapshot: BotRepository["Service"]["archiveChatSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "archiveChatSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).archiveChatSnapshot(input);
+      }),
+    );
+
+  const closeChatSnapshot: BotRepository["Service"]["closeChatSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "closeChatSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).closeChatSnapshot(input);
+      }),
+    );
+
+  const upsertChatBindingSnapshot: BotRepository["Service"]["upsertChatBindingSnapshot"] = (
+    input,
+  ) =>
+    runTransaction(
+      database,
+      "upsertChatBindingSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).upsertChatBindingSnapshot(input);
+      }),
+    );
+
+  const upsertSessionBindingSnapshot: BotRepository["Service"]["upsertSessionBindingSnapshot"] = (
+    input,
+  ) =>
+    runTransaction(
+      database,
+      "upsertSessionBindingSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const columns = yield* tableColumnsWithSql(sql, "bot_session_bindings");
+        yield* makeBotSnapshotPlane(sql).upsertSessionBindingSnapshot(columns, input);
+      }),
+    );
+
+  const deleteHomeFileSnapshot: BotRepository["Service"]["deleteHomeFileSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "deleteHomeFileSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).deleteHomeFileSnapshot(input);
+      }),
+    );
+
+  const upsertHomeFileSnapshot: BotRepository["Service"]["upsertHomeFileSnapshot"] = (input) =>
+    runTransaction(
+      database,
+      "upsertHomeFileSnapshot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const columns = yield* tableColumnsWithSql(sql, "bot_home_files");
+        return yield* makeBotSnapshotPlane(sql).upsertHomeFileSnapshot(columns, input);
+      }),
+    );
+
+  const upsertHomeSnapshotFile: BotRepository["Service"]["upsertHomeSnapshotFile"] = (input) =>
+    runTransaction(
+      database,
+      "upsertHomeSnapshotFile",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* makeBotSnapshotPlane(sql).upsertHomeSnapshotFile(input);
+      }),
+    );
+
   return BotRepository.of({
     createBot,
     transaction,
@@ -3697,6 +5521,20 @@ const make = Effect.gen(function* () {
     saveCustomTemplate,
     listCustomTemplates,
     deleteCustomTemplate,
+    readCoordinatorStateSnapshot,
+    upsertCoordinatorStateSnapshot,
+    deleteCoordinatorStateSnapshot,
+    readBotSnapshotStatus,
+    upsertBotSnapshot,
+    readChatSnapshot,
+    upsertChatSnapshot,
+    archiveChatSnapshot,
+    closeChatSnapshot,
+    upsertChatBindingSnapshot,
+    upsertSessionBindingSnapshot,
+    deleteHomeFileSnapshot,
+    upsertHomeFileSnapshot,
+    upsertHomeSnapshotFile,
   });
 });
 

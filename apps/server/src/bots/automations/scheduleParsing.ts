@@ -713,13 +713,3 @@ export function parseAutomationRrule(rrule: string): {
     dayOfWeek,
   };
 }
-
-export function tryParseAutomationRrule(
-  rrule: string,
-): ReturnType<typeof parseAutomationRrule> | null {
-  try {
-    return parseAutomationRrule(rrule);
-  } catch {
-    return null;
-  }
-}

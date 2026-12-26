@@ -801,6 +801,7 @@ export const makeRevokeLocalCoordinator =
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          const snapshots = BotRepository.makeBotSnapshotPlane(sql);
           const revokedAtIso = DateTime.formatIso(yield* DateTime.now);
           if (input.homeMachineId !== undefined) {
             const columns = yield* tableColumns(sql, "bot_coordinator_state");
@@ -812,72 +813,47 @@ export const makeRevokeLocalCoordinator =
                 code: "home_authority_mismatch",
               });
             }
-            const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
-              SELECT home_machine_id
-              FROM bot_coordinator_state
-              WHERE bot_id = ${input.botId}
-              LIMIT 1
-            `;
-            const home = homeRows[0];
+            const home = yield* snapshots.readCoordinatorState(input.botId);
             // A NULL record means "no authority was ever transferred", which includes this
             // machine being the original Home. Only a record that names a different machine is a
             // mismatch: revoking a superseded coordinator must not fail on an unset column.
-            if (home !== undefined && home.home_machine_id !== null) {
-              if (home.home_machine_id !== input.homeMachineId) {
+            if (home !== null && home.homeMachineId !== null) {
+              if (home.homeMachineId !== input.homeMachineId) {
                 return yield* new BotSwitchPeerError({
                   machineId: input.machineId,
                   operation: "revokeLocalCoordinator",
-                  reason: `bot ${input.botId} is homed on ${home.home_machine_id}, not ${input.homeMachineId}`,
+                  reason: `bot ${input.botId} is homed on ${home.homeMachineId}, not ${input.homeMachineId}`,
                   code: "home_authority_mismatch",
                 });
               }
             }
           }
-          yield* sql`
-            UPDATE bot_session_bindings
-            SET status = 'revoked',
-              revoked_at = COALESCE(revoked_at, ${revokedAtIso}),
-              updated_at = ${revokedAtIso}
-            WHERE bot_id = ${input.botId}
-              AND environment_id = ${input.machineId}
-              AND status = 'active'
-              AND role_kind = 'conversation'
-              AND bot_epoch < ${input.supersededByEpoch}
-          `;
+          yield* snapshots.revokeConversationSessionBindings({
+            botId: input.botId,
+            environmentId: input.machineId,
+            belowEpoch: input.supersededByEpoch,
+            updatedAt: revokedAtIso,
+          });
           if (yield* tableExists(sql, "chat_bindings")) {
-            yield* sql`
-              UPDATE chat_bindings
-              SET status = 'closed',
-                is_current = 0,
-                updated_at = ${revokedAtIso}
-              WHERE bot_id = ${input.botId}
-                AND status = 'ready'
-                AND is_current = 1
-            `;
+            yield* snapshots.closeReadyChatBindings({
+              botId: input.botId,
+              updatedAt: revokedAtIso,
+            });
           }
-          const revokedStates = yield* sql<{ readonly bot_id: string }>`
-            UPDATE bot_coordinator_state
-            SET active_machine_id = 'revoked-superseded',
-              status = 'recovering',
-              active_epoch = ${input.supersededByEpoch},
-              pending_switch_id = NULL,
-              updated_at = ${revokedAtIso}
-            WHERE bot_id = ${input.botId}
-              AND active_machine_id = ${input.machineId}
-              AND active_epoch < ${input.supersededByEpoch}
-            RETURNING bot_id
-          `;
-          if (revokedStates.length > 0) {
-            const botColumns = yield* sql<{ readonly name: string }>`
-              SELECT name FROM pragma_table_info(${"bots"})
-            `;
-            if (botColumns.some((column) => column.name === "active_epoch")) {
-              yield* sql`
-                UPDATE bots
-                SET active_epoch = ${input.supersededByEpoch},
-                  updated_at = ${revokedAtIso}
-                WHERE bot_id = ${input.botId}
-              `;
+          const revoked = yield* snapshots.markCoordinatorStateRevoked({
+            botId: input.botId,
+            machineId: input.machineId,
+            supersededByEpoch: input.supersededByEpoch,
+            updatedAt: revokedAtIso,
+          });
+          if (revoked) {
+            const botColumns = yield* tableColumns(sql, "bots");
+            if (botColumns.has("active_epoch")) {
+              yield* snapshots.updateBotStateEpoch({
+                botId: input.botId,
+                activeEpoch: input.supersededByEpoch,
+                updatedAt: revokedAtIso,
+              });
             }
           }
           yield* BotActionOutbox.cancelPendingCoordinatorWakeActions({
@@ -917,88 +893,6 @@ const decodeSnapshotContent = (
   }
   return { bytes, content };
 };
-
-/**
- * Writes one transferred Home file, bumping the revision only when its content changed so a
- * replayed activation is a no-op and B's `BotMcpService`/`BotTurnContextService` read it at once.
- */
-const upsertBotHomeFile = Effect.fn("BotSwitchPeerHttp.upsertBotHomeFile")(function* (
-  sql: SqlClient.SqlClient,
-  columns: ReadonlySet<string>,
-  input: {
-    readonly botId: string;
-    readonly path: string;
-    readonly content: string;
-    readonly sha256: string;
-    readonly bytes: number;
-    readonly minimumRevision: number;
-    readonly nowIso: string;
-  },
-) {
-  const existingRows = yield* sql.unsafe<{ readonly content: string; readonly revision: number }>(
-    columns.has("revision")
-      ? "SELECT content, revision FROM bot_home_files WHERE bot_id = ? AND path = ? LIMIT 1"
-      : "SELECT content, 0 AS revision FROM bot_home_files WHERE bot_id = ? AND path = ? LIMIT 1",
-    [input.botId, input.path],
-  );
-  const existing = existingRows[0];
-  let revision: number;
-  if (existing !== undefined && existing.content === input.content) {
-    revision = Math.max(Number(existing.revision), input.minimumRevision);
-  } else {
-    revision = Math.max(Number(existing?.revision ?? 0) + 1, input.minimumRevision, 1);
-  }
-  const writable = [
-    "bot_id",
-    "path",
-    "content",
-    "updated_at",
-    "revision",
-    "sha256",
-    "bytes",
-  ].filter((column) => columns.has(column));
-  const values = writable.map((column) => {
-    switch (column) {
-      case "bot_id":
-        return input.botId;
-      case "path":
-        return input.path;
-      case "content":
-        return input.content;
-      case "updated_at":
-        return input.nowIso;
-      case "revision":
-        return revision;
-      case "sha256":
-        return input.sha256;
-      default:
-        return input.bytes;
-    }
-  });
-  const updates = writable
-    .filter((column) => column !== "bot_id" && column !== "path")
-    .map((column) => `${column} = excluded.${column}`);
-  yield* sql.unsafe(
-    `INSERT INTO bot_home_files (${writable.join(", ")}) ` +
-      `VALUES (${writable.map(() => "?").join(", ")}) ` +
-      `ON CONFLICT(bot_id, path) DO UPDATE SET ${updates.join(", ")}`,
-    values,
-  );
-  if (yield* tableExists(sql, "bot_changes")) {
-    yield* sql`
-      INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
-      VALUES (
-        'home_file',
-        ${`${input.botId}:${input.path}`},
-        ${input.botId},
-        ${revision},
-        0,
-        ${input.nowIso}
-      )
-    `;
-  }
-  return revision;
-});
 
 const PREPARE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS bot_switch_prepares (
@@ -1125,20 +1019,14 @@ const assertRecordedHomeAuthority = Effect.fnUntraced(function* (
   if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
   const columns = yield* tableColumns(sql, "bot_coordinator_state");
   if (!columns.has("home_machine_id")) return;
-  const rows = yield* sql<{ readonly home_machine_id: string | null }>`
-    SELECT home_machine_id
-    FROM bot_coordinator_state
-    WHERE bot_id = ${input.botId}
-    LIMIT 1
-  `;
-  const existing = rows[0];
-  if (existing === undefined) return;
+  const existing = yield* BotRepository.makeBotSnapshotPlane(sql).readCoordinatorState(input.botId);
+  if (existing === null) return;
   const expectedMachine = input.homeMachineId ?? null;
-  if (existing.home_machine_id !== null && existing.home_machine_id !== expectedMachine) {
+  if (existing.homeMachineId !== null && existing.homeMachineId !== expectedMachine) {
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
       operation: input.operation,
-      reason: `bot ${input.botId} is homed on ${existing.home_machine_id}, not ${expectedMachine ?? "unknown"}`,
+      reason: `bot ${input.botId} is homed on ${existing.homeMachineId}, not ${expectedMachine ?? "unknown"}`,
       code: "home_authority_mismatch",
     });
   }
@@ -1154,18 +1042,9 @@ const assertTargetEpochAcceptable = Effect.fnUntraced(function* (
   },
 ) {
   if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
-  const rows = yield* sql<{
-    readonly active_machine_id: string;
-    readonly active_epoch: number;
-  }>`
-    SELECT active_machine_id, active_epoch
-    FROM bot_coordinator_state
-    WHERE bot_id = ${input.botId}
-    LIMIT 1
-  `;
-  const existing = rows[0];
-  if (existing === undefined) return;
-  const activeEpoch = Number(existing.active_epoch);
+  const existing = yield* BotRepository.makeBotSnapshotPlane(sql).readCoordinatorState(input.botId);
+  if (existing === null) return;
+  const activeEpoch = existing.activeEpoch;
   if (activeEpoch > input.expectedNewEpoch) {
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
@@ -1176,13 +1055,13 @@ const assertTargetEpochAcceptable = Effect.fnUntraced(function* (
   }
   if (
     activeEpoch === input.expectedNewEpoch &&
-    existing.active_machine_id !== input.machineId &&
-    !SENTINEL_MACHINE_IDS.has(existing.active_machine_id)
+    existing.activeMachineId !== input.machineId &&
+    !SENTINEL_MACHINE_IDS.has(existing.activeMachineId)
   ) {
     return yield* new BotSwitchPeerError({
       machineId: input.machineId,
       operation: input.operation,
-      reason: `coordinator epoch ${activeEpoch} of ${input.botId} belongs to ${existing.active_machine_id}, not ${input.machineId}`,
+      reason: `coordinator epoch ${activeEpoch} of ${input.botId} belongs to ${existing.activeMachineId}, not ${input.machineId}`,
       code: "epoch_stale",
     });
   }
@@ -1349,29 +1228,22 @@ export const makeDemoteSourceSchedules =
               "home_authority_unknown",
             );
           }
-          const stateRows = yield* sql.unsafe<{
-            readonly active_machine_id: string;
-            readonly active_epoch: number;
-            readonly status: string;
-            readonly home_machine_id: string | null;
-          }>(
-            "SELECT active_machine_id, active_epoch, status, home_machine_id FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-            [input.botId],
+          const state = yield* BotRepository.makeBotSnapshotPlane(sql).readCoordinatorState(
+            input.botId,
           );
-          const state = stateRows[0];
-          if (state === undefined || state.home_machine_id === null) {
+          if (state === null || state.homeMachineId === null) {
             return yield* fail(
               `bot ${input.botId} has no recorded home authority on ${localMachineId}`,
               "home_authority_unknown",
             );
           }
-          if (state.home_machine_id === localMachineId) {
+          if (state.homeMachineId === localMachineId) {
             return { demoted: false } satisfies BotSwitchPeerDemoteSchedulesResult;
           }
           if (
-            state.active_machine_id !== localMachineId ||
+            state.activeMachineId !== localMachineId ||
             state.status !== "active" ||
-            Number(state.active_epoch) !== input.expectedEpoch
+            state.activeEpoch !== input.expectedEpoch
           ) {
             return yield* fail(
               `bot ${input.botId} is not the active coordinator on ${localMachineId} at epoch ${input.expectedEpoch}`,
@@ -1717,28 +1589,18 @@ const readCoordinatorRawRow = Effect.fn("BotSwitchPeerHttp.readCoordinatorRawRow
   botId: string,
 ) {
   if (!(yield* tableExists(sql, "bot_coordinator_state"))) return null;
-  const rows = yield* sql.unsafe<Record<string, unknown>>(
-    "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-    [botId],
-  );
-  return rows[0] ?? null;
+  return yield* BotRepository.makeBotSnapshotPlane(sql).readCoordinatorState(botId);
 });
 
 const restoreCoordinatorRawRow = Effect.fn("BotSwitchPeerHttp.restoreCoordinatorRawRow")(function* (
   sql: SqlClient.SqlClient,
   botId: string,
-  row: Record<string, unknown> | null,
+  row: BotRepository.CoordinatorStateSnapshot | null,
 ) {
   if (!(yield* tableExists(sql, "bot_coordinator_state"))) return;
-  yield* sql`DELETE FROM bot_coordinator_state WHERE bot_id = ${botId}`;
-  if (row === null) return;
-  const columns = Object.keys(row).filter((column) => /^[a-z_][a-z0-9_]*$/.test(column));
-  if (columns.length === 0) return;
-  const placeholders = columns.map(() => "?").join(", ");
-  const values = columns.map((column) => row[column]);
-  yield* sql.unsafe(
-    `INSERT INTO bot_coordinator_state (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${placeholders})`,
-    values,
+  yield* BotRepository.makeBotSnapshotPlane(sql).replaceCoordinatorStateRow(
+    botId,
+    row?.raw ?? null,
   );
 });
 
@@ -1785,22 +1647,16 @@ const recordReadinessBinding = Effect.fnUntraced(function* (
       reason,
       code: "target_not_ready",
     });
+  const snapshots = BotRepository.makeBotSnapshotPlane(sql);
   if (!(yield* tableExists(sql, "chat_bindings"))) {
     return yield* notReady("the target has no chat binding table");
   }
-  const bindings = yield* sql<{ readonly generation: number; readonly thread_id: string }>`
-    SELECT generation, thread_id
-    FROM chat_bindings
-    WHERE chat_id = ${input.homeChatId}
-      AND bot_id = ${input.botId}
-      AND environment_id = ${input.machineId}
-      AND status = 'ready'
-      AND is_current = 1
-      AND trim(thread_id) <> ''
-    LIMIT 1
-  `;
-  const chatBinding = bindings[0];
-  if (chatBinding === undefined || chatBinding.thread_id !== input.homeThreadId) {
+  const chatBinding = yield* snapshots.readReadyChatBinding({
+    chatId: input.homeChatId,
+    botId: input.botId,
+    environmentId: input.machineId,
+  });
+  if (chatBinding === null || chatBinding.threadId !== input.homeThreadId) {
     return yield* notReady("the target Home chat is not ready at the new epoch");
   }
   if (!(yield* tableExists(sql, "bot_session_bindings"))) {
@@ -1810,95 +1666,36 @@ const recordReadinessBinding = Effect.fnUntraced(function* (
   if (!columns.has("status") || !columns.has("bot_epoch") || !columns.has("environment_id")) {
     return yield* notReady("the target session binding schema cannot prove readiness");
   }
-  const revokedFilter = columns.has("revoked_at") ? "AND revoked_at IS NULL" : "";
-  const activeQuery = `SELECT COUNT(*) AS count FROM bot_session_bindings
-    WHERE bot_id = ? AND environment_id = ? AND status = 'active'
-      AND bot_epoch = ? ${revokedFilter}`;
+  const requireRevokedAtNull = columns.has("revoked_at");
   const readCount = () =>
-    sql.unsafe<{ readonly count: number }>(activeQuery, [
-      input.botId,
-      input.machineId,
-      input.expectedNewEpoch,
-    ]);
+    snapshots.countActiveSessionBindings({
+      botId: input.botId,
+      environmentId: input.machineId,
+      botEpoch: input.expectedNewEpoch,
+      requireRevokedAtNull,
+    });
   const before = yield* readCount();
-  if (Number(before[0]?.count ?? 0) === 0) {
+  if (before === 0) {
     if (!columns.has("session_id"))
       return yield* notReady("session bindings have no identity column");
-    const metadataRows = yield* sql<{ readonly metadata_json: string }>`
-      SELECT metadata_json FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
-    `;
-    const decodedMetadata = decodeChatMetadata(metadataRows[0]?.metadata_json ?? "{}");
+    const metadataJson = yield* snapshots.readChatMetadataJson(input.homeChatId);
+    const decodedMetadata = decodeChatMetadata(metadataJson ?? "{}");
     const providerInstanceId = Option.isSome(decodedMetadata)
       ? (decodedMetadata.value.modelSelection?.instanceId ?? "bot-switch-readiness")
       : "bot-switch-readiness";
     const sessionId = `bot-switch-readiness:${input.botId}:${input.expectedNewEpoch}:${input.homeThreadId}`;
-    const writable = [
-      "bot_id",
-      "session_id",
-      "created_at",
-      "environment_id",
-      "thread_id",
-      "provider_instance_id",
-      "provider_session_id",
-      "epoch",
-      "binding_id",
-      "bot_epoch",
-      "role_kind",
-      "control_version",
-      "status",
-      "revoked_at",
-      "updated_at",
-    ].filter((column) => columns.has(column));
-    const values: Array<unknown> = [];
-    for (const column of writable) {
-      switch (column) {
-        case "bot_id":
-          values.push(input.botId);
-          break;
-        case "session_id":
-        case "provider_session_id":
-          values.push(sessionId);
-          break;
-        case "created_at":
-        case "updated_at":
-          values.push(input.nowIso);
-          break;
-        case "environment_id":
-          values.push(input.machineId);
-          break;
-        case "thread_id":
-          values.push(input.homeThreadId);
-          break;
-        case "provider_instance_id":
-          values.push(providerInstanceId);
-          break;
-        case "epoch":
-        case "bot_epoch":
-          values.push(input.expectedNewEpoch);
-          break;
-        case "binding_id":
-          values.push(`chat:${input.homeChatId}:g${Number(chatBinding.generation)}`);
-          break;
-        case "role_kind":
-          values.push("conversation");
-          break;
-        case "control_version":
-          values.push(0);
-          break;
-        case "status":
-          values.push("active");
-          break;
-        default:
-          values.push(null);
-      }
-    }
-    yield* sql.unsafe(
-      `INSERT OR REPLACE INTO bot_session_bindings (${writable.join(", ")}) VALUES (${writable.map(() => "?").join(", ")})`,
-      values,
-    );
+    yield* snapshots.replaceReadinessSessionBinding(columns, {
+      botId: input.botId,
+      sessionId,
+      nowIso: input.nowIso,
+      environmentId: input.machineId,
+      threadId: input.homeThreadId,
+      providerInstanceId,
+      expectedNewEpoch: input.expectedNewEpoch,
+      bindingId: `chat:${input.homeChatId}:g${chatBinding.generation}`,
+    });
   }
-  const after = yield* readCount();
-  const count = Number(after[0]?.count ?? 0);
+  const count = yield* readCount();
   if (count < 1) {
     return yield* notReady("the target has no active bot session binding at the new epoch");
   }
@@ -1988,12 +1785,13 @@ export const makeActivateLocalCoordinator =
         };
       }
 
-      let previousCoordinatorRow: Record<string, unknown> | null = null;
+      let previousCoordinatorRow: BotRepository.CoordinatorStateSnapshot | null = null;
       let staged = false;
       const activation = yield* database
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             yield* assertRecordedHomeAuthority(sql, {
               ...expectedSwitchHome,
               operation: "activateLocalCoordinator",
@@ -2065,58 +1863,20 @@ export const makeActivateLocalCoordinator =
             if (yield* tableExists(sql, "bots")) {
               const columns = yield* tableColumns(sql, "bots");
               const profile = input.botProfile;
-              const values: Record<string, unknown> = {
-                bot_id: input.botId,
+              yield* snapshots.upsertActivatedBotState(columns, {
+                botId: input.botId,
                 name: profile?.name ?? input.botId,
-              };
-              if (columns.has("created_at")) values["created_at"] = nowIso;
-              values["updated_at"] = nowIso;
-              if (columns.has("template_id")) values["template_id"] = profile?.templateId ?? null;
-              if (columns.has("mascot")) values["mascot"] = profile?.mascot ?? null;
-              if (columns.has("default_machine")) values["default_machine"] = input.machineId;
-              if (columns.has("project_bindings_json")) {
-                values["project_bindings_json"] = encodeJsonValue(profile?.projectBindings ?? []);
-              }
-              if (columns.has("active_epoch")) values["active_epoch"] = input.expectedNewEpoch;
-              // A transferred pause/archive state wins; otherwise the target's existing state is
-              // kept, so an activation never resurrects a paused or archived bot.
-              const existingRows = yield* sql<{
-                readonly status: string | null;
-                readonly paused_at: string | null;
-              }>`
-                SELECT status, paused_at FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-              `;
-              const existing = existingRows[0];
-              if (columns.has("status")) {
-                const preservedStatus =
-                  profile?.status !== undefined && profile.status.trim().length > 0
-                    ? profile.status
-                    : (existing?.status ?? "active");
-                values["status"] = preservedStatus;
-              }
-              if (columns.has("paused_at")) {
-                values["paused_at"] =
-                  profile?.pausedAt !== undefined
-                    ? profile.pausedAt
-                    : (existing?.paused_at ?? null);
-              }
-              if (columns.has("home_version")) values["home_version"] = input.manifest.version;
-              if (columns.has("kickoff_status")) {
-                // Preserve a still-pending first run from the source profile; only a source that
-                // already consumed its kickoff marks the target delivered.
-                values["kickoff_status"] =
-                  profile?.kickoffStatus === "pending" ? "pending" : "delivered";
-              }
-              const writable = Object.keys(values);
-              const updates = writable
-                .filter((column) => column !== "bot_id" && column !== "created_at")
-                .map((column) => `${column} = excluded.${column}`);
-              yield* sql.unsafe(
-                `INSERT INTO bots (${writable.join(", ")}) ` +
-                  `VALUES (${writable.map(() => "?").join(", ")}) ` +
-                  `ON CONFLICT(bot_id) DO UPDATE SET ${updates.join(", ")}`,
-                writable.map((column) => values[column]),
-              );
+                nowIso,
+                templateId: profile?.templateId ?? null,
+                mascot: profile?.mascot ?? null,
+                defaultMachine: input.machineId,
+                projectBindingsJson: encodeJsonValue(profile?.projectBindings ?? []),
+                activeEpoch: input.expectedNewEpoch,
+                status: profile?.status,
+                pausedAt: profile?.pausedAt,
+                homeVersion: input.manifest.version,
+                kickoffStatus: profile?.kickoffStatus,
+              });
             }
 
             // Stage the coordinator row as recovering: nobody treats it as active before readiness.
@@ -2131,25 +1891,15 @@ export const makeActivateLocalCoordinator =
               if (!columns.has("home_machine_id")) {
                 yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_machine_id TEXT`;
               }
-              yield* sql`
-                INSERT INTO bot_coordinator_state (
-                  bot_id, active_machine_id, active_epoch, status, pending_switch_id,
-                  home_snapshot_version, active_switch_id, home_machine_id, updated_at
-                ) VALUES (
-                  ${input.botId}, ${input.machineId}, ${input.expectedNewEpoch}, 'recovering',
-                  ${input.switchId}, ${input.manifest.version}, ${input.switchId},
-                  ${input.homeMachineId ?? null}, ${nowIso}
-                )
-                ON CONFLICT(bot_id) DO UPDATE SET
-                  active_machine_id = excluded.active_machine_id,
-                  active_epoch = excluded.active_epoch,
-                  status = 'recovering',
-                  pending_switch_id = excluded.pending_switch_id,
-                  home_snapshot_version = excluded.home_snapshot_version,
-                  active_switch_id = excluded.active_switch_id,
-                  home_machine_id = COALESCE(bot_coordinator_state.home_machine_id, excluded.home_machine_id),
-                  updated_at = excluded.updated_at
-              `;
+              yield* snapshots.upsertCoordinatorStateRecovering({
+                botId: input.botId,
+                activeMachineId: input.machineId,
+                activeEpoch: input.expectedNewEpoch,
+                switchId: input.switchId,
+                homeSnapshotVersion: input.manifest.version,
+                homeMachineId: input.homeMachineId ?? null,
+                updatedAt: nowIso,
+              });
             }
             // Any local wake row still pending here predates this activation; it belongs to an
             // older tenure and must not be replayed or frozen under the new epoch.
@@ -2167,16 +1917,11 @@ export const makeActivateLocalCoordinator =
             if (yield* tableExists(sql, "bot_session_bindings")) {
               const columns = yield* tableColumns(sql, "bot_session_bindings");
               if (columns.has("role_kind") && columns.has("bot_epoch") && columns.has("status")) {
-                yield* sql`
-                  UPDATE bot_session_bindings
-                  SET status = 'revoked',
-                    revoked_at = COALESCE(revoked_at, ${nowIso}),
-                    updated_at = ${nowIso}
-                  WHERE bot_id = ${input.botId}
-                    AND role_kind = 'conversation'
-                    AND status = 'active'
-                    AND bot_epoch < ${input.expectedNewEpoch}
-                `;
+                yield* snapshots.revokeConversationSessionBindings({
+                  botId: input.botId,
+                  belowEpoch: input.expectedNewEpoch,
+                  updatedAt: nowIso,
+                });
               }
             }
 
@@ -2188,7 +1933,7 @@ export const makeActivateLocalCoordinator =
                 const decoded = decodeSnapshotContent(input.blobs[file.sha256]);
                 if (decoded === null || decoded.content === null) continue;
                 yield* validateBotHomePath(file.path);
-                yield* upsertBotHomeFile(sql, columns, {
+                yield* snapshots.upsertHomeFileSnapshot(columns, {
                   botId: input.botId,
                   path: file.path,
                   content: decoded.content,
@@ -2200,15 +1945,13 @@ export const makeActivateLocalCoordinator =
                 homeFilesWritten += 1;
               }
               const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
-              const existingFiles = yield* sql<{ readonly path: string }>`
-                SELECT path FROM bot_home_files WHERE bot_id = ${input.botId}
-              `;
-              for (const existingFile of existingFiles) {
-                if (!manifestPaths.has(existingFile.path)) {
-                  yield* sql`
-                    DELETE FROM bot_home_files
-                    WHERE bot_id = ${input.botId} AND path = ${existingFile.path}
-                  `;
+              const existingFiles = yield* snapshots.listHomeFilePaths(input.botId);
+              for (const existingPath of existingFiles) {
+                if (!manifestPaths.has(existingPath)) {
+                  yield* snapshots.deleteHomeFileSnapshot({
+                    botId: input.botId,
+                    path: existingPath,
+                  });
                 }
               }
             }
@@ -2217,38 +1960,29 @@ export const makeActivateLocalCoordinator =
               (yield* tableExists(sql, "bot_home_snapshot_state")) &&
               (yield* tableExists(sql, "bot_home_snapshot_files"))
             ) {
-              yield* sql`
-                INSERT INTO bot_home_snapshot_state (bot_id, version, updated_at)
-                VALUES (${input.botId}, ${input.manifest.version}, ${nowIso})
-                ON CONFLICT(bot_id) DO UPDATE SET
-                  version = MAX(bot_home_snapshot_state.version, excluded.version),
-                  updated_at = excluded.updated_at
-              `;
+              yield* snapshots.upsertHomeSnapshotState({
+                botId: input.botId,
+                version: input.manifest.version,
+                updatedAt: nowIso,
+              });
               for (const file of input.manifest.files) {
-                yield* sql`
-                  INSERT INTO bot_home_snapshot_files (
-                    bot_id, path, revision, sha256, bytes, updated_at
-                  ) VALUES (
-                    ${input.botId}, ${file.path}, ${file.revision}, ${file.sha256},
-                    ${file.bytes}, ${nowIso}
-                  )
-                  ON CONFLICT(bot_id, path) DO UPDATE SET
-                    revision = MAX(bot_home_snapshot_files.revision, excluded.revision),
-                    sha256 = excluded.sha256,
-                    bytes = excluded.bytes,
-                    updated_at = excluded.updated_at
-                `;
+                yield* snapshots.upsertHomeSnapshotFile({
+                  botId: input.botId,
+                  path: file.path,
+                  revision: file.revision,
+                  sha256: file.sha256,
+                  bytes: file.bytes,
+                  updatedAt: nowIso,
+                });
               }
               const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
-              const staleSnapshotFiles = yield* sql<{ readonly path: string }>`
-                SELECT path FROM bot_home_snapshot_files WHERE bot_id = ${input.botId}
-              `;
-              for (const stale of staleSnapshotFiles) {
-                if (!manifestPaths.has(stale.path)) {
-                  yield* sql`
-                    DELETE FROM bot_home_snapshot_files
-                    WHERE bot_id = ${input.botId} AND path = ${stale.path}
-                  `;
+              const staleSnapshotFiles = yield* snapshots.listHomeSnapshotFilePaths(input.botId);
+              for (const stalePath of staleSnapshotFiles) {
+                if (!manifestPaths.has(stalePath)) {
+                  yield* snapshots.deleteHomeSnapshotFile({
+                    botId: input.botId,
+                    path: stalePath,
+                  });
                 }
               }
             }
@@ -2257,97 +1991,12 @@ export const makeActivateLocalCoordinator =
             let resolvedHomeChatId = input.homeChatId ?? `home:${input.botId}`;
             if (yield* tableExists(sql, "chats")) {
               const columns = yield* tableColumns(sql, "chats");
-              const openHomeRows = yield* sql<{ readonly chat_id: string }>`
-                SELECT chat_id FROM chats
-                WHERE bot_id = ${input.botId} AND kind = 'home' AND status = 'open'
-                ORDER BY updated_at DESC, chat_id ASC
-                LIMIT 1
-              `;
-              const openHomeChatId = openHomeRows[0]?.chat_id;
-              if (input.homeChatId !== undefined) {
-                const preferredRows = yield* sql<{ readonly bot_id: string }>`
-                  SELECT bot_id FROM chats WHERE chat_id = ${input.homeChatId} LIMIT 1
-                `;
-                const owner = preferredRows[0]?.bot_id;
-                // Never hijack another bot's chat: fall back to this bot's own open Home.
-                if (owner !== undefined && owner !== input.botId) {
-                  resolvedHomeChatId = openHomeChatId ?? `home:${input.botId}`;
-                }
-              } else if (openHomeChatId !== undefined) {
-                resolvedHomeChatId = openHomeChatId;
-              }
-              if (openHomeChatId !== undefined && openHomeChatId !== resolvedHomeChatId) {
-                yield* sql`
-                  UPDATE chats
-                  SET status = 'archived', updated_at = ${nowIso}
-                  WHERE chat_id = ${openHomeChatId}
-                `;
-                if (columns.has("archived_at")) {
-                  yield* sql`
-                    UPDATE chats
-                    SET archived_at = COALESCE(archived_at, ${nowIso})
-                    WHERE chat_id = ${openHomeChatId}
-                  `;
-                }
-              }
-              const existingChat = yield* sql<{ readonly chat_id: string }>`
-                SELECT chat_id FROM chats WHERE chat_id = ${resolvedHomeChatId} LIMIT 1
-              `;
-              if (existingChat.length === 0) {
-                const insertColumns = [
-                  "chat_id",
-                  "bot_id",
-                  "kind",
-                  "status",
-                  "created_at",
-                  "updated_at",
-                  "title",
-                  "metadata_json",
-                  "created_epoch",
-                ].filter((column) => columns.has(column));
-                const insertValues = insertColumns.map((column) => {
-                  switch (column) {
-                    case "chat_id":
-                      return resolvedHomeChatId;
-                    case "bot_id":
-                      return input.botId;
-                    case "kind":
-                      return "home";
-                    case "status":
-                      return "open";
-                    case "created_at":
-                    case "updated_at":
-                      return nowIso;
-                    case "title":
-                      return "Home";
-                    case "metadata_json":
-                      return "{}";
-                    default:
-                      return input.expectedNewEpoch;
-                  }
-                });
-                yield* sql.unsafe(
-                  `INSERT INTO chats (${insertColumns.join(", ")}) ` +
-                    `VALUES (${insertColumns.map(() => "?").join(", ")})`,
-                  insertValues,
-                );
-              } else {
-                yield* sql`
-                  UPDATE chats
-                  SET status = 'open', updated_at = ${nowIso}
-                  WHERE chat_id = ${resolvedHomeChatId}
-                `;
-                if (columns.has("archived_at")) {
-                  yield* sql`
-                    UPDATE chats SET archived_at = NULL WHERE chat_id = ${resolvedHomeChatId}
-                  `;
-                }
-                if (columns.has("closed_at")) {
-                  yield* sql`
-                    UPDATE chats SET closed_at = NULL WHERE chat_id = ${resolvedHomeChatId}
-                  `;
-                }
-              }
+              resolvedHomeChatId = yield* snapshots.ensureHomeChatSnapshot(columns, {
+                botId: input.botId,
+                homeChatId: input.homeChatId,
+                expectedNewEpoch: input.expectedNewEpoch,
+                nowIso,
+              });
             }
 
             // Outstanding waits, idempotently; ids are only kept when B has the row they point at.
@@ -2359,9 +2008,7 @@ export const makeActivateLocalCoordinator =
                 const chatId =
                   wait.chatId !== null &&
                   (yield* tableExists(sql, "chats")) &&
-                  (yield* sql<{ readonly chat_id: string }>`
-                    SELECT chat_id FROM chats WHERE chat_id = ${wait.chatId} LIMIT 1
-                  `).length > 0
+                  (yield* snapshots.readChatId(wait.chatId)) !== null
                     ? wait.chatId
                     : null;
                 const itemId =
@@ -2446,27 +2093,25 @@ export const makeActivateLocalCoordinator =
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             const current = yield* readCoordinatorRawRow(sql, input.botId);
             if (
               current !== null &&
-              current["active_machine_id"] === input.machineId &&
-              Number(current["active_epoch"]) === input.expectedNewEpoch &&
-              current["status"] === "recovering"
+              current.activeMachineId === input.machineId &&
+              current.activeEpoch === input.expectedNewEpoch &&
+              current.status === "recovering"
             ) {
               yield* restoreCoordinatorRawRow(sql, input.botId, previousCoordinatorRow);
             }
             if (yield* tableExists(sql, "bot_session_bindings")) {
               const columns = yield* tableColumns(sql, "bot_session_bindings");
               if (columns.has("status") && columns.has("bot_epoch")) {
-                yield* sql`
-                  UPDATE bot_session_bindings
-                  SET status = 'revoked',
-                    updated_at = ${nowIso}
-                  WHERE bot_id = ${input.botId}
-                    AND environment_id = ${input.machineId}
-                    AND bot_epoch = ${input.expectedNewEpoch}
-                    AND status = 'active'
-                `;
+                yield* snapshots.revokeEpochSessionBindings({
+                  botId: input.botId,
+                  environmentId: input.machineId,
+                  expectedEpoch: input.expectedNewEpoch,
+                  updatedAt: nowIso,
+                });
               }
             }
             if (yield* tableExists(sql, "bot_switch_prepares")) {
@@ -2554,6 +2199,7 @@ export const makeActivateLocalCoordinator =
           .transaction(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
+              const snapshots = BotRepository.makeBotSnapshotPlane(sql);
               yield* assertRecordedHomeAuthority(sql, {
                 ...expectedSwitchHome,
                 operation: "activateLocalCoordinator",
@@ -2561,9 +2207,9 @@ export const makeActivateLocalCoordinator =
               const current = yield* readCoordinatorRawRow(sql, input.botId);
               if (
                 current === null ||
-                current["active_machine_id"] !== input.machineId ||
-                Number(current["active_epoch"]) !== input.expectedNewEpoch ||
-                current["status"] !== "recovering"
+                current.activeMachineId !== input.machineId ||
+                current.activeEpoch !== input.expectedNewEpoch ||
+                current.status !== "recovering"
               ) {
                 return yield* new BotSwitchPeerError({
                   machineId: input.machineId,
@@ -2572,22 +2218,16 @@ export const makeActivateLocalCoordinator =
                   code: "switch_conflict",
                 });
               }
-              const existingHomeMachine =
-                typeof current["home_machine_id"] === "string" ? current["home_machine_id"] : null;
-              const homeMachine = existingHomeMachine ?? input.homeMachineId ?? null;
-              yield* sql`
-                UPDATE bot_coordinator_state
-                SET status = 'active',
-                  pending_switch_id = NULL,
-                  active_switch_id = ${input.switchId},
-                  home_snapshot_version = ${input.manifest.version},
-                  home_machine_id = ${homeMachine},
-                  updated_at = ${nowIso}
-                WHERE bot_id = ${input.botId}
-                  AND active_machine_id = ${input.machineId}
-                  AND active_epoch = ${input.expectedNewEpoch}
-                  AND status = 'recovering'
-              `;
+              const homeMachine = current.homeMachineId ?? input.homeMachineId ?? null;
+              yield* snapshots.markCoordinatorStateActive({
+                botId: input.botId,
+                activeMachineId: input.machineId,
+                activeEpoch: input.expectedNewEpoch,
+                switchId: input.switchId,
+                homeSnapshotVersion: input.manifest.version,
+                homeMachineId: homeMachine,
+                updatedAt: nowIso,
+              });
               const prepareRow = yield* getPrepareRow(sql, input.switchId);
               if (prepareRow === undefined) {
                 return yield* new BotSwitchPeerError({
@@ -2746,6 +2386,7 @@ export const makeAbortLocalCoordinator =
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          const snapshots = BotRepository.makeBotSnapshotPlane(sql);
           const changedAt = DateTime.formatIso(yield* DateTime.now);
           yield* assertRecordedHomeAuthority(sql, {
             machineId: input.machineId,
@@ -2786,15 +2427,12 @@ export const makeAbortLocalCoordinator =
             const current = yield* readCoordinatorRawRow(sql, input.botId);
             const matches =
               current !== null &&
-              current["active_machine_id"] === input.machineId &&
-              Number(current["active_epoch"]) === input.expectedNewEpoch &&
-              ((columns.has("active_switch_id") &&
-                current["active_switch_id"] === input.switchId) ||
-                (!columns.has("active_switch_id") && true));
+              current.activeMachineId === input.machineId &&
+              current.activeEpoch === input.expectedNewEpoch &&
+              ((columns.has("active_switch_id") && current.activeSwitchId === input.switchId) ||
+                !columns.has("active_switch_id"));
             if (matches) {
-              yield* sql`
-                DELETE FROM bot_coordinator_state WHERE bot_id = ${input.botId}
-              `;
+              yield* snapshots.deleteCoordinatorState(input.botId);
               clearedCoordinator = true;
               if (yield* tableExists(sql, "bot_session_bindings")) {
                 const bindingColumns = yield* tableColumns(sql, "bot_session_bindings");
@@ -2803,28 +2441,20 @@ export const makeAbortLocalCoordinator =
                   bindingColumns.has("bot_epoch") &&
                   bindingColumns.has("environment_id")
                 ) {
-                  yield* sql`
-                    UPDATE bot_session_bindings
-                    SET status = 'revoked',
-                      updated_at = ${changedAt}
-                    WHERE bot_id = ${input.botId}
-                      AND environment_id = ${input.machineId}
-                      AND bot_epoch = ${input.expectedNewEpoch}
-                      AND status = 'active'
-                  `;
+                  yield* snapshots.revokeEpochSessionBindings({
+                    botId: input.botId,
+                    environmentId: input.machineId,
+                    expectedEpoch: input.expectedNewEpoch,
+                    updatedAt: changedAt,
+                  });
                 }
               }
               if (yield* tableExists(sql, "chat_bindings")) {
-                yield* sql`
-                  UPDATE chat_bindings
-                  SET status = 'closed',
-                    is_current = 0,
-                    updated_at = ${changedAt}
-                  WHERE bot_id = ${input.botId}
-                    AND environment_id = ${input.machineId}
-                    AND status = 'ready'
-                    AND is_current = 1
-                `;
+                yield* snapshots.closeReadyChatBindings({
+                  botId: input.botId,
+                  environmentId: input.machineId,
+                  updatedAt: changedAt,
+                });
               }
             }
           }
@@ -2931,6 +2561,7 @@ export const makeConfirmHomeCoordinator =
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             const deny = (reason: string, code = "coordinator_not_active") =>
               Effect.fail(
                 new BotSwitchPeerError({
@@ -2944,24 +2575,20 @@ export const makeConfirmHomeCoordinator =
               return yield* deny(`bot ${input.botId} has no coordinator state here`);
             }
             const columns = yield* tableColumns(sql, "bot_coordinator_state");
-            const rows = yield* sql.unsafe<Record<string, unknown>>(
-              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-              [input.botId],
-            );
-            const state = rows[0];
+            const state = yield* snapshots.readCoordinatorState(input.botId);
             if (
-              state === undefined ||
-              state["status"] !== "active" ||
-              state["active_machine_id"] !== input.machineId ||
-              Number(state["active_epoch"]) !== input.expectedEpoch
+              state === null ||
+              state.status !== "active" ||
+              state.activeMachineId !== input.machineId ||
+              state.activeEpoch !== input.expectedEpoch
             ) {
               return yield* deny(
                 `bot ${input.botId} is not active on ${input.machineId} at epoch ${input.expectedEpoch}`,
               );
             }
-            if (!columns.has("active_switch_id") || state["active_switch_id"] !== input.switchId) {
+            if (!columns.has("active_switch_id") || state.activeSwitchId !== input.switchId) {
               return yield* deny(
-                `bot ${input.botId} active switch is ${String(state["active_switch_id"] ?? "none")}, not ${input.switchId}`,
+                `bot ${input.botId} active switch is ${state.activeSwitchId ?? "none"}, not ${input.switchId}`,
               );
             }
             if (yield* tableExists(sql, "bot_switch_log")) {
@@ -2991,10 +2618,8 @@ export const makeConfirmHomeCoordinator =
             if (yield* tableExists(sql, "bots")) {
               const botColumns = yield* tableColumns(sql, "bots");
               if (botColumns.has("status")) {
-                const botRows = yield* sql<{ readonly status: string }>`
-                  SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-                `;
-                const status = botRows[0]?.status;
+                const bot = yield* snapshots.readBotState(input.botId);
+                const status = bot?.status;
                 if (status === "paused" || status === "archived") {
                   return yield* deny(
                     `bot ${input.botId} is ${status}; it takes no turns`,
@@ -3047,6 +2672,7 @@ export const checkLocalCoordinatorActive = (
     .transaction(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const snapshots = BotRepository.makeBotSnapshotPlane(sql);
         const notActive = (reason: string, code = "coordinator_not_active") =>
           new BotSwitchPeerError({
             machineId: localMachineId,
@@ -3058,25 +2684,15 @@ export const checkLocalCoordinatorActive = (
           return yield* notActive("this machine has no coordinator state for any bot");
         }
         const stateColumns = yield* tableColumns(sql, "bot_coordinator_state");
-        const rows = yield* sql.unsafe<Record<string, unknown>>(
-          "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-          [input.botId],
-        );
-        const row = rows[0];
-        if (row === undefined) {
+        const row = yield* snapshots.readCoordinatorState(input.botId);
+        if (row === null) {
           return yield* notActive(`bot ${input.botId} is not registered here`);
         }
-        const activeMachineId = String(row["active_machine_id"] ?? "");
-        const activeEpoch = Number(row["active_epoch"] ?? 0);
-        const status = String(row["status"] ?? "");
-        const activeSwitchId =
-          stateColumns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
-            ? row["active_switch_id"]
-            : null;
-        const homeMachineId =
-          stateColumns.has("home_machine_id") && typeof row["home_machine_id"] === "string"
-            ? row["home_machine_id"]
-            : null;
+        const activeMachineId = row.activeMachineId;
+        const activeEpoch = row.activeEpoch;
+        const status = row.status;
+        const activeSwitchId = stateColumns.has("active_switch_id") ? row.activeSwitchId : null;
+        const homeMachineId = stateColumns.has("home_machine_id") ? row.homeMachineId : null;
         if (activeMachineId !== localMachineId) {
           return yield* notActive(
             `bot ${input.botId} is coordinated by ${activeMachineId}, not ${localMachineId}`,
@@ -3093,10 +2709,8 @@ export const checkLocalCoordinatorActive = (
         if (yield* tableExists(sql, "bots")) {
           const botColumns = yield* tableColumns(sql, "bots");
           if (botColumns.has("status")) {
-            const botRows = yield* sql<{ readonly status: string }>`
-              SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-            `;
-            const botStatus = botRows[0]?.status;
+            const bot = yield* snapshots.readBotState(input.botId);
+            const botStatus = bot?.status;
             if (botStatus === "paused" || botStatus === "archived") {
               return yield* notActive(
                 `bot ${input.botId} is ${botStatus}; it takes no forwarded turns`,
@@ -3366,6 +2980,7 @@ export const makeCommitHomeWriteIntent =
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          const snapshots = BotRepository.makeBotSnapshotPlane(sql);
           const reject = (code: string, detail: string) =>
             Effect.succeed({
               committed: false as const,
@@ -3379,20 +2994,16 @@ export const makeCommitHomeWriteIntent =
             );
           }
           const columns = yield* tableColumns(sql, "bot_coordinator_state");
-          const rows = yield* sql.unsafe<Record<string, unknown>>(
-            "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-            [input.botId],
-          );
-          const row = rows[0];
-          if (row === undefined) {
+          const row = yield* snapshots.readCoordinatorState(input.botId);
+          if (row === null) {
             return yield* reject(
               "coordinator_unavailable",
               `bot ${input.botId} is not registered here`,
             );
           }
-          const activeMachineId = String(row["active_machine_id"] ?? "");
-          const activeEpoch = Number(row["active_epoch"] ?? 0);
-          const status = String(row["status"] ?? "");
+          const activeMachineId = row.activeMachineId;
+          const activeEpoch = row.activeEpoch;
+          const status = row.status;
           if (status !== "active") {
             const code =
               status === "paused_switching"
@@ -3415,8 +3026,7 @@ export const makeCommitHomeWriteIntent =
             );
           }
           if (input.switchId !== undefined && columns.has("active_switch_id")) {
-            const activeSwitch =
-              typeof row["active_switch_id"] === "string" ? row["active_switch_id"] : null;
+            const activeSwitch = row.activeSwitchId;
             if (activeSwitch !== input.switchId) {
               return yield* reject(
                 "switch_mismatch",
@@ -3425,7 +3035,7 @@ export const makeCommitHomeWriteIntent =
             }
           }
           if (columns.has("home_machine_id")) {
-            const home = typeof row["home_machine_id"] === "string" ? row["home_machine_id"] : null;
+            const home = row.homeMachineId;
             if (home !== null && home !== options.localMachineId) {
               return yield* reject(
                 "not_home",
@@ -3435,10 +3045,8 @@ export const makeCommitHomeWriteIntent =
           }
           const botColumns = yield* tableColumns(sql, "bots");
           if (botColumns.has("status")) {
-            const botRows = yield* sql<{ readonly status: string }>`
-              SELECT status FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-            `;
-            const botStatus = botRows[0]?.status;
+            const bot = yield* snapshots.readBotState(input.botId);
+            const botStatus = bot?.status;
             if (botStatus === "paused") {
               return yield* reject(
                 "bot_paused",
@@ -3460,21 +3068,17 @@ export const makeCommitHomeWriteIntent =
             content: input.content,
           });
           if (outcome.status === "conflict") {
-            const currentRows = yield* sql<{
-              readonly content: string;
-              readonly revision: number;
-            }>`
-              SELECT content, revision FROM bot_home_files
-              WHERE bot_id = ${input.botId} AND path = ${input.path}
-              LIMIT 1
-            `;
-            const current = currentRows[0];
+            const current = yield* snapshots.readHomeFileSnapshot({
+              botId: input.botId,
+              path: input.path,
+              hasRevision: true,
+            });
             return {
               committed: false as const,
               reason: "version_conflict" as const,
               currentVersion: outcome.currentVersion,
-              currentRevision: Number(current?.revision ?? outcome.currentVersion),
-              ...(current === undefined ? {} : { currentContent: current.content }),
+              currentRevision: current?.revision ?? outcome.currentVersion,
+              ...(current === null ? {} : { currentContent: current.content }),
             };
           }
           return {
@@ -3564,6 +3168,7 @@ export const makeExecuteHomeMcp =
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
               return {
                 ok: false as const,
@@ -3571,19 +3176,12 @@ export const makeExecuteHomeMcp =
               };
             }
             const columns = yield* tableColumns(sql, "bot_coordinator_state");
-            const rows = yield* sql.unsafe<Record<string, unknown>>(
-              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-              [input.botId],
-            );
-            const row = rows[0];
-            if (row !== undefined) {
-              const status = String(row["status"] ?? "");
-              const activeMachineId = String(row["active_machine_id"] ?? "");
-              const activeEpoch = Number(row["active_epoch"] ?? 0);
-              const activeSwitchId =
-                columns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
-                  ? (row["active_switch_id"] as string)
-                  : null;
+            const row = yield* snapshots.readCoordinatorState(input.botId);
+            if (row !== null) {
+              const status = row.status;
+              const activeMachineId = row.activeMachineId;
+              const activeEpoch = row.activeEpoch;
+              const activeSwitchId = columns.has("active_switch_id") ? row.activeSwitchId : null;
               if (
                 status === "active" &&
                 activeMachineId === input.environmentId &&
@@ -3639,7 +3237,7 @@ export const makeExecuteHomeMcp =
             return {
               ok: false as const,
               reason:
-                row === undefined
+                row === null
                   ? `bot ${input.botId} is not registered here`
                   : `bot ${input.botId} is not coordinated by ${input.environmentId} at epoch ${input.epoch} switch ${input.switchId}`,
             };
@@ -3773,6 +3371,7 @@ export const makeEnsureLocalChat =
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             if (!(yield* tableExists(sql, "bot_coordinator_state"))) {
               return {
                 ok: false as const,
@@ -3781,25 +3380,18 @@ export const makeEnsureLocalChat =
               };
             }
             const columns = yield* tableColumns(sql, "bot_coordinator_state");
-            const rows = yield* sql.unsafe<Record<string, unknown>>(
-              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-              [input.botId],
-            );
-            const row = rows[0];
-            if (row === undefined) {
+            const row = yield* snapshots.readCoordinatorState(input.botId);
+            if (row === null) {
               return {
                 ok: false as const,
                 code: "coordinator_not_active",
                 reason: `bot ${input.botId} is not registered here`,
               };
             }
-            const status = String(row["status"] ?? "");
-            const activeMachineId = String(row["active_machine_id"] ?? "");
-            const activeEpoch = Number(row["active_epoch"] ?? 0);
-            const activeSwitchId =
-              columns.has("active_switch_id") && typeof row["active_switch_id"] === "string"
-                ? (row["active_switch_id"] as string)
-                : null;
+            const status = row.status;
+            const activeMachineId = row.activeMachineId;
+            const activeEpoch = row.activeEpoch;
+            const activeSwitchId = columns.has("active_switch_id") ? row.activeSwitchId : null;
             if (
               status !== "active" ||
               activeMachineId !== options.localMachineId ||
@@ -3812,31 +3404,17 @@ export const makeEnsureLocalChat =
                 reason: `bot ${input.botId} is not the active coordinator here at epoch ${input.expectedEpoch} switch ${input.switchId}`,
               };
             }
-            const botRows = yield* sql<{ readonly bot_id: string }>`
-              SELECT bot_id FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-            `;
-            if (botRows.length === 0) {
+            const bot = yield* snapshots.readBotState(input.botId);
+            if (bot === null) {
               return {
                 ok: false as const,
                 code: "target_not_ready",
                 reason: `bot ${input.botId} is not present on this machine`,
               };
             }
-            const chatRows = yield* sql<{
-              readonly bot_id: string;
-              readonly kind: string;
-              readonly status: string;
-              readonly title: string | null;
-              readonly metadata_json: string;
-            }>`
-              SELECT bot_id, kind, status, title, metadata_json
-              FROM chats
-              WHERE chat_id = ${input.chatId}
-              LIMIT 1
-            `;
-            const existing = chatRows[0];
+            const existing = yield* snapshots.readChatSnapshot(input.chatId);
             const nowIso = DateTime.formatIso(yield* DateTime.now);
-            if (existing === undefined) {
+            if (existing === null) {
               const title =
                 input.title === undefined
                   ? input.chatKind === "home"
@@ -3844,38 +3422,18 @@ export const makeEnsureLocalChat =
                     : "Side chat"
                   : input.title;
               const metadataJson = encodeJsonValue(input.metadata ?? {});
-              yield* sql`
-                INSERT INTO chats (
-                  chat_id,
-                  bot_id,
-                  kind,
-                  title,
-                  status,
-                  parent_chat_id,
-                  metadata_json,
-                  created_epoch,
-                  created_at,
-                  updated_at,
-                  archived_at,
-                  closed_at
-                ) VALUES (
-                  ${input.chatId},
-                  ${input.botId},
-                  ${input.chatKind},
-                  ${title},
-                  'open',
-                  NULL,
-                  ${metadataJson},
-                  ${input.expectedEpoch},
-                  ${nowIso},
-                  ${nowIso},
-                  NULL,
-                  NULL
-                )
-              `;
+              yield* snapshots.insertChatSnapshot({
+                chatId: input.chatId,
+                botId: input.botId,
+                kind: input.chatKind,
+                title,
+                metadataJson,
+                createdEpoch: input.expectedEpoch,
+                nowIso,
+              });
               return { ok: true as const };
             }
-            if (existing.bot_id !== input.botId) {
+            if (existing.botId !== input.botId) {
               return {
                 ok: false as const,
                 code: "authority_rejected",
@@ -3896,63 +3454,54 @@ export const makeEnsureLocalChat =
                 reason: `chat ${input.chatId} is ${existing.status}; only an open chat can be made ready`,
               };
             }
-            const bindingRows = (yield* tableExists(sql, "chat_bindings"))
-              ? yield* sql<{
-                  readonly generation: number;
-                  readonly environment_id: string;
-                  readonly thread_id: string;
-                  readonly status: string;
-                  readonly is_current: number;
-                }>`
-                  SELECT generation, environment_id, thread_id, status, is_current
-                  FROM chat_bindings
-                  WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
-                  ORDER BY generation DESC
-                  LIMIT 1
-                `
-              : [];
-            const latestBinding = bindingRows[0];
+            const latestBinding = (yield* tableExists(sql, "chat_bindings"))
+              ? yield* snapshots.readLatestChatBinding({
+                  chatId: input.chatId,
+                  botId: input.botId,
+                })
+              : null;
             const generationIncremented =
-              latestBinding !== undefined && input.generation > Number(latestBinding.generation);
+              latestBinding !== null && input.generation > latestBinding.generation;
             const activeThread =
-              latestBinding !== undefined &&
+              latestBinding !== null &&
               latestBinding.status === "ready" &&
-              Number(latestBinding.is_current) === 1 &&
-              latestBinding.thread_id.trim().length > 0;
-            if (generationIncremented && latestBinding !== undefined) {
-              yield* sql`
-                UPDATE chat_bindings
-                SET status = 'superseded', is_current = 0, updated_at = ${nowIso}
-                WHERE chat_id = ${input.chatId}
-                  AND bot_id = ${input.botId}
-                  AND generation = ${latestBinding.generation}
-              `;
+              latestBinding.isCurrent &&
+              latestBinding.threadId.trim().length > 0;
+            if (generationIncremented && latestBinding !== null) {
+              yield* snapshots.supersedeChatBinding({
+                chatId: input.chatId,
+                botId: input.botId,
+                generation: latestBinding.generation,
+                updatedAt: nowIso,
+              });
             }
             const nextTitle = input.title === undefined ? existing.title : input.title;
-            let nextMetadataJson = existing.metadata_json;
+            let nextMetadataJson = existing.metadataJson;
             if (input.metadata !== undefined) {
-              const decoded = decodeJsonRecord(existing.metadata_json);
+              const decoded = decodeJsonRecord(existing.metadataJson);
               const existingMetadata = Option.isSome(decoded) ? decoded.value : {};
               const merged: Record<string, unknown> = {
                 ...existingMetadata,
                 ...input.metadata,
-                ...(activeThread && !generationIncremented && latestBinding !== undefined
+                ...(activeThread && !generationIncremented && latestBinding !== null
                   ? {
-                      environmentId: latestBinding.environment_id,
-                      threadId: latestBinding.thread_id,
-                      generation: Number(latestBinding.generation),
+                      environmentId: latestBinding.environmentId,
+                      threadId: latestBinding.threadId,
+                      generation: latestBinding.generation,
                       locationState: existingMetadata["locationState"] ?? "ready",
                     }
                   : {}),
               };
               nextMetadataJson = encodeJsonValue(merged);
             }
-            if (nextTitle !== existing.title || nextMetadataJson !== existing.metadata_json) {
-              yield* sql`
-                UPDATE chats
-                SET title = ${nextTitle}, metadata_json = ${nextMetadataJson}, updated_at = ${nowIso}
-                WHERE chat_id = ${input.chatId} AND bot_id = ${input.botId}
-              `;
+            if (nextTitle !== existing.title || nextMetadataJson !== existing.metadataJson) {
+              yield* snapshots.updateChatSnapshotDetails({
+                chatId: input.chatId,
+                botId: input.botId,
+                title: nextTitle,
+                metadataJson: nextMetadataJson,
+                updatedAt: nowIso,
+              });
             }
             return { ok: true as const };
           }),
@@ -4024,6 +3573,7 @@ export const makeProvisionLocalWorker =
       .transaction(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          const snapshots = BotRepository.makeBotSnapshotPlane(sql);
           const fail = (reason: string, code: string) =>
             Effect.fail(
               new BotSwitchPeerError({
@@ -4073,41 +3623,14 @@ export const makeProvisionLocalWorker =
           // Ensure the target can resolve this bot: a minimal bots row when the bot never lived
           // here (a worker dispatched to a third machine), without touching an existing row.
           if (yield* tableExists(sql, "bots")) {
-            const botRows = yield* sql<{ readonly bot_id: string }>`
-              SELECT bot_id FROM bots WHERE bot_id = ${input.botId} LIMIT 1
-            `;
-            if (botRows.length === 0) {
+            const bot = yield* snapshots.readBotState(input.botId);
+            if (bot === null) {
               const botColumns = yield* tableColumns(sql, "bots");
-              const writable = [
-                "bot_id",
-                "name",
-                "created_at",
-                "updated_at",
-                "active_epoch",
-                "status",
-                "project_bindings_json",
-              ].filter((column) => botColumns.has(column));
-              const values = writable.map((column) => {
-                switch (column) {
-                  case "bot_id":
-                  case "name":
-                    return input.botId;
-                  case "active_epoch":
-                    return input.epoch;
-                  case "status":
-                    return "active";
-                  case "project_bindings_json":
-                    return "[]";
-                  default:
-                    return nowIso;
-                }
+              yield* snapshots.insertBotPlaceholderIfAbsent(botColumns, {
+                botId: input.botId,
+                activeEpoch: input.epoch,
+                nowIso,
               });
-              yield* sql.unsafe(
-                `INSERT INTO bots (${writable.join(", ")}) ` +
-                  `VALUES (${writable.map(() => "?").join(", ")}) ` +
-                  `ON CONFLICT(bot_id) DO NOTHING`,
-                values,
-              );
             }
           }
 
@@ -4117,15 +3640,12 @@ export const makeProvisionLocalWorker =
               yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_machine_id TEXT`;
               coordinatorColumns.add("home_machine_id");
             }
-            const stateRows = yield* sql.unsafe<Record<string, unknown>>(
-              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
-              [input.botId],
-            );
-            const state = stateRows[0];
-            if (state !== undefined) {
-              const rawHome = state["home_machine_id"];
+            const state = yield* snapshots.readCoordinatorState(input.botId);
+            if (state !== null) {
               const recordedHome =
-                typeof rawHome === "string" && rawHome.trim().length > 0 ? rawHome : null;
+                state.homeMachineId !== null && state.homeMachineId.trim().length > 0
+                  ? state.homeMachineId
+                  : null;
               if (recordedHome !== null && recordedHome !== input.homeMachineId) {
                 return yield* fail(
                   `bot ${input.botId} is homed on ${recordedHome}, not ${input.homeMachineId}`,
@@ -4133,49 +3653,23 @@ export const makeProvisionLocalWorker =
                 );
               }
               if (recordedHome === null) {
-                yield* sql`
-                  UPDATE bot_coordinator_state
-                  SET home_machine_id = ${input.homeMachineId}, updated_at = ${nowIso}
-                  WHERE bot_id = ${input.botId}
-                `;
+                yield* snapshots.updateCoordinatorHomeMachineId({
+                  botId: input.botId,
+                  homeMachineId: input.homeMachineId,
+                  updatedAt: nowIso,
+                });
               }
             } else {
-              const writable = [
-                "bot_id",
-                "active_machine_id",
-                "active_epoch",
-                "status",
-                "pending_switch_id",
-                "updated_at",
-                "active_switch_id",
-                "home_machine_id",
-              ].filter((column) => coordinatorColumns.has(column));
-              const values = writable.map((column) => {
-                switch (column) {
-                  case "bot_id":
-                    return input.botId;
-                  case "active_machine_id":
-                    return input.homeMachineId;
-                  case "active_epoch":
-                    return input.epoch;
-                  case "home_machine_id":
-                    return input.homeMachineId;
-                  case "status":
-                    return "active";
-                  case "active_switch_id":
-                    return input.switchId;
-                  case "pending_switch_id":
-                    return null;
-                  default:
-                    return nowIso;
-                }
+              yield* snapshots.insertCoordinatorStateIfAbsent(coordinatorColumns, {
+                botId: input.botId,
+                activeMachineId: input.homeMachineId,
+                activeEpoch: input.epoch,
+                status: "active",
+                activeSwitchId: input.switchId,
+                pendingSwitchId: null,
+                homeMachineId: input.homeMachineId,
+                updatedAt: nowIso,
               });
-              yield* sql.unsafe(
-                `INSERT INTO bot_coordinator_state (${writable.join(", ")}) ` +
-                  `VALUES (${writable.map(() => "?").join(", ")}) ` +
-                  `ON CONFLICT(bot_id) DO NOTHING`,
-                values,
-              );
             }
           }
 
@@ -4223,120 +3717,51 @@ export const makeProvisionLocalWorker =
           }
 
           const sessionColumns = yield* tableColumns(sql, "bot_session_bindings");
-          const existingBindings = yield* sql<{
-            readonly session_id: string;
-            readonly binding_id: string;
-            readonly provider_instance_id: string;
-            readonly provider_session_id: string;
-            readonly role_kind: string;
-            readonly status: string;
-          }>`
-            SELECT session_id, binding_id, provider_instance_id, provider_session_id,
-              role_kind, status
-            FROM bot_session_bindings
-            WHERE bot_id = ${input.botId}
-              AND environment_id = ${localMachineId}
-              AND thread_id = ${input.threadId}
-            ORDER BY created_at ASC
-          `;
+          const existingBindings = yield* snapshots.listThreadSessionBindings({
+            botId: input.botId,
+            environmentId: localMachineId,
+            threadId: input.threadId,
+          });
           const matching = existingBindings.find(
             (row) =>
-              row.role_kind === "work" &&
-              row.binding_id === input.bindingId &&
+              row.roleKind === "work" &&
+              row.bindingId === input.bindingId &&
               row.status !== "revoked",
           );
           if (matching !== undefined) {
-            yield* sql`
-              UPDATE bot_session_bindings
-              SET status = 'revoked',
-                revoked_at = COALESCE(revoked_at, ${nowIso}),
-                updated_at = ${nowIso}
-              WHERE bot_id = ${input.botId}
-                AND environment_id = ${localMachineId}
-                AND thread_id = ${input.threadId}
-                AND session_id <> ${matching.session_id}
-                AND status = 'active'
-            `;
-            yield* sql`
-              UPDATE bot_session_bindings
-              SET role_kind = 'work',
-                binding_id = ${input.bindingId},
-                control_version = ${input.controlVersion},
-                bot_epoch = ${input.epoch},
-                epoch = ${input.epoch},
-                status = 'active',
-                revoked_at = NULL,
-                updated_at = ${nowIso}
-              WHERE bot_id = ${input.botId} AND session_id = ${matching.session_id}
-            `;
-          } else {
-            yield* sql`
-              UPDATE bot_session_bindings
-              SET status = 'revoked',
-                revoked_at = COALESCE(revoked_at, ${nowIso}),
-                updated_at = ${nowIso}
-              WHERE bot_id = ${input.botId}
-                AND environment_id = ${localMachineId}
-                AND thread_id = ${input.threadId}
-                AND status = 'active'
-            `;
-            const sessionId = `provision:${input.bindingId}:${localMachineId}:${input.threadId}`;
-            const writable = [
-              "bot_id",
-              "session_id",
-              "created_at",
-              "environment_id",
-              "thread_id",
-              "provider_instance_id",
-              "provider_session_id",
-              "epoch",
-              "binding_id",
-              "bot_epoch",
-              "role_kind",
-              "control_version",
-              "status",
-              "revoked_at",
-              "updated_at",
-            ].filter((column) => sessionColumns.has(column));
-            const values = writable.map((column) => {
-              switch (column) {
-                case "bot_id":
-                  return input.botId;
-                case "session_id":
-                  return sessionId;
-                case "environment_id":
-                  return localMachineId;
-                case "thread_id":
-                  return input.threadId;
-                case "provider_instance_id":
-                case "provider_session_id":
-                  return "";
-                case "epoch":
-                case "bot_epoch":
-                  return input.epoch;
-                case "binding_id":
-                  return input.bindingId;
-                case "role_kind":
-                  return "work";
-                case "control_version":
-                  return input.controlVersion;
-                case "status":
-                  return "active";
-                case "revoked_at":
-                  return null;
-                default:
-                  return nowIso;
-              }
+            yield* snapshots.revokeThreadSessionBindings({
+              botId: input.botId,
+              environmentId: localMachineId,
+              threadId: input.threadId,
+              updatedAt: nowIso,
+              excludeSessionId: matching.sessionId,
             });
-            const updates = writable
-              .filter((column) => column !== "bot_id" && column !== "session_id")
-              .map((column) => `${column} = excluded.${column}`);
-            yield* sql.unsafe(
-              `INSERT INTO bot_session_bindings (${writable.join(", ")}) ` +
-                `VALUES (${writable.map(() => "?").join(", ")}) ` +
-                `ON CONFLICT(bot_id, session_id) DO UPDATE SET ${updates.join(", ")}`,
-              values,
-            );
+            yield* snapshots.reactivateWorkSessionBinding({
+              botId: input.botId,
+              sessionId: matching.sessionId,
+              bindingId: input.bindingId,
+              controlVersion: input.controlVersion,
+              epoch: input.epoch,
+              updatedAt: nowIso,
+            });
+          } else {
+            yield* snapshots.revokeThreadSessionBindings({
+              botId: input.botId,
+              environmentId: localMachineId,
+              threadId: input.threadId,
+              updatedAt: nowIso,
+            });
+            const sessionId = `provision:${input.bindingId}:${localMachineId}:${input.threadId}`;
+            yield* snapshots.upsertWorkSessionBinding(sessionColumns, {
+              botId: input.botId,
+              sessionId,
+              environmentId: localMachineId,
+              threadId: input.threadId,
+              epoch: input.epoch,
+              bindingId: input.bindingId,
+              controlVersion: input.controlVersion,
+              nowIso,
+            });
           }
           return {
             provisioned: true,
@@ -4452,18 +3877,14 @@ const makeThreadBelongsToBot =
         .transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const snapshots = BotRepository.makeBotSnapshotPlane(sql);
             // Only a binding on this machine counts: the same thread id elsewhere is another copy.
-            const boundConversation = yield* sql<{ readonly one: number }>`
-              SELECT 1 AS one
-              FROM chat_bindings
-              WHERE bot_id = ${input.botId}
-                AND thread_id = ${input.threadId}
-                AND environment_id = ${localMachineId}
-                AND is_current = 1
-                AND status = 'ready'
-              LIMIT 1
-            `;
-            if (boundConversation.length > 0) return true;
+            const boundConversation = yield* snapshots.hasReadyChatBinding({
+              botId: input.botId,
+              threadId: input.threadId,
+              environmentId: localMachineId,
+            });
+            if (boundConversation) return true;
             const managedThread = yield* sql<{ readonly one: number }>`
               SELECT 1 AS one
               FROM bot_thread_control
@@ -5011,16 +4432,12 @@ export const layer = Layer.unwrap(
               .transaction(
                 Effect.gen(function* () {
                   const sql = yield* SqlClient.SqlClient;
+                  const snapshots = BotRepository.makeBotSnapshotPlane(sql);
                   if (yield* tableExists(sql, "bot_coordinator_state")) {
                     const columns = yield* tableColumns(sql, "bot_coordinator_state");
                     if (columns.has("home_machine_id")) {
-                      const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
-                        SELECT home_machine_id
-                        FROM bot_coordinator_state
-                        WHERE bot_id = ${input.botId}
-                        LIMIT 1
-                      `;
-                      if (homeRows[0]?.home_machine_id === input.issuer) return true;
+                      const home = yield* snapshots.readCoordinatorState(input.botId);
+                      if (home?.homeMachineId === input.issuer) return true;
                     }
                   }
                   if (!(yield* tableExists(sql, "bot_thread_control"))) return false;

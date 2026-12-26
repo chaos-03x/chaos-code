@@ -753,16 +753,6 @@ export interface BotSwitchPeerProvisionWorkerResult {
   readonly homeMachineId: string;
 }
 
-export const BotSwitchPeerProvisionWorkerInputSchema = Schema.Struct({
-  targetMachineId: Schema.String,
-  botId: Schema.String,
-  switchId: Schema.String,
-  epoch: Schema.Int,
-  threadId: Schema.String,
-  bindingId: Schema.String,
-  controlVersion: Schema.Int,
-});
-
 export const BotSwitchPeerProvisionWorkerResultSchema = Schema.Struct({
   provisioned: Schema.Literal(true),
   machineId: Schema.String,
@@ -771,21 +761,6 @@ export const BotSwitchPeerProvisionWorkerResultSchema = Schema.Struct({
   bindingId: Schema.String,
   controlVersion: Schema.Int,
   homeMachineId: Schema.String,
-});
-
-export const BotSwitchPeerHomeMcpInputSchema = Schema.Struct({
-  botId: Schema.String,
-  operation: BotHomeMcpOperationSchema,
-  mode: Schema.Literals(["read", "write"]),
-  roleKind: Schema.Literals(["conversation", "work"]),
-  sessionMode: Schema.optionalKey(Schema.String),
-  bindingId: Schema.optionalKey(Schema.String),
-  environmentId: Schema.String,
-  threadId: Schema.String,
-  epoch: Schema.Int,
-  switchId: Schema.String,
-  callerNamespace: Schema.String,
-  payload: Schema.Unknown,
 });
 
 export const BotSwitchPeerHomeMcpResultSchema = Schema.Union([
@@ -799,19 +774,6 @@ export const BotSwitchPeerHomeMcpResultSchema = Schema.Union([
     message: Schema.String,
   }),
 ]);
-
-export const BotSwitchPeerEnsureChatInputSchema = Schema.Struct({
-  botId: Schema.String,
-  chatId: Schema.String,
-  chatKind: Schema.Literals(["home", "side", "group"]),
-  title: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-  generation: Schema.Int,
-  runtimeMode: Schema.optionalKey(Schema.String),
-  interactionMode: Schema.optionalKey(Schema.String),
-  expectedEpoch: Schema.Int,
-  switchId: Schema.String,
-});
 
 export const BotSwitchPeerEnsureChatResultSchema = Schema.Struct({
   chatId: Schema.String,

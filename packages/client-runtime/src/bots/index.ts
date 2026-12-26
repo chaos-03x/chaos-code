@@ -42,6 +42,9 @@ export const BOT_WS_METHODS = {
   delete: "bots.delete",
   copy: "bots.copy",
   templatesList: "bots.templates.list",
+  templatesListCustom: "bots.templates.listCustom",
+  templatesSave: "bots.templates.save",
+  templatesDelete: "bots.templates.delete",
   homeChatOpen: "bots.homeChat.open",
   homeChatReset: "bots.homeChat.reset",
   sideChatOpen: "bots.sideChat.open",
@@ -69,6 +72,7 @@ export const BOT_WS_METHODS = {
   threadControlTakeOver: "bots.threadControl.takeOver",
   threadControlHandBack: "bots.threadControl.handBack",
   chatsList: "bots.chats.list",
+  chatsHistory: "bots.chats.history",
   itemCommentsList: "bots.items.comments.list",
   waitsList: "bots.waits.list",
   workersList: "bots.workers.list",
@@ -79,6 +83,9 @@ export const BOT_WS_METHODS = {
   automationsPause: "bots.automations.pause",
   automationsResume: "bots.automations.resume",
   automationsRunNow: "bots.automations.runNow",
+  automationsDelete: "bots.automations.delete",
+  automationsCancelRun: "bots.automations.cancelRun",
+  automationsListRuns: "bots.automations.listRuns",
   connectorsList: "bots.connectors.list",
   connectorsConnect: "bots.connectors.connect",
   connectorsDisconnect: "bots.connectors.disconnect",
@@ -99,6 +106,9 @@ export const BOT_WS_METHODS = {
   groupsMessagesList: "bots.groups.messages.list",
   groupsMessageSend: "bots.groups.message.send",
   groupsRunStop: "bots.groups.run.stop",
+  groupsMembersList: "bots.groups.members.list",
+  groupsMembersAdd: "bots.groups.members.add",
+  groupsMembersRemove: "bots.groups.members.remove",
   switchStatus: "bots.switch.status",
   switchPreflight: "bots.switch.preflight",
   switchInitiate: "bots.switch.initiate",
@@ -125,6 +135,8 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.update,
   BOT_WS_METHODS.delete,
   BOT_WS_METHODS.copy,
+  BOT_WS_METHODS.templatesSave,
+  BOT_WS_METHODS.templatesDelete,
   BOT_WS_METHODS.homeChatOpen,
   BOT_WS_METHODS.homeChatReset,
   BOT_WS_METHODS.sideChatOpen,
@@ -146,6 +158,8 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.automationsPause,
   BOT_WS_METHODS.automationsResume,
   BOT_WS_METHODS.automationsRunNow,
+  BOT_WS_METHODS.automationsDelete,
+  BOT_WS_METHODS.automationsCancelRun,
   BOT_WS_METHODS.connectorsConnect,
   BOT_WS_METHODS.connectorsDisconnect,
   BOT_WS_METHODS.foldersUpsert,
@@ -159,6 +173,8 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.groupsThreadNew,
   BOT_WS_METHODS.groupsMessageSend,
   BOT_WS_METHODS.groupsRunStop,
+  BOT_WS_METHODS.groupsMembersAdd,
+  BOT_WS_METHODS.groupsMembersRemove,
   BOT_WS_METHODS.workersStop,
   BOT_WS_METHODS.switchInitiate,
   BOT_WS_METHODS.switchCommit,
@@ -172,6 +188,13 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.backupRestore,
   BOT_WS_METHODS.importApply,
 ]);
+
+/** Methods that only read server state; the complement of `BOT_MUTATING_WS_METHODS`. */
+export const BOT_READ_ONLY_WS_METHODS: ReadonlySet<BotWsMethod> = new Set(
+  (Object.values(BOT_WS_METHODS) as ReadonlyArray<BotWsMethod>).filter(
+    (method) => !BOT_MUTATING_WS_METHODS.has(method),
+  ),
+);
 
 /**
  * Stable query-key segments for bot reads. `botList` feeds the header and the shell snapshot,
