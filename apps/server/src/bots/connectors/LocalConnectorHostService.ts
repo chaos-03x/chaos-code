@@ -1251,8 +1251,12 @@ const makeService = (
       ),
     );
     if (Option.isNone(outcome)) {
-      yield* persistDispatchStatus(result, "declined");
-      return { result: withoutWork(), deferred: false } satisfies DispatchAcceptedOutcome;
+      // The dispatcher crashed before it could say whether work started. Consuming the event
+      // would confirm the connector cursor past a message that may never have reached the bot, so
+      // keep it queued for the next poll when the transport can defer it.
+      const deferred = holdDeferred;
+      yield* persistDispatchStatus(result, deferred ? "deferred" : "declined");
+      return { result: withoutWork(), deferred } satisfies DispatchAcceptedOutcome;
     }
     if (!outcome.value.dispatched) {
       const deferred = holdDeferred && outcome.value.retryable === true;

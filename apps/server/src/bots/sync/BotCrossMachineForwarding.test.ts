@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -68,6 +69,7 @@ type TestServices =
   | BotMcpService.BotMcpService
   | BotService.BotService
   | Mirror.BotChatHistoryMirror
+  | BotHomeSnapshot.BotHomeSnapshot
   | SqlClient.SqlClient
   | FileSystem.FileSystem
   | Path.Path
@@ -98,6 +100,7 @@ const appLayer = (env: ForwardingEnv, peerUrl: string, localMachineId = LOCAL_MA
         url: peerUrl,
         token: PEER_TOKEN,
         capabilities: {},
+        fetchImpl: fetch,
       }),
   } as unknown as PeerLinks.PeerLinks["Service"];
   return Layer.mergeAll(
@@ -105,6 +108,7 @@ const appLayer = (env: ForwardingEnv, peerUrl: string, localMachineId = LOCAL_MA
     Mirror.layer(env.stateDir).pipe(Layer.provide(database)),
     BotMcpService.layer.pipe(Layer.provide(database)),
     BotService.layer.pipe(Layer.provide(Layer.mergeAll(repositoryLayer, database))),
+    BotHomeSnapshot.layer(env.stateDir),
     database,
     localMachineLayer(localMachineId),
     Layer.succeed(PeerLinks.PeerLinks, peerLinks),
@@ -158,7 +162,11 @@ const startPeerServer = (
               request.on("data", (chunk: NodeBuffer.Buffer) => chunks.push(chunk));
               request.on("end", () => {
                 const path = request.url ?? "";
-                if (path !== "/bot-switch/execute-turn" && path !== "/bot-switch/home-write") {
+                if (
+                  path !== "/bot-switch/execute-turn" &&
+                  path !== "/bot-switch/home-write" &&
+                  path !== "/bot-switch/home-mcp"
+                ) {
                   response.statusCode = 404;
                   response.end();
                   return;
@@ -1019,6 +1027,8 @@ it.effect("Home refuses a stale write intent, never overwrites, and commits one 
         committed: false,
         reason: "version_conflict",
         currentVersion: 1,
+        currentRevision: 1,
+        currentContent: "v1",
       });
       const afterStale = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
       assert.equal(afterStale.content, "v1");
@@ -2820,6 +2830,314 @@ it.effect(
           assert.include(supersededRow?.lastError ?? "", "superseded by switch");
           assert.isTrue(env.stateDir.length > 0);
         }),
+      );
+    }),
+);
+
+it.effect(
+  "editing MEMORY.md on H while B is active is immediately seen by bot_memory_read on B and the next write succeeds without conflict",
+  () =>
+    Effect.gen(function* () {
+      let homeContent = "# Memory\nedited on H";
+      let homeRevision = 2;
+      const peer = yield* startPeerServer((body, path) => {
+        if (path === "/bot-switch/home-mcp") {
+          assert.equal(body["operation"], "memory.read");
+          const payload = body["payload"] as { readonly path?: string } | null;
+          return {
+            ok: true,
+            result: {
+              botId: body["botId"],
+              path: payload?.path ?? "MEMORY.md",
+              revision: homeRevision,
+              content: homeContent,
+              updatedAt: "2026-12-23T00:00:05.000Z",
+              epoch: body["epoch"],
+            },
+          };
+        }
+        if (path === "/bot-switch/home-write") {
+          const baseVersion = Number(body["baseVersion"]);
+          if (baseVersion !== homeRevision) {
+            return {
+              committed: false,
+              reason: "version_conflict",
+              currentVersion: homeRevision,
+              currentRevision: homeRevision,
+              currentContent: homeContent,
+            };
+          }
+          homeContent = String(body["content"]);
+          homeRevision += 1;
+          return { committed: true, revision: homeRevision, replayed: false };
+        }
+        throw new Error(`unexpected path ${path}`);
+      });
+      yield* withForwardingEnv(peer.url, (env) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const mcp = yield* BotMcpService.BotMcpService;
+          yield* repository.createBot({ botId: BOT_ID, name: "H edit seen on B" });
+          const home = yield* repository.getHomeChat(BOT_ID);
+          yield* repository.writeHomeFile({
+            botId: BOT_ID,
+            path: "MEMORY.md",
+            content: "# Memory\nbefore",
+          });
+          yield* sql`
+            INSERT INTO bot_coordinator_state (
+              bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+              active_switch_id, home_machine_id
+            ) VALUES (
+              ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+              'switch-b', ${LOCAL_MACHINE}
+            )
+          `;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                  botId: BOT_ID,
+                  environmentId: REMOTE_MACHINE,
+                  threadId: "thread-b",
+                  providerInstanceId: "codex",
+                  providerSessionId: "session-b",
+                  bindingId: `chat:${home.chatId}:g1`,
+                  botEpoch: 2,
+                  roleKind: "conversation",
+                  controlVersion: 0,
+                });
+                const nowIso = "2026-12-23T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                    is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${home.chatId}, 1, ${BOT_ID}, ${REMOTE_MACHINE}, 'thread-b', 'ready', NULL, 1,
+                    NULL, ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const scope = {
+            environmentId: EnvironmentId.make(REMOTE_MACHINE),
+            thread: {
+              threadId: ThreadId.make("thread-b"),
+              providerInstanceId: "codex",
+              providerSessionId: "session-b",
+            },
+          } as never;
+
+          const read = yield* mcp.readMemory(scope, { path: "MEMORY.md" });
+          assert.equal(read.content, "# Memory\nedited on H");
+          assert.equal(read.revision, 2);
+          const mirror = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(mirror.content, "# Memory\nedited on H");
+          assert.equal(mirror.revision, 2);
+
+          const written = yield* mcp.writeMemory(scope, {
+            clientRequestId: "write-after-h-edit",
+            path: "MEMORY.md",
+            content: "# Memory\nwritten from B",
+            baseVersion: read.revision,
+          });
+          assert.equal(written.content, "# Memory\nwritten from B");
+          assert.equal(written.revision, 3);
+          assert.isFalse(written.replayed);
+          const after = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+          assert.equal(after.content, "# Memory\nwritten from B");
+          assert.equal(after.revision, 3);
+          assert.lengthOf(peer.requests, 2);
+          assert.equal(peer.requests[0]?.["operation"], "memory.read");
+          assert.equal(peer.requests[1]?.["clientRequestId"], "write-after-h-edit");
+          assert.isTrue(env.stateDir.length > 0);
+        }),
+      );
+    }),
+);
+
+it.effect(
+  "replaying an old write clientRequestId after a newer write never rolls back snapshot or bot_home_files",
+  () =>
+    Effect.gen(function* () {
+      const peer = yield* startPeerServer((body, path) => {
+        if (path !== "/bot-switch/home-write") throw new Error(`unexpected path ${path}`);
+        if (body["clientRequestId"] === "remote-old-replay") {
+          return { committed: true, revision: 2, replayed: true };
+        }
+        throw new Error(`unexpected write ${String(body["clientRequestId"])}`);
+      });
+      yield* withForwardingEnv(
+        peer.url,
+        (env) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const database = yield* BotPersistence.BotDatabase;
+            const repository = yield* BotRepository.BotRepository;
+            const mcp = yield* BotMcpService.BotMcpService;
+            const bots = yield* BotService.BotService;
+            const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+
+            // Local Home: replaying an older committed write returns its old revision but must
+            // never push its old content over the newer mirror row or snapshot.
+            const localBotId = "bot-local-replay";
+            yield* repository.createBot({ botId: localBotId, name: "Local replay" });
+            const localHome = yield* repository.getHomeChat(localBotId);
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                    botId: localBotId,
+                    environmentId: REMOTE_MACHINE,
+                    threadId: "thread-local-replay",
+                    providerInstanceId: "codex",
+                    providerSessionId: "session-local-replay",
+                    bindingId: `chat:${localHome.chatId}:g1`,
+                    botEpoch: 1,
+                    roleKind: "conversation",
+                    controlVersion: 0,
+                  });
+                  const nowIso = "2026-12-23T00:00:00.000Z";
+                  yield* sql`
+                    INSERT INTO chat_bindings (
+                      chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                      is_current, failure_json, created_at, updated_at
+                    ) VALUES (
+                      ${localHome.chatId}, 1, ${localBotId}, ${REMOTE_MACHINE},
+                      'thread-local-replay', 'ready', NULL, 1, NULL, ${nowIso}, ${nowIso}
+                    )
+                  `;
+                }),
+              ),
+            );
+            const localScope = {
+              environmentId: EnvironmentId.make(REMOTE_MACHINE),
+              thread: {
+                threadId: ThreadId.make("thread-local-replay"),
+                providerInstanceId: "codex",
+                providerSessionId: "session-local-replay",
+              },
+            } as never;
+            const v1 = yield* mcp.writeMemory(localScope, {
+              clientRequestId: "local-old-write",
+              path: "MEMORY.md",
+              content: "# v1",
+              baseVersion: 0,
+            });
+            assert.equal(v1.revision, 1);
+            const v2 = yield* mcp.writeMemory(localScope, {
+              clientRequestId: "local-new-write",
+              path: "MEMORY.md",
+              content: "# v2",
+              baseVersion: 1,
+            });
+            assert.equal(v2.revision, 2);
+            const versionBeforeReplay = (yield* snapshot.exportSnapshotManifest(localBotId))
+              .version;
+            const replayedLocal = yield* mcp.writeMemory(localScope, {
+              clientRequestId: "local-old-write",
+              path: "MEMORY.md",
+              content: "# v1",
+              baseVersion: 0,
+            });
+            assert.equal(replayedLocal.revision, 1);
+            assert.isTrue(replayedLocal.replayed);
+            assert.equal(replayedLocal.content, "# v1");
+            const localMirror = yield* repository.readHomeFile(localBotId, "MEMORY.md");
+            assert.equal(localMirror.content, "# v2");
+            assert.equal(localMirror.revision, 2);
+            const snapshotFile = Option.getOrThrow(
+              yield* snapshot.readFile(localBotId, "MEMORY.md"),
+            );
+            assert.equal(snapshotFile.content, "# v2");
+            assert.equal(
+              (yield* snapshot.exportSnapshotManifest(localBotId)).version,
+              versionBeforeReplay,
+            );
+
+            // Remote executor: a pending old intent whose write H replays at revision 2 after the
+            // mirror already holds revision 3 must not roll either mirror or snapshot back.
+            yield* repository.createBot({ botId: BOT_ID, name: "Remote replay" });
+            const home = yield* repository.getHomeChat(BOT_ID);
+            yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "# v1" });
+            yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "# v2" });
+            yield* repository.writeHomeFile({ botId: BOT_ID, path: "MEMORY.md", content: "# v3" });
+            yield* snapshot.syncFile(BOT_ID, "MEMORY.md", "# v3");
+            const snapshotVersionBefore = (yield* snapshot.exportSnapshotManifest(BOT_ID)).version;
+            yield* sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                active_switch_id, home_machine_id
+              ) VALUES (
+                ${BOT_ID}, ${REMOTE_MACHINE}, 2, 'active', NULL, '2026-12-23T00:00:00.000Z',
+                'switch-b', ${LOCAL_MACHINE}
+              )
+            `;
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.gen(function* () {
+                  yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                    botId: BOT_ID,
+                    environmentId: REMOTE_MACHINE,
+                    threadId: "thread-b",
+                    providerInstanceId: "codex",
+                    providerSessionId: "session-b",
+                    bindingId: `chat:${home.chatId}:g1`,
+                    botEpoch: 2,
+                    roleKind: "conversation",
+                    controlVersion: 0,
+                  });
+                  const nowIso = "2026-12-23T00:00:00.000Z";
+                  yield* sql`
+                    INSERT INTO chat_bindings (
+                      chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                      is_current, failure_json, created_at, updated_at
+                    ) VALUES (
+                      ${home.chatId}, 1, ${BOT_ID}, ${REMOTE_MACHINE}, 'thread-b', 'ready', NULL,
+                      1, NULL, ${nowIso}, ${nowIso}
+                    )
+                  `;
+                }),
+              ),
+            );
+            const oldIntent = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                  botId: BOT_ID,
+                  path: "MEMORY.md",
+                  baseVersion: 2,
+                  content: "# v1",
+                  clientRequestId: "remote-old-replay",
+                  executionEnvironmentId: REMOTE_MACHINE,
+                  executionEpoch: 2,
+                  source: "mcp",
+                }),
+              ),
+            );
+            const retried = yield* bots.retryHomeWriteIntent({
+              botId: BOT_ID,
+              intentId: oldIntent.intentId,
+            });
+            assert.equal(retried.status, "committed");
+            assert.equal(retried.committedRevision, 2);
+            const remoteMirror = yield* repository.readHomeFile(BOT_ID, "MEMORY.md");
+            assert.equal(remoteMirror.content, "# v3");
+            assert.equal(remoteMirror.revision, 3);
+            const remoteSnapshotFile = Option.getOrThrow(
+              yield* snapshot.readFile(BOT_ID, "MEMORY.md"),
+            );
+            assert.equal(remoteSnapshotFile.content, "# v3");
+            assert.equal(
+              (yield* snapshot.exportSnapshotManifest(BOT_ID)).version,
+              snapshotVersionBefore,
+            );
+            assert.lengthOf(peer.requests, 1);
+            assert.isTrue(env.stateDir.length > 0);
+          }),
+        REMOTE_MACHINE,
       );
     }),
 );

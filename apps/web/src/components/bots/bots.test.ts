@@ -45,16 +45,18 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
-import { BotHomePanel, safeSuggestionLink } from "./BotHomePanel";
+import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotHomePanel";
 import { BotTopBar, groupBotsForHeader } from "./BotTopBar";
 import {
   AutomationsPanel,
+  BotWorkspacePanels,
   ConnectorsPanel,
   EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
   GroupsPanel,
   MachinePanel,
   MemoryPanel,
   NativeChatThread,
+  botWorkspacePanelKeys,
   buildBotConnectorCredentials,
   clearBotConnectorSecretFields,
   larkWebhookPath,
@@ -4248,7 +4250,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
             chatId: "chat-home",
           },
         ],
-        passiveWaits: [],
+        passiveWaits: [{ key: "wait:item-waiting", label: "Waiting item", chatId: "chat-home" }],
       },
       T0,
     );
@@ -4355,15 +4357,235 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       needsSection.indexOf('data-testid="bot-need-wait-decision"'),
     );
 
-    const progressSection = html.slice(progressStart, html.indexOf('data-testid="bot-home-chats"'));
+    const progressEnd = html.indexOf('data-testid="bot-home-waiting"');
+    const progressSection = html.slice(progressStart, progressEnd === -1 ? undefined : progressEnd);
     expect(progressSection).toContain("Active worker");
     expect(progressSection).toContain("Active item");
-    expect(progressSection).toContain("Waiting item");
+    expect(progressSection).not.toContain("Waiting item");
     expect(progressSection).not.toContain("Done worker");
     expect(progressSection).not.toContain("Idle run worker");
     expect(progressSection).not.toContain("Needs you item");
     expect(progressSection).not.toContain("Done item");
-    expect(progressSection).toMatch(/>3<\/span>/);
+    expect(progressSection).toMatch(/>2<\/span>/);
+    expect(progressSection).not.toContain("Working on Waiting item");
+
+    const waitingSection = html.slice(html.indexOf('data-testid="bot-home-waiting"'));
+    expect(waitingSection).toContain("Waiting item");
+    expect(html.split("Waiting item").length - 1).toBe(1);
+  });
+
+  it("keeps a waiting item out of Working on and In progress so it only appears in Waiting", () => {
+    const needs = needsFromBotNow(
+      BOT_ID,
+      {
+        needsYou: 0,
+        working: 1,
+        needs: [],
+        passiveWaits: [{ key: "wait:item-waiting", label: "Waiting item", chatId: "chat-home" }],
+      },
+      T0,
+    );
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...createInitialBotsControllerState().shell,
+        bots: [botSummary()],
+        items: [
+          botItemSummaryFromView(
+            itemFixture({ itemId: "item-waiting", title: "Waiting item", status: "waiting" }),
+          ),
+        ],
+        needs,
+      },
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    const statusStart = html.indexOf('data-testid="bot-home-status"');
+    const statusSection = html.slice(statusStart, statusStart + 200);
+    expect(statusSection).not.toContain("Working on");
+    expect(statusSection).toContain("Idle");
+    const progressStart = html.indexOf('data-testid="bot-home-in-progress"');
+    const progressEnd = html.indexOf('data-testid="bot-home-waiting"');
+    const progressSection = html.slice(progressStart, progressEnd);
+    expect(progressSection).not.toContain("Waiting item");
+    expect(progressSection).toContain("No work in progress.");
+    const waitingSection = html.slice(progressEnd);
+    expect(waitingSection).toContain("Waiting item");
+    expect(html.split("Waiting item").length - 1).toBe(1);
+    expect(html).not.toContain('data-testid="bot-home-item-item-waiting"');
+  });
+
+  it("selects the bound Bot from the compact home when the sidebar never did", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({
+            homeChat: chatFixture({
+              environmentId: ENVIRONMENT_ID,
+              threadId: THREAD_ID,
+              generation: 1,
+              locationState: "ready",
+            }),
+            chats: [],
+          }),
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    const binding = {
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      botId: BOT_ID,
+      chatId: "chat-home",
+      chatKind: "home" as const,
+      title: "Home",
+    };
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      threadBindings: { [`${ENVIRONMENT_ID}:${THREAD_ID}`]: binding },
+    };
+    expect(botHomeSelectionTarget(controller, BOT_ID)).toBe(BOT_ID);
+    expect(
+      botHomeSelectionTarget(
+        { ...controller, selectedBotId: BOT_ID, selectedBot: botRecord() },
+        BOT_ID,
+      ),
+    ).toBeNull();
+    expect(botHomeSelectionTarget({ ...controller, environmentId: null }, BOT_ID)).toBeNull();
+    expect(botHomeSelectionTarget({ ...controller, status: "unavailable" }, BOT_ID)).toBeNull();
+
+    const loadingHtml = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    expect(loadingHtml).toContain('data-testid="bot-home-loading"');
+
+    useBotsStore.setState({ controller });
+    const target = botHomeSelectionTarget(useBotsStore.getState().controller, BOT_ID);
+    expect(target).toBe(BOT_ID);
+    await useBotsStore.getState().selectBot(target!);
+    expect(useBotsStore.getState().controller.selectedBotId).toBe(BOT_ID);
+    expect(useBotsStore.getState().controller.selectedBot?.botId).toBe(BOT_ID);
+    expect(botHomeSelectionTarget(useBotsStore.getState().controller, BOT_ID)).toBeNull();
+
+    const loadedHtml = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    expect(loadedHtml).not.toContain('data-testid="bot-home-loading"');
+    const homeSource = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
+    expect(homeSource).toContain("selectBot(boundSelectionTarget)");
+  });
+
+  it("gives sibling workspace panels distinct keys and renders one General or Memory panel", () => {
+    const keys = botWorkspacePanelKeys(BOT_ID);
+    const values = Object.values(keys);
+    expect(new Set(values).size).toBe(values.length);
+    expect(keys.general).toBe(`general:${BOT_ID}`);
+    expect(keys.memory).toBe(`memory:${BOT_ID}`);
+    expect(keys.homeAuthority).toBe(`home-authority:${BOT_ID}`);
+
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      shell: { ...createInitialBotsControllerState().shell, bots: [botSummary()] },
+    };
+    const baseProps = {
+      controller,
+      bot: botRecord(),
+      environmentId: ENVIRONMENT_ID,
+      pendingAction: null,
+      machines: [],
+      onPause: noop,
+      onCopy: noop,
+      onDelete: noop,
+      onReload: async () => {},
+    };
+    const renderSection = (activeSection: "general" | "memory"): string => {
+      const session = {
+        authenticated: true,
+        permissions: [AuthOrchestrationOperateScope],
+        scopes: [AuthOrchestrationOperateScope],
+        auth: {},
+      } as unknown as AuthSessionState;
+      const registry = AtomRegistry.make({
+        initialValues: [
+          [
+            environmentSession.sessionStateAtom(ENVIRONMENT_ID),
+            AsyncResult.success(session),
+            { skipInitialRun: true },
+          ],
+        ],
+      });
+      try {
+        return renderToStaticMarkup(
+          createElement(
+            RegistryContext.Provider,
+            { value: registry },
+            createElement(BotWorkspacePanels, { ...baseProps, activeSection }),
+          ),
+        );
+      } finally {
+        registry.dispose();
+      }
+    };
+    const count = (html: string, testId: string): number =>
+      html.split(`data-testid="${testId}"`).length - 1;
+
+    const general = renderSection("general");
+    expect(count(general, "bot-general-panel")).toBe(1);
+    expect(count(general, "bot-memory-panel")).toBe(0);
+    expect(count(general, "bot-home-authority-panel")).toBe(1);
+
+    const memory = renderSection("memory");
+    expect(count(memory, "bot-memory-panel")).toBe(1);
+    expect(count(memory, "bot-general-panel")).toBe(0);
+    expect(count(memory, "bot-home-authority-panel")).toBe(1);
+
+    const viewSource = NodeFS.readFileSync(
+      new URL("./BotWorkspaceView.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(viewSource).not.toContain("key={selectedBot.botId}");
+    expect(viewSource).toContain("key={keys.general}");
+    expect(viewSource).toContain("key={keys.memory}");
+    expect(viewSource).toContain("key={keys.homeAuthority}");
   });
 
   it("registers bot home without stealing an active panel tab", () => {

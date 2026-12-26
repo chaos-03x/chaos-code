@@ -4278,19 +4278,24 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         let scanThread = storedRunId.length === 0;
         if (storedRunId.length > 0) {
           const status = yield* readStatus(storedRunId, commandIdForRun(storedRunId));
-          if (status.state !== "readable") {
+          if (status.state === "not_here") {
+            // The recorded run is unknown to the coordinator (for example after it moved); its
+            // thread may still hold a live run, so scan the thread instead of refusing the stop.
+            scanThread = true;
+          } else if (status.state !== "readable") {
             return yield* new BotConflictError({
               message: `Could not read worker ${input.workerId} on ${input.environmentId}: ${status.reason}`,
               botId: input.botId,
               code: "worker_stop_unavailable",
             });
-          }
-          const active = latestActiveRun(status.runs);
-          if (active !== undefined) {
-            activeRunId = active.id;
           } else {
-            // The recorded run is terminal or gone; the thread may still have a live run.
-            scanThread = true;
+            const active = latestActiveRun(status.runs);
+            if (active !== undefined) {
+              activeRunId = active.id;
+            } else {
+              // The recorded run is terminal or gone; the thread may still have a live run.
+              scanThread = true;
+            }
           }
         }
         if (activeRunId === null && scanThread) {
@@ -5341,6 +5346,44 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     message: `Target chat ${notification.chatId} for bot ${input.botId} was not found.`,
                   });
                 }
+                const notificationText = `A thread was handed off to this bot (handoff ${notification.handoffId}).${
+                  notification.goal === null ? "" : ` Goal: ${notification.goal}`
+                }\nSource thread: ${notification.sourceThreadId} at position ${notification.messagePosition}.`;
+                const coordinator = yield* BotTurnRouter.readBotCoordinatorStateFailClosed(
+                  botDatabase,
+                  input.botId,
+                ).pipe(Effect.orElseSucceed(() => null));
+                const remoteCoordinator =
+                  coordinator !== null &&
+                  coordinator.status === "active" &&
+                  coordinator.activeMachineId !== null &&
+                  coordinator.activeMachineId !== String(environmentId) &&
+                  !BotTurnRouter.isBotCoordinatorSentinelMachineId(coordinator.activeMachineId);
+                if (remoteCoordinator) {
+                  // The chat's live thread belongs to the coordinator machine, so route the
+                  // notification there instead of sending locally on H or leaving an undrained row.
+                  const result = yield* BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+                    botId: input.botId,
+                    chatId: notification.chatId,
+                    commandId: `handoff:${notification.handoffId}`,
+                    text: notificationText,
+                    source: "system",
+                  }).pipe(
+                    Effect.provideService(BotPersistence.BotDatabase, botDatabase),
+                    Effect.provideService(BotRepository.BotRepository, botRepository),
+                    Effect.provideService(ServerEnvironment.ServerEnvironment, serverEnvironment),
+                    Effect.provideService(PeerLinks.PeerLinks, peerLinks),
+                    Effect.provideService(
+                      ThreadManagementService.ThreadManagementService,
+                      threadManagement,
+                    ),
+                    Effect.provideService(
+                      BotConversationService.BotConversationService,
+                      botConversation,
+                    ),
+                  );
+                  return { delivered: true, runId: String(result.runId), sessionId: null };
+                }
                 let bound = yield* BotRuntimeLayer.resolveBoundBotThread(
                   botDatabase,
                   input.botId,
@@ -5377,9 +5420,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                       environmentId,
                       botId: input.botId,
                       threadId: bound.value.threadId,
-                      text: `A thread was handed off to this bot (handoff ${notification.handoffId}).${
-                        notification.goal === null ? "" : ` Goal: ${notification.goal}`
-                      }\nSource thread: ${notification.sourceThreadId} at position ${notification.messagePosition}.`,
+                      text: notificationText,
                       commandId: `handoff:${notification.handoffId}`,
                       messageId: `handoff-message:${notification.handoffId}`,
                       mode: "auto",

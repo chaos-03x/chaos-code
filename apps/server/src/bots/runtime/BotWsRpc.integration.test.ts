@@ -10133,3 +10133,257 @@ it.effect("bots.suggestions.accept re-raises fiber interrupts instead of swallow
     { peerLinks },
   );
 });
+
+it.effect(
+  "M6b fallback: a stored remote run reported not_here scans the thread and interrupts the live run",
+  () => {
+    const remoteEnvironmentId = EnvironmentId.make("env-worker-stop-not-here");
+    const remoteThreadId = ThreadId.make("thread:worker-stop-not-here");
+    const requests: Array<{ readonly url: string; readonly payload: Record<string, unknown> }> = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url: String(url), payload });
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === "/bot-switch/run-status") {
+        const request = payload["request"] as { readonly runId?: string } | undefined;
+        if (request?.runId !== undefined) {
+          return new Response(
+            JSON.stringify({
+              state: "not_here",
+              reason: "thread has no run run-remote-gone",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            state: "readable",
+            threadId: String(remoteThreadId),
+            runs: [{ id: "run-thread-live", status: "running" }],
+            messages: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (pathname === "/bot-switch/interrupt-run") {
+        return new Response(
+          JSON.stringify({
+            state: "interrupted",
+            threadId: String(remoteThreadId),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const peerLinks = {
+      resolve: () =>
+        Effect.succeed({
+          link: {} as never,
+          url: "http://peer-stop-not-here.test",
+          token: "peer-token",
+          capabilities: {} as never,
+          fetchImpl,
+        }),
+    } as unknown as PeerLinks.PeerLinks["Service"];
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Remote Stop Fallback Bot",
+          });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chatId;
+          const item = yield* client[WS_METHODS.botItemCreate]({
+            botId,
+            chatId,
+            title: "Stop the moved worker",
+          });
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const dispatched = yield* handoff.dispatchWorkerForItem({
+            botId,
+            itemId: item.item.itemId,
+            chatId,
+            workerEnvironmentId: environmentId,
+            targetEnvironmentId: remoteEnvironmentId,
+            originEnvironmentId: environmentId,
+            workerThreadId: remoteThreadId,
+            commandId: "command:worker-stop-fallback",
+            payload: { prompt: "Run on the peer" },
+            botEpoch: created.bot.activeEpoch,
+            idempotencyKey: "worker-stop-fallback",
+          });
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  UPDATE bot_workers
+                  SET remote_run_id = 'run-remote-gone'
+                  WHERE worker_id = ${dispatched.workerId}
+                `;
+                yield* sql`
+                  UPDATE bot_coordinator_state
+                  SET active_machine_id = ${String(remoteEnvironmentId)},
+                    active_epoch = 2,
+                    status = 'active',
+                    pending_switch_id = NULL,
+                    active_switch_id = 'switch-remote-fallback',
+                    home_machine_id = ${String(environmentId)},
+                    updated_at = '2026-12-23T00:00:00.000Z'
+                  WHERE bot_id = ${botId}
+                `;
+              }),
+            ),
+          );
+          const stopped = yield* client[WS_METHODS.botWorkersStop]({
+            botId,
+            workerId: dispatched.workerId,
+            environmentId: remoteEnvironmentId,
+            threadId: remoteThreadId,
+          });
+          decodeWire(WS_METHODS.botWorkersStop, stopped);
+          assert.equal(stopped.stopped, true);
+          assert.equal(stopped.status, "interrupted");
+          assert.equal(stopped.runId, "run-thread-live");
+          assert.lengthOf(requests, 3);
+          const firstRequest = requests[0]?.payload["request"] as
+            | { readonly runId?: string }
+            | undefined;
+          assert.equal(firstRequest?.runId, "run-remote-gone");
+          const scanRequest = requests[1]?.payload["request"] as
+            | { readonly runId?: string; readonly purpose?: string }
+            | undefined;
+          assert.equal(scanRequest?.purpose, "run-status");
+          assert.isUndefined(scanRequest?.runId);
+          const interruptRequest = requests[2]?.payload["request"] as
+            | { readonly runId?: string }
+            | undefined;
+          assert.equal(requests[2]?.url, "http://peer-stop-not-here.test/bot-switch/interrupt-run");
+          assert.equal(interruptRequest?.runId, "run-thread-live");
+        }),
+      { peerLinks },
+    );
+  },
+);
+
+it.effect(
+  "handoff notification routes to the active remote coordinator instead of sending locally",
+  () => {
+    const requests: Array<{
+      readonly url: string;
+      readonly payload: Record<string, unknown>;
+    }> = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url: String(url), payload });
+      const target = payload["target"] as { readonly chatId?: string } | undefined;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          machineId: "machine-b",
+          botId: payload["botId"],
+          botEpoch: 2,
+          chatId: target?.chatId ?? "",
+          threadId: "thread:b-handoff",
+          generation: 1,
+          runId: "run:b-handoff",
+          replyText: "Handoff received.",
+          settlement: "success",
+          settlementCompletedAt: null,
+          events: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const peerLinks = {
+      resolve: (_target: EnvironmentId) =>
+        Effect.succeed({
+          link: {} as never,
+          url: "http://peer-b.test",
+          token: "peer-token",
+          capabilities: {} as never,
+          fetchImpl,
+        }),
+    } as unknown as PeerLinks.PeerLinks["Service"];
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Remote Handoff Bot",
+            clientRequestId: "remote-handoff-bot",
+          });
+          const botId = created.bot.botId;
+          const database = yield* BotDatabase.BotDatabase;
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+              INSERT INTO bot_coordinator_state (
+                bot_id,
+                active_machine_id,
+                active_epoch,
+                status,
+                pending_switch_id,
+                updated_at,
+                active_switch_id,
+                home_machine_id
+              ) VALUES (
+                ${botId},
+                'machine-b',
+                2,
+                'active',
+                NULL,
+                '2026-01-01T00:00:00.000Z',
+                'switch-b',
+                ${String(environmentId)}
+              )
+              ON CONFLICT(bot_id) DO UPDATE SET
+                active_machine_id = excluded.active_machine_id,
+                active_epoch = excluded.active_epoch,
+                status = excluded.status,
+                pending_switch_id = excluded.pending_switch_id,
+                updated_at = excluded.updated_at,
+                active_switch_id = excluded.active_switch_id,
+                home_machine_id = excluded.home_machine_id
+            `,
+            ),
+          );
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "remote-handoff-request",
+            botId,
+            environmentId,
+            threadId: ThreadId.make("thread:handoff-remote-source"),
+            targetChatId: created.homeChat.chatId,
+            goal: "Continue on the coordinator",
+          });
+          decodeWire(WS_METHODS.botHandoffThread, result);
+          assert.equal(result.deliveryStatus, "delivered");
+          assert.lengthOf(requests, 1);
+          assert.equal(requests[0]?.url, "http://peer-b.test/bot-switch/execute-turn");
+          assert.equal(requests[0]?.payload["commandId"], `handoff:${result.handoffId}`);
+          assert.equal(requests[0]?.payload["source"], "system");
+          assert.equal(requests[0]?.payload["expectedEpoch"], 2);
+          assert.include(String(requests[0]?.payload["text"]), "handoff");
+          const request = requests[0]?.payload["request"] as
+            | { readonly epoch?: number; readonly switchId?: string }
+            | undefined;
+          assert.equal(request?.epoch, 2);
+          assert.equal(request?.switchId, "switch-b");
+          const target = requests[0]?.payload["target"] as { readonly chatId?: string } | undefined;
+          assert.equal(target?.chatId, created.homeChat.chatId);
+          assert.lengthOf(
+            sendCalls.filter((call) => String(call["commandId"] ?? "").startsWith("handoff:")),
+            0,
+          );
+        }),
+      { peerLinks },
+    );
+  },
+);

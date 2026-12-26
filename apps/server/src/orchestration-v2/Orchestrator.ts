@@ -20525,12 +20525,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     cause,
                   }).pipe(
                     Effect.as({
-                      allowed: true,
+                      allowed: false,
+                      reason: "The bot tool policy could not be checked.",
                     } satisfies BotUpstreamHooks.BotSessionToolPolicyDecision),
                   ),
             ),
           );
-          if (decision.allowed) return;
+          if (decision.allowed) {
+            // An allow-listed read-only tool of a headless look-around thread must not wait for a
+            // person who is not watching. Every other allowed approval (owner threads, tidy-up)
+            // stays open for a human. Must match BOT_LOOK_AROUND_TOOL_ALLOWED_REASON in BotRuntimeLayer.
+            if (decision.reason !== "look-around-allowed") return;
+            yield* dispatchWithReceipt({
+              type: "runtime-request.respond",
+              commandId: CommandId.make(`server:bot-tool-policy:${threadId}:${request.id}:accept`),
+              threadId,
+              requestId: request.id,
+              decision: "accept",
+              createdBy: "system",
+              creationSource: "server",
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Failed to accept a bot approval", {
+                      threadId,
+                      requestId: request.id,
+                      cause,
+                    }),
+              ),
+            );
+            return;
+          }
           yield* dispatchWithReceipt({
             type: "runtime-request.respond",
             commandId: CommandId.make(`server:bot-tool-policy:${threadId}:${request.id}`),

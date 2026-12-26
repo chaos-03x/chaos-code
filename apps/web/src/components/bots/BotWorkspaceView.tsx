@@ -797,6 +797,96 @@ function BotOrganizationPanel({
   );
 }
 
+export function botWorkspacePanelKeys(botId: BotId) {
+  return {
+    general: `general:${botId}`,
+    memory: `memory:${botId}`,
+    automations: `automations:${botId}`,
+    connectors: `connectors:${botId}`,
+    groups: `groups:${botId}`,
+    backup: `backup:${botId}`,
+    undelivered: `undelivered:${botId}`,
+    homeAuthority: `home-authority:${botId}`,
+    diagnostics: `diagnostics:${botId}`,
+  };
+}
+
+export function BotWorkspacePanels({
+  controller,
+  bot,
+  environmentId,
+  activeSection,
+  pendingAction,
+  machines,
+  onPause,
+  onCopy,
+  onDelete,
+  onReload,
+}: {
+  readonly controller: BotsControllerState;
+  readonly bot: BotRecord;
+  readonly environmentId: EnvironmentId | null;
+  readonly activeSection: BotWorkspaceSection;
+  readonly pendingAction: string | null;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+  readonly onPause: () => void;
+  readonly onCopy: () => void;
+  readonly onDelete: () => void;
+  readonly onReload: () => Promise<void>;
+}) {
+  const keys = botWorkspacePanelKeys(bot.botId);
+  return (
+    <>
+      {activeSection === "general" ? (
+        <GeneralPanel
+          key={keys.general}
+          controller={controller}
+          bot={bot}
+          environmentId={environmentId}
+          pendingAction={pendingAction}
+          onPause={onPause}
+          onCopy={onCopy}
+          onDelete={onDelete}
+        />
+      ) : null}
+      {activeSection === "memory" ? (
+        <MemoryPanel
+          key={keys.memory}
+          controller={controller}
+          botId={bot.botId}
+          environmentId={environmentId}
+        />
+      ) : null}
+      {activeSection === "automations" ? (
+        <AutomationsPanel key={keys.automations} controller={controller} botId={bot.botId} />
+      ) : null}
+      {activeSection === "connectors" ? (
+        <ConnectorsPanel key={keys.connectors} controller={controller} botId={bot.botId} />
+      ) : null}
+      {activeSection === "groups" ? (
+        <GroupsPanel key={keys.groups} controller={controller} />
+      ) : null}
+      {activeSection === "backup" ? (
+        <BackupImportPanel
+          key={keys.backup}
+          controller={controller}
+          botId={bot.botId}
+          onReload={onReload}
+        />
+      ) : null}
+      <UndeliveredResultsPanel key={keys.undelivered} controller={controller} />
+      <HomeAuthorityPanel
+        key={keys.homeAuthority}
+        controller={controller}
+        botId={bot.botId}
+        environmentId={environmentId}
+        machines={machines}
+      />
+      <DiagnosticsDisclosure key={keys.diagnostics} controller={controller} botId={bot.botId} />
+    </>
+  );
+}
+
 export function BotWorkspaceView() {
   const gt = useGT();
   const controller = useBotsStore((state) => state.controller);
@@ -1053,53 +1143,22 @@ export function BotWorkspaceView() {
 
         <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
           <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-1 pb-8">
-            {activeSection === "general" ? (
-              <GeneralPanel
-                key={selectedBot.botId}
-                controller={controller}
-                bot={selectedBot}
-                environmentId={environmentId}
-                pendingAction={pendingAction}
-                onPause={() => void pauseOrResume()}
-                onCopy={openCopyDialog}
-                onDelete={() => void removeBot()}
-              />
-            ) : null}
-            {activeSection === "memory" ? (
-              <MemoryPanel
-                key={selectedBot.botId}
-                controller={controller}
-                botId={selectedBot.botId}
-                environmentId={environmentId}
-              />
-            ) : null}
-            {activeSection === "automations" ? (
-              <AutomationsPanel controller={controller} botId={selectedBot.botId} />
-            ) : null}
-            {activeSection === "connectors" ? (
-              <ConnectorsPanel controller={controller} botId={selectedBot.botId} />
-            ) : null}
-            {activeSection === "groups" ? <GroupsPanel controller={controller} /> : null}
-            {activeSection === "backup" ? (
-              <BackupImportPanel
-                controller={controller}
-                botId={selectedBot.botId}
-                onReload={async () => {
-                  await useBotsStore.getState().reload();
-                  const selected = useBotsStore.getState().controller.selectedBotId;
-                  if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
-                }}
-              />
-            ) : null}
-            <UndeliveredResultsPanel controller={controller} />
-            <HomeAuthorityPanel
-              key={selectedBot.botId}
+            <BotWorkspacePanels
               controller={controller}
-              botId={selectedBot.botId}
+              bot={selectedBot}
               environmentId={environmentId}
+              activeSection={activeSection}
+              pendingAction={pendingAction}
               machines={machines}
+              onPause={() => void pauseOrResume()}
+              onCopy={openCopyDialog}
+              onDelete={() => void removeBot()}
+              onReload={async () => {
+                await useBotsStore.getState().reload();
+                const selected = useBotsStore.getState().controller.selectedBotId;
+                if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
+              }}
             />
-            <DiagnosticsDisclosure controller={controller} botId={selectedBot.botId} />
           </div>
         </ScrollArea>
       </div>

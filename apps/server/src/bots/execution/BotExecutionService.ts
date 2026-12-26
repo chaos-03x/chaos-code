@@ -46,6 +46,8 @@ export type BotTargetReceipt =
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
     }
   | { readonly kind: "absent"; readonly reason: string }
+  /** The target confirmed it never accepted this command, so re-dispatching is safe. */
+  | { readonly kind: "absent_confirmed"; readonly reason: string }
   | { readonly kind: "unreachable"; readonly reason: string };
 
 export type BotExecutionTarget =
@@ -179,6 +181,17 @@ export interface BotExecutionServiceOptions {
    * promotes the handoff from `pending_delivery`, never the enqueue that created the action.
    */
   readonly handoffs?: BotExecutionHandoffDelivery | undefined;
+  /**
+   * Reads a remote target's own run status for a command whose receipt store is not local. A
+   * proven acceptance reconciles the row; a proven non-acceptance releases it for replay.
+   */
+  readonly lookupRemoteReceipt?:
+    | ((input: {
+        readonly action: BotActionOutbox.BotOutboxAction;
+        readonly commandId: string;
+        readonly targetEnvironmentId: string;
+      }) => Effect.Effect<BotTargetReceipt>)
+    | undefined;
   readonly listUnknownLimit?: number | undefined;
 }
 
@@ -306,6 +319,42 @@ const toActionTraceRow = (row: ActionTraceRow): BotActionTrace => ({
   updatedAt: row.updated_at,
 });
 
+/**
+ * Finishes an accepted `handoff.notify` action: its real receipt is what promotes the handoff out
+ * of `pending_delivery`. Forwarded dispatches that record a synthetic acceptance call this too, so
+ * a crash between acceptance and promotion cannot strand the handoff.
+ */
+export const promoteAcceptedHandoffAction = Effect.fn(
+  "BotExecutionService.promoteAcceptedHandoffAction",
+)(function* (input: {
+  readonly outbox: Pick<BotActionOutbox.BotActionOutboxShape, "complete">;
+  readonly handoffs?: BotExecutionHandoffDelivery | undefined;
+  readonly action: BotActionOutbox.BotOutboxAction;
+}): Effect.fn.Return<BotActionOutbox.BotOutboxAction> {
+  const result = input.action;
+  if (result.commandType !== "handoff.notify" || !isAcceptedStatus(result.status)) {
+    return result;
+  }
+  const completed = yield* input.outbox
+    .complete(result.actionId)
+    .pipe(Effect.orElseSucceed(() => result));
+  const handoffId = handoffIdOf(completed.payloadJson);
+  if (handoffId !== null && input.handoffs !== undefined) {
+    const promotion = yield* input.handoffs.markHandoffDelivered(handoffId).pipe(
+      Effect.map((marked) => ({ ok: marked.delivered, reason: marked.reason })),
+      Effect.catch((cause) => Effect.succeed({ ok: false, reason: describeCause(cause) } as const)),
+    );
+    if (!promotion.ok) {
+      yield* Effect.logWarning("Bot execution could not mark a delivered handoff", {
+        actionId: completed.actionId,
+        handoffId,
+        reason: promotion.reason,
+      });
+    }
+  }
+  return completed;
+});
+
 export const makeBotExecutionService = (
   options: BotExecutionServiceOptions,
 ): BotExecutionServiceShape => {
@@ -349,12 +398,29 @@ export const makeBotExecutionService = (
     );
   };
 
+  const lookupRemoteReceipt = (
+    action: BotActionOutbox.BotOutboxAction,
+    commandId: string,
+  ): Effect.Effect<BotTargetReceipt> => {
+    if (options.lookupRemoteReceipt === undefined) {
+      return lookupTargetReceipt(action.targetEnvironmentId, commandId);
+    }
+    const lookup = options.lookupRemoteReceipt;
+    return lookup({ action, commandId, targetEnvironmentId: action.targetEnvironmentId });
+  };
+
   const toOutboxLookup = (
     action: BotActionOutbox.BotOutboxAction,
     lookup: BotTargetReceipt,
     fallbackReason?: string,
     dispatchRunId?: string | undefined,
   ): BotActionOutbox.TargetReceiptLookup => {
+    if (lookup.kind === "absent_confirmed") {
+      return {
+        state: "absent_confirmed",
+        replaySafe: true,
+      };
+    }
     if (lookup.kind === "found") {
       const receipt = lookup.receipt;
       return {
@@ -367,7 +433,7 @@ export const makeBotExecutionService = (
           receiptSequence: receipt.resultSequence,
           status: receipt.status,
           error: receipt.error,
-          environmentId,
+          environmentId: action.targetEnvironmentId,
           acceptedAt: DateTime.formatIso(receipt.acceptedAt),
           receiptJson: receiptJsonOf(receipt),
           runId: dispatchRunId ?? action.runId,
@@ -401,7 +467,10 @@ export const makeBotExecutionService = (
                 fallbackReason ??
                 "Legacy unknown dispatch lacks command receipt reference; inspect target before retrying",
             })
-          : lookupTargetReceipt(row.targetEnvironmentId, commandId).pipe(
+          : (row.targetEnvironmentId === environmentId
+              ? lookupTargetReceipt(row.targetEnvironmentId, commandId)
+              : lookupRemoteReceipt(current, commandId)
+            ).pipe(
               Effect.map((lookup) =>
                 toOutboxLookup(current, lookup, fallbackReason, dispatchRunId),
               ),
@@ -418,30 +487,13 @@ export const makeBotExecutionService = (
     const result = reconciled.value;
     // A target accepted a delivery means the notification reached it; the action's own
     // completion evidence is that accepted receipt.
-    if (result.commandType !== "handoff.notify" || !isAcceptedStatus(result.status)) {
-      return Option.some(result);
-    }
-    const completed = yield* options.outbox
-      .complete(result.actionId)
-      .pipe(Effect.orElseSucceed(() => result));
-    // The handoff ledger only leaves `pending_delivery` on this real receipt, never on enqueue.
-    const handoffId = handoffIdOf(completed.payloadJson);
-    if (handoffId !== null && options.handoffs !== undefined) {
-      const promotion = yield* options.handoffs.markHandoffDelivered(handoffId).pipe(
-        Effect.map((marked) => ({ ok: marked.delivered, reason: marked.reason })),
-        Effect.catch((cause) =>
-          Effect.succeed({ ok: false, reason: describeCause(cause) } as const),
-        ),
-      );
-      if (!promotion.ok) {
-        yield* Effect.logWarning("Bot execution could not mark a delivered handoff", {
-          actionId: completed.actionId,
-          handoffId,
-          reason: promotion.reason,
-        });
-      }
-    }
-    return Option.some(completed);
+    return Option.some(
+      yield* promoteAcceptedHandoffAction({
+        outbox: options.outbox,
+        handoffs: options.handoffs,
+        action: result,
+      }),
+    );
   });
 
   const dispatchAction: BotExecutionServiceShape["dispatchAction"] = Effect.fn(

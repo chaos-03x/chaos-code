@@ -72,6 +72,7 @@ import {
   BOT_SWITCH_HOME_MCP_PATH,
   BOT_SWITCH_HOME_WRITE_PATH,
   BOT_SWITCH_INTERRUPT_RUN_PATH,
+  BOT_SWITCH_PROVISION_WORKER_PATH,
   BOT_SWITCH_RUN_STATUS_PATH,
   BOT_SWITCH_PROBE_PATH,
   BOT_SWITCH_RENEW_LEASE_PATH,
@@ -81,6 +82,7 @@ import {
   BotSwitchPeerError,
   decodeBotSwitchTransferWait,
   decodeSnapshotBlobPayload,
+  isBotSwitchPeerIdSafe,
   sha256Hex,
   validateBotHomePath,
   type BotSwitchAuthenticatedPeer,
@@ -111,6 +113,8 @@ import {
   type BotSwitchPeerPreparePrecheckInput,
   type BotSwitchPeerProbeCapabilities,
   type BotSwitchPeerProbeInput,
+  type BotSwitchPeerProvisionWorkerInput,
+  type BotSwitchPeerProvisionWorkerResult,
   type BotSwitchPeerRenewLocalCoordinatorLeaseInput,
   type BotSwitchPeerRenewLocalCoordinatorLeaseResult,
   type BotSwitchPeerSourceSchedulesInput,
@@ -583,6 +587,53 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
         expiresAt: verified.request.expiresAt,
         epoch: verified.request.epoch,
       };
+    }
+    if (input.purpose === "provision-worker") {
+      const botId = bodyString(record, "botId");
+      const targetMachineId = bodyString(record, "targetMachineId");
+      const switchId = bodyString(record, "switchId");
+      const threadId = bodyString(record, "threadId");
+      const bindingId = bodyString(record, "bindingId");
+      const epoch = bodyInteger(record, "epoch");
+      const controlVersion = bodyInteger(record, "controlVersion");
+      if (
+        botId === null ||
+        targetMachineId === null ||
+        switchId === null ||
+        threadId === null ||
+        bindingId === null ||
+        epoch === null ||
+        controlVersion === null ||
+        controlVersion < 0 ||
+        !isBotSwitchPeerIdSafe(threadId) ||
+        !isBotSwitchPeerIdSafe(bindingId)
+      ) {
+        return refusal(400, "invalid_request");
+      }
+      const verified = verifyBotSwitchRequest({
+        raw: rawRequest,
+        sessionIssuer: input.peer.peerEnvironmentId,
+        expected: {
+          purpose: input.purpose,
+          targetMachineId,
+          botId,
+          epoch,
+          switchId,
+          threadId,
+        },
+        nowMs,
+      });
+      return verified.ok
+        ? {
+            purpose: input.purpose,
+            botId,
+            switchId: verified.request.switchId,
+            issuer: verified.request.issuer,
+            expiresAt: verified.request.expiresAt,
+            epoch: verified.request.epoch,
+            threadId,
+          }
+        : reject(verified);
     }
     if (input.purpose === "ensure-chat") {
       const botId = bodyString(record, "botId");
@@ -3409,10 +3460,21 @@ export const makeCommitHomeWriteIntent =
             content: input.content,
           });
           if (outcome.status === "conflict") {
+            const currentRows = yield* sql<{
+              readonly content: string;
+              readonly revision: number;
+            }>`
+              SELECT content, revision FROM bot_home_files
+              WHERE bot_id = ${input.botId} AND path = ${input.path}
+              LIMIT 1
+            `;
+            const current = currentRows[0];
             return {
               committed: false as const,
               reason: "version_conflict" as const,
               currentVersion: outcome.currentVersion,
+              currentRevision: Number(current?.revision ?? outcome.currentVersion),
+              ...(current === undefined ? {} : { currentContent: current.content }),
             };
           }
           return {
@@ -3531,7 +3593,10 @@ export const makeExecuteHomeMcp =
                 return { ok: true as const };
               }
             }
-            if (input.operation === "worker.report" && input.roleKind === "work") {
+            if (
+              input.roleKind === "work" &&
+              (input.operation === "worker.report" || input.operation === "memory.read")
+            ) {
               const bindingId = input.bindingId?.trim() ?? "";
               if (bindingId.length === 0) {
                 return { ok: false as const, reason: "worker report has no binding id" };
@@ -3949,6 +4014,346 @@ export const makeEnsureLocalChat =
         generation: Number(ready.generation ?? input.generation),
       };
     });
+
+export const makeProvisionLocalWorker =
+  (database: BotSwitchDatabase, localMachineId: string) =>
+  (
+    input: BotSwitchPeerProvisionWorkerInput,
+  ): Effect.Effect<BotSwitchPeerProvisionWorkerResult, BotSwitchPeerError> =>
+    database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fail = (reason: string, code: string) =>
+            Effect.fail(
+              new BotSwitchPeerError({
+                machineId: localMachineId,
+                operation: "provisionLocalWorker",
+                reason,
+                code,
+              }),
+            );
+          if (input.targetMachineId !== localMachineId) {
+            return yield* fail(
+              `expected local machine ${localMachineId}, got ${input.targetMachineId}`,
+              "wrong_machine",
+            );
+          }
+          if (
+            input.peerEnvironmentId === undefined ||
+            input.peerEnvironmentId !== input.homeMachineId
+          ) {
+            return yield* fail(
+              `provision issuer ${input.homeMachineId} does not match this peer link session`,
+              "home_authority_mismatch",
+            );
+          }
+          if (
+            !isBotSwitchPeerIdSafe(input.threadId) ||
+            !isBotSwitchPeerIdSafe(input.bindingId) ||
+            input.switchId.trim().length === 0 ||
+            !Number.isInteger(input.epoch) ||
+            input.epoch < 1 ||
+            !Number.isInteger(input.controlVersion) ||
+            input.controlVersion < 0
+          ) {
+            return yield* fail("invalid provision-worker request", "request_invalid");
+          }
+          if (
+            !(yield* tableExists(sql, "bot_thread_control")) ||
+            !(yield* tableExists(sql, "bot_session_bindings"))
+          ) {
+            return yield* fail(
+              "this machine has no bot thread control or session binding tables",
+              "target_not_ready",
+            );
+          }
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+
+          // Ensure the target can resolve this bot: a minimal bots row when the bot never lived
+          // here (a worker dispatched to a third machine), without touching an existing row.
+          if (yield* tableExists(sql, "bots")) {
+            const botRows = yield* sql<{ readonly bot_id: string }>`
+              SELECT bot_id FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+            `;
+            if (botRows.length === 0) {
+              const botColumns = yield* tableColumns(sql, "bots");
+              const writable = [
+                "bot_id",
+                "name",
+                "created_at",
+                "updated_at",
+                "active_epoch",
+                "status",
+                "project_bindings_json",
+              ].filter((column) => botColumns.has(column));
+              const values = writable.map((column) => {
+                switch (column) {
+                  case "bot_id":
+                  case "name":
+                    return input.botId;
+                  case "active_epoch":
+                    return input.epoch;
+                  case "status":
+                    return "active";
+                  case "project_bindings_json":
+                    return "[]";
+                  default:
+                    return nowIso;
+                }
+              });
+              yield* sql.unsafe(
+                `INSERT INTO bots (${writable.join(", ")}) ` +
+                  `VALUES (${writable.map(() => "?").join(", ")}) ` +
+                  `ON CONFLICT(bot_id) DO NOTHING`,
+                values,
+              );
+            }
+          }
+
+          if (yield* tableExists(sql, "bot_coordinator_state")) {
+            const coordinatorColumns = yield* tableColumns(sql, "bot_coordinator_state");
+            if (!coordinatorColumns.has("home_machine_id")) {
+              yield* sql`ALTER TABLE bot_coordinator_state ADD COLUMN home_machine_id TEXT`;
+              coordinatorColumns.add("home_machine_id");
+            }
+            const stateRows = yield* sql.unsafe<Record<string, unknown>>(
+              "SELECT * FROM bot_coordinator_state WHERE bot_id = ? LIMIT 1",
+              [input.botId],
+            );
+            const state = stateRows[0];
+            if (state !== undefined) {
+              const rawHome = state["home_machine_id"];
+              const recordedHome =
+                typeof rawHome === "string" && rawHome.trim().length > 0 ? rawHome : null;
+              if (recordedHome !== null && recordedHome !== input.homeMachineId) {
+                return yield* fail(
+                  `bot ${input.botId} is homed on ${recordedHome}, not ${input.homeMachineId}`,
+                  "home_authority_mismatch",
+                );
+              }
+              if (recordedHome === null) {
+                yield* sql`
+                  UPDATE bot_coordinator_state
+                  SET home_machine_id = ${input.homeMachineId}, updated_at = ${nowIso}
+                  WHERE bot_id = ${input.botId}
+                `;
+              }
+            } else {
+              const writable = [
+                "bot_id",
+                "active_machine_id",
+                "active_epoch",
+                "status",
+                "pending_switch_id",
+                "updated_at",
+                "active_switch_id",
+                "home_machine_id",
+              ].filter((column) => coordinatorColumns.has(column));
+              const values = writable.map((column) => {
+                switch (column) {
+                  case "bot_id":
+                    return input.botId;
+                  case "active_machine_id":
+                    return input.homeMachineId;
+                  case "active_epoch":
+                    return input.epoch;
+                  case "home_machine_id":
+                    return input.homeMachineId;
+                  case "status":
+                    return "active";
+                  case "active_switch_id":
+                    return input.switchId;
+                  case "pending_switch_id":
+                    return null;
+                  default:
+                    return nowIso;
+                }
+              });
+              yield* sql.unsafe(
+                `INSERT INTO bot_coordinator_state (${writable.join(", ")}) ` +
+                  `VALUES (${writable.map(() => "?").join(", ")}) ` +
+                  `ON CONFLICT(bot_id) DO NOTHING`,
+                values,
+              );
+            }
+          }
+
+          const controlRows = yield* sql<{
+            readonly state: string;
+            readonly bot_id: string | null;
+            readonly binding_id: string | null;
+          }>`
+            SELECT state, bot_id, binding_id
+            FROM bot_thread_control
+            WHERE environment_id = ${localMachineId} AND thread_id = ${input.threadId}
+            LIMIT 1
+          `;
+          const existingControl = controlRows[0];
+          if (existingControl !== undefined) {
+            if (
+              existingControl.state === "user_taken_over" ||
+              (existingControl.bot_id !== null && existingControl.bot_id !== input.botId) ||
+              (existingControl.binding_id !== null &&
+                existingControl.binding_id !== input.bindingId)
+            ) {
+              return yield* fail(
+                `thread ${input.threadId} is already controlled by another owner on ${localMachineId}`,
+                "target_binding_stale",
+              );
+            }
+            yield* sql`
+              UPDATE bot_thread_control
+              SET state = 'bot_managed',
+                bot_id = ${input.botId},
+                binding_id = ${input.bindingId},
+                control_version = ${input.controlVersion},
+                updated_at = ${nowIso}
+              WHERE environment_id = ${localMachineId} AND thread_id = ${input.threadId}
+            `;
+          } else {
+            yield* sql`
+              INSERT INTO bot_thread_control (
+                environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+              ) VALUES (
+                ${localMachineId}, ${input.threadId}, 'bot_managed', ${input.botId},
+                ${input.bindingId}, ${input.controlVersion}, ${nowIso}
+              )
+            `;
+          }
+
+          const sessionColumns = yield* tableColumns(sql, "bot_session_bindings");
+          const existingBindings = yield* sql<{
+            readonly session_id: string;
+            readonly binding_id: string;
+            readonly provider_instance_id: string;
+            readonly provider_session_id: string;
+            readonly role_kind: string;
+            readonly status: string;
+          }>`
+            SELECT session_id, binding_id, provider_instance_id, provider_session_id,
+              role_kind, status
+            FROM bot_session_bindings
+            WHERE bot_id = ${input.botId}
+              AND environment_id = ${localMachineId}
+              AND thread_id = ${input.threadId}
+            ORDER BY created_at ASC
+          `;
+          const matching = existingBindings.find(
+            (row) =>
+              row.role_kind === "work" &&
+              row.binding_id === input.bindingId &&
+              row.status !== "revoked",
+          );
+          if (matching !== undefined) {
+            yield* sql`
+              UPDATE bot_session_bindings
+              SET status = 'revoked',
+                revoked_at = COALESCE(revoked_at, ${nowIso}),
+                updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId}
+                AND environment_id = ${localMachineId}
+                AND thread_id = ${input.threadId}
+                AND session_id <> ${matching.session_id}
+                AND status = 'active'
+            `;
+            yield* sql`
+              UPDATE bot_session_bindings
+              SET role_kind = 'work',
+                binding_id = ${input.bindingId},
+                control_version = ${input.controlVersion},
+                bot_epoch = ${input.epoch},
+                epoch = ${input.epoch},
+                status = 'active',
+                revoked_at = NULL,
+                updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId} AND session_id = ${matching.session_id}
+            `;
+          } else {
+            yield* sql`
+              UPDATE bot_session_bindings
+              SET status = 'revoked',
+                revoked_at = COALESCE(revoked_at, ${nowIso}),
+                updated_at = ${nowIso}
+              WHERE bot_id = ${input.botId}
+                AND environment_id = ${localMachineId}
+                AND thread_id = ${input.threadId}
+                AND status = 'active'
+            `;
+            const sessionId = `provision:${input.bindingId}:${localMachineId}:${input.threadId}`;
+            const writable = [
+              "bot_id",
+              "session_id",
+              "created_at",
+              "environment_id",
+              "thread_id",
+              "provider_instance_id",
+              "provider_session_id",
+              "epoch",
+              "binding_id",
+              "bot_epoch",
+              "role_kind",
+              "control_version",
+              "status",
+              "revoked_at",
+              "updated_at",
+            ].filter((column) => sessionColumns.has(column));
+            const values = writable.map((column) => {
+              switch (column) {
+                case "bot_id":
+                  return input.botId;
+                case "session_id":
+                  return sessionId;
+                case "environment_id":
+                  return localMachineId;
+                case "thread_id":
+                  return input.threadId;
+                case "provider_instance_id":
+                case "provider_session_id":
+                  return "";
+                case "epoch":
+                case "bot_epoch":
+                  return input.epoch;
+                case "binding_id":
+                  return input.bindingId;
+                case "role_kind":
+                  return "work";
+                case "control_version":
+                  return input.controlVersion;
+                case "status":
+                  return "active";
+                case "revoked_at":
+                  return null;
+                default:
+                  return nowIso;
+              }
+            });
+            const updates = writable
+              .filter((column) => column !== "bot_id" && column !== "session_id")
+              .map((column) => `${column} = excluded.${column}`);
+            yield* sql.unsafe(
+              `INSERT INTO bot_session_bindings (${writable.join(", ")}) ` +
+                `VALUES (${writable.map(() => "?").join(", ")}) ` +
+                `ON CONFLICT(bot_id, session_id) DO UPDATE SET ${updates.join(", ")}`,
+              values,
+            );
+          }
+          return {
+            provisioned: true,
+            machineId: localMachineId,
+            botId: input.botId,
+            threadId: input.threadId,
+            bindingId: input.bindingId,
+            controlVersion: input.controlVersion,
+            homeMachineId: input.homeMachineId,
+          } satisfies BotSwitchPeerProvisionWorkerResult;
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          peerSwitchFailure(localMachineId, "provisionLocalWorker", cause),
+        ),
+      );
 
 /**
  * Runs the local turn executor behind the coordinator check, so a revoked or replaced process can
@@ -4594,6 +4999,10 @@ export const layer = Layer.unwrap(
             database: usableDatabase,
             conversation: Option.getOrUndefined(conversation),
           });
+    const provisionLocalWorker =
+      usableDatabase === undefined
+        ? undefined
+        : makeProvisionLocalWorker(usableDatabase, localMachineId);
     const authorizeWorkerStop =
       usableDatabase === undefined
         ? undefined
@@ -4647,6 +5056,7 @@ export const layer = Layer.unwrap(
       ...(commitHomeWriteIntent === undefined ? {} : { commitHomeWriteIntent }),
       ...(executeHomeMcp === undefined ? {} : { executeHomeMcp }),
       ...(ensureLocalChat === undefined ? {} : { ensureLocalChat }),
+      ...(provisionLocalWorker === undefined ? {} : { provisionLocalWorker }),
       ...(usableDatabase === undefined
         ? {}
         : { threadBelongsToBot: makeThreadBelongsToBot(usableDatabase, localMachineId) }),
@@ -4666,6 +5076,9 @@ export const layer = Layer.unwrap(
       route(BOT_SWITCH_HOME_WRITE_PATH, handler, { requestPurpose: "home-write" }),
       route(BOT_SWITCH_HOME_MCP_PATH, handler, { requestPurpose: "home-mcp" }),
       route(BOT_SWITCH_ENSURE_CHAT_PATH, handler, { requestPurpose: "ensure-chat" }),
+      route(BOT_SWITCH_PROVISION_WORKER_PATH, handler, {
+        requestPurpose: "provision-worker",
+      }),
       route(BOT_SWITCH_RUN_STATUS_PATH, handler, {
         requestPurpose: "run-status",
         ...(authorizeWorkerStop === undefined ? {} : { authorizeWorkerStop }),

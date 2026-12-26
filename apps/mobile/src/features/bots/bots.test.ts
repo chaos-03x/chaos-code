@@ -1041,6 +1041,47 @@ describe("cross-machine mobile bot chat bindings", () => {
     expect(refreshes).toBe(1);
   });
 
+  it("does not let a cancelSwitch reply overwrite another Bot's state", () => {
+    const otherBotId = BotId.make("bot-2");
+    let coordinator: string | null = "bot-1:paused_switching";
+    let refreshes = 0;
+    beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    const cancelToken = beginBotMoveRequest(ENVIRONMENT_ID, BOT_ID);
+    // The user selects another Bot while the cancel request is still in flight.
+    beginBotHomeRequest(ENVIRONMENT_ID, otherBotId);
+    coordinator = "bot-2:active";
+    expect(
+      completeBotMoveIfCurrent(cancelToken, () => {
+        coordinator = "bot-1:active";
+        refreshes += 1;
+      }),
+    ).toBe(false);
+    expect(coordinator).toBe("bot-2:active");
+    expect(refreshes).toBe(0);
+
+    // A cancel that still belongs to the selected Bot applies its coordinator update.
+    beginBotHomeRequest(ENVIRONMENT_ID, BOT_ID);
+    const currentCancelToken = beginBotMoveRequest(ENVIRONMENT_ID, BOT_ID);
+    expect(
+      completeBotMoveIfCurrent(currentCancelToken, () => {
+        coordinator = "bot-1:active";
+        refreshes += 1;
+      }),
+    ).toBe(true);
+    expect(coordinator).toBe("bot-1:active");
+    expect(refreshes).toBe(1);
+
+    const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
+    const cancelSwitch = hookSource.slice(
+      hookSource.indexOf("const cancelSwitch = async"),
+      hookSource.indexOf("\n  };\n", hookSource.indexOf("const cancelSwitch = async")),
+    );
+    expect(cancelSwitch).toContain("const cancelToken =");
+    expect(cancelSwitch).toContain("beginBotMoveRequest(environmentId, botId)");
+    expect(cancelSwitch).toContain("completeBotMoveIfCurrent(cancelToken, () => {");
+    expect(cancelSwitch).toContain("client[BOT_WS_METHODS.switchCancel](payload.value)");
+  });
+
   it("navigates home and side chats through their real coordinator environment and thread", () => {
     const snapshot = botHomeSnapshotFromView(
       workspaceSnapshot({

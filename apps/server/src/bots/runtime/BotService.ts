@@ -626,11 +626,33 @@ const make = Effect.gen(function* () {
     botId: string,
     path: string,
     content: string,
+    revision: number,
   ) {
     const snapshot =
       homeSnapshot ??
       Option.getOrUndefined(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot));
     if (snapshot === undefined) return;
+    if (Option.isNone(database)) return;
+    const current = yield* database.value
+      .transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly revision: number; readonly content: string }>`
+            SELECT revision, content
+            FROM bot_home_files
+            WHERE bot_id = ${botId} AND path = ${path}
+            LIMIT 1
+          `,
+        ),
+      )
+      .pipe(
+        Effect.map((rows) => rows[0] ?? null),
+        Effect.mapError((cause) => storageError("syncHomeFile", cause)),
+      );
+    if (current === null || current.content !== content || Number(current.revision) !== revision) {
+      return;
+    }
     yield* snapshot.syncFile(botId, path, content).pipe(
       Effect.mapError(
         (cause) =>
@@ -784,14 +806,16 @@ const make = Effect.gen(function* () {
     const result = yield* repository.writeHomeFile(input);
     // A replayed request returns the stored revision without writing, so syncing it would push
     // an old payload over newer snapshot state.
-    if (!result.replayed) yield* syncHomeFile(result.botId, result.path, result.content);
+    if (!result.replayed) {
+      yield* syncHomeFile(result.botId, result.path, result.content, result.revision);
+    }
     return result;
   });
 
   const undoMemoryRevisionWithSnapshot = Effect.fn("BotService.undoMemoryRevisionWithSnapshot")(
     function* (input: BotRepository.UndoMemoryRevisionInput) {
       const result = yield* repository.undoMemoryRevision(input);
-      yield* syncHomeFile(result.botId, result.path, result.content);
+      yield* syncHomeFile(result.botId, result.path, result.content, result.revision);
       return result;
     },
   );
@@ -1966,6 +1990,7 @@ const make = Effect.gen(function* () {
                 intent: noted ?? intent,
                 committedNow: true,
                 replayed: outcome.replayed,
+                committedRevision: outcome.revision,
               } as const;
             }
             const conflictReason = `Version conflict for "${intent.path}": baseVersion ${intent.baseVersion} is stale; the latest revision is ${outcome.currentVersion}. Read it again and retry with a new clientRequestId.`;
@@ -1975,12 +2000,22 @@ const make = Effect.gen(function* () {
               conflictReason,
               lastError: null,
             });
-            return { intent: noted ?? intent, committedNow: false, replayed: false } as const;
+            return {
+              intent: noted ?? intent,
+              committedNow: false,
+              replayed: false,
+              committedRevision: null,
+            } as const;
           }),
         ),
       );
-      if (result.committedNow && !result.replayed) {
-        yield* syncHomeFile(result.intent.botId, result.intent.path, result.intent.content);
+      if (result.committedNow && !result.replayed && result.committedRevision !== null) {
+        yield* syncHomeFile(
+          result.intent.botId,
+          result.intent.path,
+          result.intent.content,
+          result.committedRevision,
+        );
       }
       return result.intent;
     }
@@ -2044,7 +2079,19 @@ const make = Effect.gen(function* () {
       ),
     );
     if (delivered.status === "committed") {
-      yield* syncHomeFile(snapshot.intent.botId, snapshot.intent.path, snapshot.intent.content);
+      yield* syncHomeFile(
+        snapshot.intent.botId,
+        snapshot.intent.path,
+        snapshot.intent.content,
+        delivered.revision,
+      );
+    } else if (delivered.status === "conflict" && delivered.currentContent !== undefined) {
+      yield* syncHomeFile(
+        snapshot.intent.botId,
+        snapshot.intent.path,
+        delivered.currentContent,
+        delivered.currentRevision ?? delivered.currentVersion,
+      ).pipe(Effect.ignore);
     }
     return updated ?? snapshot.intent;
   });

@@ -468,6 +468,8 @@ export type BotSwitchHomeWriteIntentPushResult =
       readonly committed: false;
       readonly reason: "version_conflict";
       readonly currentVersion: number;
+      readonly currentRevision?: number;
+      readonly currentContent?: string;
     }
   | {
       /** H named this write as one it will not accept; the intent is terminal. */
@@ -733,6 +735,8 @@ const HomeWriteIntentPayloadSchema = Schema.Struct({
   replayed: Schema.optionalKey(Schema.Boolean),
   reason: Schema.optionalKey(Schema.String),
   currentVersion: Schema.optionalKey(Schema.Int),
+  currentRevision: Schema.optionalKey(Schema.Int),
+  currentContent: Schema.optionalKey(Schema.String),
   detail: Schema.optionalKey(Schema.String),
 });
 
@@ -1181,6 +1185,12 @@ export const pushHomeWriteIntent = (
           committed: false,
           reason: "version_conflict",
           currentVersion: value.currentVersion,
+          ...(typeof value.currentRevision === "number"
+            ? { currentRevision: value.currentRevision }
+            : {}),
+          ...(typeof value.currentContent === "string"
+            ? { currentContent: value.currentContent }
+            : {}),
         } satisfies BotSwitchHomeWriteIntentPushResult);
       }
       return Option.some({
@@ -4784,6 +4794,69 @@ export const layerWithOptions = (
       const lockOption = yield* Effect.serviceOption(BotSwitchAuthorityLock);
       const withLock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         Option.isSome(lockOption) ? lockOption.value.withLock(effect) : effect;
+      const cancelSwitchWithTargetCleanup = Effect.fnUntraced(function* (
+        botId: string,
+        switchId: string,
+      ) {
+        const cancelled = yield* runCancelSwitch(sql, botId, switchId);
+        const transport = options?.peerTransport;
+        const localMachineId = options?.localMachineId;
+        if (
+          transport !== undefined &&
+          localMachineId !== undefined &&
+          cancelled.toMachineId !== localMachineId
+        ) {
+          const targetMachineId = cancelled.toMachineId;
+          const targetEpoch = cancelled.newEpoch ?? cancelled.expectedEpoch + 1;
+          const aborted = yield* transport
+            .abortSnapshotActivation({
+              targetMachineId,
+              botId,
+              switchId,
+              expectedEpoch: targetEpoch,
+            })
+            .pipe(
+              Effect.map((result) => ({ ok: true as const, result })),
+              Effect.catch((error) =>
+                Effect.logWarning(
+                  "Bot switch cancel could not abort the target activation; the target may still be active",
+                  { botId, switchId, targetMachineId, targetEpoch, cause: error },
+                ).pipe(Effect.as({ ok: false as const })),
+              ),
+            );
+          if (!aborted.ok || aborted.result.clearedCoordinator !== true) {
+            if (transport.revokeOldCoordinator !== undefined) {
+              yield* transport
+                .revokeOldCoordinator({
+                  machineId: targetMachineId,
+                  botId,
+                  supersededByEpoch: targetEpoch + 1,
+                  switchId,
+                })
+                .pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning(
+                      "Bot switch cancel could not revoke the target coordinator; the target may still be active",
+                      {
+                        botId,
+                        switchId,
+                        targetMachineId,
+                        targetEpoch,
+                        cause: error,
+                      },
+                    ),
+                  ),
+                );
+            } else if (!aborted.ok) {
+              yield* Effect.logWarning(
+                "Bot switch cancel left the target activation unreconciled: no revoke transport is configured; verify the target is not active",
+                { botId, switchId, targetMachineId, targetEpoch },
+              );
+            }
+          }
+        }
+        return cancelled;
+      });
       return BotCoordinatorSwitch.of({
         initSchema,
         registerCoordinator: Effect.fn("BotCoordinatorSwitch.registerCoordinator")(
@@ -4839,10 +4912,12 @@ export const layerWithOptions = (
           ) => withLock(runMarkTargetReady(sql, botId, switchId, machineId, epoch, snapshotDigest)),
         ),
         cancelSwitch: Effect.fn("BotCoordinatorSwitch.cancelSwitch")(
-          (botId: string, switchId: string) => withLock(runCancelSwitch(sql, botId, switchId)),
+          (botId: string, switchId: string) =>
+            withLock(cancelSwitchWithTargetCleanup(botId, switchId)),
         ),
         abortSwitch: Effect.fn("BotCoordinatorSwitch.abortSwitch")(
-          (botId: string, switchId: string) => withLock(runCancelSwitch(sql, botId, switchId)),
+          (botId: string, switchId: string) =>
+            withLock(cancelSwitchWithTargetCleanup(botId, switchId)),
         ),
         rollbackSwitch: Effect.fn("BotCoordinatorSwitch.rollbackSwitch")(
           (botId: string, switchId: string, restoreMachineId?: string) =>

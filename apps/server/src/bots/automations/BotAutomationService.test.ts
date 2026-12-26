@@ -4523,4 +4523,43 @@ describe("BotAutomationService", () => {
       );
     }),
   );
+
+  it.effect(
+    "a run cancelled while its dispatch is in flight is not overwritten by the late receipt",
+    () =>
+      withTempDir((stateDir) => {
+        let serviceRef: BotAutomationService.BotAutomationService["Service"] | undefined;
+        return withServices(
+          stateDir,
+          {
+            dispatch: ({ run }) =>
+              Effect.gen(function* () {
+                const cancelled = yield* serviceRef!.cancelRun(run.runId).pipe(Effect.orDie);
+                assert.equal(cancelled.status, "cancelled");
+                return {};
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            serviceRef = service;
+            const bot = yield* repository.createBot({ name: "Cancel Race Bot" });
+            yield* createAutomation(service, {
+              automationId: "auto-cancel-race",
+              botId: bot.botId,
+              name: "Race",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { dtstart: BASE - DAY },
+            });
+            yield* service.tick(BASE);
+            const runs = yield* service.listRuns("auto-cancel-race");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "cancelled");
+            assert.equal(runs[0]?.errorCode, "cancelled");
+            assert.isNull(runs[0]?.nativeRunId);
+          }),
+        );
+      }),
+  );
 });

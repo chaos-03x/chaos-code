@@ -13,6 +13,7 @@ import {
   BotItemCreateInput,
   BotItemListInput,
   BotItemUpdateInput,
+  BotMemoryReadInput,
   BotMemoryReadResult,
   BotMemoryUndoInput,
   BotMemoryWriteResult,
@@ -52,7 +53,6 @@ import {
   type BotMcpItemView,
   type BotMcpWaitStatus,
   type BotMcpWaitView,
-  type BotMemoryReadInput,
   type BotMemoryUndoResult,
   type BotMemoryWriteInput,
   type BotSessionBinding,
@@ -72,6 +72,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -83,6 +84,7 @@ import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as OrchestrationMcp from "../../mcp/OrchestratorMcpService.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "../../mcp/delegatedTaskModes.ts";
 import { readCaller } from "../../mcp/threadAccess.ts";
+import { OrchestratorToolkit } from "../../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../../mcp/toolkits/project/tools.ts";
 import { DispatchModeLimit } from "../../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
@@ -1024,6 +1026,7 @@ const assertSessionModeAllows = (
 const HOME_MCP_OPERATION_MODES: Readonly<
   Record<BotHomeSnapshot.BotHomeMcpOperation, "read" | "write">
 > = {
+  "memory.read": "read",
   "memory.undo": "write",
   "chat.list": "read",
   "chat.open": "write",
@@ -1045,6 +1048,7 @@ const HOME_MCP_OPERATION_MODES: Readonly<
 };
 
 const HOME_MCP_WORK_ALLOWED_OPERATIONS: ReadonlySet<BotHomeSnapshot.BotHomeMcpOperation> = new Set([
+  "memory.read",
   "chat.list",
   "item.list",
   "automation.list",
@@ -1149,21 +1153,46 @@ const validateMemoryPath = (path: string): Effect.Effect<void, OrchestratorMcpFa
   );
 
 /**
- * Mirror a committed memory file into the read-only snapshot store so exports handed to a
- * remote host carry it. `syncFile` is idempotent, so replays heal an earlier sync that failed
- * after the memory row committed. Without a snapshot service (standalone toolkits) this is a no-op.
+ * Mirror a committed memory file into the read-only snapshot store. Only syncs while the file's
+ * current mirror revision and content match, so a replayed old write never rolls the snapshot back.
  */
 const syncSnapshotFile = Effect.fn("BotMcpService.syncSnapshotFile")(function* (
+  database: BotDatabase.BotDatabase["Service"],
   injected: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined,
   botId: string,
   path: string,
   content: string,
+  revision?: number,
 ) {
   // The MCP toolkit builds its own service from the database alone, so a runtime that
   // provided the snapshot store still reaches this call through the fiber's context.
   const snapshot =
     injected ?? Option.getOrUndefined(yield* Effect.serviceOption(BotHomeSnapshot.BotHomeSnapshot));
   if (snapshot === undefined) return;
+  const current = yield* database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly revision: number; readonly content: string }>`
+          SELECT revision, content
+          FROM bot_home_files
+          WHERE bot_id = ${botId} AND path = ${path}
+          LIMIT 1
+        `,
+      ),
+    )
+    .pipe(
+      Effect.map((rows) => rows[0] ?? null),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+  if (
+    current === null ||
+    current.content !== content ||
+    (revision !== undefined && Number(current.revision) !== revision)
+  ) {
+    return;
+  }
   yield* snapshot.syncFile(botId, path, content).pipe(
     Effect.asVoid,
     Effect.mapError((error) =>
@@ -1175,6 +1204,49 @@ const syncSnapshotFile = Effect.fn("BotMcpService.syncSnapshotFile")(function* (
           }),
     ),
   );
+});
+
+/** Applies a mirrored Home file only when its revision strictly advances the local copy. */
+const upsertMonotonicHomeFileMirror = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly botId: string;
+    readonly path: string;
+    readonly content: string;
+    readonly updatedAt: string;
+    readonly revision: number;
+  },
+) {
+  const advanced = yield* sql<{ readonly revision: number }>`
+    INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+    VALUES (
+      ${input.botId}, ${input.path}, ${input.content}, ${input.updatedAt}, ${input.revision}
+    )
+    ON CONFLICT(bot_id, path) DO UPDATE SET
+      content = excluded.content,
+      updated_at = excluded.updated_at,
+      revision = excluded.revision
+    WHERE excluded.revision > bot_home_files.revision
+    RETURNING revision
+  `;
+  if (advanced.length === 0) return false;
+  const changeTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+  `;
+  if (changeTable.length > 0) {
+    yield* sql`
+      INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+      VALUES (
+        'home_file',
+        ${`${input.botId}:${input.path}`},
+        ${input.botId},
+        ${input.revision},
+        0,
+        ${input.updatedAt}
+      )
+    `;
+  }
+  return true;
 });
 
 const mapStorageFailure = (
@@ -1867,6 +1939,8 @@ const remoteWorkerDispatchAdapter =
   (input: {
     readonly scope: McpInvocationContext.McpInvocationScope;
     readonly peerForwarding: PeerForwarding.PeerForwarding["Service"] | undefined;
+    readonly localMachineId: string;
+    readonly switchId: string;
   }): BotHandoffService.WorkerDispatchAdapter =>
   (target) => {
     const { peerForwarding } = input;
@@ -1883,6 +1957,7 @@ const remoteWorkerDispatchAdapter =
       target.botId,
       target.dispatchId,
     );
+    const sendRequestId = stableWorkerCommandId("bot-worker-send", target.botId, target.dispatchId);
     // PeerForwarding scopes every forwarded request id by the caller's request namespace. That
     // namespace is the provider session, which a rebuild replaces, so it is pinned to the bot's
     // dispatch here: the peer replays the thread this dispatch already created instead of making
@@ -1905,8 +1980,9 @@ const remoteWorkerDispatchAdapter =
         message: "worktree isolation requires a bound or specified git project.",
       });
     }
-    const acceptedCommandKey = forwardedWorkerCommandKey(scope, launchRequestId);
-    const params = {
+    // Launch idle (no message), provision the target-side control/binding, then send the prompt:
+    // the worker's first tool call must already be able to resolve its bot session on the target.
+    const launchParams = {
       ...(projectId === null
         ? { scratch: true }
         : {
@@ -1915,21 +1991,80 @@ const remoteWorkerDispatchAdapter =
           }),
       ...(target.modelSelection === undefined ? {} : { modelSelection: target.modelSelection }),
       title,
-      message: promptText.slice(0, 120_000),
       clientRequestId: launchRequestId,
     };
+    const knownThreadId = target.workerThreadId;
+    const promptFor =
+      (threadId: ThreadId): BotHandoffService.WorkerDispatchDeferredOutcome["deferredPrompt"] =>
+      (context) =>
+        Effect.gen(function* () {
+          const provisioned = yield* BotHomeAuthorityClient.provisionRemoteWorkerOnPeer({
+            localMachineId: input.localMachineId,
+            targetMachineId: target.targetEnvironmentId,
+            botId: target.botId,
+            epoch: context.botEpoch,
+            switchId: input.switchId,
+            threadId: String(threadId),
+            bindingId: context.bindingId,
+            controlVersion: context.controlVersion,
+          }).pipe(Effect.result);
+          if (Result.isFailure(provisioned)) {
+            const error = provisioned.failure;
+            return {
+              ok: false as const,
+              code:
+                error.code === "no_peer_links" || error.code === "no_peer_link"
+                  ? ("capability_unavailable" as const)
+                  : ("target_rejected" as const),
+              message: `Worker target ${target.targetEnvironmentId} could not be provisioned: ${error.reason}`,
+              retryable: true,
+            };
+          }
+          const sent = yield* peerForwarding.call(
+            scope,
+            OrchestratorToolkit.tools.t3_thread_send,
+            target.targetEnvironmentId,
+            {
+              threadId,
+              message: promptText.slice(0, 120_000),
+              mode: "queue" as const,
+              clientRequestId: sendRequestId,
+            },
+          );
+          return {
+            ok: true as const,
+            acceptedCommandKey: forwardedWorkerCommandKey(scope, sendRequestId),
+            runId: sent.runId === undefined ? null : String(sent.runId),
+          };
+        }).pipe(
+          Effect.catch((error) => Effect.succeed(classifyRemoteWorkerError(error))),
+          Effect.catchDefect((defect) =>
+            Effect.succeed({
+              ok: false as const,
+              code: "unknown_outcome" as const,
+              message: describeAdapterError(defect),
+              retryable: true,
+            }),
+          ),
+        );
+    if (knownThreadId !== null) {
+      return Effect.succeed({
+        ok: true as const,
+        threadId: knownThreadId,
+        deferredPrompt: promptFor(knownThreadId),
+      });
+    }
     return Effect.gen(function* () {
       const launched = yield* peerForwarding.call(
         scope,
         ProjectToolkit.tools.t3_thread_launch,
         target.targetEnvironmentId,
-        params,
+        launchParams,
       );
       return {
         ok: true as const,
         threadId: launched.threadId,
-        acceptedCommandKey,
-        runId: launched.runId ?? undefined,
+        deferredPrompt: promptFor(launched.threadId),
       };
     }).pipe(
       Effect.catch((error) => Effect.succeed(classifyRemoteWorkerError(error))),
@@ -2713,34 +2848,126 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     }
   };
 
+  const readMemoryWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotMemoryReadInput,
+  ) {
+    const rows = yield* sql<HomeFileRow>`
+      SELECT content, revision, updated_at
+      FROM bot_home_files
+      WHERE bot_id = ${binding.botId} AND path = ${input.path}
+      LIMIT 1
+    `;
+    const file = rows[0];
+    return {
+      botId: binding.botId,
+      path: input.path,
+      revision: file?.revision ?? 0,
+      content: file?.content ?? null,
+      updatedAt: file?.updated_at ?? null,
+      epoch: binding.epoch,
+    } satisfies BotMemoryReadResult;
+  });
+
+  const readLocalMemoryMirror = (binding: ResolvedBotBinding, input: BotMemoryReadInput) =>
+    database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => readMemoryWithSql(sql, binding, input)),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+
   const readMemory = Effect.fn("BotMcpService.readMemory")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: BotMemoryReadInput,
   ) {
     yield* validateMemoryPath(input.path);
-    return yield* withBot(
-      scope,
-      input,
-      (sql, binding) =>
-        Effect.gen(function* () {
-          const rows = yield* sql<HomeFileRow>`
-          SELECT content, revision, updated_at
-          FROM bot_home_files
-          WHERE bot_id = ${binding.botId} AND path = ${input.path}
-          LIMIT 1
-        `;
-          const file = rows[0];
-          return {
-            botId: binding.botId,
-            path: input.path,
-            revision: file?.revision ?? 0,
-            content: file?.content ?? null,
-            updatedAt: file?.updated_at ?? null,
-            epoch: binding.epoch,
-          };
-        }),
-      { access: "worker" },
-    );
+    const route = yield* authorizeHomeRouted("memory.read", "read", scope, input, "worker");
+    if (route.kind === "local") {
+      return yield* readLocalMemoryMirror(route.binding, input);
+    }
+    const switchId = route.authority.activeSwitchId;
+    if (switchId === null || switchId.trim().length === 0) {
+      return yield* invalidRequest(
+        `Bot ${route.binding.botId} has no switch authorizing its coordinator lease, so Home ${route.authority.homeMachineId} would refuse memory.read.`,
+      );
+    }
+    const forwarded = yield* BotHomeAuthorityClient.forwardHomeMcpToHome({
+      botId: route.binding.botId,
+      operation: "memory.read",
+      mode: "read",
+      roleKind: route.binding.roleKind,
+      ...(route.binding.sessionMode === undefined || route.binding.sessionMode === ""
+        ? {}
+        : { sessionMode: route.binding.sessionMode }),
+      ...(route.binding.bindingId.trim().length === 0
+        ? {}
+        : { bindingId: route.binding.bindingId }),
+      environmentId: String(route.binding.environmentId),
+      threadId: String(route.binding.threadId),
+      epoch: route.binding.epoch,
+      switchId,
+      callerNamespace: scope.requestNamespace,
+      payload: { path: input.path },
+      localMachineId: String(route.binding.environmentId),
+      homeMachineId: route.authority.homeMachineId,
+    }).pipe(Effect.result);
+    if (Result.isFailure(forwarded)) {
+      const error = forwarded.failure;
+      yield* Effect.logWarning(
+        "Bot memory read could not reach Home; answering from this machine's last mirror",
+        {
+          botId: route.binding.botId,
+          path: input.path,
+          homeMachineId: route.authority.homeMachineId,
+          code: error.code,
+          reason: error.reason,
+        },
+      );
+      return yield* readLocalMemoryMirror(route.binding, input);
+    }
+    const response = forwarded.success;
+    if (!response.ok) {
+      return yield* new OrchestratorMcpFailure({
+        code: ORCHESTRATOR_MCP_FAILURE_CODES.has(response.code as OrchestratorMcpFailureCode)
+          ? (response.code as OrchestratorMcpFailureCode)
+          : "orchestration_error",
+        message: response.message,
+      });
+    }
+    const authoritative = response.result as BotMemoryReadResult;
+    if (authoritative.content !== null && authoritative.revision > 0) {
+      const updatedAt = authoritative.updatedAt ?? DateTime.formatIso(yield* DateTime.now);
+      yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            upsertMonotonicHomeFileMirror(sql, {
+              botId: route.binding.botId,
+              path: input.path,
+              content: authoritative.content!,
+              updatedAt,
+              revision: authoritative.revision,
+            }),
+          ),
+        )
+        .pipe(Effect.ignore);
+      yield* syncSnapshotFile(
+        database,
+        snapshot,
+        route.binding.botId,
+        input.path,
+        authoritative.content,
+        authoritative.revision,
+      );
+    }
+    return {
+      botId: route.binding.botId,
+      path: input.path,
+      revision: authoritative.revision,
+      content: authoritative.content,
+      updatedAt: authoritative.updatedAt ?? null,
+      epoch: route.binding.epoch,
+    } satisfies BotMemoryReadResult;
   });
 
   const writeMemoryLocallyWithSql = Effect.fnUntraced(function* (
@@ -2879,6 +3106,31 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         } satisfies BotMemoryWriteResult;
       }
       if (result.status === "conflict") {
+        if (result.currentContent !== undefined) {
+          const currentRevision = result.currentRevision ?? result.currentVersion;
+          const updatedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* database
+            .transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                upsertMonotonicHomeFileMirror(sql, {
+                  botId: input.intent.botId,
+                  path: input.intent.path,
+                  content: result.currentContent!,
+                  updatedAt,
+                  revision: currentRevision,
+                }),
+              ),
+            )
+            .pipe(Effect.ignore);
+          yield* syncSnapshotFile(
+            database,
+            snapshot,
+            input.intent.botId,
+            input.intent.path,
+            result.currentContent,
+            currentRevision,
+          ).pipe(Effect.ignore);
+        }
         return yield* invalidRequest(result.conflictReason);
       }
       if (result.status === "rejected") {
@@ -2976,10 +3228,12 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       // Sync on replays too: it is a no-op when the blob is already stored, and it heals a
       // previous sync that failed after the memory row committed.
       yield* syncSnapshotFile(
+        database,
         snapshot,
         prepared.written.botId,
         prepared.written.path,
         prepared.written.content,
+        prepared.written.revision,
       );
       return prepared.written;
     }
@@ -3014,7 +3268,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       localMachineId: prepared.binding.environmentId,
       bindingEpoch: prepared.binding.epoch,
     });
-    yield* syncSnapshotFile(snapshot, written.botId, written.path, written.content);
+    yield* syncSnapshotFile(
+      database,
+      snapshot,
+      written.botId,
+      written.path,
+      written.content,
+      written.revision,
+    );
     return written;
   });
 
@@ -3168,7 +3429,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     ) {
       return;
     }
-    yield* syncSnapshotFile(snapshot, undone.botId, undone.path, undone.content);
+    yield* syncSnapshotFile(
+      database,
+      snapshot,
+      undone.botId,
+      undone.path,
+      undone.content,
+      Number(undone.revision),
+    );
   });
 
   const undoMemory = Effect.fn("BotMcpService.undoMemory")(function* (
@@ -4415,11 +4683,26 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             ),
           )
         : undefined;
+    const remoteAuthority =
+      launchesThread && !localTarget
+        ? yield* database
+            .transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntentDelivery.readHomeAuthorityWithSql(sql, {
+                  botId: binding.botId,
+                  localMachineId,
+                }),
+              ),
+            )
+            .pipe(Effect.mapError(mapStorageFailure))
+        : null;
     const remoteDispatchAdapter =
       launchesThread && !localTarget
         ? remoteWorkerDispatchAdapter({
             scope,
             peerForwarding: yield* resolvePeerForwarding(),
+            localMachineId,
+            switchId: remoteAuthority?.activeSwitchId ?? "worker-provision",
           })
         : undefined;
     const result = yield* handoff
@@ -4708,7 +4991,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         return;
       }
     }
-    if (input.operation === "worker.report" && input.roleKind === "work") {
+    if (
+      input.roleKind === "work" &&
+      (input.operation === "worker.report" || input.operation === "memory.read")
+    ) {
       const bindingId = input.bindingId.trim();
       if (
         bindingId.length > 0 &&
@@ -4913,6 +5199,15 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         return yield* lock.value.withLock(runWithFence);
       });
       switch (input.operation) {
+        case "memory.read": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotMemoryReadInput),
+          );
+          yield* validateMemoryPath(payload.path);
+          return yield* runSql((sql) => readMemoryWithSql(sql, binding, payload));
+        }
         case "memory.undo": {
           const payload = yield* decodeTrustedPayload(
             input.operation,

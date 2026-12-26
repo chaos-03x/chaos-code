@@ -280,6 +280,12 @@ export type WorkerDispatchPromptOutcome =
   | WorkerDispatchPromptSuccess
   | WorkerDispatchFailureOutcome;
 
+export interface WorkerDispatchPromptContext {
+  readonly bindingId: string;
+  readonly controlVersion: number;
+  readonly botEpoch: number;
+}
+
 export interface WorkerDispatchDeferredOutcome {
   readonly ok: true;
   readonly threadId: ThreadId;
@@ -287,7 +293,9 @@ export interface WorkerDispatchDeferredOutcome {
    * The thread exists idle. BotHandoffService calls this only after committing bot_thread_control
    * and bot_session_bindings so the worker's very first bot tool call can authenticate.
    */
-  readonly deferredPrompt: () => Effect.Effect<WorkerDispatchPromptOutcome, never>;
+  readonly deferredPrompt: (
+    context: WorkerDispatchPromptContext,
+  ) => Effect.Effect<WorkerDispatchPromptOutcome, never>;
 }
 
 export type WorkerDispatchAdapterOutcome =
@@ -2439,7 +2447,11 @@ const make = Effect.gen(function* () {
 
     let promptSuccess: WorkerDispatchPromptSuccess;
     if ("deferredPrompt" in outcome) {
-      const promptOutcome = yield* outcome.deferredPrompt();
+      const promptOutcome = yield* outcome.deferredPrompt({
+        bindingId: persisted.bindingId,
+        controlVersion: boundVersion,
+        botEpoch: normalized.botEpoch,
+      });
       if (!promptOutcome.ok) {
         yield* database.transaction(
           Effect.gen(function* () {

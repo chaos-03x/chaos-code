@@ -2467,3 +2467,116 @@ it.effect("coordinator state exposes recordedHomeMachineId only when it is recor
     }),
   ),
 );
+
+it.effect(
+  "cancelling a paused switch best-effort aborts the target activation and revokes a possibly active target",
+  () =>
+    Effect.gen(function* () {
+      const aborts: Array<Coordinator.BotSwitchPeerAbortSnapshotInput> = [];
+      const revokes: Array<Coordinator.BotSwitchPeerRevokeInput> = [];
+      let abortBehavior: "cleared" | "not_cleared" | "fail" = "cleared";
+      let revokeFails = false;
+      const transport: Coordinator.BotSwitchPeerTransport = {
+        probeTarget: () => Effect.die("cancelSwitch must not probe the target"),
+        transferSnapshotAndMaterialize: () =>
+          Effect.die("cancelSwitch must not transfer a snapshot"),
+        commitSnapshotActivation: () => Effect.die("cancelSwitch must not commit the target"),
+        abortSnapshotActivation: (input) =>
+          Effect.suspend(() => {
+            aborts.push(input);
+            if (abortBehavior === "fail") {
+              return Effect.fail(
+                new Coordinator.BotSwitchPeerError({
+                  machineId: input.targetMachineId,
+                  operation: "abortSnapshotActivation",
+                  reason: "target unreachable",
+                }),
+              );
+            }
+            return Effect.succeed({
+              aborted: true as const,
+              clearedCoordinator: abortBehavior === "cleared",
+            });
+          }),
+        revokeOldCoordinator: (input) =>
+          Effect.suspend(() => {
+            revokes.push(input);
+            return revokeFails
+              ? Effect.fail(
+                  new Coordinator.BotSwitchPeerError({
+                    machineId: input.machineId,
+                    operation: "revokeOldCoordinator",
+                    reason: "target unreachable",
+                  }),
+                )
+              : Effect.void;
+          }),
+        demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+        restoreSourceSchedules: () => Effect.void,
+      };
+      yield* withSwitch(
+        () =>
+          Effect.gen(function* () {
+            const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+            yield* coordinator.registerCoordinator("bot-1", "machine-A");
+            yield* coordinator.preflight("bot-1", "machine-B", preflightProbe());
+
+            yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-cancel-target-live",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            });
+            const cleared = yield* coordinator.cancelSwitch("bot-1", "switch-cancel-target-live");
+            assert.equal(cleared.status, "failed");
+            assert.lengthOf(aborts, 1);
+            assert.deepEqual(aborts[0], {
+              targetMachineId: "machine-B",
+              botId: "bot-1",
+              switchId: "switch-cancel-target-live",
+              expectedEpoch: 2,
+            });
+            assert.lengthOf(revokes, 0, "a target that was not active needs no revoke request");
+
+            abortBehavior = "not_cleared";
+            yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-cancel-target-activated",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            });
+            const revoked = yield* coordinator.cancelSwitch(
+              "bot-1",
+              "switch-cancel-target-activated",
+            );
+            assert.equal(revoked.status, "failed");
+            assert.lengthOf(aborts, 2);
+            assert.lengthOf(revokes, 1);
+            assert.deepEqual(revokes[0], {
+              machineId: "machine-B",
+              botId: "bot-1",
+              supersededByEpoch: 3,
+              switchId: "switch-cancel-target-activated",
+            });
+
+            abortBehavior = "fail";
+            revokeFails = true;
+            yield* coordinator.initiateSwitch("bot-1", "machine-B", {
+              switchId: "switch-cancel-target-unreachable",
+              expectedEpoch: 1,
+              sourceOffline: false,
+            });
+            const degraded = yield* coordinator.cancelSwitch(
+              "bot-1",
+              "switch-cancel-target-unreachable",
+            );
+            assert.equal(degraded.status, "failed");
+            assert.lengthOf(aborts, 3);
+            assert.lengthOf(revokes, 2);
+            const restored = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-1"));
+            assert.equal(restored.status, "active");
+            assert.equal(restored.activeMachineId, "machine-A");
+            assert.isNull(restored.pendingSwitchId);
+          }),
+        { localMachineId: "machine-A", peerTransport: transport },
+      );
+    }),
+);

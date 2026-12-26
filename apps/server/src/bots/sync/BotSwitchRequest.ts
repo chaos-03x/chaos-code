@@ -26,6 +26,7 @@ export const BotSwitchRequestPurpose = Schema.Literals([
   "ensure-chat",
   "run-status",
   "interrupt-run",
+  "provision-worker",
 ]);
 export type BotSwitchRequestPurpose = typeof BotSwitchRequestPurpose.Type;
 

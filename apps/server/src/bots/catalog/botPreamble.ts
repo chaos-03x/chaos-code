@@ -158,3 +158,34 @@ export function buildBotPreamble(
     `## MEMORY.md\n\n${quotedBotMemory(input.memory)}`,
   ].join("\n\n");
 }
+
+export type BotWorkerPreambleInput = {
+  readonly name: string;
+  readonly soul: string | null;
+  readonly memory: string | null;
+  /** The dispatched worker this thread runs for, when the worker ledger names one. */
+  readonly workerId: string;
+  readonly itemId: string;
+};
+
+/**
+ * The instructions a delegated worker thread gets instead of the coordinator rules: it does the
+ * task itself and reports the result or blocker through `bot_worker_report`.
+ */
+export function buildWorkerPreamble(input: BotWorkerPreambleInput): string {
+  const soul = input.soul?.trim() ?? "";
+  const workerRules = [
+    "## How you work",
+    "",
+    `- You are executing one delegated work task for this bot (worker ${input.workerId}, item ${input.itemId}). Do the work yourself in this thread: read, edit, run the checks it needs and finish the task. Do not delegate, dispatch another worker or hand the task back untouched.`,
+    `- When the task is finished or you are blocked, call \`bot_worker_report\` with \`workerId: "${input.workerId}"\`, \`itemId: "${input.itemId}"\` and the report kind (\`completed\`, \`failed\` or \`needs_input\`), then a short body naming the outcome, what changed and anything the bot must know. That report is how the bot learns the result; without it the task stays open.`,
+    "- End your turn with a short summary of the same result. Never use `bot_ask_owner` or create items to pass a blocker on: report it with `bot_worker_report`.",
+  ].join("\n");
+  return [
+    `You are ${input.name}, running as a delegated worker in Chaos Code (T3 Code).`,
+    workerRules,
+    `## SOUL.md\n\n${soul || "(empty)"}`,
+    botNameLine(input.name),
+    `## MEMORY.md\n\n${quotedBotMemory(input.memory)}`,
+  ].join("\n\n");
+}

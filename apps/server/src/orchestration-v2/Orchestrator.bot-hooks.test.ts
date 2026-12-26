@@ -3,20 +3,27 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
@@ -24,6 +31,9 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as BotPersistence from "../bots/persistence/BotDatabase.ts";
+import * as BotLookAroundPrompt from "../bots/automations/botLookAroundPrompt.ts";
+import * as BotRuntimeLayer from "../bots/runtime/BotRuntimeLayer.ts";
 import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
@@ -41,17 +51,16 @@ const idleAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   openSession: () => Effect.die("Bot hook tests do not open provider sessions."),
 };
 
+const serverEnvironmentLayer = Layer.succeed(
+  ServerEnvironment.ServerEnvironment,
+  ServerEnvironment.ServerEnvironment.of({
+    getEnvironmentId: Effect.succeed(environmentId),
+    getDescriptor: Effect.succeed({ environmentId } as never),
+  }),
+);
+
 const supportLayer = (hook: BotUpstreamHooks.BotTurnContextHook["Service"]) =>
-  Layer.mergeAll(
-    Layer.succeed(BotUpstreamHooks.BotTurnContextHook, hook),
-    Layer.succeed(
-      ServerEnvironment.ServerEnvironment,
-      ServerEnvironment.ServerEnvironment.of({
-        getEnvironmentId: Effect.succeed(environmentId),
-        getDescriptor: Effect.succeed({ environmentId } as never),
-      }),
-    ),
-  );
+  Layer.mergeAll(Layer.succeed(BotUpstreamHooks.BotTurnContextHook, hook), serverEnvironmentLayer);
 
 const hookLayer = (hook: BotUpstreamHooks.BotTurnContextHook["Service"]) =>
   ProviderReplayHarness.layerWithRegistry(
@@ -192,6 +201,7 @@ const terminalEvents = (input: {
 const baseHook = (overrides: {
   readonly onTurnCompleted?: BotUpstreamHooks.BotTurnContextHook["Service"]["onTurnCompleted"];
   readonly isBotThread?: BotUpstreamHooks.BotTurnContextHook["Service"]["isBotThread"];
+  readonly checkProviderToolUse?: BotUpstreamHooks.BotTurnContextHook["Service"]["checkProviderToolUse"];
 }): BotUpstreamHooks.BotTurnContextHook["Service"] =>
   BotUpstreamHooks.BotTurnContextHook.of({
     resolveTurnContext: () => Effect.succeed(null),
@@ -200,6 +210,9 @@ const baseHook = (overrides: {
       ? {}
       : { onTurnCompleted: overrides.onTurnCompleted }),
     ...(overrides.isBotThread === undefined ? {} : { isBotThread: overrides.isBotThread }),
+    ...(overrides.checkProviderToolUse === undefined
+      ? {}
+      : { checkProviderToolUse: overrides.checkProviderToolUse }),
   });
 
 it.effect("a NO_REPLY reply does not count as a bot assistant reply", () =>
@@ -413,4 +426,273 @@ it.effect("non-bot terminal runs skip thread-record reads and bot hooks", () =>
       assert.deepEqual(botReads, [botThreadId]);
     }).pipe(Effect.provide(layer), Effect.scoped);
   }),
+);
+
+const pendingCommandApprovalEvents = (input: {
+  readonly threadId: ThreadId;
+  readonly requestId: RuntimeRequestId;
+  readonly sessionId: ProviderSessionId;
+  readonly prompt: string;
+}): ReadonlyArray<OrchestrationV2DomainEvent> => {
+  const nodeId = NodeId.make(`node:${input.threadId}`);
+  return [
+    {
+      id: EventId.make(`event:${input.threadId}:created:approval`),
+      type: "thread.created",
+      threadId: input.threadId,
+      occurredAt: now,
+      payload: threadOf(input.threadId),
+    },
+    {
+      id: EventId.make(`event:${input.threadId}:session:approval`),
+      type: "provider-session.attached",
+      threadId: input.threadId,
+      occurredAt: now,
+      driver,
+      providerInstanceId,
+      payload: {
+        id: input.sessionId,
+        driver,
+        providerInstanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilities,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    },
+    {
+      id: EventId.make(`event:${input.threadId}:request:approval`),
+      type: "runtime-request.updated",
+      threadId: input.threadId,
+      nodeId,
+      occurredAt: now,
+      payload: {
+        id: input.requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "command",
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: input.sessionId,
+        },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    },
+    {
+      id: EventId.make(`event:${input.threadId}:item:approval`),
+      type: "turn-item.updated",
+      threadId: input.threadId,
+      nodeId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`item:${input.threadId}:approval`),
+        threadId: input.threadId,
+        runId: null,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        title: null,
+        status: "waiting",
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "approval_request",
+        requestId: input.requestId,
+        requestKind: "command",
+        prompt: input.prompt,
+      },
+    },
+  ];
+};
+
+it.effect(
+  "a completed greeting run marks kickoff delivered without ThreadManagementService in context",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-hook-greeting-" });
+      const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+        Layer.orDie,
+      );
+      const layer = BotRuntimeLayer.layerBotTurnContextHook.pipe(
+        Layer.provideMerge(runtime),
+        Layer.provideMerge(serverEnvironmentLayer),
+        Layer.provide(NodeServices.layer),
+      );
+      const threadId = ThreadId.make("thread:greeting-without-thread-management");
+      const runId = RunId.make("run:greeting-completed");
+      const botId = "bot-greeting-hook";
+      const homeChatId = "chat-greeting-hook-home";
+      const nowIso = DateTime.formatIso(now);
+      yield* Effect.gen(function* () {
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const database = yield* BotPersistence.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO bots (bot_id, name, status, active_epoch, kickoff_status, created_at, updated_at)
+                VALUES (${botId}, 'Greeting Hook Bot', 'active', 1, 'pending', ${nowIso}, ${nowIso})
+                ON CONFLICT(bot_id) DO UPDATE SET kickoff_status = 'pending'
+              `;
+              yield* sql`
+                INSERT INTO chats (chat_id, bot_id, kind, title, status, created_at, updated_at)
+                VALUES (${homeChatId}, ${botId}, 'home', 'Home', 'open', ${nowIso}, ${nowIso})
+              `;
+              yield* sql`
+                INSERT INTO chat_bindings (
+                  chat_id, generation, bot_id, environment_id, thread_id, status, is_current, created_at, updated_at
+                ) VALUES (
+                  ${homeChatId}, 1, ${botId}, ${String(environmentId)}, ${String(threadId)}, 'ready', 1, ${nowIso}, ${nowIso}
+                )
+              `;
+              yield* sql`
+                INSERT INTO bot_outbox_actions (
+                  action_id, idempotency_key, target_environment_id, target_thread_id, command_type,
+                  payload_json, payload_digest, bot_id, bot_epoch, status, run_id, created_at, updated_at
+                ) VALUES (
+                  ${`first-greeting:${botId}`}, ${`first-greeting:${botId}`}, ${String(environmentId)},
+                  ${String(threadId)}, 'first.greeting', '{"kind":"first_greeting"}', 'digest',
+                  ${botId}, 1, 'accepted', ${String(runId)}, ${nowIso}, ${nowIso}
+                )
+              `;
+            }),
+          ),
+        );
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId,
+          runId,
+          status: "completed",
+          ownerTurn: false,
+          hasAssistantReply: true,
+        });
+        const rows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly kickoff_status: string }>`
+              SELECT kickoff_status FROM bots WHERE bot_id = ${botId} LIMIT 1
+            `,
+          ),
+        );
+        assert.equal(rows[0]?.kickoff_status, "delivered");
+      }).pipe(
+        Effect.provide(layer),
+        Effect.scoped,
+        Effect.ensuring(fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore)),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "look-around allowed commands auto-accept, disallowed writes decline, owner threads wait",
+  () =>
+    Effect.gen(function* () {
+      const ownerThread = ThreadId.make("thread:owner-approval");
+      const lookAllowedThread = ThreadId.make("thread:look-allowed-approval");
+      const lookDeniedThread = ThreadId.make("thread:look-denied-approval");
+      const ownerRequest = RuntimeRequestId.make("request:owner");
+      const allowedRequest = RuntimeRequestId.make("request:look-allowed");
+      const deniedRequest = RuntimeRequestId.make("request:look-denied");
+      const checked: Array<{
+        readonly threadId: string;
+        readonly toolName: string;
+        readonly toolInput: unknown;
+      }> = [];
+      const hook = baseHook({
+        isBotThread: () => Effect.succeed(true),
+        checkProviderToolUse: (input) =>
+          Effect.sync(() => {
+            checked.push({
+              threadId: String(input.threadId),
+              toolName: input.toolName,
+              toolInput: input.toolInput,
+            });
+            if (input.threadId === ownerThread) return { allowed: true as const };
+            const decision = BotLookAroundPrompt.lookAroundToolDecision(
+              input.toolName,
+              input.toolInput,
+            );
+            return decision.decision === "allow"
+              ? { allowed: true as const, reason: "look-around-allowed" }
+              : { allowed: false as const, reason: decision.reason };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const before = yield* sink.latestSequence();
+        yield* sink.write({
+          events: pendingCommandApprovalEvents({
+            threadId: ownerThread,
+            requestId: ownerRequest,
+            sessionId: ProviderSessionId.make("session:owner"),
+            prompt: "rm -rf /",
+          }),
+        });
+        yield* sink.write({
+          events: pendingCommandApprovalEvents({
+            threadId: lookAllowedThread,
+            requestId: allowedRequest,
+            sessionId: ProviderSessionId.make("session:look-allowed"),
+            prompt: "git status --short --branch",
+          }),
+        });
+        yield* sink.write({
+          events: pendingCommandApprovalEvents({
+            threadId: lookDeniedThread,
+            requestId: deniedRequest,
+            sessionId: ProviderSessionId.make("session:look-denied"),
+            prompt: "rm -rf /",
+          }),
+        });
+        const resolutions = yield* sink
+          .stream({ afterSequence: before, eventType: "runtime-request.updated" })
+          .pipe(
+            Stream.filter((stored) => {
+              if (stored.event.type !== "runtime-request.updated") return false;
+              const request = stored.event.payload;
+              return (
+                request.status === "resolved" &&
+                (request.id === allowedRequest || request.id === deniedRequest)
+              );
+            }),
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.timeout("10 seconds"),
+          );
+        assert.equal(Array.from(resolutions).length, 2);
+        const owner = yield* projections.getThreadProjection(ownerThread);
+        assert.equal(owner.runtimeRequests[0]?.status, "pending");
+        assert.isUndefined(owner.runtimeRequests[0]?.decision);
+        const allowed = yield* projections.getThreadProjection(lookAllowedThread);
+        assert.equal(allowed.runtimeRequests[0]?.status, "resolved");
+        assert.equal(allowed.runtimeRequests[0]?.decision, "accept");
+        const denied = yield* projections.getThreadProjection(lookDeniedThread);
+        assert.equal(denied.runtimeRequests[0]?.status, "resolved");
+        assert.equal(denied.runtimeRequests[0]?.decision, "decline");
+        assert.isAtLeast(checked.length, 3);
+        assert.isTrue(
+          checked.some(
+            (entry) =>
+              entry.threadId === String(lookAllowedThread) &&
+              entry.toolName === "Bash" &&
+              typeof entry.toolInput === "object" &&
+              entry.toolInput !== null &&
+              (entry.toolInput as { readonly command?: unknown }).command ===
+                "git status --short --branch",
+          ),
+        );
+      }).pipe(Effect.provide(hookLayer(hook)), Effect.scoped);
+    }),
 );

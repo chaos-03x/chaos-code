@@ -1770,6 +1770,61 @@ describe("local connector host service", () => {
         }),
       ),
   );
+
+  it.effect(
+    "keeps a crashed pre-accept dispatch queued instead of advancing the Telegram cursor",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const mock = makeTelegramMock();
+          mock.setUpdates([telegramDmUpdate]);
+          let attempts = 0;
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              telegramTransport: mock.transport,
+              dispatchInboundEvent: () =>
+                Effect.suspend(() => {
+                  attempts += 1;
+                  return attempts === 1
+                    ? Effect.fail(
+                        new LocalConnectorHostError({
+                          operation: "testdispatch",
+                          detail: "dispatcher crashed before answering",
+                        }),
+                      )
+                    : Effect.succeed({ dispatched: true as const, replyText: "recovered reply" });
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-tg-crash-deferred");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "tg-crash-account",
+                botId: "bot-tg-crash-deferred",
+                platform: "telegram",
+                externalAccountId: "tg-bot-crash",
+                ownerExternalId: "777",
+              });
+              const first = yield* service.pollTelegramOnce("tg-crash-account");
+              const cursorAfterCrash = yield* service.getCursor("telegram", "tg-crash-account");
+              const second = yield* service.pollTelegramOnce("tg-crash-account");
+              const cursorAfterRecovery = yield* service.getCursor("telegram", "tg-crash-account");
+              return { first, second, cursorAfterCrash, cursorAfterRecovery };
+            }),
+          );
+
+          assert.strictEqual(result.first.events[0]?.botWorkCreated, false);
+          // The crashed dispatch leaves the cursor one update short, so Telegram redelivers it.
+          assert.strictEqual(result.cursorAfterCrash, 1000);
+          assert.strictEqual(result.second.events[0]?.botWorkCreated, true);
+          assert.strictEqual(result.cursorAfterRecovery, 1001);
+          assert.strictEqual(attempts, 2);
+          assert.lengthOf(mock.sends, 1);
+          assert.strictEqual(mock.sends[0]?.text, "recovered reply");
+        }),
+      ),
+  );
 });
 
 interface RecordedHttpRequest {
@@ -2050,8 +2105,9 @@ describe("local connector HTTP transports", () => {
           result.poll.events.map((event) => event.botWorkCreated),
           [false, false, true],
         );
-        // A plain refusal is consumed; only a dispatcher-declared retryable refusal stays queued.
-        assert.strictEqual(result.cursor, 1103);
+        // A plain refusal is consumed; a dispatcher crash before it answers is a pre-accept failure,
+        // so the cursor stops one update short and the message stays queued for redelivery.
+        assert.strictEqual(result.cursor, 1101);
         assert.strictEqual(sendRequestsTo(server, botToken).length, 1);
       }),
     ),

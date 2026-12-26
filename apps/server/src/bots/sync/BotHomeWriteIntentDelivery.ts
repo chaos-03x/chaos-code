@@ -75,6 +75,8 @@ export type BotHomeWritePushOutcome =
       readonly committed: false;
       readonly reason: "version_conflict";
       readonly currentVersion: number;
+      readonly currentRevision?: number;
+      readonly currentContent?: string;
     }
   | {
       readonly committed: false;
@@ -179,6 +181,8 @@ export const pushHomeWriteIntentToHome = Effect.fn(
       committed: false,
       reason: "version_conflict",
       currentVersion: result.currentVersion,
+      ...(result.currentRevision === undefined ? {} : { currentRevision: result.currentRevision }),
+      ...(result.currentContent === undefined ? {} : { currentContent: result.currentContent }),
     } as const;
   }
   if (result.reason === "authority_rejected") {
@@ -196,6 +200,8 @@ export type BotHomeWriteAttemptResult =
   | {
       readonly status: "conflict";
       readonly currentVersion: number;
+      readonly currentRevision?: number;
+      readonly currentContent?: string;
       readonly conflictReason: string;
     }
   | { readonly status: "rejected"; readonly lastError: string }
@@ -307,9 +313,10 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
             committedRevision: pushed.revision,
           });
           // Mirror H's committed revision into this machine's read-only snapshot copy so the next
-          // read sees what H accepted at the version H assigned.
+          // read sees what H accepted at the version H assigned. A strict revision guard keeps a
+          // replayed old write from rolling back a newer mirrored revision.
           const nowIso = DateTime.formatIso(yield* DateTime.now);
-          yield* sql`
+          const updated = yield* sql<{ readonly revision: number }>`
             INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
             VALUES (
               ${intent.botId}, ${intent.path}, ${intent.content},
@@ -319,22 +326,26 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
               content = excluded.content,
               updated_at = excluded.updated_at,
               revision = excluded.revision
+            WHERE excluded.revision > bot_home_files.revision
+            RETURNING revision
           `;
-          const changeTable = yield* sql<{ readonly name: string }>`
-            SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
-          `;
-          if (changeTable.length > 0) {
-            yield* sql`
-              INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
-              VALUES (
-                'home_file',
-                ${`${intent.botId}:${intent.path}`},
-                ${intent.botId},
-                ${pushed.revision},
-                0,
-                ${nowIso}
-              )
+          if (updated.length > 0) {
+            const changeTable = yield* sql<{ readonly name: string }>`
+              SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
             `;
+            if (changeTable.length > 0) {
+              yield* sql`
+                INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+                VALUES (
+                  'home_file',
+                  ${`${intent.botId}:${intent.path}`},
+                  ${intent.botId},
+                  ${pushed.revision},
+                  0,
+                  ${nowIso}
+                )
+              `;
+            }
           }
         }),
       ),
@@ -348,10 +359,54 @@ export const deliverHomeWriteIntentAttempt = Effect.fn(
 
   if (pushed.reason === "version_conflict") {
     const conflictReason = `Version conflict for "${intent.path}": baseVersion ${intent.baseVersion} is stale; the latest revision is ${pushed.currentVersion}. Read it again and retry with a new clientRequestId.`;
+    const currentRevision = pushed.currentRevision ?? pushed.currentVersion;
+    if (pushed.currentContent !== undefined) {
+      yield* input.database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            const updated = yield* sql<{ readonly revision: number }>`
+              INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+              VALUES (
+                ${intent.botId}, ${intent.path}, ${pushed.currentContent},
+                ${nowIso}, ${currentRevision}
+              )
+              ON CONFLICT(bot_id, path) DO UPDATE SET
+                content = excluded.content,
+                updated_at = excluded.updated_at,
+                revision = excluded.revision
+              WHERE excluded.revision > bot_home_files.revision
+              RETURNING revision
+            `;
+            if (updated.length > 0) {
+              const changeTable = yield* sql<{ readonly name: string }>`
+                SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+              `;
+              if (changeTable.length > 0) {
+                yield* sql`
+                  INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+                  VALUES (
+                    'home_file',
+                    ${`${intent.botId}:${intent.path}`},
+                    ${intent.botId},
+                    ${currentRevision},
+                    0,
+                    ${nowIso}
+                  )
+                `;
+              }
+            }
+          }),
+        )
+        .pipe(Effect.ignore);
+    }
     yield* recordAttempt({ status: "conflict", conflictReason });
     return {
       status: "conflict",
       currentVersion: pushed.currentVersion,
+      currentRevision,
+      ...(pushed.currentContent === undefined ? {} : { currentContent: pushed.currentContent }),
       conflictReason,
     } satisfies BotHomeWriteAttemptResult;
   }

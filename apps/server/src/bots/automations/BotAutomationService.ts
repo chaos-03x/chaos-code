@@ -1382,10 +1382,17 @@ const markRunDispatched = Effect.fn("BotAutomationService.markRunDispatched")(fu
       updated_at = ${nowIso},
       error_code = NULL,
       error_message = NULL
-    WHERE run_id = ${runId}
+    WHERE run_id = ${runId} AND status = 'dispatching'
     RETURNING *
   `;
-  return rows[0] === undefined ? null : rowToRun(rows[0]);
+  const updated = rows[0];
+  if (updated !== undefined) return rowToRun(updated);
+  // A run cancelled or settled while its dispatch was in flight must never be overwritten by the
+  // late receipt: return the row as it now stands so the caller reports the real state.
+  const current = yield* sql<RunRow>`
+    SELECT * FROM bot_automation_runs WHERE run_id = ${runId} LIMIT 1
+  `;
+  return current[0] === undefined ? null : rowToRun(current[0]);
 });
 
 const markRunNoted = Effect.fn("BotAutomationService.markRunNoted")(function* (

@@ -401,6 +401,21 @@ export interface BotHomePanelProps {
   readonly machines?: ReadonlyArray<BotMachineOption> | undefined;
 }
 
+/**
+ * The bound Bot the compact home must select itself, or null when it can render or wait.
+ * The desktop Sidebar is the usual selector; on a phone-width viewport its portal mounts after
+ * the panel, so the environment selection resets the earlier choice and nothing picks it back up.
+ */
+export function botHomeSelectionTarget(
+  controller: BotsControllerState,
+  boundBotId: BotId | null,
+): BotId | null {
+  if (boundBotId === null || controller.environmentId === null) return null;
+  if (controller.disabled || controller.status === "unavailable") return null;
+  if (controller.selectedBotId === boundBotId && controller.selectedBot !== null) return null;
+  return boundBotId;
+}
+
 export function BotHomePanel({
   threadRef,
   controller: controllerOverride,
@@ -453,6 +468,15 @@ export function BotHomePanel({
     void useBotsStore.getState().loadSuggestions(boundBotId);
   }, [boundBotId]);
 
+  // The compact Bot home can mount before the Sidebar selects its Bot (for example inside the
+  // mobile sheet portal), so it focuses the bound Bot itself once the environment is known.
+  const boundSelectionTarget = botHomeSelectionTarget(controller, boundBotId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- selects the bound Bot so the compact home leaves its loading state
+  useEffect(() => {
+    if (boundSelectionTarget === null) return;
+    void useBotsStore.getState().selectBot(boundSelectionTarget);
+  }, [boundSelectionTarget]);
+
   if (binding === null) {
     return (
       <section
@@ -504,7 +528,11 @@ export function BotHomePanel({
   const visibleOwnerEntries = showAllNeeds ? ownerEntries : ownerEntries.slice(0, 5);
   const hiddenNeedsCount = ownerEntries.length - visibleOwnerEntries.length;
   const activeItems = items.filter(
-    (item) => item.status !== "done" && item.status !== "cancelled" && item.status !== "needs_you",
+    (item) =>
+      item.status !== "done" &&
+      item.status !== "cancelled" &&
+      item.status !== "needs_you" &&
+      item.status !== "waiting",
   );
   const activeWorkers = workers.filter((worker) => {
     const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];

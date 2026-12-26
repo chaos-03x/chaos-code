@@ -1124,3 +1124,140 @@ it.effect(
       }).pipe(Effect.provide(outboxLayer(files))),
     ),
 );
+
+it.effect("a remote run-status lookup reconciles a crashed forward and promotes its handoff", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const action = makeAction({
+        actionId: "action-remote-handoff",
+        idempotencyKey: "idem-remote-handoff",
+        commandType: "handoff.notify",
+        targetEnvironmentId: "environment:remote",
+        payload: { handoffId: "handoff-remote", chatId: "chat-1" },
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-remote-handoff" });
+      yield* outbox.markDispatchedUnknown(action.actionId, {
+        leaseId: "lease-remote-handoff",
+        commandId: `command:bot:outbox:${action.actionId}`,
+        targetThreadId,
+      });
+      const delivered: Array<string> = [];
+      const lookups: Array<string> = [];
+      const service = BotExecutionService.makeBotExecutionService({
+        environmentId,
+        outbox,
+        receipts,
+        handoffs: {
+          markHandoffDelivered: (handoffId) =>
+            Effect.sync(() => {
+              delivered.push(handoffId);
+              return {
+                handoffId,
+                delivered: true,
+                status: "completed" as const,
+                sessionId: null,
+                reason: null,
+              };
+            }),
+        },
+        lookupRemoteReceipt: ({ targetEnvironmentId, commandId }) =>
+          Effect.sync(() => {
+            lookups.push(`${targetEnvironmentId}:${commandId}`);
+            return {
+              kind: "found" as const,
+              receipt: {
+                commandId: CommandId.make(commandId),
+                threadId: ThreadId.make(targetThreadId),
+                commandType: "handoff.notify",
+                acceptedAt: DateTime.makeUnsafe(0),
+                resultSequence: 4,
+                status: "accepted" as const,
+                error: null,
+              },
+            };
+          }),
+        listActiveBots: () => Effect.succeed([]),
+        resolveTarget: () => Effect.succeed({ kind: "rejected" as const, reason: "unused" }),
+        dispatch: () => Effect.die("a reconciled row must never dispatch again"),
+      });
+      const reconciled = yield* service.reconcileUnknownActions();
+      const stored = Option.getOrThrow(yield* outbox.get(action.actionId));
+      assert.equal(
+        reconciled.reconciled,
+        1,
+        JSON.stringify({ lookups, status: stored.status, lastError: stored.lastError }),
+      );
+      assert.deepEqual(lookups, [`environment:remote:command:bot:outbox:${action.actionId}`]);
+      assert.equal(stored.status, "completed");
+      assert.equal(stored.receiptSequence, 4);
+      assert.deepEqual(delivered, ["handoff-remote"]);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);
+
+it.effect("a synthetic forwarded acceptance still promotes its handoff", () =>
+  withFiles((files) =>
+    Effect.gen(function* () {
+      const outbox = yield* BotActionOutbox.BotActionOutbox;
+      const action = makeAction({
+        actionId: "action-synthetic-handoff",
+        idempotencyKey: "idem-synthetic-handoff",
+        commandType: "handoff.notify",
+        targetEnvironmentId: "environment:remote",
+        payload: { text: "handed off", handoffId: "handoff-synthetic" },
+      });
+      yield* outbox.enqueueWithBusinessEffect(action, Effect.void);
+      yield* outbox.claimPending(action.actionId, 1, { leaseId: "lease-synthetic" });
+      const commandId = `command:bot:outbox:${action.actionId}`;
+      yield* outbox.markDispatchedUnknown(action.actionId, {
+        leaseId: "lease-synthetic",
+        commandId,
+        targetThreadId,
+      });
+      const accepted = yield* outbox.reconcileWithTargetReceipt(
+        action.actionId,
+        "environment:remote",
+        () =>
+          Effect.succeed({
+            state: "found" as const,
+            receipt: {
+              commandId,
+              commandType: "handoff.notify",
+              targetThreadId,
+              receiptSequence: 2,
+              status: "accepted" as const,
+              error: null,
+              environmentId: "environment:remote",
+              acceptedAt: DateTime.formatIso(DateTime.makeUnsafe(0)),
+              receiptJson: "{}",
+              runId: "run:synthetic",
+            },
+          }),
+      );
+      assert.equal(accepted.status, "accepted");
+      const delivered: Array<string> = [];
+      const promoted = yield* BotExecutionService.promoteAcceptedHandoffAction({
+        outbox,
+        handoffs: {
+          markHandoffDelivered: (handoffId) =>
+            Effect.sync(() => {
+              delivered.push(handoffId);
+              return {
+                handoffId,
+                delivered: true,
+                status: "completed" as const,
+                sessionId: null,
+                reason: null,
+              };
+            }),
+        },
+        action: accepted,
+      });
+      assert.equal(promoted.status, "completed");
+      assert.deepEqual(delivered, ["handoff-synthetic"]);
+    }).pipe(Effect.provide(outboxLayer(files))),
+  ),
+);

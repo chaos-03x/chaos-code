@@ -431,6 +431,13 @@ export interface BotSwitchPeerHttpHandlerOptions {
   readonly ensureLocalChat?: (
     input: BotSwitchPeerEnsureChatInput,
   ) => Effect.Effect<BotSwitchPeerEnsureChatResult, BotSwitchPeerError>;
+  /**
+   * Provisions the target-side thread control and work binding for a worker launched on this
+   * machine by its Home authority, so its first bot tool call can resolve and report.
+   */
+  readonly provisionLocalWorker?: (
+    input: BotSwitchPeerProvisionWorkerInput,
+  ) => Effect.Effect<BotSwitchPeerProvisionWorkerResult, BotSwitchPeerError>;
 }
 
 export interface BotSwitchPeerActivateLocalCoordinatorInput {
@@ -638,11 +645,14 @@ export type BotSwitchPeerHomeWriteIntentResult =
       readonly committed: false;
       readonly reason: "version_conflict";
       readonly currentVersion: number;
+      readonly currentRevision?: number;
+      readonly currentContent?: string;
     }
   | { readonly committed: false; readonly reason: "authority_rejected"; readonly detail: string };
 
 /** Every bot MCP operation H owns and an executor may proxy to it over a peer link. */
 export const BOT_HOME_MCP_OPERATIONS = [
+  "memory.read",
   "memory.undo",
   "chat.list",
   "chat.open",
@@ -719,6 +729,50 @@ export interface BotSwitchPeerEnsureChatResult {
   readonly generation: number;
 }
 
+export interface BotSwitchPeerProvisionWorkerInput {
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly switchId: string;
+  readonly epoch: number;
+  readonly threadId: string;
+  readonly bindingId: string;
+  readonly controlVersion: number;
+  /** The verified request issuer: the Home authority this worker reports to. */
+  readonly homeMachineId: string;
+  /** The authenticated peer session's `penv` claim, checked against the issuer. */
+  readonly peerEnvironmentId?: string;
+}
+
+export interface BotSwitchPeerProvisionWorkerResult {
+  readonly provisioned: true;
+  readonly machineId: string;
+  readonly botId: string;
+  readonly threadId: string;
+  readonly bindingId: string;
+  readonly controlVersion: number;
+  readonly homeMachineId: string;
+}
+
+export const BotSwitchPeerProvisionWorkerInputSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  switchId: Schema.String,
+  epoch: Schema.Int,
+  threadId: Schema.String,
+  bindingId: Schema.String,
+  controlVersion: Schema.Int,
+});
+
+export const BotSwitchPeerProvisionWorkerResultSchema = Schema.Struct({
+  provisioned: Schema.Literal(true),
+  machineId: Schema.String,
+  botId: Schema.String,
+  threadId: Schema.String,
+  bindingId: Schema.String,
+  controlVersion: Schema.Int,
+  homeMachineId: Schema.String,
+});
+
 export const BotSwitchPeerHomeMcpInputSchema = Schema.Struct({
   botId: Schema.String,
   operation: BotHomeMcpOperationSchema,
@@ -792,12 +846,17 @@ export interface BotSwitchPeerHttpRequest {
       | "home-mcp"
       | "ensure-chat"
       | "run-status"
-      | "interrupt-run";
+      | "interrupt-run"
+      | "provision-worker";
     readonly switchId: string;
     readonly issuer: string;
     readonly expiresAt: number;
     /** The request's epoch, which ties a run-scoped request to one coordinator generation. */
     readonly epoch: number;
+    /** The verified request's bot and, for scoped routes, the thread and command it names. */
+    readonly botId?: string | undefined;
+    readonly threadId?: string | undefined;
+    readonly commandId?: string | undefined;
   };
 }
 
@@ -823,6 +882,7 @@ export const BOT_SWITCH_EXECUTE_TURN_PATH = "/bot-switch/execute-turn";
 export const BOT_SWITCH_HOME_WRITE_PATH = "/bot-switch/home-write";
 export const BOT_SWITCH_HOME_MCP_PATH = "/bot-switch/home-mcp";
 export const BOT_SWITCH_ENSURE_CHAT_PATH = "/bot-switch/ensure-chat";
+export const BOT_SWITCH_PROVISION_WORKER_PATH = "/bot-switch/provision-worker";
 /**
  * Read-only pull of a business execution's native status and projection (spec §18.1). H never
  * accepts a pushed result: it asks the executor that owns the run, over the same authenticated peer
@@ -2354,6 +2414,16 @@ const EnsureChatRequestPayloadSchema = Schema.Struct({
   switchId: Schema.String,
 });
 
+const ProvisionWorkerRequestPayloadSchema = Schema.Struct({
+  targetMachineId: Schema.String,
+  botId: Schema.String,
+  switchId: Schema.String,
+  epoch: Schema.Int,
+  threadId: Schema.String,
+  bindingId: Schema.String,
+  controlVersion: Schema.Int,
+});
+
 const encodeJsonPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const decodeProbeRequestPayload = Schema.decodeUnknownOption(
@@ -2397,6 +2467,9 @@ const decodeHomeMcpRequestPayload = Schema.decodeUnknownOption(
 );
 const decodeEnsureChatRequestPayload = Schema.decodeUnknownOption(
   Schema.fromJsonString(EnsureChatRequestPayloadSchema),
+);
+const decodeProvisionWorkerRequestPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ProvisionWorkerRequestPayloadSchema),
 );
 
 const peerHttpResponse = (status: number, body: unknown): BotSwitchPeerHttpResponse => ({
@@ -2537,6 +2610,9 @@ const peerHttpFailure = (
       if (error.code === "ensure_chat_handler_not_configured") {
         return peerHttpResponse(501, { error: "ensure_chat_handler_not_configured" });
       }
+      if (error.code === "provision_worker_handler_not_configured") {
+        return peerHttpResponse(501, { error: "provision_worker_handler_not_configured" });
+      }
       if (error.code === "target_chat_missing") {
         return peerHttpResponse(409, { error: "target_chat_missing", reason: error.reason });
       }
@@ -2613,7 +2689,7 @@ export const createBotSwitchPeerHttpHandler = (
    */
   const requireVerifiedRequest = (
     request: BotSwitchPeerHttpRequest,
-    purpose: "run-status" | "interrupt-run" | "home-mcp" | "ensure-chat",
+    purpose: "run-status" | "interrupt-run" | "home-mcp" | "ensure-chat" | "provision-worker",
   ): NonNullable<BotSwitchPeerHttpRequest["verifiedRequest"]> | BotSwitchPeerHttpResponse => {
     if (request.authenticatedPeer?.peerEnvironmentId === undefined) {
       return peerHttpResponse(403, { error: "peer_identity_required" });
@@ -3203,6 +3279,10 @@ export const createBotSwitchPeerHttpHandler = (
           committed: false,
           reason: "version_conflict",
           currentVersion: result.currentVersion,
+          ...(result.currentRevision === undefined
+            ? {}
+            : { currentRevision: result.currentRevision }),
+          ...(result.currentContent === undefined ? {} : { currentContent: result.currentContent }),
         });
       }
       return peerHttpResponse(200, {
@@ -3346,6 +3426,63 @@ export const createBotSwitchPeerHttpHandler = (
           : {}),
         expectedEpoch: payload.expectedEpoch,
         switchId: payload.switchId,
+      });
+      return peerHttpResponse(200, result);
+    }
+
+    if (pathname === BOT_SWITCH_PROVISION_WORKER_PATH) {
+      const input = decodeProvisionWorkerRequestPayload(request.body);
+      if (Options.isNone(input)) return peerHttpResponse(400, { error: "invalid_request" });
+      const payload = input.value;
+      if (payload.targetMachineId !== options.machineId) {
+        return peerHttpResponse(409, { error: "wrong_machine" });
+      }
+      const unsafeBotId = rejectUnsafeBotId(payload.botId);
+      if (unsafeBotId !== null) return unsafeBotId;
+      if (
+        !Number.isInteger(payload.epoch) ||
+        payload.epoch < 1 ||
+        !Number.isInteger(payload.controlVersion) ||
+        payload.controlVersion < 0 ||
+        payload.switchId.trim().length === 0 ||
+        !isBotSwitchPeerIdSafe(payload.threadId) ||
+        !isBotSwitchPeerIdSafe(payload.bindingId)
+      ) {
+        return peerHttpResponse(400, { error: "invalid_request" });
+      }
+      const verifiedRequest = requireVerifiedRequest(request, "provision-worker");
+      if (isPeerResponse(verifiedRequest)) return verifiedRequest;
+      const peerEnvironmentId = request.authenticatedPeer?.peerEnvironmentId;
+      if (peerEnvironmentId === undefined || peerEnvironmentId !== verifiedRequest.issuer) {
+        return peerHttpResponse(403, {
+          error: "request_invalid",
+          message: "The provision-worker request issuer does not match this peer link session.",
+        });
+      }
+      if (
+        verifiedRequest.botId !== payload.botId ||
+        verifiedRequest.switchId !== payload.switchId ||
+        verifiedRequest.epoch !== payload.epoch ||
+        verifiedRequest.threadId !== payload.threadId
+      ) {
+        return peerHttpResponse(403, {
+          error: "request_invalid",
+          message: "The verified request does not match this provision-worker operation's scope.",
+        });
+      }
+      if (options.provisionLocalWorker === undefined) {
+        return peerHttpResponse(501, { error: "provision_worker_handler_not_configured" });
+      }
+      const result = yield* options.provisionLocalWorker({
+        targetMachineId: payload.targetMachineId,
+        botId: payload.botId,
+        switchId: payload.switchId,
+        epoch: payload.epoch,
+        threadId: payload.threadId,
+        bindingId: payload.bindingId,
+        controlVersion: payload.controlVersion,
+        homeMachineId: verifiedRequest.issuer,
+        peerEnvironmentId,
       });
       return peerHttpResponse(200, result);
     }

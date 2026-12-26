@@ -11,10 +11,10 @@ import {
   EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
-  PeerLinkError,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
   ServerProvider,
   ThreadId,
@@ -213,6 +213,12 @@ interface RuntimeHarnessState {
   readonly remotePeer: {
     readonly threads: Map<string, { readonly threadId: ThreadId; readonly runId: RunId }>;
     readonly launches: Array<{ readonly key: string; readonly params: Record<string, unknown> }>;
+    readonly sends: Array<{
+      readonly key: string;
+      readonly params: Record<string, unknown>;
+      readonly threadId: ThreadId;
+    }>;
+    readonly provisions: Array<Record<string, unknown>>;
     readonly attempts: Array<{
       readonly key: string;
       readonly environmentId: EnvironmentId;
@@ -231,6 +237,8 @@ const makeRuntimeHarnessState = (): RuntimeHarnessState => ({
   remotePeer: {
     threads: new Map(),
     launches: [],
+    sends: [],
+    provisions: [],
     attempts: [],
     disconnectAfterCreate: false,
     nextId: 0,
@@ -494,11 +502,11 @@ const layerFakePeerForwarding = (
             }),
           );
         }
-        if (tool.name !== "t3_thread_launch") {
+        if (tool.name !== "t3_thread_launch" && tool.name !== "t3_thread_send") {
           return Effect.fail(
             new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: `The fake remote peer only handles t3_thread_launch, not ${tool.name}.`,
+              message: `The fake remote peer only handles t3_thread_launch and t3_thread_send, not ${tool.name}.`,
             }),
           );
         }
@@ -508,6 +516,28 @@ const layerFakePeerForwarding = (
           .update(`${scope.requestNamespace}\n${clientRequestId}`, "utf8")
           .digest("hex")}`;
         runtimeState.remotePeer.attempts.push({ key, environmentId, toolName: tool.name });
+        if (tool.name === "t3_thread_send") {
+          const threadId = String(record["threadId"] ?? "");
+          const thread = [...runtimeState.remotePeer.threads.values()].find(
+            (entry) => String(entry.threadId) === threadId,
+          );
+          if (thread === undefined) {
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: `The fake remote peer has no thread ${threadId}.`,
+              }),
+            );
+          }
+          runtimeState.remotePeer.sends.push({ key, params: record, threadId: thread.threadId });
+          return Effect.succeed({
+            threadId: thread.threadId,
+            messageId: MessageId.make(`message:remote-peer:${runtimeState.remotePeer.nextId}`),
+            runId: thread.runId,
+            status: "running",
+            delivery: "queued",
+          } as never);
+        }
         const existing = runtimeState.remotePeer.threads.get(key);
         if (existing !== undefined) {
           return Effect.succeed({
@@ -518,8 +548,8 @@ const layerFakePeerForwarding = (
                 : "project:remote-peer-scratch",
             ),
             modelSelection: { instanceId: providerInstanceId, model: "mock-model" },
-            runId: existing.runId,
-            status: "running",
+            runId: null,
+            status: null,
           } as never);
         }
         runtimeState.remotePeer.nextId += 1;
@@ -547,8 +577,8 @@ const layerFakePeerForwarding = (
               : "project:remote-peer-scratch",
           ),
           modelSelection: { instanceId: providerInstanceId, model: "mock-model" },
-          runId: created.runId,
-          status: "running",
+          runId: null,
+          status: null,
         } as never);
       }) as PeerForwarding.PeerForwarding["Service"]["call"],
       readThread: () =>
@@ -565,6 +595,44 @@ const layerFakePeerForwarding = (
         }),
     }),
   );
+
+const layerFakePeerLinks = (runtimeState: RuntimeHarnessState) =>
+  Layer.succeed(PeerLinks.PeerLinks, {
+    resolve: (target: EnvironmentId) =>
+      Effect.succeed({
+        link: {},
+        url: `http://${String(target).toLowerCase()}.test`,
+        token: "fake-peer-token",
+        capabilities: {},
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const body =
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as Record<string, unknown>)
+              : {};
+          if (url.pathname === "/bot-switch/provision-worker") {
+            runtimeState.remotePeer.provisions.push(body);
+            return new Response(
+              JSON.stringify({
+                provisioned: true,
+                machineId: body["targetMachineId"],
+                botId: body["botId"],
+                threadId: body["threadId"],
+                bindingId: body["bindingId"],
+                controlVersion: body["controlVersion"],
+                homeMachineId: (body["request"] as { readonly issuer?: unknown } | undefined)
+                  ?.issuer,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ error: "not_found" }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }) as typeof fetch,
+      }),
+  } as unknown as PeerLinks.PeerLinks["Service"]);
 
 const layerRuntimeHarness = (
   stateDir: string,
@@ -585,6 +653,7 @@ const layerRuntimeHarness = (
       layerConversationTestSupport({ launchControl: options?.launchControl }, runtimeState),
     ),
     Layer.provideMerge(layerFakePeerForwarding(runtimeState)),
+    Layer.provideMerge(layerFakePeerLinks(runtimeState)),
     Layer.orDie,
   );
 
@@ -1285,54 +1354,56 @@ const withRemoteBotMachines = <A, E>(
     const forwardedPaths: Array<string> = [];
     const hState = makeRuntimeHarnessState();
     const bState = makeRuntimeHarnessState();
-    const noPeerLinks = {
-      resolve: () =>
-        Effect.fail(
-          new PeerLinkError({
-            reason: "unreachable",
-            message: "no peer link configured for this test",
+    const handlers: Record<string, (request: Request) => Promise<Response>> = {};
+    const makePeerFetch =
+      (recordForwardedPath: boolean): typeof fetch =>
+      (input: string | URL | Request, init?: RequestInit) => {
+        const target = String(input);
+        const url = new URL(target);
+        if (recordForwardedPath) forwardedPaths.push(url.pathname);
+        const handler = handlers[url.hostname];
+        if (handler === undefined) {
+          return Promise.reject(new Error(`no machine answers at ${url.hostname}`));
+        }
+        return handler(
+          new Request(target, {
+            method: init?.method ?? "POST",
+            headers: new Headers(init?.headers as Record<string, string> | undefined),
+            body: init?.body ?? null,
           }),
-        ),
+        );
+      };
+    const hPeerLinks = {
+      resolve: (target: EnvironmentId) =>
+        Effect.succeed({
+          link: {},
+          url: `http://${String(target).toLowerCase()}.test`,
+          token: String(REMOTE_MACHINE_H),
+          fetchImpl: makePeerFetch(false),
+          capabilities: {},
+        }),
     } as unknown as PeerLinks.PeerLinks["Service"];
     const h = yield* buildRemoteMachine(
       hDir,
       REMOTE_MACHINE_H,
       hState,
-      noPeerLinks,
+      hPeerLinks,
       new Set([String(REMOTE_MACHINE_B), String(REMOTE_MACHINE_H)]),
     );
     const hWeb = HttpRouter.toWebHandler(
       BotSwitchPeerHttp.layer.pipe(Layer.provideMerge(Layer.succeedContext(h.baseContext))),
       { disableLogger: true },
     );
-    const handlers: Record<string, (request: Request) => Promise<Response>> = {
-      [`${String(REMOTE_MACHINE_H).toLowerCase()}.test`]: hWeb.handler as unknown as (
-        request: Request,
-      ) => Promise<Response>,
-    };
-    const bPeerFetch = ((input: string | URL | Request, init?: RequestInit) => {
-      const target = String(input);
-      const url = new URL(target);
-      forwardedPaths.push(url.pathname);
-      const handler = handlers[url.hostname];
-      if (handler === undefined) {
-        return Promise.reject(new Error(`no machine answers at ${url.hostname}`));
-      }
-      return handler(
-        new Request(target, {
-          method: init?.method ?? "POST",
-          headers: new Headers(init?.headers as Record<string, string> | undefined),
-          body: init?.body ?? null,
-        }),
-      );
-    }) as typeof fetch;
+    handlers[`${String(REMOTE_MACHINE_H).toLowerCase()}.test`] = hWeb.handler as unknown as (
+      request: Request,
+    ) => Promise<Response>;
     const defaultBPeerLinks = {
       resolve: (target: EnvironmentId) =>
         Effect.succeed({
           link: {},
           url: `http://${String(target).toLowerCase()}.test`,
           token: String(REMOTE_MACHINE_B),
-          fetchImpl: bPeerFetch,
+          fetchImpl: makePeerFetch(true),
           capabilities: {},
         }),
     } as unknown as PeerLinks.PeerLinks["Service"];
@@ -1343,10 +1414,18 @@ const withRemoteBotMachines = <A, E>(
       options?.bPeerLinks ?? defaultBPeerLinks,
       new Set([String(REMOTE_PEER_ENVIRONMENT_ID), String(REMOTE_MACHINE_H)]),
     );
+    const bWeb = HttpRouter.toWebHandler(
+      BotSwitchPeerHttp.layer.pipe(Layer.provideMerge(Layer.succeedContext(b.baseContext))),
+      { disableLogger: true },
+    );
+    handlers[`${String(REMOTE_MACHINE_B).toLowerCase()}.test`] = bWeb.handler as unknown as (
+      request: Request,
+    ) => Promise<Response>;
     return yield* use({ b, h, forwardedPaths }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
           yield* Effect.promise(() => hWeb.dispose()).pipe(Effect.ignore);
+          yield* Effect.promise(() => bWeb.dispose()).pipe(Effect.ignore);
           yield* BotRuntimeLayer.makeBotStateDirWritable(bDir).pipe(Effect.ignore);
           yield* BotRuntimeLayer.makeBotStateDirWritable(hDir).pipe(Effect.ignore);
           yield* fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore);
@@ -6756,14 +6835,30 @@ it.effect(
         expect(runtime.remotePeer.launches).toHaveLength(1);
         const launch = runtime.remotePeer.launches[0];
         if (launch === undefined) throw new Error("expected one remote launch");
-        expect(launch.params).toMatchObject({
-          scratch: true,
-          message: "Start the worker",
-        });
+        expect(launch.params).toMatchObject({ scratch: true });
+        expect(launch.params["message"]).toBeUndefined();
         expect(String(launch.params["clientRequestId"] ?? "")).toMatch(
           /^bot-worker-launch:[0-9a-f]{64}$/,
         );
-        expect(String(content["remoteCommandKey"] ?? "")).toBe(launch.key);
+        expect(runtime.remotePeer.sends).toHaveLength(1);
+        const send = runtime.remotePeer.sends[0];
+        if (send === undefined) throw new Error("expected one remote send");
+        expect(send.params).toMatchObject({
+          threadId: peerThreadId,
+          message: "Start the worker",
+        });
+        expect(String(send.params["clientRequestId"] ?? "")).toMatch(
+          /^bot-worker-send:[0-9a-f]{64}$/,
+        );
+        expect(runtime.remotePeer.provisions).toHaveLength(1);
+        expect(runtime.remotePeer.provisions[0]).toMatchObject({
+          targetMachineId: String(peerEnvironmentId),
+          botId: String(content["botId"] ?? botId),
+          threadId: peerThreadId,
+          bindingId: String(content["bindingId"] ?? ""),
+          controlVersion: Number(content["controlVersion"] ?? 0),
+        });
+        expect(String(content["remoteCommandKey"] ?? "")).toBe(send.key);
         expect(String(content["remoteCommandKey"] ?? "")).toMatch(/^fwd:[0-9a-f]{64}$/);
         expect(runtime.threadLaunches).toHaveLength(0);
 
@@ -6801,7 +6896,7 @@ it.effect(
           target_environment_id: "env-remote-peer",
           worker_thread_id: peerThreadId,
           remote_thread_key: peerThreadId,
-          remote_command_key: launch.key,
+          remote_command_key: send.key,
           dispatch_status: "launched",
         });
         expect(String(rows[0]?.remote_run_id ?? "")).toMatch(/^run:remote-peer-/);
@@ -6846,9 +6941,14 @@ it.effect(
           projectId: "project:remote-worktree",
           modelSelection: selection,
           workspaceStrategy: { type: "worktree", branch: "feature/remote-worker" },
+        });
+        expect(launch.params["message"]).toBeUndefined();
+        expect(launch.params["scratch"]).toBeUndefined();
+        const send = runtime.remotePeer.sends[0];
+        if (send === undefined) throw new Error("expected one remote send");
+        expect(send.params).toMatchObject({
           message: "Run in a remote worktree",
         });
-        expect(launch.params["scratch"]).toBeUndefined();
 
         const scratchRejected = yield* callTool(
           "bot_worker_dispatch",
@@ -6872,7 +6972,8 @@ it.effect(
           "worktree isolation requires a bound or specified git project",
         );
         expect(runtime.remotePeer.launches).toHaveLength(1);
-        expect(runtime.remotePeer.attempts).toHaveLength(1);
+        expect(runtime.remotePeer.attempts).toHaveLength(2);
+        expect(runtime.remotePeer.sends).toHaveLength(1);
       }),
     ),
 );
@@ -6889,6 +6990,8 @@ it.live(
           .createItem({ botId, chatId, title: "Trusted remote worker" })
           .pipe(Effect.provideContext(h.baseContext));
         h.runtimeState.remotePeer.launches.splice(0);
+        h.runtimeState.remotePeer.sends.splice(0);
+        h.runtimeState.remotePeer.provisions.splice(0);
         h.runtimeState.remotePeer.attempts.splice(0);
         const selection = { instanceId: providerInstanceId, model: "mock-model" };
         const result = yield* h.executeTrustedHomeMcp(
@@ -6922,11 +7025,33 @@ it.live(
           projectId: "project:trusted-remote",
           modelSelection: selection,
           workspaceStrategy: { type: "worktree", branch: "feature/trusted-remote" },
-          message: "Dispatch through trusted Home MCP",
         });
+        expect(launch.params["message"]).toBeUndefined();
         expect(String(launch.params["clientRequestId"] ?? "")).toMatch(
           /^bot-worker-launch:[0-9a-f]{64}$/,
         );
+        const send = h.runtimeState.remotePeer.sends[0];
+        if (send === undefined) throw new Error("expected one remote send");
+        expect(send.params).toMatchObject({ message: "Dispatch through trusted Home MCP" });
+        const launchedThread = [...h.runtimeState.remotePeer.threads.values()][0];
+        if (launchedThread === undefined) throw new Error("expected one remote thread");
+        const bControl = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly state: string;
+                readonly bot_id: string | null;
+              }>`
+              SELECT state, bot_id
+              FROM bot_thread_control
+              WHERE environment_id = ${String(REMOTE_MACHINE_B)}
+                AND thread_id = ${String(launchedThread.threadId)}
+              LIMIT 1
+            `,
+          ),
+        );
+        expect(bControl[0]).toMatchObject({ state: "bot_managed", bot_id: botId });
         expect(yield* countWorkers(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
       }),
     ),
@@ -7019,6 +7144,8 @@ it.effect(
 
         const recovered = yield* callTool("bot_worker_dispatch", args, boundScope);
         expect(recovered.isError).toBe(false);
+        const send = runtime.remotePeer.sends[0];
+        if (send === undefined) throw new Error("expected one remote send");
         const content = recovered.structuredContent as Record<string, unknown>;
         expect(content).toMatchObject({
           workerId,
@@ -7026,14 +7153,17 @@ it.effect(
           targetEnvironmentId: peerEnvironmentId,
           dispatchStatus: "launched",
           remoteThreadKey: remoteThread.threadId,
-          remoteCommandKey: launch.key,
+          remoteCommandKey: send.key,
           replayed: false,
         });
 
-        // The retry sent the same forwarded request key; the peer replayed its created thread.
-        expect(runtime.remotePeer.attempts).toHaveLength(2);
+        // The retry sent the same forwarded launch key; the peer replayed its created thread, the
+        // target got provisioned, and the prompt went out through t3_thread_send.
+        expect(runtime.remotePeer.attempts).toHaveLength(3);
         expect(runtime.remotePeer.attempts[0]?.key).toBe(launch.key);
         expect(runtime.remotePeer.attempts[1]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.attempts[2]?.key).toBe(send.key);
+        expect(runtime.remotePeer.provisions).toHaveLength(1);
         expect(runtime.remotePeer.launches).toHaveLength(1);
         expect(runtime.remotePeer.threads.size).toBe(1);
 
@@ -7043,7 +7173,7 @@ it.effect(
           worker_id: workerId,
           dispatch_id: "remote-disconnect-retry",
           worker_thread_id: remoteThread.threadId,
-          remote_command_key: launch.key,
+          remote_command_key: send.key,
           remote_run_id: remoteThread.runId,
           dispatch_status: "launched",
         });
@@ -7160,9 +7290,13 @@ it.effect(
           remoteThreadKey: remoteThread.threadId,
           targetEnvironmentId: peerEnvironmentId,
         });
-        expect(runtime.remotePeer.attempts).toHaveLength(2);
+        const send = runtime.remotePeer.sends[0];
+        if (send === undefined) throw new Error("expected one remote send");
+        expect(runtime.remotePeer.attempts).toHaveLength(3);
         expect(runtime.remotePeer.attempts[0]?.key).toBe(launch.key);
         expect(runtime.remotePeer.attempts[1]?.key).toBe(launch.key);
+        expect(runtime.remotePeer.attempts[2]?.key).toBe(send.key);
+        expect(runtime.remotePeer.provisions).toHaveLength(1);
         expect(runtime.remotePeer.launches).toHaveLength(1);
         expect(runtime.remotePeer.threads.size).toBe(1);
         const afterReplay = yield* selectWorkers();
@@ -7988,17 +8122,65 @@ it.live(
         });
         expect(dispatchContent.workerThreadId).toBeTruthy();
 
-        const bStore = yield* Effect.service(ThreadControlStore.ThreadControlStore).pipe(
-          Effect.provideContext(b.baseContext),
-        );
         const workerThreadId = ThreadId.make(dispatchContent.workerThreadId);
-        const workerControl = yield* bStore.bindToBot(
-          REMOTE_MACHINE_B,
-          workerThreadId,
-          botId,
-          dispatchContent.bindingId,
-          0,
+        // Fault fix FA-H2: the remote worker dispatch provisioned B's own thread control and
+        // placeholder work binding over /bot-switch/provision-worker, before the prompt ran.
+        const provisionedControl = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly state: string;
+                readonly bot_id: string | null;
+                readonly binding_id: string | null;
+                readonly control_version: number;
+              }>`
+              SELECT state, bot_id, binding_id, control_version
+              FROM bot_thread_control
+              WHERE environment_id = ${String(REMOTE_MACHINE_B)}
+                AND thread_id = ${String(workerThreadId)}
+              LIMIT 1
+            `,
+          ),
         );
+        expect(provisionedControl[0]).toMatchObject({
+          state: "bot_managed",
+          bot_id: botId,
+          binding_id: dispatchContent.bindingId,
+          control_version: dispatchContent.controlVersion,
+        });
+        const provisionedBinding = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly role_kind: string;
+                readonly binding_id: string;
+                readonly status: string;
+                readonly bot_epoch: number;
+                readonly control_version: number;
+              }>`
+              SELECT role_kind, binding_id, status, bot_epoch, control_version
+              FROM bot_session_bindings
+              WHERE bot_id = ${botId}
+                AND environment_id = ${String(REMOTE_MACHINE_B)}
+                AND thread_id = ${String(workerThreadId)}
+                AND role_kind = 'work'
+                AND status = 'active'
+              ORDER BY updated_at DESC
+              LIMIT 1
+            `,
+          ),
+        );
+        expect(provisionedBinding[0]).toMatchObject({
+          role_kind: "work",
+          binding_id: dispatchContent.bindingId,
+          status: "active",
+          bot_epoch: REMOTE_EPOCH,
+          control_version: dispatchContent.controlVersion,
+        });
+        // The first real provider session pins its active work binding (onSessionPrepared) and
+        // can immediately report through B's session resolution to Home.
         const workerSessionId = "session-worker-remote";
         yield* bindSession({
           botId,
@@ -8008,7 +8190,7 @@ it.live(
           bindingId: dispatchContent.bindingId,
           epoch: REMOTE_EPOCH,
           environmentId: REMOTE_MACHINE_B,
-          controlVersion: workerControl.controlVersion,
+          controlVersion: dispatchContent.controlVersion,
         }).pipe(Effect.provideContext(b.baseContext));
         const workerScope: McpInvocationContext.McpInvocationScope = {
           ...threadScope(workerThreadId, workerSessionId),
@@ -8059,6 +8241,151 @@ it.live(
         expect(yield* countWorkers(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
         expect(yield* countSuggestions(botId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
         expect(yield* countItemComments(itemId).pipe(Effect.provideContext(b.baseContext))).toBe(0);
+      }),
+    ),
+);
+
+it.live(
+  "a remote worker launched on B is provisioned on B and can immediately report through B to H",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-worker-provision";
+        const chatId = "chat-remote-worker-provision";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        const item = yield* h.repository
+          .createItem({ botId, chatId, title: "Worker provisioned on B" })
+          .pipe(Effect.provideContext(h.baseContext));
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const dispatched = yield* b.callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "worker-provision-report",
+            itemId: item.itemId,
+            chatId,
+            payload: { prompt: "Run and report from B" },
+          },
+          bScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        const content = dispatched.structuredContent as {
+          workerId: string;
+          workerThreadId: string;
+          bindingId: string;
+          controlVersion: number;
+          targetEnvironmentId: string;
+          dispatchStatus: string;
+        };
+        expect(content).toMatchObject({
+          targetEnvironmentId: String(REMOTE_MACHINE_B),
+          dispatchStatus: "launched",
+        });
+        const workerThreadId = ThreadId.make(content.workerThreadId);
+        const controlRows = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly state: string;
+                readonly bot_id: string | null;
+                readonly binding_id: string | null;
+                readonly control_version: number;
+              }>`
+              SELECT state, bot_id, binding_id, control_version
+              FROM bot_thread_control
+              WHERE environment_id = ${String(REMOTE_MACHINE_B)}
+                AND thread_id = ${String(workerThreadId)}
+              LIMIT 1
+            `,
+          ),
+        );
+        expect(controlRows[0]).toMatchObject({
+          state: "bot_managed",
+          bot_id: botId,
+          binding_id: content.bindingId,
+          control_version: content.controlVersion,
+        });
+        const bindingRows = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly role_kind: string;
+                readonly binding_id: string;
+                readonly status: string;
+                readonly bot_epoch: number;
+                readonly control_version: number;
+              }>`
+              SELECT role_kind, binding_id, status, bot_epoch, control_version
+              FROM bot_session_bindings
+              WHERE bot_id = ${botId}
+                AND environment_id = ${String(REMOTE_MACHINE_B)}
+                AND thread_id = ${String(workerThreadId)}
+                AND role_kind = 'work'
+                AND status = 'active'
+              ORDER BY updated_at DESC
+              LIMIT 1
+            `,
+          ),
+        );
+        expect(bindingRows[0]).toMatchObject({
+          role_kind: "work",
+          binding_id: content.bindingId,
+          status: "active",
+          bot_epoch: REMOTE_EPOCH,
+          control_version: content.controlVersion,
+        });
+        // Simulate the worker's first provider session being prepared on B: it reads the
+        // provisioned control row and issues the real active work binding used by MCP calls.
+        const built = yield* Effect.scoped(
+          Layer.build(
+            BotRuntimeLayer.layerBotMcpIdentityHook.pipe(
+              Layer.provideMerge(Layer.succeedContext(b.baseContext)),
+            ),
+          ),
+        );
+        const identity = Context.get(built, BotUpstreamHooks.BotMcpIdentityHook);
+        const workerProviderSessionId = ProviderSessionId.make("session-worker-provisioned-on-b");
+        yield* identity.onSessionPrepared({
+          threadId: workerThreadId,
+          providerInstanceId,
+          providerSessionId: workerProviderSessionId,
+        });
+        const workerScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(workerThreadId, String(workerProviderSessionId)),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const reported = yield* b.callTool(
+          "bot_worker_report",
+          {
+            workerId: content.workerId,
+            clientRequestId: "report-provisioned-worker",
+            kind: "completed",
+            body: "Provisioned worker reported from B",
+          },
+          workerScope,
+        );
+        expect(reported.isError, JSON.stringify(declaredFailure(reported))).toBe(false);
+        expect(reported.structuredContent).toMatchObject({
+          botId,
+          workerId: content.workerId,
+          itemId: item.itemId,
+        });
+        expect(
+          yield* countItemComments(item.itemId).pipe(Effect.provideContext(h.baseContext)),
+        ).toBe(1);
       }),
     ),
 );
@@ -8600,6 +8927,7 @@ it.live(
           workerId: string;
           workerThreadId: string;
           bindingId: string;
+          controlVersion: number;
         };
         const workerThreadId = ThreadId.make(dispatchContent.workerThreadId);
         expect(yield* countWorkers(botId).pipe(Effect.provideContext(h.baseContext))).toBe(1);
@@ -8625,16 +8953,7 @@ it.live(
         yield* setActiveEpoch(botId, movedEpoch).pipe(Effect.provideContext(b.baseContext));
 
         // B still owns the worker thread control and session binding until the report lands.
-        const bStore = yield* Effect.service(ThreadControlStore.ThreadControlStore).pipe(
-          Effect.provideContext(b.baseContext),
-        );
-        const workerControl = yield* bStore.bindToBot(
-          REMOTE_MACHINE_B,
-          workerThreadId,
-          botId,
-          dispatchContent.bindingId,
-          0,
-        );
+        // The remote dispatch already provisioned bot_thread_control on B at this control version.
         const workerSessionId = "session-inflight-worker";
         yield* bindSession({
           botId,
@@ -8644,7 +8963,7 @@ it.live(
           bindingId: dispatchContent.bindingId,
           epoch: movedEpoch,
           environmentId: REMOTE_MACHINE_B,
-          controlVersion: workerControl.controlVersion,
+          controlVersion: dispatchContent.controlVersion,
         }).pipe(Effect.provideContext(b.baseContext));
         const workerScope: McpInvocationContext.McpInvocationScope = {
           ...threadScope(workerThreadId, workerSessionId),

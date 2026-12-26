@@ -12,13 +12,16 @@ import * as BotHomeWriteIntentDelivery from "./BotHomeWriteIntentDelivery.ts";
 import {
   BOT_SWITCH_ENSURE_CHAT_PATH,
   BOT_SWITCH_HOME_MCP_PATH,
+  BOT_SWITCH_PROVISION_WORKER_PATH,
   BotSwitchPeerEnsureChatResultSchema,
   BotSwitchPeerHomeMcpResultSchema,
+  BotSwitchPeerProvisionWorkerResultSchema,
   BotSwitchPeerError,
   type BotSwitchPeerEnsureChatInput,
   type BotSwitchPeerEnsureChatResult,
   type BotSwitchPeerHomeMcpInput,
   type BotSwitchPeerHomeMcpResult,
+  type BotSwitchPeerProvisionWorkerResult,
 } from "./BotHomeSnapshot.ts";
 import * as BotSwitchRequest from "./BotSwitchRequest.ts";
 
@@ -72,6 +75,17 @@ export interface EnsureRemoteChatOnPeerInput extends BotSwitchPeerEnsureChatInpu
   readonly targetMachineId: string;
 }
 
+export interface ProvisionRemoteWorkerOnPeerInput {
+  readonly localMachineId: string;
+  readonly targetMachineId: string;
+  readonly botId: string;
+  readonly epoch: number;
+  readonly switchId: string;
+  readonly threadId: string;
+  readonly bindingId: string;
+  readonly controlVersion: number;
+}
+
 export interface BotHomeAuthorityClientOptions {
   /** Test seam; production resolves the peer link service from the Effect context. */
   readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve">;
@@ -106,6 +120,9 @@ const decodeHomeMcpResult = Schema.decodeUnknownOption(
 );
 const decodeEnsureChatResult = Schema.decodeUnknownOption(
   Schema.fromJsonString(BotSwitchPeerEnsureChatResultSchema),
+);
+const decodeProvisionWorkerResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(BotSwitchPeerProvisionWorkerResultSchema),
 );
 
 const readBoundedPeerResponse = (input: {
@@ -388,3 +405,70 @@ export const ensureRemoteChatOnPeer = Effect.fn("BotHomeAuthorityClient.ensureRe
     return result;
   },
 );
+
+/**
+ * Asks the machine that launched a worker to record the bot-managed thread control and work
+ * session binding before its first turn runs, so its first bot tool call can resolve and report.
+ * The answer must echo the exact provisioning scope or it fails closed.
+ */
+export const provisionRemoteWorkerOnPeer = Effect.fn(
+  "BotHomeAuthorityClient.provisionRemoteWorkerOnPeer",
+)(function* (
+  input: ProvisionRemoteWorkerOnPeerInput,
+  options: BotHomeAuthorityClientOptions = {},
+): Effect.fn.Return<BotSwitchPeerProvisionWorkerResult, BotSwitchPeerError> {
+  const operation = "provisionRemoteWorkerOnPeer";
+  const peerLinks =
+    options.peerLinks ?? Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+  const peer = yield* resolvePeerForTarget({
+    peerLinks,
+    targetMachineId: input.targetMachineId,
+    operation,
+  });
+  const now = yield* DateTime.now;
+  const request = BotSwitchRequest.makeBotSwitchRequest({
+    purpose: "provision-worker",
+    issuer: input.localMachineId,
+    targetMachineId: input.targetMachineId,
+    botId: input.botId,
+    epoch: input.epoch,
+    switchId: input.switchId,
+    expiresAt: DateTime.toEpochMillis(now) + PEER_REQUEST_TTL_MS,
+    threadId: input.threadId,
+  });
+  const result = yield* postBotSwitchPeerJson({
+    url: joinPeerUrl(peer.url, BOT_SWITCH_PROVISION_WORKER_PATH),
+    token: peer.token,
+    machineId: input.targetMachineId,
+    operation,
+    payload: {
+      targetMachineId: input.targetMachineId,
+      botId: input.botId,
+      switchId: input.switchId,
+      epoch: input.epoch,
+      threadId: input.threadId,
+      bindingId: input.bindingId,
+      controlVersion: input.controlVersion,
+      request,
+    },
+    decode: decodeProvisionWorkerResult,
+    fetchImpl: options.fetchImpl ?? peer.fetchImpl,
+    timeoutMs: options.timeoutMs ?? PEER_REQUEST_TIMEOUT_MS,
+  });
+  if (
+    result.machineId !== input.targetMachineId ||
+    result.botId !== input.botId ||
+    result.threadId !== input.threadId ||
+    result.bindingId !== input.bindingId ||
+    result.controlVersion !== input.controlVersion ||
+    result.homeMachineId !== input.localMachineId
+  ) {
+    return yield* new BotSwitchPeerError({
+      machineId: input.targetMachineId,
+      operation,
+      reason: `Target answered provision-worker for ${result.machineId}/${result.botId}/${result.threadId} binding ${result.bindingId}@${result.controlVersion} home ${result.homeMachineId}, not the requested scope.`,
+      code: "provision_scope_mismatch",
+    });
+  }
+  return result;
+});

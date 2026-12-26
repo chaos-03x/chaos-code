@@ -46,7 +46,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
-import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
+import { BOT_FIRST_RUN_RULES, buildWorkerPreamble } from "../catalog/botPreamble.ts";
 import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
@@ -729,6 +729,9 @@ export const makeBotConnectorInboundDispatcher = (
       accountId: input.account.accountId,
       inboundEventId: input.message.eventId,
     };
+    // Register the outcome before the send so a crash between the two still has a row to settle.
+    // A pre-accept send failure leaves that row pending: the connector defers the message and the
+    // retry reuses this same command/outcome, while a deterministic refusal discards the row below.
     const registered = yield* runOutcomes
       .registerPending({
         botId: bot.botId,
@@ -741,7 +744,7 @@ export const makeBotConnectorInboundDispatcher = (
         consumerRef: outcomeConsumerRef,
       })
       .pipe(
-        Effect.as(true),
+        Effect.map((outcome) => ({ ok: true as const, outcomeId: outcome.outcomeId })),
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.interrupt
@@ -750,10 +753,10 @@ export const makeBotConnectorInboundDispatcher = (
                 accountId: input.account.accountId,
                 eventId: input.message.eventId,
                 cause,
-              }).pipe(Effect.as(false)),
+              }).pipe(Effect.as({ ok: false as const, outcomeId: null })),
         ),
       );
-    if (!registered) {
+    if (!registered.ok) {
       return refuse("The connector run outcome could not be registered.");
     }
     const sent = yield* sendBotThreadTurn(
@@ -769,20 +772,56 @@ export const makeBotConnectorInboundDispatcher = (
         createdBy: "agent",
       },
     ).pipe(
-      Effect.mapError(errorMessageOf),
-      Effect.catch((reason) =>
-        Effect.logWarning("Bot connector inbound turn was not dispatched", {
-          botId: bot.botId,
-          accountId: input.account.accountId,
-          eventId: input.message.eventId,
-          reason,
-        }).pipe(Effect.as(null)),
+      Effect.map((value) => ({ ok: true as const, value })),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Bot connector inbound turn was not dispatched", {
+              botId: bot.botId,
+              accountId: input.account.accountId,
+              eventId: input.message.eventId,
+              reason: errorMessageOf(Cause.squash(cause)),
+            }).pipe(Effect.as({ ok: false as const, cause: Cause.squash(cause) })),
       ),
     );
-    if (sent === null) {
-      return refuse(`Thread ${bound.value.threadId} refused the connector turn.`);
+    if (!sent.ok) {
+      const retryable = !isDeterministicTargetRejection(sent.cause);
+      if (!retryable) {
+        // The message will be declined, so this pending outcome can never settle: clean it up.
+        yield* database
+          .transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  DELETE FROM bot_run_outcomes
+                  WHERE outcome_id = ${registered.outcomeId}
+                    AND result_state = 'pending'
+                `,
+            ),
+          )
+          .pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Connector dispatch could not discard its pending outcome", {
+                    botId: bot.botId,
+                    outcomeId: registered.outcomeId,
+                    cause,
+                  }),
+            ),
+          );
+      }
+      // A pre-accept send failure is retryable: the connector keeps the message queued instead of
+      // confirming its cursor past a message that never reached the bot.
+      return {
+        dispatched: false,
+        reason: `Thread ${bound.value.threadId} refused the connector turn: ${errorMessageOf(sent.cause)}`,
+        retryable,
+      };
     }
-    const runId = sent.run?.id ? String(sent.run.id) : null;
+    const runId = sent.value.run?.id ? String(sent.value.run.id) : null;
     if (runId !== null) {
       yield* runOutcomes
         .registerPending({
@@ -1849,6 +1888,111 @@ const makeRemoteProjectionReader =
     );
   };
 
+/**
+ * Reconciles a crashed forward: asks the remote coordinator's own thread state whether the
+ * command produced a run. A readable run is real acceptance; a target that proves it never
+ * accepted the command releases the row for replay; anything else stays unproven.
+ */
+const makeRemoteOutboxReceiptLookup =
+  (options: {
+    readonly database: BotPersistence.BotDatabase["Service"];
+    readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
+    readonly localMachineId: string;
+  }) =>
+  (input: {
+    readonly action: BotActionOutbox.BotOutboxAction;
+    readonly commandId: string;
+    readonly targetEnvironmentId: string;
+  }): Effect.Effect<BotExecutionService.BotTargetReceipt> =>
+    Effect.gen(function* () {
+      const peerLinks = options.peerLinks;
+      if (peerLinks === undefined) {
+        return {
+          kind: "unreachable" as const,
+          reason: "No peer link is available on this server to read the remote run.",
+        };
+      }
+      const coordinator = yield* readBotCoordinatorTurnState(
+        options.database,
+        input.action.botId,
+      ).pipe(Effect.orElseSucceed(() => null));
+      if (
+        coordinator === null ||
+        coordinator.status !== "active" ||
+        coordinator.active_machine_id !== input.targetEnvironmentId ||
+        coordinator.active_switch_id === null ||
+        coordinator.active_switch_id.trim().length === 0
+      ) {
+        return {
+          kind: "unreachable" as const,
+          reason: `Bot ${input.action.botId} has no active coordinator on ${input.targetEnvironmentId} to read the run from.`,
+        };
+      }
+      const epoch = Number(coordinator.active_epoch);
+      const switchId = coordinator.active_switch_id;
+      const threadId = input.action.targetThreadId?.trim() ?? "";
+      const request = BotSwitchRequest.makeBotSwitchRequest({
+        purpose: "run-status",
+        issuer: options.localMachineId,
+        targetMachineId: input.targetEnvironmentId,
+        botId: input.action.botId,
+        epoch,
+        switchId,
+        expiresAt: DateTime.toEpochMillis(yield* DateTime.now) + 60_000,
+        commandId: input.commandId,
+        ...(threadId.length === 0 ? {} : { threadId }),
+      });
+      const peer = yield* peerLinks.resolve(EnvironmentId.make(input.targetEnvironmentId));
+      const status = yield* BotCoordinatorSwitch.readRemoteRunStatus(
+        {
+          url: peer.url,
+          token: peer.token,
+          fetchImpl: peer.fetchImpl,
+          request,
+        },
+        {
+          botId: input.action.botId,
+          commandId: input.commandId,
+          ...(threadId.length === 0 ? {} : { threadId }),
+          runId: input.action.runId ?? null,
+          userMessageId: `bot-switch-user-message:${input.commandId}`,
+          issuer: options.localMachineId,
+          expectedEpoch: epoch,
+          switchId,
+        },
+      );
+      if (status.state === "readable") {
+        const now = yield* DateTime.now;
+        return {
+          kind: "found" as const,
+          receipt: {
+            commandId: CommandId.make(input.commandId),
+            threadId: ThreadId.make(
+              status.threadId.length > 0 ? status.threadId : (input.action.targetThreadId ?? ""),
+            ),
+            commandType: input.action.commandType,
+            acceptedAt: now,
+            resultSequence: 1,
+            status: "accepted" as const,
+            error: null,
+          },
+        };
+      }
+      if (status.state === "not_executed") {
+        return { kind: "absent_confirmed" as const, reason: status.reason };
+      }
+      return { kind: "unreachable" as const, reason: status.reason };
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.succeed({
+              kind: "unreachable" as const,
+              reason: `Remote target ${input.targetEnvironmentId} run status could not be read: ${errorMessageOf(cause)}`,
+            }),
+      ),
+    );
+
 /** The durable intent H writes before forwarding a turn, kept until the result is terminal. */
 interface BotForwardIntent {
   readonly targetMachineId: string;
@@ -2429,6 +2573,69 @@ const evaluateFirstGreeting = Effect.fn("BotRuntimeLayer.evaluateFirstGreeting")
   return { kind: "sendable", templateId: bot.template_id ?? null };
 });
 
+/**
+ * Whether this completed run is the bot's first greeting. The outbox row records the run its
+ * delivery became, so the answer needs no thread projection (and no ThreadManagementService,
+ * which the turn-completed hook's fiber context does not carry).
+ */
+const isFirstGreetingRun = (
+  database: BotPersistence.BotDatabase["Service"],
+  botId: string,
+  runId: string,
+): Effect.Effect<boolean> =>
+  runId.length === 0
+    ? Effect.succeed(false)
+    : database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly action_id: string }>`
+                SELECT action_id
+                FROM bot_outbox_actions
+                WHERE bot_id = ${botId}
+                  AND command_type = ${BotService.BOT_FIRST_GREETING_COMMAND_TYPE}
+                  AND run_id = ${runId}
+                LIMIT 1
+              `,
+          ),
+        )
+        .pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
+          ),
+        );
+
+/** The dispatched worker a bot-managed work thread belongs to, when the ledger names one. */
+const readDispatchedWorkerForThread = (
+  database: BotPersistence.BotDatabase["Service"],
+  botId: string,
+  threadId: string,
+): Effect.Effect<{ readonly workerId: string; readonly itemId: string } | null> =>
+  database
+    .transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly worker_id: string; readonly item_id: string }>`
+            SELECT worker_id, item_id
+            FROM bot_workers
+            WHERE bot_id = ${botId} AND worker_thread_id = ${threadId}
+            ORDER BY created_at DESC
+            LIMIT 1
+          `,
+      ),
+    )
+    .pipe(
+      Effect.map((rows) =>
+        rows[0] === undefined ? null : { workerId: rows[0].worker_id, itemId: rows[0].item_id },
+      ),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+      ),
+    );
+
 const cancelUnsentFirstGreeting = Effect.fn("BotRuntimeLayer.cancelUnsentFirstGreeting")(function* (
   outbox: BotActionOutbox.BotActionOutbox["Service"],
   botId: string,
@@ -2501,6 +2708,37 @@ export const layerBotTurnContextHook: Layer.Layer<
       const threadRole = role.value;
       if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
       rememberThreadSession(input.threadId, String(input.providerSessionId));
+      if (threadRole.kind === "work" && input.isFreshSession) {
+        // A dispatched worker does the task itself and reports through bot_worker_report; the
+        // coordinator rules ("You are a coordinator") must never reach its thread.
+        const worker = yield* readDispatchedWorkerForThread(
+          database,
+          threadRole.botId,
+          String(input.threadId),
+        );
+        if (worker !== null) {
+          const workerBot = yield* repository.getBot(threadRole.botId);
+          const soul = yield* repository
+            .readHomeFile(threadRole.botId, BotTurnContextService.BOT_TURN_SOUL_PATH)
+            .pipe(
+              Effect.map((file) => file.content),
+              Effect.orElseSucceed(() => null),
+            );
+          const memory = yield* repository
+            .readHomeFile(threadRole.botId, BotTurnContextService.BOT_TURN_MEMORY_PATH)
+            .pipe(
+              Effect.map((file) => file.content),
+              Effect.orElseSucceed(() => null),
+            );
+          return buildWorkerPreamble({
+            name: workerBot.name,
+            soul,
+            memory,
+            workerId: worker.workerId,
+            itemId: worker.itemId,
+          });
+        }
+      }
       if (
         threadRole.kind === "conversation" &&
         threadRole.chatKind === "home" &&
@@ -2630,37 +2868,22 @@ export const layerBotTurnContextHook: Layer.Layer<
         } else {
           // The bot's own first greeting also ends first run. Only the exact greeting run may
           // consume it: another non-owner Home turn (group, automation, worker report) must not.
-          const threadManagement = Option.getOrUndefined(
-            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
-          );
-          if (threadManagement !== undefined) {
-            const role = yield* conversation
-              .resolveThreadRole(input.environmentId, input.threadId)
-              .pipe(Effect.orElseSucceed(() => null));
-            if (role !== null && role.kind === "conversation") {
-              const projection = yield* threadManagement
-                .getThreadProjection(input.threadId)
-                .pipe(Effect.orElseSucceed(() => null));
-              const run = projection?.runs.find(
-                (candidate) => String(candidate.id) === String(input.runId),
+          // This hook runs in the Orchestrator's fiber, where ThreadManagementService is absent,
+          // so the greeting is recognized from the outbox row that delivered the run.
+          const role = yield* conversation
+            .resolveThreadRole(input.environmentId, input.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (role !== null && role.kind === "conversation") {
+            const greetingRun = yield* isFirstGreetingRun(
+              database,
+              String(role.botId),
+              String(input.runId),
+            );
+            if (greetingRun) {
+              yield* conversation.markKickoffDeliveredForHomeThread(
+                input.environmentId,
+                input.threadId,
               );
-              const greetingMessageId = `outbox-message:${BotService.firstGreetingActionId(String(role.botId))}`;
-              const forwardedGreetingCommandId = BotExecutionService.commandIdForAction({
-                actionId: BotService.firstGreetingActionId(String(role.botId)),
-                commandId: null,
-              });
-              const forwardedGreetingMessageId = `bot-switch-user-message:${forwardedGreetingCommandId}`;
-              const userMessageId = String(run?.userMessageId ?? "");
-              if (
-                run !== undefined &&
-                (userMessageId === greetingMessageId ||
-                  userMessageId === forwardedGreetingMessageId)
-              ) {
-                yield* conversation.markKickoffDeliveredForHomeThread(
-                  input.environmentId,
-                  input.threadId,
-                );
-              }
             }
           }
         }
@@ -2801,9 +3024,26 @@ export const layerBotTurnContextHook: Layer.Layer<
         readonly toolName: string;
         readonly toolInput?: unknown;
       }) {
-        const mode = yield* readThreadSessionModeWithDatabase(database, {
+        // An unreadable session mode fails closed: a look-around or reply-only thread must never
+        // gain write tools because its binding was momentarily unreadable.
+        const reading = yield* readThreadSessionModeWithDatabase(database, {
           threadId: String(input.threadId),
-        });
+        }).pipe(
+          Effect.asSome,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot session mode could not be read for a tool approval", {
+                  threadId: input.threadId,
+                  toolName: input.toolName,
+                  cause,
+                }).pipe(Effect.as(Option.none<string | null>())),
+          ),
+        );
+        if (Option.isNone(reading)) {
+          return { allowed: false, reason: SESSION_MODE_UNREADABLE_REFUSAL };
+        }
+        const mode = reading.value;
         if (mode === null || mode === "") return { allowed: true };
         if (mode === "reply_only") return { allowed: false, reason: REPLY_ONLY_TOOL_REFUSAL };
         if (mode === "look_around") {
@@ -2812,7 +3052,7 @@ export const layerBotTurnContextHook: Layer.Layer<
             input.toolInput,
           );
           return decision.decision === "allow"
-            ? { allowed: true }
+            ? { allowed: true, reason: BOT_LOOK_AROUND_TOOL_ALLOWED_REASON }
             : { allowed: false, reason: decision.reason };
         }
         return { allowed: true };
@@ -2830,7 +3070,14 @@ export const layerBotTurnContextHook: Layer.Layer<
           readonly threadId: ThreadId;
           readonly toolName: string;
           readonly toolInput?: unknown;
-        }) => checkProviderToolUse(input).pipe(Effect.orElseSucceed(() => ({ allowed: true }))),
+        }) =>
+          checkProviderToolUse(input).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.succeed({ allowed: false, reason: SESSION_MODE_UNREADABLE_REFUSAL }),
+            ),
+          ),
       ),
       onTurnContextDelivered: Effect.fn(
         "BotUpstreamHooks.BotTurnContextHook.onTurnContextDelivered",
@@ -3096,6 +3343,16 @@ export const layerBotMcpIdentityHook: Layer.Layer<
 const REPLY_ONLY_TOOL_REFUSAL =
   "Memory upkeep has no tools in this run; reply with the JSON ops array only.";
 
+const SESSION_MODE_UNREADABLE_REFUSAL =
+  "The bot session mode could not be read, so the tool is refused.";
+
+/**
+ * The decision `reason` that marks an allow-listed tool of a headless look-around session. The
+ * Orchestrator answers that approval itself; the narrow hook decision only carries `reason`, so
+ * both sides must agree on this marker.
+ */
+export const BOT_LOOK_AROUND_TOOL_ALLOWED_REASON = "look-around-allowed";
+
 /**
  * The session mode a bot thread runs under: a binding's mode first (proactive sessions), then the
  * mode fixed in the chat metadata of a proactive chat, which a fresh binding inherits.
@@ -3152,13 +3409,11 @@ const readThreadSessionModeWithDatabase = (
     readonly threadId?: string | undefined;
     readonly providerSessionId?: string | undefined;
   },
-): Effect.Effect<string | null> =>
+): Effect.Effect<string | null, unknown> =>
   database.enabled
-    ? database
-        .transaction(
-          Effect.flatMap(SqlClient.SqlClient, (sql) => readThreadSessionMode(sql, input)),
-        )
-        .pipe(Effect.orElseSucceed(() => null))
+    ? database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => readThreadSessionMode(sql, input)),
+      )
     : Effect.succeed(null);
 
 /** The live gate every bot MCP tool call passes, read once when each toolkit builds. */
@@ -3172,12 +3427,25 @@ export const layerBotSessionToolPolicy: Layer.Layer<
     const database = yield* BotPersistence.BotDatabase;
     return BotUpstreamHooks.BotSessionToolPolicy.of({
       checkMcpToolCall: Effect.fn("BotSessionToolPolicy.checkMcpToolCall")(function* (input) {
-        const mode = yield* readThreadSessionModeWithDatabase(database, {
+        const reading = yield* readThreadSessionModeWithDatabase(database, {
           ...(input.threadId === undefined ? {} : { threadId: String(input.threadId) }),
           ...(input.providerSessionId === undefined
             ? {}
             : { providerSessionId: String(input.providerSessionId) }),
-        });
+        }).pipe(
+          Effect.map((mode) => ({ ok: true as const, mode })),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot session mode could not be read for a tool call", {
+                  threadId: input.threadId,
+                  toolName: input.toolName,
+                  cause,
+                }).pipe(Effect.as({ ok: false as const })),
+          ),
+        );
+        if (!reading.ok) return { allowed: false, reason: SESSION_MODE_UNREADABLE_REFUSAL };
+        const mode = reading.mode;
         if (mode === null || mode === "") return { allowed: true };
         if (mode === "look_around") {
           const decision = BotLookAroundPrompt.lookAroundMcpToolDecision(input.toolName);
@@ -5085,8 +5353,20 @@ const makeBotGroupTurnExecutor = (
           error: result.replyText.trim().length === 0 ? "group_turn_failed" : result.replyText,
         };
       }
-      if (result.settlement === "quiet" || result.replyText.trim().length === 0) {
+      if (result.settlement === "quiet") {
         return { status: "quiet" as const };
+      }
+      const reply = result.replyText.trim();
+      // An interrupted, unknown or still-pending run with no reply is an open failure, never a
+      // quiet completion the room would count as an answer.
+      if (result.settlement !== "success" || reply.length === 0) {
+        return {
+          status: "failed" as const,
+          error:
+            result.settlement === "success"
+              ? "group_turn_empty_reply"
+              : `group_turn_${result.settlement}`,
+        };
       }
       return { status: "replied" as const, text: result.replyText };
     }
@@ -6334,7 +6614,27 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         actionId: input.action.actionId,
         cause: reconciled.cause,
       });
+      return;
     }
+    // A synthetic acceptance is still delivery evidence: a forwarded handoff.notify must
+    // promote its handoff here, not wait for a real receipt that will never arrive on H.
+    yield* BotExecutionService.promoteAcceptedHandoffAction({
+      outbox,
+      handoffs: Option.getOrUndefined(
+        yield* Effect.serviceOption(BotHandoffService.BotHandoffService),
+      ),
+      action: reconciled.value,
+    }).pipe(
+      Effect.asVoid,
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Forwarded bot outbox action could not promote its handoff", {
+              actionId: input.action.actionId,
+              cause,
+            }),
+      ),
+    );
   });
 
   const dispatchLocalNativeDecision = Effect.fnUntraced(function* (input: {
@@ -6774,6 +7074,11 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           handoffs: Option.getOrUndefined(
             yield* Effect.serviceOption(BotHandoffService.BotHandoffService),
           ),
+          lookupRemoteReceipt: makeRemoteOutboxReceiptLookup({
+            database,
+            peerLinks: Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks)),
+            localMachineId: String(currentEnvironmentId),
+          }),
           readControl: (threadId) =>
             threadControl.getState(currentEnvironmentId, ThreadId.make(threadId)),
           isConversationThread,

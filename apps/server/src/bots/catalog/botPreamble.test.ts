@@ -8,7 +8,12 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 
 import { BotToolkit } from "../../mcp/toolkits/bots/tools.ts";
-import { BOT_QUIET_MARKER, botRulesBlock, buildBotPreamble } from "./botPreamble.ts";
+import {
+  BOT_QUIET_MARKER,
+  botRulesBlock,
+  buildBotPreamble,
+  buildWorkerPreamble,
+} from "./botPreamble.ts";
 
 const CONCRETE_TOOL_PATTERN = /\bbot_[a-z0-9]+(?:_[a-z0-9]+)*\b/g;
 const WILDCARD_FAMILY_PATTERN = /\bbot_[a-z0-9]+(?:_[a-z0-9]+)*_\*/g;
@@ -39,6 +44,13 @@ describe("botPreamble tool anti-drift gate", () => {
       botRulesBlock("claude"),
       buildBotPreamble(input),
       buildBotPreamble({ ...input, firstRun: true }),
+      buildWorkerPreamble({
+        name: "Gate Bot",
+        soul: "# Soul\n",
+        memory: "- fact",
+        workerId: "worker-1",
+        itemId: "item-1",
+      }),
     ];
     for (const text of texts) {
       for (const toolName of text.match(CONCRETE_TOOL_PATTERN) ?? []) {
@@ -80,6 +92,24 @@ describe("botPreamble tool anti-drift gate", () => {
         expect(preamble, toolName).toContain(toolName);
       }
     }
+  });
+
+  it("gives a delegated worker thread a worker preamble, never coordinator rules", () => {
+    const worker = buildWorkerPreamble({
+      name: "Gate Bot",
+      soul: "# Soul\n",
+      memory: "- fact",
+      workerId: "worker-42",
+      itemId: "item-42",
+    });
+    expect(worker).toContain("worker-42");
+    expect(worker).toContain("item-42");
+    expect(worker).toContain("bot_worker_report");
+    expect(worker).toContain("completed");
+    expect(worker).toContain("failed");
+    expect(worker).toContain("needs_input");
+    expect(worker).not.toContain("You are a coordinator");
+    expect(worker).not.toContain("delegate_task");
   });
 
   it("contains no ghost chat or automation subcommand claims", () => {

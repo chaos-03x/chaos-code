@@ -2591,17 +2591,21 @@ export function useBotHome(
     if (botId === null) return null;
     const payload = buildBotSwitchCancelPayload({ botId: String(botId), switchId });
     if (!payload.ok) return validationFailure(payload.message);
+    // A cancel answers for the Bot that asked: a slow reply must not land on another Bot's panel.
+    const cancelToken = environmentId === null ? null : beginBotMoveRequest(environmentId, botId);
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.switchCancel](payload.value),
     );
     if (result.ok) {
-      setSwitchGate((current) => botSwitchGateAfterSwitch(current, result.value));
-      setCoordinatorStatus((current) => {
-        if (current === null) return current;
-        const next = botCoordinatorStateFromSwitch(current, result.value);
-        return next === null ? current : { ...current, ...next };
+      completeBotMoveIfCurrent(cancelToken, () => {
+        setSwitchGate((current) => botSwitchGateAfterSwitch(current, result.value));
+        setCoordinatorStatus((current) => {
+          if (current === null) return current;
+          const next = botCoordinatorStateFromSwitch(current, result.value);
+          return next === null ? current : { ...current, ...next };
+        });
+        refresh();
       });
-      refresh();
     }
     return result;
   };
