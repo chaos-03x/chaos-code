@@ -676,7 +676,7 @@ jobs:
     name: Desktop macOS x64
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.build_desktop_mac == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -725,9 +725,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          latest="$(ls -d /Applications/Xcode_26*.app | sort | tail -n 1)"
-          test -n "$latest"
-          sudo xcode-select --switch "$latest/Contents/Developer"
+          latest="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -n 1 || true)"
+          if [ -n "$latest" ]; then
+            sudo xcode-select --switch "$latest/Contents/Developer"
+          fi
           xcodebuild -version
 
       - name: Ensure Rosetta for macOS x64 bytecode generation
