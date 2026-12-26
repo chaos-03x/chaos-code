@@ -275,7 +275,6 @@ import {
   BotCreateDialog,
   type BotCreateModelOption,
   type BotCreateProjectOption,
-  type BotCreateSubmitInput,
 } from "./bots/BotCreateDialog";
 import { BotTopBar } from "./bots/BotTopBar";
 import { BotWorkerList } from "./bots/BotWorkerList";
@@ -1710,7 +1709,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (store.ui.workspaceOpen) store.closeWorkspace();
     if (store.ui.preparingBotId !== null) store.clearPreparingBot();
     if (binding === undefined) {
-      if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+      if (store.controller.selectedBotId !== null) void store.selectBot(null);
     } else if (store.controller.selectedBotId !== binding.botId) {
       void store.selectBot(binding.botId);
     }
@@ -1728,7 +1727,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
 
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
-    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+    const store = useBotsStore.getState();
+    if (store.controller.selectedBotId !== null) void store.selectBot(null);
     clearSelection();
     if (isMobile) {
       setOpenMobile(false);
@@ -3750,7 +3750,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectGroups.length,
   );
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
-    if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+    const store = useBotsStore.getState();
+    if (store.controller.selectedBotId !== null) void store.selectBot(null);
     const scopedProjectRef = resolveScopedNewThreadProjectRef({
       shiftKey: event?.shiftKey ?? false,
       scopedProjectGroups:
@@ -4459,7 +4460,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }
                             onNewThread={(projectRef) => {
                               if (isMobile) setOpenMobile(false);
-                              if (bots.selectedBotId !== null) void bots.clearSelectedBot();
+                              const store = useBotsStore.getState();
+                              if (store.controller.selectedBotId !== null)
+                                void store.selectBot(null);
                               void handleNewThread(projectRef, { group: outline.group });
                             }}
                             onEdit={(kind) => {
@@ -4715,10 +4718,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             bots.closeCreateDialog();
           }
         }}
-        onSubmit={async (input: BotCreateSubmitInput) => {
+        onSubmit={(input) => {
           setBotCreateSubmitting(true);
           setBotCreateError(null);
-          try {
+          return (async () => {
             const result = await useBotsStore.getState().createBot(input);
             if (!result.ok) {
               setBotCreateError(result.error.message);
@@ -4732,9 +4735,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               return { ok: false, error: opened.message };
             }
             return { ok: true };
-          } finally {
-            setBotCreateSubmitting(false);
-          }
+          })().finally(() => setBotCreateSubmitting(false));
         }}
       />
       <HandToBotDialog
@@ -4758,19 +4759,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           bots.closeHandToBot();
           bots.openCreateDialog();
         }}
-        onSubmit={async (input) => {
+        onSubmit={(input) => {
           setHandoffSubmitting(true);
           setHandoffError(null);
-          try {
+          return (async () => {
             const result = await useBotsStore.getState().submitHandoff(input);
             if (!result.ok) {
               setHandoffError(result.error.message);
               return { ok: false, error: result.error.message };
             }
             return { ok: true };
-          } finally {
-            setHandoffSubmitting(false);
-          }
+          })().finally(() => setHandoffSubmitting(false));
         }}
       />
     </SidebarFolderDrop>

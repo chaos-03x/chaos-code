@@ -82,6 +82,9 @@ jobs:
             node apps/web/node_modules/playwright/cli.js install-deps chromium
           fi
 
+      - name: Install browser secret helper build libraries
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+
       # The desktop package's test globalSetup downloads the pinned Electron
       # runtime, so browser/Electron tests need public network only.
       - name: Test all workspace packages
@@ -140,11 +143,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
-
-      - name: Install Android platform tools
-        run: sdkmanager --install "platform-tools"
+      # ubuntu-latest ships the Android SDK, NDK, platform-tools and licenses
+      # with ANDROID_HOME/ANDROID_SDK_ROOT already configured, as upstream's
+      # mobile workflows assume. Do not run android-actions/setup-android: it
+      # installs the removed `tools` package through sdkmanager.
 
       - name: Setup Vite+
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
