@@ -1,27 +1,39 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  BOT_MASCOT_ACTIVITIES,
   BOT_MASCOT_FACE_ORIGIN,
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_GLAZE_IDS,
+  BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
   BOT_MASCOT_SHAPE_IDS,
   BOT_MASCOT_STATES,
   BOT_MASCOT_VIEWBOX,
+  BotMascotEventCoordinator,
   DEFAULT_BOT_MASCOT_PITCH,
   DEFAULT_BOT_MASCOT_YAW,
+  botMascotAvatarKey,
+  botMascotEventKey,
   defaultBotMascotAppearance,
   environmentSupportsBots,
   filterBotCapableEnvironments,
   getBotMascotGlaze,
   getBotMascotShape,
+  isBotMascotActivity,
+  isBotMascotMaterial,
   parseBotMascot,
+  resolveBotMascotActivityFromTurnItem,
   resolveBotMascotFrame,
+  resolveBotMascotPersonality,
   resolveBotMascotState,
   serializeBotMascot,
+  type BotMascotActivity,
   type BotMascotAppearance,
   type BotMascotBadgeTone,
+  type BotMascotEvent,
   type BotMascotEyeKind,
+  type BotMascotMaterial,
   type BotMascotState,
 } from "./index.ts";
 
@@ -521,5 +533,935 @@ describe("bot capabilities helpers", () => {
     expect(filtered[0]).toBe(environments[0]);
     expect(filtered[1]).toBe(environments[5]);
     expect(filterBotCapableEnvironments([])).toEqual([]);
+  });
+});
+
+describe("Honey Plush material compatibility", () => {
+  it("keeps the production material list, shape order, and glaze order", () => {
+    expect(BOT_MASCOT_MATERIALS).toEqual(["ceramic", "plush"]);
+    expect(BOT_MASCOT_SHAPE_IDS).toEqual(["cube", "dumpling", "cloud", "drop", "onigiri", "bear"]);
+    expect(BOT_MASCOT_GLAZE_IDS).toEqual([
+      "ivory",
+      "celadon",
+      "apricot",
+      "sky",
+      "lavender",
+      "peach",
+      "tangerine",
+      "obsidian",
+    ]);
+    expect(isBotMascotMaterial("ceramic")).toBe(true);
+    expect(isBotMascotMaterial("plush")).toBe(true);
+    expect(isBotMascotMaterial("silk")).toBe(false);
+    expect(defaultBotMascotAppearance("bot_plush_default").kind).toBe("ceramic");
+  });
+
+  it("roundtrips every shape and glaze for both Ceramic and Plush", () => {
+    for (const material of BOT_MASCOT_MATERIALS) {
+      for (const shape of BOT_MASCOT_SHAPE_IDS) {
+        for (const glaze of BOT_MASCOT_GLAZE_IDS) {
+          const appearance: BotMascotAppearance = { kind: material, shape, glaze };
+          const serialized = serializeBotMascot(appearance);
+          expect(serialized).toBe(`${material}:${shape}:${glaze}`);
+          expect(parseBotMascot(serialized, "bot_ignored")).toEqual(appearance);
+        }
+      }
+    }
+  });
+
+  it("falls back to deterministic Ceramic for unknown materials and invalid Plush values", () => {
+    const botId = "bot_plush_fallback";
+    const fallback = defaultBotMascotAppearance(botId);
+    for (const raw of [
+      "rubber:cube:ivory",
+      "silk:bear:obsidian",
+      "plush:",
+      "plush:cube",
+      "plush:cube:ivory:extra",
+      "plush:unknown:ivory",
+      "plush:cube:unknown",
+      "plush:cube:",
+    ]) {
+      expect(parseBotMascot(raw, botId)).toEqual(fallback);
+      expect(parseBotMascot(raw, botId).kind).toBe("ceramic");
+    }
+    expect(parseBotMascot("  plush: Bear : Tangerine  ", "bot_x")).toEqual({
+      kind: "plush",
+      shape: "bear",
+      glaze: "tangerine",
+    });
+    expect(parseBotMascot("🦊", botId)).toEqual({ ...fallback, customEmoji: "🦊" });
+  });
+
+  it("exposes Plush material and personality traits in resolved frames", () => {
+    const ceramic = resolveBotMascotFrame({
+      appearance: { kind: "ceramic", shape: "cube", glaze: "ivory" },
+      state: "idle",
+      size: 72,
+    });
+    expect(ceramic.material).toBe("ceramic");
+    expect(ceramic.settleBounceFactor).toBe(1);
+
+    const plush = resolveBotMascotFrame({
+      appearance: { kind: "plush", shape: "cube", glaze: "tangerine" },
+      state: "working",
+      size: 72,
+      botId: "bot_plush_a",
+      activity: "editing",
+    });
+    expect(plush.material).toBe("plush");
+    expect(plush.activity).toBe("editing");
+    expect(plush.settleBounceFactor).toBe(plush.personality.plushSettleBounceFactor);
+    expect(plush.settleBounceFactor).toBeGreaterThan(1);
+
+    const overridden = resolveBotMascotFrame({
+      appearance: { kind: "plush", shape: "bear", glaze: "apricot" },
+      material: "ceramic",
+      state: "idle",
+      size: 72,
+    });
+    expect(overridden.material).toBe("ceramic");
+    expect(overridden.settleBounceFactor).toBe(1);
+
+    const invalidMaterial = resolveBotMascotFrame({
+      appearance: { kind: "plush", shape: "bear", glaze: "apricot" },
+      material: "silk" as BotMascotMaterial,
+      state: "idle",
+      size: 72,
+    });
+    expect(invalidMaterial.material).toBe("ceramic");
+  });
+
+  it("keeps Ceramic free of permanent blush and only allows opt-in transient blush", () => {
+    const appearance: BotMascotAppearance = { kind: "ceramic", shape: "cube", glaze: "peach" };
+    for (const state of BOT_MASCOT_STATES) {
+      const frame = resolveBotMascotFrame({ appearance, state, size: 72 });
+      expect(frame.blushOpacity).toBe(0);
+    }
+    const workingBlush = resolveBotMascotFrame({
+      appearance,
+      state: "working",
+      size: 72,
+      allowBlush: true,
+    });
+    expect(workingBlush.blushOpacity).toBe(0);
+    const doneBlush = resolveBotMascotFrame({
+      appearance,
+      state: "done",
+      size: 72,
+      allowBlush: true,
+    });
+    expect(doneBlush.blushOpacity).toBeGreaterThan(0);
+    expect(doneBlush.blushOpacity).toBeLessThanOrEqual(0.25);
+    const greetingBlush = resolveBotMascotFrame({
+      appearance,
+      state: "greeting",
+      size: 72,
+      allowBlush: true,
+    });
+    expect(greetingBlush.blushOpacity).toBeGreaterThan(0);
+    expect(greetingBlush.blushOpacity).toBeLessThanOrEqual(0.25);
+  });
+});
+
+describe("resolveBotMascotActivityFromTurnItem", () => {
+  it("maps only structured turn item kinds", () => {
+    expect(resolveBotMascotActivityFromTurnItem({ type: "file_search" })).toBe("searching");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "web_search" })).toBe("searching");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "file_change" })).toBe("editing");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "command_execution" })).toBe("running");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "image_view" })).toBe("reading");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "dynamic_tool", toolName: "Read" })).toBe(
+      "reading",
+    );
+    expect(
+      resolveBotMascotActivityFromTurnItem({ type: "dynamic_tool", toolName: "read_file" }),
+    ).toBe("reading");
+    expect(
+      resolveBotMascotActivityFromTurnItem({ type: "mcp_tool_call", toolName: "read_file" }),
+    ).toBe("reading");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "dynamic_tool", kind: "file-read" })).toBe(
+      "reading",
+    );
+    expect(resolveBotMascotActivityFromTurnItem({ type: "tool_call", kind: "read" })).toBe(
+      "reading",
+    );
+    expect(resolveBotMascotActivityFromTurnItem({ requestKind: "file-read" })).toBe("reading");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "dynamic_tool", toolName: "grep" })).toBe(
+      "focus",
+    );
+  });
+
+  it("never infers activity from prose, command text, or unread counts", () => {
+    expect(resolveBotMascotActivityFromTurnItem(null)).toBe("focus");
+    expect(resolveBotMascotActivityFromTurnItem(undefined)).toBe("focus");
+    expect(resolveBotMascotActivityFromTurnItem({})).toBe("focus");
+    expect(resolveBotMascotActivityFromTurnItem({ type: "unknown_kind" })).toBe("focus");
+    expect(isBotMascotActivity("searching")).toBe(true);
+    expect(isBotMascotActivity("dancing")).toBe(false);
+    expect(
+      resolveBotMascotActivityFromTurnItem({ type: "assistant_message", title: "read" } as never),
+    ).toBe("focus");
+    expect(
+      resolveBotMascotActivityFromTurnItem({
+        type: "assistant_message",
+        title: "Searching files and reading edits",
+        text: "file_search command_execution file_change",
+        command: "cat README.md",
+        unreadCount: 12,
+        toolName: "Read",
+      } as never),
+    ).toBe("focus");
+    expect(
+      resolveBotMascotActivityFromTurnItem({
+        type: "command_execution",
+        command: "cat README.md",
+        description: "read file",
+        title: "Read",
+      } as never),
+    ).toBe("running");
+    expect(
+      resolveBotMascotActivityFromTurnItem({
+        type: "dynamic_tool",
+        toolName: "custom_tool",
+        title: "Read a file",
+        input: { file_path: "README.md" },
+      } as never),
+    ).toBe("focus");
+  });
+});
+
+describe("resolveBotMascotPersonality", () => {
+  it("derives deterministic per-bot traits within the expected ranges", () => {
+    const first = resolveBotMascotPersonality("bot_alpha");
+    expect(resolveBotMascotPersonality("bot_alpha")).toEqual(first);
+    const personalities = Array.from({ length: 64 }, (_, index) =>
+      resolveBotMascotPersonality(`bot_${index}`),
+    );
+    for (const personality of personalities) {
+      expect(personality.blinkIntervalMs).toBeGreaterThanOrEqual(3200);
+      expect(personality.blinkIntervalMs).toBeLessThanOrEqual(5800);
+      expect(personality.tiltBiasDeg).toBeGreaterThanOrEqual(-1.5);
+      expect(personality.tiltBiasDeg).toBeLessThanOrEqual(1.5);
+      expect(personality.gazeLeadMs).toBeGreaterThanOrEqual(72);
+      expect(personality.gazeLeadMs).toBeLessThanOrEqual(88);
+      expect(personality.plushSettleBounceFactor).toBeGreaterThanOrEqual(1.16);
+      expect(personality.plushSettleBounceFactor).toBeLessThanOrEqual(1.32);
+    }
+    expect(new Set(personalities.map((item) => item.blinkIntervalMs)).size).toBeGreaterThan(1);
+    expect(new Set(personalities.map((item) => item.tiltBiasDeg)).size).toBeGreaterThan(1);
+  });
+
+  it("stays neutral for missing bot ids and applies tilt bias only to active bots", () => {
+    const neutral = resolveBotMascotPersonality(undefined);
+    expect(neutral.tiltBiasDeg).toBe(0);
+    expect(neutral.gazeLeadMs).toBe(80);
+    expect(resolveBotMascotPersonality("   ")).toEqual(neutral);
+    const botId = "bot_tilt";
+    const personality = resolveBotMascotPersonality(botId);
+    const idle = resolveBotMascotFrame({
+      appearance: APPEARANCE,
+      state: "idle",
+      size: 72,
+      botId,
+    });
+    expect(idle.bodyTiltDeg).toBeCloseTo(1.4 + personality.tiltBiasDeg, 6);
+    expect(idle.blinkIntervalMs).toBe(personality.blinkIntervalMs);
+    expect(idle.gazeLeadMs).toBe(personality.gazeLeadMs);
+    const paused = resolveBotMascotFrame({
+      appearance: APPEARANCE,
+      state: "paused",
+      size: 72,
+      botId,
+    });
+    expect(paused.bodyTiltDeg).toBe(0);
+  });
+});
+
+describe("resolveBotMascotFrame activity targets", () => {
+  const activities = BOT_MASCOT_ACTIVITIES.filter((activity) => activity !== "focus");
+
+  it("differentiates every activity target while defaulting unknown activity to focus", () => {
+    const focus = resolveBotMascotFrame({
+      appearance: APPEARANCE,
+      state: "working",
+      size: 72,
+    });
+    expect(focus.activity).toBe("focus");
+    for (const activity of activities) {
+      const frame = resolveBotMascotFrame({
+        appearance: APPEARANCE,
+        state: "working",
+        size: 72,
+        activity,
+      });
+      expect(frame.activity).toBe(activity);
+      const changed =
+        frame.bodyTiltDeg !== focus.bodyTiltDeg ||
+        frame.bodyOffsetX !== focus.bodyOffsetX ||
+        frame.bodyOffsetY !== focus.bodyOffsetY ||
+        frame.faceOffsetX !== focus.faceOffsetX ||
+        frame.faceOffsetY !== focus.faceOffsetY ||
+        frame.faceTiltDeg !== focus.faceTiltDeg ||
+        frame.nearEye.x !== focus.nearEye.x ||
+        frame.nearEye.y !== focus.nearEye.y ||
+        frame.farEye.x !== focus.farEye.x ||
+        frame.farEye.y !== focus.farEye.y;
+      expect(changed).toBe(true);
+    }
+    const unknown = resolveBotMascotFrame({
+      appearance: APPEARANCE,
+      state: "working",
+      size: 72,
+      activity: "dancing" as BotMascotActivity,
+    });
+    expect(unknown.activity).toBe("focus");
+    expect(unknown.faceOffsetX).toBe(focus.faceOffsetX);
+    expect(unknown.bodyTiltDeg).toBe(focus.bodyTiltDeg);
+    expect(unknown.nearEye).toEqual(focus.nearEye);
+  });
+
+  it("immediately preempts activity under failed, needs-you, and paused states", () => {
+    for (const state of ["failed", "needs-you", "paused"] as const) {
+      const plain = resolveBotMascotFrame({ appearance: APPEARANCE, state, size: 72 });
+      const withActivity = resolveBotMascotFrame({
+        appearance: APPEARANCE,
+        state,
+        size: 72,
+        activity: "dispatching",
+      });
+      expect(withActivity.activity).toBe("focus");
+      expect(withActivity.bodyTiltDeg).toBe(plain.bodyTiltDeg);
+      expect(withActivity.faceOffsetX).toBe(plain.faceOffsetX);
+      expect(withActivity.faceOffsetY).toBe(plain.faceOffsetY);
+      expect(withActivity.nearEye).toEqual(plain.nearEye);
+      expect(withActivity.farEye).toEqual(plain.farEye);
+    }
+    for (const state of ["idle", "greeting", "waiting", "done"] as const) {
+      const frame = resolveBotMascotFrame({
+        appearance: APPEARANCE,
+        state,
+        size: 72,
+        activity: "reading",
+      });
+      expect(frame.activity).toBe("focus");
+    }
+  });
+});
+
+const COORDINATOR_ENV = "env_1";
+const COORDINATOR_MAIN = "bot_main";
+const COORDINATOR_WORKER = "bot_worker";
+
+function makeCoordinator(
+  options: ConstructorParameters<typeof BotMascotEventCoordinator>[0] = {},
+  snapshot: {
+    readonly visibleAvatars?: readonly string[];
+    readonly mainState?: BotMascotState;
+    readonly workerState?: BotMascotState;
+  } = {},
+): BotMascotEventCoordinator {
+  const coordinator = new BotMascotEventCoordinator(options);
+  coordinator.hydrate({
+    atMs: 0,
+    bots: [
+      {
+        environmentId: COORDINATOR_ENV,
+        botId: COORDINATOR_MAIN,
+        state: snapshot.mainState ?? "working",
+        activity: "focus",
+      },
+      {
+        environmentId: COORDINATOR_ENV,
+        botId: COORDINATOR_WORKER,
+        state: snapshot.workerState ?? "working",
+        activity: "focus",
+      },
+    ],
+    ...(snapshot.visibleAvatars !== undefined ? { visibleAvatars: snapshot.visibleAvatars } : {}),
+  });
+  return coordinator;
+}
+
+function activityEvent(
+  refId: string,
+  activity: BotMascotActivity,
+  atMs: number,
+  botId: string = COORDINATOR_MAIN,
+): BotMascotEvent {
+  return {
+    kind: "activity",
+    environmentId: COORDINATOR_ENV,
+    botId,
+    refId,
+    activity,
+    atMs,
+  };
+}
+
+function dispatchEvent(
+  refId: string,
+  atMs: number,
+  status: NonNullable<Extract<BotMascotEvent, { kind: "dispatch" }>["status"]> = "accepted",
+  partnerBotId: string | null = COORDINATOR_WORKER,
+): BotMascotEvent {
+  return {
+    kind: "dispatch",
+    environmentId: COORDINATOR_ENV,
+    botId: COORDINATOR_MAIN,
+    refId,
+    status,
+    partnerBotId,
+    atMs,
+  };
+}
+
+function reportEvent(
+  refId: string,
+  atMs: number,
+  outcome: NonNullable<Extract<BotMascotEvent, { kind: "report" }>["outcome"]> = "success",
+  confirmed = true,
+  partnerBotId: string | null = COORDINATOR_WORKER,
+): BotMascotEvent {
+  return {
+    kind: "report",
+    environmentId: COORDINATOR_ENV,
+    botId: COORDINATOR_MAIN,
+    refId,
+    outcome,
+    confirmed,
+    partnerBotId,
+    atMs,
+  };
+}
+
+function successEvent(
+  refId: string,
+  atMs: number,
+  botId: string = COORDINATOR_MAIN,
+): BotMascotEvent {
+  return {
+    kind: "success",
+    environmentId: COORDINATOR_ENV,
+    botId,
+    refId,
+    atMs,
+  };
+}
+
+function preemptEvent(
+  kind: "paused" | "failed" | "needs-you" | "cancelled" | "taken-over" | "unknown-outcome",
+  refId: string,
+  atMs: number,
+  botId: string = COORDINATOR_MAIN,
+): BotMascotEvent {
+  return {
+    kind,
+    environmentId: COORDINATOR_ENV,
+    botId,
+    refId,
+    atMs,
+  };
+}
+
+describe("BotMascotEventCoordinator", () => {
+  it("renders the initial snapshot statically and never replays history", () => {
+    const coordinator = new BotMascotEventCoordinator();
+    const historySuccess = successEvent("old_success", 10);
+    const historyDispatch = dispatchEvent("old_dispatch", 20);
+    const historyReport = reportEvent("old_dispatch", 30);
+    const initial = coordinator.hydrate({
+      atMs: 100,
+      bots: [
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_MAIN,
+          state: "done",
+          activity: "editing",
+        },
+      ],
+      history: [historySuccess, historyDispatch, historyReport],
+    });
+    expect(initial.initialized).toBe(true);
+    expect(initial.static).toBe(true);
+    expect(initial.starTransfer).toBeNull();
+    const main = initial.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(main?.celebration).toBeNull();
+    expect(main?.handoff).toBeNull();
+    expect(main?.activity).toBe("editing");
+    expect(main?.static).toBe(true);
+
+    coordinator.dispatch(successEvent("old_success", 100));
+    coordinator.dispatch(dispatchEvent("old_dispatch", 100));
+    coordinator.dispatch(reportEvent("old_dispatch", 100));
+    const stillStatic = coordinator.snapshot(100);
+    expect(stillStatic.starTransfer).toBeNull();
+    expect(
+      stillStatic.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+
+    coordinator.dispatch(successEvent("live_success", 200));
+    const live = coordinator.snapshot(200);
+    expect(
+      live.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration?.refId,
+    ).toBe("live_success");
+    expect(live.static).toBe(false);
+  });
+
+  it("ignores events older than the hydrated snapshot and deduplicates by event key", () => {
+    const coordinator = makeCoordinator();
+    coordinator.hydrate({ atMs: 1000, bots: [] });
+    coordinator.dispatch(successEvent("stale_ref", 500));
+    coordinator.dispatch(successEvent("stale_ref", 1100));
+    expect(Object.keys(coordinator.snapshot(1100).bots)).toHaveLength(0);
+
+    const fresh = makeCoordinator();
+    const dispatch = dispatchEvent("d1", 100);
+    expect(botMascotEventKey(dispatch)).toBe(`${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d1:dispatch`);
+    expect(botMascotEventKey(activityEvent("a1", "reading", 100))).toBe(
+      `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:a1:activity`,
+    );
+    expect(botMascotEventKey(reportEvent("d1", 200))).toBe(
+      `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d1:report`,
+    );
+    expect(botMascotEventKey(successEvent("s1", 100))).toBe(
+      `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:s1:success`,
+    );
+    fresh.dispatch(dispatch);
+    fresh.dispatch(dispatchEvent("d1", 300));
+    const afterDup = fresh.snapshot(300);
+    expect(afterDup.starTransfer?.id).toBe(`${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d1`);
+    expect(afterDup.starTransfer?.startedAtMs).toBe(100);
+    expect(afterDup.starTransfer?.progress).toBeCloseTo(200 / 900, 6);
+
+    fresh.dispatch(activityEvent("a1", "reading", 400));
+    fresh.dispatch(activityEvent("a1", "reading", 500));
+    const afterActivityDup = fresh.snapshot(500);
+    const main = afterActivityDup.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(main?.baseActivity).toBe("reading");
+    expect(main?.pendingActivity).toBeNull();
+  });
+
+  it("enforces a ~1400ms activity dwell, coalesces bursts, and preempts immediately", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(activityEvent("a1", "searching", 100));
+    expect(
+      coordinator.snapshot(100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.activity,
+    ).toBe("searching");
+
+    coordinator.dispatch(activityEvent("a2", "reading", 500));
+    const queued =
+      coordinator.snapshot(500).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(queued?.activity).toBe("searching");
+    expect(queued?.pendingActivity).toBe("reading");
+    expect(queued?.dwellRemainingMs).toBe(1000);
+
+    coordinator.dispatch(activityEvent("a3", "searching", 600));
+    coordinator.dispatch(activityEvent("a4", "editing", 700));
+    coordinator.dispatch(activityEvent("a5", "running", 800));
+    const burst =
+      coordinator.snapshot(800).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(burst?.activity).toBe("searching");
+    expect(burst?.pendingActivity).toBe("running");
+    expect(burst?.dwellRemainingMs).toBe(700);
+
+    expect(
+      coordinator.snapshot(1499).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.activity,
+    ).toBe("searching");
+    const settled =
+      coordinator.snapshot(1500).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(settled?.activity).toBe("running");
+    expect(settled?.pendingActivity).toBeNull();
+    expect(settled?.dwellRemainingMs).toBe(0);
+
+    coordinator.dispatch(activityEvent("a6", "reading", 1600));
+    coordinator.dispatch(preemptEvent("paused", "p1", 1700));
+    const preempted =
+      coordinator.snapshot(1700).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(preempted?.activity).toBe("focus");
+    expect(preempted?.pendingActivity).toBeNull();
+    expect(preempted?.preempted).toBe(true);
+    expect(preempted?.preemptedReason).toBe("paused");
+    expect(preempted?.state).toBe("paused");
+    expect(
+      coordinator.snapshot(5000).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.activity,
+    ).toBe("focus");
+  });
+
+  it("immediately preempts activity for failed, needs-you, and cancel events", () => {
+    for (const reason of ["failed", "needs-you", "cancelled"] as const) {
+      const coordinator = makeCoordinator();
+      coordinator.dispatch(activityEvent("a1", "reading", 100));
+      coordinator.dispatch(activityEvent("a2", "editing", 200));
+      coordinator.dispatch(preemptEvent(reason, "p1", 300));
+      const snapshot =
+        coordinator.snapshot(300).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+      expect(snapshot?.activity).toBe("focus");
+      expect(snapshot?.pendingActivity).toBeNull();
+      expect(snapshot?.preempted).toBe(true);
+      expect(snapshot?.preemptedReason).toBe(reason);
+      if (reason === "failed") expect(snapshot?.state).toBe("failed");
+      if (reason === "needs-you") expect(snapshot?.state).toBe("needs-you");
+      expect(
+        coordinator.snapshot(3000).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+          ?.activity,
+      ).toBe("focus");
+    }
+    const recovery = makeCoordinator();
+    recovery.dispatch(preemptEvent("failed", "f1", 100));
+    recovery.dispatch(activityEvent("a1", "searching", 200));
+    const resumed =
+      recovery.snapshot(200).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(resumed?.activity).toBe("searching");
+    expect(resumed?.preempted).toBe(false);
+    expect(resumed?.state).toBe("working");
+  });
+
+  it("transfers the star on accepted dispatch and returns it on a valid confirmed report", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(dispatchEvent("d1", 100));
+    const outbound = coordinator.snapshot(100);
+    expect(outbound.starTransfer).toEqual({
+      id: `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d1`,
+      environmentId: COORDINATOR_ENV,
+      fromBotId: COORDINATOR_MAIN,
+      toBotId: COORDINATOR_WORKER,
+      direction: "to-worker",
+      startedAtMs: 100,
+      durationMs: 900,
+      progress: 0,
+    });
+    const mainOutbound = outbound.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    const workerOutbound = outbound.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_WORKER)];
+    expect(mainOutbound?.activity).toBe("dispatching");
+    expect(mainOutbound?.handoff?.mode).toBe("transfer");
+    expect(mainOutbound?.handoff?.role).toBe("sender");
+    expect(mainOutbound?.handoff?.starVisible).toBe(true);
+    expect(mainOutbound?.handoff?.reactionDelayMs).toBe(0);
+    expect(mainOutbound?.star).toBe("sending");
+    expect(workerOutbound?.handoff?.role).toBe("receiver");
+    expect(workerOutbound?.handoff?.reactionDelayMs).toBe(140);
+    expect(workerOutbound?.star).toBe("receiving");
+
+    const expired = coordinator.snapshot(1000);
+    expect(expired.starTransfer).toBeNull();
+    expect(expired.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.handoff).toBeNull();
+
+    coordinator.dispatch(reportEvent("d1", 1200));
+    const returning = coordinator.snapshot(1200);
+    expect(returning.starTransfer?.direction).toBe("to-main");
+    expect(returning.starTransfer?.fromBotId).toBe(COORDINATOR_WORKER);
+    expect(returning.starTransfer?.toBotId).toBe(COORDINATOR_MAIN);
+    const mainReturning = returning.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    const workerReturning = returning.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_WORKER)];
+    expect(mainReturning?.activity).toBe("reporting");
+    expect(mainReturning?.handoff?.role).toBe("receiver");
+    expect(mainReturning?.handoff?.reactionDelayMs).toBe(140);
+    expect(mainReturning?.star).toBe("catching");
+    expect(mainReturning?.celebration?.refId).toBe("d1");
+    expect(mainReturning?.celebration?.progress).toBe(0);
+    expect(mainReturning?.state).toBe("done");
+    expect(workerReturning?.handoff?.role).toBe("sender");
+    expect(workerReturning?.star).toBe("returning");
+
+    const done = coordinator.snapshot(2100);
+    expect(done.starTransfer).toBeNull();
+    expect(
+      done.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+  });
+
+  it("accepts launched dispatch and returns the star for confirmed quiet reports without celebration", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(dispatchEvent("d_launch", 100, "launched"));
+    expect(coordinator.snapshot(100).starTransfer?.direction).toBe("to-worker");
+    coordinator.dispatch(reportEvent("d_launch", 1200, "quiet"));
+    const returning = coordinator.snapshot(1200);
+    expect(returning.starTransfer?.direction).toBe("to-main");
+    const main = returning.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(main?.celebration).toBeNull();
+    expect(main?.handoff?.mode).toBe("transfer");
+  });
+
+  it("never celebrates cancelled, failed, taken-over, unknown, planned, or unconfirmed outcomes", () => {
+    for (const status of [
+      "cancelled",
+      "failed",
+      "user_taken_over",
+      "unknown_outcome",
+      "planned",
+    ] as const) {
+      const coordinator = makeCoordinator();
+      coordinator.dispatch(dispatchEvent("bad_dispatch", 100, status));
+      const snapshot = coordinator.snapshot(100);
+      const main = snapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+      expect(snapshot.starTransfer).toBeNull();
+      expect(main?.celebration).toBeNull();
+      if (status === "planned") {
+        expect(main?.preempted).toBe(false);
+      } else {
+        expect(main?.preempted).toBe(true);
+        expect(main?.activity).toBe("focus");
+      }
+    }
+
+    const missingStatus = makeCoordinator();
+    missingStatus.dispatch({
+      kind: "dispatch",
+      environmentId: COORDINATOR_ENV,
+      botId: COORDINATOR_MAIN,
+      refId: "missing",
+      partnerBotId: COORDINATOR_WORKER,
+      atMs: 100,
+    });
+    const missingSnapshot = missingStatus.snapshot(100);
+    expect(missingSnapshot.starTransfer).toBeNull();
+    expect(
+      missingSnapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.preempted,
+    ).toBe(true);
+
+    for (const outcome of [
+      "failed",
+      "interrupted",
+      "cancelled",
+      "taken-over",
+      "unknown",
+    ] as const) {
+      const coordinator = makeCoordinator();
+      coordinator.dispatch(dispatchEvent("d_report", 100));
+      coordinator.dispatch(reportEvent("d_report", 200, outcome, true));
+      const invalidReport = coordinator.snapshot(200);
+      const main = invalidReport.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+      expect(invalidReport.starTransfer).toBeNull();
+      expect(main?.celebration).toBeNull();
+      expect(main?.preempted).toBe(true);
+      coordinator.dispatch(reportEvent("d_report", 1500, "success", true));
+      const late = coordinator.snapshot(1500);
+      expect(late.starTransfer).toBeNull();
+      expect(
+        late.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+      ).toBeNull();
+    }
+
+    const unconfirmed = makeCoordinator();
+    unconfirmed.dispatch(dispatchEvent("d_unconfirmed", 100));
+    unconfirmed.dispatch(reportEvent("d_unconfirmed", 200, "success", false));
+    const pendingSnapshot = unconfirmed.snapshot(200);
+    expect(pendingSnapshot.starTransfer?.direction).toBe("to-worker");
+    expect(
+      pendingSnapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+    unconfirmed.dispatch(reportEvent("d_unconfirmed", 1200, "success", true));
+    const confirmedSnapshot = unconfirmed.snapshot(1200);
+    expect(confirmedSnapshot.starTransfer?.direction).toBe("to-main");
+    expect(
+      confirmedSnapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration
+        ?.refId,
+    ).toBe("d_unconfirmed");
+
+    const unrelated = makeCoordinator();
+    unrelated.dispatch(reportEvent("unrelated_report", 100, "success", true));
+    const unrelatedSnapshot = unrelated.snapshot(100);
+    expect(unrelatedSnapshot.starTransfer).toBeNull();
+    expect(
+      unrelatedSnapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+  });
+
+  it("cancels an active handoff and blocks later reports after cancel or takeover", () => {
+    for (const kind of ["cancelled", "taken-over", "unknown-outcome"] as const) {
+      const coordinator = makeCoordinator();
+      coordinator.dispatch(dispatchEvent("d_cancel", 100));
+      expect(coordinator.snapshot(100).starTransfer).not.toBeNull();
+      coordinator.dispatch(preemptEvent(kind, "d_cancel", 200));
+      expect(coordinator.snapshot(200).starTransfer).toBeNull();
+      coordinator.dispatch(reportEvent("d_cancel", 1200, "success", true));
+      const after = coordinator.snapshot(1200);
+      expect(after.starTransfer).toBeNull();
+      expect(
+        after.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+      ).toBeNull();
+    }
+  });
+
+  it("shows one celebration at a time, coalesces bursts, and blocks success after preemption", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(successEvent("s1", 100));
+    coordinator.dispatch(successEvent("s2", 200));
+    const burst =
+      coordinator.snapshot(200).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(burst?.celebration?.refId).toBe("s1");
+    expect(burst?.celebration?.startedAtMs).toBe(100);
+    expect(burst?.celebration?.progress).toBeCloseTo(100 / 900, 6);
+    expect(
+      coordinator.snapshot(1000).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.celebration,
+    ).toBeNull();
+    coordinator.dispatch(successEvent("s3", 1100));
+    expect(
+      coordinator.snapshot(1100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.celebration?.refId,
+    ).toBe("s3");
+
+    for (const kind of [
+      "paused",
+      "failed",
+      "needs-you",
+      "cancelled",
+      "taken-over",
+      "unknown-outcome",
+    ] as const) {
+      const blocked = makeCoordinator();
+      blocked.dispatch(preemptEvent(kind, "preempt", 100));
+      blocked.dispatch(successEvent("s_after", 200));
+      blocked.dispatch(successEvent("s_older", 50));
+      expect(
+        blocked.snapshot(200).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+          ?.celebration,
+      ).toBeNull();
+    }
+  });
+
+  it("allows at most one active star transfer per screen and coalesces bursts", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(dispatchEvent("d1", 100, "accepted", COORDINATOR_WORKER));
+    coordinator.dispatch(dispatchEvent("d2", 200, "accepted", "bot_worker_2"));
+    const first = coordinator.snapshot(200);
+    expect(first.starTransfer?.id).toBe(`${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d1`);
+    expect(first.starTransfer?.toBotId).toBe(COORDINATOR_WORKER);
+    expect(
+      Object.values(first.bots).filter((bot) => bot.handoff?.starVisible === true),
+    ).toHaveLength(2);
+    expect(coordinator.snapshot(1000).starTransfer).toBeNull();
+    coordinator.dispatch(dispatchEvent("d3", 1100));
+    expect(coordinator.snapshot(1100).starTransfer?.id).toBe(
+      `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d3`,
+    );
+  });
+
+  it("degrades to a local gaze hint when the partner avatar is not visible", () => {
+    const coordinator = makeCoordinator({}, { visibleAvatars: [COORDINATOR_MAIN] });
+    coordinator.dispatch(dispatchEvent("d_local", 100));
+    const outbound = coordinator.snapshot(100);
+    expect(outbound.starTransfer).toBeNull();
+    const main = outbound.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(main?.handoff?.mode).toBe("local-hint");
+    expect(main?.handoff?.direction).toBe("to-worker");
+    expect(main?.handoff?.role).toBe("local");
+    expect(main?.handoff?.partnerVisible).toBe(false);
+    expect(main?.handoff?.starVisible).toBe(false);
+    expect(main?.handoff?.reactionDelayMs).toBe(0);
+    expect(main?.activity).toBe("dispatching");
+    expect(main?.star).toBe("none");
+    expect(
+      coordinator.snapshot(1000).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.handoff,
+    ).toBeNull();
+
+    coordinator.dispatch(reportEvent("d_local", 1200));
+    const returning = coordinator.snapshot(1200);
+    expect(returning.starTransfer).toBeNull();
+    const mainReturning = returning.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(mainReturning?.handoff?.mode).toBe("local-hint");
+    expect(mainReturning?.handoff?.direction).toBe("to-main");
+    expect(mainReturning?.activity).toBe("reporting");
+    expect(mainReturning?.celebration?.refId).toBe("d_local");
+  });
+
+  it("supports reduced motion with static snapshots and no transient star or celebration", () => {
+    const coordinator = makeCoordinator({ reducedMotion: true });
+    coordinator.dispatch(dispatchEvent("d_reduced", 100));
+    coordinator.dispatch(activityEvent("a1", "reading", 200));
+    coordinator.dispatch(activityEvent("a2", "editing", 250));
+    const active = coordinator.snapshot(250);
+    expect(active.static).toBe(true);
+    expect(active.reducedMotion).toBe(true);
+    expect(active.starTransfer).toBeNull();
+    const main = active.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(main?.handoff).toBeNull();
+    expect(main?.celebration).toBeNull();
+    expect(main?.activity).toBe("editing");
+    expect(main?.pendingActivity).toBeNull();
+    coordinator.dispatch(reportEvent("d_reduced", 1200));
+    const done = coordinator.snapshot(1200);
+    expect(done.starTransfer).toBeNull();
+    expect(
+      done.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+    expect(done.static).toBe(true);
+  });
+
+  it("handles reconnect, dedup persistence, and out-of-order events deterministically", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(successEvent("s_before_reconnect", 100));
+    expect(
+      coordinator.snapshot(100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.celebration?.refId,
+    ).toBe("s_before_reconnect");
+    const reconnected = coordinator.hydrate({
+      atMs: 5000,
+      bots: [
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_MAIN,
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    expect(reconnected.static).toBe(true);
+    expect(reconnected.starTransfer).toBeNull();
+    expect(
+      reconnected.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+    coordinator.dispatch(successEvent("s_before_reconnect", 5100));
+    expect(
+      coordinator.snapshot(5100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.celebration,
+    ).toBeNull();
+    coordinator.dispatch(successEvent("s_historical_new_ref", 4000));
+    expect(
+      coordinator.snapshot(5100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]
+        ?.celebration,
+    ).toBeNull();
+
+    const ordered = makeCoordinator();
+    ordered.dispatch(dispatchEvent("d_order", 1000));
+    ordered.dispatch(reportEvent("d_order", 900, "success", true));
+    expect(ordered.snapshot(1000).starTransfer?.direction).toBe("to-worker");
+    ordered.dispatch(activityEvent("a_late", "searching", 500));
+    ordered.dispatch(activityEvent("a_new", "reading", 1100));
+    const orderedMain =
+      ordered.snapshot(1100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(orderedMain?.baseActivity).toBe("reading");
+    expect(orderedMain?.activity).toBe("dispatching");
+    ordered.dispatch(reportEvent("d_order", 2000, "success", true));
+    expect(ordered.snapshot(2000).starTransfer?.direction).toBe("to-main");
+  });
+
+  it("produces consistent semantics for duplicate reports and late reports after completion", () => {
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(dispatchEvent("d_dup_report", 100));
+    coordinator.dispatch(reportEvent("d_dup_report", 1200, "success", true));
+    const firstReport = coordinator.snapshot(1200);
+    expect(firstReport.starTransfer?.direction).toBe("to-main");
+    const firstCelebration =
+      firstReport.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration
+        ?.startedAtMs;
+    coordinator.dispatch(reportEvent("d_dup_report", 1250, "success", true));
+    const duplicate = coordinator.snapshot(1250);
+    expect(
+      duplicate.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration
+        ?.startedAtMs,
+    ).toBe(firstCelebration);
+    coordinator.dispatch(reportEvent("d_dup_report", 3000, "success", true));
+    const late = coordinator.snapshot(3000);
+    expect(late.starTransfer).toBeNull();
+    expect(
+      late.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
   });
 });

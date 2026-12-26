@@ -8,6 +8,7 @@ import { WS_METHODS } from "@t3tools/contracts";
 
 export * from "./botState.ts";
 export * from "./botMascot.ts";
+export * from "./chaosBrandMascot.ts";
 export * from "./botCapabilities.ts";
 export * from "./botRpcPool.ts";
 export * from "./botEnvironmentGuard.ts";
