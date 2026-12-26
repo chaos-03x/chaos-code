@@ -956,11 +956,9 @@ export function BotWorkspaceView() {
   const runAction = async (key: string, action: () => Promise<void>) => {
     if (pendingAction !== null) return;
     setPendingAction(key);
-    try {
-      await action();
-    } finally {
+    await action().finally(() => {
       setPendingAction(null);
-    }
+    });
   };
 
   const pauseOrResume = () =>
@@ -1010,22 +1008,25 @@ export function BotWorkspaceView() {
     if (name.length === 0 || pendingAction !== null) return;
     setCopyError(null);
     setPendingAction("copy");
-    try {
-      const result = await useBotsStore.getState().copyBot({
+    await useBotsStore
+      .getState()
+      .copyBot({
         sourceBotId: selectedBot.botId,
         name,
         includeMemory: copyIncludeMemory,
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setCopyError(result.error.message);
+          return;
+        }
+        setCopyOpen(false);
+        setCopyName("");
+        setCopyIncludeMemory(false);
+      })
+      .finally(() => {
+        setPendingAction(null);
       });
-      if (!result.ok) {
-        setCopyError(result.error.message);
-        return;
-      }
-      setCopyOpen(false);
-      setCopyName("");
-      setCopyIncludeMemory(false);
-    } finally {
-      setPendingAction(null);
-    }
   };
 
   return (
@@ -1312,20 +1313,23 @@ export function ActionsPanel({
     setBusy(actionId);
     setNotice(null);
     setError(null);
-    try {
-      const result = await useBotsStore.getState().recheckAction(botId, actionId);
-      if (!result.ok) {
-        setError(result.error.message);
-        return;
-      }
-      setNotice(
-        result.value.resolved
-          ? gt`The machine confirmed this action settled.`
-          : gt`The machine still cannot prove what happened to this action.`,
-      );
-    } finally {
-      setBusy(null);
-    }
+    await useBotsStore
+      .getState()
+      .recheckAction(botId, actionId)
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setNotice(
+          result.value.resolved
+            ? gt`The machine confirmed this action settled.`
+            : gt`The machine still cannot prove what happened to this action.`,
+        );
+      })
+      .finally(() => {
+        setBusy(null);
+      });
   };
 
   return (
@@ -1479,23 +1483,26 @@ function HomeAuthorityPanel({
     setBusy(true);
     setError(null);
     setNotice(null);
-    try {
-      const result = await useBotsStore.getState().rebindHomeAuthority({
+    await useBotsStore
+      .getState()
+      .rebindHomeAuthority({
         botId: String(botId),
         expectedHomeMachineId,
         homeMachineId,
+      })
+      .then((result) => {
+        if (!result.ok) {
+          setError(result.error.message);
+          return;
+        }
+        setHomeMachineId("");
+        setNotice(
+          gt`Home moved from ${{ from: result.value.previousHomeMachineId ?? "-" }} to ${{ to: result.value.homeMachineId }}.`,
+        );
+      })
+      .finally(() => {
+        setBusy(false);
       });
-      if (!result.ok) {
-        setError(result.error.message);
-        return;
-      }
-      setHomeMachineId("");
-      setNotice(
-        gt`Home moved from ${{ from: result.value.previousHomeMachineId ?? "-" }} to ${{ to: result.value.homeMachineId }}.`,
-      );
-    } finally {
-      setBusy(false);
-    }
   };
 
   return (
@@ -3495,11 +3502,9 @@ export function AutomationsPanel({
     if (busy !== null) return;
     setBusy(key);
     setError(null);
-    try {
-      await action();
-    } finally {
+    await action().finally(() => {
       setBusy(null);
-    }
+    });
   };
 
   const resetForm = () => {
@@ -3994,24 +3999,27 @@ export function ConnectorsPanel({
     const nextCredentials = buildBotConnectorCredentials(platform, credentials);
     setBusy("connect");
     setError(null);
-    try {
-      const result = await useBotsStore.getState().connectConnector(botId, {
+    await useBotsStore
+      .getState()
+      .connectConnector(botId, {
         platform,
         accountId: nextAccountId,
         ...(displayName.trim().length === 0 ? {} : { displayName: displayName.trim() }),
         ...(pairingCode.trim().length === 0 ? {} : { pairingCode: pairingCode.trim() }),
         ...(senderIds.length === 0 ? {} : { allowedSenderIds: senderIds }),
         ...(nextCredentials === undefined ? {} : { credentials: nextCredentials }),
+      })
+      .then((result) => {
+        if (!result.ok) {
+          // Keep every field so a typo can be fixed without retyping the secrets.
+          setError(result.error.message);
+          return;
+        }
+        resetForm();
+      })
+      .finally(() => {
+        setBusy(null);
       });
-      if (!result.ok) {
-        // Keep every field so a typo can be fixed without retyping the secrets.
-        setError(result.error.message);
-        return;
-      }
-      resetForm();
-    } finally {
-      setBusy(null);
-    }
   };
 
   const webhookOrigin = typeof window === "undefined" ? "" : window.location.origin;
