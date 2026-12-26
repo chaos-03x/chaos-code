@@ -1469,7 +1469,7 @@ const make = Effect.gen(function* () {
             WHERE bot_id = ${input.botId}
               AND chat_id = ${input.chatId}
               AND status NOT IN ('completed', 'failed', 'cancelled')
-            ORDER BY created_at ASC, run_id ASC
+            ORDER BY created_at ASC, rowid ASC, run_id ASC
           `;
           const automationRunRows = yield* sql<{ readonly run_id: string }>`
             SELECT run_id
@@ -1477,7 +1477,7 @@ const make = Effect.gen(function* () {
             WHERE bot_id = ${input.botId}
               AND (execution_chat_id = ${input.chatId} OR delivery_chat_id = ${input.chatId})
               AND status IN ('pending', 'dispatching', 'dispatched')
-            ORDER BY created_at ASC, run_id ASC
+            ORDER BY created_at ASC, rowid ASC, run_id ASC
           `;
           const activeWaitRows = yield* sql<{
             readonly wait_id: string;
@@ -1488,7 +1488,7 @@ const make = Effect.gen(function* () {
             WHERE bot_id = ${input.botId}
               AND chat_id = ${input.chatId}
               AND status = 'active'
-            ORDER BY created_at ASC, wait_id ASC
+            ORDER BY created_at ASC, rowid ASC, wait_id ASC
           `;
           const activeSystemWaitIds = activeWaitRows
             .filter((row) => SYSTEM_WAIT_KINDS.has(row.kind))
@@ -1516,7 +1516,7 @@ const make = Effect.gen(function* () {
                 )
                 OR ${sql.in("target_thread_id", bindingThreadIds)}
               )
-            ORDER BY created_at ASC, action_id ASC
+            ORDER BY created_at ASC, rowid ASC, action_id ASC
           `;
           const targetsClosingThread = (row: {
             readonly target_thread_id: string | null;
@@ -1557,7 +1557,7 @@ const make = Effect.gen(function* () {
                   WHERE bot_id = ${input.botId} AND chat_id = ${input.chatId}
                 )
               )
-            ORDER BY created_at ASC, worker_id ASC
+            ORDER BY created_at ASC, rowid ASC, worker_id ASC
           `;
           const migratedWorkerIds = workerRows.map((row) => row.worker_id);
           yield* sql`
@@ -1572,7 +1572,7 @@ const make = Effect.gen(function* () {
             WHERE bot_id = ${input.botId}
               AND chat_id = ${input.chatId}
               AND status NOT IN ('done', 'canceled')
-            ORDER BY created_at ASC, item_id ASC
+            ORDER BY created_at ASC, rowid ASC, item_id ASC
           `;
           const migratedItemIds = itemRows.map((row) => row.item_id);
           for (const itemId of migratedItemIds) {
@@ -1627,7 +1627,7 @@ const make = Effect.gen(function* () {
               WHERE bot_id = ${input.botId}
                 AND item_id = ${itemId}
                 AND status = 'pending'
-              ORDER BY created_at ASC, action_id ASC
+              ORDER BY created_at ASC, rowid ASC, action_id ASC
             `;
             for (const row of outboxRows) {
               if (!pendingOutboxActionIds.includes(row.action_id)) {

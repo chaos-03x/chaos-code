@@ -1787,6 +1787,73 @@ it.live(
     ),
 );
 
+it.live("closeSideChat orders same-millisecond pending outbox actions by insertion order", () =>
+  withConversationRuntime(() =>
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const bots = yield* BotService.BotService;
+      const repository = yield* BotRepository.BotRepository;
+      const database = yield* BotDatabase.BotDatabase;
+
+      const created = yield* conversation.createBot({ name: "Tied outbox ordering bot" });
+      const bot = created.bot;
+      yield* bots.openOrGetHomeChat(bot.botId);
+      const side = yield* conversation.openSideChat({
+        botId: bot.botId,
+        title: "Tied outbox side chat",
+      });
+      const sideChatId = side.chat.chatId;
+      const item = yield* repository.createItem({
+        botId: bot.botId,
+        chatId: sideChatId,
+        title: "Tied outbox item",
+      });
+      const workerEnvironment = EnvironmentId.make("env-side-worker");
+      const firstActionId = "zzz-first-pending-action";
+      const secondActionId = "aaa-second-pending-action";
+      for (const actionId of [firstActionId, secondActionId]) {
+        yield* database.transaction(
+          BotActionOutbox.enqueueWithBusinessEffect(
+            {
+              actionId,
+              idempotencyKey: actionId,
+              targetEnvironmentId: workerEnvironment,
+              targetThreadId: "thread-side-worker-1",
+              commandType: "bot.worker.followup",
+              payload: { prompt: actionId },
+              itemId: item.itemId,
+              botId: bot.botId,
+              botEpoch: bot.activeEpoch,
+            },
+            Effect.void,
+          ),
+        );
+      }
+      const sharedCreatedAt = "2026-01-01T00:00:00.000Z";
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+              UPDATE bot_outbox_actions
+              SET created_at = ${sharedCreatedAt}
+              WHERE action_id IN (${firstActionId}, ${secondActionId})
+            `,
+        ),
+      );
+
+      const closed = yield* conversation.closeSideChat({
+        botId: bot.botId,
+        chatId: sideChatId,
+      });
+      assert.equal(closed.chat.chat.status, "closed");
+      assert.deepStrictEqual(closed.migration.pendingOutboxActionIds, [
+        firstActionId,
+        secondActionId,
+      ]);
+    }),
+  ),
+);
+
 it.live(
   "ensureChatReady relaunches a failed side chat to ready with its deterministic binding",
   () =>
