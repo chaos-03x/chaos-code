@@ -128,9 +128,10 @@ function usage() {
       "  bot-memory                        Home memory write, read-back, stale-write conflict and revision undo.",
       "  bot-handoff-control               native thread handed to a Bot, user takeover and hand-back transitions.",
       "  bot-automations-groups-connectors automation create/pause/resume/run, group room and connector surfaces.",
-      "  bots-full                         the visual audit surface: Create dialog, Home panel, Automations, Machine /",
-      "                                    Authority / WriteIntents / Undelivered, Workers and a mobile viewport, each",
-      "                                    captured as a PNG plus screenshots-manifest.json in the artifacts directory.",
+      "  bots-full                         the visual audit surface: Ceramic Create dialog, Home panel, 580px",
+      "                                    settings Drawer (Automations, Machine & Recovery, Memory & WriteIntents),",
+      "                                    Workers and a mobile viewport, captured as eight PNGs plus",
+      "                                    screenshots-manifest.json in the artifacts directory.",
       "  restart                           bot-create, then a full stack restart on the same home: history persists and",
       "                                    a follow-up turn still answers.",
       "",
@@ -1239,6 +1240,7 @@ async function createBotFromDialog({
   templateId = null,
   purpose = null,
   showApp = true,
+  openMascotPicker = false,
   dialogScreenshot = "bot-01-create-dialog",
   chipScreenshot = "bot-02-chip-created",
 }) {
@@ -1300,6 +1302,19 @@ async function createBotFromDialog({
       label: `${prefix}create dialog: time zone`,
       checks,
     });
+  }
+  if (openMascotPicker) {
+    await page.getByTestId("bot-create-mascot-toggle").click();
+    const picker = page.getByTestId("bot-create-mascot-picker");
+    await picker.waitFor({ state: "visible", timeout: 10_000 });
+    const shapeCount = await picker.locator('[data-testid^="bot-create-mascot-shape-"]').count();
+    const glazeCount = await picker.locator('[data-testid^="bot-create-mascot-glaze-"]').count();
+    check(
+      checks,
+      `${prefix}create dialog: Ceramic picker exposes 6 shapes × 8 glazes`,
+      shapeCount === 6 && glazeCount === 8,
+      `${shapeCount} shapes, ${glazeCount} glazes`,
+    );
   }
   await captureState(page, artifactsDir, dialogScreenshot, shots, checks);
 
@@ -1459,10 +1474,10 @@ async function openBotThreadAndAssertChatFirst({
   return opened;
 }
 
-/** Enters the Bot workspace (via the Home panel's settings button) and selects a settings tab. */
+/** Enters the Bot settings Drawer (via the Home panel's settings button) and selects a tab. */
 async function openBotWorkspaceSection({ page, botName, binding, section, checks, label }) {
-  const workspace = page.getByTestId("bot-workspace");
-  if (!(await workspace.isVisible().catch(() => false))) {
+  const drawer = page.getByTestId("bot-settings-drawer");
+  if (!(await drawer.isVisible().catch(() => false))) {
     const onBotThread =
       (await page
         .getByTestId("composer-editor")
@@ -1483,14 +1498,48 @@ async function openBotWorkspaceSection({ page, botName, binding, section, checks
     }
     await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
     await page.getByTestId("bot-home-settings").click();
-    await workspace.waitFor({ state: "visible", timeout: 30_000 });
+    await drawer.waitFor({ state: "visible", timeout: 30_000 });
   }
   if (section !== null && section !== undefined) {
     const tab = page
       .getByRole("tablist", { name: "Bot settings sections" })
       .getByRole("tab", { name: section, exact: true });
     await tab.click();
+    await page.waitForFunction(
+      (name) => {
+        const button = [...document.querySelectorAll('[role="tab"]')].find(
+          (node) => node.textContent?.trim() === name,
+        );
+        return button?.getAttribute("aria-selected") === "true";
+      },
+      section,
+      { timeout: 10_000 },
+    );
   }
+}
+
+async function assertBotSettingsDrawer(page, checks, label) {
+  const drawer = page.getByTestId("bot-settings-drawer");
+  const visible = await drawer
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .then(() => true)
+    .catch(() => false);
+  const widthAttr = visible ? await drawer.getAttribute("data-width") : null;
+  const box = visible ? await drawer.boundingBox() : null;
+  const role = visible ? await drawer.getAttribute("role") : null;
+  const modal = visible ? await drawer.getAttribute("aria-modal") : null;
+  const width = box?.width ?? 0;
+  check(
+    checks,
+    `${label}: settings opens the 580px modal Drawer`,
+    visible &&
+      widthAttr === "580" &&
+      role === "dialog" &&
+      modal === "true" &&
+      Math.abs(width - 580) <= 1,
+    `width=${width.toFixed(1)} attr=${String(widthAttr)} role=${String(role)} modal=${String(modal)}`,
+  );
+  return visible;
 }
 
 /**
@@ -1913,7 +1962,7 @@ async function runMemoryFlow({
     page,
     botName,
     binding: created.binding,
-    section: "SOUL & Memory",
+    section: "Memory & SOUL",
     checks,
     artifactsDir,
     shots,
@@ -2009,7 +2058,7 @@ async function runMemoryFlow({
       page: pageB,
       botName,
       binding: created.binding,
-      section: "SOUL & Memory",
+      section: "Memory & SOUL",
       checks,
       artifactsDir,
       shots,
@@ -2427,7 +2476,7 @@ async function runHandoffFlow({
   );
 
   // Workers sidebar scans thread control state; the handed-off thread shows up with Take over.
-  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  await page.getByRole("tab", { name: /^Workers\b/ }).click();
   const workerRow = page.getByTestId(`worker-row-${sourceThreadId}`);
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
   check(
@@ -2486,7 +2535,7 @@ async function runHandoffFlow({
     checks,
     label: `${prefix}user turn while taken over`,
   });
-  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  await page.getByRole("tab", { name: /^Workers\b/ }).click();
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
   await workerRow.getByRole("button", { name: "Hand back", exact: true }).click();
   const control3Wait = await waitForValue(
@@ -3044,12 +3093,14 @@ async function runAutomationsGroupsConnectorsFlow({
   };
 }
 
-/** The six captures the visual audit expects, in order; the manifest lists exactly these. */
+/** The eight captures the visual audit expects, in order; the manifest lists exactly these. */
 const BOTS_FULL_SHOTS = [
   "01-bot-create",
+  "01b-bot-created",
   "02-bot-home-panel",
   "03-bot-workspace-automations",
   "04-bot-workspace-machine",
+  "04b-bot-workspace-write-intents",
   "05-bot-workers-list",
   "06-bot-mobile-viewport",
 ];
@@ -3301,10 +3352,12 @@ async function runBotsFullFlow({
     templateId: "dependency-updates",
     purpose: "Keeps dependencies current and reports back.",
     showApp: true,
+    openMascotPicker: true,
     dialogScreenshot: "01-bot-create",
     chipScreenshot: "01b-bot-created",
   });
   viewports.set("01-bot-create", { width: 1440, height: 900 });
+  viewports.set("01b-bot-created", { width: 1440, height: 900 });
   const bot = created.snapshot.bot;
   const binding = created.binding;
 
@@ -3376,6 +3429,72 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 90_000 });
   check(checks, `${prefix}home panel renders after the seeded reload`, true, page.url());
   const botThreadUrl = page.url();
+
+  const botChip = page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
+  const dockRendered = await Promise.all([
+    page
+      .getByTestId("bots-chips")
+      .waitFor({ state: "visible", timeout: 30_000 })
+      .then(() => true)
+      .catch(() => false),
+    page
+      .getByTestId("bots-dock-create")
+      .waitFor({ state: "visible", timeout: 30_000 })
+      .then(() => true)
+      .catch(() => false),
+    botChip
+      .waitFor({ state: "visible", timeout: 30_000 })
+      .then(() => true)
+      .catch(() => false),
+  ]);
+  const dockVisible = dockRendered.every(Boolean);
+  check(
+    checks,
+    `${prefix}Ceramic Bot Dock renders the bot chip and New tile`,
+    dockVisible,
+    `chips=${String(dockRendered[0])} new=${String(dockRendered[1])} chip=${String(dockRendered[2])}`,
+  );
+  const sidebarTabs = page.getByRole("tablist", { name: "Sidebar view" });
+  const projectsTab = sidebarTabs.getByRole("tab", { name: "Projects", exact: true });
+  const projectsSelected = (await projectsTab.getAttribute("aria-selected")) === "true";
+  const flushTabs =
+    (await sidebarTabs.evaluate((node) => node.className.includes("border-b"))) &&
+    (await projectsTab.evaluate((node) => node.className.includes("border-b-2")));
+  check(
+    checks,
+    `${prefix}Projects | Workers uses flush underline tabs with Projects selected`,
+    projectsSelected && flushTabs,
+    `selected=${String(projectsSelected)} flush=${String(flushTabs)}`,
+  );
+  const chatFirstComposerVisible = await page
+    .getByTestId("composer-editor")
+    .isVisible()
+    .catch(() => false);
+  check(
+    checks,
+    `${prefix}Chat-first: the native thread composer is the primary chat surface`,
+    chatFirstComposerVisible,
+    botThreadUrl,
+  );
+  const homeBox = await page.getByTestId("bot-home-panel").boundingBox();
+  const composerBox = await page.getByTestId("composer-editor").boundingBox();
+  const homeBesideChat =
+    homeBox !== null &&
+    composerBox !== null &&
+    homeBox.x > composerBox.x &&
+    homeBox.width > 0 &&
+    homeBox.height > 0;
+  check(
+    checks,
+    `${prefix}right Bot Home panel renders beside the native chat`,
+    homeBesideChat,
+    JSON.stringify({
+      homeX: homeBox === null ? null : Math.round(homeBox.x),
+      homeWidth: homeBox === null ? null : Math.round(homeBox.width),
+      composerX: composerBox === null ? null : Math.round(composerBox.x),
+    }),
+  );
+
   // The workspace snapshot loads after the panel's first paint; wait for the seeded item before reading.
   await page
     .waitForFunction(
@@ -3419,6 +3538,8 @@ async function runBotsFullFlow({
   );
   await capture("02-bot-home-panel");
 
+  await page.getByTestId("bot-home-settings").click();
+  await assertBotSettingsDrawer(page, checks, "full");
   await openBotWorkspaceSection({
     page,
     botName,
@@ -3460,10 +3581,17 @@ async function runBotsFullFlow({
     .catch(() => {});
   await capture("03-bot-workspace-automations");
 
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding,
+    section: "Machine",
+    checks,
+    label: "full",
+  });
   await page
-    .getByRole("tablist", { name: "Bot settings sections" })
-    .getByRole("tab", { name: "General", exact: true })
-    .click();
+    .getByTestId("bot-machine-authority-panel")
+    .waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-undelivered-results").waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-undelivered-results").scrollIntoViewIfNeeded();
   const undeliveredText = await page.getByTestId("bot-undelivered-results").innerText();
@@ -3480,22 +3608,32 @@ async function runBotsFullFlow({
     authorityPresent,
     authorityPresent ? "present" : "missing",
   );
-  const machineSwitcherPresent =
-    (await page.getByTestId("bot-machine-switcher").count()) > 0 ||
-    (await page.getByTestId("bot-machine-switcher-wrap").count()) > 0;
+  const machinePanelPresent = await page
+    .getByTestId("bot-machine-panel")
+    .isVisible()
+    .catch(() => false);
+  const generalPanelPresent = await page
+    .getByTestId("bot-general-panel")
+    .isVisible()
+    .catch(() => false);
   check(
     checks,
-    `${prefix}machine switcher renders in the workspace header`,
-    machineSwitcherPresent,
-    machineSwitcherPresent ? "present" : "missing",
+    `${prefix}Machine & Recovery opens General and Machine panels in the Drawer`,
+    machinePanelPresent && generalPanelPresent,
+    `general=${String(generalPanelPresent)} machine=${String(machinePanelPresent)}`,
   );
   await capture("04-bot-workspace-machine");
 
-  // The WriteIntents panel lives inside the SOUL & Memory section, so capture it there too.
-  await page
-    .getByRole("tablist", { name: "Bot settings sections" })
-    .getByRole("tab", { name: "SOUL & Memory", exact: true })
-    .click();
+  // Pending Home writes live inside the Memory & SOUL drawer tab.
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding,
+    section: "Memory & SOUL",
+    checks,
+    label: "full",
+  });
+  await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page
     .waitForFunction(
       () =>
@@ -3535,16 +3673,64 @@ async function runBotsFullFlow({
     );
   }
 
-  // Reload back to the Bot thread so the Workers view is read from a clean page, not the workspace.
+  // Reload back to the Bot thread so the Workers view is read from a clean page, not a drawer.
   await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
   await page.getByTestId("bot-top-bar").waitFor({ state: "visible", timeout: 90_000 });
-  await page.getByRole("tab", { name: "Workers", exact: true }).click();
+  const workersTab = page.getByRole("tab", { name: /^Workers\b/ });
+  await workersTab.click();
   await page.getByTestId("bot-worker-list").waitFor({ state: "visible", timeout: 60_000 });
+  const workersSelected = (await workersTab.getAttribute("aria-selected")) === "true";
+  const workersUnderlined = await workersTab.evaluate((node) =>
+    node.className.includes("border-b-2"),
+  );
+  const workersFlush = await page
+    .getByRole("tablist", { name: "Sidebar view" })
+    .evaluate((node) => node.className.includes("border-b"));
+  check(
+    checks,
+    `${prefix}Workers tab is selected with the flush underline switcher`,
+    workersSelected && workersUnderlined && workersFlush,
+    `selected=${String(workersSelected)} underline=${String(workersUnderlined)} flush=${String(workersFlush)}`,
+  );
   if (seeded !== null) {
+    const group = page.getByTestId(`worker-group-${bot.bot_id}`);
+    await group.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+    const groupVisible = await group.isVisible().catch(() => false);
+    const groupHeaderText = groupVisible
+      ? await group
+          .locator("header")
+          .first()
+          .innerText()
+          .catch(() => "")
+      : "";
+    check(
+      checks,
+      `${prefix}Workers groups rows under the Bot header`,
+      groupVisible && groupHeaderText.includes(botName),
+      groupHeaderText.replace(/\s+/gu, " ").slice(0, 120) || "group missing",
+    );
     const managedRow = page.getByTestId(`worker-row-${seeded.managedThreadId}`);
     const takeoverRow = page.getByTestId(`worker-row-${seeded.takeoverThreadId}`);
     await managedRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
     await takeoverRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+    const managedTwoLine = await managedRow
+      .evaluate((node) => {
+        const rows = [...node.children].filter((child) => child.tagName === "DIV");
+        return rows.length >= 2 && rows.every((row) => row.getBoundingClientRect().height > 0);
+      })
+      .catch(() => false);
+    const takeoverTwoLine = await takeoverRow
+      .evaluate((node) => {
+        const rows = [...node.children].filter((child) => child.tagName === "DIV");
+        return rows.length >= 2 && rows.every((row) => row.getBoundingClientRect().height > 0);
+      })
+      .catch(() => false);
+    check(
+      checks,
+      `${prefix}Workers rows keep a calm two-line title and meta layout`,
+      managedTwoLine && takeoverTwoLine,
+      `managed=${String(managedTwoLine)} takeover=${String(takeoverTwoLine)}`,
+    );
     check(
       checks,
       `${prefix}Workers shows a Bot-managed row with Take over`,
@@ -3638,7 +3824,7 @@ async function runBotsFullFlow({
   );
   check(
     checks,
-    `${prefix}screenshots-manifest.json lists all six captures`,
+    `${prefix}screenshots-manifest.json lists all eight captures`,
     manifestShots.length === BOTS_FULL_SHOTS.length,
     `${manifestShots.length}/${BOTS_FULL_SHOTS.length} at ${manifestPath}`,
   );

@@ -533,6 +533,7 @@ it.effect("BotHomeMcpOperationSchema covers all proxied Home MCP operations", ()
     assert.deepStrictEqual(
       [...Home.BOT_HOME_MCP_OPERATIONS],
       [
+        "memory.read",
         "memory.undo",
         "chat.list",
         "chat.open",

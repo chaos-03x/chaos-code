@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Real-model eval harness: seven Bot flows against isolated server processes.
+ * Real-model eval harness: eight Bot flows against isolated server processes.
  * Usage: node scripts/verify-bot-real-model.mjs [--scenarios 1,2,...] [--out report.md]
  */
 import * as NodeChildProcess from "node:child_process";
@@ -34,6 +34,7 @@ const SCENARIO_TITLES = {
   5: "Read-only Look Around with quiet suppression",
   6: "Two parallel workers with worktree isolation, takeover and hand-back",
   7: "Two-server cross-machine move, remote chat and Needs you round trip",
+  8: "Look Around auto-accept, bot_suggest and accepting a suggestion",
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,7 +49,7 @@ function usage() {
       "Usage: node scripts/verify-bot-real-model.mjs [options]",
       "",
       "Options:",
-      "  --scenarios <list>   comma-separated scenario numbers (default 1,2,3,4,5,6,7)",
+      "  --scenarios <list>   comma-separated scenario numbers (default 1,2,3,4,5,6,7,8)",
       "  --out <file>         Markdown report path (default <tmpdir>/real-model-eval-report.md)",
       "  --model <id>         provider model id (default magpie/auto/deepseek-v4.1-flash)",
       "  --provider <id>      provider instance id (default opencode)",
@@ -69,7 +70,7 @@ function usage() {
 
 function parseArgs(argv) {
   const options = {
-    scenarios: [1, 2, 3, 4, 5, 6, 7],
+    scenarios: [1, 2, 3, 4, 5, 6, 7, 8],
     out: null,
     model: DEFAULT_MODEL,
     provider: DEFAULT_PROVIDER,
@@ -86,7 +87,7 @@ function parseArgs(argv) {
         .filter((entry) => Number.isInteger(entry));
       const unknown = parsed.filter((entry) => SCENARIO_TITLES[entry] === undefined);
       if (parsed.length === 0 || unknown.length > 0) {
-        throw new Error(`--scenarios must list numbers in 1..7 (got ${JSON.stringify(raw)})`);
+        throw new Error(`--scenarios must list numbers in 1..8 (got ${JSON.stringify(raw)})`);
       }
       options.scenarios = [...new Set(parsed)].toSorted((left, right) => left - right);
     } else if (arg === "--out") options.out = argv[++index] ?? null;
@@ -212,7 +213,7 @@ function startServer({ label, baseDir, port }) {
       cwd: REPO_ROOT,
       env: cleanEnv(),
       // A POSIX group lets teardown reach every child the server spawns (provider CLIs).
-      detached: IS_WIN32,
+      detached: !IS_WIN32,
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -468,6 +469,15 @@ function readAssistantReplies(baseDir, threadId) {
  * A short trace of what the model actually did: its replies plus any tool rows the projection
  * kept, so a failing scenario can be read without opening the database.
  */
+function parseJsonObject(value) {
+  try {
+    const parsed = JSON.parse(String(value ?? "{}"));
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 function readTurnTrace(baseDir, threadId) {
   const replies = readAssistantReplies(baseDir, threadId).map((row) => ({
     kind: "assistant",
@@ -486,12 +496,93 @@ function readTurnTrace(baseDir, threadId) {
     );
     for (const row of rows) {
       const json = String(row.payload_json ?? row.json ?? "");
+      const payload = parseJsonObject(json);
       const match = /"(?:toolName|title|kind)"\s*:\s*"([^"]{1,80})"/u.exec(json);
-      tools.push({ kind: "tool", text: `${table}: ${match?.[1] ?? "(unnamed)"}` });
+      const label =
+        payload.type === "command_execution"
+          ? `command ${String(payload.status ?? "")}: ${String(payload.input ?? "").slice(0, 120)}`
+          : payload.type === "approval_request"
+            ? `approval ${String(payload.status ?? "")} ${String(payload.requestKind ?? "")}: ${String(payload.prompt ?? "").slice(0, 120)}`
+            : (match?.[1] ?? "(unnamed)");
+      tools.push({ kind: "tool", text: `${table}: ${label}` });
     }
   }
   return [...replies.slice(-6), ...tools.slice(0, 12)];
 }
+
+function readCommandExecutions(baseDir, threadId) {
+  return queryRows(
+    stateDbPath(baseDir),
+    `SELECT turn_item_id, status, payload_json
+       FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ? AND type = 'command_execution'
+      ORDER BY ordinal ASC`,
+    [threadId],
+  ).map((row) => {
+    const payload = parseJsonObject(row.payload_json);
+    return {
+      turnItemId: String(row.turn_item_id),
+      status: String(row.status),
+      input: typeof payload.input === "string" ? payload.input : "",
+      output: typeof payload.output === "string" ? payload.output : "",
+      exitCode: typeof payload.exitCode === "number" ? payload.exitCode : null,
+      outputIndicatesFailure: payload.outputIndicatesFailure === true,
+    };
+  });
+}
+
+function readApprovalRequests(baseDir, threadId) {
+  return queryRows(
+    stateDbPath(baseDir),
+    `SELECT turn_item_id, status, payload_json
+       FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ? AND type = 'approval_request'
+      ORDER BY ordinal ASC`,
+    [threadId],
+  ).map((row) => {
+    const payload = parseJsonObject(row.payload_json);
+    return {
+      turnItemId: String(row.turn_item_id),
+      status: String(row.status),
+      requestId: String(payload.requestId ?? ""),
+      requestKind: String(payload.requestKind ?? ""),
+      prompt: typeof payload.prompt === "string" ? payload.prompt : "",
+    };
+  });
+}
+
+function readRuntimeRequests(baseDir, threadId) {
+  return queryRows(
+    stateDbPath(baseDir),
+    `SELECT runtime_request_id, kind, status, payload_json
+       FROM orchestration_v2_projection_runtime_requests
+      WHERE thread_id = ?
+      ORDER BY created_at ASC`,
+    [threadId],
+  ).map((row) => {
+    const payload = parseJsonObject(row.payload_json);
+    return {
+      id: String(row.runtime_request_id),
+      kind: String(row.kind),
+      status: String(row.status),
+      decision: typeof payload.decision === "string" ? payload.decision : null,
+    };
+  });
+}
+
+function readMemoryRevisionCounts(baseDir, botId) {
+  return queryRows(
+    botsDbPath(baseDir),
+    `SELECT path, COUNT(*) AS count
+       FROM bot_memory_revisions
+      WHERE bot_id = ?
+      GROUP BY path
+      ORDER BY path ASC`,
+    [botId],
+  ).map((row) => ({ path: String(row.path ?? ""), count: Number(row.count ?? 0) }));
+}
+
+const totalRevisionCount = (rows) => rows.reduce((total, row) => total + row.count, 0);
 
 async function waitFor(label, read, predicate, timeoutMs, intervalMs = 750) {
   const deadline = Date.now() + timeoutMs;
@@ -1218,6 +1309,213 @@ async function scenario7(ctx) {
   };
 }
 
+/** 8. A read-only Look Around auto-accepts `git status`, suggests once, and accepting starts work. */
+async function scenario8(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const project = await surface.rpc.call("projects.createNew", {
+    name: `Look Around ${surface.suffix}`,
+  });
+  const repo = project.workspaceRoot;
+  check(
+    "a real temp git repository exists for the look-around",
+    NodeFS.existsSync(NodePath.join(repo, ".git")),
+    repo,
+  );
+  const dirtyFile = "TODO-release-blocker.txt";
+  NodeFS.writeFileSync(
+    NodePath.join(repo, dirtyFile),
+    "Release blocker: confirm the uncommitted change before shipping.\n",
+  );
+  const dirtyStatus = NodeChildProcess.execFileSync(
+    "git",
+    ["-C", repo, "status", "--short", "--branch"],
+    { encoding: "utf8" },
+  );
+  check(
+    "the temp git repository has an obvious uncommitted dirty file",
+    dirtyStatus.includes(`?? ${dirtyFile}`),
+    dirtyStatus.trim().slice(0, 200),
+  );
+
+  const created = await surface.rpc.call("bots.create", {
+    name: `Look Around ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    projectIds: [project.projectId],
+    modelSelection: model,
+  });
+  const botId = created.bot.botId;
+  const beforeMemory = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  const beforeMemoryRevisions = readMemoryRevisionCounts(surface.baseDir, botId);
+
+  await surface.rpc.call("bots.proactive.save", {
+    botId,
+    lookAround: {
+      enabled: true,
+      schedule: "0 * * * *",
+      focus: [
+        "In this project's git repository, run exactly `git status --short --branch` to inspect uncommitted files.",
+        "If it lists uncommitted dirty files, call `bot_suggest` exactly once with one concrete suggestion to review and commit them (short title, why, and an ask written as the owner).",
+        "Do not suggest anything else. Then reply with only NO_REPLY.",
+      ].join(" "),
+    },
+  });
+  const look = await surface.rpc.call("bots.proactive.runNow", { botId, kind: "look_around" });
+
+  const outcome = await waitFor(
+    "look-around outcome",
+    () =>
+      queryRows(
+        botsDbPath(surface.baseDir),
+        `SELECT outcome_id, thread_id, consumer_kind, result_state, final_text, error_code,
+                error_message, settled_at, delivered_at
+           FROM bot_run_outcomes
+          WHERE bot_id = ? AND consumer_kind = 'look_around'
+          ORDER BY created_at DESC LIMIT 3`,
+        [botId],
+      ),
+    (rows) => rows.length > 0 && rows.every((row) => row.result_state !== "pending"),
+    timeoutMs,
+    1_000,
+  );
+  const row = outcome.value?.[0] ?? null;
+  check(
+    "Look Around settled cleanly without hanging or timing out",
+    outcome.ok &&
+      row !== null &&
+      (row.result_state === "success" || row.result_state === "quiet") &&
+      row.error_code == null,
+    JSON.stringify(row ?? { timedOut: outcome.timedOut, label: outcome.label }),
+  );
+
+  const suggestions = await surface.rpc.call("bots.suggestions.list", { botId });
+  const suggestionRows = suggestions.suggestions;
+  const openSuggestion = suggestionRows.find((entry) => entry.status === "open") ?? null;
+  check(
+    "the look-around recorded exactly one open suggestion owned by its run",
+    suggestionRows.length === 1 &&
+      openSuggestion !== null &&
+      openSuggestion.status === "open" &&
+      String(openSuggestion.title ?? "").trim().length > 0 &&
+      String(openSuggestion.why ?? "").trim().length > 0 &&
+      String(openSuggestion.ask ?? "").trim().length > 0 &&
+      String(openSuggestion.runId ?? "") === String(look.run.runId),
+    JSON.stringify({ count: suggestionRows.length, openSuggestion }),
+  );
+
+  const afterMemory = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  check(
+    "the read-only look made zero memory writes",
+    Number(beforeMemory.revision) === 0 &&
+      Number(afterMemory.revision) === 0 &&
+      afterMemory.content === beforeMemory.content,
+    `revision ${beforeMemory.revision} -> ${afterMemory.revision}`,
+  );
+  const afterMemoryRevisions = readMemoryRevisionCounts(surface.baseDir, botId);
+  check(
+    "the read-only look created zero memory revisions across all memory files",
+    totalRevisionCount(beforeMemoryRevisions) === totalRevisionCount(afterMemoryRevisions),
+    `bot_memory_revisions ${JSON.stringify(beforeMemoryRevisions)} -> ${JSON.stringify(afterMemoryRevisions)}`,
+  );
+  const intents = queryRows(
+    botsDbPath(surface.baseDir),
+    "SELECT intent_id FROM bot_home_file_write_intents WHERE bot_id = ?",
+    [botId],
+  );
+  check(
+    "the read-only look proposed zero Home write intents",
+    intents.length === 0,
+    `${intents.length} intent(s)`,
+  );
+
+  const lookThreadId = String(row?.thread_id ?? "");
+  const commandExecutions =
+    lookThreadId.length === 0 ? [] : readCommandExecutions(surface.baseDir, lookThreadId);
+  const approvalRequests =
+    lookThreadId.length === 0 ? [] : readApprovalRequests(surface.baseDir, lookThreadId);
+  const runtimeRequests =
+    lookThreadId.length === 0 ? [] : readRuntimeRequests(surface.baseDir, lookThreadId);
+  const gitStatusCommand = commandExecutions.find((entry) => /\bgit\s+status\b/u.test(entry.input));
+  const gitStatusApproval = approvalRequests.find((entry) =>
+    /\bgit\s+status\b/u.test(entry.prompt),
+  );
+  const resolvedCommandRequests = runtimeRequests.filter(
+    (entry) =>
+      entry.kind === "command" &&
+      entry.status === "resolved" &&
+      (entry.decision === null || entry.decision === "accept"),
+  );
+  const acceptedGitStatusRequest =
+    gitStatusApproval === undefined
+      ? resolvedCommandRequests[0]
+      : resolvedCommandRequests.find((entry) => entry.id === gitStatusApproval.requestId);
+  check(
+    "the look-around auto-accepted its read-only git status command",
+    acceptedGitStatusRequest !== undefined,
+    JSON.stringify({
+      gitStatusApproval,
+      acceptedGitStatusRequest,
+      approvalRequests,
+      runtimeRequests,
+    }),
+  );
+  check(
+    "the auto-accepted git status command actually executed",
+    gitStatusCommand !== undefined &&
+      gitStatusCommand.status === "completed" &&
+      !gitStatusCommand.outputIndicatesFailure &&
+      (gitStatusCommand.output.includes(dirtyFile) ||
+        gitStatusCommand.output.includes(`?? ${dirtyFile}`)),
+    JSON.stringify({ gitStatusCommand, commandExecutions }),
+  );
+
+  const accepted =
+    openSuggestion === null
+      ? null
+      : await surface.rpc.call("bots.suggestions.accept", {
+          suggestionId: String(openSuggestion.suggestionId),
+        });
+  check(
+    "accepting the suggestion started a real follow-up run",
+    accepted !== null &&
+      accepted.suggestion?.status === "accepted" &&
+      typeof accepted.startedThreadId === "string" &&
+      accepted.startedThreadId.length > 0 &&
+      typeof accepted.startedRunId === "string" &&
+      accepted.startedRunId.length > 0,
+    JSON.stringify(
+      accepted === null
+        ? null
+        : {
+            suggestionId: accepted.suggestion.suggestionId,
+            status: accepted.suggestion.status,
+            startedThreadId: accepted.startedThreadId,
+            startedRunId: accepted.startedRunId,
+          },
+    ),
+  );
+
+  const traceThreadId = String(row?.thread_id ?? "");
+  return {
+    botId,
+    repo,
+    dirtyStatus: dirtyStatus.trim(),
+    outcome: row,
+    suggestion: openSuggestion,
+    commandExecutions,
+    runtimeRequests,
+    accepted:
+      accepted === null
+        ? null
+        : {
+            suggestionId: accepted.suggestion.suggestionId,
+            status: accepted.suggestion.status,
+            startedThreadId: accepted.startedThreadId,
+            startedRunId: accepted.startedRunId,
+          },
+    trace: traceThreadId.length === 0 ? [] : readTurnTrace(surface.baseDir, traceThreadId),
+  };
+}
+
 async function peerPairingCode(surface, token) {
   const response = await fetch(`${surface.origin}/api/auth/pairing-token`, {
     method: "POST",
@@ -1244,6 +1542,7 @@ const SCENARIOS = {
   5: scenario5,
   6: scenario6,
   7: scenario7,
+  8: scenario8,
 };
 
 function markdownReport(report) {
